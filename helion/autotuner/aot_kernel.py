@@ -21,7 +21,6 @@ from __future__ import annotations
 from collections.abc import Iterable
 import functools
 import hashlib
-import importlib.util
 import os
 from typing import TYPE_CHECKING
 from typing import Any
@@ -41,6 +40,8 @@ from .aot_structural_policy import load_policy_module
 from .aot_structural_policy import model_configs
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from ..runtime.cute.structural_policy import CuteStructuralPolicy
     from ..runtime.kernel import ConfigLike
     from ..runtime.kernel import Kernel
@@ -213,11 +214,24 @@ class HeuristicKeyFunction:
     In evaluate mode, loads the generated key function from the heuristic file.
     In other modes, falls back to using all shape features.
 
+    The key function is loaded at the kernel's first call, in the mode of
+    that call, from the file the kernel's ``AOTAutotuneCache`` selects from:
+    the lookup names the AOT data directory, as the cache's does. It is kept
+    for the kernel object: a process that changes its data directory or its
+    mode afterwards keeps it, as under a structural policy. Without a
+    structural policy the object keeps the file as well
+    (``heuristic_file``), and its caches select from that file instead of
+    looking up again (``AOTAutotuneCache._find_heuristic_file``): each
+    binding's cache has the data directory of its own time, and a lookup
+    under another directory would hand the kernel the configs of one
+    heuristic beside the key of another.
+
     When a user_key is provided, the heuristic is trained on the flattened
     key output values, and this class composes the user key with the heuristic.
     """
 
-    # Class-level cache: (kernel_source_file, kernel_name) -> key_fn or None
+    # Class-level cache: (kernel_source_file, kernel_name, heuristic file)
+    # -> key_fn or None
     _key_fn_cache: ClassVar[dict[tuple[str, ...], KeyFunction | None]] = {}
 
     def __init__(
@@ -232,6 +246,12 @@ class HeuristicKeyFunction:
         self.batched = batched
         self.user_key = user_key
         self.structural_policy: StructuralPolicy | None = None
+        # The plain heuristic file this object executed for its key function,
+        # which its kernel's caches then select from. None before the first
+        # call, after a first call outside evaluate mode, where no file was
+        # found or the file could not be executed, and under a structural
+        # policy.
+        self.heuristic_file: Path | None = None
         self._loaded: bool = False
         self._key_fn: KeyFunction | None = None
 
@@ -243,56 +263,59 @@ class HeuristicKeyFunction:
         if self.structural_policy is not None:
             return self._load_policy_key_function()
 
-        cache_key = (self.kernel_source_file, self.kernel_name)
-
-        # Check class-level cache first
-        if cache_key in HeuristicKeyFunction._key_fn_cache:
-            self._key_fn = HeuristicKeyFunction._key_fn_cache[cache_key]
-            self._loaded = True
-            return self._key_fn
-
         # Only load heuristics in evaluate mode
         aot_mode = os.environ.get("HELION_AOT_MODE", "evaluate").lower()
         if aot_mode != "evaluate":
-            self._key_fn = None
             self._loaded = True
-            HeuristicKeyFunction._key_fn_cache[cache_key] = None
             return None
 
         # Use shared heuristic file discovery
         try:
             from .aot_cache import find_heuristic_file
+            from .aot_cache import get_aot_data_dir
 
+            # With the data directory, as the kernel's cache looks up
+            # (``AOTAutotuneCache._find_heuristic_file``): the key and the
+            # config of a kernel are one file's.
             heuristic_path = find_heuristic_file(
-                self.kernel_source_file, kernel_name=self.kernel_name
+                self.kernel_source_file,
+                kernel_name=self.kernel_name,
+                data_dir=get_aot_data_dir(),
             )
 
             if heuristic_path is not None:
-                spec = importlib.util.spec_from_file_location(
-                    "heuristic", heuristic_path
+                # Kept by the file found: of two kernel objects over one
+                # function, each keys by the heuristic its own lookup found.
+                cache_key = (
+                    self.kernel_source_file,
+                    self.kernel_name,
+                    str(heuristic_path),
                 )
-                if spec is not None and spec.loader is not None:
-                    module = importlib.util.module_from_spec(spec)
-                    spec.loader.exec_module(module)
-
+                if cache_key not in HeuristicKeyFunction._key_fn_cache:
+                    # Executed from the file's bytes, as the cache executes
+                    # the heuristic it selects from
+                    # (``AOTAutotuneCache._load_heuristic_module``): bytecode
+                    # Python keeps for the path may be of a file replaced,
+                    # and the key would then be the old heuristic's beside a
+                    # config of the new one.
+                    module = load_policy_module(
+                        heuristic_path, heuristic_path.read_bytes()
+                    )
                     model_configs(module, self.kernel_name, None)
 
                     # Load the key_<kernel> function
-                    key_fn = getattr(module, f"key_{self.kernel_name}", None)
-                    if key_fn is not None:
-                        self._key_fn = key_fn
-                        self._loaded = True
-                        HeuristicKeyFunction._key_fn_cache[cache_key] = self._key_fn
-                        return self._key_fn
+                    HeuristicKeyFunction._key_fn_cache[cache_key] = getattr(
+                        module, f"key_{self.kernel_name}", None
+                    )
+                self._key_fn = HeuristicKeyFunction._key_fn_cache[cache_key]
+                self.heuristic_file = heuristic_path
         except StructuralPolicyError:
             raise
         except Exception:
             pass  # Silently fall back to full features
 
-        self._key_fn = None
         self._loaded = True
-        HeuristicKeyFunction._key_fn_cache[cache_key] = None
-        return None
+        return self._key_fn
 
     def _load_policy_key_function(self) -> KeyFunction | None:
         """Validate a fixed-policy model before its key can influence binding."""
