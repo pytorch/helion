@@ -280,12 +280,12 @@ class TestLLMGuidedSearch(TestCase):
         self.assertEqual([config.block_sizes for config in configs], [[64], [8]])
         self.assertEqual(asked, [{"num_warps": 4}] * 3)
         dropped = (
-            "Dropped an LLM proposal that is not legal without options this "
-            "search does not propose: block_sizes=[32] needs kept_out"
+            "Dropped an LLM proposal that is not legal with its options as "
+            "this search has them: block_sizes=[32] needs kept_out"
         )
         changed = (
-            "An LLM proposal names options this search does not propose "
-            "(kept_out); benchmarking it without them"
+            "An LLM proposal states options as this search does not propose "
+            "them (kept_out); benchmarking it as the search has them"
         )
         self.assertEqual(
             messages, ["Parsed 3 valid configs from LLM response", dropped, changed]

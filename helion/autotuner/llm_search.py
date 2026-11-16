@@ -102,7 +102,6 @@ def guided_search_kwargs_from_config(
     settings: Settings,
 ) -> dict[str, object]:
     """Merge LLM config defaults with the supported HELION_LLM_* overrides."""
-    del settings
     kwargs: dict[str, object] = {}
 
     if config is not None:
@@ -433,14 +432,15 @@ class LLMGuidedSearch(PopulationBasedSearch):
                 )
             except exc.InvalidConfig as e:
                 self.log(
-                    "Dropped an LLM proposal that is not legal without options "
-                    f"this search does not propose: {e}"
+                    "Dropped an LLM proposal that is not legal with its options "
+                    f"as this search has them: {e}"
                 )
                 continue
             if returned:
                 self.log(
-                    "An LLM proposal names options this search does not "
-                    f"propose ({', '.join(returned)}); benchmarking it without them"
+                    "An LLM proposal states options as this search does not "
+                    f"propose them ({', '.join(returned)}); benchmarking it as "
+                    "the search has them"
                 )
             admitted.append(proposal)
         return admitted
