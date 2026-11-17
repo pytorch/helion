@@ -13,7 +13,6 @@ import torch
 from test.cute_population_contracts import _target
 from test.cute_population_contracts import checked_initial_population
 
-import helion
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.grouped_ab_k import physical_grouped_ab_k
 from helion._compiler.cute.grouped_ab_k import prove_grouped_ab_k_loop
@@ -24,45 +23,21 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import require_cute_codegen
+from helion._testing.cute_grouped_gemm import _observed_logical_k
 from helion._testing.cute_grouped_gemm import grouped_ab_k_args as _args
 from helion._testing.cute_grouped_gemm import grouped_ab_k_config as _config
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
-import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language import memory_ops
 from helion.runtime.cute.launcher import _validate_tcgen05_grouped_device_split_sizes
 
+pytestmark = pytest.mark.cpu_only
+
 KEY = TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
-SHIFTED = "tcgen05_grouped_d_shift"
-
-
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _observed_logical_k(
-    a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor
-) -> tuple[torch.Tensor, int]:
-    m, k = a.shape
-    groups, n, _ = b.shape
-    block_m = hl.register_block_size(256)
-    block_n = hl.register_block_size(128)
-    block_k = hl.register_block_size(64)
-    out = torch.empty((m, n), dtype=torch.float32, device=a.device)
-    for group_tile, rows, columns in hl.tile(
-        [groups, m, n], block_size=[1, block_m, block_n]
-    ):
-        group = group_tile.index.sum()
-        start = offsets[group]
-        length = offsets[group + 1] - offsets[group]
-        row_index = start + rows.index
-        valid = rows.index < length
-        acc = hl.zeros([rows, columns], dtype=torch.float32)
-        for inner in hl.tile(k, block_size=block_k):
-            left = hl.load(a, [row_index, inner], extra_mask=valid[:, None])
-            acc = torch.addmm(acc, left, b[group, columns, inner].T)
-        hl.store(out, [row_index, columns], acc, extra_mask=valid[:, None])
-    return out, block_k
+ORIENTATION = "tcgen05_grouped_worklist_orientation"
 
 
 def _plans(source: str) -> list[dict[str, object]]:
@@ -372,15 +347,17 @@ def test_none_keeps_legacy_source_and_fused_seeds_keep_logical_cap() -> None:
                 [
                     seed
                     for seed in old.config_spec.compiler_seed_configs
-                    if seed.get(SHIFTED) is not True
+                    if seed.get(ORIENTATION) != "mn"
                 ]
             )
             old_default = deepcopy(old.config_spec.compiler_default_config)
         bound = cpu_bind(_observed_logical_k, args)
         all_seeds = bound.config_spec.compiler_seed_configs
-        seeds = [seed for seed in all_seeds if seed.get(SHIFTED) is not True]
-        shifted = [seed for seed in all_seeds if seed.get(SHIFTED) is True]
-        assert all_seeds == [*seeds, *shifted]
+        # The M,N tiles follow every N,M seed, so the fused seeds extend the
+        # N,M seeds ahead of them.
+        seeds = [seed for seed in all_seeds if seed.get(ORIENTATION) != "mn"]
+        tiles = [seed for seed in all_seeds if seed.get(ORIENTATION) == "mn"]
+        assert tiles and all_seeds == [*seeds, *tiles]
         assert seeds[: len(old_seeds)] == old_seeds
         assert bound.config_spec.compiler_default_config == old_default
         added = seeds[len(old_seeds) :]
