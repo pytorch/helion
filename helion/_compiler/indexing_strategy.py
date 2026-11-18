@@ -524,7 +524,9 @@ def _captured_value(node: torch.fx.Node) -> tuple[torch.fx.Node, object] | None:
         return (value, None) if isinstance(value, torch.fx.Node) else None
     if node.op != "placeholder":
         return None
-    for info in [info for infos in _device_ir_graphs() for info in infos]:
+    if (infos := _graph_infos(node)) is None:
+        return None
+    for info in infos:
         if (
             info.graph is not node.graph
             or not isinstance(info, NodeArgsGraphInfo)
@@ -635,10 +637,12 @@ def _device_ir_graphs() -> list[Sequence[GraphInfo]]:
 
     if lowering := getattr(tls, "device_irs", None):
         return [lowering[-1].graphs]
-    return [
-        DeviceFunction.current().codegen.codegen_graphs,
-        HostFunction.current().device_ir.graphs,
-    ]
+    result: list[Sequence[GraphInfo]] = []
+    if DeviceFunction.has_current():
+        result.append(DeviceFunction.current().codegen.codegen_graphs)
+    if HostFunction.has_current():
+        result.append(HostFunction.current().device_ir.graphs)
+    return result
 
 
 def _if_result_source(
@@ -870,6 +874,38 @@ def _is_scalar_integer_tensor_index(index: torch.Tensor) -> bool:
     return index.ndim == 0 and index.dtype in (torch.int32, torch.int64)
 
 
+def _unwrap_subgraph_placeholder(node: object) -> object:
+    """Unwrap loop-invariant or branch subgraph captures to their outer FX node."""
+    from ..language import _tracing_ops
+
+    def strip_alias(value: object) -> object:
+        while (
+            isinstance(value, torch.fx.Node)
+            and value.op == "call_function"
+            and value.target
+            in (
+                _tracing_ops._new_var,
+                torch.ops.aten.alias.default,
+            )
+        ):
+            value = value.args[0]
+        return value
+
+    seen: set[torch.fx.Node] = set()
+    while isinstance(node, torch.fx.Node) and node not in seen:
+        seen.add(node)
+        node = strip_alias(node)
+        if not isinstance(node, torch.fx.Node):
+            break
+        if (captured := _captured_value(node)) is not None:
+            outer, update = captured
+            if update is None or strip_alias(update) is node:
+                node = outer
+                continue
+        break
+    return node
+
+
 def _contiguous_integer_tensor_index(
     index: torch.Tensor, node: object
 ) -> _ContiguousIntegerTensorIndex | None:
@@ -893,6 +929,7 @@ def _contiguous_integer_tensor_index(
         return False
 
     def visit(value: object) -> tuple[tuple[int, object], ...] | None:
+        value = _unwrap_subgraph_placeholder(value)
         if not isinstance(value, torch.fx.Node):
             return None
         if value.target is torch.ops.prims.iota.default:
@@ -966,6 +1003,57 @@ def _contiguous_integer_tensor_index_at(
     return _contiguous_integer_tensor_index(index, indices[position])
 
 
+def _resolve_node_ast(
+    state: CodegenState, value: torch.fx.Node, *, direct_index: bool = True
+) -> ast.AST | None:
+    """Resolve an FX node (unwrapping invariant subgraph placeholders) to its AST."""
+    unwrapped = _unwrap_subgraph_placeholder(value)
+    target = unwrapped if isinstance(unwrapped, torch.fx.Node) else value
+    raw_target = state.env.get(target)
+    if isinstance(raw_target, ast.AST):
+        result: ast.AST = raw_target
+    else:
+        outer_result: ast.AST | None = None
+        found, recorded = state.codegen.codegen_result_for_node(target)
+        if found and isinstance(recorded, ast.AST):
+            outer_result = recorded
+        elif target.op == "placeholder":
+            owned = state.codegen.statements_owned_by_node(target)
+            if (
+                owned
+                and isinstance(assign := owned[-1][1], ast.Assign)
+                and len(assign.targets) == 1
+                and isinstance(assigned_name := assign.targets[0], ast.Name)
+            ):
+                outer_result = expr_from_string(assigned_name.id)
+
+        if outer_result is not None:
+            active_stmt_ids = {id(stmts) for stmts in state.codegen.statements_stack}
+            pending = [target]
+            seen: set[torch.fx.Node] = set()
+            while pending:
+                curr = pending.pop()
+                if curr in seen:
+                    continue
+                seen.add(curr)
+                owned = state.codegen.statements_owned_by_node(curr)
+                if owned:
+                    if not any(id(body) in active_stmt_ids for body, _ in owned):
+                        return None
+                else:
+                    pending.extend(curr.all_input_nodes)
+            result = outer_result
+        elif isinstance(raw_value := state.env.get(value), ast.AST):
+            result = raw_value
+        else:
+            return None
+
+    fake = target.meta.get("val")
+    if isinstance(fake, torch.Tensor) and fake.ndim == 0:
+        return _scalar_tensor_index_ast(state, fake, result, direct_index=direct_index)
+    return result
+
+
 def _contiguous_integer_tensor_index_base(
     state: CodegenState, info: _ContiguousIntegerTensorIndex
 ) -> ast.AST | None:
@@ -977,15 +1065,9 @@ def _contiguous_integer_tensor_index_base(
         if isinstance(value, torch.SymInt):
             return expr_from_string(state.device_function.literal_expr(value))
         if isinstance(value, torch.fx.Node):
-            result = state.env.get(value)
-            if not isinstance(result, ast.AST):
-                return None
-            fake = value.meta.get("val")
-            if isinstance(fake, torch.Tensor) and fake.ndim == 0:
-                # The scalar is an arithmetic operand of the proven integer
-                # index (an iota plus a Boolean also has integer dtype).
-                return _scalar_tensor_index_ast(state, fake, result, direct_index=False)
-            return result
+            # The scalar is an arithmetic operand of the proven integer
+            # index (an iota plus a Boolean also has integer dtype).
+            return _resolve_node_ast(state, value, direct_index=False)
         return None
 
     result: ast.AST = ast.Constant(value=0)
@@ -1041,14 +1123,21 @@ def proves_multiple(state: CodegenState, value: object, divisor: int) -> bool:
     """Prove a power-of-two factor of a scalar base, including across captures."""
     from ..language.tile_ops import tile_begin
 
+    def concrete_int(operand: object) -> int | None:
+        val = operand.meta.get("val") if isinstance(operand, torch.fx.Node) else operand
+        if isinstance(val, bool):
+            return None
+        if isinstance(val, (int, torch.SymInt)):
+            return _resolve_configured_extent(val, state.device_function.config)
+        return None
+
     if divisor == 1:
         return True
-    if isinstance(value, int):
-        return value % divisor == 0
+    value = _unwrap_subgraph_placeholder(value)
+    if (resolved := concrete_int(value)) is not None:
+        return resolved % divisor == 0
     if not isinstance(value, torch.fx.Node):
         return False
-    if (cap := _captured_value(value)) is not None and cap[1] is None:
-        return proves_multiple(state, cap[0], divisor)
     if (
         value.target
         in (
@@ -1060,15 +1149,19 @@ def proves_multiple(state: CodegenState, value: object, divisor: int) -> bool:
         and value.kwargs.get("alpha", 1) == 1
     ):
         return all(proves_multiple(state, term, divisor) for term in value.args[:2])
-    if value.target in (operator.mul, torch.ops.aten.mul.Tensor):
+    if value.target in (
+        operator.mul,
+        torch.ops.aten.mul.Tensor,
+        torch.ops.aten.mul.Scalar,
+    ):
         for factor, other in (value.args[:2], value.args[:2][::-1]):
-            if isinstance(factor, int):
+            if (resolved := concrete_int(factor)) is not None:
                 return proves_multiple(
-                    state, other, divisor // math.gcd(divisor, factor)
+                    state, other, divisor // math.gcd(divisor, resolved)
                 )
     if (
         value.target in (operator.floordiv, torch.ops.aten.floor_divide.default)
-        and isinstance(quotient := value.args[1], int)
+        and (quotient := concrete_int(value.args[1])) is not None
         and quotient > 0
     ):
         # a // q is a multiple of d when a is a multiple of q * d (exact).
@@ -3848,6 +3941,13 @@ class BlockedSubscriptIndexing:
                     base = _contiguous_integer_tensor_index_base(state, info)
                     if base is None:
                         raise exc.InvalidIndexingType(k)
+                    if records_axes:
+                        align = 16 // fake_value.element_size()
+                        if all(
+                            proves_multiple(state, term, align)
+                            for _, term in info.base_terms
+                        ):
+                            res.aligned_descriptor_axes.add(len(res.offsets))
                     res.offsets.append(
                         state.device_function.literal_expr(base.value)
                         if isinstance(base, ast.Constant)
