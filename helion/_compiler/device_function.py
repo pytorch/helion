@@ -58,6 +58,8 @@ from .variable_origin import TileBeginOrigin
 from .variable_origin import TileExtentOrigin
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from ..runtime.config import Config
     from ..runtime.config import IndexingLiteral
     from .cross_loop_codegen import PeerState
@@ -264,6 +266,11 @@ class TensorArg(Argument):
 class TensorDescriptorArg(TensorArg):
     # Permutation applied to make stride==1 dimension last
     permutation: list[int] | None = None
+    # Per-tensor-dim (raw_bound_var, desc_bound_var) for device descriptors
+    # with folded dynamic bounds, where desc_bound_var = max(raw_bound_var, 1).
+    dynamic_bound_vars: dict[int, tuple[str, str]] = dataclasses.field(
+        default_factory=dict
+    )
 
     def host_str(self) -> str:
         if self._host_str is None:
@@ -460,9 +467,7 @@ class DeviceFunction:
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
-        self._tensor_descriptor_args: dict[
-            tuple[torch.Tensor, str, bool | None, bool], TensorDescriptorArg
-        ] = {}
+        self._tensor_descriptor_args: dict[tuple[object, ...], TensorDescriptorArg] = {}
         self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
         self._constexpr_exprs: set[sympy.Expr] = set()
@@ -1409,6 +1414,7 @@ class DeviceFunction:
         *,
         ring_swizzle: bool | None = None,
         force_host: bool = False,
+        dynamic_bounds: Mapping[int, ast.AST] | None = None,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
         slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales."""
@@ -1422,7 +1428,27 @@ class DeviceFunction:
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
         )
-        key = (fake_value, block_size_expr, swizzle, use_host)
+        target_stmts = self.preamble
+        key: tuple[object, ...] = (fake_value, block_size_expr, swizzle, use_host)
+        if dynamic_bounds:
+            assert not use_host
+            target_stmts = (
+                self.codegen.statements_stack[-1]
+                if self.codegen.statements_stack
+                else self.preamble
+            )
+            bounds_key = tuple(
+                (dim, ast.dump(bound_ast))
+                for dim, bound_ast in sorted(dynamic_bounds.items())
+            )
+            key = (
+                fake_value,
+                block_size_expr,
+                swizzle,
+                use_host,
+                id(target_stmts),
+                bounds_key,
+            )
         if key not in self._tensor_descriptor_args:
             origin = host_function.tensor_to_origin[fake_value]
             desc_name = self.new_var(
@@ -1492,24 +1518,40 @@ class DeviceFunction:
                 # Create the regular tensor arg and size/stride args used by
                 # tl.make_tensor_descriptor in each device program.
                 tensor_arg = self.tensor_arg(fake_value)
-                size_args = [
-                    self.tensor_size(fake_value, i) for i in range(fake_value.ndim)
-                ]
+                shape_names: list[str] = []
+                dynamic_bound_vars: dict[int, tuple[str, str]] = {}
+                for dim in descriptor_dims:
+                    size_name = self.tensor_size(fake_value, dim).name
+                    if dynamic_bounds and dim in dynamic_bounds:
+                        raw_bound_var = self.new_var("desc_raw_bound")
+                        bound_var = self.new_var("desc_bound")
+                        target_stmts.append(
+                            statement_from_string(
+                                f"{raw_bound_var} = tl.minimum(tl.cast({{val}}, tl.int64), {size_name})",
+                                val=dynamic_bounds[dim],
+                            )
+                        )
+                        target_stmts.append(
+                            statement_from_string(
+                                f"{bound_var} = tl.cast(tl.maximum({raw_bound_var}, 1), tl.int32)"
+                            )
+                        )
+                        dynamic_bound_vars[dim] = (raw_bound_var, bound_var)
+                        shape_names.append(bound_var)
+                    else:
+                        shape_names.append(size_name)
                 stride_args = [
-                    self.tensor_stride(fake_value, i) for i in range(fake_value.ndim)
+                    self.tensor_stride(fake_value, dim) for dim in descriptor_dims
                 ]
-                if permutation is not None:
-                    size_args = [size_args[i] for i in permutation]
-                    stride_args = [stride_args[i] for i in permutation]
                 # The descriptor permutation above makes the last descriptor
                 # dimension the proven stride-one dimension. Triton checks this
                 # predicate at JIT time, so emit it as a literal even when other
                 # dynamic strides are runtime scalars.
                 stride_args[-1] = StaticShape(1)
-                sizes = ", ".join(arg.name for arg in size_args)
+                sizes = ", ".join(shape_names)
                 strides = ", ".join(arg.name for arg in stride_args)
                 tensor_descriptor_fn_name = get_tensor_descriptor_fn_name()
-                self.preamble.append(
+                target_stmts.append(
                     statement_from_string(
                         f"{desc_name} = {tensor_descriptor_fn_name}({tensor_arg.name}, [{sizes}], [{strides}], [{block_size_expr}])"
                     )
@@ -1519,6 +1561,7 @@ class DeviceFunction:
                     fake_value,
                     None,  # No host_str since this is device-only
                     permutation,
+                    dynamic_bound_vars,
                 )
             self._tensor_descriptor_args[key] = arg
         return self._tensor_descriptor_args[key]
