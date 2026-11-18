@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from ... import exc
+from .launch_caches import capture_underway
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -100,15 +101,22 @@ def check_cooperative_residency(
     )
     graph = None
     try:
-        _checked(
-            driver.cuStreamBeginCapture(
-                stream, driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL
+        # Counted from ahead of its begin to its end: the call below runs
+        # Python code, and a compiled module the collector finalizes inside
+        # it must not unload its library into this capture, which CUDA
+        # would refuse and then fail the capture's end for
+        # (``launch_caches.capture_may_be_active``).
+        with capture_underway():
+            _checked(
+                driver.cuStreamBeginCapture(
+                    stream,
+                    driver.CUstreamCaptureMode.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                )
             )
-        )
-        try:
-            compiled(*args[:-4], 1, 1, 1, stream)
-        finally:
-            (graph,) = _checked(driver.cuStreamEndCapture(stream))
+            try:
+                compiled(*args[:-4], 1, 1, 1, stream)
+            finally:
+                (graph,) = _checked(driver.cuStreamEndCapture(stream))
         _, count = _checked(driver.cuGraphGetNodes(graph, 0))
         if count != 1:
             raise RuntimeError("Expected a single cooperative CUDA kernel")
