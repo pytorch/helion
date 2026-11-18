@@ -2187,14 +2187,13 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     if not _scalar_symint_can_codegen_as_scalar(k):
                         return False
             elif isinstance(k, torch.Tensor):
-                if not CompileEnvironment.current().backend.host_tensor_descriptors(
-                    config
-                ):
-                    # Device-produced descriptor coordinates are part of the
-                    # host-descriptor feature; keep the legacy device-created
-                    # descriptor path unchanged.
-                    return False
                 if _is_scalar_integer_tensor_index(k):
+                    if not CompileEnvironment.current().backend.host_tensor_descriptors(
+                        config
+                    ):
+                        # Device-produced scalar descriptor coordinates are part
+                        # of the host-descriptor feature.
+                        return False
                     descriptor_block_shape.append(1)
                     continue
                 info = _contiguous_integer_tensor_index_at(state, k, i)
@@ -3563,7 +3562,6 @@ class BlockedSubscriptIndexing:
             # Paired coordinates share an output lane; a block would load their Cartesian product.
             return False
         input_sizes = collections.deque(fake_tensor.size())
-        contiguous_tensor_indices = 0
         for position, k in enumerate(index):
             input_size = 1 if k is None else input_sizes.popleft()
             # Check for tile+offset tensor first before other checks
@@ -3608,6 +3606,13 @@ class BlockedSubscriptIndexing:
                     and (
                         state.fx_node is None
                         or state.fx_node.meta.get("masked_value") in (None, 0)
+                        or (
+                            (
+                                (bid := env.resolve_block_id(k.size(0))) is None
+                                or state.codegen.mask_var(bid) is None
+                            )
+                            and _padded_iota_mask(state, position) is None
+                        )
                     )
                 )
                 if (
@@ -3615,13 +3620,6 @@ class BlockedSubscriptIndexing:
                     or _subscript_index_ast(state, position) is None
                 ):
                     return False
-                if contiguous:
-                    contiguous_tensor_indices += 1
-                    if contiguous_tensor_indices > 1:
-                        # A future Cartesian-product proof can admit multiple
-                        # vector coordinates. The routed-descriptor path needs
-                        # only one, so keep this first version conservative.
-                        return False
         output_shape = SubscriptIndexing.compute_shape(fake_tensor, index, state)
         return len(output_shape) != 0
 
