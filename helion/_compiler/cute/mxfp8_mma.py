@@ -29,6 +29,7 @@ from .block_scaled_mma import PreparedOperand
 from .block_scaled_mma import _metadata_resolver
 from .block_scaled_mma import _nonoverlapping_output
 from .block_scaled_provenance import PackedOperand
+from .mxfp8_prepare import scale_byte_offset
 from .promote_output_axis import _fresh_tensors
 
 if TYPE_CHECKING:
@@ -293,6 +294,16 @@ def expose_mxfp8(device_ir: DeviceIR) -> bool:
     spec.cute_mxfp8_problem_shape = (match.m, match.n, match.k)
     spec.cute_mxfp8_output_element_size = match.output.element_size()
     spec.cute_mxfp8_tma_output_available = _tma_output_eligible(match)
+    # Function-local: ``mxfp8_sm120`` imports this module.
+    from .mxfp8_sm120 import generic_lowering_refuses
+    from .mxfp8_sm120 import sm120_mxfp8_operands
+
+    spec.cute_sm120_block_scaled_available = (
+        sm120_mxfp8_operands(match, bound=False) is not None
+    )
+    spec.cute_sm120_block_scaled_native_only = (
+        spec.cute_sm120_block_scaled_available and generic_lowering_refuses(match)
+    )
     return True
 
 
@@ -438,10 +449,8 @@ def plan_mxfp8(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None:
             PreparedOperand(
                 PackedOperand(tensor, scale, (), (), axis),
                 (),
-                (
-                    f"row * {ss[0] * 4} + (group // 4) * {ss[1] * 4} + group % 4"
-                    if scale.dtype == torch.int32
-                    else f"row * {ss[0]} + group * {ss[1]}"
+                scale_byte_offset(
+                    ss[0], ss[1], packed_words=scale.dtype == torch.int32
                 ),
                 numel,
                 span * (4 if scale.dtype == torch.int32 else 1),

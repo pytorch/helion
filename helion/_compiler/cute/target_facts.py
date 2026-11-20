@@ -274,3 +274,12 @@ GB300 = TargetFacts(
     hardware_name="NVIDIA GB300",
     is_hip=False,
 )
+# The SM120 model of the SM120 plans' CPU tests (``helion._testing.cute_sm120``): an RTX 5090, capability (12, 0),
+# 170 SMs and 99 KiB of opt-in SMEM per CTA.
+RTX5090 = TargetFacts(
+    capability=(12, 0),
+    num_sm=170,
+    smem_capacity_bytes=SM12X_MAX_SMEM_PER_BLOCK,
+    hardware_name="NVIDIA GeForce RTX 5090",
+    is_hip=False,
+)

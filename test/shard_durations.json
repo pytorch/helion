@@ -250,6 +250,7 @@
  "test/test_cute_mxfp8_epilogue_gpu.py": 2.8,
  "test/test_cute_mxfp8_mma.py": 6.5,
  "test/test_cute_mxfp8_n64.py": 8.4,
+ "test/test_cute_mxfp8_sm120.py": 0.1,
  "test/test_cute_narrow_load_hints.py": 10.7,
  "test/test_cute_native_schedule_cuda.py": 34.4,
  "test/test_cute_native_warp_reductions.py": 5.5,

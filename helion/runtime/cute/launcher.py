@@ -428,7 +428,9 @@ def _create_cute_wrapper(
         if plan.get("kind") == "chunk_recurrence_warp_dv4"
     ]
     block_scaled_plans = [
-        plan for plan in wrapper_plans if plan.get("kind") == "block_scaled_mma"
+        plan
+        for plan in wrapper_plans
+        if plan.get("kind") in ("block_scaled_mma", "block_scaled_warp_mma_sm120")
     ]
     gdn_recurrence_plans = [
         plan for plan in wrapper_plans if plan.get("kind") == "gdn_recurrence_sm100"

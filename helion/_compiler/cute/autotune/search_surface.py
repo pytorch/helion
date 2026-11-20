@@ -35,7 +35,11 @@ from ....autotuner.config_spec import generic_block_size_default
 from ....autotuner.search_surface import BackendSearchSurface
 from ....exc import InvalidConfig
 from ..block_scaled_config import block_scaled_choices
+from ..block_scaled_config import check_sm120_scaled_mma
+from ..block_scaled_config import default_scaled_mma
 from ..block_scaled_config import normalize_block_scaled_config
+from ..block_scaled_config import sm120_block_scaled_choices
+from ..block_scaled_config import sm120_native_only_pid_type
 from ..cache_hint_forms import L2_POLICY_FORMS
 from ..cooperative_grid_init import grid_init_carrier
 from ..cooperative_grid_init import grid_init_surface
@@ -4654,21 +4658,50 @@ def _normalize_cute_topk(
 
 
 def _normalize_cute_mxfp8_root_lowering(
-    config_spec: ConfigSpec, config: dict[str, object]
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     """Collapse source-only choices for the proved complete native root.
 
     This proof covers every operation in the root. The native planner
-    either replaces it completely or rejects compilation; it never falls
-    back to the displaced lowering when cute_scaled_mma is selected.
-    Scalar configurations retain their entire independent search space.
+    (SM100 ``plan_mxfp8``, or an SM120 plan whose proof set
+    ``cute_sm120_block_scaled_available``) either replaces it completely or
+    rejects compilation; it never falls back to the displaced lowering when
+    cute_scaled_mma is selected. Scalar configurations retain their entire
+    independent search space.
     """
+    capability = config_spec.target_device_capability
+    sm120_available = config_spec.cute_sm120_block_scaled_available
+    # A native-only SM120 kernel's pid_type is repaired to flat (or rejected), and an explicit cute_scaled_mma
+    # checked, first, so that the knobs collapse in the same pass and a second normalization changes nothing.
+    pid_type = sm120_native_only_pid_type(
+        config,
+        cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
+        capability=capability,
+        sm120_available=sm120_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        fix_invalid=fix_invalid,
+    )
+    check_sm120_scaled_mma(
+        config,
+        pid_type,
+        capability=capability,
+        sm120_available=sm120_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        fix_invalid=fix_invalid,
+    )
     if (
-        not config_spec.cute_mxfp8_mma_available
-        or config.get("cute_scaled_mma") is not True
-        or config_spec.target_device_capability is None
-        or config_spec.target_device_capability[0] != 10
-        or config.get("pid_type", config_spec.allowed_pid_types[0]) != "flat"
+        capability is None
+        or not (
+            (capability[0] == 10 and config_spec.cute_mxfp8_mma_available)
+            or (capability[0] == 12 and sm120_available)
+        )
+        # An omitted key takes the normalized default (``default_scaled_mma``).
+        or config.get(
+            "cute_scaled_mma",
+            default_scaled_mma(capability, sm120_available, pid_type),
+        )
+        is not True
+        or pid_type != "flat"
     ):
         return
     key = config_spec.cute_mxfp8_partition_key
@@ -4707,7 +4740,7 @@ def _drop_inert_workspace_knobs(config: Config) -> None:
 def normalize_entry(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    _normalize_cute_mxfp8_root_lowering(config_spec, config)
+    _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
     if CUTE_COMPILER_PIPELINE_KEY in config:
         _normalize_enum_fragment(
             config,
@@ -6110,6 +6143,10 @@ def normalize_after_defaults(
         fused_scales_available=config_spec.cute_mxfp8_fused_scales_available,
         sf_tma_available=config_spec.cute_mxfp8_sf_tma_available,
         tma_output_available=config_spec.cute_mxfp8_tma_output_available,
+        sm120_available=config_spec.cute_sm120_block_scaled_available,
+        sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
+        pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
     )
 
 
@@ -7577,6 +7614,18 @@ def cute_flat_fields(
             )
             for key, choices in block_scaled_choices(
                 mxfp8=config_spec.cute_mxfp8_mma_available
+            ).items()
+        )
+    elif (
+        config_spec.cute_sm120_block_scaled_available
+        and config_spec.target_device_capability is not None
+        and config_spec.target_device_capability[0] == 12
+    ):
+        # SM120 native block-scaled plans (``sm120_block_scaled_plan``): their own knobs, native first.
+        fields.update(
+            (key, EnumFragment(choices=choices))
+            for key, choices in sm120_block_scaled_choices(
+                native_only=config_spec.cute_sm120_block_scaled_native_only
             ).items()
         )
     if config_spec.cute_matmul_min_blocks_search_enabled:

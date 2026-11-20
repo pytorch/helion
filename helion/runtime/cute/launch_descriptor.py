@@ -157,6 +157,7 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "gdn_recurrence_sm100",
         "gathered_mma_tma",
         "block_scaled_mma",
+        "block_scaled_warp_mma_sm120",
     }:
         return True
     if not kind.startswith("tcgen05"):
@@ -209,6 +210,9 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("q_idx", "k_idx", "v_idx", "do_idx", "lse_idx", "delta_idx"),
         ("dq_idx", "dk_idx", "dv_idx"),
     ),
+    # The SM120 block-scaled GEMM's A/B TMA loads and C TMA store (its scales
+    # go through the byte-wise preparation into the workspace).
+    "block_scaled_warp_mma_sm120": (("lhs_idx", "rhs_idx"), ("out_idx",)),
 }
 STAGED_OPERAND_ALIGNMENT = 16
 
@@ -226,6 +230,7 @@ FASTPATH_EXCLUDED_KINDS = frozenset(
         "gdn_recurrence_sm100",
         "gathered_mma_tma",
         "block_scaled_mma",
+        "block_scaled_warp_mma_sm120",
     }
 )
 

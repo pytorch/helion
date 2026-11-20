@@ -85,6 +85,7 @@ _BAKING_PLAN_KINDS = frozenset(
         "helion_flash_bwd_row_mma",
         "gathered_mma_tma",
         "block_scaled_mma",
+        "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
     }
