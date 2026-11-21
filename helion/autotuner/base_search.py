@@ -2142,6 +2142,13 @@ class PopulationBasedSearch(BaseSearch):
         # ``self.population``.
         self._compiler_seed_members: list[PopulationMember] = []
         self._best_available_seed_configs: list[Config] = []
+        # Those of them this search does not time as they were given, option
+        # for option: their transfer onto its flat fields raised, so it
+        # started without them, or left the config without an option they
+        # name or with another value for it, so it started from that config.
+        # (An option the transfer leaves out may be one the seed names at
+        # its default: such a seed counts here too.)
+        self.untimed_best_available_seeds: list[Config] = []
         self._selected_member: PopulationMember | None = None
         # The member that holds each kernel this search has timed, by the
         # ``id`` of its compiled function (the member keeps it alive), where
@@ -3001,12 +3008,35 @@ class PopulationBasedSearch(BaseSearch):
             try:
                 flat = generation.flatten(config)
                 transferred_config = generation.unflatten(flat)
+                if any(
+                    key not in transferred_config
+                    or _config_value_key(transferred_config[key])
+                    != _config_value_key(value)
+                    for key, value in config.config.items()
+                ):
+                    # The search starts from the seed without an option it
+                    # has no coordinate for, or with another value for one
+                    # by the identity configs are told apart by: another
+                    # config than the one handed over, which it then never
+                    # times.
+                    self.untimed_best_available_seeds.append(config)
                 if transferred_config not in seen:
                     seen.add(transferred_config)
                     pinned_configs.add(transferred_config)
                     result.append(flat)
-            except (ValueError, TypeError, KeyError, AssertionError) as e:
+            except (
+                exc.InvalidConfig,
+                ValueError,
+                TypeError,
+                KeyError,
+                AssertionError,
+            ) as e:
+                # As for a compiler or user seed: a config is legal with
+                # options this search has no coordinate for and may not be
+                # without them. Whoever handed the seed over reads here that
+                # this search never timed it (``LLMSeededSearch``).
                 self.log(f"Failed to transfer explicit seed config: {e}")
+                self.untimed_best_available_seeds.append(config)
 
         default_flat = generation.default_flat()
         default_config = generation.unflatten(default_flat)
@@ -3119,6 +3149,7 @@ class PopulationBasedSearch(BaseSearch):
         configs: Sequence[Config],
     ) -> None:
         self._best_available_seed_configs = list(configs)
+        self.untimed_best_available_seeds = []
 
     def benchmark_population(
         self,

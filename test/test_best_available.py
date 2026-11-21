@@ -1826,6 +1826,93 @@ class TestGenerateBestAvailablePopulation(unittest.TestCase):
         self.assertEqual(config_gen.unflatten(result[0]), normalized_seed)
         self.assertEqual(result[1], config_gen.default_flat())
 
+    def test_best_available_seed_that_does_not_transfer_is_skipped(self):
+        """A caller-provided seed whose transfer raises InvalidConfig is
+        logged and skipped, as a compiler or user seed is; the seed beside
+        it and the default stay."""
+        config_gen = self._make_config_gen()
+        rejected = Config(block_sizes=[16, 32], num_warps=4, num_stages=3)
+        seed = Config(block_sizes=[32, 64], num_warps=8, num_stages=2)
+        mock_search = self._make_mock_search(config_gen, cached_configs=[])
+        mock_search._best_available_seed_configs = [rejected, seed]
+        mock_search.untimed_best_available_seeds = []
+        # The seed flattens; it is the flat config's way back that raises.
+        rejected_flat = config_gen.flatten(rejected)
+        unflatten = config_gen.unflatten
+
+        def unflatten_or_reject(flat: list[object]) -> Config:
+            if flat == rejected_flat:
+                raise InvalidConfig("num_stages must be in [1, 2], got 3")
+            return unflatten(flat)
+
+        with patch.object(config_gen, "unflatten", side_effect=unflatten_or_reject):
+            result = PopulationBasedSearch._generate_best_available_population_flat(
+                mock_search
+            )
+
+        self.assertEqual(len(result), 2)
+        self.assertEqual(
+            config_gen.unflatten(result[0]),
+            config_gen.unflatten(config_gen.flatten(seed)),
+        )
+        self.assertEqual(result[1], config_gen.default_flat())
+        # The search says which seed it did not time: the one it started
+        # without, and not the one that transferred as it is.
+        self.assertEqual(len(mock_search.untimed_best_available_seeds), 1)
+        self.assertIs(mock_search.untimed_best_available_seeds[0], rejected)
+        mock_search.log.assert_any_call(
+            "Failed to transfer explicit seed config: "
+            "num_stages must be in [1, 2], got 3"
+        )
+
+    def test_best_available_seed_that_transfers_changed_is_recorded(self):
+        """A seed counts as timed only where the transferred config has every
+        option the seed names, with the same value by the identity configs
+        are told apart by: a bool is no int, the sign of a zero counts, and
+        an option named as None is not an option left out."""
+        config_gen = self._make_config_gen()
+        base: dict[str, object] = {
+            "block_sizes": [32, 64],
+            "num_warps": 8,
+            "num_stages": 2,
+        }
+        cases: list[tuple[dict[str, object], dict[str, object], bool]] = [
+            ({"flag": True}, {"flag": True}, False),
+            ({"flag": True}, {"flag": 1}, True),
+            ({"scale": -0.0}, {"scale": 0.0}, True),
+            ({"choice": None}, {}, True),
+        ]
+        seeds = [Config(**base, **named) for named, _, _ in cases]
+        transferred = [Config(**base, **back) for _, back, _ in cases]
+        mock_search = self._make_mock_search(config_gen, cached_configs=[])
+        mock_search._best_available_seed_configs = seeds
+        mock_search.untimed_best_available_seeds = []
+        flatten = config_gen.flatten
+        unflatten = config_gen.unflatten
+
+        def flatten_seed(config: Config) -> list[object]:
+            for index, seed in enumerate(seeds):
+                if config is seed:
+                    return [f"seed {index}"]
+            return flatten(config)
+
+        def unflatten_seed(flat: list[object]) -> Config:
+            if len(flat) == 1 and isinstance(flat[0], str):
+                return transferred[int(flat[0].removeprefix("seed "))]
+            return unflatten(flat)
+
+        with (
+            patch.object(config_gen, "flatten", side_effect=flatten_seed),
+            patch.object(config_gen, "unflatten", side_effect=unflatten_seed),
+        ):
+            PopulationBasedSearch._generate_best_available_population_flat(mock_search)
+
+        untimed = mock_search.untimed_best_available_seeds
+        self.assertEqual(
+            [any(config is seed for config in untimed) for seed in seeds],
+            [recorded for _, _, recorded in cases],
+        )
+
     def test_duplicate_configs_deduplicated(self):
         """Duplicate cached configs are discarded."""
         config_gen = self._make_config_gen()

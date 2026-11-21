@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from pathlib import Path
 import threading
@@ -1727,6 +1728,8 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                     num_generations=6,
                 )
                 self.seed_configs = None
+                # (the stage takes every seed)
+                self.untimed_best_available_seeds: list[Config] = []
                 lfbo_instances.append(self)
 
             def set_best_available_seed_configs(self, configs):
@@ -1928,6 +1931,8 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                     num_generations=5,
                 )
                 self.seed_configs = None
+                # (the stage takes every seed)
+                self.untimed_best_available_seeds: list[Config] = []
                 lfbo_instances.append(self)
 
             def set_best_available_seed_configs(self, configs):
@@ -1981,6 +1986,396 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
         self.assertEqual(search._autotune_metrics.num_isolated_rebenchmark_timeouts, 3)
         self.assertEqual(search._autotune_metrics.num_accuracy_failures, 1)
         self.assertEqual(search._autotune_metrics.num_generations, 7)
+
+    # Under Triton and CuTe alone, like the other test of the class that
+    # runs a whole search over stand-ins: with this test in the class, the
+    # TPU job (pallas-tpu) crashed in a native thread in 3 of 10 runs, while
+    # the class's next test that changes os.environ ran. No run without it
+    # did, and pallas-interpret does not reproduce it. The selection is the
+    # same code under every backend.
+    @onlyBackends(["triton", "cute"])
+    @pytest.mark.cpu_only
+    def test_a_seed_stage_two_does_not_time_is_timed_against_its_best(self):
+        """A stage 2 that cannot transfer the LLM stage's config as it is
+        starts without it, or from another config, and never times it. The
+        hybrid then times the two stages' configs itself, in one batch on
+        its own benchmark provider, returns the faster with its reading
+        there and says that the seed was not used. A seed stage 2 timed is
+        stage 2's to judge, as before. The ranks of a process group select
+        alike, and a config that comes back on its stage's reading keeps
+        that stage's measurement of it over several shapes."""
+        from helion.autotuner import LLMSeededLFBOTreeSearch
+        from helion.autotuner.benchmark_provider import BenchmarkResult
+        from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+        from helion.runtime.config import Config
+
+        llm_config = Config(num_warps=4)
+        stage_config = Config(num_warps=8)
+
+        # (stand-in stages and a stand-in provider: the test needs no device)
+        args = (torch.empty(8),)
+        kernel = SimpleNamespace(
+            settings=Settings(),
+            config_spec=SimpleNamespace(
+                compiler_seed_timeout_retry_repetitions=None,
+                backend=SimpleNamespace(
+                    supports_precompile=lambda: True,
+                    autotune_config_is_viable=lambda spec, config: True,
+                ),
+                normalize=lambda config: None,
+            ),
+            env=SimpleNamespace(device=args[0].device, process_group_name=None),
+        )
+        # What the last run's stages and batch left as measurements over
+        # several shapes.
+        measurements: dict[str, tuple] = {}
+
+        def run(
+            llm_perf: float,
+            stage_perf: float,
+            *,
+            timed: bool,
+            traced: bool = False,
+            found: bool = True,
+            batch: tuple[tuple, tuple] | None = None,
+            peer: tuple[bool, bool] | None = None,
+            shapes: bool = False,
+        ) -> tuple[Config, float, object]:
+            """The hybrid's config, reading and ``used_llm_seed`` for stages
+            that read ``llm_perf`` and ``stage_perf``, a stage 2 that
+            ``timed`` the seed and ``found`` a config, and a ``batch`` of
+            the hybrid's own provider: the reading and status of the LLM
+            stage's config and of stage 2's, and behind them the statuses
+            of its shapes where the test gives them (no batch expected
+            without one). ``peer``: another rank of the process group, by
+            whether its batch rejected the LLM stage's config and stage 2's.
+            ``shapes``: a multi-shape search, whose stages and provider
+            write what they measure into the measurements they share."""
+            batches = []
+            scripted = [] if batch is None else [list(batch)]
+            search_args = (
+                _MultiShapeAutotuneArgs(
+                    cases=((kernel, args),),  # type: ignore[arg-type]
+                    aggregation="max",
+                    relative_to=None,
+                    cache_tag=None,
+                    workload_key=("stand-in",),
+                )
+                if shapes
+                else args
+            )
+
+            def measured(
+                config: Config, perf: float, status: str, *by_shape: str
+            ) -> None:
+                """As a multi-shape provider records a config it has run."""
+                if shapes:
+                    statuses = by_shape or (status,)
+                    search_args.measurements[repr(config)] = (  # type: ignore[union-attr]
+                        (perf,) * len(statuses),
+                        perf,
+                        statuses,
+                    )
+
+            class FakeBenchmarkProvider(MultiShapeBenchmarkProvider):
+                def __init__(self, **kwargs) -> None:
+                    self.kwargs = kwargs
+                    self.args = kwargs["args"]
+                    self.config_spec = kwargs["config_spec"]
+
+                def set_compiler_seed_configs(self, configs) -> None:
+                    pass
+
+                def set_config_roles(self, roles) -> None:
+                    pass
+
+                def unmeasured_config_values(self) -> list:
+                    return []
+
+                def set_budget_exceeded_fn(self, fn) -> None:
+                    pass
+
+                def benchmark(self, configs, *, desc, raise_if_no_viable_config):
+                    assert len(batches) < len(scripted), "one batch too many"
+                    assert not raise_if_no_viable_config
+                    results = scripted[len(batches)]
+                    batches.append(list(configs))
+                    for config, (perf, status, *by_shape) in zip(
+                        configs, results, strict=True
+                    ):
+                        # (a config the budget skips is returned ahead of
+                        # any measurement)
+                        if status != "skipped":
+                            measured(config, perf, status, *by_shape)
+                    return [
+                        BenchmarkResult(
+                            config=config,
+                            fn=lambda *args: None,
+                            perf=perf,
+                            status=status,  # type: ignore[arg-type]
+                            compile_time=None,
+                            per_shape_statuses=tuple(by_shape),
+                        )
+                        for config, (perf, status, *by_shape) in zip(
+                            configs, results, strict=True
+                        )
+                    ]
+
+            class FakeLLMSearch:
+                _selected_config_measured_as: Config | None = None
+
+                def __init__(self, kernel, args, **kwargs) -> None:
+                    self.best_perf_so_far = llm_perf
+                    self._autotune_metrics = AutotuneMetrics(num_configs_tested=2)
+
+                def autotune(self, *, skip_cache=False):
+                    measured(llm_config, llm_perf, "ok")
+                    return llm_config
+
+            class FakeStage(PopulationBasedSearch):
+                _selected_config_measured_as: Config | None = None
+
+                def __init__(self, kernel, args, **kwargs) -> None:
+                    self.best_perf_so_far = stage_perf
+                    self._autotune_metrics = AutotuneMetrics(num_configs_tested=3)
+                    self.traces_candidates = traced
+                    self.untimed_best_available_seeds = []
+
+                def autotune(self, *, skip_cache=False):
+                    # (as the stage's initial population leaves it)
+                    if not timed:
+                        self.untimed_best_available_seeds = list(
+                            self._best_available_seed_configs
+                        )
+                    if not found:
+                        raise helion.exc.NoConfigFound
+                    measured(stage_config, stage_perf, "ok")
+                    return stage_config
+
+            def gather(view, process_group_name=None):
+                assert process_group_name is kernel.env.process_group_name
+                return [view] if peer is None else [view, peer]
+
+            with (
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo.LLMGuidedSearch", FakeLLMSearch
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo._resolve_second_stage_algorithm",
+                    return_value=FakeStage,
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo._supports_best_available_handoff",
+                    return_value=True,
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo.all_gather_object",
+                    side_effect=gather,
+                ),
+                # (the provider a search makes for several shapes)
+                patch(
+                    "helion.autotuner.base_search.MultiShapeBenchmarkProvider",
+                    FakeBenchmarkProvider,
+                ),
+            ):
+                search = LLMSeededLFBOTreeSearch(
+                    kernel,
+                    search_args,  # type: ignore[arg-type]
+                    llm_max_rounds=1,
+                )
+                search._benchmark_provider_cls = FakeBenchmarkProvider
+                search._prepare()
+                best = search._autotune()
+            # One batch of the two configs, the LLM stage's first, where
+            # the test scripts one.
+            assert batches == [[llm_config, stage_config]][: len(scripted)]
+            assert search.hybrid_stage_breakdown is not None
+            measurements.clear()
+            if shapes:
+                # What the search's caller asks of the config a multi-shape
+                # search returns, ahead of everything else it does with it
+                # (``BaseSearch._autotune_and_log``).
+                assert isinstance(search.benchmark_provider, FakeBenchmarkProvider)
+                assert search.benchmark_provider.has_valid_measurement(best)
+                measurements.update(search_args.measurements)  # type: ignore[union-attr]
+            return (
+                best,
+                search.best_perf_so_far,
+                search.hybrid_stage_breakdown["used_llm_seed"],
+            )
+
+        inf = math.inf
+        ok = "ok"
+        # Not timed: the faster config of the hybrid's own batch, with its
+        # reading there. The stages' readings do not decide: stage 2 read
+        # 0.5 from the trace, without the launch latency that both configs
+        # carry in the batch, and its config is the slower one.
+        self.assertEqual(
+            run(0.7, 0.5, timed=False, traced=True, batch=((0.7, ok), (0.9, ok))),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((0.9, ok), (0.6, ok))),
+            (stage_config, 0.6, False),
+        )
+        # A config the batch does not read loses to one it reads ...
+        self.assertEqual(
+            run(0.9, 0.5, timed=False, batch=((0.7, ok), (inf, "timeout"))),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((inf, "error"), (0.6, ok))),
+            (stage_config, 0.6, False),
+        )
+        # ... and where it reads neither, stage 2's config stays with stage
+        # 2's reading, whether the batch never tried them or neither
+        # finished ...
+        for status in ("skipped", "timeout"):
+            self.assertEqual(
+                run(0.3, 0.5, timed=False, batch=((inf, status), (inf, status))),
+                (stage_config, 0.5, False),
+            )
+        # ... and so where it rejected the LLM stage's config alone ...
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((inf, "error"), (inf, "timeout"))),
+            (stage_config, 0.5, False),
+        )
+        # ... unless the batch rejected stage 2's config: for what it
+        # computes or generates, or with the "error" that a failed accuracy
+        # check is where the provider does not deduplicate sources
+        # (test_accuracy_status_remains_error_when_source_dedup_is_disabled)
+        # or joins shapes. Not the LLM stage's as well: that one comes back,
+        # with the LLM stage's reading.
+        rejections = ("accuracy_error", "source_rejected", "error")
+        for rejection in rejections:
+            self.assertEqual(
+                run(
+                    0.9,
+                    0.5,
+                    timed=False,
+                    batch=((inf, "timeout"), (inf, rejection)),
+                ),
+                (llm_config, 0.9, False),
+            )
+        # Both: the search has found no config, and times nothing more.
+        for both in (
+            ((inf, "source_rejected"), (inf, "accuracy_error")),
+            ((inf, "error"), (inf, "error")),
+            ((inf, "accuracy_error"), (inf, "error")),
+        ):
+            with self.assertRaises(helion.exc.NoConfigFound):
+                run(0.3, 0.5, timed=False, batch=both)
+        # Two ranks of a process group select alike. A config whose code
+        # one rank could not generate is an "error" on that rank and a
+        # "peer_compilation_fail" on the other: rejected on both ...
+        failed = "peer_compilation_fail"
+        for both, peer in (
+            (((inf, "error"), (inf, "error")), (False, False)),
+            (((inf, failed), (inf, failed)), (True, True)),
+        ):
+            with self.assertRaises(helion.exc.NoConfigFound):
+                run(0.3, 0.5, timed=False, batch=both, peer=peer)
+        # ... stage 2's alone ...
+        for neither, peer in (
+            (((inf, failed), (inf, "error")), (False, False)),
+            (((inf, failed), (inf, failed)), (False, True)),
+        ):
+            self.assertEqual(
+                run(0.9, 0.5, timed=False, batch=neither, peer=peer),
+                (llm_config, 0.9, False),
+            )
+        # ... and a compile that timed out on one rank is a rejection on
+        # neither.
+        for neither in (
+            ((inf, "timeout"), (inf, "timeout")),
+            ((inf, failed), (inf, failed)),
+        ):
+            self.assertEqual(
+                run(0.3, 0.5, timed=False, batch=neither, peer=(False, False)),
+                (stage_config, 0.5, False),
+            )
+        # Several shapes: the batch writes what it reads, and what it does
+        # not, over the stages' measurements. A config that comes back on
+        # its stage's reading has that stage's measurement again, which the
+        # search's caller asks for ...
+        timeouts = ((inf, "timeout"), (inf, "timeout"))
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=timeouts, shapes=True),
+            (stage_config, 0.5, False),
+        )
+        self.assertEqual(measurements[repr(stage_config)], ((0.5,), 0.5, (ok,)))
+        self.assertEqual(
+            run(
+                0.9,
+                0.5,
+                timed=False,
+                batch=((inf, "timeout"), (inf, "error")),
+                shapes=True,
+            ),
+            (llm_config, 0.9, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        # ... the other config's stays the batch's, and a config that comes
+        # back on the batch's reading has the batch's.
+        self.assertEqual(measurements[repr(stage_config)], ((inf,), inf, ("error",)))
+        self.assertEqual(
+            run(
+                0.7,
+                0.5,
+                timed=False,
+                traced=True,
+                batch=((0.7, ok), (0.9, ok)),
+                shapes=True,
+            ),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.7,), 0.7, (ok,)))
+        # Over two shapes the provider says "timeout" for a config that
+        # timed out on one, whatever the other found. A config that a shape
+        # rejected is rejected: stage 2's alone, and the LLM stage's comes
+        # back with its stage's measurement ...
+        timed_out = (inf, "timeout", "timeout", "timeout")
+        self.assertEqual(
+            run(
+                0.9,
+                0.5,
+                timed=False,
+                batch=(timed_out, (inf, "timeout", "accuracy_error", "timeout")),
+                shapes=True,
+            ),
+            (llm_config, 0.9, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        # ... or both, and the search has found no config.
+        with self.assertRaises(helion.exc.NoConfigFound):
+            run(
+                0.3,
+                0.5,
+                timed=False,
+                batch=(
+                    (inf, "timeout", "timeout", "error"),
+                    (inf, "timeout", "accuracy_error", "timeout"),
+                ),
+                shapes=True,
+            )
+        # Not timed, and stage 2 found no config, whatever reading it was
+        # left with: the LLM stage's, with that stage's reading.
+        self.assertEqual(
+            run(0.9, inf, timed=False, found=False), (llm_config, 0.9, False)
+        )
+        self.assertEqual(
+            run(0.9, 0.5, timed=False, found=False), (llm_config, 0.9, False)
+        )
+        # Timed: stage 2 selects, on its own readings, and the hybrid times
+        # nothing.
+        self.assertEqual(run(0.3, 0.5, timed=True), (stage_config, 0.3, True))
+        self.assertEqual(
+            run(0.3, 0.5, timed=True, traced=True), (stage_config, 0.5, True)
+        )
+        # ... and a stage 2 that timed the seed and found no config ends the
+        # search, as before.
+        with self.assertRaises(helion.exc.NoConfigFound):
+            run(0.9, inf, timed=True, found=False)
 
     def test_zero_llm_rounds_falls_back_to_lfbo_strategy(self):
         """Disabling LLM rounds skips stage 1 and leaves the second-stage strategy unchanged."""
