@@ -18,6 +18,7 @@ from cutlass.base_dsl.compiler import DumpDir
 import cutlass.cute as cute
 from cutlass.cute.runtime import make_ptr
 import pytest
+import torch
 
 import helion
 from helion import exc
@@ -45,6 +46,7 @@ from helion._compiler.cute.paged_attention_partition import (
 from helion._compiler.cute.paged_attention_partition import partition_q_stages
 from helion._compiler.cute.paged_attention_partition import partition_skew_choices
 from helion._compiler.cute.paged_attention_partition import partition_slot_bits
+from helion._compiler.cute.paged_attention_partition import window_page_bound
 from helion._compiler.cute.paged_attention_partition_bounds import (
     partition_record_bytes,
 )
@@ -64,6 +66,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_paged_bounded import bounded_partial_fixture
+from helion._testing.cute_paged_partition import PAGES
 from helion._testing.cute_paged_partition import SHORT_WINDOW
 from helion._testing.cute_paged_partition import partition_attention_args
 from helion._testing.cute_paged_partition import partition_attention_kernel
@@ -82,6 +85,9 @@ from helion._testing.cute_paged_partition_plan import slot_ranges
 from helion._testing.cute_paged_partition_plan import split_units
 from helion._testing.cute_paged_partition_plan import unit_headers
 from helion._testing.cute_paged_stream import seeds_ahead_of_the_reversed_order
+from helion._testing.cute_template_source import paired_body_call
+from helion._testing.cute_template_source import source_calls
+from helion._testing.cute_template_source import tree_function
 from helion.runtime.cute import graph_lease
 from helion.runtime.cute import launch_caches
 from helion.runtime.cute import launcher
@@ -172,29 +178,10 @@ def test_a_shape_is_bound_once_however_it_is_spelled():
     assert _bind.cache_info().misses == binds
 
 
-def _function(tree: ast.Module, prefix: str) -> ast.FunctionDef:
-    (found,) = [
-        node
-        for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name.startswith(prefix)
-    ]
-    return found
-
-
-def _body_call(kernel: ast.FunctionDef) -> ast.Call:
-    (call,) = [
-        node
-        for node in ast.walk(kernel)
-        if isinstance(node, ast.Call)
-        and ast.unparse(node.func).endswith("paged_attention_paired_body")
-    ]
-    return call
-
-
 def test_whole_renders_a_unit_helper_and_one_cta_per_sm():
     source = _render(partition_config("whole", cute_mma_dag_v_lag=2), reserved_sms=140)
     tree = ast.parse(source)
-    scanned = _function(tree, "_helion_pa_unit_bounds_scanned")
+    scanned = tree_function(tree, "_helion_pa_unit_bounds_scanned")
     (helper,) = [
         node
         for node in tree.body
@@ -202,7 +189,7 @@ def test_whole_renders_a_unit_helper_and_one_cta_per_sm():
         and node.name.startswith("_helion_pa_unit_bounds")
         and node is not scanned
     ]
-    kernel = _function(tree, "_helion_paged_online_attention")
+    kernel = tree_function(tree, "_helion_paged_online_attention")
     # The prelude is straight-line code of the unit: the tracer runs it as
     # plain Python at every call, and nothing in it names this CTA.
     *assignments, returned = helper.body
@@ -244,7 +231,7 @@ def test_whole_renders_a_unit_helper_and_one_cta_per_sm():
         else:
             assert ast.unparse(kept) == ast.unparse(loaded)
     assert "ldg_" not in ast.unparse(scanned)
-    call = _body_call(kernel)
+    call = paired_body_call(kernel)
     assert [ast.unparse(argument) for argument in call.args[4:8]] == [
         "cutlass.Int32(0)",
         "cutlass.Int64(0)",
@@ -810,7 +797,7 @@ def test_whole_is_one_wave_for_the_dependent_release():
             partition_config("whole", cute_pdl=True, cute_pdl_release=release),
             units=160,
         )
-        kernel = _function(ast.parse(source), "_helion_paged_online_attention")
+        kernel = tree_function(ast.parse(source), "_helion_paged_online_attention")
         assert [ast.unparse(node) for node in kernel.body[:2]] == [
             "cute.arch.griddepcontrol_wait()",
             "cute.arch.griddepcontrol_launch_dependents()",
@@ -827,13 +814,13 @@ def test_whole_is_one_wave_for_the_dependent_release():
             ),
             units=160,
         )
-        kernel = _function(ast.parse(source), "_helion_paged_online_attention")
+        kernel = tree_function(ast.parse(source), "_helion_paged_online_attention")
         assert ast.unparse(kernel.body[0]) == (
             "if capture_pdl_wait_mode == 0:\n    cute.arch.griddepcontrol_wait()"
         )
         keywords = {
             keyword.arg: ast.unparse(keyword.value)
-            for keyword in _body_call(kernel).keywords
+            for keyword in paired_body_call(kernel).keywords
         }
         assert keywords["capture_pdl_wait_mode"] == "capture_pdl_wait_mode"
         tail = release == "loader_tail"
@@ -861,13 +848,13 @@ def test_default_policies_follow_the_persistent_grid():
         for partition in (None, "whole")
     }
     for partition, source in sources.items():
-        kernel = _function(ast.parse(source), "_helion_paged_online_attention")
+        kernel = tree_function(ast.parse(source), "_helion_paged_online_attention")
         assert ast.unparse(kernel.body[0]) == (
             "if capture_pdl_wait_mode == 0:\n    cute.arch.griddepcontrol_wait()"
         )
         keywords = {
             keyword.arg: ast.unparse(keyword.value)
-            for keyword in _body_call(kernel).keywords
+            for keyword in paired_body_call(kernel).keywords
         }
         assert keywords["early_tmem_retirement"] == "True"
         assert keywords["key_clip"] == "'leading'"
@@ -902,18 +889,10 @@ def test_units_stream_with_their_own_steps_and_the_cta_total():
     lagged V tile keeps its own page, key offset and first head.
     """
     tree = ast.parse(TEMPLATE.read_text())
-
-    def calls(node: ast.AST, name: str) -> list[ast.Call]:
-        return [
-            call
-            for call in ast.walk(node)
-            if isinstance(call, ast.Call) and ast.unparse(call.func) == name
-        ]
-
-    pages = _function(tree, "_load_pages")
+    pages = tree_function(tree, "_load_pages")
     parameters = [argument.arg for argument in pages.args.args]
-    walk = _function(tree, "_load_units")
-    (stream,) = calls(walk, "_load_pages")
+    walk = tree_function(tree, "_load_units")
+    (stream,) = source_calls(walk, "_load_pages")
     passed = dict(
         zip(parameters, (ast.unparse(value) for value in stream.args), strict=False)
     )
@@ -942,7 +921,7 @@ def test_units_stream_with_their_own_steps_and_the_cta_total():
     (taken,) = [
         node
         for node in ast.walk(walk)
-        if isinstance(node, ast.Assign) and calls(node, "_unit_range")
+        if isinstance(node, ast.Assign) and source_calls(node, "_unit_range")
     ]
     assert ast.unparse(taken) == (
         "item, first_page, last_page, length, unit_pages, step0, count = "
@@ -954,7 +933,7 @@ def test_units_stream_with_their_own_steps_and_the_cta_total():
         "header = header + cutlass.Int32(unit_pages) + 1"
     ]
     assert taken.lineno < advance.lineno < stream.lineno
-    ranged = _function(tree, "_unit_range")
+    ranged = tree_function(tree, "_unit_range")
     (first_step,) = [
         node
         for node in ranged.body
@@ -986,50 +965,56 @@ def test_units_stream_with_their_own_steps_and_the_cta_total():
     )
     assert all(passed[name] == name for name in lag)
     assert ast.unparse(pages.body[-1]) == f"return ({', '.join(lag)})"
-    (drain,) = calls(walk, "_drain_values")
+    (drain,) = source_calls(walk, "_drain_values")
     drained = [ast.unparse(value) for value in drain.args]
     assert drained[8:15] == ["streamed", *lag]
     # Coordinates and the key offset use the unit's step; slots the stream's.
     # Both V-lag forms take them from the loader's one step helper.
-    stepped = calls(pages, "_loader_step")
+    stepped = source_calls(pages, "_loader_step")
     assert len(stepped) == 2
     assert all(
         [ast.unparse(value) for value in call.args[3:7]]
         == ["first_page", "last_page", "step0", "step"]
         for call in stepped
     )
-    assert not calls(pages, "attention_page_coordinates")
-    assert not calls(pages, "logical_attention_key_shift")
-    step_helper = _function(tree, "_loader_step")
-    (coordinates,) = calls(step_helper, "attention_page_coordinates")
+    assert not source_calls(pages, "attention_page_coordinates")
+    assert not source_calls(pages, "logical_attention_key_shift")
+    step_helper = tree_function(tree, "_loader_step")
+    (coordinates,) = source_calls(step_helper, "attention_page_coordinates")
     assert ast.unparse(coordinates.args[2]) == "step0 + step"
-    # The compute groups map the same step of the unit, not the part's own.
-    (coordinates,) = calls(
-        _function(tree, "_compute_pages"), "attention_page_coordinates"
+    # The compute groups map the same step of the unit, not the part's own:
+    # in Int32 where the bind bounds its table's keys, and in Int64.
+    narrow, wide = sorted(
+        source_calls(
+            tree_function(tree, "_compute_pages"), "attention_page_coordinates"
+        ),
+        key=lambda call: call.lineno,
     )
-    assert ast.unparse(coordinates.args[2]) == "step0 + step"
-    (shift,) = calls(step_helper, "logical_attention_key_shift")
+    assert ast.unparse(narrow.args[2]) == "cutlass.Int32(step0) + cutlass.Int32(step)"
+    assert ast.unparse(wide.args[2]) == "step0 + step"
+    (shift,) = source_calls(step_helper, "logical_attention_key_shift")
     assert [ast.unparse(value) for value in shift.args[:3]] == [
         "logical_key_base",
         "128",
         "length",
     ]
     slots = {
-        ast.unparse(call.args[6]) for call in calls(pages, "_enqueue_operand_tile")
+        ast.unparse(call.args[6])
+        for call in source_calls(pages, "_enqueue_operand_tile")
     }
     assert slots == {"g0 + step", "g0 + step - distance"}
     # Per V-lag form, one release at the stream's own step against the
     # CTA's total: the default lead's test of the bare difference, or every
     # other lead's of the clamped step
     # (test_cute_paged_attention_release_lead.py).
-    releases = calls(pages, "_release_at_tail")
+    releases = source_calls(pages, "_release_at_tail")
     assert [[ast.unparse(value) for value in call.args] for call in releases] == [
         ["g0 + step", "total", "release_step"]
     ] * 2
     # The one-unit body passes the item itself as the stream, in source
     # order.
-    body = _function(tree, "paged_attention_paired_body")
-    (single,) = calls(body, "_load_pages")
+    body = tree_function(tree, "paged_attention_paired_body")
+    (single,) = source_calls(body, "_load_pages")
     one = dict(
         zip(parameters, (ast.unparse(value) for value in single.args), strict=False)
     )
@@ -1052,7 +1037,7 @@ def _shared_bytes(
     unit per CTA). ``scanned``: the prelude has the helper that takes a
     scanned length."""
     # What the body passes for its table and its optional parts.
-    body = _function(ast.parse(TEMPLATE.read_text()), "paged_attention_paired_body")
+    body = tree_function(ast.parse(TEMPLATE.read_text()), "paged_attention_paired_body")
     (allocation,) = [
         call
         for call in ast.walk(body)
@@ -1077,7 +1062,7 @@ def _shared_bytes(
         "units if partition != 'item' else 0",
         "partition == 'balanced'",
         "boundary_prefetch_form == 'wave_ahead'",
-        "value_ring",
+        "raw_v_ring",
         "bucketed",
     ]
     # The block's slots are counted there and laid out here: the body reads
@@ -1436,7 +1421,7 @@ def test_balanced_renders_a_workspace_the_capture_proof_counts_as_stored():
         window=SHORT_WINDOW,
     )
     tree = ast.parse(source)
-    kernel = _function(tree, "_helion_paged_online_attention")
+    kernel = tree_function(tree, "_helion_paged_online_attention")
     parameters = [argument.arg for argument in kernel.args.args]
     assert parameters[-7:] == [
         "pa_partition_ws",
@@ -1449,7 +1434,7 @@ def test_balanced_renders_a_workspace_the_capture_proof_counts_as_stored():
     ]
     keywords = {
         keyword.arg: ast.unparse(keyword.value)
-        for keyword in _body_call(kernel).keywords
+        for keyword in paired_body_call(kernel).keywords
     }
     assert keywords["partition"] == "'balanced'"
     assert keywords["partition_workspace"] == "pa_partition_ws"
@@ -2707,7 +2692,7 @@ def test_parts_touch_the_workspace_only_behind_the_dependency_wait():
     helpers = ast.parse(DEVICE_HELPERS.read_text())
     loads = {"_load_pair": "ldcg_v2_f32", "_load_quad": "ldcg_v4_f32"}
     for name, row in loads.items():
-        assert row in _call_names(_function(helpers, name))
+        assert row in _call_names(tree_function(helpers, name))
     accesses = {
         "ld_relaxed_gpu_u32",
         "atom_add_acq_rel_gpu_u32",
@@ -2760,7 +2745,7 @@ def test_parts_touch_the_workspace_only_behind_the_dependency_wait():
         "_compute_units": {"split_arrival", "store_part", "arrive_part", "merge_parts"},
         "paged_attention_paired_body": {"post_parts"},
     }
-    compute = _function(template, "_compute_units")
+    compute = tree_function(template, "_compute_units")
     (walk,) = [node for node in compute.body if isinstance(node, ast.While)]
     # A part's epilogue starts with the wait; the arrival's read, the
     # reduction that loads another part, the stores and the merge follow.
@@ -2792,7 +2777,7 @@ def test_parts_touch_the_workspace_only_behind_the_dependency_wait():
                 for node in ast.walk(walk)
             )
     # A whole unit's reduction loads no other part: the pair is a part's role.
-    reduce = _function(template, "_reduce_part")
+    reduce = tree_function(template, "_reduce_part")
     (pairing,) = [
         node
         for node in reduce.body
@@ -2807,7 +2792,7 @@ def test_parts_touch_the_workspace_only_behind_the_dependency_wait():
         if isinstance(node, ast.If) and "pair_partial" in _call_names(node)
     )
     # The spare warp's lane waits before its arrival.
-    post = _function(helpers, "post_parts")
+    post = tree_function(helpers, "post_parts")
     (posted,) = [
         node
         for node in ast.walk(post)
@@ -2859,7 +2844,7 @@ def test_a_group_posts_by_one_decision():
             and "[WALK_POSTED]" in ast.unparse(node.targets[0])
         ]
 
-    decide = _function(helpers, "split_arrival")
+    decide = tree_function(helpers, "split_arrival")
     (branch,) = [
         node
         for node in decide.body
@@ -2883,7 +2868,7 @@ def test_a_group_posts_by_one_decision():
     # barrier that publishes the record.
     assert notes(helpers) == ["walk[WALK_POSTED] = cutlass.Int32(1)"]
     assert notes(template) == ["walk[WALK_POSTED] = cutlass.Int32(0)"]
-    compute = _function(template, "_compute_units")
+    compute = tree_function(template, "_compute_units")
     (walk,) = [node for node in compute.body if isinstance(node, ast.While)]
     (record,) = [
         node
@@ -2952,7 +2937,7 @@ def test_the_lane_that_decides_a_parts_role_waits_for_no_other_cta():
     wait (for the launch's dependencies), arrives through the non-aligned
     form only."""
     helpers = ast.parse(DEVICE_HELPERS.read_text())
-    arrival = _function(helpers, "split_arrival")
+    arrival = tree_function(helpers, "split_arrival")
     assert _own_calls(arrival) == {
         "cute.arch.block_idx",
         "cutlass.Int32",
@@ -2969,7 +2954,7 @@ def test_the_lane_that_decides_a_parts_role_waits_for_no_other_cta():
     assert [keyword.arg for keyword in look.keywords] == ["arrive"]
     # The counter's helper: one access to read or to add, one to reset, a
     # fence, and no loop. Without ``arrive`` the access is the relaxed load.
-    count = _function(helpers, "_count_arrival")
+    count = tree_function(helpers, "_count_arrival")
     assert _own_calls(count) == {
         "cutlass.const_expr",
         "cutlass.Int32",
@@ -2992,12 +2977,12 @@ def test_the_lane_that_decides_a_parts_role_waits_for_no_other_cta():
     assert "atom_add_acq_rel_gpu_u32" in _call_names(ast.Module(adding, []))
     assert _call_names(ast.Module(looking, [])) == ["Int32", "ld_relaxed_gpu_u32"]
     # The owner walk and the boundary it evaluates are arithmetic.
-    owner = _function(helpers, "_slot_cta")
+    owner = tree_function(helpers, "_slot_cta")
     (walk,) = [
         node for node in ast.walk(owner) if isinstance(node, (ast.While, ast.For))
     ]
     assert ast.unparse(walk.test) == "boundary > slot"
-    boundary = _function(helpers, "_slot_boundary")
+    boundary = tree_function(helpers, "_slot_boundary")
     assert not any(
         isinstance(node, (ast.While, ast.For)) for node in ast.walk(boundary)
     )
@@ -3009,7 +2994,7 @@ def test_the_lane_that_decides_a_parts_role_waits_for_no_other_cta():
             "cutlass.Uint32",
             "cutlass.Int64",
         }
-    compute = _function(ast.parse(TEMPLATE.read_text()), "_compute_units")
+    compute = tree_function(ast.parse(TEMPLATE.read_text()), "_compute_units")
     (deciding,) = [
         node
         for node in ast.walk(compute)
@@ -3021,9 +3006,9 @@ def test_the_lane_that_decides_a_parts_role_waits_for_no_other_cta():
     # The group's barriers are ``cute.arch.barrier`` (``bar.sync``); the
     # spare warp's are the non-aligned primitives.
     assert "barrier" in _call_names(
-        _function(ast.parse(TEMPLATE.read_text()), "_reduce_part")
+        tree_function(ast.parse(TEMPLATE.read_text()), "_reduce_part")
     )
-    posting = _call_names(_function(helpers, "post_parts"))
+    posting = _call_names(tree_function(helpers, "post_parts"))
     assert "griddepcontrol_wait" in posting and "barrier" not in posting
     assert {"barrier_cta_sync", "barrier_cta_arrive"} <= set(posting)
 
@@ -3123,16 +3108,233 @@ def test_range_skew_is_a_knob_of_the_balanced_partition():
             narrow.config_spec.normalized_config(
                 partition_config("balanced", **{SKEW: 2})
             )
-    kernel = _function(
+    kernel = tree_function(
         ast.parse(_render(partition_config("balanced", **{SKEW: 8}), **WIDE_SHARES)),
         "_helion_paged_online_attention",
     )
     keywords = {
         keyword.arg: ast.unparse(keyword.value)
-        for keyword in _body_call(kernel).keywords
+        for keyword in paired_body_call(kernel).keywords
     }
     assert keywords["partition_skew"] == "8"
     assert "partition_skew" not in _render(partition_config("balanced"), **WIDE_SHARES)
+
+
+def test_a_static_window_bounds_the_skews_a_bind_offers():
+    """Under a static sliding window a unit walks the pages its window's
+    keys lie in, however long the page table: the skews are sized by the
+    smaller of the two, where the table's extent alone offered skews no
+    launch of the bind applies whole, each a kernel a search compiled and
+    timed that ran the schedule of a smaller one."""
+    # ``n`` consecutive keys start at worst on a page's last key: one or two
+    # positions (eight or sixteen rows in groups of eight) behind a window.
+    assert window_page_bound(0, 8, 8, 391) == 1
+    assert window_page_bound(0, 16, 8, 391) == 2
+    assert window_page_bound(127, 8, 8, 391) == 2
+    assert window_page_bound(127, 16, 8, 391) == 2
+    assert window_page_bound(128, 16, 8, 391) == 3
+    # The sliding-window shapes: 2047 keys behind the four or five positions
+    # of 32 or 40 rows.
+    assert window_page_bound(2047, 32, 8, 391) == 18
+    assert window_page_bound(2047, 40, 8, 391) == 18
+    every = (0, 1, 2, 4, 8, 16)
+    # 320 requests on 148 SMs share 847 slots of a 391-page table and 41
+    # of the window's 18 pages; 200 requests share 25, 128 on 128 CTAs 19.
+    assert partition_skew_choices(every, 320, 391, 148) == every
+    assert partition_skew_choices(every, 320, 391, 148, 18) == (0, 1)
+    assert partition_skew_choices(every, 320, 211, 148, 18) == (0, 1)
+    assert partition_skew_choices(every, 200, 391, 148, 18) == (0,)
+    assert partition_skew_choices(every, 128, 211, 148, 18) == (0,)
+    # A window that holds more pages than the table bounds nothing, and
+    # without one the table's extent decides as before.
+    assert partition_skew_choices(every, 320, 17, 148, 18) == (
+        partition_skew_choices(every, 320, 17, 148)
+    )
+    assert partition_skew_choices(every, 320, 391, 148, None) == every
+    # The module's wide bind: 160 units of at most 17 pages on 11 SMs. Its
+    # default window holds the whole table; one of 255 keys lies in four
+    # pages (with the fixture's five query positions), without a window
+    # the table's extent decides.
+    wide = _bound(**WIDE_SHARES)
+    short = _bound(window=255, **WIDE_SHARES)
+    unwindowed = _bound(window=-1, **WIDE_SHARES)
+    choices = {}
+    for name, bound in (("wide", wide), ("short", short), ("none", unwindowed)):
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert facts is not None and facts.attention is not None
+        assert facts.attention.windowed is (name != "none")
+        choices[name] = facts.attention.partition_skew_choices
+    assert choices == {"wide": WIDE_SKEWS, "short": (0, 1, 2), "none": WIDE_SKEWS}
+    assert window_page_bound(255, 40, 8, PAGES) == 4
+    assert partition_skew_choices(every, 160, PAGES, 11, 4) == (0, 1, 2)
+    sms = WIDE_SHARES["sms"]
+    with (
+        cpu_render_target(fake_device_sm_count=sms, num_sm=sms),
+        short.env,
+        short.host_function,
+    ):
+        kept = short.config_spec.normalized_config(
+            partition_config("balanced", **{SKEW: 2})
+        )
+        assert (kept.config[KEY], kept.config[SKEW]) == ("balanced", 2)
+        # A skew the table's extent offered is no config of the bind any
+        # more: refused by name, and repaired to the equal partition.
+        removed = partition_config("balanced", **{SKEW: 8})
+        reason = f"{SKEW} must be one of (0, 1, 2) for {KEY}='balanced'"
+        with pytest.raises(exc.InvalidConfig, match=re.escape(reason)):
+            short.config_spec.normalized_config(removed)
+        short.config_spec.normalize(removed, _fix_invalid=True)
+        assert SKEW not in removed.config
+        assert removed.config.get(KEY) == "balanced"
+    # No seed names a skew the bind does not offer.
+    for seed in _seeds(short):
+        assert seed.config.get(SKEW, 0) in (0, 1, 2)
+    # A search over a cycle of input banks samples the skew: from the
+    # bind's choices.
+    cycled = _bound(window=255, input_banks=2, **WIDE_SHARES)
+    assert cycled.config_spec.cute_mma_dag_partition_skew_searched
+    assert tuple(cycled.config_spec.cute_mma_dag_partition_skew.choices) == (0, 1, 2)
+    assert (
+        tuple(
+            _bound(
+                input_banks=2, **WIDE_SHARES
+            ).config_spec.cute_mma_dag_partition_skew.choices
+        )
+        == WIDE_SKEWS
+    )
+
+
+def test_the_window_bound_counts_positions_from_the_query_rows():
+    """The constant a source subtracts from a request's length places the
+    unit's first query row; it is no count of positions, and the matcher
+    accepts any non-negative one. The bound takes the positions from the
+    rows and their group, so a bind whose offset is zero binds, and offers
+    what its rows and window give."""
+    # Eight rows in one group stand at one position, wherever it lies: 128
+    # units of a 255-key window have one CTA each and no skew, which is what
+    # the page table's extent alone gave them.
+    for offset in (0, 1):
+        args = list(partition_attention_args(units=128, rows=8, window=255))
+        assert args[7:10] == [1, 8, 255]
+        args[7] = offset
+        with cpu_render_target(fake_device_sm_count=148, num_sm=148):
+            bound = cpu_bind(partition_attention_kernel(), args, num_sm=148)
+        facts = bound.config_spec.cute_mma_dag_facts
+        assert facts is not None and facts.attention is not None
+        assert facts.attention.windowed
+        assert "balanced" in facts.attention.partition_choices
+        assert facts.attention.partition_skew_choices == (0,)
+    every = (0, 1, 2, 4, 8, 16)
+    assert partition_skew_choices(every, 128, PAGES, 148) == (0,)
+    # The module's wide bind has forty rows, five positions, behind either
+    # offset: its 255-key window lies in four pages.
+    sms = WIDE_SHARES["sms"]
+    args = list(partition_attention_args(units=WIDE_SHARES["units"], window=255))
+    assert args[7:9] == [5, 8]
+    args[7] = 0
+    with cpu_render_target(fake_device_sm_count=sms, num_sm=sms):
+        shifted = cpu_bind(partition_attention_kernel(), args, num_sm=sms)
+    facts = shifted.config_spec.cute_mma_dag_facts
+    assert facts is not None and facts.attention is not None
+    assert facts.attention.partition_skew_choices == (0, 1, 2)
+    # No window, no bound; nor where the table's key coordinates do not fit
+    # an Int32, in which two of its pages could hold the same ones.
+    assert window_page_bound(None, 40, 8, PAGES) is None
+    assert window_page_bound(255, 40, 8, 2**24) == 4
+    assert window_page_bound(255, 40, 8, 2**24 + 1) is None
+    assert window_page_bound(255, 40, 8, 2**25, 64) == 6
+    assert window_page_bound(255, 40, 8, 2**25 + 1, 64) is None
+    assert partition_skew_choices(every, 320, 391, 148, None) == every
+
+
+def _pages_rows_see(
+    window: int,
+    rows: int,
+    group: int,
+    offset: int,
+    lengths: list[int],
+    table: int,
+    width: int,
+    dtype: torch.dtype,
+) -> list[int]:
+    """Pages of a ``table``-page table that hold a key some row sees, per
+    request length, by the source's own arithmetic: the length less the
+    offset wraps in Int32, the grouped row and the window are applied in
+    the coordinate dtype, and every key of every page is tested against
+    every row."""
+    base = (torch.tensor(lengths, dtype=torch.int32) - offset).to(dtype)
+    position = base[:, None] + (torch.arange(rows) // group).to(dtype)[None, :]
+    key = torch.arange(table * width).to(dtype)
+    visible = (key[None, None, :] <= position[:, :, None]) & (
+        key[None, None, :] >= position[:, :, None] - window
+    )
+    seen = visible.any(dim=1).view(len(lengths), table, width).any(dim=2)
+    return seen.sum(dim=1).tolist()
+
+
+# Brute force over what the bound reads and what it must not depend on: the
+# window (page edges, the eval's, and one whose page count more than five
+# positions raise), the rows and their group (one to forty positions, whole
+# and ragged groups), the first row's offset below the length (zero, the
+# positions, and unrelated ones), the request's length (every alignment of
+# the window's first key in a page, short requests, Int32 wrap), the key
+# width and the coordinate dtype.
+@pytest.mark.parametrize(
+    "width,dtype", [(128, torch.int32), (128, torch.int64), (64, torch.int32)]
+)
+def test_no_row_sees_more_pages_than_the_window_bound(width, dtype):
+    table = 24
+    geometries = [
+        # rows, group, offset
+        (8, 8, 1),
+        (8, 8, 0),
+        (32, 8, 4),
+        (40, 8, 5),
+        (40, 8, 0),
+        (40, 8, 1),
+        (5, 1, 5),
+        (7, 2, 9),
+        (33, 8, 40),
+        # More than five positions: forty, and ten.
+        (40, 1, 3),
+        (40, 4, 0),
+    ]
+    # 120: ten and forty positions touch a page more than five do, at
+    # either key width.
+    windows = [0, 1, 120, 126, 127, 128, 129, 255, 300, 1023, 2047]
+    reached = 0
+    for window in windows:
+        for rows, group, offset in geometries:
+            bound = window_page_bound(window, rows, group, table, width)
+            assert bound is not None
+            positions = len({row // group for row in range(rows)})
+            lengths = [
+                # The window's first key at every place of a page.
+                page * width + first + window + offset
+                for page in (0, 2)
+                for first in (0, 1, width // 2, width - 2, width - 1)
+            ]
+            # Requests shorter than the window, than the offset, and those
+            # whose length arithmetic wraps.
+            lengths += [0, 1, offset, window // 2 + offset, table * width]
+            lengths += [2**31 - 1, 2**31 - 3, -(2**31), -(2**31) + offset]
+            seen = _pages_rows_see(
+                window, rows, group, offset, lengths, table, width, dtype
+            )
+            assert max(seen) <= bound, (window, rows, group, offset, seen, bound)
+            # The run of keys the rows see is the window and the positions.
+            span = window + positions
+            assert bound == (span - 1 + width - 1) // width + 1
+            if bound + 3 <= table:
+                # Reached where the window starts on a page's last key.
+                assert max(seen) == bound, (window, rows, group, offset)
+                reached += 1
+    assert reached > len(windows) * len(geometries) // 2
+    # The formula with the offset in the place of the positions, which is
+    # what a count read off the offset gives, is below what rows see.
+    (seen,) = _pages_rows_see(125, 40, 8, 1, [127 + 125 + 1], table, width, dtype)
+    assert seen == window_page_bound(125, 40, 8, table, width)
+    assert seen > (125 + 1 + width - 2) // width + 1
 
 
 def test_a_persistent_bind_is_specialized_on_the_sm_count():

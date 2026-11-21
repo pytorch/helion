@@ -54,3 +54,10 @@ def source_calls(node: ast.AST, name: str) -> list[ast.Call]:
             if name in (callee, callee.rpartition(".")[2]):
                 calls.append(call)
     return calls
+
+
+def paired_body_call(kernel: ast.AST) -> ast.Call:
+    """The one call of the paired body in the syntax tree ``kernel``: a
+    rendered kernel's source or its function."""
+    (call,) = source_calls(kernel, "paged_attention_paired_body")
+    return call

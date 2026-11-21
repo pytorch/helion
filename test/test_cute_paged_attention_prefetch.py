@@ -50,6 +50,7 @@ from helion._testing.cute_paged_partition import partition_attention_kernel
 from helion._testing.cute_paged_partition import partition_config
 from helion._testing.cute_paged_positive_zero import positive_zero_attention_fixture
 from helion._testing.cute_paged_stream import seeds_ahead_of_the_reversed_order
+from helion._testing.cute_template_source import paired_body_call
 from helion._testing.cute_template_source import source_calls
 from helion._testing.cute_template_source import tree_function
 from helion.runtime.cute.capture_pdl import WAIT_MODE_HEAD_START_SHIFT
@@ -135,11 +136,6 @@ _function = tree_function
 _calls = source_calls
 
 
-def _body_call(kernel: ast.FunctionDef) -> ast.Call:
-    (call,) = _calls(kernel, "paged_attention_paired_body")
-    return call
-
-
 def _wrapper_plans(source: str) -> list[dict[str, object]]:
     (line,) = [
         line for line in source.splitlines() if "._helion_cute_wrapper_plans = " in line
@@ -213,7 +209,7 @@ def test_requests_render_exactly_where_the_knob_is_positive_and_a_form_applies(u
     tree, plain = ast.parse(source), ast.parse(off)
     kernel = _function(tree, "_helion_paged_online_attention")
     helper = _function(tree, "_helion_pa_unit_bounds")
-    call = _body_call(kernel)
+    call = paired_body_call(kernel)
     added = {
         keyword.arg: ast.unparse(keyword.value)
         for keyword in call.keywords
@@ -296,7 +292,7 @@ def test_the_role_evaluates_a_unit_through_the_kernels_own_prelude():
     assert all("lengths.iterator" in ast.unparse(node) for node in assignments[:1])
     # The kernel passes its own item and bounds as before, and the unit
     # function returns the same four expressions.
-    call = _body_call(kernel)
+    call = paired_body_call(kernel)
     assert ast.unparse(returned.value) == (
         "(" + ", ".join(ast.unparse(argument) for argument in call.args[4:8]) + ")"
     )
@@ -311,7 +307,7 @@ def test_the_role_names_only_tensors_the_capture_proof_lists_as_loaded(units, bo
     tree = ast.parse(source)
     kernel = _function(tree, "_helion_paged_online_attention")
     helper = _function(tree, "_helion_pa_unit_bounds")
-    call = _body_call(kernel)
+    call = paired_body_call(kernel)
     keywords = {keyword.arg: keyword.value for keyword in call.keywords}
     _contract, alias = _wrapper_plans(source)
     tensors = alias["tensor_names"]
@@ -379,14 +375,15 @@ def test_the_role_names_only_tensors_the_capture_proof_lists_as_loaded(units, bo
             and node.id == name
             and isinstance(node.ctx, ast.Load)
         ]
-        # An assertion that the tensor was given, and the role's argument.
-        assert len(uses) == 2
+        # An assertion that the tensor was given and the role's argument,
+        # for this role and for the balanced partition's range-ahead role.
+        assert len(uses) == 4
 
 
 def test_the_device_role_reads_page_ids_in_range_and_requests_pages_in_the_pool():
     tree = ast.parse(DEVICE_HELPERS.read_text())
     role = _function(tree, "prefetch_boundary_units")
-    request = _function(tree, "_request_key_page")
+    request = _function(tree, "_request_page")
     # One global read beside the unit function's: a page id of the served
     # unit's own range, inside the page table.
     loads = [
@@ -408,7 +405,7 @@ def test_the_device_role_reads_page_ids_in_range_and_requests_pages_in_the_pool(
     assert "table_pages = cute.size(pages, mode=[1])" in ast.unparse(role)
     # A request is formed only for an id inside the page pool: the entries a
     # range does not have keep the id -1, and a table may hold anything.
-    (issue,) = _calls(role, "_request_key_page")
+    (issue,) = _calls(role, "_request_page")
     (bounded,) = [
         node
         for node in ast.walk(role)
@@ -432,8 +429,8 @@ def test_the_device_role_reads_page_ids_in_range_and_requests_pages_in_the_pool(
         assert len(uses) == 1 and any(use is uses[0] for use in issue.args)
     prefetches = _calls(request, "cp_async_bulk_prefetch")
     assert [ast.unparse(call.args[0]).split(".iterator")[0] for call in prefetches] == [
-        "key",
-        "key_scales",
+        "raw",
+        "scales",
     ]
     assert [ast.unparse(call.args[1]) for call in prefetches] == ["kept * 256", "1024"]
     assert not any(
@@ -478,14 +475,14 @@ def _key_pool(raw_page: int, scale_page: int) -> tuple[torch.Tensor, torch.Tenso
 
 
 def test_a_request_holds_the_rows_the_loader_reads_and_the_pages_scales():
-    """``_request_key_page`` on the host, its statements run over integers
+    """``_request_page`` on the host, its statements run over integers
     against K tensors on the CPU: the raw request is the byte range of the
     rows of both heads of the keys the loader's box holds, a positive key
     shift leaving out leading keys and a negative one trailing keys, and
     the scale request the page's scale words of both heads. A request
     changes no result, so no launch tells a range beside its page from the
     page's own."""
-    request = _function(ast.parse(DEVICE_HELPERS.read_text()), "_request_key_page")
+    request = _function(ast.parse(DEVICE_HELPERS.read_text()), "_request_page")
     # The helper without its decorator and annotations, the device's integer
     # types Python's, and a request recorded where the device issues it.
     request.decorator_list = []
@@ -500,7 +497,7 @@ def test_a_request_holds_the_rows_the_loader_reads_and_the_pages_scales():
         ),
     }
     exec(compile(ast.Module([request], []), str(DEVICE_HELPERS), "exec"), scope)
-    request_key_page = cast("Callable[..., None]", scope["_request_key_page"])
+    request_page = cast("Callable[..., None]", scope["_request_page"])
 
     args = partition_attention_args(units=128, rows=8)
     fixture = (cast("torch.Tensor", args[1]), cast("torch.Tensor", args[3]))
@@ -524,7 +521,7 @@ def test_a_request_holds_the_rows_the_loader_reads_and_the_pages_scales():
                 # rows, and a head's scale words are adjacent to the next's.
                 assert rows.is_contiguous() and words.transpose(0, 1).is_contiguous()
                 issued.clear()
-                request_key_page(*tensors, page, 0, shift, layout)
+                request_page(*tensors, page, 0, shift, layout)
                 assert issued == [
                     (rows.data_ptr(), rows.numel()),
                     (words.data_ptr(), words.numel()),
@@ -533,7 +530,7 @@ def test_a_request_holds_the_rows_the_loader_reads_and_the_pages_scales():
                 # first head: its ranges begin at that head's row and at its
                 # scale words.
                 issued.clear()
-                request_key_page(*tensors, page, 1, shift, layout)
+                request_page(*tensors, page, 1, shift, layout)
                 assert [address for address, _size in issued] == [
                     key[page, 0, first, 1].data_ptr(),
                     scales[page, 0, 0, 1].data_ptr(),
@@ -687,7 +684,7 @@ def test_the_wave_ahead_requests_wait_for_the_loaders_last_request():
         if "mbar_wait" in text
         else "issue"
         for text in map(ast.unparse, served.body)
-        if "pages[request" in text or "mbar_wait" in text or "_request_key_page" in text
+        if "pages[request" in text or "mbar_wait" in text or "_request_page" in text
     ]
     assert order == ["load", "wait", "issue"]
     (wait,) = _calls(role, "mbar_wait_sleep")
@@ -771,7 +768,9 @@ def test_the_role_compiles_without_a_device(units, form, tmp_path):
 @pytest.mark.parametrize("v_lag", [0, 1, 2, 3])
 def test_every_v_lag_renders_the_wave_ahead_role(v_lag):
     source = _render(300, _config(8, cute_mma_dag_v_lag=v_lag))
-    call = _body_call(_function(ast.parse(source), "_helion_paged_online_attention"))
+    call = paired_body_call(
+        _function(ast.parse(source), "_helion_paged_online_attention")
+    )
     keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
     assert keywords.get("v_lag", "0") == str(v_lag)
     assert keywords["boundary_prefetch_form"] == "'wave_ahead'"
@@ -891,7 +890,7 @@ def test_pages_run_under_every_register_split_of_one_unit_per_cta(units, quotas)
     source = _render(units, _config(8, **{QUOTAS: quotas}))
     plain = _render(units, _config(**{QUOTAS: quotas}))
     kernel = _function(ast.parse(source), "_helion_paged_online_attention")
-    call = _body_call(kernel)
+    call = paired_body_call(kernel)
     keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords}
     assert keywords["boundary_prefetch"] == "8"
     assert keywords["boundary_prefetch_form"] == repr(FORMS[units])
