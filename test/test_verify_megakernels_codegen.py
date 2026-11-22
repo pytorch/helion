@@ -2,9 +2,12 @@
 bound with their pinned or measured configs on a modelled B200 (under a fake
 process group for the tensor-parallel ones): the Llama-3.2-1B and Qwen3-8B
 verify layers, the DeepSeek-V3 verify MoE on 1 GPU and at TP4 (which tensors
-stream through the ring), and Muse Spark's served builds (every image of the
-decoder-layer megakernel at TP4 and TP8, and the LM head). Their checks run on
-GPUs in ``test_pretuned_kernels``."""
+stream through the ring), Muse Spark's served builds (every image of the
+decoder-layer megakernel at TP4 and TP8, and the LM head), and every
+Inkling-2-Small kernel build its vLLM driver makes (over a synthetic model).
+The GPT-OSS decode and verify layers' pinned ring configs are checked against
+``ring_config_fields`` of the bound kernels. Their checks run on GPUs in
+``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -68,7 +71,7 @@ class _LocalSymmetricHandle:
 def _symmetric_empty(
     *size: int, dtype: torch.dtype, device: torch.device | None = None
 ) -> torch.Tensor:
-    return torch.empty(size, dtype=dtype)
+    return torch.empty(*size, dtype=dtype)
 
 
 @contextlib.contextmanager
@@ -152,6 +155,36 @@ def test_verify_layer_generates_code(name: str) -> None:
         inputs = module._make_inputs(tokens=8, init=False, device=_CPU)
         code = _generate(kernel, module._kernel_args(inputs))
     assert _ring_tensors(code) == _VERIFY_LAYER_RING_TENSORS[name]
+
+
+def _gpt_oss_served() -> dict[str, torch.Tensor]:
+    """The GPT-OSS layers' served weights (``_common.make_layer``'s layout),
+    uninitialized: binding needs only their shapes, strides and dtypes."""
+    from pretuned_kernels.megakernels.gpt_oss_120b import _common as c
+
+    return c.make_layer(0, _CPU, init=False)[1]
+
+
+@_needs_gluon
+@pytest.mark.parametrize(
+    ("name", "case"),
+    [("gpt_oss_decode_layer", (1000, -1)), ("gpt_oss_verify_layer", (400, -1, 0.0))],
+)
+def test_gpt_oss_ring_config(name: str, case: tuple[object, ...]) -> None:
+    # The layers pin their ring indexing by access position and their warp
+    # specialization by loop position: a kernel or compiler change that moves
+    # either must update the pinned config.
+    from pretuned_kernels.megakernels._ring_config import ring_config_fields
+    from pretuned_kernels.megakernels.gpt_oss_120b import _common as c
+
+    module = importlib.import_module(
+        f"pretuned_kernels.megakernels.gpt_oss_120b.{name}"
+    )
+    with _modelled_b200():
+        args = module._make_case(_gpt_oss_served(), c.rope_cos_sin(_CPU), *case, _CPU)
+        bound = getattr(module, name).bind(args[-1])
+        fields = ring_config_fields(bound, c.RING_LOADS, warp_specialize="k_loops")
+    assert fields == {key: module.CONFIG[key] for key in fields}
 
 
 def _deepseek_v3_verify_args(tokens: int, intermediate: int) -> tuple[object, ...]:
@@ -332,3 +365,202 @@ def test_lm_head_generates_code(world: int) -> None:
     # Pointer indexing throughout: no TMA ring and no tensor descriptors.
     assert _ring_tensors(code) == []
     assert not re.findall(r"\b\w+_desc\b", code)
+
+
+# The Inkling-2-Small TP4 verify megakernels: every kernel build of the served
+# driver (vllm_helion_verify.py), with its arguments, config and TMA lists, by
+# its key: (kernel, the next layer's attention inputs) or the attention kernel.
+# Each is its own build (the served forward's nine, then INK_HELION_LAYERS=0's
+# three: the local attention kernel and the MoE kernels before a global layer).
+# The layer kernels take 30-50 s each, the others 14-30 s (a parallel CPU lane):
+# only the MXFP8 MoE runs on pull requests.
+_INKLING_BUILDS = [
+    ("layer_block", 1),
+    ("layer", 1),
+    ("layer", 3),
+    "global",
+    ("moe", 1),
+    ("layer_mx", 3),
+    ("moe_mx", 1),
+    "block",
+    ("layer_mx", 1),
+    "local",
+    ("moe", 3),
+    ("moe_mx", 3),
+]
+# The tensors each kernel streams through the ring by TMA: the driver names
+# them (TMA_*), so a renamed access would fall back to pointers unnoticed.
+_INKLING_ATTN = ["o_in", "w_qkvr", "wo", "x3"]
+_INKLING_MOE = ["gate_w", "w13", "w13_s", "w2f", "w2sf", "xq", "xs", "zqf", "zsf"]
+_INKLING_MOE_MX = ["gate_w", "w13", "w13_s", "w2", "w2_s", "xq", "xsf", "zq", "zsf"]
+# The local layer kernels' attention half (its split qkvr weight and K-split
+# input views), and x, the MoE half's input, as the router's operand. The NVFP4
+# layers' quantize root (Q) loads x through a second ring descriptor, the MXFP8
+# layer's through the descriptor of B's store of x (x_desc, not a ring one).
+_INKLING_LAYER_ATTN = ["a_o_in", "a_w_g", "a_w_kv", "a_w_qr", "a_wo"]
+_INKLING_LAYER_ATTN += ["a_x6", "a_x6", "a_x8", "x"]
+_INKLING_RING_TENSORS = {
+    "local": _INKLING_ATTN,
+    "block": _INKLING_ATTN,
+    "global": ["w_qkvr", "wo"],
+    "moe": _INKLING_MOE,
+    "moe_mx": _INKLING_MOE_MX,
+    "layer": sorted([*_INKLING_LAYER_ATTN, "x", *_INKLING_MOE]),
+    "layer_block": sorted(
+        ["a_o_in", "a_w_qkvr", "a_wo", "a_x3", "x", "x", *_INKLING_MOE]
+    ),
+    "layer_mx": sorted([*_INKLING_LAYER_ATTN, *_INKLING_MOE_MX]),
+}
+
+
+@_needs_gluon
+@pytest.mark.parametrize(
+    "build",
+    [
+        pytest.param(
+            build,
+            marks=() if build == ("moe_mx", 1) else pytest.mark.slow,
+            id=build if isinstance(build, str) else f"{build[0]}_a{build[1]}",
+        )
+        for build in _INKLING_BUILDS
+    ],
+)
+def test_inkling_generates_code(build: str | tuple[str, int]) -> None:
+    from pretuned_kernels.megakernels.inkling2_small._config import variant_kernel
+    from pretuned_kernels.megakernels.inkling2_small._synthetic import served_builds
+
+    with _modelled_ranks(4) as group:
+        builds = served_builds(group, _CPU)
+        assert list(builds) == _INKLING_BUILDS
+        kern_fn, args, *rest = builds[build]
+        code = variant_kernel(kern_fn, args, *rest).bind(args).to_triton_code()
+    name = build if isinstance(build, str) else build[0]
+    assert _ring_tensors(code) == _INKLING_RING_TENSORS[name]
+
+
+# The Qwen3.5 TP4 kernels (``_qwen3_5_tp4``): package and the tensors whose
+# loads their configs carry over DSMEM. Each pins its pointer accesses by
+# indexing slot (``_POINTER_OPS``: each slot's load or store and tensor; the GDN
+# mixer has none) and its DSMEM transports by candidate position, as the tensor
+# and root of each enabled candidate's load (a tensor can have candidates in
+# several roots: token_experts in the MoE's W13 and W2 roots), so a kernel or
+# compiler change that moves either must update its config. They bind in 7-12
+# s, the merged layer (whose MoE half's slots are the standalone MoE's) in 17 s:
+# it runs in the slow tier.
+_QWEN3_5_MOE_DSMEM = [("token_experts", 6), ("norm_partial", 11), ("norm_input", 11)]
+_QWEN3_5_KERNELS = {
+    "qwen3_5_moe_tp4": ("qwen3_5_moe_tp4", _QWEN3_5_MOE_DSMEM),
+    "qwen3_5_gdn_mixer_tp4": ("qwen3_5_gdn_tp4", [("o_part4", 6)]),
+    "qwen3_5_attn_mixer_tp4": ("qwen3_5_attn_tp4", []),
+    "qwen3_5_layer_tp4": ("qwen3_5_moe_tp4", _QWEN3_5_MOE_DSMEM),
+}
+
+
+def _qwen3_5_args(name: str, group_name: str) -> tuple[object, ...]:
+    """Kernel ``name``'s arguments from its setup, the attention mixer's
+    SGLang-made weights and rope tables and the MoE's weights uninitialized
+    (binding needs only their shapes, strides and dtypes)."""
+    from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
+    from pretuned_kernels.megakernels.qwen3_5_attn_tp4 import _setup as attn
+    from pretuned_kernels.megakernels.qwen3_5_gdn_tp4 import _setup as gdn
+    from pretuned_kernels.megakernels.qwen3_5_gdn_tp4.qwen3_5_gdn_mixer_tp4 import (
+        qwen3_5_gdn_mixer_tp4,
+    )
+    from pretuned_kernels.megakernels.qwen3_5_moe_tp4 import _setup as moe
+    from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_layer_tp4 import (
+        merged_args,
+    )
+    from pretuned_kernels.megakernels.qwen3_5_moe_tp4.qwen3_5_moe_tp4 import (
+        qwen3_5_moe_tp4,
+    )
+
+    bf16, e4m3 = torch.bfloat16, torch.float8_e4m3fn
+    partials = symmetric_partials(gdn.T, gdn.HIDDEN, group_name, _CPU)
+    if name == "qwen3_5_attn_mixer_tp4":
+        rows = attn.QG_SIZE + 2 * attn.KV_SIZE
+        layer = {
+            "qkv_stored": torch.empty(rows, attn.HIDDEN, dtype=e4m3).t(),
+            "o_proj_stored": torch.empty(attn.HIDDEN, attn.Q_SIZE, dtype=e4m3).t(),
+            "q_norm_weight": torch.empty(attn.HEAD_DIM, dtype=bf16),
+            "k_norm_weight": torch.empty(attn.HEAD_DIM, dtype=bf16),
+            "norm_weight": torch.empty(attn.HIDDEN, dtype=bf16),
+            "qkv_scales": torch.empty(2),
+            "o_scales": torch.empty(2),
+            "kv_scales": torch.empty(4),
+        }
+        rope = (
+            torch.empty(attn.MAX_POSITION, attn.ROTARY_DIM),
+            torch.empty(attn.ROTARY_DIM // 2, dtype=torch.int64),
+        )
+        state, x = attn.make_state(0, 100, _CPU), attn.make_inputs(0, _CPU)
+        return attn.kernel_args(layer, state, x, rope, partials[0], group_name)
+    layer, state = gdn.make_layer(0, _CPU), gdn.make_state(0, device=_CPU)
+    x = gdn.make_inputs(0, _CPU)
+    mixer = gdn.kernel_args(layer, state, x, partials[0], group_name)
+    if name == "qwen3_5_gdn_mixer_tp4":
+        return mixer
+    E, H, N, SHI = (
+        moe.SHAPE.num_experts,
+        moe.SHAPE.hidden,
+        moe.SHAPE.intermediate,
+        moe.SHAPE.shared_intermediate,
+    )
+    u8 = torch.uint8
+    weights = {
+        "router": torch.empty(E, H, dtype=bf16),
+        "w13": torch.empty(E, 2 * N, H // 2, dtype=u8),
+        "w13s": torch.empty(E, 2 * N, H // 16, dtype=e4m3),
+        "w2": torch.empty(E, H, N // 2, dtype=u8),
+        "w2s": torch.empty(E, H, N // 16, dtype=e4m3),
+        "alpha1": torch.empty(E),
+        "alpha2": torch.empty(E),
+        "input_global": torch.empty(1),
+        "act_global": torch.empty(1),
+        "sw13": torch.empty(2 * SHI, H, dtype=e4m3),
+        "sw2": torch.empty(H, SHI, dtype=e4m3),
+        "shared_scales": torch.empty(4),
+        "gate_w": torch.empty(H, dtype=bf16),
+    }
+    moe_args = (
+        x["hidden"],
+        *moe.kernel_weight_args(weights),
+        x["residual"],
+        torch.empty(gdn.HIDDEN, dtype=bf16),
+        partials[1],
+        group_name,
+    )
+    if name == "qwen3_5_moe_tp4":
+        return moe_args
+    moe_named = dict(zip(qwen3_5_moe_tp4.signature.parameters, moe_args, strict=True))
+    mixer_named = dict(
+        zip(qwen3_5_gdn_mixer_tp4.signature.parameters, mixer, strict=True)
+    )
+    return tuple(merged_args(moe_named, mixer_named))
+
+
+@_needs_gluon
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(
+            name, marks=pytest.mark.slow if name == "qwen3_5_layer_tp4" else ()
+        )
+        for name in _QWEN3_5_KERNELS
+    ],
+)
+def test_qwen3_5_pinned_slots(name: str) -> None:
+    package, dsmem = _QWEN3_5_KERNELS[name]
+    module = importlib.import_module(f"pretuned_kernels.megakernels.{package}.{name}")
+    kernel = getattr(module, name)
+    with _modelled_ranks(4) as group:
+        bound = kernel.bind(_qwen3_5_args(name, group.group_name))
+    facts = {
+        f.indexing_index: f"{f.kind} {f.tensor_name}"
+        for f in bound.config_spec.memory_op_facts
+    }
+    pointer_ops = {} if name == "qwen3_5_gdn_mixer_tp4" else module._POINTER_OPS
+    assert {slot: facts[slot] for slot in pointer_ops} == pointer_ops
+    graph = bound.host_function.device_ir.tile_dependency_graph
+    candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
+    flags = kernel.configs[0].config.get("cross_loop_dsmem", [False] * len(candidates))
+    assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
