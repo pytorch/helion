@@ -58,6 +58,7 @@ pretuned_kernels/
 ├── gdn_decode/                       # TPU/Pallas fixed-config recurrent decode
 └── megakernels/
     ├── kda_decode/                   # Kimi-K3 KDA decode sublayer
+    ├── kda_mtp/                      # Kimi-K3 KDA speculative-decoding verify, TP8
     ├── qwen3_8b/                     # Qwen3-8B FP8 and BF16 decode layers, BF16 verify layer
     ├── qwen3_30b_a3b_moe/            # Qwen3-30B-A3B MoE block
     ├── qwen3_5_moe_tp4/              # Qwen3.5 NVFP4 MoE + all-reduce + RMSNorm, TP4 verify; merged MoE + GDN layer
@@ -106,6 +107,7 @@ At runtime Helion picks the file matching the current GPU.
 | `causal_conv1d` | TPU decode `N=512, H=4, D=128, W=4` | tpu-inference `ragged_causal_conv1d` |
 | `gdn_decode` | TPU decode `N=512, H=2, K=V=128` | tpu-inference `fused_decoding_gdn` |
 | `kda_decode` | Kimi-K3 BF16/FP32-state decode, hidden 7168, B1/B2/B4/B8/B16, TP8/H12 and TP16/H6 | vLLM native fused decode (H12) and Triton fallback (H6), with matched projections |
+| `kda_mtp_verify` | Kimi-K3 speculative-decoding verify, TP8/H12, one request of 8 draft tokens, ReplaySSM cache ring (Gluon, GB200/GB300) | SGLang's verify path (`main()`) and sgl-nvidia-mega (`mega_compare.py`, needs `SGL_NVIDIA_MEGA` and SGLang) |
 | `qwen3_decode_layer` | Qwen3-8B FP8 batch-1 decode, context 8192, 128 attention splits | compiled vLLM `Qwen3DecoderLayer` with default backends |
 | `qwen3_decode_layer_bf16` | Qwen3-8B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `Qwen3DecoderLayer` with default backends |
 | `llama32_1b_decode_layer_bf16` | Llama-3.2-1B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `LlamaDecoderLayer` with default backends |

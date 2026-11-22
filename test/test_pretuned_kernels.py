@@ -1326,6 +1326,14 @@ class TestPretunedKernelsCorrectness(TestCase):
     def test_gpt_oss_verify_layer(self):
         self._run_gpt_oss_check("gpt_oss_verify_layer")
 
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_kda_mtp_verify(self):
+        # T=8 only; the FP32 PyTorch reference needs no SGLang.
+        _import_pretuned_kernel_module("kda_mtp_verify").correctness_check()
+
 
 @onlyBackends(["cute"])
 @skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")

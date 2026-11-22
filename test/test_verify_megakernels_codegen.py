@@ -1,13 +1,14 @@
 """The pretuned speculative-decoding verify megakernels generate code on CPU,
 bound with their pinned or measured configs on a modelled B200 (under a fake
 process group for the tensor-parallel ones): the Llama-3.2-1B and Qwen3-8B
-verify layers, the DeepSeek-V3 verify MoE on 1 GPU and at TP4 (which tensors
-stream through the ring), Muse Spark's served builds (every image of the
-decoder-layer megakernel at TP4 and TP8, and the LM head), and every
-Inkling-2-Small kernel build its vLLM driver makes (over a synthetic model).
-The GPT-OSS decode and verify layers' pinned ring configs are checked against
-``ring_config_fields`` of the bound kernels. Their checks run on GPUs in
-``test_pretuned_kernels``."""
+verify layers, the Kimi-K3 KDA verify layer, the DeepSeek-V3 verify MoE on 1
+GPU and at TP4 (which tensors stream through the ring), Muse Spark's served
+builds (every image of the decoder-layer megakernel at TP4 and TP8, and the LM
+head), and every Inkling-2-Small kernel build its vLLM driver makes (over a
+synthetic model). The GPT-OSS decode and verify layers' pinned ring configs are
+checked against ``ring_config_fields`` of the bound kernels, and the Qwen3.5
+TP4 kernels' pinned pointer slots and enabled DSMEM transports against theirs.
+Their checks run on GPUs in ``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -155,6 +156,21 @@ def test_verify_layer_generates_code(name: str) -> None:
         inputs = module._make_inputs(tokens=8, init=False, device=_CPU)
         code = _generate(kernel, module._kernel_args(inputs))
     assert _ring_tensors(code) == _VERIFY_LAYER_RING_TENSORS[name]
+
+
+@_needs_gluon
+def test_kda_mtp_verify_generates_code() -> None:
+    # Its check is slow-tier; this keeps code generation covered.
+    from pretuned_kernels.megakernels.kda_mtp import _reference as ref
+    from pretuned_kernels.megakernels.kda_mtp import kda_mtp_verify as kmv
+
+    with _modelled_b200():
+        inputs = ref.make_inputs(1, kmv.H, kmv.T, device=_CPU)
+        out = torch.empty(kmv.T, ref.HIDDEN, dtype=torch.bfloat16)
+        bound = kmv.kda_mtp.bind(kmv.kernel_args(inputs, out))
+        code = bound.to_triton_code(kmv.mk_config(bound))
+    # The projections' operands (hid4 feeds the q/k/v and gate projections).
+    assert _ring_tensors(code) == sorted([*kmv.RING_LOADS, "hid4"])
 
 
 def _gpt_oss_served() -> dict[str, torch.Tensor]:
