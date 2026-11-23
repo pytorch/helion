@@ -989,6 +989,11 @@ class MetalBackend(Backend):
     def max_reduction_threads(self) -> int | None:
         return MAX_THREADS_PER_THREADGROUP
 
+    def rolls_topk(self) -> bool:
+        # metal/topk.py keeps each thread's selection across a rolled loop's
+        # chunks and merges it after the loop.
+        return True
+
     def autotune_grid_policy(self, config_spec: ConfigSpec) -> AutotuneGridPolicy:
         """Leave grid block sizes unfloored: candidates are screened on their
         work per threadgroup instead (``autotune_config_is_viable``, see
