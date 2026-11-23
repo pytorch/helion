@@ -1054,6 +1054,13 @@ class Backend(abc.ABC):
         """Maximum user-visible loop chunk for a rolled reduction."""
         return self.max_reduction_threads()
 
+    def rolls_topk(self) -> bool:
+        """Whether this backend's ``torch.topk`` lowering carries a selection
+        across the chunks of a rolled reduction loop over the selected dim
+        and merges it after the loop, so ``ReductionRoller`` may roll that
+        dim like a reduction's.  Without it the dim stays persistent."""
+        return False
+
     def default_reduction_loop(self, size_hint: int, max_threads: int) -> int:
         """Loop chunk for a reduction wider than ``max_threads`` that no
         ``reduction_loops`` config entry sizes (``TileStrategyDispatch``).
