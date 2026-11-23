@@ -239,7 +239,10 @@ def test_selection_guard_checks_the_consumed_dimension(operation, dim):
     node = graph.call_function(
         target, (source, 3, dim) if operation == "topk" else (source, dim)
     )
-    env = SimpleNamespace(get_block_id=lambda size: {5: 0, 9: 1}.get(size))
+    env = SimpleNamespace(
+        get_block_id=lambda size: {5: 0, 9: 1}.get(size),
+        backend=SimpleNamespace(rolls_topk=lambda: False),
+    )
     roller = ReductionRoller(None, SimpleNamespace(block_id=dim % 2), {})
     with (
         patch.object(CompileEnvironment, "current", return_value=env),

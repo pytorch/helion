@@ -372,7 +372,10 @@ def test_ordering_axis_guard_uses_consumed_dimension(operation, dim):
         lowering=None,
     )
     axis = dim % 2
-    env = SimpleNamespace(get_block_id=lambda size: {5: 0, 9: 1}.get(size))
+    env = SimpleNamespace(
+        get_block_id=lambda size: {5: 0, 9: 1}.get(size),
+        backend=SimpleNamespace(rolls_topk=lambda: False),
+    )
     roller = ReductionRoller(None, SimpleNamespace(block_id=axis), {})
     with (
         patch.object(CompileEnvironment, "current", return_value=env),
