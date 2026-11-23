@@ -2855,11 +2855,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # own: of 100000000 and 100000008 in turn, the mean 100000004 rounds to
         # 100000000, and the deviations 0 and 8 give the variance 32, where
         # eager gives 16.
-        # The accumulators of a loop: mean, m2 and weight.
+        # The accumulators of a loop: mean, m2 and weight, and the roundings the
+        # last merge lost of the mean and of m2 (below).
         accumulators = (
             None
             if self.persistent_reduction
-            else tuple(self.accumulator(0, dtype) for _ in range(3))
+            else tuple(self.accumulator(0, dtype) for _ in range(5))
         )
         if reduction_type == "welford_reduce":
             (value,) = values
@@ -2969,7 +2970,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # two-pass variance as in Triton's persistent reductions, with no
             # accumulators to combine them into.
             return mean, m2, weight
-        acc_mean, acc_m2, acc_weight = accumulators
+        acc_mean, acc_m2, acc_weight = accumulators[:3]
         # Triton's welford_combine of the accumulators and the block, with 0 for
         # the difference of two equal means, as inf - inf is nan, and for the
         # share of a new_weight of 0: a split's chunk past the end of R, as in
@@ -2983,12 +2984,51 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         share = ops.where(
             ops.eq(new_weight, zero), zero, ops.truediv(weight, new_weight)
         )
-        new_mean = ops.add(acc_mean, ops.mul(delta, share))
-        new_m2 = ops.add(
-            ops.add(acc_m2, m2),
-            ops.mul(ops.mul(delta, ops.mul(acc_weight, share)), delta),
-        )
+        # Each merge rounds acc_mean and acc_m2 once more, and over many blocks
+        # the roundings add up to several times eager's error: a BatchNorm's
+        # normalize, (x - mean) * rsqrt(var + 1e-5) over N, H and W of a
+        # float32 [24, 1024, 7, 7] left whole, 74 merges of 16 at the default
+        # config, came out at 795268 float32 spacings of 1000 + 0.01 * randn()
+        # (eager 229360) and its variance 1.96 off on randn() (eager 0.68); the
+        # variance of torch.var_mean(x, -1, correction=0) of a float32 randn()
+        # [64, 12544] with triton.persistent_reductions off (on an H100, chunks
+        # of 6272 merged in blocks of 32) 1.44 off (eager 0.38). So each merge
+        # carries the rounding it lost into the next one (Kahan), the mean's in
+        # acc3 and m2's in acc4, and delta is taken from the running mean
+        # acc - acc3:
+        #     tmp21 = tmp17 + acc3                     # delta
+        #     tmp23 = tmp22 - acc3                     # the step, less what was lost
+        #     tmp24 = acc + tmp23                      # new mean
+        #     tmp30 = tmp29 - tmp23                    # its rounding
+        #     tmp31 = torch.where(tmp28, tmp30, tmp1)  # 0 where tmp24 is not finite
+        #     tmp36 = tmp35 - acc4                     # m2's step, less what was lost
+        #     tmp37 = acc1 + tmp36                     # new m2
+        #     tmp44 = torch.where(tmp41, tmp43, tmp1)  # its rounding
+        #     acc3 = tmp31
+        #     acc4 = tmp44
+        # (118178, 0.45 and 0.34). A sum that is not finite carries nothing,
+        # where inf - inf would make every later merge nan. The two more
+        # accumulators cost occupancy where a searched config merges many small
+        # blocks with few threads, each holding several tile_x elements'
+        # accumulators in registers.
+        mean_carry, m2_carry = accumulators[3:]
+        delta = ops.add(delta, mean_carry)
+
+        def carried(
+            acc: CSEVariable, value: CSEVariable, carry: CSEVariable
+        ) -> tuple[CSEVariable, CSEVariable]:
+            value = ops.sub(value, carry)
+            total = ops.add(acc, value)
+            finite = ops.logical_not(ops.logical_or(ops.isinf(total), ops.isnan(total)))
+            rounding = ops.sub(ops.sub(total, acc), value)
+            return total, ops.where(finite, rounding, zero)
+
+        new_mean, mean_lost = carried(acc_mean, ops.mul(delta, share), mean_carry)
+        between = ops.mul(ops.mul(delta, ops.mul(acc_weight, share)), delta)
+        new_m2, m2_lost = carried(acc_m2, ops.add(m2, between), m2_carry)
         self.compute.writeline(f"{acc_mean} = {new_mean}")
         self.compute.writeline(f"{acc_m2} = {new_m2}")
         self.compute.writeline(f"{acc_weight} = {new_weight}")
+        self.compute.writeline(f"{mean_carry} = {mean_lost}")
+        self.compute.writeline(f"{m2_carry} = {m2_lost}")
         return acc_mean, acc_m2, acc_weight
