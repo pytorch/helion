@@ -3,12 +3,15 @@ whose lanes share a load.
 
 A block wider than its threads is walked in a lane loop ``for L in range(E)``
 around the statements over it.  That is valid while no statement needs
-another lane's work of the same iteration.  Two kinds of statement do:
+another lane's work of the same iteration.  Three kinds of statement do:
 
 - a reduction over a persistent dimension wider than its threads
   (``MetalPersistentReductionStrategy.serialize_lanes``), marked
   ``t = _metal_lane_fold(op, v, L, T)``: before the cross-thread combine of
   ``t``, every thread must combine ``v`` over all of its lanes;
+- a ``torch.topk`` over such a dimension (``topk``), marked
+  ``s = _metal_lane_topk(push, s, *args, L)``: every lane's element enters
+  the selection state ``s`` before its threads merge their selections;
 - a cooperative MPP op (``mpp_matmul``), which reads every lane's staged
   elements and must run once.
 
@@ -18,11 +21,18 @@ another lane's work of the same iteration.  Two kinds of statement do:
   lane-dependent name ``n`` renamed ``n__lane<l>`` and ``L`` replaced by
   ``l``;
 - a fold becomes the combine of its ``E`` lane values, cast to ``T``;
+- a top-k marker becomes ``E`` pushes, ``s = push(s, *args)`` with each
+  lane's ``args``, in lane order;
 - a statement the caller runs once (a cooperative MPP statement) and every
   other statement run once;
 - ``for`` and ``if`` statements stay, with their bodies jammed, so the lanes
   move inside the tile loops and a loop-carried value becomes one scalar per
-  lane.
+  lane;
+- a fold or marker of another lane loop nested in this one is a statement
+  like any other; that loop's own jam expands it.
+
+A lane loop too long to jam that reads a top-k's results keeps its loop, and
+the selection runs in its first lane only (``LANE_ONCE``).
 
 This is the tile's own order.  A Helion statement acts on the whole tile, as
 a Triton op acts on a whole block before the next op runs; the lane loop only
@@ -60,6 +70,25 @@ _Node = TypeVar("_Node", bound=ast.AST)
 
 #: The marker ``MetalPersistentReductionStrategy.codegen_reduction`` emits.
 LANE_FOLD = "_metal_lane_fold"
+
+#: The marker ``topk`` emits for a selection over a persistent dimension's
+#: lanes: ``s = _metal_lane_topk(push, s, *args, L)``.
+LANE_TOPK = "_metal_lane_topk"
+
+#: A statement ``_metal_lane_jam(L, s, init)`` asking for the lane loop of
+#: ``L`` to be unrolled and jammed: ``topk`` reads its results in a lane loop
+#: that the selection does not depend on, which the jam runs once instead of
+#: once per lane.  The jam drops the statement.  A loop the jam can't take
+#: (control flow on a lane-dependent value, a value carried between lanes)
+#: and that carries no fold of its own reads ``s`` as ``LANE_ONCE`` does.
+LANE_JAM = "_metal_lane_jam"
+
+#: A statement ``_metal_lane_once(L, s, init)`` after a top-k's selection,
+#: whose results are read in the lane loop of ``L``, too long to jam: the
+#: statements from ``s = init(...)``, which starts the selection, to the
+#: marker run in the loop's first lane only, under ``if L == 0``, and every
+#: lane reads the results they publish.  The guard drops the statement.
+LANE_ONCE = "_metal_lane_once"
 
 #: Most copies of one statement a thread's jams make.  Each copy keeps its own
 #: values, so code size and register pressure grow with the count.  The bound
@@ -112,15 +141,22 @@ class LaneArrayBudget:
 def unroll_lane_folds(
     body: list[ast.stmt], reads: Callable[[ast.stmt], set[str]]
 ) -> list[ast.stmt]:
-    """Unroll and jam every lane loop that carries a fold; *body* itself when
-    it has none.  *reads* gives the names a statement reads, which for an
-    MPP element loop excludes the names it binds and defines itself."""
+    """Unroll and jam every lane loop that carries a fold or a top-k's
+    ``_metal_lane_topk`` push, jam the loops a ``_metal_lane_jam`` marks, and
+    put a ``_metal_lane_once`` selection under ``if L == 0``; *body* itself
+    when it has no fold and no run-once marker.  *reads* gives the names a
+    statement reads, which for an MPP element loop excludes the names it
+    binds and defines itself."""
     lanes = folded_lanes(body)
-    if not lanes:
+    if not lanes and not any(map(_is_once_marker, _all_stmts(body))):
         return body
+    body = _once_where_jam_fails(body, lanes)
     lane_names: set[str] = set()
     result = _unroll(body, lanes, lane_names)
     assert not folded_lanes(result), "a lane fold outside its lane loop"
+    assert not any(map(_is_once_marker, _all_stmts(result))), (
+        "a top-k's run-once marker outside its lane loop"
+    )
     leaked = lane_names & set().union(*map(reads, result))
     assert not leaked, f"lane-dependent names used outside their lane loop: {leaked}"
     return result
@@ -152,7 +188,9 @@ def is_lane_loop(stmt: ast.stmt) -> TypeGuard[ast.For]:
 
 
 def jam_lanes_into_loops(
-    body: list[ast.stmt], read_after: frozenset[str] = frozenset()
+    body: list[ast.stmt],
+    read_after: frozenset[str] = frozenset(),
+    selections: frozenset[str] = frozenset(),
 ) -> list[ast.stmt]:
     """Unroll and jam each lane loop around a ``for`` loop whose body loads
     a value that doesn't depend on the lane.
@@ -172,8 +210,10 @@ def jam_lanes_into_loops(
     lane-dependent value), where no value carries from one lane to the next
     (lane-dependent or not: a jam runs a lane-independent statement once) or
     out of the loop (*read_after*: the names read after *body* runs), within
-    :data:`MAX_JAMMED_COPIES` copies of a statement, and where the lane
-    arrays it copies fit :data:`MAX_LANE_ARRAY_BYTES`."""
+    :data:`MAX_JAMMED_COPIES` copies of a statement, where the lane arrays it
+    copies fit :data:`MAX_LANE_ARRAY_BYTES`, and where the loop starts no
+    top-k selection (a call of a function in *selections*, the sites' init
+    helpers): copies of a selection would share its threadgroup scratch."""
     # The names a statement of *body* leaves live: read after it before being
     # assigned again.  Worked out only beside a lane loop: a body can run to
     # thousands of statements.
@@ -186,8 +226,12 @@ def jam_lanes_into_loops(
             out.append(stmt)
             continue
         after = frozenset(_exposed_reads([*body[i + 1 :], tail], set()))
-        if is_lane_loop(stmt) and (jam := _speed_jam(stmt, after)) is not None:
-            out.extend(jam_lanes_into_loops(jam.jam(), after))
+        if (
+            is_lane_loop(stmt)
+            and not _calls(stmt, selections)
+            and (jam := _speed_jam(stmt, after)) is not None
+        ):
+            out.extend(jam_lanes_into_loops(jam.jam(), after, selections))
         elif isinstance(stmt, (ast.For, ast.If)):
             # A loop's next iteration reads what its body reads before
             # assigning it.
@@ -197,12 +241,22 @@ def jam_lanes_into_loops(
                 else after
             )
             jammed = copy.copy(stmt)
-            jammed.body = jam_lanes_into_loops(stmt.body, inner)
-            jammed.orelse = jam_lanes_into_loops(stmt.orelse, after)
+            jammed.body = jam_lanes_into_loops(stmt.body, inner, selections)
+            jammed.orelse = jam_lanes_into_loops(stmt.orelse, after, selections)
             out.append(jammed)
         else:
             out.append(stmt)
     return out
+
+
+def _calls(tree: ast.AST, functions: frozenset[str]) -> bool:
+    """Whether *tree* calls a function named in *functions*."""
+    return any(
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in functions
+        for node in ast.walk(tree)
+    )
 
 
 def _speed_jam(loop: ast.For, read_after: frozenset[str]) -> LaneJam | None:
@@ -373,36 +427,121 @@ def _is_fold(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == LANE_FOLD
+        and node.func.id in (LANE_FOLD, LANE_TOPK)
     )
+
+
+def _fold_lane(fold: ast.Call) -> ast.expr:
+    """The lane a fold marker folds over."""
+    assert isinstance(fold.func, ast.Name)
+    return fold.args[2] if fold.func.id == LANE_FOLD else fold.args[-1]
+
+
+def _fold_values(fold: ast.Call) -> list[ast.expr]:
+    """What a fold marker reads: a fold its value, a top-k its state and
+    its push's arguments."""
+    assert isinstance(fold.func, ast.Name)
+    return [fold.args[1]] if fold.func.id == LANE_FOLD else fold.args[1:-1]
 
 
 def _is_fold_stmt(stmt: ast.stmt) -> bool:
     return isinstance(stmt, ast.Assign) and _is_fold(stmt.value)
 
 
+def _marker(stmt: ast.AST, name: str) -> ast.Call | None:
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(call := stmt.value, ast.Call)
+        and isinstance(call.func, ast.Name)
+        and call.func.id == name
+    ):
+        return call
+    return None
+
+
+def _is_once_marker(stmt: ast.AST) -> bool:
+    return _marker(stmt, LANE_ONCE) is not None
+
+
+def _marker_lane(call: ast.Call) -> str:
+    """The lane a jam or run-once marker names, its first argument."""
+    lane = call.args[0]
+    assert isinstance(lane, ast.Name)
+    return lane.id
+
+
+def _all_stmts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """*stmts* and every statement nested in them."""
+    return [
+        node for stmt in stmts for node in ast.walk(stmt) if isinstance(node, ast.stmt)
+    ]
+
+
 def folded_lanes(stmts: list[ast.stmt]) -> set[str]:
+    """The lanes whose loops :func:`unroll_lane_folds` jams: those a fold or
+    a ``LANE_JAM`` marker names."""
+    return _fold_lanes(stmts) | {
+        _marker_lane(call)
+        for node in _all_stmts(stmts)
+        if (call := _marker(node, LANE_JAM)) is not None
+    }
+
+
+def _fold_lanes(stmts: list[ast.stmt]) -> set[str]:
+    """The lanes a fold in *stmts* names."""
     lanes: set[str] = set()
     for stmt in stmts:
         for node in ast.walk(stmt):
             if _is_fold(node):
                 assert isinstance(node, ast.Call)
-                lane = node.args[2]
+                lane = _fold_lane(node)
                 assert isinstance(lane, ast.Name)
                 lanes.add(lane.id)
     return lanes
 
 
+def _once_where_jam_fails(body: list[ast.stmt], lanes: set[str]) -> list[ast.stmt]:
+    """*body* with the ``LANE_JAM`` markers of each lane loop that only they
+    ask to jam, and that :class:`LaneJam` can't jam, made ``LANE_ONCE``
+    markers, and those lanes taken out of *lanes*: the loop branches on a
+    lane-dependent value (a per-element ``if`` on a top-k's results),
+    carries one from lane to lane, or has a statement the jam can't copy
+    per lane (:meth:`LaneJam.blocked`).  The selection then runs in the loop's
+    first lane, and every lane reads its results (:func:`_run_once`)."""
+    marked_only = lanes - _fold_lanes(body)
+    failing = set()
+    for node in _all_stmts(body):
+        if is_lane_loop(node) and (lane := cast("ast.Name", node.target).id) in (
+            marked_only
+        ):
+            jam = LaneJam(node)
+            if jam.blocked() is not None:
+                failing.add(lane)
+    if not failing:
+        return body
+    lanes -= failing
+
+    class _ToOnce(ast.NodeTransformer):
+        def visit_Expr(self, node: ast.Expr) -> ast.Expr:
+            call = _marker(node, LANE_JAM)
+            if call is None or _marker_lane(call) not in failing:
+                return node
+            once = ast.Call(ast.Name(LANE_ONCE, ast.Load()), call.args, [])
+            return ast.copy_location(ast.Expr(once), node)
+
+    return [_ToOnce().visit(stmt) for stmt in copy.deepcopy(body)]
+
+
 def _reads(node: ast.AST) -> set[str]:
-    """Names *node* reads.  A fold reads only its value: its result is the
-    same for every lane."""
+    """Names *node* reads.  A fold reads only its value (a top-k its state
+    and its push's arguments): its result is the same for every lane."""
     found: set[str] = set()
     pending = [node]
     while pending:
         current = pending.pop()
         if _is_fold(current):
             assert isinstance(current, ast.Call)
-            pending.append(current.args[1])
+            pending.extend(_fold_values(current))
         elif isinstance(current, ast.Name):
             if isinstance(current.ctx, ast.Load):
                 found.add(current.id)
@@ -758,8 +897,21 @@ class LaneJam:
         self.run_once = run_once
         self.dependent = self._lane_dependent()
 
+    def _own_fold(self, stmt: ast.stmt) -> bool:
+        """Whether *stmt* is a fold over this loop's lane (one over a lane
+        loop nested in this one is that loop's to expand)."""
+        if not _is_fold_stmt(stmt):
+            return False
+        assert isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call)
+        lane = _fold_lane(stmt.value)
+        return isinstance(lane, ast.Name) and lane.id == self.lane
+
+    def _own_marker(self, stmt: ast.stmt) -> bool:
+        call = _marker(stmt, LANE_JAM)
+        return call is not None and _marker_lane(call) == self.lane
+
     def _unit_reads(self, stmt: ast.stmt) -> set[str] | None:
-        if _is_fold_stmt(stmt):
+        if self._own_fold(stmt):
             return _reads(stmt)
         return self.run_once(stmt)
 
@@ -806,7 +958,7 @@ class LaneJam:
 
         def walk(stmts: list[ast.stmt]) -> None:
             for stmt in stmts:
-                if _is_fold_stmt(stmt):
+                if self._own_fold(stmt):
                     continue
                 reads = self.run_once(stmt)
                 if reads is not None:
@@ -863,9 +1015,11 @@ class LaneJam:
     def _jam(self, stmts: list[ast.stmt]) -> list[ast.stmt]:
         out: list[ast.stmt] = []
         for stmt in stmts:
-            if _is_fold_stmt(stmt):
+            if self._own_marker(stmt):
+                continue
+            if self._own_fold(stmt):
                 assert isinstance(stmt, ast.Assign)
-                out.append(self._jam_fold(stmt))
+                out.extend(self._jam_fold(stmt))
             elif self.run_once(stmt) is not None:
                 out.append(stmt)
             elif isinstance(stmt, (ast.For, ast.If)):
@@ -887,10 +1041,12 @@ class LaneJam:
                 out.append(stmt)
         return out
 
-    def _jam_fold(self, stmt: ast.Assign) -> ast.stmt:
+    def _jam_fold(self, stmt: ast.Assign) -> list[ast.stmt]:
         fold = stmt.value
-        assert isinstance(fold, ast.Call)
+        assert isinstance(fold, ast.Call) and isinstance(fold.func, ast.Name)
         (target,) = stmt.targets
+        if fold.func.id == LANE_TOPK:
+            return self._jam_topk(target, fold, stmt)
         op, value, fold_lane, acc_type = fold.args
         assert isinstance(target, ast.Name) and target.id not in self.dependent
         assert isinstance(fold_lane, ast.Name) and fold_lane.id == self.lane
@@ -903,7 +1059,36 @@ class LaneJam:
             )
             parts.append(cast_source(acc_type.value, lane_value))
         jammed = ast.parse(f"{target.id} = {balanced_combine(op.value, parts)}").body[0]
-        return ast.copy_location(jammed, stmt)
+        return [ast.copy_location(jammed, stmt)]
+
+    def _jam_topk(
+        self, target: ast.expr, fold: ast.Call, stmt: ast.Assign
+    ) -> list[ast.stmt]:
+        """``s = push(s, *args)`` for each lane's ``args``, in lane order."""
+        push, state, *args, fold_lane = fold.args
+        assert isinstance(target, ast.Name) and target.id not in self.dependent
+        assert isinstance(state, ast.Name) and state.id == target.id
+        assert isinstance(fold_lane, ast.Name) and fold_lane.id == self.lane
+        return [
+            ast.copy_location(
+                ast.Assign(
+                    targets=[ast.Name(id=target.id, ctx=ast.Store())],
+                    value=ast.Call(
+                        func=copy.deepcopy(push),
+                        args=[
+                            ast.Name(id=state.id, ctx=ast.Load()),
+                            *(
+                                _lane_copy(arg, self.dependent, self.lane, index)
+                                for arg in args
+                            ),
+                        ],
+                        keywords=[],
+                    ),
+                ),
+                stmt,
+            )
+            for index in range(self.extent)
+        ]
 
 
 def _unroll(
@@ -927,12 +1112,127 @@ def _unroll(
                     "flow out of the tile",
                 )
             lane_names |= jam.dependent
-            out.extend(jam.jam())
+            # A lane loop nested in this one may carry a fold of its own (a
+            # top-k over one dim read in the lane loop of its results' dim).
+            out.extend(_unroll(jam.jam(), lanes, lane_names))
         elif isinstance(stmt, (ast.For, ast.If)):
             unrolled = copy.copy(stmt)
             unrolled.body = _unroll(stmt.body, lanes, lane_names)
             unrolled.orelse = _unroll(stmt.orelse, lanes, lane_names)
+            if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
+                unrolled.body = _run_once(unrolled.body, stmt.target.id)
             out.append(unrolled)
         else:
             out.append(stmt)
+    return out
+
+
+#: Why a top-k's results' lane loop runs its selection in its first lane
+#: (``LANE_ONCE``), for :func:`_guard_once`'s refusals.
+_ONCE_CAUSE = (
+    "torch.topk read in a lane loop no jam unrolls (more than "
+    f"{MAX_LANE_COPIES} lanes, control flow on a lane-dependent value, a "
+    "value carried between its lanes, or a statement it can't copy per lane)"
+)
+_ONCE_ADVICE = (
+    "give the results' dim more threads (num_warps), or move the control "
+    "flow out of the tile"
+)
+
+
+def _run_once(body: list[ast.stmt], lane: str) -> list[ast.stmt]:
+    """*body*, the body of the loop over *lane*, with each top-k selection
+    its ``LANE_ONCE`` markers name under ``if lane == 0``: the statements
+    from the one initializing the state to the marker.  Nothing they assign
+    but the state may be read after them, and they may store nothing: the
+    other lanes skip them.  A marker may sit in an ``if`` whose test reads
+    no name the loop assigns, which every lane takes alike; one in any other
+    block (a loop's, an ``if`` the lanes may take apart) is refused, since
+    the other lanes would read another iteration's results, or none."""
+    if not _has_once(body, lane):
+        return body
+    varying = {lane}.union(*map(_writes, body))
+    return _guard_once(body, lane, varying, set())
+
+
+def _has_once(stmts: list[ast.stmt], lane: str) -> bool:
+    """Whether *stmts* hold a ``LANE_ONCE`` marker of *lane*."""
+    return any(
+        (call := _marker(node, LANE_ONCE)) is not None and _marker_lane(call) == lane
+        for node in _all_stmts(stmts)
+    )
+
+
+def _guard_once(
+    body: list[ast.stmt], lane: str, varying: set[str], later: set[str]
+) -> list[ast.stmt]:
+    """:func:`_run_once` over one block of the loop's body, *varying* the
+    names that can differ between its lanes and *later* the names read
+    after the block in the same lane."""
+    out: list[ast.stmt] = []
+    for i, stmt in enumerate(body):
+        call = _marker(stmt, LANE_ONCE)
+        own = call is not None and _marker_lane(call) == lane
+        if not own and not _has_once([stmt], lane):
+            out.append(stmt)
+            continue
+        after = later.union(*map(_reads, body[i + 1 :]))
+        if isinstance(stmt, ast.If) and not _reads(stmt.test) & varying:
+            guarded = copy.copy(stmt)
+            guarded.body = _guard_once(stmt.body, lane, varying, after)
+            guarded.orelse = _guard_once(stmt.orelse, lane, varying, after)
+            out.append(guarded)
+            continue
+        if not own:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"{_ONCE_CAUSE}, its selection in a loop or a lane-dependent if "
+                "inside it: the selection runs in the loop's first lane only, "
+                "and the other lanes would read another iteration's results, "
+                f"or none; {_ONCE_ADVICE}",
+            )
+        assert call is not None
+        _lane, state, init = call.args
+        assert isinstance(state, ast.Name) and isinstance(init, ast.Name)
+        starts = [
+            j
+            for j, earlier in enumerate(out)
+            if isinstance(earlier, ast.Assign)
+            and isinstance(target := earlier.targets[0], ast.Name)
+            and target.id == state.id
+            and isinstance(earlier.value, ast.Call)
+            and isinstance(earlier.value.func, ast.Name)
+            and earlier.value.func.id == init.id
+        ]
+        if not starts:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"{_ONCE_CAUSE}, its selection starting in another block than "
+                "it ends in: the selection runs in the loop's first lane only; "
+                f"{_ONCE_ADVICE}",
+            )
+        selection = out[starts[-1] :]
+        leaked = set().union(set(), *map(_writes, selection)) - {state.id}
+        stores = [
+            node
+            for node in _all_stmts(selection)
+            if isinstance(node, ast.Expr) and tl_store(node.value) is not None
+        ]
+        if leaked & after or stores:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"{_ONCE_CAUSE}, beside other work between its selection's "
+                "start and end: the selection runs in the loop's first lane "
+                f"only; {_ONCE_ADVICE}",
+            )
+        guard = ast.If(
+            test=ast.Compare(
+                left=ast.Name(id=lane, ctx=ast.Load()),
+                ops=[ast.Eq()],
+                comparators=[ast.Constant(value=0)],
+            ),
+            body=selection,
+            orelse=[],
+        )
+        out[starts[-1] :] = [ast.copy_location(guard, selection[0])]
     return out

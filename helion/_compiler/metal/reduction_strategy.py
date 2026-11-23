@@ -124,6 +124,11 @@ class MetalPersistentReductionStrategy(PersistentReductionStrategy):
         if span == 1:
             self._thread_count = 0
 
+    def lane_loop(self) -> tuple[str, int] | None:
+        """The lane loop each thread walks its positions in and its trip
+        count (``serialize_lanes``), None without one."""
+        return None if self._lane_var is None else (self._lane_var, self._lane_extent)
+
     def thread_lanes(self) -> tuple[int | None, int, str | None]:
         """``(axis, threads, lane)``: position ``e`` of the dimension is on
         thread ``e % threads`` of ``axis`` and on lane ``e // threads`` of the
