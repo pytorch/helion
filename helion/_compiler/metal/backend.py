@@ -1024,6 +1024,17 @@ class MetalBackend(Backend):
     def max_reduction_threads(self) -> int | None:
         return MAX_THREADS_PER_THREADGROUP
 
+    def rolls_topk(self) -> bool:
+        # metal/topk.py keeps each thread's selection across a rolled loop's
+        # chunks and merges it after the loop.  Only at static shapes: the
+        # loop's int counter passes INT_MAX on rows near 2**31 elements
+        # (KNOWN_GAPS.md, metal-loop-counter-overflows-int), which the
+        # lowering checks against a static extent and could not against a
+        # run-time one, so a symbolic dim stays persistent.
+        from ..compile_environment import CompileEnvironment
+
+        return CompileEnvironment.current().settings.static_shapes
+
     def autotune_grid_policy(self, config_spec: ConfigSpec) -> AutotuneGridPolicy:
         """Leave grid block sizes unfloored: candidates are screened on their
         work per threadgroup instead (``autotune_config_is_viable``, see
