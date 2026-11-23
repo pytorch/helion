@@ -33,6 +33,7 @@ from ..language.scan_ops import _associative_scan
 from ..language.view_ops import join as hl_join
 from ..language.view_ops import split as hl_split
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import topk_args
 from .compile_environment import CompileEnvironment
 from .fx_side_effects import is_impure_node
 from .host_function import HostFunction
@@ -67,6 +68,15 @@ _ATOMIC_OPS: tuple[object, ...] = (
     atomic_or,
     atomic_xchg,
     atomic_xor,
+)
+
+
+# The ops that order along a dim, which rolling must not split into chunks
+# without a merge.
+_SELECTIONS: tuple[object, ...] = (
+    torch.ops.aten.topk.default,
+    torch.ops.aten.sort.default,
+    torch.ops.aten.sort.stable,
 )
 
 
@@ -212,11 +222,48 @@ class ReductionRoller:
         )
 
     def is_reduction(self, node: torch.fx.Node) -> bool:
-        """Check if a node is a reduction"""
+        """Check if a node is a reduction: a reduction over the rolled dim,
+        or a ``torch.topk`` over it on a backend that merges a top-k across
+        the loop's chunks (``Backend.rolls_topk``), unless its ``k`` results
+        span the rolled dim again (a sort), which no merge after the loop
+        can hand to a loop over that dim."""
+        if node.op != "call_function":
+            return False
+        if node.target in _SELECTIONS:
+            if not (
+                node.target is torch.ops.aten.topk.default
+                and CompileEnvironment.current().backend.rolls_topk()
+                and self._selects_over_rdim(node)
+            ):
+                return False
+            # ``k`` sizes the results' dim, which spans the rolled dim when it
+            # resolves to that block (a literal extent, the reduction block of
+            # that extent: ``literal_dims``) or the two extents are the same.
+            _source, k, _dim, _largest = topk_args(node)
+            size = self.rdim.size
+            env = CompileEnvironment.current()
+            return not (
+                (isinstance(size, int) and size == k)
+                or env.resolve_block_id(k) == self.rdim.block_id
+            )
         return (
-            node.op == "call_function"
-            and isinstance(lowering := node.meta["lowering"], ReductionLowering)
+            isinstance(lowering := node.meta["lowering"], ReductionLowering)
             and lowering.block_index == self.rdim.block_id
+        )
+
+    def _selects_over_rdim(self, node: torch.fx.Node) -> bool:
+        """Whether a sort or top-k orders along the rolled dim."""
+        if node.target is torch.ops.aten.topk.default:
+            source, _k, dim, _largest = topk_args(node)
+        else:
+            source = node.args[0]
+            dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+        assert isinstance(source, torch.fx.Node) and isinstance(dim, int)
+        value = source.meta["val"]
+        assert isinstance(value, torch.Tensor)
+        return (
+            CompileEnvironment.current().get_block_id(value.shape[dim])
+            == self.rdim.block_id
         )
 
     def should_go_in_inner_graph(self, node: torch.fx.Node) -> bool:
@@ -241,34 +288,21 @@ class ReductionRoller:
                 "hl.associative_scan operations are not compatible with reduction rolling"
             )
 
-        if node.target in (
-            torch.ops.aten.topk.default,
-            torch.ops.aten.sort.default,
-            torch.ops.aten.sort.stable,
+        if (
+            node.target in _SELECTIONS
+            and self._selects_over_rdim(node)
+            and not self.is_reduction(node)
         ):
             # Ordering needs every value of its selected axis. Top-k shrinks
             # that axis, so output-shape placement would leave it outside the
             # rolled producer loop, observing only its last chunk. Sorting each
             # chunk independently likewise lacks a cross-chunk merge. Other
-            # axes remain independent and may still be rolled normally.
-            source = node.args[0]
-            assert isinstance(source, torch.fx.Node)
-            value = source.meta["val"]
-            assert isinstance(value, torch.Tensor)
-            position = 2 if node.target is torch.ops.aten.topk.default else 1
-            dim = (
-                node.args[position]
-                if len(node.args) > position
-                else node.kwargs.get("dim", -1)
+            # axes remain independent and may still be rolled normally.  A
+            # backend that merges a top-k across chunks rolls it as a
+            # reduction (``is_reduction``).
+            raise NotImplementedError(
+                "selection axes require complete input or a cross-chunk merge"
             )
-            assert isinstance(dim, int)
-            if (
-                CompileEnvironment.current().get_block_id(value.shape[dim])
-                == self.rdim.block_id
-            ):
-                raise NotImplementedError(
-                    "selection axes require complete input or a cross-chunk merge"
-                )
 
         if is_for_loop_target(node.target) or node.target is _if:
             if is_for_loop_target(node.target):
