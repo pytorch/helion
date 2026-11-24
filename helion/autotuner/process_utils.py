@@ -105,14 +105,80 @@ def isolate_forked_worker() -> None:
             cls.set_lock(lock)
 
 
+# ``multiprocessing.process._cleanup`` (run by every ``Process.start`` and
+# ``active_children``) reads ``_popen`` of the children it listed without a
+# check before Python 3.12, and ``close`` sets it to None: a thread starting
+# a process of its own while a child listed for it is closed here would fail
+# with an AttributeError (CPython gh-104536, fixed in 3.12.0 beta 1).
+_CLOSE_IS_THREAD_SAFE = sys.version_info >= (3, 12)
+
+
+def release_exited_process(process: mp.process.BaseProcess) -> None:
+    """Free what the process object of a joined child holds (two pipe
+    descriptors), for the caller to drop its reference.
+
+    Closed where that is safe beside other threads' process starts
+    (``_CLOSE_IS_THREAD_SAFE``). On older Pythons the object is left to the
+    reference count, which frees the descriptors once the caller and
+    ``multiprocessing`` (whose list a joined child has left) let go of it.
+
+    A child without an exit status is dropped as well: where the system
+    reaps the child itself (SIGCHLD ignored) or other code in the process
+    does (a ``waitpid`` for any child), ``multiprocessing`` never learns
+    that it exited, and ``close`` refuses such an object. It is
+    taken off ``multiprocessing``'s list of children (a set, private to
+    CPython), which would otherwise keep it, and its descriptors, for good.
+    """
+    if process.exitcode is None:
+        mp.process._children.discard(process)  # pyrefly: ignore[missing-attribute]
+    elif _CLOSE_IS_THREAD_SAFE:
+        process.close()
+
+
+def process_exited(process: mp.process.BaseProcess) -> bool:
+    """Whether the started child ``process`` has exited (``is_alive`` reaps
+    with ``WNOHANG``).
+
+    Where the system reaps the child itself (SIGCHLD ignored, by Python or
+    by other code), or other code in the process reaps it (a ``waitpid``
+    for any child), no exit status is to be had and ``is_alive`` stays true
+    for good. The system is asked then: a child that is no child of this
+    process to wait for has gone. The call reaps nothing, so
+    ``multiprocessing`` still gets the exit status where there is one.
+    (``os.waitid`` is missing on macOS before Python 3.13: there such a
+    child counts as running until its deadline.)
+    """
+    if not process.is_alive():
+        return True
+    pid = process.pid
+    assert pid is not None
+    if not hasattr(os, "waitid"):
+        return False
+    try:
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        return True
+    return False
+
+
+def signal_process_group(pid: int, sig: signal.Signals) -> bool:
+    """Signal the process group that the child ``pid`` leads; whether there
+    was one to signal."""
+    try:
+        os.killpg(pid, sig)
+    except (PermissionError, ProcessLookupError):
+        return False
+    return True
+
+
 def signal_process_tree(process: mp.process.BaseProcess, sig: signal.Signals) -> None:
     pid = process.pid
-    if pid is not None:
-        try:
-            os.killpg(pid, sig)
-            return
-        except (PermissionError, ProcessLookupError):
-            pass
+    if pid is None:
+        # Never started (its launch failed, say): nothing to signal, and
+        # ``terminate``/``kill`` raise an AttributeError for such a process.
+        return
+    if signal_process_group(pid, sig):
+        return
     with contextlib.suppress(OSError):
         if sig == signal.SIGTERM:
             process.terminate()

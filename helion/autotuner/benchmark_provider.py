@@ -245,9 +245,10 @@ class _BaselineAttemptError(Exception):
     """A baseline attempt that failed before its run: its precompile
     subprocess did not live to report -- killed past
     ``autotune_compile_timeout`` (``timed_out``) rather than compiled
-    in-process without a deadline, or dead from a signal (a crash in the
-    backend compiler) rather than repeated in-process, where it would end the
-    autotune -- or, in a distributed search, it reported a compile error
+    in-process without a deadline, or dead from a signal or failed without
+    a result (a crash in the backend compiler) rather than repeated
+    in-process, where it would end the autotune -- or it reported a failure
+    this process could not read, or, in a distributed search, a compile error
     where a peer rank's finished, or a peer rank failed the attempt
     (``_shared_baseline_failure``).  ``back_off``: a smaller config may avoid
     it (``_can_back_off_baseline``); when every attempt of the autotuning
@@ -2123,11 +2124,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         only in-process, where no deadline reaches the backend compiler:
         ptxas ran for over two hours on the 8.7 MB PTX of an ``hl.rand``
         kernel's default config (block size 32) and hung a cold autotune
-        before its search began.  A precompile killed at the deadline or dead
-        from a signal (a crash the in-process compile would repeat here)
-        fails the attempt with ``_BaselineAttemptError``; one that
-        finished, failed (the attempt's run reports the failure as it always
-        has) or could not start leaves the attempt as without a pool
+        before its search began.  A precompile killed at the deadline, dead
+        from a signal (a crash the in-process compile would repeat here),
+        failed without a result, or failed with a result this process could
+        not read (either may hide such a crash) fails the attempt with
+        ``_BaselineAttemptError``; one that finished, failed with an error
+        it reported (the attempt's run reports the failure as it always has)
+        or could not start leaves the attempt as without a pool
         (``autotune_precompile`` off, or a backend such as CuTe without one).
 
         The ranks of a distributed search fail an attempt alike, so all back
@@ -2236,11 +2239,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         specialization the run then loads from the cache
         (``_create_precompile_future``).  Returns ``(failed, reported)``:
         the attempt's failure when the subprocess did not live to report --
-        killed at the deadline, with the compilers it started, or dead from
-        a signal -- or reported an unrecoverable runtime error (a spawned
-        child runs the kernel, on its own device context), and the error a
-        precompile that failed reported, both None when it finished or could
-        not start.  The precompile reports no failure itself
+        killed at the deadline, with the compilers it started, dead from a
+        signal, or failed without a result -- when it failed and its result
+        could not be read here, or when it reported an unrecoverable runtime
+        error (a spawned child runs the kernel, on its own device context);
+        and the error a precompile that failed reported, both None when it
+        finished or could not start.  The precompile reports no failure itself
         (``report_failures``): the attempt's run that follows reports it,
         once.  An unrecoverable runtime error from the host code a fork
         precompile runs in this process is raised, as for a candidate."""
@@ -2261,8 +2265,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"{future.failure_error()}, killed after {future.elapsed:.1f}s",
                 timed_out=True,
             ), None
-        if future.exit_signal is not None:
+        if future.exit_signal is not None or future.died_without_result:
             return _BaselineAttemptError(str(future.failure_error())), None
+        if future.result_unreadable and not future.ok:
+            # What the failed child reported is lost; it may have been an
+            # error this process must not repeat, so the attempt fails too.
+            return _BaselineAttemptError(
+                "the precompile subprocess's result could not be read: "
+                f"{future.failure_error()}"
+            ), None
         error = future.failure_error()
         if error is not None and match_unrecoverable_runtime_error(error):
             # The child's: this process's device is fine, so the attempt
@@ -3330,11 +3341,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 if futures is None:
                     return inline_compile_times.get(valid_indices[index])
                 future = futures[index]
-                return (
-                    future.elapsed
-                    if future.process is not None and future.started
-                    else None
-                )
+                # Only a future whose child ran has a compile time.
+                return future.elapsed if future.ran_child else None
 
             def record_untimed_result(
                 index: int, is_working: bool, reason: str

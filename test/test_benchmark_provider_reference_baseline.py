@@ -6,13 +6,16 @@ import errno
 import functools
 import logging
 import math
+import multiprocessing as mp
 import os
 from pathlib import Path
+import pickle
 import re
 import signal
 import subprocess
 import tempfile
 import time
+import traceback
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -977,12 +980,13 @@ def _die_from_a_signal() -> None:
     os.kill(os.getpid(), signal.SIGKILL)
 
 
-def test_a_baseline_precompile_that_dies_from_a_signal_backs_off() -> None:
-    # A child that dies from a signal before writing a result crashed in
-    # the backend compiler, which an in-process compile would repeat in
-    # this process, ending the autotune: the attempt fails instead, and the
-    # reference backs off to block size 16 as past the deadline.  The
-    # crashed config never compiles or runs in-process again.
+def _assert_failed_precompile_backs_off(
+    reason: str, dies: Callable[[], object] = _die_from_a_signal
+) -> None:
+    """The reference backs off from block size 32, whose fork precompile
+    kills its child (or fails as ``dies`` does), to 16, with ``reason`` in
+    its warning; the crashed config never compiles or runs in-process
+    again."""
     precompiled: list[int] = []
     compiled: list[int] = []
     spec = _Spec(
@@ -994,7 +998,7 @@ def test_a_baseline_precompile_that_dies_from_a_signal_backs_off() -> None:
         assert isinstance(config, helion.Config)
         size = max(config.config["block_sizes"])
         precompiled.append(size)
-        return _die_from_a_signal if size >= 32 else lambda: True
+        return dies if size >= 32 else lambda: True
 
     with patch(
         "helion.autotuner.precompile_future._prepare_precompiler_for_fork",
@@ -1010,12 +1014,100 @@ def test_a_baseline_precompile_that_dies_from_a_signal_backs_off() -> None:
     finally:
         provider.cleanup()
     (backoff,) = [w for w in log.warnings if "retrying the baseline" in w]
+    assert f"({reason}); retrying the baseline with block sizes [16]" in backoff, (
+        backoff
+    )
+
+
+def test_a_baseline_precompile_that_dies_from_a_signal_backs_off() -> None:
+    # A child that dies from a signal before writing a result crashed in
+    # the backend compiler, which an in-process compile would repeat in
+    # this process, ending the autotune: the attempt fails instead, and the
+    # reference backs off to block size 16 as past the deadline.
     # The signal's description is the platform's: "Killed", or "Killed: 9".
     killed = signal.strsignal(signal.SIGKILL)
-    assert (
-        f"(the precompile subprocess died from signal 9 ({killed}) before "
-        "reporting a result); retrying the baseline with block sizes [16]"
-    ) in backoff, backoff
+    _assert_failed_precompile_backs_off(
+        f"the precompile subprocess died from signal 9 ({killed}) before "
+        "reporting a result"
+    )
+
+
+def _raise_value_error() -> None:
+    raise ValueError("does not compile")
+
+
+def test_a_failed_baseline_precompile_whose_result_is_unreadable_backs_off() -> None:
+    # The child failed and reported why, and this process cannot read the
+    # report (no descriptor left, say): the error may be one that an
+    # in-process compile or run must not repeat, so the attempt fails
+    # rather than go on as after a compile error the child reported.
+    load = pickle.load
+    reads: list[object] = []
+
+    def unreadable_once(file: Any) -> object:
+        # Only a precompile's result, and only the first one read.
+        if os.path.basename(file.name).startswith("result_"):
+            reads.append(file)
+            if len(reads) == 1:
+                raise OSError(errno.EMFILE, "Too many open files")
+        return load(file)
+
+    with patch("helion.autotuner.precompile_future.pickle.load", unreadable_once):
+        _assert_failed_precompile_backs_off(
+            "the precompile subprocess's result could not be read: "
+            "[Errno 24] Too many open files",
+            _raise_value_error,
+        )
+
+
+def _exit_with_a_status() -> None:
+    os._exit(1)
+
+
+def test_a_baseline_precompile_that_exits_without_a_result_backs_off() -> None:
+    # A child that fails without a result, by the backend compiler's exit
+    # or with a result it could not write, reported nothing: what the
+    # compile does in this process is as unknown as after a signal.
+    _assert_failed_precompile_backs_off(
+        "the precompile subprocess exited before reporting a result (exit status 1)",
+        _exit_with_a_status,
+    )
+
+
+def _back_off_with_sigchld_ignored() -> None:
+    """Fork target: exits 0 when the reference backs off as well in a
+    process that ignores SIGCHLD, where the child's signal is not known."""
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    try:
+        # The kernel runs on CPU, and a forked process cannot synchronize
+        # the CUDA device that an earlier test initialized in its parent.
+        with patch.object(benchmark_provider_module, "synchronize_device"):
+            _assert_failed_precompile_backs_off(
+                "the precompile subprocess exited before reporting a result "
+                "(its exit status is not to be had: the system or other code "
+                "in this process reaped it)"
+            )
+    except BaseException:
+        traceback.print_exc()
+        os._exit(1)
+    os._exit(0)
+
+
+@pytest.mark.skipif(
+    "fork" not in mp.get_all_start_methods() or not hasattr(os, "waitid"),
+    reason="requires the fork start method, and os.waitid to see the child exit",
+)
+def test_a_baseline_precompile_that_dies_backs_off_where_sigchld_is_ignored() -> None:
+    # No exit status is to be had there, so no signal either: a child that
+    # left no result still counts as crashed, not as reporting an error,
+    # after which the attempt would compile the config in this process.
+    process = mp.get_context("fork").Process(target=_back_off_with_sigchld_ignored)
+    process.start()
+    process.join(120)
+    if process.is_alive():
+        process.kill()
+        process.join(60)
+    assert process.exitcode == 0
 
 
 def test_every_rank_backs_off_when_a_peer_rank_hits_the_deadline() -> None:
