@@ -6,6 +6,7 @@ import functools
 import importlib.metadata
 import os
 import pathlib
+import re
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -20,7 +21,10 @@ from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
+from torch._inductor import lowering as inductor_lowering
+from torch._inductor.compile_fx import compile_fx
 from torch._inductor.custom_graph_pass import CustomGraphModulePass
+from torch._inductor.custom_graph_pass import CustomGraphPass
 from torch._inductor.decomposition import select_decomp_table
 from torch._inductor.graph import GraphLowering
 from torch._inductor.lowering import lowerings
@@ -48,6 +52,8 @@ from helion._testing.inductor_cpu import symbolic_size
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
+from itertools import starmap
+
 from helion.autotuner.benchmark_prelude import PreludeRefused
 import helion.inductor
 from helion.inductor import config as helion_config
@@ -58,10 +64,20 @@ from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
 from helion.inductor.fx_passes.post_grad import HelionPostGradPass
+from helion.inductor.lowering import register_lowerings
+from helion.inductor.lowering.max_pool_gradient import SCATTER_ADD
+from helion.inductor.lowering.max_pool_gradient import max_pool_gradient
+from helion.inductor.lowering.max_pool_gradient import pool_of
+from helion.inductor.lowering.max_pool_gradient import positive_zero
+from helion.inductor.lowering.max_pool_gradient import window_count
 from helion.inductor.lowering.mm import _computed_in_kernel
 from helion.inductor.lowering.mm import _read_past
 from helion.inductor.lowering.mm import _slices_keep
 from helion.inductor.lowering.mm import _zero_pad_source
+from helion.inductor.lowering.reduction_order import REDUCTIONS
+from helion.inductor.lowering.reduction_order import memory_order_permutation
+from helion.inductor.lowering.transposed_pads import PAD
+from helion.inductor.lowering.transposed_pads import lowering_of_pads
 from helion.inductor.support import split_k_reduction
 from helion.runtime.cute.structural_config import select_structural_policy
 from helion.runtime.ref_mode import RefMode
@@ -88,6 +104,24 @@ class Recorder(CustomGraphModulePass):
         return self._uuid
 
 
+class Keywords(CustomGraphPass):
+    """A post-grad pass that passes the arguments after the first of each
+    call of `target` as the keywords `names`, as some of Inductor's passes
+    write a node (normalization_aten_pass's aten.cat)."""
+
+    def __init__(self, target: torch._ops.OpOverload, *names: str) -> None:
+        self.target = target
+        self.names = names
+
+    def __call__(self, graph: torch.fx.Graph) -> None:
+        for node in graph.find_nodes(op="call_function", target=self.target):
+            node.kwargs = dict(zip(self.names, node.args[1:], strict=True))
+            node.args = node.args[:1]
+
+    def uuid(self) -> object:
+        return None
+
+
 class TestSourceHash(TestCase):
     def test_covers_subpackages(self):
         # _source_hash, in Inductor's FX graph cache key, hashes every module of
@@ -107,6 +141,7 @@ class TestSourceHash(TestCase):
             "fx_passes/online_softmax.py",
             "fx_passes/post_grad.py",
             "lowering/mm.py",
+            "lowering/reduction_order.py",
         }
         self.assertLessEqual(expected, hashed)
 
@@ -302,6 +337,320 @@ def _strided_copy_fake(
     x: torch.Tensor, size: list[int], stride: list[int]
 ) -> torch.Tensor:
     return x.new_empty(size)
+
+
+class TestReductionOrder(TestCase):
+    def test_reduced_dims_in_memory_order(self):
+        # The permutation that puts the reduced dims of the input in the order
+        # of their strides, at their own positions: a sum over N, H and W of a
+        # channels-last [128, 160, 28, 28] whose H and W are swapped in memory
+        # (strides [125440, 1, 160, 4480]) reduces over N, W and H.
+        def strided(size, stride):
+            return torch.empty_strided(size, stride, dtype=torch.bfloat16)
+
+        swapped = strided((128, 160, 28, 28), (125440, 1, 160, 4480))
+        self.assertEqual(memory_order_permutation(swapped, [0, 2, 3]), [0, 1, 3, 2])
+        self.assertEqual(memory_order_permutation(swapped, [-1, -2]), [0, 1, 3, 2])
+        # Kept dims stay where they are, whatever their strides: over C and H,
+        # H (stride 160) comes first, then C (stride 1).
+        self.assertEqual(memory_order_permutation(swapped, [1, 2]), [0, 2, 1, 3])
+        # Reduced dims in memory order already: NCHW, channels-last.
+        nchw = strided((128, 160, 28, 28), (125440, 784, 28, 1))
+        self.assertIsNone(memory_order_permutation(nchw, [0, 2, 3]))
+        nhwc = strided((128, 160, 28, 28), (125440, 1, 4480, 160))
+        self.assertIsNone(memory_order_permutation(nhwc, [0, 2, 3]))
+        # A transposed 2-D tensor reduced over every dim (dims None or []).
+        transposed = strided((48, 40), (1, 48))
+        self.assertEqual(memory_order_permutation(transposed, None), [1, 0])
+        self.assertEqual(memory_order_permutation(transposed, []), [1, 0])
+        # aten.any.dims keeps every dim for [] (the others reduce them all):
+        # nothing to permute.
+        self.assertIsNone(
+            memory_order_permutation(transposed, [], empty_reduces_all=False)
+        )
+        self.assertEqual(
+            memory_order_permutation(transposed, None, empty_reduces_all=False), [1, 0]
+        )
+        self.assertEqual(
+            tuple(aten.any.dims(torch.ones(2, 3, dtype=torch.bool), []).shape), (2, 3)
+        )
+        # A dim of one element has no place in memory.
+        single = strided((1, 6, 5), (1, 1, 6))
+        self.assertIsNone(memory_order_permutation(single, [0, 2]))
+        # Three reduced dims, a kept dim between them: [8, 3, 5, 7] stored as
+        # [7, 3, 8, 5].
+        mixed = strided((8, 3, 5, 7), (5, 40, 1, 120))
+        self.assertEqual(memory_order_permutation(mixed, [0, 2, 3]), [3, 1, 0, 2])
+        # A 0-dim tensor, which a sum over dim 0 or -1 reduces too.
+        scalar = torch.tensor(1.0)
+        for dims in ([0], [-1], None):
+            self.assertIsNone(memory_order_permutation(scalar, dims))
+
+    def test_registering_again_keeps_one_wrapper(self):
+        # helion.inductor._register() runs again in tests: a second wrapper
+        # would apply a lowering twice, and permute a reduction's input twice,
+        # which undoes a swap of two dims.
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD]
+        before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
+        register_lowerings()
+        after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
+        self.assertEqual(after, before)
+
+
+class TestMaxPoolGradient(TestCase):
+    def test_window_count(self):
+        # The most windows one input position lies in: one where they do not
+        # overlap (kernel 2 and stride 2, kernel 3 and stride 3), two per dim
+        # for kernel 3 and stride 2 (four in 2-D), and kernel per dim at
+        # stride 1.
+        self.assertEqual(window_count([2, 2], [2, 2]), 1)
+        self.assertEqual(window_count([3, 3], [2, 2]), 4)
+        self.assertEqual(window_count([3, 3], [3, 3]), 1)
+        self.assertEqual(window_count([3, 2], [1, 2]), 3)
+        self.assertEqual(window_count([7, 7], [1, 1]), 49)
+
+    def test_pool_of(self):
+        # The offsets-to-indices node behind the scatter_add's index, through a
+        # contiguous clone, views and the unbatched form's unsqueeze; None for
+        # an index of any other source.
+        def fn(offsets, unbatched, src):
+            to_indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default
+            indices = to_indices(offsets, [2, 2], [8, 8], [2, 2], [0, 0], [1, 1])
+            index = indices.contiguous().view(32, 16)
+            indices = to_indices(unbatched, [2, 2], [8, 8], [2, 2], [0, 0], [1, 1])
+            unsqueezed = indices.unsqueeze(0).contiguous().view(16, 16)
+            full = torch.zeros(32, 64)
+            return (
+                torch.scatter_add(full, 1, index, src),
+                torch.scatter_add(full[:16], 1, unsqueezed, src[:16]),
+                torch.scatter_add(full, 1, index % 7, src),
+            )
+
+        offsets = torch.randint(0, 4, (2, 16, 4, 4), dtype=torch.int8)
+        unbatched = torch.randint(0, 4, (16, 4, 4), dtype=torch.int8)
+        gm = make_fx(fn)(offsets, unbatched, torch.randn(32, 16))
+        pooled, unsqueezed, other = [
+            n for n in gm.graph.nodes if n.target is SCATTER_ADD
+        ]
+        pool = pool_of(pooled.args[2])
+        self.assertIsNotNone(pool)
+        self.assertEqual(pool.args[1:], ([2, 2], [8, 8], [2, 2], [0, 0], [1, 1]))
+        self.assertIsNotNone(pool_of(unsqueezed.args[2]))
+        self.assertIsNone(pool_of(other.args[2]))
+
+    def test_positive_zero(self):
+        # The fills the gather may drop: 0 and +0.0. A -0.0 keeps its sign
+        # where no window adds, and False is no int fill.
+        self.assertTrue(positive_zero(0))
+        self.assertTrue(positive_zero(0.0))
+        self.assertFalse(positive_zero(-0.0))
+        self.assertFalse(positive_zero(False))
+        self.assertFalse(positive_zero(1.0))
+
+    def test_inert_without_the_helion_backend(self):
+        # Other backends' compiles (stock Inductor beside helion.inductor in
+        # one process) never reach the gather: it declines before it looks at
+        # the graph.
+        with config.patch(cuda_backend="triton"):
+            self.assertIsNone(max_pool_gradient(None, 1, None, None))
+
+    @staticmethod
+    def gradient(width):
+        """The scatter_add of a 2 x 2 max pool's gradient into [32, width]
+        planes, of 8 x 8 inputs where `width` is 64."""
+        to_indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default
+
+        def fn(offsets, src):
+            indices = to_indices(offsets, [2, 2], [8, 8], [2, 2], [0, 0], [1, 1])
+            full = torch.zeros(32, width, device=src.device)
+            return torch.scatter_add(full, 1, indices.contiguous().view(32, 16), src)
+
+        return fn
+
+    def test_gathers_the_pools_own_planes(self):
+        # A gather in one kernel, with no atomic add; planes that are not
+        # the pool's input (65 wide) keep the scatter.
+        for width, gathered in ((64, True), (65, False)):
+            with self.subTest(width=width):
+                sources = helion_sources(
+                    self.gradient(width),
+                    cuda_tensor(2, 16, 4, 4, dtype=torch.int8),
+                    cuda_tensor(32, 16),
+                    backend="triton",
+                    assert_indirect_indexing=False,
+                )
+                self.assertEqual(not any("atomic" in s for s in sources), gathered)
+
+    def test_dynamic_batch_declines(self):
+        # A pool over a dynamic batch: helion.inductor declines its dynamic
+        # size with Unsupported, where int() of a symbolic size would fail.
+        to_indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default
+
+        def fn(offsets, src):
+            indices = to_indices(offsets, [2, 2], [8, 8], [2, 2], [0, 0], [1, 1])
+            full = torch.zeros(offsets.shape[0] * 16, 64, device=src.device)
+            return torch.scatter_add(full, 1, indices.contiguous().view(-1, 16), src)
+
+        mode, s0 = symbolic_size(2)
+        offsets = cuda_tensor(s0, 16, 4, 4, dtype=torch.int8, mode=mode)
+        src = cuda_tensor(s0 * 16, 16, mode=mode)
+        with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+            helion_sources(
+                fn, offsets, src, backend="triton", assert_indirect_indexing=False
+            )
+
+    def test_keyword_arguments_decline(self):
+        # A scatter_add, or the pool's offsets_to_indices, whose arguments a
+        # post-grad pass passes as keywords keeps the scatter, where the
+        # pool's arguments read by position would fail ("ValueError: not
+        # enough values to unpack (expected at least 5, got 4)").
+        to_indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default
+        names = ("kernel_size", "input_size", "stride", "padding", "dilation")
+        for keywords in (
+            Keywords(SCATTER_ADD, "dim", "index", "src"),
+            Keywords(to_indices, *names),
+        ):
+            with self.subTest(str(keywords.target)):
+                sources = helion_sources(
+                    self.gradient(64),
+                    cuda_tensor(2, 16, 4, 4, dtype=torch.int8),
+                    cuda_tensor(32, 16),
+                    backend="triton",
+                    assert_indirect_indexing=False,
+                    post_grad_custom_post_pass=keywords,
+                )
+                self.assertTrue(any("atomic" in s for s in sources))
+
+    def test_keeps_a_cpu_scatter(self):
+        # A CPU graph that cuda_backend "helion" compiles keeps Inductor's
+        # scatter; the compile stops once its output code is written. Inductor
+        # falls back to aten's scatter_reduce_ on the CPU only with
+        # cpp.fallback_scatter_reduce_sum on and where more than one thread may
+        # run (use_scatter_fallback()), which an xdist worker given one OpenMP
+        # thread (test/conftest.py) is not: the patch keeps the fallback there.
+        codes = []
+
+        def capture(code):
+            codes.append(code)
+            raise RuntimeError("written")
+
+        offsets = torch.randint(0, 4, (2, 16, 4, 4), dtype=torch.int8)
+        src = torch.randn(32, 16)
+        gm = make_fx(self.gradient(64), tracing_mode="fake")(offsets, src)
+        with (
+            fresh_cache(),
+            patch.object(GraphLowering, "save_output_code", capture),
+            config.patch(
+                {
+                    "cuda_backend": "helion",
+                    "cpp.dynamic_threads": True,
+                    "cpp.fallback_scatter_reduce_sum": True,
+                }
+            ),
+            self.assertRaisesRegex(Exception, "written"),
+        ):
+            compile_fx(gm, [offsets, src])
+        (code,) = codes
+        self.assertIn("aten.scatter_reduce_", code)
+
+
+# The copy of a pad's transpose (helion.inductor.lowering.transposed_pads):
+# one load of the stored pad, one store.
+TRANSPOSED_COPY = re.compile(r"tmp0 = in0\[tile_y, tile_x\][^\n]*\n\s+out0\[")
+
+
+def pad_value(*x):
+    """A pointwise value of six inputs, which Inductor stores for its pads."""
+    return x[0] + x[1] * x[2] - x[3] / (1 + x[4].abs()) + x[5]
+
+
+class TestTransposedPads(TestCase):
+    """A pad and its transposes of one value, compiled on the CPU: the value
+    computed into the pad and the transposes copying it, or the declines."""
+
+    def sources(self, fn, *shapes):
+        args = list(starmap(cuda_tensor, shapes))
+        return helion_sources(fn, *args, backend="triton")
+
+    def test_computed_into_the_pad(self):
+        def fn(*x):
+            z = pad_value(*x)
+            return F.pad(z.t(), (0, 0, 0, 3)), F.pad(z, (0, 3))
+
+        sources = self.sources(fn, *[(16, 37)] * 6)
+        self.assertEqual(len(sources), 3)
+        self.assertTrue(any(TRANSPOSED_COPY.search(s) for s in sources))
+
+    def test_another_reader_keeps_the_stored_value(self):
+        # z read by z.sum(-1) too, or the parent of the view the pads read:
+        # z stays stored beside its sum, and one kernel writes both pads
+        # from it, where computing z into the pad takes three kernels.
+        def summed(*x):
+            z = pad_value(*x)
+            return F.pad(z.t(), (0, 0, 0, 3)), F.pad(z, (0, 3)), z.sum(-1)
+
+        def viewed(*x):
+            z = pad_value(*x)
+            v = z.reshape(2, 8, 37)
+            return F.pad(v.permute(0, 2, 1), (0, 3)), F.pad(v, (0, 0, 0, 3)), z.sum(-1)
+
+        for fn in (summed, viewed):
+            with self.subTest(fn.__name__):
+                sources = self.sources(fn, *[(16, 37)] * 6)
+                self.assertEqual(len(sources), 2)
+                self.assertIn("torch.sum(", sources[0])
+
+    def test_other_padding_pads_its_own(self):
+        # A transpose padded by 2 beside the pad by 3: its own pad of the
+        # stored value, [39, 16], not a copy of the pad's [40, 16].
+        def fn(*x):
+            z = pad_value(*x)
+            return F.pad(z.t(), (0, 0, 0, 2)), F.pad(z, (0, 3))
+
+        sources = self.sources(fn, *[(16, 37)] * 6)
+        self.assertFalse(any(TRANSPOSED_COPY.search(s) for s in sources))
+        self.assertTrue(any("hl.tile([39, 16])" in s for s in sources))
+
+    def test_a_transpose_read_by_a_matmul(self):
+        # z.t() read by a matmul, not a pad: no pad of it is copied.
+        def fn(*args):
+            *x, w = args
+            z = pad_value(*x)
+            return F.pad(z, (0, 3)), z.t() @ w
+
+        sources = self.sources(fn, *[(16, 37)] * 6, (16, 8))
+        self.assertFalse(any(TRANSPOSED_COPY.search(s) for s in sources))
+
+    def test_a_keyword_dim_of_a_view(self):
+        # z.unsqueeze(0) padded and transposed copies the pad; with its dim
+        # a keyword, as a post-grad pass may pass it, the pads decline, where
+        # the view lowered again without its dim would fail ("TypeError:
+        # unsqueeze() missing 1 required positional argument: 'dim'").
+        def fn(*x):
+            z = pad_value(*x).unsqueeze(0)
+            return F.pad(z.permute(0, 2, 1), (0, 0, 0, 3)), F.pad(z, (0, 3))
+
+        args = [cuda_tensor(16, 37) for _ in range(6)]
+        for keywords in (None, Keywords(aten.unsqueeze.default, "dim")):
+            sources = helion_sources(
+                fn, *args, backend="triton", post_grad_custom_post_pass=keywords
+            )
+            copied = any(TRANSPOSED_COPY.search(s) for s in sources)
+            self.assertEqual(copied, keywords is None)
+
+    def test_a_declined_pad_goes_to_the_replaced_lowering(self):
+        # A user's lowering of aten.constant_pad_nd that this one replaced
+        # lowers every pad it declines (all of them for another backend).
+        calls = []
+
+        def users(*args):
+            calls.append(args)
+            return "padded"
+
+        graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
+        with V.set_graph_handler(graph), config.patch(cuda_backend="triton"):
+            self.assertEqual(lowering_of_pads(users)("x", [0, 3]), "padded")
+        self.assertEqual(calls, [("x", [0, 3])])
 
 
 class TestCatReductions(TestCase):
