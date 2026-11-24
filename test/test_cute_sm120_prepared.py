@@ -73,6 +73,32 @@ def _w4a4_prepared(a, sa, g, w, sw_blocked, pts, out):
     return out
 
 
+def _w4a4_row_pts(a, sa, g, w, sw, pts, out):
+    """``_w4a4`` with a scale per output column (ExecuTorch's ROW_PTS of a fused projection)."""
+    m, _ = a.shape
+    n = w.shape[0]
+    for row, col in hl.tile([m, n]):
+        acc = hl.zeros([row, col], dtype=torch.float32)
+        acc = hl.dot_scaled(
+            a[row, :], sa[row, :], "e2m1", w[col, :].T, sw[col, :], "e2m1", acc=acc
+        )
+        out[row, col] = (acc * g[row][:, None] * pts[col][None, :]).to(out.dtype)
+    return out
+
+
+def _w4a4_row_pts_prepared(a, sa, g, w, sw_blocked, pts, out):
+    m, kh = a.shape
+    n = w.shape[0]
+    for row, col in hl.tile([m, n]):
+        acc = hl.zeros([row, col], dtype=torch.float32)
+        sw = weight_scales(sw_blocked, col, kh // 8)
+        acc = hl.dot_scaled(
+            a[row, :], sa[row, :], "e2m1", w[col, :].T, sw, "e2m1", acc=acc
+        )
+        out[row, col] = (acc * g[row][:, None] * pts[col][None, :]).to(out.dtype)
+    return out
+
+
 def _w4a4_misread(a, sa, g, w, sw_blocked, pts, out):
     """``_w4a4_prepared`` reading the gate half's interleaved rows of a plain blocked tensor: not the weight's."""
     m, kh = a.shape
@@ -472,6 +498,9 @@ def _cpu_bound(form: str) -> object:
     )
     if form == "w4a4":
         kernel, args = _w4a4_prepared, _prepared_w4a4_args(_w4a4_inputs(m, n, k, "cpu"))
+    elif form == "w4a4_row_pts":
+        args = _prepared_w4a4_args(_w4a4_inputs(m, n, k, "cpu"))
+        kernel, args[5] = _w4a4_row_pts_prepared, torch.empty(n)
     elif form == "gate_up":
         kernel, args = (
             _gate_up_prepared,
@@ -526,6 +555,13 @@ class TestSm120PreparedPlan(TestCase):
         self.assertIn("_prepare(sa, workspace).launch", source)
         self.assertIn(
             "cute.recast_ptr(sb.iterator, dtype=cutlass.Float8E4M3FN)", source
+        )
+        self.assertIs(plan["column_pts"], False)
+        # A scale per output column (ExecuTorch's ROW_PTS): the same prepared plan with the row-and-column epilogue.
+        row_pts = self._plan("w4a4_row_pts")
+        self.assertEqual(
+            (row_pts["rhs_blocked"], row_pts["column_pts"], row_pts["workspace_bytes"]),
+            (True, True, mp * kp // 32),
         )
 
     def test_gate_up_blocked_weight_scales_take_the_native_plan(self) -> None:
@@ -628,8 +664,14 @@ class TestSm120PreparedPlan(TestCase):
         )
 
 
-# The prepared plans the GPU tests run, (kernel, arguments, MMA kind): the blocked weight scales at both CTA tile Ks,
-# the gate|up halves' interleaved blocked scales, and a pre-decoded W4A8 weight in float8 and in uint8 storage.
+def _w4a4_row_pts_args(args):
+    """``_w4a4_inputs`` with a pts per output column (``_w4a4_row_pts``)."""
+    return [*args[:5], torch.rand(args[3].shape[0]) + 0.5, args[6]]
+
+
+# The prepared plans the GPU tests run, (kernel, arguments, MMA kind): the blocked weight scales at both CTA tile Ks
+# and with a pts per output column, the gate|up halves' interleaved blocked scales, and a pre-decoded W4A8 weight in
+# float8 and in uint8 storage.
 _PREPARED_PLANS = {
     "w4a4_tile_k_128": (
         _kernel(_w4a4_prepared, cute_scaled_tile_k=128),
@@ -639,6 +681,11 @@ _PREPARED_PLANS = {
     "w4a4_tile_k_256": (
         _kernel(_w4a4_prepared, cute_scaled_tile_k=256),
         _prepared_w4a4_args(_w4a4_inputs(512, 384, 1024, "cpu")),
+        "kind::mxf4nvf4",
+    ),
+    "w4a4_row_pts": (
+        _kernel(_w4a4_row_pts_prepared),
+        _prepared_w4a4_args(_w4a4_row_pts_args(_w4a4_inputs(512, 384, 1024, "cpu"))),
         "kind::mxf4nvf4",
     ),
     "gate_up": (
@@ -693,6 +740,14 @@ class TestSm120PreparedGpu(RefEagerTestDisabled, TestCase):
                     _kernel(_w4a4_prepared, cute_scaled_tile_k=tile_k),
                     _prepared_w4a4_args(args),
                 )
+        # A scale per output column (ExecuTorch's ROW_PTS).
+        args[5] = torch.rand(args[3].shape[0], device=DEVICE) + 0.5
+        self._same(
+            _kernel(_w4a4_row_pts),
+            args,
+            _kernel(_w4a4_row_pts_prepared),
+            _prepared_w4a4_args(args),
+        )
 
     def test_blocked_sign_bits_are_ignored(self) -> None:
         # ``hl.dot_scaled`` reads E4M3 scales as unsigned and so does the MMA: a pre-blocked tensor whose bytes keep

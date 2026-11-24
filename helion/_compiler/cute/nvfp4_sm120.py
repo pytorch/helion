@@ -7,8 +7,11 @@ It proves the W4A4 contraction of an NVFP4 LLM FFN layer,
 with plain full-K loads of the packed operands (``uint8 [rows, K / 2]``, two E2M1 values per byte, low nibble
 first), per-16 ``float8_e4m3fn`` block scales ``[rows, K / 16]`` (unsigned UE4M3, as ``hl.dot_scaled`` documents
 them), a zero FP32 carry, an FP32 row vector ``g`` broadcast along N and a one-element FP32 tensor ``pts``,
-multiplied in that order, and at most one rounding to the bf16 / fp16 output.  The fused gate_up form computes two
-such contractions over one activation with the same ``g`` and stores
+multiplied in that order, and at most one rounding to the bf16 / fp16 output.  ``pts`` may also hold one value per
+output column, ``pts[col]`` broadcast along M (``* pts[n]`` in place of ``* pts[0]``: a per-output-column
+scale, e.g. one per-tensor scale per part of a fused projection such as the attention's qkv, expanded to the
+part's rows).
+The fused gate_up form computes two such contractions over one activation with the same ``g`` and stores
 
     gate = round(acc_gate * g[m] * pts_gate), up = round(acc_up * g[m] * pts_up)
     out = round(round(gate / (1 + exp(-gate))) * up)
@@ -34,7 +37,8 @@ bf16 / fp16), a non-flat ``pid_type`` (the SM120 planners launch flat), and a ga
 Both run on the SM120 warp-level block-scaled GEMM (``sm120_block_scaled_plan``) with
 ``cute.nvgpu.warp.MmaMXF4NVF4Op`` (``mma.sync.aligned.m16n8k64.row.col.kind::mxf4nvf4.block_scale.scale_vec::4X``):
 the host entry (``sm120_block_scaled_entry``) packs the scales into the blocked layout of the plan workspace, then
-runs the GEMM on the operands in place with the row-scale epilogue mode, or with the gate_up mode over one view of
+runs the GEMM on the operands in place with the row-scale epilogue mode (``Sm120VectorScaleEpilogue``, or
+``Sm120RowColumnScaleEpilogue`` for a per-column ``pts``), or with the gate_up mode over one view of
 the gate|up weight interleaved by the epilogue's column block.  That view needs ``w_up`` to start ``N / 2`` rows
 after ``w_gate`` in one storage: a runtime fact keyed in the bound kernel, so a binding with other storage does not
 take the gate_up plan.
@@ -126,6 +130,9 @@ class Nvfp4Match:
     # the weight's scales come pre-blocked (``sm120_prepared_scales``): ``scale_b`` is the 1-D blocked tensor (both
     # halves of a gate|up weight, interleaved; ``scale_b_up`` is then None), read by the GEMM in place
     rhs_blocked: bool = False
+    # row-scale form with ``pts`` one value per output column (``pts[col]``: a per-output-column scale, e.g. of
+    # a fused projection) rather than one element
+    column_pts: bool = False
 
 
 class _DotOperands(NamedTuple):
@@ -241,13 +248,13 @@ def _epilogues(
     col: object,
     dtype: torch.dtype,
 ) -> tuple[_ScaledDot, _ScaledDot | None] | None:
-    """The stored value's scaled dots: ``(gate, None)`` for the row-scale form (a per-tensor ``pts``), ``(gate,
-    up)`` for gate_up (one ``g``; each half's scale per tensor or per output column)."""
+    """The stored value's scaled dots: ``(gate, None)`` for the row-scale form (a per-tensor or per-column ``pts``),
+    ``(gate, up)`` for gate_up (one ``g``; each half's scale per tensor or per output column)."""
     rounded = strip_round(value, dtype)
     value = rounded if rounded is not None else value
     if len(dots) == 1:
         scaled = _scaled_dot(value, dots, row, col)
-        return (scaled, None) if scaled is not None and not scaled.per_column else None
+        return (scaled, None) if scaled is not None else None
     product = call_node(value, torch.ops.aten.mul.Tensor, 2)
     if product is None:
         return None
@@ -355,7 +362,7 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
     if tuple(resolve(x) for x in gate.g.shape) != (m,):
         return None
     # A per-tensor scale is one element, a per-column one an [N] vector; both halves share a per-tensor ``pts``
-    # (``pts_up`` None) or each scales its own half.
+    # (``pts_up`` None) or each scales its own half, and the row-scale form takes either.
     half_scales = [gate] if up is None else [gate, up]
     if any(
         tuple(resolve(x) for x in s.pts.shape) != ((n,) if s.per_column else (1,))
@@ -383,6 +390,7 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
         scale_b_up=up_ops.scale_b if up_ops is not None and not blocked else None,
         pts_up=None if shared else cast("_ScaledDot", up).pts,
         rhs_blocked=blocked,
+        column_pts=up is None and gate.per_column,
     )
 
 
@@ -545,6 +553,8 @@ class Sm120Nvfp4Plan(Sm120BlockScaledPlan):
     # ``Nvfp4Match.rhs_blocked``: ``rhs.scale`` is the pre-blocked weight scale tensor (both halves), which the GEMM
     # reads in place; the workspace and the preparation hold the activation's scales only
     rhs_blocked: bool = False
+    # ``Nvfp4Match.column_pts``: the row-scale form's ``pts`` holds one value per output column
+    column_pts: bool = False
 
     @property
     def workspace_bytes(self) -> int:
@@ -567,6 +577,7 @@ class Sm120Nvfp4Plan(Sm120BlockScaledPlan):
             "tile_k": self.tile_k,
             "gate_up": self.rhs_up is not None,
             "half_scales": self.pts_up is not None,
+            "column_pts": self.column_pts,
             "scale_words": self.scale_words,
             "rhs_blocked": self.rhs_blocked,
         }
@@ -621,4 +632,5 @@ def plan_nvfp4_sm120(graphs: Sequence[GraphInfo]) -> Sm120Nvfp4Plan | None:
         rhs_up=operands[2] if len(operands) == 3 else None,
         pts_up=match.pts_up,
         rhs_blocked=match.rhs_blocked,
+        column_pts=match.column_pts,
     )
