@@ -34,6 +34,7 @@ from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Identity
+from torch.utils._sympy.functions import ModularIndexing
 from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
@@ -64,8 +65,18 @@ if TYPE_CHECKING:
 
 # A tile name per dim, or 1 for a broadcast dim.
 TileShape = tuple[str | int, ...]
-TILE_NAMES = {"z0_": "tile_z", "y": "tile_y", "x": "tile_x", "r0_": "tile_r"}
+# w_ is no range tree of Inductor's: the outer tile of a pointwise axis the
+# kernel tiles as two (HelionKernel.split_axis()).
+TILE_NAMES = {
+    "z0_": "tile_z",
+    "w_": "tile_w",
+    "y": "tile_y",
+    "x": "tile_x",
+    "r0_": "tile_r",
+}
 TILE_AXES = {name: axis for axis, name in TILE_NAMES.items()}
+# The index of tile_w, the outer tile of a split axis (HelionKernel.split_axis()).
+SPLIT_INDEX = sympy.Symbol("w0", integer=True, nonnegative=True)
 ARG_REDUCTIONS = OrderedSet(["argmax", "argmin"])
 # The torch function that reduces a block for each plain reduction type.
 REDUCTION_FUNCTIONS = {
@@ -377,6 +388,10 @@ def exact_cast(src: torch.dtype | None, dst: torch.dtype | None) -> bool:
 # element four times over, where its [1024, 4] tile stores them in one run.
 RDIM_SEGMENTS_MAX = 4
 RDIM_SEGMENT_MIN = 16
+# The boundary, in bytes, that the spans of a view of spans
+# (HelionKernel.span_subscript()) must start on: the width of the widest packet
+# a lane loads.
+SPAN_ALIGNMENT = 16
 
 
 def as_less(relation: sympy.Rel) -> tuple[sympy.Basic, sympy.Basic, bool]:
@@ -454,8 +469,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.has_fp32_dot = False
         # The 16-bit dtypes of the dots' operands (split_k_reduction).
         self.half_dot_dtypes: OrderedSet[torch.dtype] = OrderedSet()
-        # Whether the kernel draws random numbers; see rand().
+        # Whether the kernel draws random numbers; see rand(), and whether it
+        # draws random integers (randint64()).
         self.uses_rand = False
+        self.uses_randint = False
         # Whether a persistent reduction names its rdim (rdim = ...), and the
         # parameter and subscript of a full rdim it defines rdim by; see
         # rdim_code() and codegen_rdim().
@@ -467,6 +484,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.outer_stores: dict[str, CSEVariable] = {}
         # Whether an indirect index needs a bounds check; see check_bounds().
         self.needs_bounds_check = False
+        # The ops only emitting the kernel finds it cannot express (randint64
+        # over more than 2**31 integers), which HelionScheduling reports as
+        # Unsupported after the emission; see randint64().
+        self.unsupported_ops: OrderedSet[str] = OrderedSet()
         # The values indices read, by the symbols that stand for them, and the
         # size of the dim each indexes.
         self.indirect: dict[sympy.Symbol, CSEVariable] = {}
@@ -485,6 +506,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # kernel emits its whole body over, and the segment's start while it
         # does; see pointwise_segments() and pointwise_segment().
         self.axis_cuts: dict[str, OrderedSet[int]] = {}
+        # The sizes by which an index that no view reads divides each axis or
+        # takes it modulo them (note_axis_divisors()), those of stores alone,
+        # and the axis tiled as two tiles, with the inner tile's extent
+        # (split_axis()).
+        self.axis_divisors: dict[str, OrderedSet[int]] = {}
+        self.store_divisors: dict[str, OrderedSet[int]] = {}
+        self.split: tuple[str, int] | None = None
         self.axis_segments: tuple[str, list[tuple[int, int]]] | None = None
         self.axis_segment: tuple[str, int] | None = None
 
@@ -529,6 +557,125 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             "r0_": self.numels["r0_"],
         }
         self.tile_ranges = {self.symbols[a]: self.extents[a] for a in self.axes}
+
+    def note_axis_divisors(self, index: sympy.Expr, output: bool) -> None:
+        """Keep the sizes by which `index`, over the tile indices, divides an
+        axis or takes it modulo them (axis_split()): 256 for y of the store of
+        MobileViT's unfold, which reads y as 36*(y // 256) + 432*(y % 256).
+        subscript() notes each index that it reads as spans or flat, which
+        a probe emitted before its segments may read either way, and a
+        store's (`output`) apart as well. A view's subscript notes none:
+        repeat_kv's [Hk, S, D] view read at z // 2 (quotient_subscript())
+        already is one. Only a tile index itself counts as divided: a sum's,
+        as Swin's roll reads (3 + y + 7*(z % 8)) % 56, is not noted, and its
+        index stays flat whatever the split."""
+        axis_of = {symbol: axis for axis, symbol in self.symbols.items()}
+        for term in index.atoms(FloorDiv, ModularIndexing, sympy.Mod):
+            base, *args = term.args
+            sizes = [int(arg) for arg in args if isinstance(arg, sympy.Integer)]
+            if base not in axis_of or len(sizes) < len(args):
+                continue
+            if isinstance(term, ModularIndexing):
+                divisor, modulus = sizes
+                sizes = [divisor, divisor * modulus] if divisor != 1 else [modulus]
+            self.axis_divisors.setdefault(axis_of[base], OrderedSet()).update(sizes)
+            if output:
+                self.store_divisors.setdefault(axis_of[base], OrderedSet()).update(
+                    sizes
+                )
+
+    def axis_split(self) -> tuple[str, int] | None:
+        """The pointwise axis that the kernel's indices no view reads divide,
+        or take modulo, by one size K below its extent that divides it
+        (note_axis_divisors()), and K: split_axis() tiles it as extent / K by
+        K, over which every such index is affine (a division of a sum of tile
+        indices, which note_axis_divisors() does not note, stays flat). None
+        where those indices divide another axis too, or one axis by several
+        sizes, or the innermost axis, since the split would leave them flat;
+        the rdim and an axis that a comparison of an index with an integer
+        cuts (note_axis_cut()) do not count: segments make such an axis
+        affine where they form (pointwise_segments()), and where they do
+        not, its masked accesses keep it as it was.
+
+        The innermost axis stays whole: split, its tile would hold runs of K
+        elements, where its accesses read whole runs of the axis. In the
+        band kernels of a Longformer training graph (better-benchmark's
+        sum_444779f98932_47e7063f), the x of 262656 = 512 * 513 that loads
+        divide by 513 would hold runs of 513 elements, odd and misaligned for
+        16-byte packets: two of its kernels took 146 and 184 us where they had
+        taken 114 and 111 (GB300, each after a full search).
+
+        A store's index must divide the axis by K: where only loads divide
+        it, the store is a tile store already, and the split buys no store
+        the CuTe backend could not prove apart. Such splits cost time: the
+        band copy of that Longformer graph, its y of 768 = 3 * 256 divided by
+        loads, and the broadcast copy of another (G02's
+        sum_7ba9dcb96142_39dafa96), its z of 2048 = 8 * 256, whose split only
+        turned the load in0[x + 257*(z % 256)] into in0[tile_z, tile_x],
+        drew slower configs for the graph's other kernels (the graphs at
+        x0.951 and x0.944 of their helion time on G02's final tree, each
+        confirmed in an interleaved A/B of three rounds)."""
+        divided: dict[str, list[int]] = {}
+        for axis, divisors in self.axis_divisors.items():
+            if axis == "r0_" or axis in self.axis_cuts:
+                continue
+            # A size of the whole extent divides nothing: y // E is 0 and
+            # y % E is y.
+            sizes = [size for size in divisors if size < int(self.extents[axis])]
+            if sizes:
+                divided[axis] = sizes
+        if len(divided) != 1:
+            return None
+        ((axis, sizes),) = divided.items()
+        innermost = self.outer_axes[-1]
+        if (
+            axis == innermost
+            or len(sizes) != 1
+            or sizes[0] <= 1
+            or int(self.extents[axis]) % sizes[0]
+            or sizes[0] not in self.store_divisors.get(axis, ())
+        ):
+            return None
+        return axis, sizes[0]
+
+    def split_axis(self, axis: str, inner: int) -> None:
+        """Tile pointwise `axis` as two tiles, tile_w over extent / inner and its
+        own over inner (axis_split()), with index a inner * tile_w + a
+        (tile_index()). Natural_tiling() tiles at most three pointwise dims,
+        Inductor's range trees, so it joins the fourth of MobileViT's unfold, a
+        cat of three trimmed [512, 4, 256, 40] parts copied to [512, 256, 3, 4,
+        36], into y = 256 * k + q, which the store divides back:
+
+            for tile_z, tile_y, tile_x in hl.tile([512, 1024, 36]):
+                tmp8 = in0[tile_z, tile_y, tile_x].to(torch.float32)
+                ...
+                out0[tile_x.index + 36*(tile_y.index.reshape([tile_y, 1]) // 256)
+                    + 432*((tile_y.index.reshape([tile_y, 1]) % 256))
+                    + 110592*tile_z.index.reshape([tile_z, 1, 1])] = ...
+
+        with two more stores, of the other parts, at 144 and 288. The CuTe
+        backend cannot prove the three apart across the lanes of a thread and
+        refuses 93% of the configs (56 of 60 random ones). Split, every load
+        and store is a view:
+
+            for tile_z, tile_w, tile_y, tile_x in hl.tile([512, 4, 256, 36]):
+                tmp8 = in0[tile_z, tile_w, tile_y, tile_x].to(torch.float32)
+                ...
+                out0[tile_z, tile_w, tile_y, tile_x] = tmp8.to(torch.bfloat16)
+
+        and the kernel takes 43 us where it took 68 (cold, each after a quick
+        search, on a GB300)."""
+        outer = int(self.extents[axis]) // inner
+        position = self.axes.index(axis)
+        self.axes = (*self.axes[:position], "w_", *self.axes[position:])
+        self.outer_axes = tuple(name for name in self.axes if name != "r0_")
+        self.symbols["w_"] = SPLIT_INDEX
+        self.extents["w_"] = sympy.Integer(outer)
+        self.extents[axis] = sympy.Integer(inner)
+        self.tile_ranges = {
+            self.symbols[name]: self.extents[name] for name in self.axes
+        }
+        self.split = (axis, inner)
 
     def partial_accumulate(
         self,
@@ -767,6 +914,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if symbol in self.range_tree_nodes
         }
         index = sympy.expand(sympy_subs(index, entries))
+        if self.split is not None:
+            # A split axis (split_axis()): index a is inner * tile_w + a.
+            axis, inner = self.split
+            symbol = self.symbols[axis]
+            outer = sympy.Mul(sympy.Integer(inner), SPLIT_INDEX)
+            index = sympy.expand(index.xreplace({symbol: sympy.Add(outer, symbol)}))
         if "y" in self.symbols and self.mix_order_reduction:
             # Split x (split_x()): index x is tile_x of split tile_y.
             x = self.symbols["x"]
@@ -920,15 +1073,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         *,
         output: bool = False,
         bounds: dict[str, sympy.Expr] | None = None,
+        spans: bool = True,
     ) -> tuple[HelionTensorArg, list[str], TileShape]:
         """The parameter and subscript that read `buffer` at `index`, and its shape.
 
         Tries an rdim segment's slice of the whole rdim (segment_subscript()), the
         buffer's own dims (dropping size-1 dims the index skips) or a
         tiled_view() (tiled_subscript()), for a load a gather_subscript() or a
-        quotient_subscript(), then a flat_subscript(). `bounds` are the extents a
-        masked load's mask bounds its tiles to (masked_extents()): the view
-        need only cover those, as the pad of x from 30522 to 30528 reads
+        quotient_subscript(), a span_subscript() unless `spans` is off, then a
+        flat_subscript(). `bounds` are the extents a masked load's mask bounds
+        its tiles to (masked_extents()): the view need only cover those, as the
+        pad of x from 30522 to 30528 reads
             tmp5 = hl.load(in0, [tile_y, tile_x], extra_mask=tmp4)
         of in0 [16384, 30522], where without them the view of an x of 30528
         would run past the storage and the load be flat:
@@ -947,6 +1102,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return gather
         if not output and (quotient := self.quotient_subscript(buffer, index, axes)):
             return quotient
+        # No view reads the index: it may divide an axis that tiled as two
+        # tiles would read through one (axis_split()).
+        self.note_axis_divisors(index, output)
+        if spans and (span := self.span_subscript(buffer, index, axes, output)):
+            return span
         return self.flat_subscript(buffer, index, axes, output=output)
 
     def tiled_subscript(
@@ -1087,15 +1247,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         axes: Sequence[str],
         lead: tuple[sympy.Symbol, sympy.Expr, str],
         lead_axes: Sequence[str],
+        output: bool = False,
     ) -> tuple[HelionTensorArg, list[str], TileShape] | None:
         """The parameter, subscript and shape that read `buffer` at `index`
         through a view whose first dim a leading index indexes, `lead`: its
         symbol in `index`, the dim's size and its code, a value read from
-        memory (gather_subscript()) or a tile's quotient (quotient_subscript()).
-        The view's other dims are the tiles of `axes` the leading index's
-        tiles `lead_axes` leave, which must come after those in the kernel's
-        axis order: Helion puts the leading index's tiles first in the
-        result."""
+        memory (gather_subscript()), a tile's quotient (quotient_subscript())
+        or the span the other tiles select (span_subscript()). The view's
+        other dims are the tiles of `axes` the leading index's tiles
+        `lead_axes` leave, which must come after those in the kernel's axis
+        order: Helion puts the leading index's tiles first in the result. An
+        `output` view is a parameter written."""
         symbol, size, code = lead
         other = [axis for axis in axes if axis not in lead_axes]
         if [axis for axis in self.axes if axis in axes] != [*lead_axes, *other]:
@@ -1110,7 +1272,123 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return None
         tiles = [TILE_NAMES[axis] for axis in other]
         coordinates = [code, *map(self.coordinate, tiles)]
-        return self.tensor_arg(view), coordinates, self.value_shape(axes)
+        return self.tensor_arg(view, output=output), coordinates, self.value_shape(axes)
+
+    def span_subscript(
+        self,
+        buffer: IRNode,
+        index: sympy.Expr,
+        axes: Sequence[str],
+        output: bool = False,
+    ) -> tuple[HelionTensorArg, list[str], TileShape] | None:
+        """The parameter, subscript and shape that read (or, for an `output`,
+        write) `buffer` at an index that adds the innermost tile's index, with
+        coefficient 1, to an offset the other tiles select that is a multiple
+        of the innermost tile's extent: a view of the storage as spans of that
+        extent, whose first dim the offset's span indexes. Swin's window
+        partition after a roll, over [28672, 7, 128] tiles, reads its
+        LayerNorm's input flat at 128 times the rolled, windowed token plus x,
+            in0[tile_x.index + 128*(((3 + tile_y.index.reshape([tile_y, 1])
+                + 7*((tile_z.index.reshape([tile_z, 1, 1]) % 8))) % 56)) + ...]
+        one element per lane, where the [200704, 128] view subscripted by the
+        token's span and the tile,
+            in0[((3 + tile_y.index + 7*((tile_z.index.reshape([tile_z, 1])
+                % 8))) % 56) + ..., tile_x]
+        reads 128 consecutive elements a span, which the backend vectorizes;
+        its store of each window's tokens likewise. A persistent rdim is the
+        innermost tile as well: in1[span, :]. A store in a kernel emitted over
+        segments keeps the flat index (store() passes `spans` off): the CuTe
+        backend cannot tell apart the spans of the segments' stores to one
+        output, as a cat's parts at spans 0, 4 and 8 of each 36-wide span set,
+        and refuses their lane loops ("an access of out0 ... conflicts with
+        another access of it across the lanes of one lane loop"). An access in
+        the loop over tile_r keeps its flat index, which the backend's V-loop
+        sink already reads in packets there (and with the config's load
+        eviction policy, which its packets of a span's view do not take: a
+        reduction over a cat of [36, 1536] parts read 8.5% slower so), as does
+        a looped rdim, and so does a load that a mask turns off on every lane
+        (load() passes `spans` off)."""
+        if self.rolled:
+            return None
+        scope = [axis for axis in self.axes if axis in axes]
+        if len(scope) < 2 or self.indirect_vars(index):
+            return None
+        inner = scope[-1]
+        length = self.extents[inner]
+        if not isinstance(length, (int, sympy.Integer)) or length < 2:
+            return None
+        lane = self.symbols[inner]
+        rest = sympy.expand(sympy.Add(index, sympy.Mul(sympy.S.NegativeOne, lane)))
+        lead_axes = [
+            axis for axis in scope[:-1] if self.symbols[axis] in rest.free_symbols
+        ]
+        if not lead_axes or lane in rest.free_symbols:
+            return None
+        start = int(rest.as_coeff_Add()[0]) % int(length)
+        # The view's spans start every `length` elements from `start`. Only
+        # where those starts fall on SPAN_ALIGNMENT does the view let the
+        # backend read a span's elements in full packets, as Swin's spans of
+        # 128 bf16 elements do (in0[span, tile_x]: 8 elements a packet). Spans
+        # of 257 bf16 elements (514 bytes) are read one element a lane as the
+        # flat index is, only through the view's strides,
+        #     tmp0 = in0[(tile_z.index % 256), tile_x]
+        # for in0[tile_x.index + 257*((tile_z.index.reshape([tile_z, 1]) %
+        # 256))], and spans of 6156 (12312 bytes, every other one 8 bytes off)
+        # in packets of at most 8 bytes. Both keep the flat index, whose code,
+        # and autotune cache entries, the view would change for no full packet.
+        itemsize = buffer.get_dtype().itemsize
+        if (int(length) * itemsize) % SPAN_ALIGNMENT or (
+            start * itemsize
+        ) % SPAN_ALIGNMENT:
+            return None
+        span = sympy.expand(
+            sympy.Mul(
+                sympy.Add(rest, sympy.Integer(-start)), sympy.Rational(1, int(length))
+            )
+        )
+        # A stride the inner extent does not divide, as x[:, :64] of x [16, 72]
+        # rolled along dim 0 and summed, keeps the flat index,
+        #     in0[hl.arange(rdim) + 72*(((15 + tile_x.index...) % 16))]
+        # whose span, in0[(9/8)*(((15 + tile_x.index) % 16)), :], is none.
+        if not all(
+            isinstance(term, sympy.Expr) and term.as_coeff_Mul()[0].is_Integer
+            for term in sympy.Add.make_args(span)
+        ):
+            return None
+        size = buffer.get_layout().storage_size()
+        # The symbolic storage of a dynamic buffer, as x[:16] of x [s0, 64]
+        # rolled and summed in a kernel of static tiles: its flat index stays,
+        # where int(size) below would fail "Cannot convert symbols to int".
+        if not isinstance(size, (int, sympy.Integer)):
+            return None
+        head = sympy.Symbol("span", integer=True, nonnegative=True)
+        spans = sympy.Integer((int(size) - start) // int(length))
+        # The view holds the storage's whole spans from `start` on. A span the
+        # tiles' ranges can reach outside it keeps the flat index, whose bound
+        # is the storage's: below span 0 where the view starts past the
+        # storage's start (a left pad's valid elements before `start`, which
+        # a size-1 view would read at span 0), and past its last span where
+        # the storage ends in a partial span (a padded rdim's last elements).
+        # A view from the storage's start that holds every whole span reaches
+        # no valid element outside it: a span below 0 is before the storage.
+        reach = bound_sympy(span, self.value_ranges(lead_axes))
+        sizevars = V.graph.sizevars
+        if (start and not sizevars.statically_known_geq(reach.lower, 0)) or (
+            (int(size) - start) % int(length)
+            and not sizevars.statically_known_lt(reach.upper, spans)
+        ):
+            return None
+        code = self.index_tensor_expr(span, lead_axes)
+        return self.leading_subscript(
+            buffer,
+            sympy.Add(
+                sympy.Mul(head, sympy.Integer(length)), lane, sympy.Integer(start)
+            ),
+            axes,
+            (head, spans, code),
+            lead_axes,
+            output,
+        )
 
     def gather_subscript(
         self, buffer: IRNode, index: sympy.Expr, axes: Sequence[str]
@@ -1161,6 +1439,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         output: bool = False,
     ) -> tuple[HelionTensorArg, list[str], TileShape]:
         """A flat view of the storage read at `index`, like a Triton pointer offset."""
+        self.note_axis_divisors(index, output)
         size = buffer.get_layout().storage_size()
         operand = self.view(buffer, [size], [sympy.S.One], sympy.S.Zero)
         arg = self.tensor_arg(operand, output=output)
@@ -1233,6 +1512,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 "import helion",
                 *(["import helion.inductor.tuner"] if tuner else []),
                 "import helion.language as hl",
+                *(
+                    ["from helion.inductor.codegen.rng import randint64"]
+                    if self.uses_randint
+                    else []
+                ),
                 "",
             ]
         )
@@ -1473,7 +1757,24 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             arg, coordinates, shape = self.flat_subscript(buffer, index, axes)
         else:
             bounds = None if mask is None else self.masked_extents(mask)
-            arg, coordinates, shape = self.subscript(buffer, index, axes, bounds=bounds)
+            # A load under a mask that the tiles' ranges prove false on every
+            # lane reads nothing: masked() takes `other` for its value and
+            # Helion drops the load. A cat's other parts are such loads within
+            # one part's tiles, as b's of cat([a, b], 1) over tiles of a's 256 y:
+            #     tmp9 = tmp0 >= tmp3                      # y >= 256
+            #     tmp17 = hl.load(in3, [(-16384) + tile_x.index
+            #         + 64*tile_y.index.reshape([tile_y, 1])
+            #         + 16384*tile_z.index.reshape([tile_z, 1, 1])],
+            #         extra_mask=tmp9.reshape([tile_y, 1]))
+            # It keeps its flat index. As a span (span_subscript()),
+            #     tmp17 = hl.load(in3, [(-256) + tile_y.index
+            #         + 256*tile_z.index.reshape([tile_z, 1]), tile_x], ...)
+            # it compiles to the same code under every config, and changes only
+            # the kernel's source, which keys its autotune cache entries.
+            spans = not any(self.proven(guard) is False for guard in self.load_masks)
+            arg, coordinates, shape = self.subscript(
+                buffer, index, axes, bounds=bounds, spans=spans
+            )
         # A bf16 a in (a + 1).float() @ b is read as fp32, so that a + 1 is fp32 as
         # its CSE dtype says. Read as bf16, bf16 + hl.full([], 1.0, dtype=float32)
         # stays bf16 and the dot fails: "lhs and rhs bitwidth must be the same".
@@ -1556,7 +1857,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 axis for axis in self.axes if axis != "r0_" or self.in_reduction
             )
         axes = [axis for axis in self.axes if axis in store_axes]
-        arg, coordinates, shape = self.subscript(buffer, index, axes, output=True)
+        # A kernel emitted over segments stores each segment's part through
+        # the flat index (span_subscript()), as does an atomic.
+        spans = mode is None and self.axis_segments is None and not self.segments
+        arg, coordinates, shape = self.subscript(
+            buffer, index, axes, output=True, spans=spans
+        )
         dtype = buffer.get_dtype()
         cast_suffix = "" if value.dtype == dtype else f".to({dtype})"
         buffer_code = self.compute if self.in_reduction else self.stores
@@ -1873,6 +2179,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return extents
 
     def index_tensor_expr(self, index: sympy.Expr, axes: Sequence[str]) -> str:
+        """`index` as a tensor expression over the tiles of `axes`, in the
+        printer's order. The CuTe backend moves a flat gather's lane last in
+        such a sum where the reordering keeps each add's dtype and value
+        (flat_gather_lane.reassociate_flat_gather_lanes(): a narrower prefix
+        only when it proves that the prefix cannot wrap); a sum it cannot
+        bound, such as a prefix holding a loaded value, keeps this order."""
         indirect = self.indirect_vars(index)
         values = OrderedSet(indirect)
         symbols = OrderedSet(self.symbols[axis] for axis in axes)
@@ -1896,6 +2208,31 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         ]
         widen = any(not (b.lower >= -(2**31) and b.upper < 2**31) for b in bounds)
         widen |= any(not tile_axes(var.shape) for var in indirect.values())
+        # Int32 terms add modulo 2**32, so a partial sum that wraps is undone
+        # by the terms after it, unless an int64 value's term joins in
+        # between: x - 2**31 - 8*((y + 1) // 2) + 16*tmp0 + 64*((y + 4) // 3)
+        # fits int32, yet -2**31 - 8 wraps before 16*tmp0 promotes it. Widen
+        # where a sum that holds a value, at any depth (a ModularIndexing's
+        # dividend too), has terms without one some partial sum of which, in
+        # some order, could leave int32 (their negative lower bounds summing
+        # below -2**31, or their positive upper bounds to 2**31 or more): then
+        # no order wraps, the printer's nor the CuTe backend's reassociated
+        # one, which sums the terms other than the lane before the lane joins.
+        if values and not widen:
+            for add in sympy.preorder_traversal(index):
+                if not isinstance(add, sympy.Add) or not add.free_symbols & values:
+                    continue
+                term_bounds = [
+                    bound_sympy(term, ranges)
+                    for term in add.args
+                    if not term.free_symbols & values
+                ]
+                if not (
+                    sum(min(bound.lower, 0) for bound in term_bounds) >= -(2**31)
+                    and sum(max(bound.upper, 0) for bound in term_bounds) < 2**31
+                ):
+                    widen = True
+                    break
         suffix = ".to(torch.int64)" if widen else ""
         replacements = {
             self.symbols[axis]: sympy.Symbol(self.index_tensor(axis, scope) + suffix)
@@ -2089,6 +2426,35 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         return (
             f"hl.rand([], seed={seed}, offsets={offset}.to(torch.int64) & 0xFFFFFFFF)"
         )
+
+    def randint64(
+        self,
+        seed: CSEVariable,
+        offset: CSEVariable,
+        low: CSEVariable,
+        high: CSEVariable,
+    ) -> str:
+        """Inductor's ops.randint64, which has no Helion op: the integers in
+        [low, high) that triton_helpers.randint64 draws, from the call of a
+        helper that Helion inlines (rng.randint64()), as for
+        torch.randint(0, 44100, (4, 4), device="cuda"):
+            tmp0 = in0[()]                          # seeds[i] (ops.load_seed)
+            tmp1 = (tile_x.index).to(torch.int32)   # offset
+            tmp4 = randint64(tmp0, tmp1, 0, 44100)
+        with the helper imported by the kernel's module. The bounds are
+        Inductor's index_expr constants; a range past 2**31 integers, whose
+        remainder the helper's int64 math would overflow, or bounds that are
+        not constants, fail the compile with "Unsupported: randint64"."""
+        bounds = [self.symbolic.get(str(value)) for value in (low, high)]
+        lo, hi = (int(b) if isinstance(b, sympy.Integer) else None for b in bounds)
+        if lo is None or hi is None or not 0 < hi - lo <= 2**31:
+            # HelionScheduling fails the kernel with "Unsupported: randint64"
+            # once it is emitted, as for check_bounds(): raising here, inside
+            # the node's codegen, would log "Error in codegen" before the error.
+            self.unsupported_ops.add("randint64")
+            return "0"
+        self.uses_randint = True
+        return f"randint64({seed}, {offset}, {lo}, {hi})"
 
     def reduction_accumulator(
         self, reduction_type: str, src_dtype: torch.dtype, dtype: torch.dtype

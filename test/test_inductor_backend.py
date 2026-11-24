@@ -396,6 +396,28 @@ class InductorBackendTestCase(TestCase):
         ):
             self.torch_compile(fn, fullgraph=True)(*args)
 
+    def check_randint(self, backend):
+        # Stock Inductor's integers, bit for bit (rng.randint64()): ranges of
+        # 2 (a random sign or channel swap) and 44100 (a random shift), the
+        # second added to an int64 input.
+        def fn(x):
+            sign = torch.randint(0, 2, (x.size(0), 1), device=x.device) * 2 - 1
+            shift = torch.randint(0, 44100, x.shape, device=x.device)
+            return sign * x + shift
+
+        x = torch.randint(-50, 50, (64, 1000), device=DEVICE)
+        expected = self.stock_inductor(fn, x)
+        (source,) = self.compile(fn, x, expected=expected, tol=0, backend=backend)
+        self.assertIn("from helion.inductor.codegen.rng import randint64", source)
+        self.assertRegex(source, r"randint64\(tmp\d+, tmp\d+, 0, 44100\)")
+
+        # A range of more than 2**31 integers, whose remainder the helper's
+        # int64 math would overflow, still fails the compile.
+        def wide(x):
+            return x + torch.randint(0, 2**40, x.shape, device=x.device)
+
+        self.assertUnsupported("randint64", wide, x, backend=backend)
+
     def check_bmm_epilogue(self, backend):
         (source,) = self.compile(
             lambda a, b, bias: torch.relu(torch.bmm(a, b)) + bias,
@@ -955,6 +977,88 @@ def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> N
         lambda a, b, c, d: torch.stack([a, b, c, d], -1), a, b, c, d, backend=backend
     )
     test.assertNotIn("hl.tile([1024, 1])", source)
+
+
+def check_cat_spans(test: InductorBackendTestCase, backend: str) -> None:
+    """ViT's LayerNorm of cat([cls, patches], 1): a persistent rdim of 96
+    over x, cut at 1 of 65. The patches are a bf16 view of a channels-last
+    image, which the one loop over the cat reads as spans of 96
+    (HelionKernel.span_subscript()): in1[span, :] with the span computed
+    from tile_y and tile_x, where the flat index read one element a lane."""
+    cls = torch.randn(1, 1, 96, device=DEVICE, dtype=torch.bfloat16)
+    image = torch.randn(4, 96, 8, 8, device=DEVICE, dtype=torch.bfloat16)
+    image = image.to(memory_format=torch.channels_last)
+    w, b = torch.randn(96, device=DEVICE), torch.randn(96, device=DEVICE)
+
+    def vit(cls, image, w, b):
+        patches = image.flatten(2).transpose(1, 2)
+        x = torch.cat([cls.expand(4, 1, 96), patches], 1)
+        return x, torch.nn.functional.layer_norm(x.float(), [96], w, b)
+
+    (source,) = test.compile(vit, cls, image, w, b, tol=1e-2, backend=backend)
+    test.assertIn("for tile_y, tile_x in hl.tile([4, 65]):", source)
+    test.assertRegex(
+        source, r"hl\.load\(in\d, \[\(-1\) \+ tile_x\.index .*, slice\(None\)\]"
+    )
+
+
+def check_window_spans(test: InductorBackendTestCase, backend: str) -> None:
+    """Swin's residual LayerNorm, roll by 3 and window partition over a [2, 14,
+    14, 128] bf16 image: the window kernel reads the rolled tokens, whose
+    flat index is 128 times a token of // and % of the tiles plus x, as spans
+    of 128 (HelionKernel.span_subscript()), and writes each window's tokens as
+    spans too: out0[span, tile_x] = ..."""
+    x = torch.randn(2 * 14 * 14, 128, device=DEVICE, dtype=torch.bfloat16)
+    shortcut = torch.randn(2, 14 * 14, 128, device=DEVICE, dtype=torch.bfloat16)
+    w = torch.randn(128, device=DEVICE, dtype=torch.bfloat16)
+    b = torch.randn(128, device=DEVICE, dtype=torch.bfloat16)
+
+    def swin(x, shortcut, w, b):
+        v = (shortcut + x.view(2, 196, 128)).view(2, 14, 14, 128)
+        y = torch.nn.functional.layer_norm(v.float(), [128], w.float(), b.float())
+        idx = torch.fmod(torch.arange(14, device=x.device) + 3, 14)
+        y = y.to(torch.bfloat16)[:, idx][:, :, idx]
+        y = y.view(2, 2, 7, 2, 7, 128).permute(0, 1, 3, 2, 4, 5).contiguous()
+        return v, y.view(-1, 49, 128)
+
+    sources = test.compile(swin, x, shortcut, w, b, tol=2e-2, backend=backend)
+    window = "\n".join(sources)
+    test.assertRegex(window, r"out\d\[[^\n]*%[^\n]*, tile_x\] = ")
+    test.assertRegex(window, r"tmp\d+ = in\d\[[^\n]*%[^\n]*, tile_x\]")
+
+
+def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
+    """MobileViT's unfold at a small shape: a cat of three [16, 4, 16, 40] bf16
+    parts trimmed to 36 and copied to [16, 16, 3, 4, 36], beside a float sum
+    over its first dim. The copy's y of 64 = 16 * k + s, which the stores
+    divide by 16 and take modulo 16, is tiled as tile_w of 4 by tile_y of 16
+    (HelionKernel.split_axis()): every load and store of it is a view. With
+    float32 parts transposed in their last two dims, the stores divide x of
+    576 = 16 * d + s instead, which stays whole as the innermost axis."""
+    for dtype, transposed in ((torch.bfloat16, False), (torch.float32, True)):
+        parts = [
+            torch.randn(16, 4, 40, 16, device=DEVICE, dtype=dtype).transpose(2, 3)
+            if transposed
+            else torch.randn(16, 4, 16, 40, device=DEVICE, dtype=dtype)
+            for _ in range(3)
+        ]
+
+        def unfold(a, b, c):
+            cat = torch.cat([F.pad(p, (0, -4)) for p in (c, b, a)])
+            out = cat.view(3, 16, 4, 16, 36).permute(1, 3, 0, 2, 4).contiguous()
+            return out.view(256, 432), out.view(256, 432).float().sum(0)
+
+        tol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+        sources = test.compile(unfold, *parts, tol=tol, backend=backend)
+        split = [source for source in sources if "tile_w" in source]
+        if transposed:
+            test.assertEqual(split, [])
+            continue
+        (copy,) = split
+        test.assertIn(
+            "for tile_z, tile_w, tile_y, tile_x in hl.tile([16, 4, 16, 36]):", copy
+        )
+        test.assertNotIn("//", copy)
 
 
 # The CuTe lane, where CuTe DSL is installed, runs this.
@@ -1685,6 +1789,15 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "cute")
 
+    def test_cat_spans(self):
+        check_cat_spans(self, "cute")
+
+    def test_window_spans(self):
+        check_window_spans(self, "cute")
+
+    def test_split_axis(self):
+        check_split_axis(self, "cute")
+
     @looped
     def test_welford(self):
         # welford()'s combine emits eq, where and truediv, and the block's weight
@@ -1726,6 +1839,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         )
         self.assertIn('cute_rng_stream="word0"', source)
 
+    def test_randint(self):
+        self.check_randint("cute")
+
     def test_gather(self):
         x = torch.randn(64, 100, device=DEVICE)
         i = torch.randint(0, 100, (64, 10), device=DEVICE)
@@ -1752,6 +1868,9 @@ def repeat_kv_case():
 @onlyBackends(["triton"])
 @instantiate_parametrized_tests
 class TestInductorBackend(InductorBackendTestCase):
+    def test_randint(self):
+        self.check_randint("triton")
+
     def test_needs_torch_2_16(self):
         # importlib.reload() stops at the check, so the module keeps its state but
         # the requires_torch_version it rebinds before the check.
@@ -3449,6 +3568,15 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_channel_cat_segments(self):
         check_channel_cat_segments(self, "triton")
+
+    def test_cat_spans(self):
+        check_cat_spans(self, "triton")
+
+    def test_window_spans(self):
+        check_window_spans(self, "triton")
+
+    def test_split_axis(self):
+        check_split_axis(self, "triton")
 
     def test_long_rdims_join_dims_split_by_r_invariant_reads(self):
         # An rdim of 2048 over (y, x) = [4, 16], with an r-invariant value of
