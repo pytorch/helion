@@ -210,9 +210,8 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
         ("q_idx", "k_idx", "v_idx", "do_idx", "lse_idx", "delta_idx"),
         ("dq_idx", "dk_idx", "dv_idx"),
     ),
-    # The SM120 block-scaled GEMM's A/B TMA loads and C TMA store (its scales
-    # go through a preparation into the workspace; a plan whose preparation
-    # reads 32-bit scale words lists them in its ``aligned_inputs``).
+    # The GEMM's A/B TMA loads and C TMA store.  A format lists more in its ``aligned_inputs`` (``_staged_operands``):
+    # scale words its preparation reads 32 bits at a time, caller-owned blocked scales the GEMM reads by TMA.
     "block_scaled_warp_mma_sm120": (("lhs_idx", "rhs_idx"), ("out_idx",)),
     # 16-byte q / K-code loads and output stores, 8-byte V-code loads, u16 K-scale pairs (the V scales are
     # single bytes; the fp32 row scales and the int32 positions are element-aligned)
@@ -278,7 +277,8 @@ def _staged_operands(
             if plan.get("tma_output") is True:
                 roles = (roles[0], ("out_idx",))
         elif kind == "block_scaled_warp_mma_sm120":
-            # A format's own aligned reads (``Sm120Nvfp4Plan``: 32-bit scale words).
+            # A format's own aligned reads (``aligned_inputs``: the nvfp4 plan's 32-bit scale words, the nvfp4 and
+            # w4a8 plans' pre-blocked weight scales).
             inputs, outputs = STAGED_PLAN_OPERANDS[kind]
             extra = cast("tuple[str, ...]", plan.get("aligned_inputs", ()))
             roles = (inputs + extra, outputs)

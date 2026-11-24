@@ -375,6 +375,7 @@
  "test/test_cute_size_derived_range.py": 0.7,
  "test/test_cute_slice_indexing.py": 3.1,
  "test/test_cute_slice_resolver.py": 12.5,
+ "test/test_cute_sm120_prepared.py": 0.1,
  "test/test_cute_softmax_perf.py": 13.4,
  "test/test_cute_split_exchange.py": 17.9,
  "test/test_cute_split_k_cluster.py": 13.2,

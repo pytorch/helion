@@ -514,6 +514,7 @@ _HOST_PLANNERS = frozenset(
         "_compiler/cute/nvfp4_attention_sm120.py",
         "_compiler/cute/nvfp4_sm120.py",
         "_compiler/cute/sm120_block_scaled_plan.py",
+        "_compiler/cute/sm120_prepared_scales.py",
         "_compiler/cute/w4a8_sm120.py",
     }
 )

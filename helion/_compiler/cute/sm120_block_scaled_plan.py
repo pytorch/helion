@@ -57,11 +57,13 @@ SM120_OUTPUT_DTYPES = (torch.float16, torch.bfloat16)
 
 @dataclasses.dataclass(frozen=True)
 class Sm120Operand:
-    """A GEMM operand, its block scales and the scale preparation's address of a (``row``, ``group``) scale."""
+    """A GEMM operand, its block scales and the scale preparation's address of a (``row``, ``group``) scale (None:
+    the GEMM reads the scales in place, pre-blocked, and no preparation reads them; the wrapper plan omits the
+    key)."""
 
     tensor: torch.Tensor
     scale: torch.Tensor
-    scale_address: str
+    scale_address: str | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -154,8 +156,11 @@ class Sm120BlockScaledPlan:
             "k": self.k,
             "num_sm": self.num_sm,
             "workspace_bytes": self.workspace_bytes,
-            "lhs_scale_address": self.lhs.scale_address,
-            "rhs_scale_address": self.rhs.scale_address,
+            **{
+                f"{side}_scale_address": operand.scale_address
+                for side, operand in (("lhs", self.lhs), ("rhs", self.rhs))
+                if operand.scale_address is not None
+            },
             "swizzle": self.swizzle,
             **self.wrapper_options(),
         }

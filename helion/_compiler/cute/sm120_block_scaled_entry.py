@@ -33,6 +33,7 @@ from .block_scaled_config import sm120_nvfp4_tile_k_choices
 from .block_scaled_config import sm120_nvfp4_workspace_shape
 from .block_scaled_config import w4a8_preparation_grid
 from .block_scaled_config import w4a8_workspace_layout
+from .block_scaled_config import w4a8_workspace_shape
 from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
 from .mxfp8_prepare import scale_copy_branch
@@ -60,12 +61,20 @@ def operand_view(
     )
 
 
-def scale_factor_views(dtype: str, lhs_count: int, rhs_count: int) -> list[str]:
-    """``sfa`` / ``sfb``: the blocked scale factors in the workspace, lhs first (``scale_preparation_source``)."""
+def scale_factor_views(
+    dtype: str, lhs_count: int, rhs_count: int, rhs_blocked: str | None = None
+) -> list[str]:
+    """``sfa`` / ``sfb``: the blocked scale factors in the workspace, lhs first (``scale_preparation_source``), or
+    ``sfb`` in the tensor ``rhs_blocked`` names (pre-blocked weight scales, ``sm120_prepared_scales``)."""
+    rhs = (
+        f"cute.recast_ptr({rhs_blocked}.iterator, dtype={dtype})"
+        if rhs_blocked
+        else f"sf + {lhs_count}"
+    )
     return [
         f"    sf = cute.recast_ptr(workspace.iterator, dtype={dtype})",
         f"    sfa = cute.make_tensor(sf, cute.make_layout({lhs_count}))",
-        f"    sfb = cute.make_tensor(sf + {lhs_count}, cute.make_layout({rhs_count}))",
+        f"    sfb = cute.make_tensor({rhs}, cute.make_layout({rhs_count}))",
     ]
 
 
@@ -170,18 +179,21 @@ def nvfp4_scale_preparation_source(plan: Mapping[str, object]) -> tuple[str, int
     sign bit.  With ``scale_words`` a thread moves the four groups ``4q .. 4q + 3`` of a row, four contiguous bytes
     in both layouts, as the 32-bit word at byte offset ``address(row, 4q)`` (unit group strides, 4-byte rows,
     4-byte aligned bases), else one byte.  gate_up's blocked rows are the virtual rows of the gate|up interleave
-    (``SM120_EPI_TILE[1]`` gate rows, then as many up rows, ...), read from ``sb`` / ``sbu``.  Launch it with
-    ``(threads + 255) // 256`` CTAs of 256 threads.
+    (``SM120_EPI_TILE[1]`` gate rows, then as many up rows, ...), read from ``sb`` / ``sbu``.  With ``rhs_blocked``
+    the weight scales come pre-blocked (the GEMM reads them in place): ``_prepare(sa, workspace)`` copies the
+    activation's alone.  Launch it with ``(threads + 255) // 256`` CTAs of 256 threads.
     """
     m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
     gate_up = bool(plan["gate_up"])
     words = bool(plan["scale_words"])
+    blocked = bool(plan["rhs_blocked"])
     interleave = SM120_EPI_TILE[1]
     unit = 4 if words else 1
     mp, np_, kp = sm120_nvfp4_workspace_shape(m, n, k, gate_up=gate_up)
     groups, padded_groups = k // 16, kp // 32
     per_row = padded_groups // unit
-    lhs_count, total = mp * per_row, (mp + np_) * per_row
+    lhs_count = mp * per_row
+    total = lhs_count if blocked else (mp + np_) * per_row
     element = "cutlass.Uint32" if words else "cutlass.Uint8"
     mask = "0x7F7F7F7F" if words else "0x7F"
 
@@ -190,19 +202,26 @@ def nvfp4_scale_preparation_source(plan: Mapping[str, object]) -> tuple[str, int
         index = f"({address}) // 4" if words else address
         return f"{element}(cute.recast_ptr({source}.iterator, dtype={element})[{index}]) & {element}({mask})"
 
+    weight_scales = (
+        "" if blocked else f"sb: cute.Tensor, {'sbu: cute.Tensor, ' if gate_up else ''}"
+    )
     lines = [
         "@cute.kernel",
-        (
-            "def _prepare(sa: cute.Tensor, sb: cute.Tensor, "
-            f"{'sbu: cute.Tensor, ' if gate_up else ''}workspace: cute.Tensor):"
-        ),
+        f"def _prepare(sa: cute.Tensor, {weight_scales}workspace: cute.Tensor):",
         "    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])",
         f"    out = cute.recast_ptr(workspace.iterator, dtype={element})",
     ]
-    for side, rows, offset, slot in (
-        ("lhs", m, 0, "linear"),
-        ("rhs", 2 * n if gate_up else n, mp * padded_groups, f"linear - {lhs_count}"),
-    ):
+    sides = [("lhs", m, 0, "linear")]
+    if not blocked:
+        sides.append(
+            (
+                "rhs",
+                2 * n if gate_up else n,
+                mp * padded_groups,
+                f"linear - {lhs_count}",
+            )
+        )
+    for side, rows, offset, slot in sides:
         # ``blocked``: the row in the blocked layout; ``row``: the scale tensor's row; ``group``: the first group.
         position = blocked_scale_position(offset, "blocked", "group", padded_groups)
         lines += [
@@ -262,7 +281,8 @@ def nvfp4_entry_source(plan: Mapping[str, object]) -> str:
             k,
             "b.stride[0] * 2",
         )
-    up_scale = "sbu, " if gate_up else ""
+    blocked = bool(plan["rhs_blocked"])
+    weight_scales = "" if blocked else f"sb, {'sbu, ' if gate_up else ''}"
     half_scales = bool(plan["half_scales"])
     return prepare + "\n".join(
         [
@@ -272,11 +292,11 @@ def nvfp4_entry_source(plan: Mapping[str, object]) -> str:
             (
                 "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, "
                 "output: cute.Tensor, g: cute.Tensor, pts: cute.Tensor, "
-                f"{'sbu: cute.Tensor, ' if gate_up else ''}{'pts_up: cute.Tensor, ' if half_scales else ''}"
-                f"{ENTRY_TAIL_PARAMETERS}):"
+                f"{'sbu: cute.Tensor, ' if gate_up and not blocked else ''}"
+                f"{'pts_up: cute.Tensor, ' if half_scales else ''}{ENTRY_TAIL_PARAMETERS}):"
             ),
             (
-                f"    _prepare(sa, sb, {up_scale}workspace).launch(grid=({(threads + 255) // 256}, 1, 1), "
+                f"    _prepare(sa, {weight_scales}workspace).launch(grid=({(threads + 255) // 256}, 1, 1), "
                 "block=(256, 1, 1), stream=stream)"
             ),
             operand_view(
@@ -288,7 +308,12 @@ def nvfp4_entry_source(plan: Mapping[str, object]) -> str:
             ),
             b_view,
             operand_view("c3", "output.iterator", m, n, "output.stride[0]"),
-            *scale_factor_views("cutlass.Float8E4M3FN", mp * kp // 32, np_ * kp // 32),
+            *scale_factor_views(
+                "cutlass.Float8E4M3FN",
+                mp * kp // 32,
+                np_ * kp // 32,
+                "sb" if blocked else None,
+            ),
             gemm_call(plan, "(g, pts, pts_up)" if half_scales else "(g, pts)"),
             "",
         ]
@@ -399,13 +424,41 @@ def _w4a8_half_group_decode(weight_offset: int, k: int) -> tuple[str, ...]:
     )
 
 
+def _w4a8_prepare_prefix(
+    plan: Mapping[str, object], parameters: str
+) -> tuple[list[str], list[str]]:
+    """The start both ``w4a8`` pre-passes share: the kernel header ``_prepare(<parameters>)`` (with ``pdl``, its
+    ``griddepcontrol.launch_dependents`` as it starts) and the branch that copies the activation's UE8M0 scales into
+    the blocked layout (``mxfp8_prepare.scale_copy_branch``, at kernel indentation, keyed by ``linear``)."""
+    m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
+    lhs_count, _, _ = w4a8_workspace_layout(m, n, k)
+    _, _, kp = w4a8_workspace_shape(m, n, k)
+    header = [
+        "@cute.kernel",
+        f"def _prepare({parameters}):",
+        *(("    cute.arch.griddepcontrol_launch_dependents()",) if plan["pdl"] else ()),
+    ]
+    copy = scale_copy_branch(
+        "if",
+        limit=lhs_count,
+        slot="linear",
+        source="sa",
+        rows=m,
+        groups=k // 32,
+        padded_groups=kp // 32,
+        offset=0,
+        address=str(plan["lhs_scale_address"]),
+    )
+    return header, copy
+
+
 def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
     """The ``w4a8`` plan's ``_prepare(sa, q, s, workspace)`` kernel and its CTA count (``W4A8_PREPARE_THREADS``
     threads each, ``block_scaled_config.w4a8_preparation_grid``).
 
     A thread copies one UE8M0 activation scale byte into the 32x4x4 blocked layout (``mxfp8_prepare``'s
     ``scale_copy_branch``, as the MXFP8 plans do), or decodes one (weight row, group of 32: ``pair``) of the
-    ``block_scaled_workspace_shape`` extents (``decode`` "scalar", ``_w4a8_group_decode``) or one half of it ("vec" /
+    ``w4a8_workspace_shape`` extents (``decode`` "scalar", ``_w4a8_group_decode``) or one half of it ("vec" /
     "vec_gs", ``_w4a8_half_group_decode``) into the decoded E4M3 weight (row stride K) and writes the group scale
     (the even half, in "vec") at its ``blocked_scale_position`` after the activation's.  Padding rows and groups get
     zero scale bytes.  The packed weight is read in 32-bit words (the plan proved 4-byte rows; the launcher stages an
@@ -417,15 +470,18 @@ def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
     workspace.
     """
     m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
-    lhs_address, rhs_address = plan["lhs_scale_address"], plan["rhs_scale_address"]
+    rhs_address = plan["rhs_scale_address"]
     decode = cast("str", plan["decode"])
     lhs_count, rhs_count, weight_offset = w4a8_workspace_layout(m, n, k)
-    _, _, kp = block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
+    _, _, kp = w4a8_workspace_shape(m, n, k)
     groups, padded_groups = k // 32, kp // 32
     ctas, iterations = w4a8_preparation_grid(
         m, n, k, decode, cast("int", plan["num_sm"])
     )
     position = blocked_scale_position(lhs_count, "row", "pair", padded_groups)
+    header, copy = _w4a8_prepare_prefix(
+        plan, "sa: cute.Tensor, q: cute.Tensor, s: cute.Tensor, workspace: cute.Tensor"
+    )
 
     if decode == "scalar":
         total = lhs_count + rhs_count
@@ -442,21 +498,7 @@ def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
         scale = ("if half == 0:", f"    workspace[{position}] = sf")
     body = [
         # ``scale_copy_branch`` renders kernel-level lines; the body is indented below.
-        *textwrap.dedent(
-            "\n".join(
-                scale_copy_branch(
-                    "if",
-                    limit=lhs_count,
-                    slot="linear",
-                    source="sa",
-                    rows=m,
-                    groups=groups,
-                    padded_groups=padded_groups,
-                    offset=0,
-                    address=str(lhs_address),
-                )
-            )
-        ).splitlines(),
+        *textwrap.dedent("\n".join(copy)).splitlines(),
         f"elif linear < {total}:",
         *(f"    {line}" for line in slot),
         f"    row = slot // {padded_groups}",
@@ -474,12 +516,7 @@ def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
     ]
     cta = "cutlass.Int64(cute.arch.block_idx()[0])"
     tid = "cutlass.Int64(cute.arch.thread_idx()[0])"
-    lines = [
-        "@cute.kernel",
-        "def _prepare(sa: cute.Tensor, q: cute.Tensor, s: cute.Tensor, workspace: cute.Tensor):",
-    ]
-    if plan["pdl"]:
-        lines.append("    cute.arch.griddepcontrol_launch_dependents()")
+    lines = list(header)
     if iterations == 1:
         lines.append(f"    linear = {cta} * {W4A8_PREPARE_THREADS} + {tid}")
         lines += (f"    {line}" for line in body)
@@ -493,12 +530,43 @@ def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
     return "\n".join(lines) + "\n", ctas
 
 
+def w4a8_predecoded_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
+    """The ``w4a8`` plan's ``_prepare(sa, workspace)`` kernel of a pre-decoded weight and its CTA count: the
+    activation scales alone, as ``w4a8_preparation_source`` copies them (the GEMM reads the weight and its blocked
+    group scales in place)."""
+    m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
+    lhs_count, _, _ = w4a8_workspace_layout(m, n, k)
+    header, copy = _w4a8_prepare_prefix(plan, "sa: cute.Tensor, workspace: cute.Tensor")
+    lines = [
+        *header,
+        (
+            f"    linear = cutlass.Int64(cute.arch.block_idx()[0]) * {W4A8_PREPARE_THREADS}"
+            " + cutlass.Int64(cute.arch.thread_idx()[0])"
+        ),
+        *copy,
+    ]
+    return "\n".join(lines) + "\n", -(-lhs_count // W4A8_PREPARE_THREADS)
+
+
 def w4a8_entry_source(plan: Mapping[str, object]) -> str:
     """``w4a8``: the pre-pass (activation scales, weight decode) + the E4M3 x E4M3 GEMM of the activation and
-    the decoded weight in the workspace, with the column-scale epilogue (``epilogue_args == (col_scale,)``)."""
+    the decoded weight in the workspace, with the column-scale epilogue (``epilogue_args == (col_scale,)``).  A
+    ``predecoded`` weight (``sm120_prepared_scales``) is the GEMM's ``b`` operand itself, its blocked group scales
+    (``sb``) the GEMM's ``sfb``: the pre-pass copies the activation scales alone."""
     m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
     lhs_count, rhs_count, weight_offset = w4a8_workspace_layout(m, n, k)
-    prepare, ctas = w4a8_preparation_source(plan)
+    predecoded = bool(plan["predecoded"])
+    if predecoded:
+        prepare, ctas = w4a8_predecoded_preparation_source(plan)
+        launch, weight, weight_rows = (
+            "_prepare(sa, workspace)",
+            "b.iterator",
+            "b.stride[0]",
+        )
+    else:
+        prepare, ctas = w4a8_preparation_source(plan)
+        launch = "_prepare(sa, b, sb, workspace)"
+        weight, weight_rows = f"workspace.iterator + {weight_offset}", str(k)
     return prepare + "\n".join(
         [
             "",
@@ -509,7 +577,7 @@ def w4a8_entry_source(plan: Mapping[str, object]) -> str:
                 f"output: cute.Tensor, col_scale: cute.Tensor, {ENTRY_TAIL_PARAMETERS}):"
             ),
             (
-                f"    _prepare(sa, b, sb, workspace).launch(grid=({ctas}, 1, 1), "
+                f"    {launch}.launch(grid=({ctas}, 1, 1), "
                 f"block=({W4A8_PREPARE_THREADS}, 1, 1), stream=stream)"
             ),
             operand_view(
@@ -521,13 +589,18 @@ def w4a8_entry_source(plan: Mapping[str, object]) -> str:
             ),
             operand_view(
                 "b3",
-                f"cute.recast_ptr(workspace.iterator + {weight_offset}, dtype=cutlass.Float8E4M3FN)",
+                f"cute.recast_ptr({weight}, dtype=cutlass.Float8E4M3FN)",
                 n,
                 k,
-                str(k),
+                weight_rows,
             ),
             operand_view("c3", "output.iterator", m, n, "output.stride[0]"),
-            *scale_factor_views("cutlass.Float8E8M0FNU", lhs_count, rhs_count),
+            *scale_factor_views(
+                "cutlass.Float8E8M0FNU",
+                lhs_count,
+                rhs_count,
+                "sb" if predecoded else None,
+            ),
             gemm_call(plan, "(col_scale,)"),
             "",
         ]

@@ -123,10 +123,16 @@ def sm120_block_scaled_choices(
     return choices
 
 
+def w4a8_workspace_shape(m: int, n: int, k: int) -> tuple[int, int, int]:
+    """The blocked scale-factor extents of the ``w4a8`` plan's workspace (``block_scaled_workspace_shape`` of the
+    SM120 CTA tile): ``m`` activation rows, ``n`` weight rows, ``k`` E4M3 elements in groups of 32."""
+    return block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
+
+
 def w4a8_workspace_layout(m: int, n: int, k: int) -> tuple[int, int, int]:
     """(SFA bytes, SFB bytes, decoded-weight offset) of the ``w4a8`` plan workspace: the blocked UE8M0 activation
     and weight scales, then the decoded E4M3 [N, K] weight at a 128-byte aligned offset."""
-    mp, np_, kp = block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
+    mp, np_, kp = w4a8_workspace_shape(m, n, k)
     lhs_count, rhs_count = mp * kp // 32, np_ * kp // 32
     return lhs_count, rhs_count, (lhs_count + rhs_count + 127) // 128 * 128
 
@@ -150,29 +156,42 @@ def w4a8_preparation_grid(
 
 
 def sm120_search_choices(
-    w4a8_shape: tuple[int, int, int] | None, num_sm: int
+    w4a8_shape: tuple[int, int, int] | None,
+    num_sm: int,
+    *,
+    w4a8_predecoded: bool = False,
 ) -> dict[str, tuple[object, ...]]:
     """The ``search_choices`` of the ``sm120_block_scaled_choices`` keys whose search leaves a choice out: for a
     W4A8 plan of ``w4a8_shape`` (M, N, K) on ``num_sm`` SMs, "vec_gs" where its grid-stride loop would not iterate
-    (it renders "vec", ``canonicalize_sm120_w4a8_config``).  A left-out value stays valid in a config."""
+    (it renders "vec", ``canonicalize_sm120_w4a8_config``), and every decode but the first for a
+    ``w4a8_predecoded`` weight (``sm120_prepared_scales``), which the plan does not decode.  A left-out value stays
+    valid in a config."""
+    decode = SM120_W4A8_CHOICES["cute_w4a8_decode"]
+    if w4a8_shape is not None and w4a8_predecoded:
+        return {"cute_w4a8_decode": decode[:1]}
     if (
         w4a8_shape is None
         or w4a8_preparation_grid(*w4a8_shape, "vec_gs", num_sm)[1] > 1
     ):
         return {}
-    decode = SM120_W4A8_CHOICES["cute_w4a8_decode"]
     return {"cute_w4a8_decode": tuple(value for value in decode if value != "vec_gs")}
 
 
 def canonicalize_sm120_w4a8_config(
-    config: dict[str, object], shape: tuple[int, int, int], num_sm: int
+    config: dict[str, object],
+    shape: tuple[int, int, int],
+    num_sm: int,
+    *,
+    predecoded: bool = False,
 ) -> None:
     """Give the W4A8 knobs of ``config`` (every ``SM120_W4A8_CHOICES`` key, valid values) one value per distinct
-    plan, so the autotuner does not benchmark one plan twice: "vec_gs" whose grid does not loop renders "vec";
-    without swizzle the raster order is moot when the output has one CTA tile along M or along N.  The plan reads
-    the canonical values."""
+    plan, so the autotuner does not benchmark one plan twice: "vec_gs" whose grid does not loop renders "vec", and
+    a ``predecoded`` weight takes the first decode (it has none); without swizzle the raster order is moot when the
+    output has one CTA tile along M or along N.  The plan reads the canonical values."""
     m, n, k = shape
-    if (
+    if predecoded:
+        config["cute_w4a8_decode"] = SM120_W4A8_CHOICES["cute_w4a8_decode"][0]
+    elif (
         config["cute_w4a8_decode"] == "vec_gs"
         and w4a8_preparation_grid(m, n, k, "vec_gs", num_sm)[1] == 1
     ):
@@ -421,6 +440,7 @@ def normalize_block_scaled_config(
     sm120_w4a8_shape: tuple[int, int, int] | None = None,
     num_sm: int = 1,
     pid_type: str = "flat",
+    sm120_w4a8_predecoded: bool = False,
 ) -> None:
     sm120 = capability is not None and capability[0] == 12
     # Where no proved SM120 W4A8 plan can run (another target or format, a persistent pid) the W4A8 knobs are
@@ -483,7 +503,12 @@ def normalize_block_scaled_config(
         for key in BLOCK_SCALED_CONFIG_KEYS.difference(choices_by_key):
             config.pop(key, None)
         if config["cute_scaled_mma"] is True and sm120_w4a8_shape is not None:
-            canonicalize_sm120_w4a8_config(config, sm120_w4a8_shape, num_sm)
+            canonicalize_sm120_w4a8_config(
+                config,
+                sm120_w4a8_shape,
+                num_sm,
+                predecoded=sm120_w4a8_predecoded,
+            )
         return
     _validate_choices(
         config, block_scaled_choices(mxfp8=mxfp8), fix_invalid=fix_invalid

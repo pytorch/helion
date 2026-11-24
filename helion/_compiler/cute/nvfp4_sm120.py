@@ -42,6 +42,11 @@ take the gate_up plan.
 ``sm120_nvfp4_operands`` is the whole proof short of the launch config; ``expose_nvfp4_sm120`` records it as
 ``ConfigSpec.cute_sm120_block_scaled_available`` (and the CTA tile K choices as
 ``ConfigSpec.cute_sm120_block_scaled_tile_k``), which makes ``cute_scaled_mma`` default to this plan on SM120.
+
+The weight's scales may also come pre-blocked, prepared once by the caller (``sm120_prepared_scales``;
+``helion.experimental.sm120_prepared.weight_scales`` / ``gate_up_weight_scales`` in place of ``sw[col, :]``): the plan
+proves the gather and its GEMM reads the blocked tensor in place, so the per-call preparation copies the
+activation's scales alone.
 """
 
 from __future__ import annotations
@@ -82,6 +87,9 @@ from .sm120_block_scaled_plan import Sm120Operand
 from .sm120_block_scaled_plan import bindable_tensors
 from .sm120_block_scaled_plan import row_major_output
 from .sm120_block_scaled_plan import scale_operand
+from .sm120_prepared_scales import BlockedScale
+from .sm120_prepared_scales import blocked_scale_load
+from .sm120_prepared_scales import proves_blocked_gather
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -115,6 +123,9 @@ class Nvfp4Match:
     # gate_up with a scale per half: ``pts`` scales the gate half, this the up half (each one element, or one value
     # per output column); None when both halves share the one-element ``pts``
     pts_up: torch.Tensor | None = None
+    # the weight's scales come pre-blocked (``sm120_prepared_scales``): ``scale_b`` is the 1-D blocked tensor (both
+    # halves of a gate|up weight, interleaved; ``scale_b_up`` is then None), read by the GEMM in place
+    rhs_blocked: bool = False
 
 
 class _DotOperands(NamedTuple):
@@ -124,11 +135,14 @@ class _DotOperands(NamedTuple):
     rhs_row: object
     scale_a: torch.Tensor
     scale_b: torch.Tensor
+    # ``scale_b`` read through an in-kernel gather of a pre-blocked tensor (``scale_b`` is that tensor)
+    gather: BlockedScale | None = None
 
 
 def _dot_operands(dot: torch.fx.Node) -> _DotOperands | None:
     """The operands of a full-K E2M1 x E2M1 ``hl.dot_scaled(a[row, :], sa, "e2m1", w[col, :].T, sw, "e2m1")``
-    with E4M3 scales and a zero FP32 carry."""
+    with E4M3 scales and a zero FP32 carry; ``sw`` may also be a gather of pre-blocked weight scales
+    (``sm120_prepared_scales``), which the match proves once the weight's extents are known."""
     operands = full_k_dot(dot, "e2m1")
     if operands is None:
         return None
@@ -136,10 +150,15 @@ def _dot_operands(dot: torch.fx.Node) -> _DotOperands | None:
     if not permuted or lhs[0].dtype != torch.uint8 or rhs[0].dtype != torch.uint8:
         return None
     sa = full_k_scale(dot.args[1], lhs[1][0], (_SCALE_DTYPE,))
-    sb = full_k_scale(dot.args[4], rhs[1][0], (_SCALE_DTYPE,))
-    if sa is None or sb is None:
+    if sa is None:
         return None
-    return _DotOperands(lhs[0], lhs[1][0], rhs[0], rhs[1][0], sa, sb)
+    sb = full_k_scale(dot.args[4], rhs[1][0], (_SCALE_DTYPE,))
+    if sb is not None:
+        return _DotOperands(lhs[0], lhs[1][0], rhs[0], rhs[1][0], sa, sb)
+    gather = blocked_scale_load(dot.args[4])
+    if gather is None or gather.tensor.dtype != _SCALE_DTYPE:
+        return None
+    return _DotOperands(lhs[0], lhs[1][0], rhs[0], rhs[1][0], sa, gather.tensor, gather)
 
 
 def _scalar_tensor(node: object) -> torch.Tensor | None:
@@ -291,7 +310,31 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
     if not covers_output(output, axes, (m, n), resolve):
         return None
     weights = [gate_ops.rhs]
-    scales = [(gate_ops.scale_a, m), (gate_ops.scale_b, n)]
+    scales = [(gate_ops.scale_a, m)]
+    dot_ops = [gate_ops] if up_ops is None else [gate_ops, up_ops]
+    blocked = gate_ops.gather is not None
+    if any((o.gather is not None) != blocked for o in dot_ops):
+        return None
+    if blocked:
+        # Pre-blocked weight scales: one blocked tensor (both halves of a gate|up weight) of the workspace's weight
+        # scale extents, each dot's gather proved over every (weight row, group).
+        _, np_, kp = sm120_nvfp4_workspace_shape(m, n, k, gate_up=up_ops is not None)
+        halves = [None] if up_ops is None else [0, 1]
+        if any(
+            o.scale_b is not gate_ops.scale_b
+            or not proves_blocked_gather(
+                cast("BlockedScale", o.gather),
+                gate_ops.rhs_row,
+                n,
+                k // _GROUP,
+                (np_, kp // 32),
+                half,
+            )
+            for o, half in zip(dot_ops, halves, strict=True)
+        ):
+            return None
+    else:
+        scales.append((gate_ops.scale_b, n))
     if up_ops is not None:
         # One view reads both halves: the up half has the gate half's layout (the binding proves where it starts).
         if tuple(resolve(x) for x in up_ops.rhs.shape) != (n, kh) or tuple(
@@ -299,7 +342,8 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
         ) != tuple(map(resolve, gate_ops.rhs.stride())):
             return None
         weights.append(up_ops.rhs)
-        scales.append((up_ops.scale_b, n))
+        if not blocked:
+            scales.append((up_ops.scale_b, n))
     for tensor, extent in scales:
         if tuple(resolve(x) for x in tensor.shape) != (extent, k // _GROUP):
             return None
@@ -336,8 +380,9 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
         n,
         k,
         rhs_up=up_ops.rhs if up_ops is not None else None,
-        scale_b_up=up_ops.scale_b if up_ops is not None else None,
+        scale_b_up=up_ops.scale_b if up_ops is not None and not blocked else None,
         pts_up=None if shared else cast("_ScaledDot", up).pts,
+        rhs_blocked=blocked,
     )
 
 
@@ -425,16 +470,23 @@ def sm120_nvfp4_operands(
     ):
         return None
     sources = [(match.lhs, match.scale_a), (match.rhs, match.scale_b)]
-    if match.rhs_up is not None:
+    if match.rhs_up is not None and not match.rhs_blocked:
         assert match.scale_b_up is not None
         sources.append((match.rhs_up, match.scale_b_up))
-    operands = []
-    for tensor, scale in sources:
+    operands: list[Sm120Operand] = []
+    # The blocked weight scales are read in place (no preparation address); only the activation's are copied.
+    for tensor, scale in sources[:1] if match.rhs_blocked else sources:
         operand = scale_operand(tensor, scale)
         if operand is None:
             return None
         operands.append(operand)
+    if match.rhs_blocked:
+        weights = [match.rhs] if match.rhs_up is None else [match.rhs, match.rhs_up]
+        operands += [Sm120Operand(w, match.scale_b, None) for w in weights]
     inputs = [t for source in sources for t in source]
+    if match.rhs_blocked and match.rhs_up is not None:
+        # The per-call sources hold ``rhs_up`` already; the blocked ones carry no up-half scale.
+        inputs.append(match.rhs_up)
     epilogue = [match.row_scale, match.pts]
     if match.pts_up is not None:
         epilogue.append(match.pts_up)
@@ -483,23 +535,27 @@ class Sm120Nvfp4Plan(Sm120BlockScaledPlan):
     pts: torch.Tensor
     # ``cute_scaled_tile_k``: the CTA tile K, in E2M1 elements
     tile_k: int
-    # ``_scale_words`` of the lhs, rhs (and up) scales: the preparation moves 32-bit words, else bytes
+    # ``_scale_words`` of the scales the preparation copies (lhs, rhs and up; the lhs alone with ``rhs_blocked``): it
+    # moves 32-bit words, else bytes
     scale_words: bool
     # gate_up form: the up half of the weight (``n`` is the output width, N / 2)
     rhs_up: Sm120Operand | None = None
     # gate_up with a scale per half (``Nvfp4Match.pts_up``): the up half's, ``pts`` the gate half's
     pts_up: torch.Tensor | None = None
+    # ``Nvfp4Match.rhs_blocked``: ``rhs.scale`` is the pre-blocked weight scale tensor (both halves), which the GEMM
+    # reads in place; the workspace and the preparation hold the activation's scales only
+    rhs_blocked: bool = False
 
     @property
     def workspace_bytes(self) -> int:
         mp, np_, kp = sm120_nvfp4_workspace_shape(
             self.m, self.n, self.k, gate_up=self.rhs_up is not None
         )
-        return (mp + np_) * kp // 32
+        return (mp if self.rhs_blocked else mp + np_) * kp // 32
 
     def extra_tensors(self) -> dict[str, torch.Tensor]:
         tensors = {"row_scale": self.row_scale, "pts": self.pts}
-        if self.rhs_up is not None:
+        if self.rhs_up is not None and not self.rhs_blocked:
             # ``w_up`` itself is read through ``w_gate``'s view (``_gate_up_adjacency``).
             tensors["rhs_up_scale"] = self.rhs_up.scale
         if self.pts_up is not None:
@@ -512,16 +568,22 @@ class Sm120Nvfp4Plan(Sm120BlockScaledPlan):
             "gate_up": self.rhs_up is not None,
             "half_scales": self.pts_up is not None,
             "scale_words": self.scale_words,
+            "rhs_blocked": self.rhs_blocked,
         }
-        if self.rhs_up is not None:
+        if self.rhs_up is not None and not self.rhs_blocked:
             options["rhs_up_scale_address"] = self.rhs_up.scale_address
-        if self.scale_words:
-            # 32-bit scale loads: the launcher stages an under-aligned scale base through an aligned copy.
-            options["aligned_inputs"] = (
-                "lhs_scale_idx",
+        # The launcher stages an under-aligned base through an aligned copy: 32-bit scale loads of the preparation,
+        # the GEMM's TMA of pre-blocked weight scales.
+        aligned = ("lhs_scale_idx",) if self.scale_words else ()
+        if self.rhs_blocked:
+            aligned += ("rhs_scale_idx",)
+        elif self.scale_words:
+            aligned += (
                 "rhs_scale_idx",
                 *(("rhs_up_scale_idx",) if self.rhs_up is not None else ()),
             )
+        if aligned:
+            options["aligned_inputs"] = aligned
         return options
 
 
@@ -553,7 +615,10 @@ def plan_nvfp4_sm120(graphs: Sequence[GraphInfo]) -> Sm120Nvfp4Plan | None:
         row_scale=match.row_scale,
         pts=match.pts,
         tile_k=tile_k,
-        scale_words=_scale_words([operand.scale for operand in operands]),
+        scale_words=_scale_words(
+            [operand.scale for operand in operands[: 1 if match.rhs_blocked else None]]
+        ),
         rhs_up=operands[2] if len(operands) == 3 else None,
         pts_up=match.pts_up,
+        rhs_blocked=match.rhs_blocked,
     )

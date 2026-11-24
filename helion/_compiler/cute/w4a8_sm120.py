@@ -28,6 +28,12 @@ and the generic ``cute_pdl`` its programmatic launch; the plan carries their can
 
 ``sm120_w4a8_operands`` is the whole proof short of the launch config; ``expose_w4a8_sm120`` records it as
 ``ConfigSpec.cute_sm120_block_scaled_available``, which makes ``cute_scaled_mma`` default to this plan on SM120.
+
+The weight may also come decoded once by the caller ("convert once", ``helion.experimental.sm120_prepared``): an E4M3
+[N, K] weight loaded full-K, ``weight[col, :]``, with its UE8M0 group scales read through a gather of their
+pre-blocked layout (``sm120_prepared_scales``), byte for byte what the decode would write.  The plan then runs the
+same GEMM on the caller's tensors in place and the pre-pass copies the activation scales alone
+(``ConfigSpec.cute_sm120_w4a8_predecoded``: no decode knob).
 """
 
 from __future__ import annotations
@@ -56,6 +62,7 @@ from .block_scaled_config import SM120_W4A8_CHOICES
 from .block_scaled_config import W4A8_GROUP_RATIO
 from .block_scaled_config import canonicalize_sm120_w4a8_config
 from .block_scaled_config import w4a8_workspace_layout
+from .block_scaled_config import w4a8_workspace_shape
 from .block_scaled_match import both_orders
 from .block_scaled_match import broadcast_vector
 from .block_scaled_match import covers_output
@@ -79,6 +86,9 @@ from .sm120_block_scaled_plan import Sm120Operand
 from .sm120_block_scaled_plan import bindable_tensors
 from .sm120_block_scaled_plan import row_major_output
 from .sm120_block_scaled_plan import scale_operand
+from .sm120_prepared_scales import BlockedScale
+from .sm120_prepared_scales import blocked_scale_load
+from .sm120_prepared_scales import proves_blocked_gather
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -303,13 +313,18 @@ class W4a8Match:
     graph_id: int
     lhs: torch.Tensor  # E4M3 codes [M, K] (float8_e4m3fn or uint8)
     scale_a: torch.Tensor  # UE8M0 bytes [M, K / 32]
-    qdata: torch.Tensor  # packed E2M1 [N, K / 2]
-    scale16: torch.Tensor  # E4M3 bytes [N, K / 16]
+    # The weight: packed E2M1 [N, K / 2]; with ``predecoded``, the caller's E4M3 [N, K] weight.
+    qdata: torch.Tensor
+    # Its scales: E4M3 bytes [N, K / 16]; with ``predecoded``, the 1-D blocked UE8M0 group scales.
+    scale16: torch.Tensor
     output: torch.Tensor
     col_scale: torch.Tensor  # FP32 [N]
     m: int
     n: int
     k: int  # E4M3 elements
+    # The weight comes decoded once by the caller (``sm120_prepared_scales``): the plan's GEMM reads it and its
+    # pre-blocked group scales in place and the preparation copies the activation scales alone.
+    predecoded: bool = False
 
 
 def _e4m3_codes(node: object) -> tuple[torch.Tensor, list[object]] | None:
@@ -409,6 +424,34 @@ def _decode(found: _W4a8Root) -> _Decode | None:
     return _Decode(qdata, scale, col)
 
 
+class _Predecoded(NamedTuple):
+    weight: torch.Tensor  # E4M3 [N, K]
+    gather: BlockedScale  # its blocked UE8M0 group scales
+    col: object  # the column tile index of the weight load
+
+
+def _predecoded(found: _W4a8Root) -> _Predecoded | None:
+    """The dot's RHS as a full-K E4M3 weight load ``weight[col, :]`` (``float8_e4m3fn``, or ``uint8`` viewed as it)
+    and its scale as a gather of pre-blocked UE8M0 group scales (``sm120_prepared_scales.blocked_scale_load``; the
+    match proves it), else None: the weight decoded once by the caller."""
+    permute = call_node(
+        unmask_zero_operand(found.dot.args[3]), torch.ops.aten.permute.default, 2
+    )
+    if permute is None or permute.args[1] != [1, 0]:
+        return None
+    weight = _e4m3_codes(permute.args[0])
+    gather = blocked_scale_load(found.dot.args[4])
+    if (
+        weight is None
+        or weight[1][1] != slice(None)
+        or weight[1][0] is found.lhs_row
+        or gather is None
+        or gather.tensor.dtype not in (torch.uint8, torch.float8_e8m0fnu)
+    ):
+        return None
+    return _Predecoded(weight[0], gather, weight[1][0])
+
+
 def match_w4a8_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> W4a8Match | None:
     """The W4A8 contraction of a single-root kernel on an SM120 target, or None."""
     env = CompileEnvironment.current()
@@ -418,9 +461,18 @@ def match_w4a8_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> W4a8Match | N
     root, dot, store, lhs, lhs_row = found
     scale_a = _activation_scale(dot.args[1], lhs_row)
     decode = _decode(found)
-    if scale_a is None or decode is None:
+    predecoded = _predecoded(found) if decode is None else None
+    if scale_a is None or (decode is None and predecoded is None):
         return None
-    qdata, scale16, col = decode.qdata, decode.scale, decode.col
+    if decode is not None:
+        qdata, scale16, col = decode.qdata, decode.scale, decode.col
+    else:
+        assert predecoded is not None
+        qdata, scale16, col = (
+            predecoded.weight,
+            predecoded.gather.tensor,
+            predecoded.col,
+        )
     output = store_target(store, (lhs_row, col))
     if output is None:
         return None
@@ -449,26 +501,41 @@ def match_w4a8_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> W4a8Match | N
         return None
     resolve = _metadata_resolver(env)
     m, k = (resolve(s) for s in lhs.shape)
-    n, kh = (resolve(s) for s in qdata.shape)
-    if m is None or n is None or k is None or kh is None or 2 * kh != k:
+    n, kw = (resolve(s) for s in qdata.shape)
+    # The weight's K extent: packed E2M1 bytes (half of K), or K E4M3 values once pre-decoded.
+    if m is None or n is None or k is None or kw is None:
+        return None
+    if kw != (k if predecoded is not None else k // 2):
         return None
     if any(x <= 0 or x >= 1 << 31 for x in (m, n, k)) or k % 32:
         return None
     if not covers_output(output, axes, (m, n), resolve):
         return None
-    if tuple(resolve(x) for x in scale_a.shape) != (m, k // 32) or tuple(
-        resolve(x) for x in scale16.shape
-    ) != (n, k // 16):
-        return None
-    if any(
-        v is None or v < 0 for t in (scale_a, scale16) for v in map(resolve, t.stride())
+    if tuple(resolve(x) for x in scale_a.shape) != (m, k // 32) or any(
+        v is None or v < 0 for v in map(resolve, scale_a.stride())
     ):
         return None
-    # The GEMM reads the activation rows by TMA, the preparation the packed weight rows as 32-bit words.
+    if predecoded is not None:
+        # Pre-decoded: the GEMM reads the weight rows by TMA and the blocked group scales in place; their gather
+        # is proved over every (weight row, group) of the workspace's weight-scale extents.
+        _, np_, kp = w4a8_workspace_shape(m, n, k)
+        if not k_contiguous_rows(
+            tuple(resolve(x) for x in qdata.stride()), k
+        ) or not proves_blocked_gather(
+            predecoded.gather, col, n, k // 32, (np_, kp // 32)
+        ):
+            return None
+    else:
+        if tuple(resolve(x) for x in scale16.shape) != (n, k // 16) or any(
+            v is None or v < 0 for v in map(resolve, scale16.stride())
+        ):
+            return None
+        # The preparation reads the packed weight rows as 32-bit words.
+        row_stride, k_stride = (resolve(x) for x in qdata.stride())
+        if k_stride != 1 or row_stride is None or row_stride < kw or row_stride % 4:
+            return None
+    # The GEMM reads the activation rows by TMA.
     if not k_contiguous_rows(tuple(resolve(x) for x in lhs.stride()), k):
-        return None
-    row_stride, k_stride = (resolve(x) for x in qdata.stride())
-    if k_stride != 1 or row_stride is None or row_stride < kh or row_stride % 4:
         return None
     if (
         tuple(resolve(x) for x in col_scale.shape) != (n,)
@@ -478,16 +545,27 @@ def match_w4a8_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> W4a8Match | N
     if not _nonoverlapping_output(output, resolve):
         return None
     return W4a8Match(
-        root.graph_id, lhs, scale_a, qdata, scale16, output, col_scale, m, n, k
+        root.graph_id,
+        lhs,
+        scale_a,
+        qdata,
+        scale16,
+        output,
+        col_scale,
+        m,
+        n,
+        k,
+        predecoded=predecoded is not None,
     )
 
 
 def sm120_w4a8_operands(
     match: W4a8Match, *, bound: bool = True
 ) -> tuple[Sm120Operand, ...] | None:
-    """The plan's operands (the activation and the packed weight with their scales, ``scale_operand``) when the
-    SM120 GEMM can run ``match``: a bf16 / fp16 output TMA can store, M and N above one, keyed scale strides, and
-    argument or fresh tensors none of which aliases the output.  ``bound=False`` is the expose step
+    """The plan's operands (the activation and the packed weight with their scales, ``scale_operand``; a
+    pre-decoded weight's blocked scales are read in place, with no preparation address) when the SM120 GEMM can
+    run ``match``: a bf16 / fp16 output TMA can store, M and N above one, keyed scale strides, and argument or
+    fresh tensors none of which aliases the output.  ``bound=False`` is the expose step
     (``mxfp8_sm120.sm120_mxfp8_operands`` explains the difference)."""
     env = CompileEnvironment.current()
     if (
@@ -498,7 +576,11 @@ def sm120_w4a8_operands(
     ):
         return None
     lhs = scale_operand(match.lhs, match.scale_a)
-    rhs = scale_operand(match.qdata, match.scale16)
+    rhs = (
+        Sm120Operand(match.qdata, match.scale16, None)
+        if match.predecoded
+        else scale_operand(match.qdata, match.scale16)
+    )
     inputs = [match.lhs, match.scale_a, match.qdata, match.scale16, match.col_scale]
     if (
         lhs is None
@@ -522,6 +604,7 @@ def expose_w4a8_sm120(device_ir: DeviceIR) -> bool:
     spec.cute_sm120_block_scaled_native_only = proved
     if proved:
         spec.cute_sm120_w4a8_shape = (match.m, match.n, match.k)
+        spec.cute_sm120_w4a8_predecoded = match.predecoded
     return True
 
 
@@ -537,17 +620,29 @@ class Sm120W4a8Plan(Sm120BlockScaledPlan):
     decode: str
     pdl: bool
     raster_m: bool
+    # ``W4a8Match.predecoded``: ``rhs`` is the caller's E4M3 [N, K] weight and ``rhs.scale`` its blocked group
+    # scales, both read in place; the workspace holds the activation's blocked scales only
+    predecoded: bool = False
 
     @property
     def workspace_bytes(self) -> int:
-        _, _, weight_offset = w4a8_workspace_layout(self.m, self.n, self.k)
-        return weight_offset + self.n * self.k
+        lhs_count, _, weight_offset = w4a8_workspace_layout(self.m, self.n, self.k)
+        return lhs_count if self.predecoded else weight_offset + self.n * self.k
 
     def extra_tensors(self) -> dict[str, torch.Tensor]:
         return {"col_scale": self.col_scale}
 
     def wrapper_options(self) -> dict[str, object]:
-        return {"decode": self.decode, "pdl": self.pdl, "raster_m": self.raster_m}
+        options: dict[str, object] = {
+            "decode": self.decode,
+            "pdl": self.pdl,
+            "raster_m": self.raster_m,
+            "predecoded": self.predecoded,
+        }
+        if self.predecoded:
+            # The GEMM's TMA of the blocked group scales: the launcher stages an under-aligned base.
+            options["aligned_inputs"] = ("rhs_scale_idx",)
+        return options
 
 
 def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
@@ -566,7 +661,9 @@ def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
     knobs = {
         key: config.get(key, choices[0]) for key, choices in SM120_W4A8_CHOICES.items()
     }
-    canonicalize_sm120_w4a8_config(knobs, (match.m, match.n, match.k), num_sm)
+    canonicalize_sm120_w4a8_config(
+        knobs, (match.m, match.n, match.k), num_sm, predecoded=match.predecoded
+    )
     return Sm120W4a8Plan(
         root_graph_id=match.graph_id,
         lhs=operands[0],
@@ -582,4 +679,5 @@ def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
         # The generic dependent-launch knob, as the SM100 block-scaled plans read it.
         pdl=config.get("cute_pdl", False) is True,
         raster_m=knobs["cute_sm120_raster_m"] is True,
+        predecoded=match.predecoded,
     )
