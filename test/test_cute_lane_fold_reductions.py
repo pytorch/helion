@@ -32,6 +32,10 @@ from helion._testing import code_and_output
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing.cute_batch_norm import BATCH_NORM_LANES_CONFIG
+from helion._testing.cute_batch_norm import batch_norm_inputs
+from helion._testing.cute_batch_norm import batch_norm_reference
+from helion._testing.cute_batch_norm import batch_norm_training
 from helion._testing.cute_codegen import cpu_bind
 import helion.language as hl
 
@@ -774,6 +778,22 @@ def test_pass_recomputes_a_lane_value_read_outside_the_device_loop() -> None:
     assert ast.unparse(out[1]) == "tail = lane_base_1 + 1"
 
 
+def test_pass_rejects_a_recomputed_lane_value_whose_input_a_site_assigns() -> None:
+    """``keep`` reads ``red`` before the reduction assigns it; the trailing
+    loop would read the folded ``red``."""
+    body = _lane_body()
+    lanes = [stmt for stmt in body[0].body if isinstance(stmt, ast.For)][-1]  # type: ignore[attr-defined]
+    site = next(
+        index
+        for index, stmt in enumerate(lanes.body)
+        if "_cute_grouped_reduce" in ast.unparse(stmt)
+    )
+    lanes.body.insert(site, ast.parse("keep = lane_base_1 + red").body[0])
+    body.append(ast.parse("tail = keep").body[0])
+    with pytest.raises(exc.BackendUnsupported, match="redefines after it"):
+        fold_lane_reductions(body, _sites(body), _new_var_factory())
+
+
 def test_pass_rejects_a_recomputed_lane_value_whose_input_is_redefined() -> None:
     """``keep`` reads ``m`` before the consumer redefines it; the trailing
     loop would read the new ``m``."""
@@ -1069,3 +1089,26 @@ class TestCuteLaneFoldReductionsCuda(TestCase):
             loop = _device_loop_body(code)
             self.assertEqual(loop.count(REDUCE), 2)
             self.assertEqual("_fold_parts_" in loop, block_n > 2048)
+
+
+@onlyBackends(["cute"])
+@skipIfRefEager("runs the kernel")
+@pytest.mark.parametrize("threads", [64, 128, 256])
+def test_guarded_packet_lanes_fold_matches(threads: int) -> None:
+    torch.manual_seed(0)
+    inputs = batch_norm_inputs(DEVICE)
+    expected = batch_norm_reference(inputs)
+    code_and_output(
+        batch_norm_training,
+        inputs,
+        **{**BATCH_NORM_LANES_CONFIG, "num_threads": [1, threads, threads]},
+    )
+    names = ("in0", "in1", "in2", "in3", "in4", "in5", "out0", "out1", "out2")
+    got = dict(zip(names, inputs, strict=True))
+    for name in ("out0", "out1", "in1", "in2"):
+        torch.testing.assert_close(
+            got[name].double(), expected[name], rtol=1e-4, atol=1e-5
+        )
+    torch.testing.assert_close(
+        got["out2"].double(), expected["out2"], rtol=1e-2, atol=2e-2
+    )

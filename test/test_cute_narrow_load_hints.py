@@ -118,7 +118,9 @@ def test_unmasked_elements_take_the_unpredicated_load(policy: str) -> None:
 
 def test_a_hint_keeps_no_element_loads_from_merging() -> None:
     # The two unmasked components are one 4-byte packet; the hint is placed
-    # after the merge, so no element load is left to take it.
+    # after the merge, so no element load is left to take it.  The packet
+    # serves both slots, which name different policies, so it takes neither
+    # (test_cute_element_packet_policies.py: slots that agree give it theirs).
     bound = bound_components(torch.bfloat16, 1024)
     plain = bound.to_code(policy_config(bound, ["", ""]))
     assert "_helion_literal_vec" in plain

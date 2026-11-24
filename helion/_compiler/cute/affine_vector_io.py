@@ -60,7 +60,16 @@ from ..ast_read_writes import ReadWrites
 from ..compile_environment import CompileEnvironment
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _bound_names
+from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .cache_policy_loads import LOAD_POLICY_KEYWORDS
+from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
+from .cache_policy_loads import CachePolicy
+from .cache_policy_loads import element_packet_policy
+from .lane_invariant_division import LaunchExtents
+from .lane_invariant_division import divided_vector_loops
 from .memory_ops import tensor_proven_base_alignment
+from .packet_access import render_masked_packet_load
+from .packet_access import render_packet_load
 from .persistent_branch_vec import _DTYPE_INFO
 from .persistent_branch_vec import _and_terms
 from .persistent_branch_vec import _binding_write_roots
@@ -80,11 +89,23 @@ from .scalar_recipe import PURE_HELPERS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
 
     from ..device_function import DeviceFunction
     from .bounded_loop_cache import OwnedFragment
 
-_LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+)")
+# A flat tile's V-loop is named for every block id it joins (``vec_lane_0_1``).
+_LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+(?:_\d+)*)")
+# The compile-time list a lane-packet store fills in its V-loop and flushes
+# after it (``LanePacketEmitter``: ``_tile_store_vals_1_0.append(v)``, then one
+# ``_cute_store_u16_vec``): an append is no memory access, and the vector path
+# keeps the loop's statements, so it appends the same values in the same order.
+_STORE_LIST = re.compile(r"_tile_store_vals_\d+_\d+")
+# The name (a prefix: fresh names append underscores) of each packet the
+# vectorizer loads in place of a V-loop's element loads.  The loads-first lane
+# unroll counts such packets as the element loads they replace: not at all
+# (``unroll_lane_loads._MAX_LIVE_PACKETS``).
+AFFINE_PACKET_NAME = "_helion_affine_load"
 # Dtypes whose elements ``vectorize_affine_tile_lanes`` loads and stores in
 # packets; the search offers ``cute_store_packet_tiers`` on stores of the
 # same ones (``store_tier_blocks``).
@@ -114,6 +135,10 @@ _CASTS = frozenset(
     )
 )
 _COORDINATE_CALLS = frozenset(("cute.arch.thread_idx", "cute.arch.block_idx"))
+# The integer remainder the printer emits for an index's ``%``: an
+# ``i % d`` whose lane-invariance proof (``lane_invariant_division``) took
+# the remainder at the fragment's first lane, ``(base % d) + lane``.
+_PYTHON_MOD = "_cute_python_mod"
 # The names of _ast_pass_utils.COMPARISON_CALLS, for the set unions below.
 _COMPARISON_CALLS = frozenset(COMPARISON_CALLS)
 # Elementwise ``cute.math`` calls, including the fast-math forms the setting
@@ -228,6 +253,39 @@ def _offset_affine_form(
 _LANE_EXTENTS = (2, 4, 8, 16)
 
 
+def _policy_scalar_load_pointer(call: ast.Call) -> ast.expr | None:
+    """The pointer of an element load carrying an L1 eviction priority or
+    the streaming operator, ``cute.arch.load(PTR, cutlass.T, level1_eviction_
+    priority='evict_last')`` (the placeholder ``cache_policy_loads`` describes;
+    ``scalar_policy_loads`` lowers it at the end of the pipeline), else None.
+    Its packet takes the same hint."""
+    if (
+        isinstance(call.func, ast.Attribute)
+        and ast.unparse(call.func) == "cute.arch.load"
+        and len(call.args) == 2
+        and isinstance(call.args[1], ast.Attribute)
+        and ast.unparse(call.args[1]).startswith("cutlass.")
+        and call.keywords
+        and all(keyword.arg in LOAD_POLICY_KEYWORDS for keyword in call.keywords)
+    ):
+        return call.args[0]
+    return None
+
+
+def _store_list_append(node: ast.AST) -> bool:
+    """Whether ``node`` is ``LIST.append(value)`` on a lane-packet store's
+    compile-time value list (``_STORE_LIST``)."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "append"
+        and isinstance(node.func.value, ast.Name)
+        and _STORE_LIST.fullmatch(node.func.value.id) is not None
+        and len(node.args) == 1
+        and not node.keywords
+    )
+
+
 def _affine_loop_candidate(loop: ast.For) -> bool:
     return (
         isinstance(loop.target, ast.Name)
@@ -278,7 +336,10 @@ def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
             and writes[node.targets[0].id] == 1
             and node.targets[0].id not in mutations
             and isinstance(node.value, ast.Call)
-            and ast.unparse(node.value.func) == "cute.arch.load"
+            # An L2-policy packet load (``_cute_load_l2_evict_last_8b``) has
+            # the call shape of ``cute.arch.load`` (cache_policy_loads.py).
+            and ast.unparse(node.value.func)
+            in {"cute.arch.load", *_CUTE_CACHE_LOAD_HELPER_NAMES}
             and len(node.value.args) == 2
             and not node.value.keywords
         ):
@@ -434,6 +495,24 @@ def _conjunction(values: list[ast.expr]) -> ast.expr | None:
             result = ast.BoolOp(op=ast.And(), values=[value, result])
         return result
     return ast.BoolOp(op=ast.And(), values=terms)
+
+
+def _masked_packet(
+    pointer: str, predicate: str, width: int, dtype: str, priority: str = ""
+) -> str:
+    """The packet of ``width`` elements of ``dtype`` (a ``_DTYPE_INFO`` key)
+    at ``pointer`` where ``predicate`` holds, zeros where it does not
+    (``masked_packet_load``), loaded as its store carrier's integers with
+    the cache hint ``priority`` (``CachePolicy.masked_priority``)."""
+    carrier, itemsize, _ = _DTYPE_INFO[dtype]
+    return render_masked_packet_load(
+        MASKED_PACKET_LOAD_HELPERS[width * itemsize],
+        pointer,
+        predicate,
+        width,
+        carrier,
+        priority,
+    )
 
 
 def _expression_reads(value: ast.expr) -> frozenset[str]:
@@ -644,7 +723,7 @@ def _accesses(
         ):
             raise _Decline
         if isinstance(node, ast.Call):
-            load = _plain_scalar_load_pointer(node)
+            load = _plain_scalar_load_pointer(node) or _policy_scalar_load_pointer(node)
             store = _plain_scalar_store_pointer(node)
             if load is not None or store is not None:
                 pointer = load if load is not None else store
@@ -658,6 +737,10 @@ def _accesses(
                         store is not None,
                     )
                 )
+                for arg in node.args:
+                    visit(arg, statement, guards)
+                return
+            if _store_list_append(node):
                 for arg in node.args:
                     visit(arg, statement, guards)
                 return
@@ -698,8 +781,17 @@ class _Vectorizer:
         register_accesses: frozenset[str] = frozenset(),
         unshadowed_abs: bool = False,
         store_tiers: bool = False,
+        divided: Mapping[int, ast.For] | None = None,
+        packet_policies: Mapping[str, CachePolicy | None] | None = None,
     ) -> None:
         self.store_tiers = store_tiers
+        # ``CuteDeviceFunctionState.element_packet_policies``: the hint of a
+        # 2-byte tensor's loads, which its element loads cannot carry.
+        self.packet_policies = dict(packet_policies or {})
+        # ``lane_invariant_division.divided_vector_loops``: the copy of a
+        # vector loop whose lane quotients and remainders divide the lane
+        # base, by the ``id`` of the loop, tried where the loop declines.
+        self.divided = dict(divided or {})
         self.strides = strides
         self.alignments = alignments
         self.dtypes = dtypes
@@ -839,6 +931,17 @@ class _Vectorizer:
             and not node.keywords
         ):
             return self.divisible(node.args[0], width, definitions, multiples, active)
+        if (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == _PYTHON_MOD
+            and len(node.args) == 2
+            and not node.keywords
+        ):
+            # a % d = a - d * (a // d): a multiple of width when a and d are.
+            return all(
+                self.divisible(arg, width, definitions, multiples, active)
+                for arg in node.args
+            )
         if isinstance(node, ast.BinOp):
             left = self.divisible(node.left, width, definitions, multiples, active)
             right = self.divisible(node.right, width, definitions, multiples, active)
@@ -846,6 +949,10 @@ class _Vectorizer:
                 return left and right
             if isinstance(node.op, ast.Mult):
                 return left or right
+            if isinstance(node.op, ast.Mod):
+                # a % d = a - d * q for an integer q (truncating or floor
+                # division alike): a multiple of width when a and d are.
+                return left and right
         return False
 
     def integer(self, node: ast.expr, definitions: dict[str, ast.expr]) -> int | None:
@@ -1036,6 +1143,11 @@ class _Vectorizer:
                         and not item.args
                         and not item.keywords
                     )
+                    and not (
+                        ast.unparse(item.func) == _PYTHON_MOD
+                        and len(item.args) == 2
+                        and not item.keywords
+                    )
                     for item in ast.walk(candidate)
                 ):
                     raise _Decline
@@ -1179,8 +1291,37 @@ class _Vectorizer:
             # Whether a store whose alignment this tier checks at run time
             # has a narrower tier to fall back to.
             narrower_tier = False
+            # Loads under masks that differ (the parts of a cat, one active
+            # per channel): each loads its packet under its own mask when that
+            # is one value for the fragment, as no fragment would satisfy all.
+            predicate_loads = (
+                len(
+                    {
+                        ast.dump(
+                            _expand(site.mask, snapshots[site.statement], lane),
+                            include_attributes=False,
+                        )
+                        for site in sites
+                        if not site.store and site.mask is not None
+                    }
+                )
+                > 1
+            )
             for site, root in zip(sites, roots, strict=True):
                 assert root is not None
+                if (
+                    not site.store
+                    and lane
+                    not in ReadWrites.from_ast(
+                        _expand(site.pointer, snapshots[site.statement], lane)
+                    ).reads
+                ):
+                    # One address for every lane (a per-channel parameter
+                    # beside an NCHW tile): the scalar load stays where it
+                    # is, under its own predicate, and the lanes' copies of
+                    # it read one element.  The stores, which move after
+                    # the loop, write no tensor it reads (checked above).
+                    continue
                 dtype = self.dtypes[root]
                 info = _DTYPE_INFO.get(dtype)
                 if info is None:
@@ -1243,7 +1384,8 @@ class _Vectorizer:
                 offset = _expand(pointer.right, {}, lane, ast.Constant(value=0))
                 if set(ReadWrites.from_ast(offset).reads) & writes:
                     raise _Decline
-                if not self.divisible(offset, aligned_width, outer, multiples):
+                aligned = self.divisible(offset, aligned_width, outer, multiples)
+                if not aligned:
                     inactive_proven = False
                     narrower_tier |= splittable
                     alignment_guards.append(
@@ -1267,10 +1409,27 @@ class _Vectorizer:
                     writes,
                     int32_names,
                 )
-                guards.extend(site_guards)
-                inactive_proven &= uniform and site.mask is not None
-                if site.mask is not None:
-                    uniform_masks.append(_expand(site.mask, local, lane))
+                predicate: ast.expr | None = None
+                if (
+                    predicate_loads
+                    and not site.store
+                    and uniform
+                    and site_guards
+                    and aligned
+                    and not site_prefix_guards
+                    and memory_width * itemsize in MASKED_PACKET_LOAD_HELPERS
+                ):
+                    # One value for the whole fragment (the channel range of
+                    # one part of a cat, an aligned bound): the packet loads
+                    # under it, zeros where it is false, and the site's select
+                    # keeps choosing.
+                    predicate = _conjunction(site_guards)
+                    inactive_proven = False
+                else:
+                    guards.extend(site_guards)
+                    inactive_proven &= uniform and site.mask is not None
+                    if site.mask is not None:
+                        uniform_masks.append(_expand(site.mask, local, lane))
                 base = ast.BinOp(
                     left=_clone_expr(pointer.left), op=ast.Add(), right=offset
                 )
@@ -1335,22 +1494,50 @@ class _Vectorizer:
                             )
                         after.extend(ast.parse(f"{helper}({address}, {selected})").body)
                 else:
+                    # The packet takes the hint of the loads it replaces: a
+                    # 4- or 8-byte placeholder's keywords (no predicated
+                    # form), or the one every load of a 2-byte tensor names,
+                    # which its element loads cannot carry.
+                    if _policy_scalar_load_pointer(site.call) is not None:
+                        policy = CachePolicy.from_load_keywords(site.call.keywords)
+                        if policy is None or predicate is not None:
+                            raise _Decline
+                    else:
+                        policy = element_packet_policy(self.packet_policies, root)
                     key = ast.dump(base, include_attributes=False) + dtype
+                    key += policy.suffix
+                    if predicate is not None:
+                        key += ast.dump(predicate, include_attributes=False)
                     loaded = vectors.get(key)
                     if loaded is None:
                         loaded = []
                         vectors[key] = loaded
                         for start in range(0, width, memory_width):
-                            vector = self.fresh("_helion_affine_load")
+                            vector = self.fresh(AFFINE_PACKET_NAME)
                             loaded.append(vector)
                             pointer = ast.unparse(base)
                             if start:
                                 pointer = f"({pointer}) + {start}"
-                            before.extend(
-                                ast.parse(
-                                    f"{vector} = cute.arch.load({pointer}, ir.VectorType.get([{memory_width}], {carrier}.mlir_type))"
-                                ).body
+                            load = (
+                                render_packet_load(
+                                    pointer,
+                                    memory_width,
+                                    carrier,
+                                    helper=policy.vector_helper(
+                                        memory_width * itemsize
+                                    ),
+                                    kwargs=policy.load_kwargs,
+                                )
+                                if predicate is None
+                                else _masked_packet(
+                                    pointer,
+                                    ast.unparse(predicate),
+                                    memory_width,
+                                    dtype,
+                                    policy.masked_priority,
+                                )
                             )
+                            before.extend(ast.parse(f"{vector} = {load}").body)
                     selected = (
                         f"{loaded[0]}[{lane}]"
                         if len(loaded) == 1
@@ -1406,6 +1593,12 @@ class _Vectorizer:
             # protected by the original memory masks. Prove all lanes active
             # before evaluating either alignment check.
             guard = _conjunction([*guards, *alignment_guards, *prefix_guards])
+            if guard is not None and any(
+                _store_list_append(node) for node in ast.walk(original)
+            ):
+                # Both sides of a run-time guard are traced: each would append
+                # the fragment's values to the same compile-time list.
+                return None
             if not tier:
                 self.changed += 1
             if guard is None:
@@ -1542,6 +1735,14 @@ class _Vectorizer:
                     active_multiples,
                     frozenset(active_int32_names),
                 )
+                divided = self.divided.get(id(statement))
+                if replacement is None and divided is not None:
+                    replacement = self.loop(
+                        divided,
+                        definitions,
+                        active_multiples,
+                        frozenset(active_int32_names),
+                    )
                 if replacement is not None:
                     result.extend(replacement)
                     continue
@@ -1614,15 +1815,19 @@ def vectorize_affine_tile_lanes(
     register_accesses: frozenset[str] = frozenset(),
     integer_names: frozenset[str] = frozenset(),
     store_tiers: bool = False,
+    launch: LaunchExtents | None = None,
 ) -> list[ast.stmt]:
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
-    (see the module docstring)."""
+    (see the module docstring).  ``launch``: the launch's proven extents,
+    which bound the lane offsets ``divided_vector_loops`` proves
+    nonnegative."""
     from ..device_function import TensorArg
     from ..device_function import TensorPropertyArg
 
     env = CompileEnvironment.current()
     strides = device_function.proven_tensor_stride_values()
+    packet_policies = device_function.cute_state.element_packet_policies
     alignments = {}
     dtypes = {}
     for arg in device_function.arguments:
@@ -1646,6 +1851,7 @@ def vectorize_affine_tile_lanes(
             dtypes=dtypes,
             disjoint=device_function.proven_disjoint_tensor_pairs(),
             constexpr=constexpr_values,
+            packet_policies=packet_policies,
         )
         body = packetizer.body(body)
     if not any(
@@ -1730,6 +1936,13 @@ def vectorize_affine_tile_lanes(
             )
         ),
         store_tiers=store_tiers,
+        packet_policies=packet_policies,
+        divided=divided_vector_loops(
+            body,
+            constexpr_values=constexpr_values,
+            rename_groups=renames,
+            launch=launch,
+        ),
     )
     return ast.fix_missing_locations(
         ast.Module(body=vectorizer.body(body), type_ignores=[])

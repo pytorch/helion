@@ -137,6 +137,7 @@ def _generated_function(*, binding: str = "none"):
         proven_disjoint_tensor_pairs=lambda: {frozenset(("src", "out"))},
         _variable_renames={},
         _expr_args={},
+        cute_state=SimpleNamespace(element_packet_policies={}),
         codegen=SimpleNamespace(
             module_statements=ast.parse(
                 "abs = replacement" if binding == "module" else ""
