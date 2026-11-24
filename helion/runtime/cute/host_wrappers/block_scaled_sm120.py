@@ -58,14 +58,15 @@ EMITTERS = (
         host_call=block_scaled_sm120_host_call,
         # The entry is rendered and exec'd (``__module__`` None) and its
         # imports are function-local, so the helper walk cannot reach these.
-        # ``mxfp8_sm120``, ``nvfp4_sm120`` and ``sm120_block_scaled_plan`` are
-        # host planners.
+        # ``mxfp8_sm120``, ``nvfp4_sm120``, ``w4a8_sm120`` and
+        # ``sm120_block_scaled_plan`` are host planners.
         source_dependencies=(
             "exc.py",
             "_compiler/cute/block_scaled_config.py",
             "_compiler/cute/mxfp8_prepare.py",
             "_compiler/cute/mxfp8_sm120.py",
             "_compiler/cute/nvfp4_sm120.py",
+            "_compiler/cute/w4a8_sm120.py",
             "_compiler/cute/sm120_block_scaled_plan.py",
             "_compiler/cute/sm120_block_scaled_entry.py",
             "_compiler/cute/sm120_block_scaled_runtime.py",

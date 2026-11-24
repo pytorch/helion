@@ -36,6 +36,34 @@ def blocked_scale_position(
     )
 
 
+def scale_copy_branch(
+    keyword: str,
+    *,
+    limit: int,
+    slot: str,
+    source: str,
+    rows: int,
+    groups: int,
+    padded_groups: int,
+    offset: int,
+    address: str,
+) -> list[str]:
+    """The ``{keyword} linear < {limit}:`` branch of a ``_prepare`` kernel that copies one operand's scale bytes:
+    thread ``slot`` copies the byte of (``row``, ``group``) at byte offset ``address`` of ``source`` (zero outside
+    ``rows`` x ``groups``: the padding) to its ``blocked_scale_position`` after ``offset``."""
+    return [
+        f"    {keyword} linear < {limit}:",
+        f"        slot = {slot}",
+        f"        row = slot // {padded_groups}",
+        f"        group = slot % {padded_groups}",
+        "        sf = cutlass.Uint8(0)",
+        f"        if row < {rows} and group < {groups}:",
+        f"            sf = cutlass.Uint8(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint8)[{address}])",
+        f"        position = {blocked_scale_position(offset, 'row', 'group', padded_groups)}",
+        "        workspace[position] = sf",
+    ]
+
+
 def scale_preparation_source(
     m: int,
     n: int,
@@ -52,7 +80,7 @@ def scale_preparation_source(
     One thread per workspace byte copies a per-32 E8M0 scale byte (``row``, ``group``; the addresses are byte
     offsets into the scale tensors in those names) unchanged into the 32x4x4 blocked scale-factor layout (the MMA
     reads UE8M0: byte 255 is NaN), zero padded to the ``block_scaled_workspace_shape`` extents: lhs scales first, rhs
-    scales after them.  Launch it with ``(threads + 255) // 256`` CTAs of 256 threads.
+    scales after them (``scale_copy_branch``).  Launch it with ``(threads + 255) // 256`` CTAs of 256 threads.
     """
     mp, np, kp = block_scaled_workspace_shape(m, n, k, bn, bk)
     groups, padded_groups = k // 32, kp // 32
@@ -64,21 +92,30 @@ def scale_preparation_source(
         *(("    cute.arch.griddepcontrol_launch_dependents()",) if pdl else ()),
         "    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])",
     ]
-    for side, source, rows, offset, slot, address in (
-        ("lhs", "sa", m, 0, "linear", lhs_scale_address),
-        ("rhs", "sb", n, lhs_count, f"linear - {lhs_count}", rhs_scale_address),
-    ):
-        lines += [
-            f"    {'if' if side == 'lhs' else 'elif'} linear < {lhs_count if side == 'lhs' else total}:",
-            f"        slot = {slot}",
-            f"        row = slot // {padded_groups}",
-            f"        group = slot % {padded_groups}",
-            "        sf = cutlass.Uint8(0)",
-            f"        if row < {rows} and group < {groups}:",
-            f"            sf = cutlass.Uint8(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint8)[{address}])",
-            f"        position = {blocked_scale_position(offset, 'row', 'group', padded_groups)}",
-            "        workspace[position] = sf",
-        ]
+    lines += [
+        *scale_copy_branch(
+            "if",
+            limit=lhs_count,
+            slot="linear",
+            source="sa",
+            rows=m,
+            groups=groups,
+            padded_groups=padded_groups,
+            offset=0,
+            address=lhs_scale_address,
+        ),
+        *scale_copy_branch(
+            "elif",
+            limit=total,
+            slot=f"linear - {lhs_count}",
+            source="sb",
+            rows=n,
+            groups=groups,
+            padded_groups=padded_groups,
+            offset=lhs_count,
+            address=rhs_scale_address,
+        ),
+    ]
     return "\n".join(lines) + "\n", total
 
 

@@ -18,6 +18,7 @@ from ..mxfp8 import match_packed_scale
 from .block_scaled_config import mxfp8_epilogue_parameters
 from .block_scaled_config import mxfp8_epilogue_supported
 from .block_scaled_config import mxfp8_shared_memory_bytes
+from .block_scaled_match import covers_output
 from .block_scaled_match import full_k_dot
 from .block_scaled_match import full_k_scale
 from .block_scaled_match import k_contiguous_rows
@@ -131,12 +132,7 @@ def _match_mxfp8(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Mxfp8Match | None
         return None
     if any(x <= 0 or x >= 1 << 31 for x in (m, n, k)) or rk != k or k % 32:
         return None
-    if tuple(resolve(x) for x in output.shape) != (m, n):
-        return None
-    if any(
-        resolve(env.block_sizes[axis].numel) != extent
-        for axis, extent in zip(axes, (m, n), strict=True)
-    ):
+    if not covers_output(output, axes, (m, n), resolve):
         return None
     for tensor, rows in ((sa, m), (sb, n)):
         columns = (k + 127) // 128 if tensor.dtype == torch.int32 else k // 32

@@ -96,6 +96,7 @@ def canonicalize_traced_graphs_pass(
     from .mxfp8_mma import expose_mxfp8
     from .nvfp4_sm120 import expose_nvfp4_sm120
     from .scaled_contraction import expose_scaled_contractions
+    from .w4a8_sm120 import expose_w4a8_sm120
 
     # Each value a rewrite replaced, with what replaced it.
     replaced: dict[torch.fx.Node, torch.fx.Node] = {}
@@ -112,8 +113,8 @@ def canonicalize_traced_graphs_pass(
             graph_info.graph,
             CompileEnvironment.current().config_spec.target_device_capability,
         )
-    if not expose_mxfp8(device_ir):
-        expose_nvfp4_sm120(device_ir)
+    if not expose_mxfp8(device_ir) and not expose_nvfp4_sm120(device_ir):
+        expose_w4a8_sm120(device_ir)
     # ``refresh_active_blocks_pass`` needs the count after the core's
     # ``prepare_graph_lowerings``; it crosses that step on the env.
     cute_env_state(

@@ -88,7 +88,8 @@ class Sm120Epilogue:
     CTA tile, so the CTA's output tile is ``tile_n // fold`` columns wide (``fold = 2`` pairs adjacent column
     blocks, e.g. of a gate|up interleaved weight).  A mode subclasses this and overrides what it changes.  The
     hooks run while the kernel traces: Python loops over static extents unroll, and a hook with dynamic control
-    flow is ``@cute.jit``.  ``test_cute_mxfp8_sm120`` runs a per-row scale and a ``fold = 2`` mode on SM120.
+    flow is ``@cute.jit``.  ``test_cute_mxfp8_sm120`` runs a per-row scale, a per-column scale (``axis = 1``)
+    and a ``fold = 2`` mode on SM120.
     """
 
     fold = 1
@@ -128,12 +129,17 @@ class Sm120AlphaEpilogue(Sm120Epilogue):
 
 
 class Sm120VectorScaleEpilogue(Sm120Epilogue):
-    """``(acc * vec[m]) * pts[0]``: ``epilogue_args == (vec, pts)``, an fp32 vector and a one-element fp32 tensor.
+    """``(acc * vec[i]) * pts[0]``: ``epilogue_args == (vec, pts)``, an fp32 vector and a one-element fp32 tensor.
 
-    ``vec`` scales the whole tile first, indexed by the accumulator's M coordinate (one value per output row);
-    indices past the vector (a partial tile's padding rows) read its last element.  ``pts[0]`` multiplies each
-    subtile before the output conversion: the NVFP4 activation scale ``g[m]`` and per-tensor scale.
+    ``vec`` scales the whole tile first, indexed by the accumulator's M coordinate (``axis = 0``: one value per
+    output row) or N coordinate (``axis = 1``: one value per B row, the output column when ``fold == 1``); indices
+    past the vector (a partial tile's padding rows or columns) read its last element.  ``pts[0]`` multiplies each
+    subtile before the output conversion.  The NVFP4 activation scale ``g[m]`` and per-tensor scale is
+    ``axis = 0``.
     """
+
+    def __init__(self, axis: int = 0) -> None:
+        self.axis = axis
 
     @cute.jit
     def scale_accumulators(
@@ -146,10 +152,10 @@ class Sm120VectorScaleEpilogue(Sm120Epilogue):
     ) -> None:
         acc, vec = _dsl(accumulators), _dsl(epilogue_args[0])
         coordinates = _accumulator_coordinates(thr_mma, tile_shape_mnk)
-        base = _dsl(tile_coord_mnl[0]) * tile_shape_mnk[0]
+        base = _dsl(tile_coord_mnl[self.axis]) * tile_shape_mnk[self.axis]
         last = cute.size(vec, mode=[0]) - 1
         for i in cutlass.range(cute.size(acc), unroll_full=True):
-            acc[i] = acc[i] * vec[cutlass.min(base + coordinates[i][0], last)]
+            acc[i] = acc[i] * vec[cutlass.min(base + coordinates[i][self.axis], last)]
 
     def combine(
         self,
@@ -158,6 +164,22 @@ class Sm120VectorScaleEpilogue(Sm120Epilogue):
         c_dtype: type[cutlass.Numeric],
     ) -> cute.TensorSSA:
         return (fragments[0] * _dsl(epilogue_args[1])[0]).to(c_dtype)
+
+
+class Sm120ColumnScaleEpilogue(Sm120VectorScaleEpilogue):
+    """``acc * vec[n]``: one fp32 value per B row (the output column), ``epilogue_args == (vec,)``.  The W4A8
+    per-output-channel weight scale (``w4a8_sm120``)."""
+
+    def __init__(self) -> None:
+        super().__init__(axis=1)
+
+    def combine(
+        self,
+        fragments: list[cute.TensorSSA],
+        epilogue_args: tuple[object, ...],
+        c_dtype: type[cutlass.Numeric],
+    ) -> cute.TensorSSA:
+        return fragments[0].to(c_dtype)
 
 
 class Sm120GateUpEpilogue(Sm120VectorScaleEpilogue):

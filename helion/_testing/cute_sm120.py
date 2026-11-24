@@ -1,4 +1,5 @@
-"""Helpers shared by the SM120 native plan tests (``test_cute_mxfp8_sm120``, ``test_cute_nvfp4_sm120``)."""
+"""Helpers shared by the SM120 native plan tests (``test_cute_mxfp8_sm120``, ``test_cute_nvfp4_sm120``,
+``test_cute_w4a8_sm120``)."""
 
 from __future__ import annotations
 

@@ -59,6 +59,9 @@ MXFP8_EPILOGUE_MODES = {
 # epilogue subtile, the best of a sweep on an RTX 5090.
 SM120_TILE = (128, 128, 128)
 SM120_EPI_TILE = (64, 32)
+# The group-scale ratio of the W4A8 weight decode (``w4a8_sm120``): |e2m1 * s16| <= 6 * max(s16 pair) stays within
+# E4M3's 448.  The preparation's CuTe decode computes with it, and the planner proves the source decode does too.
+W4A8_GROUP_RATIO = 6.0 / 448.0
 
 
 def sm120_nvfp4_tile_k_choices(k: int) -> tuple[int, ...]:

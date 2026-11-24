@@ -28,6 +28,9 @@ from helion._testing.packed_mxfp8 import pack_e8m0_scales
 from helion._testing.packed_mxfp8 import packed_mxfp8_gemm
 from helion._testing.packed_mxfp8 import packed_mxfp8_inputs
 from helion._testing.packed_mxfp8 import two_output_packed_mxfp8_gemm
+from helion._testing.w4a8_mx import w4a8_inputs
+from helion._testing.w4a8_mx import w4a8_mx
+from helion._testing.w4a8_mx import w4a8_reference
 from helion.autotuner import PowerOfTwoFragment
 import helion.language as hl
 from helion.runtime.settings import _get_backend
@@ -2090,6 +2093,33 @@ class TestDotScaled(TestCase):
         x16 = torch.randn(M, K, device=DEVICE, dtype=torch.bfloat16)
         result = bf16_fp4(x16, y, y_scale)
         torch.testing.assert_close(result, x16.float() @ w, atol=1e-3, rtol=1e-3)
+
+    @requires_sm100
+    @onlyBackends(["triton"])
+    @skipIfRefEager("hl.inline_asm_elementwise has no reference-mode form")
+    @skipIfTileIR("TileIR does not support inline_asm_elementwise")
+    def test_w4a8_mx_matches_its_reference(self):
+        """``helion._testing.w4a8_mx``'s kernel (the source the CuTe SM120 W4A8
+        plan replaces) run as written agrees with ``w4a8_reference``, which the
+        plan's GPU tests compare with: its decode, nibble order included, is
+        the reference's. The decode's ``cvt.rn.f16x2.e2m1x2`` needs an sm_100a
+        or sm_120a target."""
+        kernel = helion.kernel(static_shapes=True, autotune_effort="none")(w4a8_mx)
+        torch.manual_seed(0)
+        # K = 256: a power of two (the full-K weight tiles' derived shapes cannot pad
+        # on Triton), within w4a8_inputs's finite fp16 range.
+        for out_dtype in (torch.bfloat16, torch.float16):
+            with self.subTest(out_dtype=out_dtype):
+                args = w4a8_inputs(64, 128, 256, device=DEVICE, out_dtype=out_dtype)
+                expected = w4a8_reference(args).double()
+                self.assertTrue(expected.isfinite().all())
+                _, out = code_and_output(kernel, tuple(args))
+                torch.testing.assert_close(
+                    out.double(),
+                    expected,
+                    rtol=2**-7,
+                    atol=2**-14 * expected.abs().max().item(),
+                )
 
 
 if __name__ == "__main__":

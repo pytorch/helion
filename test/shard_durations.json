@@ -425,6 +425,7 @@
  "test/test_cute_vector_lane_reduction.py": 7.1,
  "test/test_cute_vloop_loads_first.py": 1.0,
  "test/test_cute_vloop_sink.py": 10.6,
+ "test/test_cute_w4a8_sm120.py": 0.1,
  "test/test_cute_warp_atomic.py": 1.1,
  "test/test_cute_warp_mma_gemm.py": 20.3,
  "test/test_cute_warp_per_row_layout.py": 2.2,

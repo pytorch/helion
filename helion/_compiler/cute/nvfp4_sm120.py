@@ -55,8 +55,6 @@ from typing import cast
 import torch
 from torch._subclasses import FakeTensor
 
-from ...language import memory_ops
-from ...language.matmul_ops import dot_scaled
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import RuntimeInputSpecialization
 from ..device_function import DeviceFunction
@@ -67,9 +65,11 @@ from .block_scaled_config import sm120_nvfp4_tile_k_choices
 from .block_scaled_config import sm120_nvfp4_workspace_shape
 from .block_scaled_match import both_orders
 from .block_scaled_match import broadcast_vector
+from .block_scaled_match import covers_output
 from .block_scaled_match import full_k_dot
 from .block_scaled_match import full_k_scale
 from .block_scaled_match import k_contiguous_rows
+from .block_scaled_match import sm120_single_store_root
 from .block_scaled_match import store_only_root_axes
 from .block_scaled_match import store_target
 from .block_scaled_match import strip_round
@@ -252,17 +252,10 @@ def _epilogues(
 def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match | None:
     """The row-scale or gate_up NVFP4 contraction of a single-root kernel on an SM120 target, or None."""
     env = CompileEnvironment.current()
-    capability = env.config_spec.target_device_capability
-    if capability is None or capability[0] != 12:
+    found = sm120_single_store_root(graphs, ir)
+    if found is None or len(found[1]) not in (1, 2):
         return None
-    if len(ir.root_ids) != 1 or len(ir.phases) != 1:
-        return None
-    root = graphs[ir.root_ids[0]]
-    dots = list(root.graph.find_nodes(op="call_function", target=dot_scaled))
-    stores = list(root.graph.find_nodes(op="call_function", target=memory_ops.store))
-    if len(stores) != 1 or len(dots) not in (1, 2):
-        return None
-    store = stores[0]
+    root, dots, store = found
     operands = {dot: _dot_operands(dot) for dot in dots}
     gate_ops = operands[dots[0]]
     if gate_ops is None or any(o is None for o in operands.values()):
@@ -295,12 +288,7 @@ def match_nvfp4_sm120(graphs: Sequence[GraphInfo], ir: DeviceIR) -> Nvfp4Match |
     k = 2 * kh
     if any(x <= 0 or x >= 1 << 31 for x in (m, n, k)) or k % 64:
         return None
-    if tuple(resolve(x) for x in output.shape) != (m, n):
-        return None
-    if any(
-        resolve(env.block_sizes[axis].numel) != extent
-        for axis, extent in zip(axes, (m, n), strict=True)
-    ):
+    if not covers_output(output, axes, (m, n), resolve):
         return None
     weights = [gate_ops.rhs]
     scales = [(gate_ops.scale_a, m), (gate_ops.scale_b, n)]
