@@ -2,20 +2,35 @@
 
 ``helion._testing.w4a8_mx.w4a8_mx`` is the canonical source: the planner matches its weight decode,
 ``decode_nvfp4_weight``, op for op.  CPU tests bind for a modelled RTX 5090 (capability 12.0, 170 SMs, 99 KiB SMEM)
-and check which forms and decode spellings take the native plan by default, the wrapper plan and its rendered host
-entry.  The ``cuda`` tests run on SM120 hardware against the float64 product of the
-dequantized operands.
+and check which forms and decode spellings take the native plan by default, the plan's knobs (``cute_w4a8_decode``,
+``cute_sm120_swizzle``, ``cute_sm120_raster_m``, ``cute_pdl``) and their canonical values, the wrapper plan and its
+rendered host entry.  The ``cuda`` tests run on SM120 hardware against the float64 product of the dequantized
+operands, and compare every pre-pass and schedule knob value with the "scalar" pre-pass bit for bit.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
+import inspect
+from pathlib import Path
+import sys
+import types
+from typing import TYPE_CHECKING
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.cute.block_scaled_config import SM120_W4A8_CHOICES
 from helion._compiler.cute.block_scaled_config import block_scaled_workspace_shape
+from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
+from helion._compiler.cute.block_scaled_config import w4a8_preparation_grid
+from helion._compiler.cute.pdl_release import generic_release_rendered
+from helion._compiler.cute.sm120_block_scaled_entry import make_sm120_entry
 from helion._compiler.cute.sm120_block_scaled_entry import w4a8_entry_source
 from helion._compiler.cute.sm120_block_scaled_plan import SM120_KIND
 from helion._testing import DEVICE
@@ -39,12 +54,20 @@ from helion.experimental._w4a8_decode import W4A8_WEIGHT_RATIO
 from helion.experimental._w4a8_decode import ceil_log2
 from helion.experimental._w4a8_decode import pow2
 import helion.language as hl
+from helion.runtime.cute import source_dependencies
 from helion.runtime.cute.launch_descriptor import _staged_operands
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
 
 _KERNEL = {"backend": "cute", "static_shapes": True, "autotune_effort": "none"}
 _w4a8_mx = helion.kernel(**_KERNEL)(w4a8_mx)
+# M and N not multiples of the 128x128 CTA tile (two M tiles, three N tiles: every swizzle above 1 pads a tile
+# count; N * 2 bytes keeps the output rows 16-byte aligned), K not a multiple of the 128-element K tile (padded
+# scale groups), and N * K large enough that the "vec_gs" pre-pass loops on up to 192 SMs (1040 "vec" CTAs).
+_KNOB_SHAPE = (200, 296, 8256)
 
 
 @helion.kernel(**_KERNEL)
@@ -265,18 +288,36 @@ class TestSm120W4a8Plan(TestCase):
         with sm120_render_target():
             return kernel._bind_isolated(tuple(args))  # pyrefly: ignore[missing-attribute]
 
-    def _plan(self, bound: object) -> dict[str, object]:
+    def _plan(self, bound: object, **config: object) -> dict[str, object]:
         with sm120_render_target():
-            default = bound.config_spec.default_config()  # pyrefly: ignore[missing-attribute]
-            source = bound.to_code(default)  # pyrefly: ignore[missing-attribute]
+            default = bound.config_spec.default_config().config  # pyrefly: ignore[missing-attribute]
+            source = bound.to_code(helion.Config.from_dict(default | config))  # pyrefly: ignore[missing-attribute]
         (plan,) = [p for p in wrapper_plans(source) if p["kind"] == SM120_KIND]
         return plan
+
+    def _normalized(self, bound: object, **config: object) -> tuple[object, ...]:
+        """(decode, cute_pdl, swizzle, raster_m) of ``config`` after normalization (omitted keys: their
+        defaults)."""
+        with sm120_render_target():
+            normalized = helion.Config.from_dict(
+                {"block_sizes": [32, 32], **config}
+            ).config
+            bound.config_spec.normalize(normalized)  # pyrefly: ignore[missing-attribute]
+        return (
+            normalized.get("cute_w4a8_decode", "vec"),
+            normalized.get("cute_pdl", False),
+            normalized.get("cute_sm120_swizzle", 1),
+            normalized.get("cute_sm120_raster_m", True),
+        )
 
     def test_decode_spellings(self) -> None:
         # The planner matches ``decode_nvfp4_weight`` op for op (``w4a8_sm120._decode_operands``); swapping the
         # operands of its products changes no value and still takes the plan.  Other arithmetic (fp32 multipliers,
         # the halves joined high first, another ratio, a ratio read at run time) is in
-        # test_unproved_forms_are_not_native.
+        # test_unproved_forms_are_not_native.  A change of the decode's arithmetic needs the same change in all
+        # three CuTe forms of the preparation (``sm120_block_scaled_entry._W4A8_GROUP_SCALE``, ``_w4a8_group_decode``,
+        # ``_w4a8_half_group_decode`` and its PTX row ``ptx.scale_e2m1x8_to_e4m3x8``), checked bit for bit by the
+        # SM120 GPU tests (test_knobs_match_the_scalar_pre_pass_bitwise and the reference comparisons).
         bound = self._bind(_spelled, [*_cpu_inputs(300, 208, 192), True, True, True])
         self.assertIs(bound.config_spec.cute_sm120_block_scaled_available, True)
         self.assertEqual(self._plan(bound)["format"], "w4a8")
@@ -295,6 +336,7 @@ class TestSm120W4a8Plan(TestCase):
                 bound = self._bind(kernel, _cpu_inputs(m, n, k, fp8=fp8))
                 spec = bound.config_spec
                 self.assertIs(spec.cute_sm120_block_scaled_available, True)
+                self.assertEqual(spec.cute_sm120_w4a8_shape, (m, n, k))
                 self.assertIs(spec.default_config().config.get("cute_scaled_mma"), True)
                 # The CTA tile K is fixed: no cute_scaled_tile_k to search.
                 self.assertEqual(spec.cute_sm120_block_scaled_tile_k, ())
@@ -320,6 +362,13 @@ class TestSm120W4a8Plan(TestCase):
                     (plan["lhs_scale_address"], plan["rhs_scale_address"]),
                     ("row * 6 + group * 1", "row * 12 + group * 1"),
                 )
+                # The default knobs: the "vec" pre-pass, no PDL, no swizzle, raster along M.
+                self.assertEqual(
+                    tuple(
+                        plan[key] for key in ("decode", "pdl", "swizzle", "raster_m")
+                    ),
+                    ("vec", False, 1, True),
+                )
                 # The GEMM reads the activation and output by TMA and the preparation the weight as 32-bit
                 # words: the launcher stages under-aligned bases of those three.
                 staged = dict(_staged_operands([plan]))
@@ -333,9 +382,14 @@ class TestSm120W4a8Plan(TestCase):
                 )
                 entry = w4a8_entry_source(plan)
                 compile(entry, "<entry>", "exec")
-                self.assertIn("linear = cutlass.Int64(", entry)
                 self.assertIn(
-                    f"first = ({(scales + 127) // 128 * 128} + row * {k} + pair * 32) // 4",
+                    "linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256"
+                    " + cutlass.Int64(cute.arch.thread_idx()[0])",
+                    entry,
+                )
+                self.assertIn(
+                    f"workspace.iterator.toint() + ({(scales + 127) // 128 * 128} + row * {k} + pair * 32"
+                    " + half * 16)",
                     entry,
                 )
                 self.assertIn(
@@ -370,6 +424,205 @@ class TestSm120W4a8Plan(TestCase):
                 bound.to_code(  # pyrefly: ignore[missing-attribute]
                     helion.Config.from_dict(default | {"cute_scaled_mma": False})
                 )
+
+    def test_knobs_take_canonical_values(self) -> None:
+        bound = self._bind(_w4a8_mx, _cpu_inputs(*_KNOB_SHAPE))
+        fields = bound.config_spec._flat_fields()
+        # 1040 "vec" CTAs > 4 per SM on 170 SMs: "vec_gs" loops, so it is searched.
+        self.assertEqual(w4a8_preparation_grid(*_KNOB_SHAPE, "vec_gs", 170), (520, 2))
+        self.assertEqual(
+            {key: fields[key].choices for key in SM120_W4A8_CHOICES},
+            SM120_W4A8_CHOICES,
+        )
+        self.assertEqual(
+            fields["cute_w4a8_decode"]._active_choices(),
+            SM120_W4A8_CHOICES["cute_w4a8_decode"],
+        )
+        # PDL is the generic ``cute_pdl`` knob (searched on SM120), not a W4A8 key.
+        self.assertNotIn("cute_w4a8_pdl", fields)
+        self.assertEqual(fields["cute_pdl"].choices, (False, True))
+        for name, config, expected in (
+            ("defaults", {}, ("vec", False, 1, True)),
+            (
+                "every knob set",
+                {
+                    "cute_w4a8_decode": "vec_gs",
+                    "cute_pdl": True,
+                    "cute_sm120_swizzle": 8,
+                    "cute_sm120_raster_m": False,
+                },
+                ("vec_gs", True, 8, False),
+            ),
+            # PDL is a knob of every decode (the pre-pass triggers the GEMM's launch as it starts).
+            (
+                "pdl with the scalar decode",
+                {"cute_w4a8_decode": "scalar", "cute_pdl": True},
+                ("scalar", True, 1, True),
+            ),
+        ):
+            with self.subTest(name):
+                self.assertEqual(self._normalized(bound, **config), expected)
+        with self.assertRaisesRegex(
+            exc.InvalidConfig, r"cute_sm120_swizzle must be one of \(1, 2, 4, 8\)"
+        ) as caught:
+            self._normalized(bound, cute_sm120_swizzle=3)
+        # A knob's own message: the native-only reason explains cute_scaled_mma's values alone.
+        self.assertNotIn("generic CuTe lowering", str(caught.exception))
+        with self.assertRaisesRegex(exc.InvalidConfig, "cute_sm120_raster_m"):
+            self._normalized(bound, cute_sm120_raster_m=1)
+        # The plan carries the canonical knobs.
+        plan = self._plan(
+            bound,
+            cute_w4a8_decode="vec_gs",
+            cute_pdl=True,
+            cute_sm120_swizzle=4,
+            cute_sm120_raster_m=False,
+        )
+        self.assertEqual(
+            tuple(plan[key] for key in ("decode", "pdl", "swizzle", "raster_m")),
+            ("vec_gs", True, 4, False),
+        )
+        # One M tile: without swizzle the raster order is moot; a small grid makes "vec_gs" the "vec" grid, so the
+        # search leaves "vec_gs" out (a config may still name it: it normalizes to "vec").
+        small = self._bind(_w4a8_mx, _cpu_inputs(64, 296, 256))
+        decode = small.config_spec._flat_fields()["cute_w4a8_decode"]
+        self.assertEqual(decode.choices, SM120_W4A8_CHOICES["cute_w4a8_decode"])
+        self.assertEqual(decode._active_choices(), ("vec", "scalar"))
+        for config, expected in (
+            ({"cute_sm120_raster_m": False}, ("vec", False, 1, True)),
+            (
+                {"cute_sm120_raster_m": False, "cute_sm120_swizzle": 2},
+                ("vec", False, 2, False),
+            ),
+            ({"cute_w4a8_decode": "vec_gs"}, ("vec", False, 1, True)),
+        ):
+            with self.subTest(config=config):
+                self.assertEqual(self._normalized(small, **config), expected)
+        # Where no proved SM120 W4A8 plan runs (SM100 with or without a native plan, an SM120 plan of another
+        # format, no SM120 native plan, a persistent pid) a valid knob is dropped silently, so a config tuned on an
+        # RTX 5090 loads anywhere; a value outside the vocabulary raises on every target (dropped when repairing).
+        for name, target in (
+            ("SM100", {"available": True, "capability": (10, 0)}),
+            ("SM100, no native plan", {"available": False, "capability": (10, 0)}),
+            (
+                "SM120, another format",
+                {"available": True, "capability": (12, 0), "sm120_available": True},
+            ),
+            ("SM120, no native plan", {"available": True, "capability": (12, 0)}),
+            (
+                "SM120 W4A8, persistent pid",
+                {
+                    "available": True,
+                    "capability": (12, 0),
+                    "sm120_available": True,
+                    "sm120_w4a8_shape": _KNOB_SHAPE,
+                    "pid_type": "persistent_blocked",
+                },
+            ),
+        ):
+            with self.subTest(name):
+                valid: dict[str, object] = {
+                    "cute_w4a8_decode": "scalar",
+                    "cute_sm120_swizzle": 2,
+                    "cute_sm120_raster_m": False,
+                }
+                normalize_block_scaled_config(valid, fix_invalid=False, **target)  # pyrefly: ignore[bad-argument-type]
+                self.assertFalse(SM120_W4A8_CHOICES.keys() & valid.keys())
+                for invalid in (
+                    {"cute_w4a8_decode": "bogus"},
+                    {"cute_sm120_swizzle": 3},
+                ):
+                    (key,) = invalid
+                    with self.assertRaisesRegex(exc.InvalidConfig, key):
+                        normalize_block_scaled_config(
+                            dict(invalid),
+                            fix_invalid=False,
+                            **target,  # pyrefly: ignore[bad-argument-type]
+                        )
+                    repaired = dict(invalid)
+                    normalize_block_scaled_config(
+                        repaired,
+                        fix_invalid=True,
+                        **target,  # pyrefly: ignore[bad-argument-type]
+                    )
+                    self.assertNotIn(key, repaired)
+
+    def test_pre_pass_renders_each_knob(self) -> None:
+        plan = self._plan(self._bind(_w4a8_mx, _cpu_inputs(*_KNOB_SHAPE)))
+        variants = {
+            (decode, pdl): w4a8_entry_source(plan | {"decode": decode, "pdl": pdl})
+            for decode in ("vec", "vec_gs", "scalar")
+            for pdl in (False, True)
+        }
+        for (decode, pdl), entry in variants.items():
+            with self.subTest(decode=decode, pdl=pdl):
+                compile(entry, "<entry>", "exec")
+                self.assertEqual(
+                    "cute.arch.griddepcontrol_launch_dependents()" in entry, pdl
+                )
+                self.assertEqual("ptx.stg_v4_b32(" in entry, decode != "scalar")
+                self.assertEqual(
+                    "out[first + i] = decoded[i]" in entry, decode == "scalar"
+                )
+                self.assertEqual(
+                    "for iteration in cutlass.range(2, unroll=1):" in entry,
+                    decode == "vec_gs",
+                )
+                ctas = {"vec": 1040, "vec_gs": 520, "scalar": 650}[decode]
+                self.assertIn(f".launch(grid=({ctas}, 1, 1), block=(256, 1, 1)", entry)
+
+    def test_entry_wiring(self) -> None:
+        """The host entry of a non-default plan builds its GEMM with the plan's schedule, and the modules the
+        exec'd entry calls into are declared cache dependencies of its wrapper kind (the disk key's helper walk
+        does not reach into an exec'd entry)."""
+        pytest.importorskip("cutlass")
+        from helion._compiler.cute.sm120_block_scaled_runtime import Sm120Schedule
+
+        bound = self._bind(_w4a8_mx, _cpu_inputs(256, 384, 256))
+        plan = self._plan(
+            bound, cute_sm120_swizzle=4, cute_sm120_raster_m=False, cute_pdl=True
+        )
+        entry = make_sm120_entry(plan)
+        # ``@cute.jit`` wraps the exec'd function; its globals are the entry namespace.
+        namespace = inspect.unwrap(entry).__globals__  # pyrefly: ignore[bad-argument-type]
+        self.assertEqual(
+            namespace["_gemm"].schedule,
+            Sm120Schedule(swizzle_size=4, raster_along_m=False, pdl=True),
+        )
+        declared = {
+            *source_dependencies.wrapper_dependencies()[SM120_KIND],
+            *source_dependencies._COMMON_DEPENDENCIES,
+        }
+        root = Path(helion.__file__).parent
+        used = set()
+        for value in namespace.values():
+            module = (
+                value
+                if isinstance(value, types.ModuleType)
+                else sys.modules.get(
+                    getattr(value, "__module__", None) or type(value).__module__
+                )
+            )
+            if module is not None and module.__name__.startswith("helion."):
+                used.add(Path(module.__file__).relative_to(root).as_posix())
+        self.assertIn("_compiler/cute/device/ptx.py", used)
+        self.assertLessEqual(used, declared)
+
+    def test_pdl_stays_out_of_the_replaced_kernel(self) -> None:
+        # The whole-root host entry replaces the generic kernel's launch: ``cute_pdl`` reaches only the plan (its
+        # "pdl"), so the generic kernel gets no griddepcontrol, no PDL launch attribute and no early release, and
+        # the finalist preference has nothing to credit.
+        bound = self._bind(_w4a8_mx, _cpu_inputs(256, 384, 256))
+        with sm120_render_target():
+            default = bound.config_spec.default_config().config
+            source = bound.to_code(
+                helion.Config.from_dict(default | {"cute_pdl": True})
+            )
+        (plan,) = [p for p in wrapper_plans(source) if p["kind"] == SM120_KIND]
+        self.assertIs(plan["pdl"], True)
+        self.assertNotIn("griddepcontrol", source)
+        self.assertNotIn("_helion_cute_use_pdl", source)
+        self.assertFalse(generic_release_rendered(source))
 
     def test_unproved_forms_are_not_native(self) -> None:
         # A decode that differs from ``decode_nvfp4_weight`` declines at the value it changes (the debug log names
@@ -426,8 +679,10 @@ class TestSm120W4a8Plan(TestCase):
                 )
 
 
-# The GPU tests' plans (kernel, shape, input options, config): both activation code dtypes and output dtypes with
-# partial tiles.
+# The GPU tests' plans (kernel, arguments, config): both activation code dtypes and output dtypes with partial tiles,
+# then on ``_KNOB_SHAPE`` the "scalar" reference pre-pass and the five knob settings
+# ``test_knobs_match_the_scalar_pre_pass_bitwise`` runs (every decode with and without PDL, every swizzle and both
+# raster orders once).
 _GPU_PLANS = {
     "uint8_codes_bf16_partial_tiles": (_w4a8_mx, (300, 208, 256), {}, {}),
     "float8_codes_fp16_partial_k": (
@@ -436,6 +691,27 @@ _GPU_PLANS = {
         {"out_dtype": torch.float16, "fp8": True},
         {},
     ),
+    **{
+        f"{decode}_pdl_{pdl}_swizzle_{swizzle}_raster_m_{raster_m}": (
+            _w4a8_mx,
+            _KNOB_SHAPE,
+            {},
+            {
+                "cute_w4a8_decode": decode,
+                "cute_pdl": pdl,
+                "cute_sm120_swizzle": swizzle,
+                "cute_sm120_raster_m": raster_m,
+            },
+        )
+        for decode, pdl, swizzle, raster_m in (
+            ("scalar", False, 1, True),
+            ("vec", False, 4, False),
+            ("vec", True, 2, True),
+            ("vec_gs", False, 8, True),
+            ("vec_gs", True, 1, False),
+            ("scalar", True, 1, True),
+        )
+    },
 }
 
 
@@ -444,8 +720,9 @@ def test_plan_compiles_for_sm120a(
     plan: tuple[object, tuple[int, int, int], dict[str, object], dict[str, object]],
 ) -> None:
     # Each plan the GPU tests run, compiled offline for sm_120a as its launch on an RTX 5090 compiles it: the
-    # pre-pass and the block-scaled GEMM with the column-scale epilogue (ptxas fails a GEMM whose stage ring
-    # overflows the 99 KiB of SMEM).
+    # pre-pass of its decode and the block-scaled GEMM with the column-scale epilogue (ptxas fails a GEMM whose stage
+    # ring overflows the 99 KiB of SMEM).  The decode and PDL knobs reach the compiled kernels: the vectorized decodes
+    # store 16-byte rows, and with PDL the pre-pass releases the GEMM, which waits for it.
     kernel, shape, options, config = plan
     module = compile_sm120_offline(
         kernel,
@@ -457,6 +734,12 @@ def test_plan_compiles_for_sm120a(
     assert {
         mma.split(".")[3] for mma in module.instructions("mma.sync.aligned.kind")
     } == {"kind::mxf8f6f4"}
+    vector = config.get("cute_w4a8_decode", "vec") != "scalar"
+    assert ("st.global.v4.b32" in module.instructions("st.global")) == vector
+    pdl = bool(config.get("cute_pdl"))
+    assert module.instructions("griddepcontrol") == (
+        {"griddepcontrol.launch_dependents", "griddepcontrol.wait"} if pdl else set()
+    )
 
 
 @onlyBackends(["cute"])
@@ -480,6 +763,26 @@ class TestW4a8Reference(TestCase):
                 torch.testing.assert_close(
                     out, expected, rtol=2**-8, atol=0, equal_nan=True
                 )
+
+
+@contextlib.contextmanager
+def _poisoned_workspace(nbytes: int) -> Iterator[None]:
+    """Fill every ``nbytes``-byte uint8 tensor the host code allocates (the plan workspace) with 0xFF bytes, NaN as
+    E4M3 and as UE8M0, ahead of the pre-pass: a byte it leaves unwritten, or the GEMM reads early, shows."""
+    empty = torch.empty
+
+    def poisoned(*size: object, **kwargs: object) -> torch.Tensor:
+        tensor = empty(*size, **kwargs)  # pyrefly: ignore[no-matching-overload]
+        if (
+            tensor.dtype == torch.uint8
+            and tensor.dim() == 1
+            and tensor.numel() == nbytes
+        ):
+            tensor.fill_(0xFF)
+        return tensor
+
+    with patch.object(torch, "empty", poisoned):
+        yield
 
 
 @pytest.mark.cuda
@@ -546,6 +849,78 @@ class TestSm120W4a8Gpu(RefEagerTestDisabled, TestCase):
         args[1] = args[1].view(torch.float8_e8m0fnu)
         self._check(_w4a8_mx, args)
         self.assertTrue(torch.equal(args[-1], from_bytes))
+
+    def test_knobs_match_the_scalar_pre_pass_bitwise(self) -> None:
+        # Every pre-pass (decode x ``cute_pdl``) and every swizzle / raster value once against the "scalar"
+        # pre-pass: the decodes do the same arithmetic and the schedule only reorders whole output tiles, so the
+        # outputs are equal bit for bit.  Swizzles 2 / 8 along M pad the three N tiles, 4 along N the two M tiles
+        # (the padded tiles read nothing past the operands: every GEMM load is a bounds-checked TMA).
+        torch.manual_seed(0)
+        args = w4a8_inputs(*_KNOB_SHAPE, device=DEVICE)
+        bound = _w4a8_mx.bind(tuple(args))
+        spec = bound.config_spec
+        reference = helion.Config.from_dict(
+            spec.default_config().config | {"cute_w4a8_decode": "scalar"}
+        )
+        out = args[-1]
+
+        def run(config: helion.Config) -> None:
+            # A NaN output and a workspace of 0xFF bytes per call: an output element, a decoded weight byte or a
+            # blocked scale the pre-pass leaves unwritten, or the GEMM reads before the pre-pass writes it, is NaN.
+            (plan,) = [
+                p
+                for p in wrapper_plans(bound.to_code(config))
+                if p["kind"] == SM120_KIND
+            ]
+            fn = bound.compile_config(config)
+            out.fill_(float("nan"))
+            with _poisoned_workspace(cast("int", plan["workspace_bytes"])):
+                fn(*args)
+            torch.cuda.synchronize()
+
+        run(reference)
+        expected = out.clone()
+        torch.testing.assert_close(
+            expected.double(),
+            w4a8_reference(args).double(),
+            rtol=2**-7,
+            atol=2**-14 * expected.abs().max().item(),
+        )
+        for decode, pdl, swizzle, raster_m in (
+            ("vec", False, 4, False),
+            ("vec", True, 2, True),
+            ("vec_gs", False, 8, True),
+            ("vec_gs", True, 1, False),
+            ("scalar", True, 1, True),
+        ):
+            config = helion.Config.from_dict(
+                spec.default_config().config
+                | {
+                    "cute_w4a8_decode": decode,
+                    "cute_pdl": pdl,
+                    "cute_sm120_swizzle": swizzle,
+                    "cute_sm120_raster_m": raster_m,
+                }
+            )
+            with self.subTest(
+                decode=decode, pdl=pdl, swizzle=swizzle, raster_m=raster_m
+            ):
+                (plan,) = [
+                    p
+                    for p in wrapper_plans(bound.to_code(config))
+                    if p["kind"] == SM120_KIND
+                ]
+                self.assertEqual(
+                    (plan["decode"], plan["pdl"], plan["swizzle"], plan["raster_m"]),
+                    (decode, pdl, swizzle, raster_m),
+                )
+                if decode == "vec_gs":
+                    self.assertGreater(
+                        w4a8_preparation_grid(*_KNOB_SHAPE, decode, plan["num_sm"])[1],
+                        1,
+                    )
+                run(config)
+                self.assertTrue(torch.equal(out, expected))
 
 
 def _edge_scales(scale: torch.Tensor) -> torch.Tensor:

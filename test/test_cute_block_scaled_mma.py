@@ -29,6 +29,7 @@ from helion._compiler.cute.block_scaled_provenance import IntegerRecipe
 from helion._compiler.cute.block_scaled_provenance import _plain_load
 from helion._compiler.cute.block_scaled_provenance import integer_recipe
 from helion._compiler.cute.block_scaled_provenance import operand_fingerprint
+from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_target
@@ -147,6 +148,19 @@ def test_original_and_dynamic_metadata_are_proved(
     assert (plan["m"], plan["k"], plan["n"]) == (shape[0], shape[1] * 16, shape[2])
     assert plan["lhs_row_fast"] is False and plan["rhs_row_fast"] is True
     assert "input_tensor_metadata" in bound.env.compiler_fact_specialization_facts
+
+
+def test_cute_pdl_stays_out_of_the_replaced_kernel() -> None:
+    """The plan's host entry replaces the generic kernel's launch (``passes.pdl.whole_root_host_call``):
+    ``cute_pdl`` reaches the plan's ``pdl`` only, not a wait, a release or the PDL launch attribute of the
+    generic kernel."""
+    bound, _ = _bind_native()
+    with cpu_target():
+        source = bound.to_code(_native_config(cute_pdl=True))
+    assert _wrapper_plan(source)["pdl"] is True
+    assert "griddepcontrol" not in source
+    assert "_helion_cute_use_pdl" not in source
+    assert not generic_release_rendered(source)
 
 
 @pytest.mark.skipif(

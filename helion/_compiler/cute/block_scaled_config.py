@@ -48,7 +48,24 @@ MXFP8_CONFIG_KEYS = frozenset(
         "cute_scaled_epilogue_mode",
     }
 )
-BLOCK_SCALED_CONFIG_KEYS = frozenset(BLOCK_SCALED_CHOICES) | MXFP8_CONFIG_KEYS
+# The SM120 W4A8 plan's knobs (``w4a8_sm120``, offered where ``ConfigSpec.cute_sm120_w4a8_shape`` is set), first
+# choice the default: every default, the "vec" decode included, is the choice of an RTX 5090 hill-climb.  The plan
+# also reads the generic ``cute_pdl``: with it the GEMM launches as a programmatic dependent of the pre-pass
+# (``Sm120Schedule.pdl``; the pre-pass triggers it as it starts), as the SM100 block-scaled plans do.
+SM120_W4A8_CHOICES: dict[str, tuple[object, ...]] = {
+    # The weight pre-pass (``sm120_block_scaled_entry.w4a8_preparation_source``): "vec" decodes a group of 32
+    # with two threads (packed f16x2 arithmetic, one 16-byte store each), "vec_gs" is "vec" as a grid-stride
+    # loop over at most ``W4A8_GRID_STRIDE_CTAS_PER_SM`` CTAs per SM (offered only where that grid loops),
+    # "scalar" one thread per group.
+    "cute_w4a8_decode": ("vec", "vec_gs", "scalar"),
+    # The GEMM tile scheduler's swizzle size and raster order (True: along M) (``Sm120Schedule``, which every SM120
+    # native plan builds its GEMM with): format-neutral names, offered only for the W4A8 plan so far.
+    "cute_sm120_swizzle": (1, 2, 4, 8),
+    "cute_sm120_raster_m": (True, False),
+}
+BLOCK_SCALED_CONFIG_KEYS = (
+    frozenset(BLOCK_SCALED_CHOICES) | MXFP8_CONFIG_KEYS | frozenset(SM120_W4A8_CHOICES)
+)
 MXFP8_EPILOGUE_MODES = {
     "default": (1, False, False),
     "tma_staged_2": (2, False, True),
@@ -63,6 +80,12 @@ SM120_EPI_TILE = (64, 32)
 # E4M3's 448.  The preparation's CuTe decode computes with it, and the planner proves the source decode does too.
 W4A8_GROUP_RATIO = 6.0 / 448.0
 
+# The SM120 W4A8 pre-pass: CTAs of ``W4A8_PREPARE_THREADS`` threads; its grid-stride form keeps at most
+# ``W4A8_GRID_STRIDE_CTAS_PER_SM`` CTAs per SM, so every CTA is resident at once (and, with PDL, triggers the
+# GEMM's launch at its start).
+W4A8_PREPARE_THREADS = 256
+W4A8_GRID_STRIDE_CTAS_PER_SM = 4
+
 
 def sm120_nvfp4_tile_k_choices(k: int) -> tuple[int, ...]:
     """The plan's CTA tile K choices (``cute_scaled_tile_k``), the default first.
@@ -74,7 +97,10 @@ def sm120_nvfp4_tile_k_choices(k: int) -> tuple[int, ...]:
 
 
 def sm120_block_scaled_choices(
-    tile_k: tuple[int, ...] = (), *, native_only: bool = False
+    tile_k: tuple[int, ...] = (),
+    w4a8_shape: tuple[int, int, int] | None = None,
+    *,
+    native_only: bool = False,
 ) -> dict[str, tuple[object, ...]]:
     """The block-scaled knobs of the SM120 native plans, first choice the default.
 
@@ -84,14 +110,76 @@ def sm120_block_scaled_choices(
     config on a lowering that cannot compile.  The SM100 geometry keys do not apply on SM120.  A format-specific
     SM120 knob joins this table (normalization and the search surface both read it): ``tile_k`` is the proved
     plan's ``cute_scaled_tile_k`` choices (``ConfigSpec.cute_sm120_block_scaled_tile_k``; empty when its CTA tile K
-    is fixed).
+    is fixed); ``w4a8_shape`` (``ConfigSpec.cute_sm120_w4a8_shape``), the (M, N, K) of a proved W4A8 plan, adds
+    ``SM120_W4A8_CHOICES`` (the search leaves some out: ``sm120_search_choices``).
     """
     choices: dict[str, tuple[object, ...]] = {
         "cute_scaled_mma": (True,) if native_only else (True, False)
     }
     if tile_k:
         choices["cute_scaled_tile_k"] = tile_k
+    if w4a8_shape is not None:
+        choices.update(SM120_W4A8_CHOICES)
     return choices
+
+
+def w4a8_workspace_layout(m: int, n: int, k: int) -> tuple[int, int, int]:
+    """(SFA bytes, SFB bytes, decoded-weight offset) of the ``w4a8`` plan workspace: the blocked UE8M0 activation
+    and weight scales, then the decoded E4M3 [N, K] weight at a 128-byte aligned offset."""
+    mp, np_, kp = block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
+    lhs_count, rhs_count = mp * kp // 32, np_ * kp // 32
+    return lhs_count, rhs_count, (lhs_count + rhs_count + 127) // 128 * 128
+
+
+def w4a8_preparation_grid(
+    m: int, n: int, k: int, decode: str, num_sm: int
+) -> tuple[int, int]:
+    """(CTAs, iterations per thread) of the W4A8 pre-pass with ``decode`` (``cute_w4a8_decode``) on ``num_sm`` SMs.
+
+    One thread per activation scale byte, then one ("scalar") or two ("vec", "vec_gs") threads per (weight row,
+    group of 32) of the ``w4a8_workspace_layout`` extents; "vec_gs" folds the CTAs that exceed
+    ``W4A8_GRID_STRIDE_CTAS_PER_SM`` per SM into a grid-stride loop (one iteration where they fit: "vec")."""
+    lhs_count, rhs_count, _ = w4a8_workspace_layout(m, n, k)
+    threads = lhs_count + (1 if decode == "scalar" else 2) * rhs_count
+    ctas = (threads + W4A8_PREPARE_THREADS - 1) // W4A8_PREPARE_THREADS
+    resident = W4A8_GRID_STRIDE_CTAS_PER_SM * num_sm
+    if decode != "vec_gs" or ctas <= resident:
+        return ctas, 1
+    iterations = (ctas + resident - 1) // resident
+    return (ctas + iterations - 1) // iterations, iterations
+
+
+def sm120_search_choices(
+    w4a8_shape: tuple[int, int, int] | None, num_sm: int
+) -> dict[str, tuple[object, ...]]:
+    """The ``search_choices`` of the ``sm120_block_scaled_choices`` keys whose search leaves a choice out: for a
+    W4A8 plan of ``w4a8_shape`` (M, N, K) on ``num_sm`` SMs, "vec_gs" where its grid-stride loop would not iterate
+    (it renders "vec", ``canonicalize_sm120_w4a8_config``).  A left-out value stays valid in a config."""
+    if (
+        w4a8_shape is None
+        or w4a8_preparation_grid(*w4a8_shape, "vec_gs", num_sm)[1] > 1
+    ):
+        return {}
+    decode = SM120_W4A8_CHOICES["cute_w4a8_decode"]
+    return {"cute_w4a8_decode": tuple(value for value in decode if value != "vec_gs")}
+
+
+def canonicalize_sm120_w4a8_config(
+    config: dict[str, object], shape: tuple[int, int, int], num_sm: int
+) -> None:
+    """Give the W4A8 knobs of ``config`` (every ``SM120_W4A8_CHOICES`` key, valid values) one value per distinct
+    plan, so the autotuner does not benchmark one plan twice: "vec_gs" whose grid does not loop renders "vec";
+    without swizzle the raster order is moot when the output has one CTA tile along M or along N.  The plan reads
+    the canonical values."""
+    m, n, k = shape
+    if (
+        config["cute_w4a8_decode"] == "vec_gs"
+        and w4a8_preparation_grid(m, n, k, "vec_gs", num_sm)[1] == 1
+    ):
+        config["cute_w4a8_decode"] = "vec"
+    tiles = (-(-m // SM120_TILE[0]), -(-n // SM120_TILE[1]))
+    if config["cute_sm120_swizzle"] == 1 and min(tiles) == 1:
+        config["cute_sm120_raster_m"] = True
 
 
 def default_scaled_mma(
@@ -330,8 +418,27 @@ def normalize_block_scaled_config(
     sm120_available: bool = False,
     sm120_native_only: bool = False,
     sm120_tile_k: tuple[int, ...] = (),
+    sm120_w4a8_shape: tuple[int, int, int] | None = None,
+    num_sm: int = 1,
     pid_type: str = "flat",
 ) -> None:
+    sm120 = capability is not None and capability[0] == 12
+    # Where no proved SM120 W4A8 plan can run (another target or format, a persistent pid) the W4A8 knobs are
+    # checked against their vocabulary (an outside value raises, or is repaired) and dropped, so a config tuned on
+    # an RTX 5090 loads anywhere; where one runs, the SM120 branch below validates them with the other knobs.
+    w4a8_runs = (
+        available
+        and sm120
+        and sm120_w4a8_shape is not None
+        and default_scaled_mma(capability, sm120_available, pid_type)
+    )
+    if not w4a8_runs:
+        present = {
+            key: choices for key, choices in SM120_W4A8_CHOICES.items() if key in config
+        }
+        _validate_choices(config, present, fix_invalid=fix_invalid)
+        for key in present:
+            config.pop(key)
     selected = BLOCK_SCALED_CONFIG_KEYS.intersection(config)
     if not available:
         if selected and not fix_invalid:
@@ -341,11 +448,13 @@ def normalize_block_scaled_config(
         for key in selected:
             config.pop(key)
         return
-    if capability is not None and capability[0] == 12:
+    if sm120:
         # SM120: only the native warp block-scaled plans' knobs apply, and only where one runs.
         native = default_scaled_mma(capability, sm120_available, pid_type)
         choices_by_key = (
-            sm120_block_scaled_choices(sm120_tile_k, native_only=sm120_native_only)
+            sm120_block_scaled_choices(
+                sm120_tile_k, sm120_w4a8_shape, native_only=sm120_native_only
+            )
             if native
             else {"cute_scaled_mma": (False,)}
         )
@@ -355,11 +464,26 @@ def normalize_block_scaled_config(
             unproved = _NATIVE_ONLY_SUFFIX
         else:
             unproved = ""
+        # The suffix explains cute_scaled_mma's allowed values alone: the other SM120 knobs are plain choices.
         _validate_choices(
-            config, choices_by_key, fix_invalid=fix_invalid, suffix=unproved
+            config,
+            {"cute_scaled_mma": choices_by_key["cute_scaled_mma"]},
+            fix_invalid=fix_invalid,
+            suffix=unproved,
+        )
+        _validate_choices(
+            config,
+            {
+                key: choices
+                for key, choices in choices_by_key.items()
+                if key != "cute_scaled_mma"
+            },
+            fix_invalid=fix_invalid,
         )
         for key in BLOCK_SCALED_CONFIG_KEYS.difference(choices_by_key):
             config.pop(key, None)
+        if config["cute_scaled_mma"] is True and sm120_w4a8_shape is not None:
+            canonicalize_sm120_w4a8_config(config, sm120_w4a8_shape, num_sm)
         return
     _validate_choices(
         config, block_scaled_choices(mxfp8=mxfp8), fix_invalid=fix_invalid

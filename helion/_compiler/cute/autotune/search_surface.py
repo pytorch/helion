@@ -40,6 +40,7 @@ from ..block_scaled_config import default_scaled_mma
 from ..block_scaled_config import normalize_block_scaled_config
 from ..block_scaled_config import sm120_block_scaled_choices
 from ..block_scaled_config import sm120_native_only_pid_type
+from ..block_scaled_config import sm120_search_choices
 from ..cache_hint_forms import L2_POLICY_FORMS
 from ..cooperative_grid_init import grid_init_carrier
 from ..cooperative_grid_init import grid_init_surface
@@ -4707,8 +4708,15 @@ def _normalize_cute_mxfp8_root_lowering(
     key = config_spec.cute_mxfp8_partition_key
     if key is not None and (type(config.get(key)) is not int or config.get(key) != 1):
         raise InvalidConfig(f"native complete MXFP8 reduction requires {key}=1")
+    # ``cute_pdl`` is not source-only for the SM120 W4A8 plan: it launches the plan's GEMM as a programmatic
+    # dependent of its pre-pass (``w4a8_sm120.plan_w4a8_sm120``).
+    kept = (
+        {"cute_pdl"}
+        if capability[0] == 12 and config_spec.cute_sm120_w4a8_shape is not None
+        else set()
+    )
     fields = config_spec._flat_fields()
-    for key in _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config):
+    for key in _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config) - kept:
         if key in config_spec.user_defined_tunables:
             continue
         field = fields.get(key)
@@ -6146,6 +6154,8 @@ def normalize_after_defaults(
         sm120_available=config_spec.cute_sm120_block_scaled_available,
         sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
         sm120_tile_k=config_spec.cute_sm120_block_scaled_tile_k,
+        sm120_w4a8_shape=config_spec.cute_sm120_w4a8_shape,
+        num_sm=config_spec.num_sm,
         # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
         pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
     )
@@ -7623,10 +7633,14 @@ def cute_flat_fields(
         and config_spec.target_device_capability[0] == 12
     ):
         # SM120 native block-scaled plans (``sm120_block_scaled_plan``): their own knobs, native first.
+        search = sm120_search_choices(
+            config_spec.cute_sm120_w4a8_shape, config_spec.num_sm
+        )
         fields.update(
-            (key, EnumFragment(choices=choices))
+            (key, EnumFragment(choices=choices, search_choices=search.get(key)))
             for key, choices in sm120_block_scaled_choices(
                 config_spec.cute_sm120_block_scaled_tile_k,
+                config_spec.cute_sm120_w4a8_shape,
                 native_only=config_spec.cute_sm120_block_scaled_native_only,
             ).items()
         )

@@ -18,6 +18,7 @@ GEMM and executes the source.
 from __future__ import annotations
 
 import importlib
+import textwrap
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -26,9 +27,12 @@ from ... import exc
 from .block_scaled_config import SM120_EPI_TILE
 from .block_scaled_config import SM120_TILE
 from .block_scaled_config import W4A8_GROUP_RATIO
+from .block_scaled_config import W4A8_PREPARE_THREADS
 from .block_scaled_config import block_scaled_workspace_shape
 from .block_scaled_config import sm120_nvfp4_tile_k_choices
 from .block_scaled_config import sm120_nvfp4_workspace_shape
+from .block_scaled_config import w4a8_preparation_grid
+from .block_scaled_config import w4a8_workspace_layout
 from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
 from .mxfp8_prepare import scale_copy_branch
@@ -322,121 +326,179 @@ def _nvfp4_entry(plan: Mapping[str, object]) -> object:
     )
 
 
-def w4a8_workspace_layout(m: int, n: int, k: int) -> tuple[int, int, int]:
-    """(SFA bytes, SFB bytes, decoded-weight offset) of the ``w4a8`` plan workspace: the blocked UE8M0 activation
-    and weight scales, then the decoded E4M3 [N, K] weight at a 128-byte aligned offset."""
-    mp, np_, kp = block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
-    lhs_count, rhs_count = mp * kp // 32, np_ * kp // 32
-    return lhs_count, rhs_count, (lhs_count + rhs_count + 127) // 128 * 128
+# The NVFP4 -> MXFP8 weight decode (``w4a8_sm120``) of one (row, group of 32) in the pre-pass starts from
+# ``scales``, the group's two E4M3 scale bytes: ``s16`` (the scales in fp32), ``sf`` (the UE8M0 group scale byte)
+# and ``p`` (2^-e in fp32) of the canonical decode's e = ceil_log2(max(s16) * (6 / 448)) in [-127, 127].  Both
+# decodes then compute the same value = e4m3(fp16(e2m1 * fp16(s16 * 2^-e))).
+_W4A8_GROUP_SCALE = (
+    "s16 = cute.make_rmem_tensor(2, cutlass.Float32)",
+    "s16.store(cute.recast_tensor(scales, cutlass.Float8E4M3FN).load().to(cutlass.Float32))",
+    "ratio = cute.make_rmem_tensor(1, cutlass.Float32)",
+    f"ratio[0] = cutlass.max(s16[0], s16[1]) * cutlass.Float32({W4A8_GROUP_RATIO!r})",
+    "bits = cute.recast_tensor(ratio, cutlass.Int32)[0]",
+    "exponent = (bits >> 23) & 255",
+    "e = exponent - 127",
+    "if (bits & 8388607) != 0:",
+    "    e = e + 1",
+    "if exponent == 0:",
+    "    e = cutlass.Int32(-127)",
+    "e = cutlass.max(cutlass.min(e, cutlass.Int32(127)), cutlass.Int32(-127))",
+    "sf = cutlass.Uint8(e + 127)",
+    "negated = cutlass.max(cutlass.min(-e, cutlass.Int32(127)), cutlass.Int32(-126))",
+    "power = cute.make_rmem_tensor(1, cutlass.Int32)",
+    "power[0] = (negated + 127) << 23",
+    "p = cute.recast_tensor(power, cutlass.Float32)[0]",
+)
 
 
-# The NVFP4 -> MXFP8 weight decode (``w4a8_sm120``) of one (row, group of 32) in the preparation kernel:
-# ``packed`` holds the group's 16 bytes (32 E2M1 values, low nibble first) and ``scales`` its two E4M3 scale bytes;
-# writes ``sf`` (the UE8M0 group scale) and the 32 E4M3 values ``res``.  The arithmetic of the canonical decode:
-# e = ceil_log2(max(s16) * W4A8_GROUP_RATIO) in [-127, 127], value = e4m3(fp16(e2m1 * fp16(s16 * 2^-e))).
-_W4A8_DECODE = f"""\
-            s16 = cute.make_rmem_tensor(2, cutlass.Float32)
-            s16.store(cute.recast_tensor(scales, cutlass.Float8E4M3FN).load().to(cutlass.Float32))
-            vals = cute.make_rmem_tensor(32, cutlass.Float32)
-            vals.store(cute.recast_tensor(packed, cutlass.Float4E2M1FN).load().to(cutlass.Float32))
-            ratio = cute.make_rmem_tensor(1, cutlass.Float32)
-            ratio[0] = cutlass.max(s16[0], s16[1]) * cutlass.Float32({W4A8_GROUP_RATIO!r})
-            bits = cute.recast_tensor(ratio, cutlass.Int32)[0]
-            exponent = (bits >> 23) & 255
-            e = exponent - 127
-            if (bits & 8388607) != 0:
-                e = e + 1
-            if exponent == 0:
-                e = cutlass.Int32(-127)
-            e = cutlass.max(cutlass.min(e, cutlass.Int32(127)), cutlass.Int32(-127))
-            sf = cutlass.Uint8(e + 127)
-            negated = cutlass.max(cutlass.min(-e, cutlass.Int32(127)), cutlass.Int32(-126))
-            power = cute.make_rmem_tensor(1, cutlass.Int32)
-            power[0] = (negated + 127) << 23
-            p = cute.recast_tensor(power, cutlass.Float32)[0]
-            mult = cute.make_rmem_tensor(2, cutlass.Float32)
-            mult[0] = s16[0] * p
-            mult[1] = s16[1] * p
-            mult.store(mult.load().to(cutlass.Float16).to(cutlass.Float32))
-            for i in cutlass.range_constexpr(32):
-                vals[i] = vals[i] * mult[i // 16]
-            res = cute.make_rmem_tensor(32, cutlass.Float8E4M3FN)
-            res.store(vals.load().to(cutlass.Float16).to(cutlass.Float32).to(cutlass.Float8E4M3FN))
-"""
+def _w4a8_group_decode(weight_offset: int, k: int) -> tuple[str, ...]:
+    """The "scalar" decode: one thread decodes the whole group, its 16 packed bytes (32 E2M1 values, low nibble
+    first) read as four 32-bit words, in fp32 with the two fp16 roundings, and writes it with eight 32-bit stores."""
+    return (
+        "words = cute.recast_ptr(q.iterator, dtype=cutlass.Uint32)",
+        "packed = cute.make_rmem_tensor(4, cutlass.Uint32)",
+        "first = (row * q.stride[0] + pair * 16) // 4",
+        "for i in cutlass.range_constexpr(4):",
+        "    packed[i] = words[first + i]",
+        "vals = cute.make_rmem_tensor(32, cutlass.Float32)",
+        "vals.store(cute.recast_tensor(packed, cutlass.Float4E2M1FN).load().to(cutlass.Float32))",
+        "mult = cute.make_rmem_tensor(2, cutlass.Float32)",
+        "mult[0] = s16[0] * p",
+        "mult[1] = s16[1] * p",
+        "mult.store(mult.load().to(cutlass.Float16).to(cutlass.Float32))",
+        "for i in cutlass.range_constexpr(32):",
+        "    vals[i] = vals[i] * mult[i // 16]",
+        "res = cute.make_rmem_tensor(32, cutlass.Float8E4M3FN)",
+        "res.store(vals.load().to(cutlass.Float16).to(cutlass.Float32).to(cutlass.Float8E4M3FN))",
+        "out = cute.recast_ptr(workspace.iterator, dtype=cutlass.Uint32)",
+        "decoded = cute.recast_tensor(res, cutlass.Uint32)",
+        f"first = ({weight_offset} + row * {k} + pair * 32) // 4",
+        "for i in cutlass.range_constexpr(8):",
+        "    out[first + i] = decoded[i]",
+    )
+
+
+def _w4a8_half_group_decode(weight_offset: int, k: int) -> tuple[str, ...]:
+    """The "vec" decode: a thread decodes one half of the group, the 16 values that share the E4M3 scale
+    ``s16[half]``: two read-only 32-bit loads, packed f16x2 arithmetic (``cvt.rn.f16x2.e2m1x2`` is exact;
+    ``mul.rn.f16x2`` and ``cvt.rn.satfinite.e4m3x2.f16x2`` round as the fp32 form does, an E2M1 value times an fp16
+    value being exact in fp32), one 16-byte store (``device.ptx`` rows); a warp's stores are one contiguous
+    512-byte run."""
+    return (
+        "multiplier = s16[0]",
+        "if half == 1:",
+        "    multiplier = s16[1]",
+        "scale = ptx.splat_f16x2(multiplier * p)",
+        "source = q.iterator.toint() + (row * q.stride[0] + pair * 16 + half * 8)",
+        "lo = ptx.scale_e2m1x8_to_e4m3x8(ptx.ldg_nc_b32(source), scale)",
+        "hi = ptx.scale_e2m1x8_to_e4m3x8(ptx.ldg_nc_b32(source + 4), scale)",
+        (
+            f"ptx.stg_v4_b32(workspace.iterator.toint() + ({weight_offset} + row * {k} + pair * 32 + half * 16), "
+            "lo[0], lo[1], hi[0], hi[1])"
+        ),
+    )
 
 
 def w4a8_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
-    """The ``w4a8`` plan's ``_prepare(sa, q, s, workspace)`` kernel and its thread count.
+    """The ``w4a8`` plan's ``_prepare(sa, q, s, workspace)`` kernel and its CTA count (``W4A8_PREPARE_THREADS``
+    threads each, ``block_scaled_config.w4a8_preparation_grid``).
 
-    One thread per (row, group of 32) of the ``block_scaled_workspace_shape`` extents: an activation row copies its
-    UE8M0 scale byte into the 32x4x4 blocked layout (``mxfp8_prepare.scale_copy_branch``, as the MXFP8 plans do); a
-    weight row reads its 16 packed bytes as four 32-bit words
-    (the plan proved 4-byte rows; the launcher stages an under-aligned ``qdata`` base) and its two per-16 E4M3 scale
-    bytes, decodes them (``_W4A8_DECODE``), writes the 32 E4M3 bytes into the decoded weight (row stride K) and the
-    group scale into the blocked layout after the activation's.  Padding rows and groups get zero scale bytes.  The
-    plan's ``lhs_scale_address`` / ``rhs_scale_address`` give the byte offset of the scale of (``row``, ``group``)
-    in ``sa`` (groups of 32) / ``s`` (groups of 16).  Offsets are 64-bit (N * K may pass 2^31).  Launch it with
-    ``(threads + 255) // 256`` CTAs of 256 threads.
+    A thread copies one UE8M0 activation scale byte into the 32x4x4 blocked layout (``mxfp8_prepare``'s
+    ``scale_copy_branch``, as the MXFP8 plans do), or decodes one (weight row, group of 32: ``pair``) of the
+    ``block_scaled_workspace_shape`` extents (``decode`` "scalar", ``_w4a8_group_decode``) or one half of it ("vec" /
+    "vec_gs", ``_w4a8_half_group_decode``) into the decoded E4M3 weight (row stride K) and writes the group scale
+    (the even half, in "vec") at its ``blocked_scale_position`` after the activation's.  Padding rows and groups get
+    zero scale bytes.  The packed weight is read in 32-bit words (the plan proved 4-byte rows; the launcher stages an
+    under-aligned ``qdata`` base).  The plan's ``lhs_scale_address`` / ``rhs_scale_address`` give the byte offset of
+    the scale of (``row``, ``group``) in ``sa`` (groups of 32) / ``s`` (groups of 16: a group of 32 reads groups
+    ``2 * pair`` and ``2 * pair + 1``).  Offsets are 64-bit (N * K may pass 2^31).  "vec_gs" runs the "vec" threads
+    as a grid-stride loop over fewer CTAs.  With ``pdl`` the kernel lets the GEMM launch
+    (``griddepcontrol.launch_dependents``) as it starts; the GEMM waits for its completion before reading the
+    workspace.
     """
     m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
     lhs_address, rhs_address = plan["lhs_scale_address"], plan["rhs_scale_address"]
+    decode = cast("str", plan["decode"])
     lhs_count, rhs_count, weight_offset = w4a8_workspace_layout(m, n, k)
     _, _, kp = block_scaled_workspace_shape(m, n, k, SM120_TILE[1], SM120_TILE[2])
     groups, padded_groups = k // 32, kp // 32
-    total = lhs_count + rhs_count
-    activation = "\n".join(
-        scale_copy_branch(
-            "if",
-            limit=lhs_count,
-            slot="linear",
-            source="sa",
-            rows=m,
-            groups=groups,
-            padded_groups=padded_groups,
-            offset=0,
-            address=str(lhs_address),
-        )
+    ctas, iterations = w4a8_preparation_grid(
+        m, n, k, decode, cast("int", plan["num_sm"])
     )
     position = blocked_scale_position(lhs_count, "row", "pair", padded_groups)
-    source = f"""\
-@cute.kernel
-def _prepare(sa: cute.Tensor, q: cute.Tensor, s: cute.Tensor, workspace: cute.Tensor):
-    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])
-{activation}
-    elif linear < {total}:
-        slot = linear - {lhs_count}
-        row = slot // {padded_groups}
-        pair = slot % {padded_groups}
-        sf = cutlass.Uint8(0)
-        if row < {n} and pair < {groups}:
-            words = cute.recast_ptr(q.iterator, dtype=cutlass.Uint32)
-            packed = cute.make_rmem_tensor(4, cutlass.Uint32)
-            first = (row * q.stride[0] + pair * 16) // 4
-            for i in cutlass.range_constexpr(4):
-                packed[i] = words[first + i]
-            scale_bytes = cute.recast_ptr(s.iterator, dtype=cutlass.Uint8)
-            scales = cute.make_rmem_tensor(2, cutlass.Uint8)
-            group = pair * 2
-            scales[0] = scale_bytes[{rhs_address}]
-            group = pair * 2 + 1
-            scales[1] = scale_bytes[{rhs_address}]
-{_W4A8_DECODE}\
-            out = cute.recast_ptr(workspace.iterator, dtype=cutlass.Uint32)
-            decoded = cute.recast_tensor(res, cutlass.Uint32)
-            first = ({weight_offset} + row * {k} + pair * 32) // 4
-            for i in cutlass.range_constexpr(8):
-                out[first + i] = decoded[i]
-        workspace[{position}] = sf
-"""
-    return source, total
+
+    if decode == "scalar":
+        total = lhs_count + rhs_count
+        slot = (f"slot = linear - {lhs_count}",)
+        weight = _w4a8_group_decode(weight_offset, k)
+        scale = (f"workspace[{position}] = sf",)
+    else:
+        total = lhs_count + 2 * rhs_count
+        slot = (
+            f"slot = (linear - {lhs_count}) // 2",
+            f"half = (linear - {lhs_count}) % 2",
+        )
+        weight = _w4a8_half_group_decode(weight_offset, k)
+        scale = ("if half == 0:", f"    workspace[{position}] = sf")
+    body = [
+        # ``scale_copy_branch`` renders kernel-level lines; the body is indented below.
+        *textwrap.dedent(
+            "\n".join(
+                scale_copy_branch(
+                    "if",
+                    limit=lhs_count,
+                    slot="linear",
+                    source="sa",
+                    rows=m,
+                    groups=groups,
+                    padded_groups=padded_groups,
+                    offset=0,
+                    address=str(lhs_address),
+                )
+            )
+        ).splitlines(),
+        f"elif linear < {total}:",
+        *(f"    {line}" for line in slot),
+        f"    row = slot // {padded_groups}",
+        f"    pair = slot % {padded_groups}",
+        "    sf = cutlass.Uint8(0)",
+        f"    if row < {n} and pair < {groups}:",
+        "        scale_bytes = cute.recast_ptr(s.iterator, dtype=cutlass.Uint8)",
+        "        scales = cute.make_rmem_tensor(2, cutlass.Uint8)",
+        "        group = pair * 2",
+        f"        scales[0] = scale_bytes[{rhs_address}]",
+        "        group = pair * 2 + 1",
+        f"        scales[1] = scale_bytes[{rhs_address}]",
+        *(f"        {line}" for line in (*_W4A8_GROUP_SCALE, *weight)),
+        *(f"    {line}" for line in scale),
+    ]
+    cta = "cutlass.Int64(cute.arch.block_idx()[0])"
+    tid = "cutlass.Int64(cute.arch.thread_idx()[0])"
+    lines = [
+        "@cute.kernel",
+        "def _prepare(sa: cute.Tensor, q: cute.Tensor, s: cute.Tensor, workspace: cute.Tensor):",
+    ]
+    if plan["pdl"]:
+        lines.append("    cute.arch.griddepcontrol_launch_dependents()")
+    if iterations == 1:
+        lines.append(f"    linear = {cta} * {W4A8_PREPARE_THREADS} + {tid}")
+        lines += (f"    {line}" for line in body)
+    else:
+        lines += [
+            f"    for iteration in cutlass.range({iterations}, unroll=1):",
+            f"        cta = cutlass.Int64(iteration) * {ctas} + {cta}",
+            f"        linear = cta * {W4A8_PREPARE_THREADS} + {tid}",
+        ]
+        lines += (f"        {line}" for line in body)
+    return "\n".join(lines) + "\n", ctas
 
 
 def w4a8_entry_source(plan: Mapping[str, object]) -> str:
-    """``w4a8``: the preparation (activation scales, weight decode) + the E4M3 x E4M3 GEMM of the activation and
+    """``w4a8``: the pre-pass (activation scales, weight decode) + the E4M3 x E4M3 GEMM of the activation and
     the decoded weight in the workspace, with the column-scale epilogue (``epilogue_args == (col_scale,)``)."""
     m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
     lhs_count, rhs_count, weight_offset = w4a8_workspace_layout(m, n, k)
-    prepare, threads = w4a8_preparation_source(plan)
+    prepare, ctas = w4a8_preparation_source(plan)
     return prepare + "\n".join(
         [
             "",
@@ -447,8 +509,8 @@ def w4a8_entry_source(plan: Mapping[str, object]) -> str:
                 f"output: cute.Tensor, col_scale: cute.Tensor, {ENTRY_TAIL_PARAMETERS}):"
             ),
             (
-                f"    _prepare(sa, b, sb, workspace).launch(grid=({(threads + 255) // 256}, 1, 1), "
-                "block=(256, 1, 1), stream=stream)"
+                f"    _prepare(sa, b, sb, workspace).launch(grid=({ctas}, 1, 1), "
+                f"block=({W4A8_PREPARE_THREADS}, 1, 1), stream=stream)"
             ),
             operand_view(
                 "a3",
@@ -473,13 +535,23 @@ def w4a8_entry_source(plan: Mapping[str, object]) -> str:
 
 
 def _w4a8_entry(plan: Mapping[str, object]) -> object:
+    # Function-local like ``build_entry``'s imports (they import cutlass); the emitter's ``source_dependencies``
+    # declare both modules, as the walk over the exec'd entry cannot reach them.
+    from .device import ptx
     from .sm120_block_scaled_runtime import Sm120ColumnScaleEpilogue
+    from .sm120_block_scaled_runtime import Sm120Schedule
 
     return build_entry(
         plan,
         w4a8_entry_source(plan),
         sf_vec_size=32,
         epilogue=Sm120ColumnScaleEpilogue(),
+        schedule=Sm120Schedule(
+            swizzle_size=cast("int", plan["swizzle"]),
+            raster_along_m=bool(plan["raster_m"]),
+            pdl=bool(plan["pdl"]),
+        ),
+        namespace={"ptx": ptx},
     )
 
 

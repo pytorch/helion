@@ -76,6 +76,11 @@ class Sm120Schedule:
     # ``PersistentTileSchedulerParams``: CTA-rasterization swizzle and order (True: along M).
     swizzle_size: int = 1
     raster_along_m: bool = True
+    # Launch as a programmatic dependent of the preceding kernel on the stream (``use_pdl``): the TMA producer
+    # warp waits on that grid (``griddepcontrol.wait``) before its first load, so the launch and the CTA prologue
+    # overlap the preceding kernel's tail.  For an entry whose own preparation kernel calls
+    # ``griddepcontrol.launch_dependents``; the GEMM reads nothing else that kernel writes.
+    pdl: bool = False
 
 
 class Sm120Epilogue:
@@ -629,6 +634,7 @@ class Sm120BlockScaledGemmKernel:
             # ``setmaxnreg`` needs the kernel's maximum CTA size.
             max_number_threads=[_THREADS, 1, 1],
             min_blocks_per_mp=1,
+            use_pdl=self.schedule.pdl,
         )
 
     @staticmethod
@@ -899,6 +905,9 @@ class Sm120BlockScaledGemmKernel:
                 load_state = pipeline.make_pipeline_state(
                     pipeline.PipelineUserType.Producer, stages
                 )
+                if cutlass.const_expr(self.schedule.pdl):
+                    # The operands are written by the preceding (preparation) grid.
+                    cute.arch.griddepcontrol_wait()
                 work = scheduler.initial_work_tile_info()
                 while work.is_valid_tile:
                     m, n, batch = work.tile_idx

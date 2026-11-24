@@ -72,8 +72,6 @@ def scale_preparation_source(
     bk: int,
     lhs_scale_address: str,
     rhs_scale_address: str,
-    *,
-    pdl: bool = False,
 ) -> tuple[str, int]:
     """The ``_prepare(sa, sb, workspace)`` kernel and its thread count.
 
@@ -89,7 +87,6 @@ def scale_preparation_source(
     lines = [
         "@cute.kernel",
         "def _prepare(sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor):",
-        *(("    cute.arch.griddepcontrol_launch_dependents()",) if pdl else ()),
         "    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])",
     ]
     lines += [
@@ -160,7 +157,6 @@ def preparation_source(plan: Mapping[str, object]) -> str:
         bk,
         str(plan["lhs_scale_address"]),
         str(plan["rhs_scale_address"]),
-        pdl=bool(plan.get("pdl")),
     )
     lines = [prepare.rstrip("\n")]
     rhs = (
@@ -266,7 +262,6 @@ def make_mxfp8_entry(plan: Mapping[str, object]) -> object:
                 else "rhs_scale_column_stride",
                 0,
             ),
-            pdl=bool(plan.get("pdl", False)),
         ),
     }
     return exec_entry(source, "helion_mxfp8", namespace)

@@ -765,6 +765,18 @@ def _pdl_spread_index(body: Sequence[ast.AST]) -> int:
     return index
 
 
+def whole_root_host_call(fn: DeviceFunction) -> str | None:
+    """The kind of a wrapper plan of ``fn`` with a whole-root host entry (``HostWrapperEmitter.host_call``), which
+    replaces the generic kernel's launch; None when no plan has one."""
+    from ....runtime.cute.host_wrappers import HOST_WRAPPER_EMITTERS
+
+    for plan in cute_codegen_state(fn.codegen).wrapper_plans:
+        kind = cast("str", plan["kind"])
+        if HOST_WRAPPER_EMITTERS[kind].host_call is not None:
+            return kind
+    return None
+
+
 def pdl_applies(fn: DeviceFunction) -> bool:
     """Whether ``cute_pdl`` shapes this kernel.
 
@@ -785,13 +797,18 @@ def pdl_applies(fn: DeviceFunction) -> bool:
     finish; the materialized-fission producer gets its release inserted
     after this function runs, so ``_stage_config`` keeps the knob away
     from it.  ``griddepcontrol`` needs sm_90, so older targets are left
-    alone as well.
+    alone as well, and so are kernels a whole-root plan replaces
+    (``whole_root_host_call``).
     """
     env = CompileEnvironment.current()
     if fn.config.config.get("cute_pdl") is not True:
         return False
     capability = env.config_spec.target_device_capability
     if capability is None or capability < (9, 0):
+        return False
+    if whole_root_host_call(fn):
+        # A whole-root plan's host entry replaces the kernel's launch: the generic kernel never runs, and the
+        # plan places its own wait and release (its wrapper's ``pdl``).
         return False
     if fn.cute_state.tcgen05.pdl_entry_wait:
         # A tcgen05 kernel launched with ``use_pdl`` through its wrapper
