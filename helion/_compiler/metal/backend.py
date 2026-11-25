@@ -813,6 +813,10 @@ class MetalBackend(Backend):
         # Threads left for the current loop's literal-size tiles when the
         # kernel's tiles overflow the budget (_serialize_nested_auto_tiles).
         self._literal_tile_limit: int | None = None
+        # Effective planned thread counts per loop block tuple for the current
+        # ``DeviceFunction`` pass, used by ``_fit_nested_explicit_threads``.
+        self._planning_fn: DeviceFunction | None = None
+        self._planned_loop_threads: dict[tuple[int, ...], int] = {}
         # The kernel's root grids and their trips, for screening autotune
         # candidates (``grid_budget``); recorded once the device IR is analysed.
         self._grid_roots: tuple[RootWork, ...] = ()
@@ -1720,6 +1724,8 @@ class MetalBackend(Backend):
 
         reject_positional_rebinds(graphs)
         reject_literal_dims(graphs, config)
+        self._planning_fn = None
+        self._planned_loop_threads = {}
         plan_repeated_blocks(graphs, tile_strategy)
         plan_reduced_tile_axes(graphs, tile_strategy)
         self._tid_axes = set()
@@ -2537,6 +2543,13 @@ class MetalBackend(Backend):
                     f"block {block_id}'s tile mask was elided for {extent} "
                     f"threads on axis {axis}, but the kernel launches {dims}"
                 )
+        if math.prod(dims) > MAX_THREADS_PER_THREADGROUP:
+            raise exc.BackendUnsupported(
+                self.name,
+                f"a threadgroup of {list(dims)} threads exceeds "
+                f"{MAX_THREADS_PER_THREADGROUP}; lower num_threads or block_sizes"
+                f"{budget_note()}",
+            )
         check_free_arange_launch(self.free_arange_plan, self._tid_axes, dims)
         simdgroups = 1
         if self.mpp_plan is not None:
@@ -2593,16 +2606,21 @@ class MetalBackend(Backend):
         with the same thread budget management, inactive block ID filtering,
         and auto-capping.
 
-        Both paths treat an over-subscribed threadgroup the same way: a config
-        that leaves every ``num_threads`` on auto is capped to 1024 and covers
-        the remainder with a lane loop, while one that asks for more than 1024
-        threads explicitly is rejected.  Users hitting that rejection should
-        lower ``num_threads`` or ``block_sizes``.
+        Both paths cap an auto-threaded threadgroup to 1024 and cover the
+        remainder with a lane loop.  On Metal, nested explicit ``num_threads``
+        that multiply with enclosing loops past 1024 shrink, last block first,
+        based on effective planned thread extents
+        (``_fit_nested_explicit_threads``); any launch still past 1024 is
+        rejected in ``launcher_keyword_args``.  Users hitting that rejection
+        should lower ``num_threads`` or ``block_sizes``.
         """
         # Imported here for the cycle ``threadgroup_budget`` names.
         from ..compile_environment import CompileEnvironment
         from .search_surface import fragment_tiles
 
+        if self._planning_fn is not fn:
+            self._planning_fn = fn
+            self._planned_loop_threads = {}
         self._mask_elision = False
         self._literal_tile_limit = None
         self._scalar_contraction_blocks = scalar_contraction_blocks(
@@ -2613,6 +2631,7 @@ class MetalBackend(Backend):
         self._fragment_tiles = fragment_tiles(
             CompileEnvironment.current().config_spec, config
         )
+        raw_config = config
         config = self._config_with_divisible_thread_counts(config)
         # Cap tile thread counts so the reduction axes and free hl.arange axes
         # still fit alongside them.
@@ -2620,8 +2639,121 @@ class MetalBackend(Backend):
         from ..per_thread_planning import plan_per_thread_loop_strategy
 
         strategy = plan_per_thread_loop_strategy(self, fn, block_ids, config)
+        strategy = self._fit_nested_explicit_threads(
+            fn, block_ids, raw_config, config, strategy
+        )
+        self._planned_loop_threads[tuple(block_ids)] = self._effective_strategy_threads(
+            strategy
+        )
         self._reject_dynamic_thread_extents(strategy)
         return strategy
+
+    @staticmethod
+    def _effective_strategy_threads(strategy: TileStrategy) -> int:
+        """Product of effective (>1) static thread extents planned for a loop."""
+        return math.prod(size for size in strategy.thread_block_sizes() if size > 1)
+
+    @staticmethod
+    def _effective_block_thread_extent(strategy: TileStrategy, block_id: int) -> int:
+        """Effective static thread extent planned for ``block_id`` in ``strategy``."""
+        from ..tile_strategy import PerThreadFlattenedTileStrategy
+        from ..tile_strategy import PerThreadNDTileStrategy
+
+        if isinstance(strategy, PerThreadNDTileStrategy):
+            if block_id in strategy.inactive_block_ids:
+                return 1
+            block_size = strategy.block_size[strategy.block_ids.index(block_id)]
+            if not strategy._uses_thread_axis_for_block(block_id, block_size):
+                return 1
+            extent = strategy._static_thread_extent_for_block(block_id, block_size)
+            return extent if isinstance(extent, int) and extent > 0 else 1
+        if isinstance(strategy, PerThreadFlattenedTileStrategy):
+            if not strategy._uses_thread_axis():
+                return 1
+            extent = strategy._thread_extent()
+            return extent if isinstance(extent, int) and extent > 0 else 1
+        return 1
+
+    def _fit_nested_explicit_threads(
+        self,
+        fn: DeviceFunction,
+        block_ids: list[int],
+        raw_config: Config,
+        config: Config,
+        strategy: TileStrategy,
+    ) -> TileStrategy:
+        """Shrink a nested loop's explicit ``num_threads`` when its effective
+        threads times enclosing loops on any active tile stack exceed 1024.
+
+        Runs after ``plan_per_thread_loop_strategy`` so inactive axes, literal
+        tile limits, and demoted auto axes are already reflected, keeping
+        already-legal launches unchanged.  Sibling loops run on shared thread
+        axes and are checked on their own stacks.
+        """
+        from ..compile_environment import CompileEnvironment
+        from ..host_function import HostFunction
+        from ..loop_nesting import tile_loop_paths
+        from ..per_thread_planning import plan_per_thread_loop_strategy
+
+        device_ir = HostFunction.current().device_ir
+        grid_ids = {b for ids in device_ir.grid_block_ids for b in ids}
+        if not any(b not in grid_ids for b in block_ids):
+            return strategy
+
+        my_threads = self._effective_strategy_threads(strategy)
+        if my_threads <= 1:
+            return strategy
+
+        key = tuple(block_ids)
+        enclosing = 1
+        for path in tile_loop_paths(device_ir, fn.codegen.codegen_graphs):
+            for idx, loop_blocks in enumerate(path):
+                if loop_blocks == key:
+                    prefix_threads = math.prod(
+                        self._planned_loop_threads.get(parent, 1)
+                        for parent in path[:idx]
+                    )
+                    enclosing = max(enclosing, prefix_threads)
+
+        launched = enclosing * my_threads
+        if launched <= MAX_THREADS_PER_THREADGROUP:
+            return strategy
+
+        env = CompileEnvironment.current()
+        spec = env.config_spec.num_threads
+        tunable = set(spec.valid_block_ids())
+        explicit = [
+            (block_id, size, extent)
+            for block_id in reversed(block_ids)
+            if block_id in tunable
+            and block_id not in grid_ids
+            and not env.block_sizes[block_id].reduction
+            and int(spec.config_get(raw_config.num_threads, block_id, 0)) > 0
+            and isinstance(size := env.block_sizes[block_id].from_config(config), int)
+            and (extent := self._effective_block_thread_extent(strategy, block_id)) > 1
+        ]
+        if not explicit:
+            return strategy
+
+        after_loop = blocks_reduced_after_loop(device_ir)
+        current = [extent for _, _, extent in explicit]
+        chosen, _ = serialize_auto_threads(
+            [size for _, size, _ in explicit],
+            current,
+            range(len(explicit)),
+            launched,
+            MAX_THREADS_PER_THREADGROUP,
+            to_one={i for i, (b, _, _) in enumerate(explicit) if b in after_loop},
+        )
+        num_threads = self._mutable_num_threads(config)
+        changed = False
+        for (block_id, _, _), was, count in zip(explicit, current, chosen, strict=True):
+            if count != was:
+                changed |= self._record_thread_count(env, num_threads, block_id, count)
+        if not changed:
+            return strategy
+        shrunk_config = self._finalize_thread_config(config, num_threads, changed)
+        return plan_per_thread_loop_strategy(self, fn, block_ids, shrunk_config)
 
     def _reject_dynamic_thread_extents(self, strategy: TileStrategy) -> None:
         """Reject a thread axis whose extent Helion cannot resolve statically.
