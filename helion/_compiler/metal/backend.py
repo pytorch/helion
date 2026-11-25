@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import functools
+from itertools import starmap
 import math
 from typing import TYPE_CHECKING
 from typing import Any
@@ -46,6 +47,7 @@ from .thread_counts import shrink_tile_threads
 if TYPE_CHECKING:
     import ast
     from collections.abc import Callable
+    from collections.abc import Iterable
 
     from torch._inductor.ops_handler import OpsHandler
 
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import BlockSizeInfo
     from ..compile_environment import CompileEnvironment
+    from ..cute.loop_nesting import TileLoopPath
     from ..device_function import Argument
     from ..device_function import DeviceBodyContext
     from ..device_function import DeviceFunction
@@ -2104,6 +2107,13 @@ class MetalBackend(Backend):
                     f"block {block_id}'s tile mask was elided for {extent} "
                     f"threads on axis {axis}, but the kernel launches {dims}"
                 )
+        if math.prod(dims) > MAX_THREADS_PER_THREADGROUP:
+            raise exc.BackendUnsupported(
+                self.name,
+                f"a threadgroup of {list(dims)} threads exceeds "
+                f"{MAX_THREADS_PER_THREADGROUP}; lower num_threads or block_sizes"
+                f"{budget_note()}",
+            )
         check_free_arange_launch(self.free_arange_plan, self._tid_axes, dims)
         simdgroups = 1
         if self.mpp_plan is not None:
@@ -2438,6 +2448,7 @@ class MetalBackend(Backend):
         or one thread (``MetalBlockReductionStrategy``), so it goes to one."""
         from ..backend import _active_loop_block_ids
         from ..compile_environment import CompileEnvironment
+        from ..cute.loop_nesting import tile_loop_paths
         from ..host_function import HostFunction
 
         env = CompileEnvironment.current()
@@ -2484,6 +2495,76 @@ class MetalBackend(Backend):
         for (block_id, _), was, count in zip(serial, current, chosen, strict=True):
             if count != was:
                 changed |= self._record_thread_count(env, num_threads, block_id, count)
+
+        # Explicit counts may pass the budget, but not Metal's 1024 threads per
+        # threadgroup: a nested one multiplies with the grid's threads, so when
+        # a stack of simultaneously active loops is still past 1024, shrink its
+        # explicit counts too, last block first.  Sibling loops run one after
+        # another on shared thread axes, so each stack is checked on its own.
+        def request(block_id: int, size: int) -> int:
+            if block_id not in tunable:
+                return size
+            return requested_threads(
+                size, num_threads[spec.block_id_to_index(block_id)]
+            )
+
+        def sized(block_ids: Iterable[int]) -> list[tuple[int, int]]:
+            return [
+                (block_id, size)
+                for block_id in block_ids
+                if not env.block_sizes[block_id].reduction
+                and isinstance(
+                    size := env.block_sizes[block_id].from_config(config), int
+                )
+            ]
+
+        def stack_threads(path: TileLoopPath) -> int:
+            # The grid launches what its own pass gives it, fit to the
+            # threadgroup budget (``shrink_tile_threads``); nested loops add
+            # their requests.
+            grid, *loops = path
+            grid_sizes = sized(grid)
+            grid_threads = math.prod(
+                shrink_tile_threads(
+                    [size for _, size in grid_sizes],
+                    list(starmap(request, grid_sizes)),
+                    threadgroup_budget(config),
+                )
+            )
+            loop_sizes = sized(b for block_ids in loops for b in block_ids)
+            return grid_threads * math.prod(starmap(request, loop_sizes))
+
+        for path in tile_loop_paths(device_ir, fn.codegen.codegen_graphs):
+            launched = stack_threads(path)
+            if launched <= MAX_THREADS_PER_THREADGROUP:
+                continue
+            _, *loops = path
+            explicit = [
+                (block_id, size)
+                for block_id, size in reversed(
+                    sized(b for block_ids in loops for b in block_ids)
+                )
+                if block_id in tunable
+                and int(spec.config_get(config.num_threads, block_id, 0)) > 0
+            ]
+            if not explicit:
+                continue
+            current = [num_threads[spec.block_id_to_index(b)] for b, _ in explicit]
+            chosen, _ = serialize_auto_threads(
+                [size for _, size in explicit],
+                current,
+                range(len(explicit)),
+                launched,
+                MAX_THREADS_PER_THREADGROUP,
+                to_one={i for i, (b, _) in enumerate(explicit) if b in after_loop},
+            )
+            for (block_id, _), was, count in zip(
+                explicit, current, chosen, strict=True
+            ):
+                if count != was:
+                    changed |= self._record_thread_count(
+                        env, num_threads, block_id, count
+                    )
         literal = math.prod(
             size
             for block_id in block_ids
