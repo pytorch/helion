@@ -16,6 +16,7 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import ast_rename
+from ..cross_loop_codegen import DESCRIPTOR_LOADS
 from ..cross_loop_codegen import _all_names
 from ..cross_loop_codegen import _argument_allocations
 from ..cross_loop_codegen import _effect_kind
@@ -23,6 +24,7 @@ from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_codegen import _is_volatile
 from ..cross_loop_codegen import _may_write
 from ..cross_loop_codegen import _named_allocations
+from ..cross_loop_codegen import _plain_write
 from ..cross_loop_codegen import _stored_names
 from . import gluon_ops
 from .gluon_layout import range_bounds
@@ -73,18 +75,96 @@ def software_pipeline(
             return [*hoisted, *ahead, *(pipelined or [node]), *behind]
 
     body = Pipeline().visit(create(ast.Module, body=body, type_ignores=[])).body
-    # The TMA copies MMAs read in place (``gluon_ops._descriptor_load``).
+    # The TMA copies MMAs read in place (``gluon_ops._descriptor_load``,
+    # ``_descriptor_gather``).
     copies = {
         name
         for s in body
         for st in ast.walk(s)
         if isinstance(st, ast.Assign)
-        and _is_tl_call(st.value, frozenset(["load_tensor_descriptor"]))
+        and _is_tl_call(st.value, DESCRIPTOR_LOADS)
         and any(k.arg == "TRANSPOSED" for k in st.value.keywords)
         for name in _stored_names([st])
     }
     _synchronous(body, copies)
+    _deferred_waits(body, allocations)
     return body
+
+
+def _global_writes(
+    statement: ast.stmt, allocations: dict[str, int]
+) -> frozenset[int] | None:
+    """The tensor arguments ``statement`` may write (``_plain_write``), None if
+    unknown; the Gluon lowering's own helpers touch on-chip memory only."""
+    written: set[int] = set()
+    for call in (c for c in ast.walk(statement) if isinstance(c, ast.Call)):
+        if _is_tl_call(call, None, (gluon_ops.ALIAS,)):
+            continue
+        if (write := _plain_write(call, allocations)) is None:
+            return None
+        written |= write
+    return frozenset(written)
+
+
+def _deferred_waits(body: list[ast.stmt], allocations: dict[str, int]) -> None:
+    """A TMA copy (``DESCRIPTOR_LOADS``) issues where it stands and waits before
+    the first statement of its block that reads its value or may write what it
+    copies (``gluon_ops.copy_wait``): copies issued together land together, and
+    the statements between hide their latency.  (Lowerings share statements
+    between blocks, barrier mode's phase loops: each block defers a copy of
+    its own.)"""
+    blocks: dict[int, list[ast.stmt]] = {}
+    todo = [body]
+    while todo:
+        blocks.setdefault(id(block := todo.pop()), block)
+        for st in block:
+            todo += [
+                inner
+                for field in ("body", "orelse")
+                if isinstance(inner := getattr(st, field, None), list)
+                and inner
+                and isinstance(inner[0], ast.stmt)
+                and id(inner) not in blocks
+            ]
+    for block in blocks.values():
+        for st in [*block]:
+            if not (
+                isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(target := st.targets[0], ast.Name)
+                and _is_tl_call(st.value, DESCRIPTOR_LOADS)
+                and not any(k.arg == "DEFER" for k in st.value.keywords)
+            ):
+                continue
+            at = block.index(st)
+            source = _named_allocations(st.value.args[0], allocations)
+            use = next(
+                (
+                    i
+                    for i in range(at + 1, len(block))
+                    if target.id in _names(block[i])
+                    or (written := _global_writes(block[i], allocations)) is None
+                    or written & source
+                ),
+                len(block),
+            )
+            if use == at + 1:
+                continue
+            deferred = cast("ast.Assign", clone_ast(st))
+            call = cast("ast.Call", deferred.value)
+            transposed = next(
+                (k.value for k in call.keywords if k.arg == "TRANSPOSED"),
+                ast.Constant(None),
+            )
+            call.keywords.append(ast.keyword("DEFER", ast.Constant(True)))
+            block[at] = deferred
+            block.insert(
+                use,
+                statement_from_string(
+                    f"{target.id} = {gluon_ops.ALIAS}.copy_wait({target.id}, {{t}})",
+                    t=transposed,
+                ),
+            )
 
 
 def _synchronous(

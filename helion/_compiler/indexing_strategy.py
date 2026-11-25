@@ -876,9 +876,18 @@ def _contiguous_integer_tensor_index(
             )
         return False
 
+    from ..language import view_ops
+
     def visit(value: object) -> tuple[tuple[int, object], ...] | None:
         if not isinstance(value, torch.fx.Node):
             return None
+        if (
+            value.target is view_ops.subscript
+            and isinstance(index := value.args[1], (list, tuple))
+            and all(i is None or i == slice(None) for i in index)
+        ):
+            # Unit dims only (``iota[None, :]``): the same elements in order.
+            return visit(value.args[0])
         if value.target is torch.ops.prims.iota.default:
             if value.kwargs.get("step", 1) != 1:
                 return None
@@ -1931,6 +1940,124 @@ class BlockPtrIndexingStrategy(IndexingStrategy):
         )
 
 
+class _RowGather(NamedTuple):
+    """A tensor-descriptor load of the rows a 1-D index names, each over one
+    contiguous column box (``_row_gather``)."""
+
+    rows: ast.AST  # the row index, 1-D
+    count: int
+    columns: BlockedSubscriptIndexing  # the gathered dim one coordinate: [1, C]
+
+
+def _row_gather(
+    state: CodegenState, fake_tensor: torch.Tensor, subscript: list[object]
+) -> _RowGather | str | None:
+    """The TMA gather (``Backend.tma_row_gathers``) a load is: ``t[rows,
+    columns]`` or ``t[rows[:, None], columns[None, :]]``, an integer ``rows``
+    on the outer dim of a row-major 2-D tensor and columns a tensor descriptor
+    would read; else why not, or None if no index gathers.  The hardware
+    (``cp.async.bulk.tensor.2d...tile::gather4``) moves 4 rows a message (at
+    least 8: Triton's rule) of at most 32-bit elements, a column box of at
+    least 32 bytes starting 16-byte aligned, zeros past the tensor's end (as a
+    descriptor load's box: ``BlockedSubscriptIndexing.is_supported``); a masked
+    row (a partial tile of indices) would read the row its index names, not 0."""
+    env = CompileEnvironment.current()
+    config = state.device_function.config
+    if not any(
+        isinstance(k, torch.Tensor)
+        and k.ndim > 0
+        and _contiguous_integer_tensor_index_at(state, k, i) is None
+        for i, k in enumerate(subscript)
+    ):
+        return None
+    if not env.backend.tma_row_gathers:
+        return f"the {env.backend.name} backend has no TMA gather"
+    rows, columns = subscript if len(subscript) == 2 else (None, None)
+    signature = env.tensor_descriptor_layout_signature(fake_tensor)
+    if (
+        fake_tensor.ndim != 2
+        or signature is None
+        or signature[0] != 1
+        or not isinstance(rows, torch.Tensor)
+        or rows.dtype not in (torch.int32, torch.int64)
+    ):
+        return "it is no t[rows, columns] of a row-major 2-D tensor"
+    if fake_tensor.element_size() > 4:
+        return "TMA moves elements of at most 32 bits"
+    if rows.ndim == 2 and env.known_equal(rows.size(1), 1):
+        # ``t[rows[:, None], columns[None, :]]``: columns' unit dim drops out.
+        if not (
+            isinstance(columns, torch.Tensor)
+            and columns.ndim == 2
+            and env.known_equal(columns.size(0), 1)
+        ):
+            return "a [rows, 1] index takes a [1, columns] index"
+        columns = columns[0]
+    elif rows.ndim != 1:
+        return "the row index is not 1-D"
+    count = _resolve_configured_extent(rows.size(0), config)
+    if count is None or count < 8:
+        return "the gather takes a static count of at least 8 rows"
+    if any(
+        (block_id := env.get_block_id(size)) is not None
+        and state.codegen.mask_var(_resolve_codegen_block_id(state, block_id))
+        for size in rows.shape
+    ):
+        return "the row index is a partial tile: a masked row would not read 0"
+    gathered = [0, columns]
+    if not TensorDescriptorIndexingStrategy.is_supported(state, fake_tensor, gathered):
+        return "the column box takes no tensor descriptor"
+    start = _column_start(state, columns)
+    if start is None or start * fake_tensor.element_size() % 16:
+        return "the column box's start is not provably 16-byte aligned"
+    boxed = BlockedSubscriptIndexing.create(state, fake_tensor, gathered)
+    width = _resolve_configured_extent(boxed.block_shape[1], config)
+    if width is None or width * fake_tensor.element_size() < 32:
+        return "the column box is under 32 bytes"
+    result = cast("torch.Tensor", state.fx_node.meta["val"])  # pyrefly: ignore [missing-attribute]
+    if [_resolve_configured_extent(d, config) for d in result.shape] != [count, width]:
+        # (So a slice's box is the slice: no padded lanes.)
+        return "the result is not [rows, columns]"
+    index = _subscript_index_ast(state, 0)
+    assert index is not None
+    if rows.ndim == 2:
+        index = expr_from_string(f"tl.reshape({{x}}, [{count}])", x=index)
+    if rows.dtype == torch.int64:
+        # (``is_supported`` proved the extents fit int32.)
+        index = expr_from_string("tl.cast({x}, tl.int32)", x=index)
+    return _RowGather(index, count, boxed)
+
+
+def _column_start(state: CodegenState, columns: object) -> int | None:
+    """The static part of a gathered load's column start (subscript position 1),
+    the rest a multiple of the box (a tile's or a rolled slice's offset), or
+    None if not static."""
+    if isinstance(columns, slice):
+        start = 0 if columns.start is None else columns.start
+        return start if isinstance(start, int) else None
+    if isinstance(columns, torch.Tensor):
+        info = _contiguous_integer_tensor_index_at(state, columns, 1)
+        if info is None or not all(type(v) is int for _, v in info.base_terms):
+            return None
+        return sum(sign * cast("int", v) for sign, v in info.base_terms)
+    tile = _get_tile_with_offset_info(columns, state.fx_node, 1)
+    origin = _block_size_origin(columns)
+    if tile is None and origin is None:
+        return None
+    block_id = _resolve_codegen_block_id(
+        state,
+        tile.block_id if tile is not None else cast("BlockSizeOrigin", origin).block_id,
+    )
+    info = state.codegen.active_device_loops[block_id][-1].block_id_to_info.get(
+        block_id
+    )
+    begin = info.begin_expr if info is not None else None
+    offset = tile.offset if tile is not None else 0
+    if not isinstance(offset, int) or not (begin is None or begin.is_Integer):
+        return None
+    return offset + (0 if begin is None else int(begin))
+
+
 class TensorDescriptorIndexingStrategy(IndexingStrategy):
     """Use TensorDescriptor to load/store from tensors"""
 
@@ -2172,6 +2299,15 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
         if not self.is_supported(state, fake_tensor, subscript):
+            gather = _row_gather(state, fake_tensor, subscript)
+            if isinstance(gather, _RowGather):
+                return self._codegen_gather(state, fake_tensor, gather, extra_mask)
+            if gather is not None:
+                log.info(
+                    "%s: a pointer gather, no TMA gather: %s",
+                    getattr(state.fx_node, "name", "a load"),
+                    gather,
+                )
             return PointerIndexingStrategy().codegen_load(
                 state,
                 fake_tensor,
@@ -2239,6 +2375,33 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 value=result,
             )
 
+        return result
+
+    @staticmethod
+    def _codegen_gather(
+        state: CodegenState,
+        fake_tensor: torch.Tensor,
+        gather: _RowGather,
+        extra_mask: ast.AST | None,
+    ) -> ast.AST:
+        """``gather``'s rows by one TMA gather, on a descriptor of one row's
+        column box laid out for ``gather.count`` of them."""
+        box = gather.columns
+        desc = state.device_function.tensor_descriptor_arg(
+            fake_tensor, box.block_shape, gather_rows=gather.count
+        ).name
+        result = expr_from_string(
+            CompileEnvironment.current().backend.descriptor_call(
+                "gather", desc, f"{{rows}}, tl.cast({box.offsets[1]}, tl.int32)"
+            ),
+            rows=gather.rows,
+        )
+        if extra_mask is not None:
+            result = expr_from_string(
+                "tl.where({extra_mask}, {value}, 0)",
+                extra_mask=extra_mask,
+                value=result,
+            )
         return result
 
     def codegen_store(
