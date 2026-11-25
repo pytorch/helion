@@ -27,6 +27,8 @@ from .state import cute_env_state
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import torch
+
     from ..device_ir import DeviceIR
     from ..device_ir_analysis import DeviceIRAnalysis
     from ..host_function import HostFunction
@@ -46,6 +48,31 @@ def select_random_stream_pass(
             rewrite_random_stream(graph.graph)
 
 
+def _remap_node_args(
+    device_ir: DeviceIR, replaced: dict[torch.fx.Node, torch.fx.Node]
+) -> None:
+    """Point each nested graph's arguments at what replaced them.
+
+    ``replace_all_uses_with`` reaches the uses in a node's own graph, the
+    captured arguments of a nested loop's or branch's call among them, but
+    not the nested graph's ``NodeArgsGraphInfo.node_args``, a list of its
+    own: the analyses that follow the nested graph's placeholders would
+    reach the erased node (as ``graph_cse.cse_device_ir`` remaps after its
+    merges).  One rewrite's replacement may be replaced by a later one (the
+    sum ``canonicalize_reductions`` makes of an ``hl.reduce``, which
+    ``fold_one_hot_reductions`` folds): an argument follows the chain."""
+    from ..device_ir import NodeArgsGraphInfo
+
+    def final(node: torch.fx.Node) -> torch.fx.Node:
+        while node in replaced:
+            node = replaced[node]
+        return node
+
+    for graph_info in device_ir.graphs:
+        if isinstance(graph_info, NodeArgsGraphInfo):
+            graph_info.node_args = [final(node) for node in graph_info.node_args]
+
+
 def canonicalize_traced_graphs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
@@ -53,7 +80,9 @@ def canonicalize_traced_graphs_pass(
     reduction canonicalization, the one-hot sum fold, scaled-contraction and
     MXFP8 exposure, the no-op store / accumulation / u32-multiply peepholes,
     affine-reduction factoring under ``fast_math`` and the half-precision
-    atomic output promotion (a host-AST rewrite as well as a graph one)."""
+    atomic output promotion (a host-AST rewrite as well as a graph one).
+    The nested graphs' arguments follow the values the rewrites replace
+    (``_remap_node_args``)."""
     from .canonicalize_reductions import canonicalize_reductions
     from .elide_split_join import elide_split_join_roundtrips
     from .fold_noop_stores import fold_noop_stores
@@ -64,14 +93,16 @@ def canonicalize_traced_graphs_pass(
     from .mxfp8_mma import expose_mxfp8
     from .scaled_contraction import expose_scaled_contractions
 
-    canonicalize_reductions(device_ir)
-    fold_one_hot_reductions(device_ir)
+    # Each value a rewrite replaced, with what replaced it.
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
+    replaced.update(canonicalize_reductions(device_ir))
+    replaced.update(fold_one_hot_reductions(device_ir))
     scaled_contractions = expose_scaled_contractions(device_ir)
     for graph_info in device_ir.graphs:
-        elide_split_join_roundtrips(graph_info.graph)
+        replaced.update(elide_split_join_roundtrips(graph_info.graph))
         fold_noop_stores(graph_info.graph)
         fuse_mm_accumulation(graph_info)
-        fuse_u32_multiply(graph_info.graph)
+        replaced.update(fuse_u32_multiply(graph_info.graph))
         fuse_native_s2f6(
             graph_info.graph,
             CompileEnvironment.current().config_spec.target_device_capability,
@@ -86,7 +117,9 @@ def canonicalize_traced_graphs_pass(
         from .factor_affine_reductions import factor_affine_reductions
 
         for graph_info in device_ir.graphs:
-            factor_affine_reductions(graph_info.graph, fast_math=True)
+            replaced.update(factor_affine_reductions(graph_info.graph, fast_math=True))
+    if replaced:
+        _remap_node_args(device_ir, replaced)
     promotions = (
         collect_cute_half_atomic_output_promotions(device_ir.graphs)
         if CompileEnvironment.current().settings.cute_promote_half_atomic_outputs

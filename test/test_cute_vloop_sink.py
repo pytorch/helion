@@ -861,21 +861,26 @@ def test_a_lane_invariant_scalar_redefined_inside_the_segment_stays_per_lane(
     assert "v_3 = 0" in code
 
 
-def test_a_load_after_a_bound_atomic_rejects_the_config(cpu_only: None) -> None:
+def test_a_load_after_a_bound_atomic_waits_at_a_barrier(cpu_only: None) -> None:
     """``old = hl.atomic_add(count, [tile_n], 1); first = count[tile.id * B]``:
-    threads 1-3 read the element thread 0's atomic bumps, a race no barrier
-    can order in the body the reduction split rewrites, so the config is
-    refused."""
+    threads 1-3 read the element thread 0's atomic bumps, so a barrier
+    separates the atomic from the load.  The reduction's placeholder sits in
+    the row loop, whose own lane loop (``lane_0``) the reduction split
+    rewrites: the barrier in the tile's lane loop stays where it is placed
+    (the config was refused while any placeholder of the nest blocked every
+    barrier)."""
     x = torch.empty(1024, 1024, dtype=torch.bfloat16)
     count = torch.empty(1024, dtype=torch.float32)
-    with pytest.raises(
-        helion.exc.BackendUnsupported, match="a body a later pass rewrites"
-    ):
-        _cpu_code(
-            col_reduce_sum_atomic_then_load_static,
-            (x, count),
-            **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
-        )
+    code = _cpu_code(
+        col_reduce_sum_atomic_then_load_static,
+        (x, count),
+        **_sink_config(block_sizes=[1024, 16], num_threads=[1, 4], vec=[1, 4]),
+    )
+    kernel = code[code.index("@cute.kernel") :]
+    atomic = kernel.index("cute.arch.atomic_add(")
+    barrier = kernel.index("cute.arch.sync_threads()", atomic)
+    load = kernel.index("count.layout.stride[0])).load()", atomic)
+    assert atomic < barrier < load
 
 
 def test_a_gathered_value_is_not_recomputed_after_the_atomic(cpu_only: None) -> None:

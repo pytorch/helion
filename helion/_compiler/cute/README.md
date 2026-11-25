@@ -1929,7 +1929,7 @@ everything the passes read besides the body, built once per render
 (`build_pass_context`).  `DEVICE_BODY_PROLOGUE` issues each atomic on the
 leader thread of the launch axes claimed after it, lowers the collective
 matmuls and decides the launch shape; `freeze_pass_context` seals it;
-`DEVICE_BODY_PASSES` (from `finalize_shared_reduce_groups` to `jam_grid_lanes`)
+`DEVICE_BODY_PASSES` (from `insert_deferred_barriers` to `jam_grid_lanes`)
 rewrite the body; `KERNEL_DEF_PASSES` run
 after `ast_rename` over the `FunctionDef`; `test/test_cute_pass_pipeline.py`
 pins the three tables' order.  Every entry is a

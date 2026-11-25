@@ -148,7 +148,7 @@ def test_constant_multiplier_exact_words(multiplier: int) -> None:
     torch.testing.assert_close(
         graph_module(multiplier, values), expected, rtol=0, atol=0
     )
-    assert fuse_u32_multiply(graph_module.graph) == 2
+    assert len(fuse_u32_multiply(graph_module.graph)) == 2
     actual = _NativeMultiplyInterpreter(graph_module).run(multiplier, values)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -157,7 +157,7 @@ def test_tensor_operands_broadcast_and_wrap_high_bits() -> None:
     values = _values()
     a, b = values[:31, None], values[None, :29]
     graph_module = _trace(_mulhi_lo_u32, a, b)
-    assert fuse_u32_multiply(graph_module.graph) == 2
+    assert len(fuse_u32_multiply(graph_module.graph)) == 2
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, _exact_product(a, b), rtol=0, atol=0)
 
@@ -185,7 +185,7 @@ def test_explicitly_masked_carries_still_fuse() -> None:
     graph_module.recompile()
     expected = _exact_product(a, b)
     torch.testing.assert_close(graph_module(a, b), expected, rtol=0, atol=0)
-    assert fuse_u32_multiply(graph_module.graph) == 2
+    assert len(fuse_u32_multiply(graph_module.graph)) == 2
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -236,7 +236,7 @@ def test_commuted_operations_and_alternate_shift_targets() -> None:
             node.target = torch.ops.aten.bitwise_left_shift.Tensor_Scalar
     graph_module.recompile()
     expected = graph_module(a, b)
-    assert fuse_u32_multiply(graph_module.graph) == 2
+    assert len(fuse_u32_multiply(graph_module.graph)) == 2
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -249,7 +249,7 @@ def test_single_live_word(word: int) -> None:
     a, b = _values(), _values().flip(0)
     graph_module = _trace(select_word, a, b)
     graph_module.graph.eliminate_dead_code()
-    assert fuse_u32_multiply(graph_module.graph) == 1
+    assert len(fuse_u32_multiply(graph_module.graph)) == 1
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, _exact_product(a, b)[word], rtol=0, atol=0)
 
@@ -260,10 +260,10 @@ def test_full_philox_rounds_preserve_every_output_bit(seed: int) -> None:
     offsets = _values()
     graph_module = _trace(_philox_uint32x4, seed_tensor, offsets)
     expected = graph_module(seed_tensor, offsets)
-    assert fuse_u32_multiply(graph_module.graph) == 40
+    assert len(fuse_u32_multiply(graph_module.graph)) == 40
     actual = _NativeMultiplyInterpreter(graph_module).run(seed_tensor, offsets)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-    assert fuse_u32_multiply(graph_module.graph) == 0
+    assert len(fuse_u32_multiply(graph_module.graph)) == 0
 
 
 def test_philox_known_zero_counter_vector() -> None:
@@ -292,7 +292,7 @@ def test_live_intermediate_carry_is_preserved() -> None:
     output.args = ((*cast("tuple[torch.fx.Node, ...]", output.args[0]), carry),)
     graph_module.recompile()
     expected = graph_module(a, b)
-    assert fuse_u32_multiply(graph_module.graph) == 2
+    assert len(fuse_u32_multiply(graph_module.graph)) == 2
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -308,7 +308,7 @@ def test_incorrect_high_product_does_not_block_valid_low_word() -> None:
     products[-1].args = (products[-1].args[0], products[0].args[1])
     graph_module.recompile()
     expected = graph_module(a, b)
-    assert fuse_u32_multiply(graph_module.graph) == 1
+    assert len(fuse_u32_multiply(graph_module.graph)) == 1
     actual = _NativeMultiplyInterpreter(graph_module).run(a, b)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -358,5 +358,5 @@ def test_unproved_arithmetic_is_not_rewritten(mutation: str) -> None:
         )
         target.kwargs = {"alpha": 2}
     before = str(graph_module.graph)
-    assert fuse_u32_multiply(graph_module.graph) == 0
+    assert len(fuse_u32_multiply(graph_module.graph)) == 0
     assert str(graph_module.graph) == before
