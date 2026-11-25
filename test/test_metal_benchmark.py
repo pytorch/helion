@@ -119,7 +119,7 @@ class TestManifest(unittest.TestCase):
             "mamba2_chunk_state": [0, 1, 2, 3, 4, 5],
             "mamba2_chunk_scan": [0, 1, 2, 3, 4, 5],
         }
-        got = {k.name: [c.index for c in k.cases] for k in manifest.KERNELS}
+        got = {k.name: [c.index for c in k.cases] for k in manifest.NIGHTLY_KERNELS}
         self.assertEqual(got, expected)
         for k in manifest.KERNELS:
             self.assertEqual(len(k.rows), k.available, k.name)
@@ -127,6 +127,19 @@ class TestManifest(unittest.TestCase):
         self.assertEqual(
             manifest.kernel("gemm").cases[2].params, {"M": 2048, "N": 4096, "K": 2048}
         )
+
+    def test_llm_rows_take_every_row(self) -> None:
+        for k in manifest.LLM_KERNELS:
+            self.assertEqual(len(k.cases), k.available, k.name)
+        rows = {c.params["M"] for c in manifest.kernel("qmm_affine4").cases}
+        self.assertEqual(rows, {1, 8, 16, 64, 512})
+        for name, block in (
+            ("qmm_affine4", 64),
+            ("qmv_affine4", 64),
+            ("q6k_matmul", 256),
+        ):
+            for c in manifest.kernel(name).cases:
+                self.assertEqual(c.params["K"] % block, 0, (name, c.params))
 
     def test_guard_set_and_sentinel_exist(self) -> None:
         for name, index in (*manifest.GUARD_SET, manifest.SENTINEL):
@@ -207,6 +220,43 @@ class TestInputs(unittest.TestCase):
         self.assertTrue(
             torch.equal(unpacked.float(), (nibbles.reshape(64, 128).T - 8).float())
         )
+
+    def test_quantized_weights_decode_to_their_codes(self) -> None:
+        from benchmarks.metal.ops import q6k_matmul
+        from benchmarks.metal.ops import qmm_affine4
+
+        case = Case("qmm_affine4", 0, "", "float16", {"M": 2, "N": 3, "K": 128})
+        host = qmm_affine4.inputs(case, generator(case))
+        words = host["w"].to(torch.int64) & 0xFFFFFFFF
+        codes = (words[..., None] >> (4 * torch.arange(8))) & 0xF
+        expected = codes.reshape(3, 128).double() * host[
+            "scales"
+        ].double().repeat_interleave(64, 1) + host["biases"].double().repeat_interleave(
+            64, 1
+        )
+        got = qmm_affine4.dequantize(
+            host["w"], host["scales"].double(), host["biases"].double(), torch.float64
+        )
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+        # Helion reads the uint32 words as int16 halves, code i at bits 4 (i % 4).
+        halves = host["w"].view(torch.int16).to(torch.int64) & 0xFFFF
+        codes16 = (halves[..., None] >> (4 * torch.arange(4))) & 0xF
+        self.assertTrue(torch.equal(codes16.reshape(3, 128), codes.reshape(3, 128)))
+
+        case = Case("q6k_matmul", 0, "", "float16", {"M": 1, "N": 2, "K": 512})
+        weight = q6k_matmul.inputs(case, generator(case))["weight"]
+        got = q6k_matmul.dequantize(weight, torch.float64)
+        raw = weight.reshape(2, 2, 210)
+        for n in range(2):
+            for k in (0, 31, 32, 100, 127, 128, 200, 255, 256, 511):
+                blk, p = raw[n, k // 256], k % 256
+                h, g, lane = p // 128, (p % 128) // 32, p % 32
+                ql = int(blk[64 * h + 32 * (g % 2) + lane])
+                qh = int(blk[128 + 32 * h + lane])
+                scale = int(blk[192 + 8 * h + 2 * g + lane // 16].view(torch.int8))
+                d = float(blk[208:210].view(torch.float16))
+                code = ((ql >> (4 * (g // 2))) & 0xF) | (((qh >> (2 * g)) & 3) << 4)
+                self.assertEqual(float(got[n, k]), d * scale * (code - 32), (n, k))
 
 
 class TestReference(unittest.TestCase):
@@ -751,6 +801,18 @@ _TINY_ROWS = {
     "mamba2_chunk_scan": [
         {"B": 1, "H": 2, "G": 1, "L": 128, "chunk": 64, "P": 16, "N": 16}
     ],
+    "qmm_affine4": [{"M": 2, "N": 64, "K": 128}],
+    "qmv_affine4": [{"M": 1, "N": 64, "K": 128}],
+    # Two super-blocks per row; one row runs llama.cpp's mat-vec kernel.
+    "q6k_matmul": [{"M": 2, "N": 32, "K": 512}, {"M": 1, "N": 32, "K": 512}],
+    "rms_norm_add_rms_norm": [{"M": 4, "H": 64}],
+    "qk_norm_rope": [{"R": 4, "H": 2, "D": 32, "start": 5}],
+    "decode_attention": [
+        {"HQ": 4, "HKV": 2, "T": 1, "L": 64, "D": 32},
+        {"HQ": 4, "HKV": 2, "T": 2, "L": 64, "D": 32},
+        # 3 key chunks of 257, 257 and 256 keys, merged by the combine kernel.
+        {"HQ": 4, "HKV": 2, "T": 2, "L": 770, "D": 32},
+    ],
 }
 
 
@@ -914,6 +976,32 @@ class TestHarness(unittest.TestCase):
                     self.assertEqual(
                         record["status"], "ok", f"{name} {case.params} {provider}"
                     )
+
+    def test_affine_kernels_decode_codes_that_straddle_words(self) -> None:
+        """3- and 6-bit codes straddle int16 words, which 4-bit cells never do."""
+        from benchmarks.metal.ops import _llm_kernels
+
+        gen = torch.Generator().manual_seed(0)
+        m, n, k, group = 2, 32, 128, 64
+        x = torch.randn(m, k, generator=gen).to(torch.float16)
+        scales = (torch.rand(n, k // group, generator=gen) * 0.01 + 0.005).half()
+        biases = (torch.randn(n, k // group, generator=gen) * 0.01).half()
+        for bits in (3, 6):
+            q = torch.randint(0, 1 << bits, (n, k), generator=gen)
+            words = torch.zeros(n, k * bits // 16, dtype=torch.int64)
+            for r in range(n):
+                value = sum(int(c) << (bits * i) for i, c in enumerate(q[r].tolist()))
+                for j in range(words.shape[1]):
+                    words[r, j] = (value >> (16 * j)) & 0xFFFF
+            w = torch.where(words >= 1 << 15, words - (1 << 16), words).to(torch.int16)
+            weight = q.double() * scales.double().repeat_interleave(group, 1)
+            weight = weight + biases.double().repeat_interleave(group, 1)
+            expected = x.double() @ weight.T
+            for kernel in (_llm_kernels.affine_qmm, _llm_kernels.affine_qmv):
+                with patch.object(kernel.settings, "autotune_effort", "none"):
+                    args = (t.to("mps") for t in (x, w, scales, biases))
+                    got = kernel(*args).cpu().double()
+                torch.testing.assert_close(got, expected, rtol=1e-2, atol=2e-2)
 
     def test_helion_runs_metal_code_and_is_timed(self) -> None:
         from benchmarks.metal.ops import softmax

@@ -1,9 +1,11 @@
-"""Helion Metal benchmark: the dashboard's nightly kernels on Apple GPUs.
+"""Helion Metal benchmark: the dashboard's nightly kernels and operators of
+LLM inference on Apple GPUs.
 
 Compares Helion's Metal backend with torch eager, torch.compile and MLX on
-the inputs the GPU nightly uses, and records where Helion is wrong and where
-it is slower.  The suite is frozen in benchmarks/metal/manifest.py; each
-kernel's inputs, reference and implementations are in benchmarks/metal/ops/.
+the inputs the GPU nightly uses (Llama 3 8B's sizes for the LLM operators),
+and records where Helion is wrong and where it is slower.  The suite is
+frozen in benchmarks/metal/manifest.py; each kernel's inputs, reference and
+implementations are in benchmarks/metal/ops/.
 
 A snapshot (--output OUT) runs in a supervised child process that
 checkpoints OUT/results.json after every step.  A child that dies, or whose
