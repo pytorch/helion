@@ -4389,9 +4389,17 @@ class LoopOrderSpec(_BlockIdItem):
         length = len(self.block_ids)
         if len(value) != length:
             raise InvalidConfig(f"{name} must be length {length}, got {len(value)}")
-        if {*value} != {*range(length)}:
+        # Indices only (an int, a bool, a numpy integer): an entry of another
+        # type is not hashable (a list), or equals an index without being
+        # one (1.0).
+        try:
+            indices = [operator.index(index) for index in value]
+        except TypeError:
+            indices = []
+        if {*indices} != {*range(length)}:
             raise InvalidConfig(f"{name} must be permutation, got {value!r}")
-        return value
+        # The plain ints, which code generation indexes and compares with.
+        return indices
 
     def _fill_missing(self) -> list[int]:
         """Provide a value when not provided by the user."""
