@@ -1,4 +1,4 @@
-"""The four providers, each bound to one cell's inputs.
+"""The providers, each bound to one cell's inputs.
 
 Every provider runs exactly the operator module's math on the same host
 inputs.  None falls back to another implementation: a failure is recorded as
@@ -103,11 +103,18 @@ def bind(
     provider: str, op: ModuleType, host: dict[str, torch.Tensor], device: dict
 ) -> Bound:
     """Bind ``provider`` to a cell.  ``device`` caches converted inputs."""
-    if provider == "mlx":
+    if runtime_of(provider) == "mlx":
         if "mlx" not in device:
             device["mlx"] = {name: to_mlx(t) for name, t in host.items()}
         args = tuple(device["mlx"].values())
         fn = op.mlx if op.MODE == "fwd" else mlx_grads(op, tuple(device["mlx"]))
+        if provider == "mlx_compile":
+            import mlx.core as mx
+
+            # MLX's graph compiler fuses the formulation's elementwise ops, as
+            # torch.compile fuses eager's.  It compiles on the first call,
+            # which the harness makes before timing.
+            fn = mx.compile(fn)
         return _mlx_bound(lambda: fn(*args))
     if "mps" not in device:
         device["mps"] = {name: t.to("mps") for name, t in host.items()}
@@ -139,9 +146,10 @@ def bind(
 def mlx_grads(op: ModuleType, names: tuple[str, ...]) -> Callable[..., object]:
     """MLX's backward for a backward operator: ``mx.vjp`` of the forward.
 
-    MLX keeps no graph between calls, so each call traces the forward again
-    and evaluates whatever of it the vjp needs; that is the cost an MLX user
-    pays for gradients.
+    Uncompiled (``mlx``), MLX keeps no graph between calls, so each call
+    traces the forward again and evaluates whatever of it the vjp needs; that
+    is the cost an MLX user pays for gradients.  Under ``mlx_compile`` the vjp
+    is traced once, at the first call.
     """
     import mlx.core as mx
 
@@ -195,4 +203,4 @@ def floor_call(runtime: str) -> tuple[Callable[[], object], Callable[[object], N
 
 
 def runtime_of(provider: str) -> str:
-    return "mlx" if provider == "mlx" else "torch"
+    return "mlx" if provider in ("mlx", "mlx_compile") else "torch"
