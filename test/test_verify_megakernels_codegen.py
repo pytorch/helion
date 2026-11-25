@@ -7,9 +7,10 @@ builds (every image of the decoder-layer megakernel at TP4 and TP8, and the LM
 head), and every Inkling-2-Small kernel build its vLLM driver makes (over a
 synthetic model). The GPT-OSS decode and verify layers' pinned ring configs are
 checked against ``ring_config_fields`` of the bound kernels, the Qwen3.5 TP4
-kernels' pinned pointer slots and enabled DSMEM transports against theirs, and
-the GLM-5.3 TP4 verify and MTP draft kernels' pinned configs at every served
-window. Their checks run on GPUs in ``test_pretuned_kernels``."""
+kernels' pinned pointer slots and enabled DSMEM transports against theirs, the
+GLM-5.3 TP4 verify and MTP draft kernels' pinned configs at every served window,
+and the GLM-5.3 Flash TP4 kernels' ring tensors (their configs derived at bind
+time). Their checks run on GPUs in ``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from types import ModuleType
 
     import helion
 
@@ -756,3 +758,196 @@ def test_glm5_3_pinned_config(name: str, tokens: int) -> None:
     flags = config.get("cross_loop_dsmem", [False] * len(candidates))
     dsmem = _GLM5_3_KERNELS[name][1]
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
+
+
+# The GLM-5.3 Flash TP4 kernels (``glm5_3_flash_tp4/``) bound at their served
+# windows (the target's verify window, the MTP draft's decode step and, for the
+# eh, its extend), with final and raw mHC combs where the kernel folds the layer
+# boundary. Their configs follow from the bound kernel (``mk_config``:
+# ``ring_config_fields`` of ``RING_LOADS``): each ring tensor must still be a
+# load the kernel binds, or its stream would fall to pointer accesses unnoticed.
+_GLM5_3_FLASH_KERNELS = {
+    "kda_tp4": ("glmf_kda_tp4", ((6, False), (6, True))),
+    "moe_tp4": ("glmf_moe_tp4", ((6, False), (6, True))),
+    "dense_tp4": ("glmf_dense_tp4", ((6, False), (6, True))),
+    "mla_frontidx_tp4": ("glmf_mla_frontidx_tp4", ((6, False),)),
+    "mla_out_tp4": ("glmf_mla_out_tp4", ((6, False), (6, True))),
+    "mla_front_tp4": ("glmf_mla_front_tp4", ((1, False),)),
+    "mtp_eh_tp4": ("glmf_mtp_eh_tp4", ((1, False), (6, False))),
+    "mtp_attn_out_tp4": ("glmf_mtp_attn_out_tp4", ((1, False),)),
+    "mtp_moe_tp4": ("glmf_mtp_moe_tp4", ((1, False),)),
+    "mtp_lm_head_tp4": ("glmf_mtp_lm_head_tp4", ((1, False),)),
+}
+
+
+def _glm5_3_flash_args(
+    module: ModuleType, group_name: str, tokens: int, raw: bool
+) -> tuple[object, ...]:
+    """The module's ``kernel_args`` for a ``tokens``-row window over
+    uninitialized operands: binding needs only shapes, strides and dtypes."""
+    from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
+    from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
+
+    bf16, e4m3, u8 = torch.bfloat16, torch.float8_e4m3fn, torch.uint8
+    i32, i64, H, T = torch.int32, torch.int64, _setup.HIDDEN, tokens
+
+    def empty(*size: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.empty(*size, dtype=dtype)
+
+    def partial() -> torch.Tensor:
+        shape, dtype = module.symmetric_partial_spec(T)
+        return symmetric_buffer(shape, dtype, group_name, _CPU)
+
+    mhc = (
+        empty(T, 4, H, dtype=bf16),
+        empty(T, 4),
+        empty(T, 4, 4),
+        empty(32, 4, H, dtype=bf16),
+        empty(3),
+        empty(24),
+        empty(H, dtype=bf16),
+    )
+    out = (empty(T, H, dtype=bf16), empty(T, 4, H, dtype=bf16), empty(T, 4))
+    out = (*out, empty(T, 4, 4))
+    name = module.__name__.rsplit(".", 1)[1]
+    if name == "kda_tp4":
+        pw = module.prepared_weights(
+            empty(6416, H, dtype=bf16),
+            empty(2, 2048, 128, dtype=bf16),
+            empty(6144, 4),
+            empty(128, dtype=bf16),
+            empty(H, 2048, dtype=bf16),
+        )
+        state = (empty(8, 3, 6144, dtype=bf16), empty(8, 16, 128, 128))
+        return module.kernel_args(
+            empty(T, H, dtype=bf16), pw, empty(16), empty(2048), *state,
+            empty(1, dtype=i32), empty(3, T, 16, 128, 128),
+            empty(3, T, 3, 6144, dtype=bf16), empty(1, dtype=i32), partial(), mhc, out,
+            group_name, raw, raw,
+        )  # fmt: skip
+    if name == "moe_tp4":
+        E = _setup.MOE_SHAPE.num_experts
+        pw = {
+            "router": empty(E, 16, 256, dtype=bf16),
+            "bias": empty(E),
+            "w13": empty(E, 1024, 2048, dtype=u8),
+            "w13s": empty(E, 64, 16, 256, dtype=e4m3),
+            "w2": empty(E, H, 256, dtype=u8),
+            "w2s": empty(E, 32, 16, 256, dtype=e4m3),
+            "alpha1": empty(E),
+            "alpha2": empty(E),
+            "clamp1": empty(E),
+            "sw13": empty(1024, 2048, dtype=u8),
+            "sw13s": empty(64, 16, 256, dtype=e4m3),
+            "sw2": empty(H, 256, dtype=u8),
+            "sw2s": empty(32, 16, 256, dtype=e4m3),
+            "scales": empty(6),
+        }
+        x = empty(T, H, dtype=bf16)
+        return module.kernel_args(x, pw, partial(), mhc, out, group_name, raw, raw)
+    if name == "dense_tp4":
+        pw = {
+            "w13": empty(6144, 8, 256, dtype=u8),
+            "w13s": empty(48 * 8, 16, 256, dtype=e4m3),
+            "w2": empty(H, 6, 256, dtype=u8),
+            "w2s": empty(32, 6, 16, 256, dtype=e4m3),
+            "scales": empty(4),
+        }
+        x = empty(T, H, dtype=bf16)
+        return module.kernel_args(x, pw, partial(), mhc, out, group_name, raw, raw)
+    cache = empty(16384, 512, dtype=e4m3)
+    if name in ("mla_front_tp4", "mla_frontidx_tp4"):
+        pw = {
+            "q_a_norm": empty(1536, dtype=bf16),
+            "kv_a_norm": empty(512, dtype=bf16),
+            "w_uk": empty(16, 512, 256, dtype=bf16),
+        }
+        x, loc = empty(T, H, dtype=bf16), empty(T, dtype=i64)
+        if name == "mla_front_tp4":
+            pw["w_a"] = empty(2048, 8, 512, dtype=bf16)
+            pw["w_qb"] = empty(4096, 4, 384, dtype=bf16)
+            return module.kernel_args(x, pw, loc, cache)
+        pw["w_ak"] = empty(2432, 8, 512, dtype=bf16)
+        pw["w_q"] = empty(8192, 2, 768, dtype=bf16)
+        pw.update(k_norm_w=empty(128), k_norm_b=empty(128), ape=empty(4, 128))
+        pw["hmat"] = empty(128, 128, dtype=bf16)
+        # A served CUDA graph's padded page table.
+        state = {
+            "cache": empty(1600, 132 * 64, dtype=u8),
+            "page_table": empty(module.WIDE_PAGES, dtype=i32),
+            "tail_k": empty(4, 10, 128, dtype=bf16),
+            "tail_s": empty(4, 10, 128, dtype=bf16),
+            "req": empty(1, dtype=i64),
+            "write_start": empty(1, dtype=i32),
+            "tail_start": empty(1, dtype=i32),
+            "write_loc": empty(1, 2, dtype=i64),
+            "pool_lens": empty(T, dtype=i32),
+        }
+        return module.kernel_args(x, pw, loc, cache, state)
+    if name in ("mla_out_tp4", "mtp_attn_out_tp4"):
+        attention = (
+            empty(T, 16, 512, dtype=e4m3),
+            cache,
+            empty(T, 2051, dtype=i32),
+            empty(16, 256, 512, dtype=bf16),
+            empty(H, H, dtype=bf16),
+            partial(),
+        )
+        if name == "mla_out_tp4":
+            return module.kernel_args(*attention, mhc, out, group_name, raw, raw)
+        residual, norm = empty(T, H, dtype=bf16), empty(H, dtype=bf16)
+        rows = (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16))
+        return module.kernel_args(*attention, residual, norm, rows, group_name)
+    if name == "mtp_eh_tp4":
+        sym = module.symmetric_buffers(T, H // 4, group_name, _CPU)[0]
+        return module.kernel_args(
+            empty(T, dtype=i64), empty(154880 // 4, H, dtype=bf16),
+            empty(T, H, dtype=bf16), empty(H, dtype=bf16), empty(H, dtype=bf16),
+            empty(H // 4, 2 * H, dtype=bf16), empty(H, dtype=bf16), sym,
+            (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16)), group_name, 0,
+        )  # fmt: skip
+    if name == "mtp_moe_tp4":
+        w = {
+            "router": empty(288, H, dtype=bf16),
+            "bias": empty(288),
+            "w13": empty(288, 64, 1024, 64, dtype=bf16),
+            "w2": empty(288, 8, H, 64, dtype=bf16),
+            "sw13": empty(1024, H, dtype=bf16),
+            "sw2": empty(H, 512, dtype=bf16),
+        }
+        x, residual, norm = empty(T, H, dtype=bf16), empty(T, H, dtype=bf16), empty(H)
+        rows = empty(T, H, dtype=bf16)
+        return module.kernel_args(
+            x, w, residual, norm.bfloat16(), partial(), rows, group_name
+        )
+    ws = module.make_workspaces(T, group_name, 4, device=_CPU)
+    weight = empty(154880 // 4, H, dtype=bf16)
+    return module.kernel_args(
+        empty(T, H, dtype=bf16), weight, ws, empty(T, 154880), group_name, 0, 4
+    )
+
+
+@_needs_gluon
+@pytest.mark.parametrize(
+    ("name", "tokens", "raw"),
+    [
+        (name, tokens, raw)
+        for name, (_, cases) in _GLM5_3_FLASH_KERNELS.items()
+        for tokens, raw in cases
+    ],
+)
+def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
+    module = importlib.import_module(
+        f"pretuned_kernels.megakernels.glm5_3_flash_tp4.{name}"
+    )
+    kernel = getattr(module, _GLM5_3_FLASH_KERNELS[name][0])
+    with _modelled_ranks(4) as group:
+        bound = kernel.bind(_glm5_3_flash_args(module, group.group_name, tokens, raw))
+        config = module.mk_config(bound)
+    ring = {
+        fact.tensor_name
+        for fact in bound.config_spec.memory_op_facts
+        if fact.kind == "load"
+        and config["indexing"][fact.indexing_index] == "tensor_descriptor"
+    }
+    assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)

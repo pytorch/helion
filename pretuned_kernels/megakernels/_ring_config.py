@@ -17,7 +17,7 @@ def ring_config_fields(
     bound: BoundKernel,
     loads: Collection[str],
     stores: Collection[str] = (),
-    warp_specialize: Literal["roots", "k_loops"] = "roots",
+    warp_specialize: Literal["roots", "root_loops", "k_loops"] = "roots",
 ) -> dict[str, list[object]]:
     """``indexing`` and ``range_warp_specializes`` for ``bound``.
 
@@ -30,6 +30,9 @@ def ring_config_fields(
     * ``"roots"``: the roots whose dots read a descriptor-loaded operand
       (their persistent task loops split into load, MMA and epilogue
       partitions);
+    * ``"root_loops"``: those roots and every loop nested in them, and no
+      other loop (one MMA issuer: a root loop alone leaves its K loop's MMAs
+      to the body, a second ring channel that the shared memory cannot hold);
     * ``"k_loops"``: the loop nested first in each three-dimensional root
       (GPT-OSS: an MMA partition for each projection / expert K loop, so a
       task's epilogue overlaps the next task's MMAs, and for the verify
@@ -46,13 +49,18 @@ def ring_config_fields(
     grid = spec.kernel_grid_fact
     assert grid is not None
     groups = [tuple(group.block_ids) for group in spec.range_warp_specialize]
-    if warp_specialize == "roots":
+    if warp_specialize != "k_loops":
         roots = {
             grid.group_for_graph(fact.graph_id)
             for fact in facts
             if fact.matmul_operand is not None and fact.tensor_name in loads
         }
         chosen = [group in roots for group in groups]
+        if warp_specialize == "root_loops":
+            # (the loops in source order: a root's nested loops follow it)
+            for i, group in enumerate(groups):
+                if group not in grid.grid_groups:
+                    chosen[i] = chosen[i - 1]
     else:
         # (the loops in source order: a root's nested loops follow it)
         roots = set(grid.grid_groups)

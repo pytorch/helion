@@ -46,6 +46,12 @@ from pretuned_kernels.megakernels.kda_decode.kda_decode import LOWER_BOUND
 from pretuned_kernels.megakernels.kda_decode.kda_decode import SCALE
 from pretuned_kernels.megakernels.kda_mtp import _cold as cold
 from pretuned_kernels.megakernels.kda_mtp import _reference as ref
+from pretuned_kernels.megakernels.kda_mtp._common import conv_tap
+from pretuned_kernels.megakernels.kda_mtp._common import conv_weights
+from pretuned_kernels.megakernels.kda_mtp._common import conv_window
+from pretuned_kernels.megakernels.kda_mtp._common import delta_step
+from pretuned_kernels.megakernels.kda_mtp._common import silu_conv
+from pretuned_kernels.megakernels.kda_mtp._common import token_operands
 import torch
 
 import helion
@@ -68,46 +74,6 @@ def _psum(pq: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
     tt = hl.arange(8)[:, None]
     p = hl.load(pq, [hl.arange(4)[:, None, None], tt[None, :, :], col[None, None, :]])
     return torch.sum(p, dim=0).to(torch.bfloat16).to(torch.float32)
-
-
-def _window(
-    conv_state: torch.Tensor,
-    sl: torch.Tensor,
-    ok: torch.Tensor,
-    col: torch.Tensor,
-    j: int,
-) -> torch.Tensor:
-    """The committed conv window's row 3 + t - j at channels ``col`` [8, C],
-    the conv input of token t - j < 0 (rows t >= j are unused)."""
-    tt = hl.arange(8)[:, None]
-    zt = tt * 0
-    w = hl.load(
-        conv_state,
-        [sl + zt, torch.clamp(tt + 3 - j, max=2), col[None, :]],
-        extra_mask=(tt < j) & ((zt + ok) != 0),
-    )
-    return w.to(torch.float32)
-
-
-def _tap(
-    stg: torch.Tensor,
-    task: torch.Tensor,
-    kind: int,
-    lcol: torch.Tensor,
-    w: torch.Tensor,
-    j: int,
-) -> torch.Tensor:
-    """Conv input at token t - j [8, C]: row t - j of the projection output this
-    task stored in its ``stg`` slot ``kind`` (columns ``lcol``), or the
-    committed window ``w`` where t < j."""
-    tt = hl.arange(8)[:, None]
-    zt = tt * 0
-    p = hl.load(
-        stg,
-        [task + zt, zt + kind, torch.clamp(tt - j, min=0), lcol[None, :]],
-        extra_mask=tt >= j,
-    )
-    return torch.where(tt >= j, p, w)
 
 
 def _win3(
@@ -134,71 +100,6 @@ def _win3(
     hl.store(
         iconv, [scr + zt, tt, zt + 2, col[None, :]], x0.to(torch.bfloat16), extra_mask=m
     )
-
-
-def _cw(
-    conv_w: torch.Tensor, kind: int, ch: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """The conv weights of channels ``ch`` broadcast over the 8 tokens [8, C]
-    (the taps' shape: a [C] vector broadcast at the multiply costs a layout
-    conversion through shared memory)."""
-    z = hl.arange(8)[:, None] * 0
-    return (
-        hl.load(conv_w, [z + kind, z, ch[None, :]]),
-        hl.load(conv_w, [z + kind, z + 1, ch[None, :]]),
-        hl.load(conv_w, [z + kind, z + 2, ch[None, :]]),
-        hl.load(conv_w, [z + kind, z + 3, ch[None, :]]),
-    )
-
-
-def _convy(
-    x0: torch.Tensor,
-    x1: torch.Tensor,
-    x2: torch.Tensor,
-    x3: torch.Tensor,
-    w0: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
-    w3: torch.Tensor,
-) -> torch.Tensor:
-    """SiLU(causal conv) [8, C]: y[t] = sum_k w[k] row[t + k]."""
-    y = x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3
-    return y * torch.sigmoid(y)
-
-
-def _token(
-    stg: torch.Tensor,
-    sdec: torch.Tensor,
-    sbeta: torch.Tensor,
-    task: torch.Tensor,
-    d: torch.Tensor,
-    t: int,
-) -> tuple[torch.Tensor, ...]:
-    """Token ``t``'s recurrence operands: q, k, decay [1, 128], v [16, 1], beta."""
-    zd = d[None, :] * 0
-    j = hl.arange(16)[:, None]
-    zj = j * 0
-    q = hl.load(stg, [task + zd, zd, zd + t, d[None, :]])
-    k = hl.load(stg, [task + zd, zd + 1, zd + t, d[None, :]])
-    e = hl.load(sdec, [task + zd, zd + t, d[None, :]])
-    v = hl.load(stg, [task + zj, zj + 2, zj + t, j])
-    b = hl.load(sbeta, [task, t])
-    return q, k, e, v, b
-
-
-def _step(
-    st: torch.Tensor,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    e: torch.Tensor,
-    v: torch.Tensor,
-    b: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """One delta-rule step of state rows ``st`` [16, 128] -> (state, o [16, 1])."""
-    st = st * e
-    r = v - torch.sum(st * k, dim=1, keepdim=True)
-    st = st + (b * r) * k
-    return st, torch.sum(st * q, dim=1, keepdim=True)
 
 
 @helion.kernel(
@@ -330,9 +231,9 @@ def kda_mtp(
         fb = hl.load(f_b, [h * 128 + d[:, None], d[None, :]])  # [d, j]
         dtb = hl.load(dt_bias, [h * 128 + zt + d[None, :]])
         al = hl.load(a_log, [h])
-        wq0, wq1, wq2, wq3 = _cw(conv_w, 0, h * 128 + d)
-        wk0, wk1, wk2, wk3 = _cw(conv_w, 1, h * 128 + d)
-        wv0, wv1, wv2, wv3 = _cw(conv_w, 2, h * 128 + vr)
+        wq0, wq1, wq2, wq3 = conv_weights(conv_w, 0, h * 128 + d)
+        wk0, wk1, wk2, wk3 = conv_weights(conv_w, 1, h * 128 + d)
+        wv0, wv1, wv2, wv3 = conv_weights(conv_w, 2, h * 128 + vr)
         st = hl.load(
             rec_state,
             [sl + z2, h + z2, vr[:, None], d[None, :]],
@@ -362,36 +263,36 @@ def kda_mtp(
         # (4 partials each, not 4 per tap); the shifted taps read them back
         # from this task's stg slots, which the normalized q, k, v overwrite
         # below
-        hq1 = _window(conv_state, sl, ok, cq, 1)
-        hq2 = _window(conv_state, sl, ok, cq, 2)
-        hq3 = _window(conv_state, sl, ok, cq, 3)
-        hk1 = _window(conv_state, sl, ok, 1536 + cq, 1)
-        hk2 = _window(conv_state, sl, ok, 1536 + cq, 2)
-        hk3 = _window(conv_state, sl, ok, 1536 + cq, 3)
-        hv1 = _window(conv_state, sl, ok, cv, 1)
-        hv2 = _window(conv_state, sl, ok, cv, 2)
-        hv3 = _window(conv_state, sl, ok, cv, 3)
+        hq1 = conv_window(conv_state, sl, ok, cq, 1)
+        hq2 = conv_window(conv_state, sl, ok, cq, 2)
+        hq3 = conv_window(conv_state, sl, ok, cq, 3)
+        hk1 = conv_window(conv_state, sl, ok, 1536 + cq, 1)
+        hk2 = conv_window(conv_state, sl, ok, 1536 + cq, 2)
+        hk3 = conv_window(conv_state, sl, ok, 1536 + cq, 3)
+        hv1 = conv_window(conv_state, sl, ok, cv, 1)
+        hv2 = conv_window(conv_state, sl, ok, cv, 2)
+        hv3 = conv_window(conv_state, sl, ok, cv, 3)
         q_0 = _psum(pq, cq)
         k_0 = _psum(pq, 1536 + cq)
         v_0 = _psum(pq, cv)
         hl.store(stg, [task + zt, zt, tt[:, None], d[None, :]], q_0)
         hl.store(stg, [task + zt, zt + 1, tt[:, None], d[None, :]], k_0)
         hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], v_0)
-        q_1 = _tap(stg, task, 0, d, hq1, 1)
-        q_2 = _tap(stg, task, 0, d, hq2, 2)
-        q_3 = _tap(stg, task, 0, d, hq3, 3)
-        k_1 = _tap(stg, task, 1, d, hk1, 1)
-        k_2 = _tap(stg, task, 1, d, hk2, 2)
-        k_3 = _tap(stg, task, 1, d, hk3, 3)
-        v_1 = _tap(stg, task, 2, vr - v0, hv1, 1)
-        v_2 = _tap(stg, task, 2, vr - v0, hv2, 2)
-        v_3 = _tap(stg, task, 2, vr - v0, hv3, 3)
+        q_1 = conv_tap(stg, task, 0, d, hq1, 1)
+        q_2 = conv_tap(stg, task, 0, d, hq2, 2)
+        q_3 = conv_tap(stg, task, 0, d, hq3, 3)
+        k_1 = conv_tap(stg, task, 1, d, hk1, 1)
+        k_2 = conv_tap(stg, task, 1, d, hk2, 2)
+        k_3 = conv_tap(stg, task, 1, d, hk3, 3)
+        v_1 = conv_tap(stg, task, 2, vr - v0, hv1, 1)
+        v_2 = conv_tap(stg, task, 2, vr - v0, hv2, 2)
+        v_3 = conv_tap(stg, task, 2, vr - v0, hv3, 3)
         _win3(iconv, scr, ok, cq, q_0, q_1, q_2, mine)
         _win3(iconv, scr, ok, 1536 + cq, k_0, k_1, k_2, mine)
         _win3(iconv, scr, ok, cv, v_0, v_1, v_2, vr >= 0)
-        yq = _convy(q_3, q_2, q_1, q_0, wq0, wq1, wq2, wq3)
-        yk = _convy(k_3, k_2, k_1, k_0, wk0, wk1, wk2, wk3)
-        yv = _convy(v_3, v_2, v_1, v_0, wv0, wv1, wv2, wv3)  # [8, 16]
+        yq = silu_conv(q_3, q_2, q_1, q_0, wq0, wq1, wq2, wq3)
+        yk = silu_conv(k_3, k_2, k_1, k_0, wk0, wk1, wk2, wk3)
+        yv = silu_conv(v_3, v_2, v_1, v_0, wv0, wv1, wv2, wv3)  # [8, 16]
         hl.store(
             rawk,
             [sl + zt, h + zt, tt[:, None], d[None, :]],
@@ -415,22 +316,22 @@ def kda_mtp(
             yk * torch.rsqrt(torch.sum(yk * yk, dim=1) + 1e-6)[:, None],
         )
         hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], yv)
-        q0, k0, e0, v0_, b0 = _token(stg, sdec, sbeta, task, d, 0)
-        q1, k1, e1, v1, b1 = _token(stg, sdec, sbeta, task, d, 1)
-        q2, k2, e2, v2, b2 = _token(stg, sdec, sbeta, task, d, 2)
-        q3, k3, e3, v3, b3 = _token(stg, sdec, sbeta, task, d, 3)
-        q4, k4, e4, v4, b4 = _token(stg, sdec, sbeta, task, d, 4)
-        q5, k5, e5, v5, b5 = _token(stg, sdec, sbeta, task, d, 5)
-        q6, k6, e6, v6, b6 = _token(stg, sdec, sbeta, task, d, 6)
-        q7, k7, e7, v7, b7 = _token(stg, sdec, sbeta, task, d, 7)
-        st, o0 = _step(st, q0, k0, e0, v0_, b0)
-        st, o1 = _step(st, q1, k1, e1, v1, b1)
-        st, o2 = _step(st, q2, k2, e2, v2, b2)
-        st, o3 = _step(st, q3, k3, e3, v3, b3)
-        st, o4 = _step(st, q4, k4, e4, v4, b4)
-        st, o5 = _step(st, q5, k5, e5, v5, b5)
-        st, o6 = _step(st, q6, k6, e6, v6, b6)
-        st, o7 = _step(st, q7, k7, e7, v7, b7)
+        q0, k0, e0, v0_, b0 = token_operands(stg, sdec, sbeta, task, d, 0)
+        q1, k1, e1, v1, b1 = token_operands(stg, sdec, sbeta, task, d, 1)
+        q2, k2, e2, v2, b2 = token_operands(stg, sdec, sbeta, task, d, 2)
+        q3, k3, e3, v3, b3 = token_operands(stg, sdec, sbeta, task, d, 3)
+        q4, k4, e4, v4, b4 = token_operands(stg, sdec, sbeta, task, d, 4)
+        q5, k5, e5, v5, b5 = token_operands(stg, sdec, sbeta, task, d, 5)
+        q6, k6, e6, v6, b6 = token_operands(stg, sdec, sbeta, task, d, 6)
+        q7, k7, e7, v7, b7 = token_operands(stg, sdec, sbeta, task, d, 7)
+        st, o0 = delta_step(st, q0, k0, e0, v0_, b0)
+        st, o1 = delta_step(st, q1, k1, e1, v1, b1)
+        st, o2 = delta_step(st, q2, k2, e2, v2, b2)
+        st, o3 = delta_step(st, q3, k3, e3, v3, b3)
+        st, o4 = delta_step(st, q4, k4, e4, v4, b4)
+        st, o5 = delta_step(st, q5, k5, e5, v5, b5)
+        st, o6 = delta_step(st, q6, k6, e6, v6, b6)
+        st, o7 = delta_step(st, q7, k7, e7, v7, b7)
         hl.store(opre, [0 + z2, h * 128 + vr[:, None]], o0)
         hl.store(opre, [1 + z2, h * 128 + vr[:, None]], o1)
         hl.store(opre, [2 + z2, h * 128 + vr[:, None]], o2)

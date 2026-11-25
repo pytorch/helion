@@ -47,8 +47,10 @@ from pretuned_kernels.megakernels._distributed import benchmark as paired_timing
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
-from pretuned_kernels.megakernels.glm5_3_tp4._setup import HIDDEN
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import VOCAB
+from pretuned_kernels.megakernels.glm5_3_tp4._setup import check_greedy
+from pretuned_kernels.megakernels.glm5_3_tp4._setup import lm_head_inputs
+from pretuned_kernels.megakernels.glm5_3_tp4._setup import stock_lm_head
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
@@ -56,7 +58,6 @@ import torch.distributed._symmetric_memory as symm_mem
 import helion
 import helion.language as hl
 
-_WORLD = 4
 # The MTP draft's top-1 (one row).
 TOKENS = (1,)
 G_BLOCK = 64
@@ -309,60 +310,6 @@ def launch(
     return out
 
 
-def make_inputs(
-    seed: int, rank: int, tokens: int, ties: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Replicated final-norm rows and this rank's LM head shard (``ties``: a
-    coarse grid, so many logits tie exactly and the tie-break decides)."""
-    x = torch.Generator(device="cuda").manual_seed(seed)
-    g = torch.Generator(device="cuda").manual_seed(seed * 16 + rank)
-    hidden = torch.randn(tokens, HIDDEN, device="cuda", generator=x)
-    weight = 0.15 * torch.randn(VOCAB // _WORLD, HIDDEN, device="cuda", generator=g)
-    if ties:
-        hidden = (hidden * 2).round() / 2
-        weight = torch.randint(-1, 2, weight.shape, device="cuda", generator=g).float()
-    return hidden.bfloat16(), weight.bfloat16()
-
-
-def _check(
-    logits: torch.Tensor | None,
-    hidden: torch.Tensor,
-    weight: torch.Tensor,
-    greedy_ids: torch.Tensor,
-    group: dist.ProcessGroup,
-    exact_ties: bool,
-) -> list[str]:
-    """This rank's failures (none: it passed): every rank holds identical
-    tokens; this rank's logits are BF16 roundings of the FP64 ones and the
-    tokens are the gathered logits' first argmax; with ``exact_ties``
-    (integer-valued inputs: FP32 sums exact) the tokens are the first argmax of
-    the BF16-rounded exact logits. Every rank runs the same collectives."""
-    rank, tokens, world = group.rank(), hidden.size(0), group.size()
-    exact = hidden.double() @ weight.double().T
-    ids = [torch.empty_like(greedy_ids) for _ in range(world)]
-    dist.all_gather(ids, greedy_ids, group=group)
-    failures = []
-    if not all(torch.equal(i, greedy_ids) for i in ids):
-        failures.append("ranks disagree on the greedy tokens")
-    if logits is not None:
-        mine = logits.view(tokens, world, -1)[:, rank].double()
-        bad = (mine - exact).abs() > exact.abs() * 2.0**-8 + 1e-3
-        if bool(bad.any()):
-            failures.append(f"{int(bad.sum())} logits off their FP64 values")
-        if not torch.equal(greedy_ids.long(), torch.argmax(logits, dim=-1)):
-            failures.append("greedy tokens are not the logits' first argmax")
-    if exact_ties:
-        full = [torch.empty_like(exact) for _ in range(world)]
-        dist.all_gather(full, exact.contiguous(), group=group)
-        expected = torch.argmax(torch.cat(full, dim=1).bfloat16().float(), dim=-1)
-        if not torch.equal(greedy_ids.long(), expected):
-            failures.append(
-                f"greedy tokens {greedy_ids.tolist()} != first argmax "
-                f"{expected.tolist()}"
-            )
-    return failures
-
-
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Fresh inputs per call against FP64 (and on a tie-heavy grid); a
     greedy-only call (need_logits 0) writes the same tokens and no logits."""
@@ -371,11 +318,11 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     for tokens in TOKENS:
         ws = make_workspaces(tokens, group.group_name, world)
         for seed, ties in ((21, False), (22, False), (23, True), (24, True)):
-            hidden, weight = make_inputs(seed, rank, tokens, ties)
+            hidden, weight = lm_head_inputs(seed, rank, tokens, ties)
             out = torch.full((tokens, VOCAB), float("nan"), device="cuda")
             ws.need_logits.fill_(1)
             launch(hidden, weight, ws, out, group.group_name, rank, world)
-            failures += _check(out, hidden, weight, ws.greedy_ids, group, ties)
+            failures += check_greedy(out, hidden, weight, ws.greedy_ids, group, ties)
             greedy = ws.greedy_ids.clone()
             skipped = torch.full_like(out, float("nan"))
             ws.need_logits.fill_(0)
@@ -391,32 +338,13 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     verdict(not failures, group, "glm5_3_lm_head_tp4")
 
 
-def _stock(hidden: torch.Tensor, weight: torch.Tensor, group: dist.ProcessGroup):
-    """The stock path: the BF16 lm head GEMM, NCCL all-gather of the BF16 vocab
-    shards, rank-major copy, FP32 cast and argmax."""
-    tokens, world = hidden.size(0), group.size()
-    gathered = torch.empty(
-        world, tokens, weight.size(0), dtype=torch.bfloat16, device="cuda"
-    )
-    greedy_ids = torch.empty(tokens, dtype=torch.int64, device="cuda")
-
-    def call() -> torch.Tensor:
-        logits = torch.mm(hidden, weight.T)
-        dist.all_gather_into_tensor(gathered, logits, group=group)
-        full = gathered.permute(1, 0, 2).reshape(tokens, -1).float()
-        torch.argmax(full, dim=-1, out=greedy_ids)
-        return full
-
-    return call
-
-
 def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     """Paired max-rank warm and cold-L2 medians against the stock path, per
     window, with and without the logits (``_distributed.benchmark``)."""
     rank, world = group.rank(), group.size()
     results = {}
     for tokens in TOKENS:
-        hidden, weight = make_inputs(31, rank, tokens)
+        hidden, weight = lm_head_inputs(31, rank, tokens)
         ws = make_workspaces(tokens, group.group_name, world)
         out = torch.empty(tokens, VOCAB, device="cuda")
         for need in (1, 0):
@@ -427,14 +355,14 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
             def validate(name, logits, hidden=hidden, weight=weight, ws=ws, need=need):
                 if name == "helion":
                     logits = logits if need else None
-                    failures = _check(
+                    failures = check_greedy(
                         logits, hidden, weight, ws.greedy_ids, group, False
                     )
                     verdict(not failures, group, "glm5_3_lm_head_tp4")
 
             ws.need_logits.fill_(need)
             timing = paired_timing(
-                {"helion": helion_call, "stock": _stock(hidden, weight, group)},
+                {"helion": helion_call, "stock": stock_lm_head(hidden, weight, group)},
                 validate=validate,
             )
             results[(tokens, need)] = timing

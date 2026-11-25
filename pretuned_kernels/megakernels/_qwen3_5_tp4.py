@@ -15,6 +15,7 @@ from pretuned_kernels.megakernels._distributed import initialize
 import torch
 import torch.distributed as dist
 import torch.distributed._symmetric_memory as symm_mem
+from torch.distributed.distributed_c10d import GroupName
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -67,6 +68,21 @@ def fp8_linear(
     return (acc * (input_scale * weight_scale)).to(torch.bfloat16)
 
 
+_SYMMETRIC_BUFFERS: list[torch.Tensor] = []
+
+
+def symmetric_buffer(
+    shape: tuple[int, ...], dtype: torch.dtype, group_name: str, device: torch.device
+) -> torch.Tensor:
+    """A symmetric-memory buffer rendezvoused on ``group_name``. It lives as
+    long as the process: the rendezvous handle is cached by address, so a larger
+    buffer allocated where a freed one lived would get the freed one's size."""
+    buffer = symm_mem.empty(shape, dtype=dtype, device=device)
+    symm_mem.rendezvous(buffer, GroupName(group_name))
+    _SYMMETRIC_BUFFERS.append(buffer)
+    return buffer
+
+
 def symmetric_partials(
     rows: int, hidden: int, group_name: str, device: torch.device
 ) -> list[torch.Tensor]:
@@ -75,12 +91,22 @@ def symmetric_partials(
     the previous one's. (The pinned configs push the partials in band into
     compiler-owned peer mailboxes, so no peer reads them there; every caller
     still alternates, so any config is safe.)"""
-    partials = []
-    for _ in range(2):
-        partial = symm_mem.empty((rows, hidden), dtype=torch.bfloat16, device=device)
-        symm_mem.rendezvous(partial, group_name)
-        partials.append(partial)
-    return partials
+    shape = (rows, hidden)
+    return [
+        symmetric_buffer(shape, torch.bfloat16, group_name, device) for _ in range(2)
+    ]
+
+
+def all_reduce(
+    partial: torch.Tensor, group: dist.ProcessGroup | None = None
+) -> torch.Tensor:
+    """The ranks' ``partial`` summed in rank order in FP32."""
+    parts = [torch.empty_like(partial) for _ in range(dist.get_world_size(group))]
+    dist.all_gather(parts, partial, group=group)
+    total = torch.zeros_like(partial, dtype=torch.float32)
+    for part in parts:
+        total = total + part.float()
+    return total
 
 
 def all_reduce_norm(
@@ -92,12 +118,7 @@ def all_reduce_norm(
     """The ranks' ``partial`` summed in rank order in FP32 plus ``residual``,
     rounded to BF16, and its RMSNorm with the pre-folded ``norm_weight``
     (GemmaRMSNorm's ``1 + w``): (normed output, residual output)."""
-    parts = [torch.empty_like(partial) for _ in range(dist.get_world_size())]
-    dist.all_gather(parts, partial)
-    total = torch.zeros_like(partial, dtype=torch.float32)
-    for part in parts:
-        total = total + part.float()
-    pre = (total + residual.float()).to(torch.bfloat16)
+    pre = (all_reduce(partial) + residual.float()).to(torch.bfloat16)
     pf = pre.float()
     out = pf * torch.rsqrt(pf.square().mean(-1, keepdim=True) + eps)
     return (out * norm_weight.float()).to(torch.bfloat16), pre

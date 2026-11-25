@@ -79,6 +79,28 @@ CONFIG = {
 }
 
 
+def page_logits(pos, keys, kscale, row_q, row_w, logits):
+    """The logits of a page of 64 keys at positions ``pos`` (``keys`` FP8, scales
+    ``kscale``) into ``logits``: each 2-row group's FP8 scores and DeepGEMM's
+    epilogue (relu as s + |s|, four FMA chains over h = 4 k + m, (c0 + c2) +
+    (c1 + c3), halved, times the key's scale). Flash's pooled indexer
+    (``glm5_3_flash_tp4.mla_frontidx_tp4``) shares it."""
+    page = 64
+    kk = hl.arange(8)
+    for g in hl.static_range(len(row_q)):
+        group_rows = g * 2 + hl.arange(2)
+        s = hl.dot(keys, row_q[g].T, out_dtype=torch.float32)
+        r = (s + torch.abs(s)).reshape(page, 2, 8, 4)
+        c = hl.zeros([page, 2, 4], dtype=torch.float32)
+        for k in hl.static_range(8):
+            rk = torch.sum(torch.where(kk[None, None, :, None] == k, r, 0.0), dim=2)
+            wk = torch.sum(torch.where(kk[None, :, None] == k, row_w[g], 0.0), dim=1)
+            c = c + rk * wk[None, :, :]
+        pair = torch.sum(c.reshape(page, 2, 2, 2), dim=2)
+        out = torch.sum(pair, dim=2) * 0.5 * kscale[:, None]
+        hl.store(logits, [group_rows[:, None], pos[None, :]], out.T)
+
+
 def _logits_page(
     start,
     phys,
@@ -96,9 +118,7 @@ def _logits_page(
 ):
     """One page of 64 keys from key ``start`` (cache page ``phys``, its keys and
     scales loaded): the window's keys merged in (and stored into the cache),
-    then each 2-row group's FP8 scores and DeepGEMM's epilogue (relu as s + |s|,
-    four FMA chains over h = 4 k + m, (c0 + c2) + (c1 + c3), halved, times the
-    key's scale) into ``logits``."""
+    then their logits (``page_logits``)."""
     page = 64
     pos = start + hl.arange(page)
     new = (pos >= first) & (pos < first + rows)
@@ -121,19 +141,7 @@ def _logits_page(
     hl.store(
         cache_scales, [phys_rows, 32 * page + hl.arange(page)], kscale, extra_mask=new
     )
-    kk = hl.arange(8)
-    for g in hl.static_range(len(row_q)):
-        group_rows = g * 2 + hl.arange(2)
-        s = hl.dot(keys, row_q[g].T, out_dtype=torch.float32)
-        r = (s + torch.abs(s)).reshape(page, 2, 8, 4)
-        c = hl.zeros([page, 2, 4], dtype=torch.float32)
-        for k in hl.static_range(8):
-            rk = torch.sum(torch.where(kk[None, None, :, None] == k, r, 0.0), dim=2)
-            wk = torch.sum(torch.where(kk[None, :, None] == k, row_w[g], 0.0), dim=1)
-            c = c + rk * wk[None, :, :]
-        pair = torch.sum(c.reshape(page, 2, 2, 2), dim=2)
-        out = torch.sum(pair, dim=2) * 0.5 * kscale[:, None]
-        hl.store(logits, [group_rows[:, None], pos[None, :]], out.T)
+    page_logits(pos, keys, kscale, row_q, row_w, logits)
 
 
 @helion.kernel(

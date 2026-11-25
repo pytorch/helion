@@ -1,8 +1,11 @@
 # ruff: noqa: ANN001, ANN002, ANN202, C408
 """Synthetic GLM-5.3 TP4 weights and inputs and the torch references of the
-megakernels' checks: the MoE (``moe_*``), the MLA attention front and output
-side (``front_*``, ``out_*``), the DSA indexer (``indexer_*``) and the MTP
-draft's input (``eh_*``).
+megakernels' checks: the MoE (``moe_*``, ``window_router``), the MLA attention
+front and output side (``front_*``, ``out_*``), the DSA indexer (``indexer_*``)
+and the MTP draft's input (``eh_*``) and LM head (``lm_head_inputs``,
+``check_greedy``, ``stock_lm_head``). GLM-5.3 Flash's checks
+(``glm5_3_flash_tp4/_setup.py``) reuse them for the layouts the two models
+share, at Flash's shapes (``MoeShape``, ``AttnShape``).
 
 Layouts are SGLang's (main, trtllm DSA decode backend, ``flashinfer_trtllm``
 MoE runner):
@@ -76,43 +79,67 @@ class MoeShape:
 MOE_SHAPE = MoeShape()
 
 
-def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> dict:
-    """One rank's MoE weights: the routed experts' logical ModelOpt copies
-    (``*_log``, for the reference) and their trtllm-gen layout, alphas and
-    global scales, the router and its correction bias, and the BF16 shared
-    expert."""
-    g = torch.Generator(device=device)
-    g.manual_seed(seed)
-    E, H, N, SHI = (
-        shape.num_experts,
-        shape.hidden,
-        shape.intermediate,
-        shape.shared_intermediate,
+def nvfp4_bytes(g: torch.Generator, *size: int) -> torch.Tensor:
+    """Random packed NVFP4 values (two E2M1 codes a byte)."""
+    return torch.randint(0, 256, size, generator=g, device=g.device, dtype=torch.uint8)
+
+
+def nvfp4_scales(g: torch.Generator, *size: int) -> torch.Tensor:
+    """Random E4M3 block scales in [1/8, 1/2)."""
+    v = torch.exp2(torch.randint(-3, 0, size, generator=g, device=g.device).float())
+    v = v * (1 + torch.randint(0, 8, size, generator=g, device=g.device).float() / 8)
+    return v.to(torch.float8_e4m3fn)
+
+
+def trtllm_gen_w13(w13_log: torch.Tensor, w13s_log: torch.Tensor):
+    """Logical ModelOpt W13 [E, 2N, K / 2] (rows [gate; up]) and its block scales
+    [E, 2N, K / 16] -> FlashInfer's trtllm-gen layout (rows [up; gate], the
+    gated-act interleave and the epilogue-tile shuffle; the scales likewise, then
+    128x4-interleaved), shaped like the input."""
+    n = w13_log.shape[1] // 2
+    phys13, _ = _row_maps(w13_log.device, n, 0)
+    upgate = torch.cat((w13_log[:, n:], w13_log[:, :n]), dim=1)
+    upgate_s = torch.cat((w13s_log[:, n:], w13s_log[:, :n]), dim=1)
+    return upgate[:, phys13].contiguous(), swizzle_scales(
+        upgate_s[:, phys13].contiguous()
     )
 
-    def rand_bytes(*size):
-        return torch.randint(
-            0, 256, size, generator=g, device=device, dtype=torch.uint8
-        )
 
-    def rand_scales(*size):
-        v = torch.exp2(torch.randint(-3, 0, size, generator=g, device=device).float())
-        v = v * (1 + torch.randint(0, 8, size, generator=g, device=device).float() / 8)
-        return v.to(torch.float8_e4m3fn)
+def trtllm_gen_w2(w2_log: torch.Tensor, w2s_log: torch.Tensor):
+    """Logical W2 [E, H, N / 2] and its scales -> the trtllm-gen layout (the
+    epilogue-tile row shuffle, the scales 128x4-interleaved)."""
+    _, phys2 = _row_maps(w2_log.device, 0, w2_log.shape[1])
+    return w2_log[:, phys2].contiguous(), swizzle_scales(w2s_log[:, phys2].contiguous())
 
-    # Logical ModelOpt layout: w13 rows [gate (N); up (N)].
-    w13_log = rand_bytes(E, 2 * N, H // 2)
-    w13s_log = rand_scales(E, 2 * N, H // 16)
-    w2_log = rand_bytes(E, H, N // 2)
-    w2s_log = rand_scales(E, H, N // 16)
-    phys13, phys2 = _row_maps(device, N, H)
-    upgate = torch.cat((w13_log[:, N:], w13_log[:, :N]), dim=1)
-    upgate_s = torch.cat((w13s_log[:, N:], w13s_log[:, :N]), dim=1)
-    w13 = upgate[:, phys13].contiguous()
-    w13s = swizzle_scales(upgate_s[:, phys13].contiguous())
-    w2 = w2_log[:, phys2].contiguous()
-    w2s = swizzle_scales(w2s_log[:, phys2].contiguous())
 
+def nvfp4_experts(g: torch.Generator, experts: int, intermediate: int, hidden: int):
+    """Random NVFP4 experts: the logical ModelOpt copies (``*_log``, W13 rows
+    [gate; up]) and their trtllm-gen layout (``w13``, ``w13s``, ``w2``, ``w2s``)."""
+    E, N, H = experts, intermediate, hidden
+    w = dict(
+        w13_log=nvfp4_bytes(g, E, 2 * N, H // 2),
+        w13s_log=nvfp4_scales(g, E, 2 * N, H // 16),
+        w2_log=nvfp4_bytes(g, E, H, N // 2),
+        w2s_log=nvfp4_scales(g, E, H, N // 16),
+    )
+    w["w13"], w["w13s"] = trtllm_gen_w13(w["w13_log"], w["w13s_log"])
+    w["w2"], w["w2s"] = trtllm_gen_w2(w["w2_log"], w["w2s_log"])
+    return w
+
+
+def nvfp4_dequant(packed: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """[..., K / 2] packed values and [..., K / 16] block scales -> [..., K] FP32."""
+    return e2m1_decode(packed) * scales.float().repeat_interleave(16, -1)
+
+
+def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> dict:
+    """One rank's MoE weights: the routed experts (``nvfp4_experts``), their
+    alphas and global scales, the router and its correction bias, and the BF16
+    shared expert."""
+    g = torch.Generator(device=device)
+    g.manual_seed(seed)
+    E, H, SHI = shape.num_experts, shape.hidden, shape.shared_intermediate
+    w = nvfp4_experts(g, E, shape.intermediate, H)
     input_global = torch.tensor([64.0], device=device)
     act_global = torch.tensor([64.0], device=device)
     alpha1 = (torch.rand(E, generator=g, device=device) * 0.5 + 0.75) / (
@@ -130,14 +157,7 @@ def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> di
     )
     sw2 = (torch.randn(H, SHI, generator=g, device=device) * 0.02).to(torch.bfloat16)
     return dict(
-        w13_log=w13_log,
-        w13s_log=w13s_log,
-        w2_log=w2_log,
-        w2s_log=w2s_log,
-        w13=w13,
-        w13s=w13s,
-        w2=w2,
-        w2s=w2s,
+        w,
         alpha1=alpha1,
         alpha2=alpha2,
         input_global=input_global,
@@ -225,43 +245,56 @@ def route_reference(x: torch.Tensor, w: dict, shape: MoeShape = MOE_SHAPE):
     return logits, ids, wts
 
 
-def moe_reference(x: torch.Tensor, w: dict, kernel_quant: tuple, shape=MOE_SHAPE):
-    """This rank's MoE output (BF16 [T, H]) and top-k ids on the logical weights,
-    and the kernel's NVFP4 input and activations with their exact quantizations;
-    each GEMM reads the kernel's copy of its input (``qwen3_5_moe_tp4``'s
-    reference convention)."""
-    H, N, K = shape.hidden, shape.intermediate, shape.top_k
-    T = x.shape[0]
-    xf = x.float()
-    _, ids, wts = route_reference(x, w, shape)
-    input_q, input_scale, act_q, act_scale = kernel_quant
-    xq = e2m1_decode(input_q) * input_scale.float().repeat_interleave(16, 1)
-    act_global = w["act_global"].item()
+def routed_rows(
+    x_q, ids, w: dict, alpha1, alpha2, kernel_act: tuple, act_global: float, clamp=None
+):
+    """Each pick's W2 row [T, K, H] (BF16: the GEMM's output) on the logical
+    experts ``w`` (``nvfp4_experts``) with per-expert alphas. Each GEMM reads
+    the kernel's copy of its input (``qwen3_5_moe_tp4``'s reference convention):
+    ``x_q`` the dequantized NVFP4 input [T, H], ``kernel_act`` = (packed, scales)
+    [distinct, T, N / 2 | N / 16] the activations (row j: the window's j-th
+    distinct expert, ascending). Also the activations as (the kernel's, their
+    exact NVFP4 at ``act_global``) [T * K, N]. ``clamp``: per-expert limits on
+    GEMM1's raw accumulators (FlashInfer's gatedSilu: gate <= limit, |up| <=
+    limit) before the alpha."""
+    act_q, act_scale = kernel_act
+    T, K = ids.shape
+    N = w["w13_log"].shape[1] // 2
     distinct = sorted({int(e) for e in ids.flatten()})
+    y = torch.empty(T, K, w["w2_log"].shape[1], device=x_q.device, dtype=torch.bfloat16)
     acts, exacts = [], []
-    routed = torch.zeros(T, H, device=x.device)
     for t in range(T):
         for k in range(K):
             e = int(ids[t, k])
-            w13 = e2m1_decode(w["w13_log"][e]) * w["w13s_log"][
-                e
-            ].float().repeat_interleave(16, 1)
-            h = (w13 @ xq[t]) * w["alpha1"][e]
-            gate, up = h[:N], h[N:]
-            act = gate * torch.sigmoid(gate) * up
+            h = nvfp4_dequant(w["w13_log"][e], w["w13s_log"][e]) @ x_q[t]
+            if clamp is not None:
+                h = torch.cat(
+                    (torch.minimum(h[:N], clamp[e]), h[N:].clamp(-clamp[e], clamp[e]))
+                )
+            gate, up = (h * alpha1[e]).split(N)
             j = distinct.index(e)
-            aq = e2m1_decode(act_q[j, t]) * act_scale[j, t].float().repeat_interleave(
-                16
-            )
+            aq = nvfp4_dequant(act_q[j, t], act_scale[j, t])
             acts.append(aq)
-            exacts.append(_nvfp4_quant(act, act_global, aq))
-            w2 = e2m1_decode(w["w2_log"][e]) * w["w2s_log"][
-                e
-            ].float().repeat_interleave(16, 1)
-            y = (w2 @ aq) * w["alpha2"][e]
-            routed[t] += (
-                wts[t, k].to(torch.bfloat16).float() * y.to(torch.bfloat16).float()
-            )
+            exacts.append(_nvfp4_quant(gate * torch.sigmoid(gate) * up, act_global, aq))
+            w2 = nvfp4_dequant(w["w2_log"][e], w["w2s_log"][e])
+            y[t, k] = ((w2 @ aq) * alpha2[e]).to(torch.bfloat16)
+    return y, (torch.stack(acts), torch.stack(exacts))
+
+
+def moe_reference(x: torch.Tensor, w: dict, kernel_quant: tuple, shape=MOE_SHAPE):
+    """This rank's MoE output (BF16 [T, H]) and top-k ids on the logical weights,
+    and the kernel's NVFP4 input and activations with their exact quantizations
+    (``routed_rows``): the picks' rows weighted by BF16 weights in pick order,
+    plus the BF16 shared expert."""
+    xf = x.float()
+    _, ids, wts = route_reference(x, w, shape)
+    input_q, input_scale, act_q, act_scale = kernel_quant
+    xq = nvfp4_dequant(input_q, input_scale)
+    y, acts = routed_rows(
+        xq, ids, w, w["alpha1"], w["alpha2"], (act_q, act_scale), w["act_global"].item()
+    )
+    wb = wts.to(torch.bfloat16).float()
+    routed = sum(wb[:, k, None] * y[:, k].float() for k in range(shape.top_k))
     SHI = shape.shared_intermediate
     gu = (xf @ w["sw13"].float().T).to(torch.bfloat16).float()
     g, u = gu[:, :SHI], gu[:, SHI:]
@@ -269,7 +302,7 @@ def moe_reference(x: torch.Tensor, w: dict, kernel_quant: tuple, shape=MOE_SHAPE
     sh = (a @ w["sw2"].float().T).to(torch.bfloat16).float()
     quant = {
         "input (NVFP4)": (xq, _nvfp4_quant(xf, w["input_global"].item(), xq)),
-        "activation (NVFP4)": (torch.stack(acts), torch.stack(exacts)),
+        "activation (NVFP4)": acts,
     }
     return (routed + sh).to(torch.bfloat16), ids.int(), quant
 
@@ -288,6 +321,9 @@ class AttnShape:
     q_lora: int = 2048
     top_k: int = 2048
     page: int = 64
+    # Tokens a pooled index key covers (GLM-5.3 Flash's DSA: 4); a row's top-k
+    # list holds top_k / kpool closed pools, then its open pool's tokens.
+    kpool: int = 1
 
 
 ATTN_SHAPE = AttnShape()
@@ -322,9 +358,10 @@ def front_weights(shape: AttnShape = ATTN_SHAPE, seed: int = 0, device="cuda") -
 
 def front_reference(x, w: dict, positions, cs, shape: AttnShape = ATTN_SHAPE):
     """SGLang's MLA prologue on one rank: q_lora (the normed q_a, BF16, the
-    indexer's input), the FP8 queries [T, heads, 576] (absorbed nope | RoPE'd
-    pe) and the window's FP8 MLA cache rows [T, 576] (normed latent | RoPE'd
-    k_pe). Rounding points: each GEMM's BF16 output, the norms' BF16 outputs."""
+    indexer's input), the FP8 queries [T, heads, kv_lora + rope] (absorbed nope |
+    RoPE'd pe) and the window's FP8 MLA cache rows [T, kv_lora + rope] (normed
+    latent | RoPE'd k_pe; ``positions`` / ``cs`` unused without RoPE). Rounding
+    points: each GEMM's BF16 output, the norms' BF16 outputs."""
     H, L, R, N = shape.heads, shape.kv_lora, shape.rope, shape.nope
     a = (x.float() @ w["qkv_a"].float().T).to(torch.bfloat16)
     q_a = a[:, : shape.q_lora]
@@ -337,13 +374,14 @@ def front_reference(x, w: dict, positions, cs, shape: AttnShape = ATTN_SHAPE):
     q_abs = torch.einsum("thd,hld->thl", q_nope.float(), w["w_uk"].float()).to(
         torch.bfloat16
     )
-    cos = cs[positions, : R // 2]
-    sin = cs[positions, R // 2 :]
-    q_rot = _rope_interleaved(q_pe, cos[:, None, :], sin[:, None, :])
-    k_rot = _rope_interleaved(k_pe, cos, sin)
-    q8 = torch.cat((q_abs.float(), q_rot), dim=-1).to(torch.float8_e4m3fn)
-    kv8 = torch.cat((kv_n.float(), k_rot), dim=-1).to(torch.float8_e4m3fn)
-    return q_lora, q8, kv8
+    q8, kv8 = q_abs.float(), kv_n.float()
+    if R:
+        cos = cs[positions, : R // 2]
+        sin = cs[positions, R // 2 :]
+        q_rot = _rope_interleaved(q_pe, cos[:, None, :], sin[:, None, :])
+        q8 = torch.cat((q8, q_rot), dim=-1)
+        kv8 = torch.cat((kv8, _rope_interleaved(k_pe, cos, sin)), dim=-1)
+    return q_lora, q8.to(torch.float8_e4m3fn), kv8.to(torch.float8_e4m3fn)
 
 
 def out_weights(shape: AttnShape = ATTN_SHAPE, seed: int = 0, device="cuda") -> dict:
@@ -369,9 +407,10 @@ def make_cache(
     device="cuda",
 ) -> dict:
     """An MLA cache of ``context`` committed slots scattered over a pool (pages
-    shuffled), FP8 query rows of the window and each row's top-k slots: every
-    committed slot below the row's causal limit when the context fits top_k,
-    else a random top_k of them; -1 past the picks."""
+    shuffled), FP8 query rows of the window and each row's top-k slots (width
+    top_k + kpool - 1): the closed pools of kpool slots below the row's causal
+    limit, all when they fit top_k, else a random top_k / kpool of them, then
+    the open pool's slots; -1 past the picks."""
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     D = shape.kv_lora + shape.rope
@@ -387,14 +426,19 @@ def make_cache(
     q = (torch.randn(tokens, shape.heads, D, generator=g, device=device) * 2).to(
         torch.float8_e4m3fn
     )
-    topk = torch.full((tokens, shape.top_k), -1, dtype=torch.int32, device=device)
+    P = shape.kpool
+    width, budget = shape.top_k + P - 1, shape.top_k // P
+    topk = torch.full((tokens, width), -1, dtype=torch.int32, device=device)
     for t in range(tokens):
         limit = context + t + 1  # the row's own slot and those before it
-        if limit <= shape.top_k:
-            pick = torch.arange(limit, device=device)
+        pools = limit // P
+        if pools <= budget:
+            pick = torch.arange(pools, device=device)
         else:
-            pick = torch.randperm(limit, generator=g, device=device)[: shape.top_k]
-        topk[t, : pick.numel()] = slots[pick].int()
+            pick = torch.randperm(pools, generator=g, device=device)[:budget]
+        closed = (pick[:, None] * P + torch.arange(P, device=device)).reshape(-1)
+        ids = torch.cat((closed, torch.arange(pools * P, limit, device=device)))
+        topk[t, : ids.numel()] = slots[ids].int()
     return dict(kv_cache=kv, q=q, topk=topk)
 
 
@@ -509,7 +553,8 @@ def indexer_inputs(
 
 def cache_views(cache: torch.Tensor, shape: IndexerShape = INDEXER_SHAPE):
     """The kernel's views of the [pages, 132 * 64] uint8 index-K cache: keys as
-    [pages, 66, 128] E4M3 (rows 0-63), scales as [pages, 2112] FP32 (2048 + j)."""
+    [pages, 66, 128] E4M3 (rows 0-63), scales as [pages, 2112] FP32 (2048 + j).
+    Flash's pooled cache has the same layout (a pool a row)."""
     pages = cache.size(0)
     return (
         cache.view(torch.float8_e4m3fn).view(pages, 66, shape.head_dim),
@@ -562,33 +607,37 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     return dict(k8=k8, k_scale=k_scale, q8=q8, weights=weights_out, logits=logits)
 
 
-# -------------------------------------------------------------- MTP draft input
+# -------------------------------------------------------------------- MTP draft
 
 
-def eh_weights(device, seed: int = 0) -> dict:
+def eh_weights(device, seed: int = 0, hidden: int = HIDDEN) -> dict:
     """The MTP draft's embedding and eh weights (replicated on every rank) at
     checkpoint-like scales."""
     g = torch.Generator(device=device).manual_seed(seed)
+
+    def norm_weight():
+        return (1 + 0.1 * torch.randn(hidden, generator=g, device=device)).bfloat16()
+
     return {
         "embed": (
-            0.02 * torch.randn(VOCAB, HIDDEN, generator=g, device=device)
+            0.02 * torch.randn(VOCAB, hidden, generator=g, device=device)
         ).bfloat16(),
-        "enorm": (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16(),
-        "hnorm": (1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16(),
+        "enorm": norm_weight(),
+        "hnorm": norm_weight(),
         "eh": (
-            0.01 * torch.randn(HIDDEN, 2 * HIDDEN, generator=g, device=device)
+            0.01 * torch.randn(hidden, 2 * hidden, generator=g, device=device)
         ).bfloat16(),
-        "input_norm": (
-            1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)
-        ).bfloat16(),
+        "input_norm": norm_weight(),
     }
 
 
-def eh_inputs(rows: int, device, seed: int = 1) -> tuple[torch.Tensor, torch.Tensor]:
+def eh_inputs(
+    rows: int, device, seed: int = 1, hidden: int = HIDDEN
+) -> tuple[torch.Tensor, torch.Tensor]:
     """A window's token ids and previous hidden states."""
     g = torch.Generator(device=device).manual_seed(seed)
     ids = torch.randint(0, VOCAB, (rows,), generator=g, device=device)
-    prev = (3 * torch.randn(rows, HIDDEN, generator=g, device=device)).bfloat16()
+    prev = (3 * torch.randn(rows, hidden, generator=g, device=device)).bfloat16()
     return ids, prev
 
 
@@ -598,3 +647,74 @@ def eh_reference(ids, prev, w) -> tuple[torch.Tensor, torch.Tensor]:
     eh_in = torch.cat([rms(w["embed"][ids], w["enorm"]), rms(prev, w["hnorm"])], dim=-1)
     residual = torch.mm(eh_in, w["eh"].T)
     return rms(residual, w["input_norm"]), residual
+
+
+def lm_head_inputs(
+    seed: int, rank: int, tokens: int, ties: bool = False, hidden: int = HIDDEN
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Replicated final-norm rows and this rank's LM head shard [VOCAB / 4,
+    hidden] (``ties``: a coarse grid, so many logits tie exactly and the
+    tie-break decides)."""
+    x = torch.Generator(device="cuda").manual_seed(seed)
+    g = torch.Generator(device="cuda").manual_seed(seed * 16 + rank)
+    x_rows = torch.randn(tokens, hidden, device="cuda", generator=x)
+    weight = 0.15 * torch.randn(VOCAB // 4, hidden, device="cuda", generator=g)
+    if ties:
+        x_rows = (x_rows * 2).round() / 2
+        weight = torch.randint(-1, 2, weight.shape, device="cuda", generator=g).float()
+    return x_rows.bfloat16(), weight.bfloat16()
+
+
+def check_greedy(logits, hidden, weight, greedy_ids, group, exact_ties: bool):
+    """This rank's failures (none: it passed): every rank holds identical
+    tokens; this rank's logits (when given) are BF16 roundings of the FP64 ones
+    and the tokens are the gathered logits' first argmax; with ``exact_ties``
+    (integer-valued inputs: FP32 sums exact) the tokens are the first argmax of
+    the BF16-rounded exact logits. Every rank runs the same collectives."""
+    import torch.distributed as dist
+
+    rank, tokens, world = group.rank(), hidden.size(0), group.size()
+    exact = hidden.double() @ weight.double().T
+    ids = [torch.empty_like(greedy_ids) for _ in range(world)]
+    dist.all_gather(ids, greedy_ids, group=group)
+    failures = []
+    if not all(torch.equal(i, greedy_ids) for i in ids):
+        failures.append("ranks disagree on the greedy tokens")
+    if logits is not None:
+        mine = logits.view(tokens, world, -1)[:, rank].double()
+        bad = (mine - exact).abs() > exact.abs() * 2.0**-8 + 1e-3
+        if bool(bad.any()):
+            failures.append(f"{int(bad.sum())} logits off their FP64 values")
+        if not torch.equal(greedy_ids.long(), torch.argmax(logits, dim=-1)):
+            failures.append("greedy tokens are not the logits' first argmax")
+    if exact_ties:
+        full = [torch.empty_like(exact) for _ in range(world)]
+        dist.all_gather(full, exact.contiguous(), group=group)
+        expected = torch.argmax(torch.cat(full, dim=1).bfloat16().float(), dim=-1)
+        if not torch.equal(greedy_ids.long(), expected):
+            failures.append(
+                f"greedy tokens {greedy_ids.tolist()} != first argmax "
+                f"{expected.tolist()}"
+            )
+    return failures
+
+
+def stock_lm_head(hidden, weight, group):
+    """The stock path: the BF16 lm head GEMM, NCCL all-gather of the BF16 vocab
+    shards, rank-major copy, FP32 cast and argmax."""
+    import torch.distributed as dist
+
+    tokens, world = hidden.size(0), group.size()
+    gathered = torch.empty(
+        world, tokens, weight.size(0), dtype=torch.bfloat16, device="cuda"
+    )
+    greedy_ids = torch.empty(tokens, dtype=torch.int64, device="cuda")
+
+    def call() -> torch.Tensor:
+        logits = torch.mm(hidden, weight.T)
+        dist.all_gather_into_tensor(gathered, logits, group=group)
+        full = gathered.permute(1, 0, 2).reshape(tokens, -1).float()
+        torch.argmax(full, dim=-1, out=greedy_ids)
+        return full
+
+    return call

@@ -680,6 +680,37 @@ def test_glm5_3_megakernels_check_on_four_ranks(name: str) -> None:
     )
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "kda_tp4",
+        "mla_frontidx_tp4",
+        "mla_out_tp4",
+        "moe_tp4",
+        "dense_tp4",
+        "mla_front_tp4",
+        "mtp_eh_tp4",
+        "mtp_attn_out_tp4",
+        "mtp_moe_tp4",
+        "mtp_lm_head_tp4",
+    ],
+)
+def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
+    # Each check compares every rank with its torch reference on synthetic
+    # weights (FP64 for the LM head; the mHC tails all-reduce rank-dependent
+    # partials) and repeats a launch for the same bits.
+    _run_on_four_ranks(
+        name,
+        "--check",
+        directory=PRETUNED_KERNELS_DIR / "megakernels" / "glm5_3_flash_tp4",
+    )
+
+
 def test_pre_captured_graph_sweep_passes_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
