@@ -469,8 +469,8 @@ def test_inkling_generates_code(build: str | tuple[str, int]) -> None:
 
 # The Qwen3.5 TP4 kernels (``_qwen3_5_tp4``): package and the tensors whose
 # loads their configs carry over DSMEM. Each pins its pointer accesses by
-# indexing slot (``_POINTER_OPS``: each slot's load or store and tensor; the GDN
-# mixer has none) and its DSMEM transports by candidate position, as the tensor
+# indexing slot (``_POINTER_OPS``: each slot's load or store and tensor) and its
+# DSMEM transports by candidate position, as the tensor
 # and root of each enabled candidate's load (a tensor can have candidates in
 # several roots: token_experts in the MoE's W13 and W2 roots), so a kernel or
 # compiler change that moves either must update its config. They bind in 7-12
@@ -587,8 +587,7 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
         f.indexing_index: f"{f.kind} {f.tensor_name}"
         for f in bound.config_spec.memory_op_facts
     }
-    pointer_ops = {} if name == "qwen3_5_gdn_mixer_tp4" else module._POINTER_OPS
-    assert {slot: facts[slot] for slot in pointer_ops} == pointer_ops
+    assert {slot: facts[slot] for slot in module._POINTER_OPS} == module._POINTER_OPS
     graph = bound.host_function.device_ir.tile_dependency_graph
     candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
     flags = kernel.configs[0].config.get("cross_loop_dsmem", [False] * len(candidates))
