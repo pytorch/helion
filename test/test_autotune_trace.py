@@ -188,6 +188,45 @@ def test_trace_serializes_nonfinite_and_dtype_configs(tmp_path: Path) -> None:
     assert "measured_config_id" not in selected
 
 
+def test_config_with_a_key_json_cannot_encode_is_logged_with_the_others(
+    tmp_path: Path,
+) -> None:
+    """A config whose value is a mapping with a tuple key and a key that is
+    not a finite float has a config id, and the run's dataset record and
+    trial rows hold it beside the others, those keys as their ``str``."""
+    base = tmp_path / "config-keys"
+    log = AutotuningLogger(Settings(autotune_log=str(base), autotune_log_details=True))
+    configs = [
+        Config(block_sizes=[16]),
+        Config(choice={("row", 0): 8, "name": 2, math.inf: 3}),
+    ]
+    with (
+        log.autotune_tracing("FiniteSearch"),
+        log.autotune_logging(
+            metadata=KernelMetadata(kernel_name="test"), collect_dataset=True
+        ),
+    ):
+        config_ids = []
+        for config in configs:
+            config_ids.append(log.register_config(config))
+            log.record_autotune_entry(
+                AutotuneLogEntry(0, "ok", 1.0, None, config_ids[-1], config)
+            )
+    assert all(config_ids) and len(set(config_ids)) == 2
+    (record,) = _rows(base.with_suffix(".meta.jsonl"))
+    assert record["configs"] == {
+        config_ids[0]: {"block_sizes": [16]},
+        config_ids[1]: {"choice": {"('row', 0)": 8, "name": 2, "inf": 3}},
+    }
+    trials = [
+        row
+        for row in _rows(base.with_suffix(".trace.jsonl"))
+        if row["event"] == "trial"
+    ]
+    assert [row["config_id"] for row in trials] == config_ids
+    assert trials[1]["config"] == {"choice": {"('row', 0)": 8, "name": 2, "inf": 3}}
+
+
 def test_trace_selected_event_names_the_measured_config(tmp_path: Path) -> None:
     """A search can return a config no trial carried: a simpler config of
     the kernel it measured.  The event then names the measured config too,

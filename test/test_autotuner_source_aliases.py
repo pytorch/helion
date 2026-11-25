@@ -40,6 +40,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._testing.search_harness import mock_kernel
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import PatternSearch
+from helion.autotuner import base_search as base_search_module
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import BenchmarkProvider
@@ -1857,19 +1858,23 @@ def test_final_selection_record_names_the_returned_and_the_measured_config() -> 
 
 def test_a_run_without_a_final_selection_record_computes_no_config_ids() -> None:
     """A search without a final-selection record has no ids to update, so the
-    step does not compute any: a config whose canonical id cannot be
-    computed (a custom tunable whose value is a dict with tuple keys) is
-    simplified like any other instead of failing a search that succeeded."""
+    step does not compute any, whatever the config holds (a custom tunable
+    whose value is a dict with tuple keys, here, whose id is that of its
+    keys' ``str``)."""
     selected = _measured(5.0, 1, "a")
     selected.config.config["custom"] = {(1, 2): 3}
     simpler = helion.Config(num_warps=2)
-    with pytest.raises(TypeError):
-        canonical_config_id(selected.config)
+    assert canonical_config_id(selected.config) != canonical_config_id(
+        helion.Config.from_dict({**selected.config.config, "custom": {(1, 3): 3}})
+    )
     search, _hook = _selection_search(hashes={2: "a"}, simplified=simpler)
     search._selected_member = selected
     assert search._autotune_metrics.final_selection is None
 
-    assert search._simplified_selected_config(selected.config) is simpler
+    with patch.object(
+        base_search_module, "canonical_config_id", side_effect=AssertionError
+    ):
+        assert search._simplified_selected_config(selected.config) is simpler
 
 
 @pytest.mark.parametrize("simplifies", [True, False, "minimized"])

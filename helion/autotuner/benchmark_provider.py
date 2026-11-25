@@ -10,7 +10,6 @@ import functools
 import hashlib
 from itertools import count
 from itertools import starmap
-import json
 import logging
 import math
 from math import inf
@@ -110,6 +109,7 @@ from .progress_bar import iter_with_progress
 from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
 from .render_pool import CudaDeviceFacts
 from .render_pool import RenderAhead
+from .search_space_logger import canonical_config_json
 from .tensor_serialization import save_tensor_tree
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import sync_object
@@ -287,8 +287,14 @@ def _leaf_names(tree: object, prefix: str) -> list[str]:
 
 
 def _compile_config_failure_source_hash(config: Config) -> str:
-    """Return a stable ledger identity when compilation produced no callable."""
-    canonical = json.dumps(config.config, sort_keys=True, separators=(",", ":"))
+    """Return a stable ledger identity when compilation produced no callable.
+
+    The failure source hash and the config id both hash the text
+    ``canonical_config_json`` returns, which writes a value of a type JSON
+    cannot encode (an opaque choice of a custom tunable, a numpy integer) as
+    its ``str``.
+    """
+    canonical = canonical_config_json(config)
     return hashlib.sha256(
         _COMPILE_CONFIG_FAILURE_SOURCE_DOMAIN + canonical.encode("utf-8")
     ).hexdigest()

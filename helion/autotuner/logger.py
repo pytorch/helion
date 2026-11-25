@@ -99,11 +99,29 @@ def _logging_errors() -> Iterator[None]:
             )
 
 
+def _json_key(key: object) -> object:
+    """A mapping key as the log writers can write it.
+
+    A key JSON cannot encode (a tuple, say, in a custom tunable's value, or
+    a float that is not finite) is written as its ``str``; ``default`` never
+    sees keys. This is for a row a person reads. The text a config's id is
+    hashed from keeps such keys apart by another rule
+    (``search_space_logger._with_keyed_pairs``).
+    """
+    if (
+        key is None
+        or isinstance(key, (str, int))
+        or (isinstance(key, float) and math.isfinite(key))
+    ):
+        return key
+    return str(key)
+
+
 def _json_safe(value: object) -> object:
     if isinstance(value, float) and not math.isfinite(value):
         return str(value)
     if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
+        return {_json_key(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (tuple, list)):
         return [_json_safe(item) for item in value]
     return value

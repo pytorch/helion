@@ -21,6 +21,7 @@ from unittest.mock import Mock
 from unittest.mock import patch
 import zlib
 
+import numpy as np
 import pytest
 import torch
 
@@ -63,6 +64,7 @@ from helion.autotuner.metrics import KernelMetadata
 from helion.autotuner.pattern_search import InitialPopulationStrategy
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.search_space_logger import canonical_config_id
+from helion.autotuner.search_space_logger import canonical_config_json
 import helion.language as hl
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
@@ -697,6 +699,75 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(provider._benchmark_function.call_count, 5)
         self.assertEqual((later[0].perf, later[0].status), (1.0, "deduplicated"))
         self.assertTrue(provider.settles_source_aliases())
+
+    @pytest.mark.cpu_only
+    def test_failed_config_with_a_value_json_cannot_encode_fails_alone(self) -> None:
+        """A provider that deduplicates sources files a config whose compile
+        fails under a hash of the config. A value JSON cannot encode (a numpy
+        integer), or a mapping whose keys it cannot encode or sort, leaves
+        that the config's failure, not the batch's."""
+        provider = self._deduplicating_provider([1.0, 3.0])
+        compile_config = provider.kernel.compile_config
+
+        def compile_or_fail(config, allow_print):
+            if isinstance(config.block_sizes[0], np.integer) or "choice" in config:
+                raise RuntimeError("simulated compile_config failure")
+            return compile_config(config, allow_print)
+
+        provider.kernel.compile_config = compile_or_fail
+        failing = helion.Config(block_sizes=[np.int64(5)])
+        keyed = helion.Config(block_sizes=[7], choice={("row", 0): 8, "name": 1j})
+        configs = [
+            helion.Config(block_sizes=[2]),
+            failing,
+            keyed,
+            helion.Config(block_sizes=[3]),
+        ]
+
+        results = provider.benchmark(configs)
+
+        self.assertEqual(
+            [result.status for result in results], ["ok", "error", "error", "ok"]
+        )
+        hashes = {
+            _compile_config_failure_source_hash(config)
+            for config in (
+                failing,
+                keyed,
+                helion.Config(block_sizes=[np.int64(7)]),
+                helion.Config(block_sizes=[7], choice={("row", 1): 8, "name": 1j}),
+            )
+        }
+        self.assertEqual(len(hashes), 4)
+        # No entry is lost where two keys have one str(), and the text does
+        # not depend on the order a mapping was built in.
+        texts = [
+            canonical_config_json(helion.Config(choice=choice))
+            for choice in (
+                {1: 8, "1": 2},
+                {"1": 2, 1: 8},
+                {1: 9, "1": 2},
+                {"1": 2},
+                {("row", 0): {2: 1, "2": 1}},
+                {("row", 0): {"2": 1, 2: 1}},
+            )
+        ]
+        self.assertEqual(texts[0], texts[1])
+        self.assertEqual(texts[4], texts[5])
+        self.assertEqual(len({*texts}), 4)
+        self.assertEqual(texts[3], '{"choice":{"1":2}}')
+        # Nor is it the plain text of a config that spells the pairs out.
+        self.assertEqual(texts[0], 'keyed:{"choice":[["int:1",8],["str:1",2]]}')
+        spelled = helion.Config(choice=[["int:1", 8], ["str:1", 2]])
+        self.assertEqual(
+            canonical_config_json(spelled), '{"choice":[["int:1",8],["str:1",2]]}'
+        )
+        # The text of a config that JSON can encode is the plain encoding.
+        plain = helion.Config(block_sizes=[2], num_warps=4)
+        self.assertEqual(
+            canonical_config_json(plain),
+            json.dumps(plain.config, sort_keys=True, separators=(",", ":")),
+        )
 
     @pytest.mark.cpu_only
     def test_provider_reports_no_aliases_once_torch_distributed_is_up(self) -> None:

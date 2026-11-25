@@ -4311,12 +4311,32 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
     def format_kernel_decorator(self, config: ConfigLike, settings: Settings) -> str:
         """Return the @helion.kernel decorator capturing backend codegen settings."""
+        policy_part: str | None = None
         if self is not None and self.kernel.cute_structural_policy is not None:
-            config = self.config_envelope(config)
+            policy = self._structural_policy
+            if policy is None:
+                config = self.config_envelope(config)  # raises: not CuTe
+            else:
+                # The policy checks raise as in ``config_envelope``.
+                config = self._normalize_config(config)
+                # An envelope is JSON: it cannot hold a config with a value
+                # JSON cannot encode (an opaque choice of a custom tunable).
+                # The plain config is printed then, with the policy beside
+                # it, so that the report of such a config's compile failure
+                # does not raise itself and the line still binds the policy.
+                try:
+                    config = CuteStructuralConfig(config, policy)
+                except (TypeError, ValueError):
+                    policy_part = (
+                        "cute_structural_policy="
+                        f"helion.CuteStructuralPolicy.from_dict({policy.to_dict()!r})"
+                    )
         parts = [
             f"config={config.__repr__()}",
             f"static_shapes={settings.static_shapes}",
         ]
+        if policy_part is not None:
+            parts.append(policy_part)
         if settings.index_dtype is not None:
             parts.append(f"index_dtype={settings.index_dtype}")
         if settings.split_k_reduction != "accumulator":

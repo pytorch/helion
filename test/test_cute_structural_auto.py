@@ -5,6 +5,7 @@ from collections.abc import Sequence
 import copy
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -253,6 +254,36 @@ def test_custom_configs_are_only_consumed_once() -> None:
     assert kernel.cute_structural_policy is None
     assert configs.iterations == 1
     assert kernel.configs == [configs.config]
+
+
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("binding does not build device IR in ref eager mode")
+def test_decorator_of_a_config_no_envelope_can_hold_prints_the_plain_config() -> None:
+    bound = helion.kernel(_pointwise, settings=Settings(backend="cute")).bind(
+        (torch.empty(37),)
+    )
+    assert bound.kernel.cute_structural_policy == ALL_PASSES
+    config = helion.Config(block_sizes=[16])
+    decorator = bound.format_kernel_decorator(config, bound.settings)
+    assert "helion.CuteStructuralConfig(" in decorator
+    # An envelope is JSON. The autotuner prints this decorator when a
+    # candidate fails to compile: for a config with a value JSON cannot
+    # encode it falls back to the plain config rather than raise.
+    opaque = helion.Config(block_sizes=[np.int64(16)])
+    with pytest.raises(TypeError):
+        bound.config_envelope(opaque)
+    decorator = bound.format_kernel_decorator(opaque, bound.settings)
+    assert "helion.CuteStructuralConfig(" not in decorator
+    assert f"config={opaque!r}" in decorator
+    # The line still binds the kernel's policy, which the envelope carries
+    # for a config it can hold.
+    pasted = eval(decorator.removeprefix("@"), {"helion": helion, "np": np})
+    assert pasted(_pointwise).cute_structural_policy == ALL_PASSES
+    # Only the encoding falls back: an envelope of another policy is the
+    # error it was.
+    other = CuteStructuralConfig(config, CuteStructuralPolicy())
+    with pytest.raises(StructuralPolicyError, match="different structural policy"):
+        bound.format_kernel_decorator(other, bound.settings)
 
 
 @pytest.mark.parametrize("policy_request", [False, 1, "invalid", {}])

@@ -12,6 +12,7 @@ for autotuning, including:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import dataclasses
 import hashlib
 import json
@@ -21,8 +22,6 @@ import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from ..autotuner.config_spec import ConfigSpec
     from ..autotuner.config_spec import SearchDimensionInfo
     from ..runtime.config import Config
@@ -30,15 +29,58 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _with_keyed_pairs(value: object) -> object:
+    """``value`` in a form JSON can sort and write without losing an entry.
+
+    A mapping with a key that is not a string becomes the sorted list of its
+    ``[key, item]`` pairs, each key written as its type's name and its
+    ``str`` (``"int:1"``, ``"str:1"``, ``"tuple:('row', 0)"``): two keys
+    with one ``str`` stay two entries, and the text does not depend on the
+    order the mapping was built in. A mapping whose keys are all strings
+    stays a mapping.
+    """
+    if isinstance(value, Mapping):
+        items = [(key, _with_keyed_pairs(item)) for key, item in value.items()]
+        if all(isinstance(key, str) for key, _ in items):
+            return dict(items)
+        pairs = [[f"{type(key).__qualname__}:{key}", item] for key, item in items]
+        return sorted(pairs, key=lambda pair: (pair[0], _canonical_json(pair[1])))
+    if isinstance(value, (list, tuple)):
+        return [_with_keyed_pairs(item) for item in value]
+    return value
+
+
+def canonical_config_json(config: Config) -> str:
+    """A config's canonical (sorted) JSON, the text its ledger identities
+    hash. A value JSON cannot encode (an opaque choice of a custom tunable, a
+    numpy integer) is written as its ``str``. A config with a mapping whose
+    keys JSON cannot encode or sort (a tuple, a complex number, strings
+    beside integers) is written with every mapping that has a key that is
+    not a string as its sorted pairs (:func:`_with_keyed_pairs`), after the
+    marker ``keyed:``, which no plain encoding starts with: such a text
+    never equals that of a config that encodes plainly. Two configs that
+    both need the marker can share a text, where one holds a mapping and
+    the other the list of pairs that mapping is written as; the texts are
+    not one-to-one without it either (a numpy integer and its ``str``).
+    The text of a config that encodes without that is the plain encoding."""
+    try:
+        return _canonical_json(config.config)
+    except TypeError:
+        return "keyed:" + _canonical_json(_with_keyed_pairs(config.config))
+
+
 def canonical_config_id(config: Config) -> str:
-    """Stable 16-hex id for a config: sha256 of its canonical (sorted) JSON.
+    """Stable 16-hex id for a config: sha256 of its canonical text, which
+    is its sorted JSON wherever it has one (:func:`canonical_config_json`).
 
     The same config always maps to the same id, so it is safe as a set key for
     counting distinct configs. Shared with the autotuner dataset logger.
     """
-    canonical = json.dumps(
-        config.config, sort_keys=True, separators=(",", ":"), default=str
-    )
+    canonical = canonical_config_json(config)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
