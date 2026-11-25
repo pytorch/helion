@@ -656,6 +656,30 @@ def test_qwen3_5_megakernels_check_on_four_ranks(name: str) -> None:
     _run_on_four_ranks(name, "--check", needs=needs.get(name, ()))
 
 
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "glm5_3_moe_tp4",
+        "glm5_3_attn_front_tp4",
+        "glm5_3_attn_out_tp4",
+        "glm5_3_indexer_tp4",
+        "glm5_3_draft_eh_tp4",
+        "glm5_3_lm_head_tp4",
+    ],
+)
+def test_glm5_3_megakernels_check_on_four_ranks(name: str) -> None:
+    # Each check compares every rank with its torch reference (FP64 for the LM
+    # head) at every served window, and a second launch bitwise.
+    _run_on_four_ranks(
+        name, "--check", directory=PRETUNED_KERNELS_DIR / "megakernels" / "glm5_3_tp4"
+    )
+
+
 def test_pre_captured_graph_sweep_passes_resets(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

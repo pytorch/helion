@@ -6,9 +6,10 @@ GPU and at TP4 (which tensors stream through the ring), Muse Spark's served
 builds (every image of the decoder-layer megakernel at TP4 and TP8, and the LM
 head), and every Inkling-2-Small kernel build its vLLM driver makes (over a
 synthetic model). The GPT-OSS decode and verify layers' pinned ring configs are
-checked against ``ring_config_fields`` of the bound kernels, and the Qwen3.5
-TP4 kernels' pinned pointer slots and enabled DSMEM transports against theirs.
-Their checks run on GPUs in ``test_pretuned_kernels``."""
+checked against ``ring_config_fields`` of the bound kernels, the Qwen3.5 TP4
+kernels' pinned pointer slots and enabled DSMEM transports against theirs, and
+the GLM-5.3 TP4 verify and MTP draft kernels' pinned configs at every served
+window. Their checks run on GPUs in ``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -579,4 +580,179 @@ def test_qwen3_5_pinned_slots(name: str) -> None:
     graph = bound.host_function.device_ir.tile_dependency_graph
     candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
     flags = kernel.configs[0].config.get("cross_loop_dsmem", [False] * len(candidates))
+    assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
+
+
+# The GLM-5.3 TP4 kernels (``glm5_3_tp4/``) bound at their served windows: the
+# target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one row:
+# the attention, eh and LM head kernels) and its extend (6 rows). The MoE pins
+# its pointer accesses by indexing slot (``_POINTER_OPS``) and its DSMEM
+# transports (tensor and root) like the Qwen3.5 MoE; the others pin their ring
+# indexing and warp specialization (``ring_config_fields`` of ``RING_LOADS``).
+# One table serves both windows: a window that binds fewer memory ops (the
+# attention output's longer splits past 4 rows) leaves the table's trailing
+# entries, pointer accesses, unread.
+_GLM5_3_HIDDEN = 6144
+_GLM5_3_KERNELS = {
+    "glm5_3_moe_tp4": ((6,), [("norm_partial", 10), ("norm_input", 10)]),
+    "glm5_3_attn_front_tp4": ((6, 1), []),
+    "glm5_3_attn_out_tp4": ((6, 1), []),
+    "glm5_3_indexer_tp4": ((6,), []),
+    "glm5_3_draft_eh_tp4": ((1, 6), []),
+    "glm5_3_lm_head_tp4": ((1,), []),
+}
+
+
+def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
+    """Kernel ``name``'s arguments for a ``tokens``-row window, uninitialized:
+    binding needs only shapes, strides and dtypes."""
+    from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
+    from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
+    from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
+    from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_out_tp4 import SCALE_LOG2
+
+    bf16, e4m3, H = torch.bfloat16, torch.float8_e4m3fn, _GLM5_3_HIDDEN
+
+    def empty(*size: int, dtype: torch.dtype = torch.float32) -> torch.Tensor:
+        return torch.empty(*size, dtype=dtype)
+
+    def partial(cols: int) -> torch.Tensor:
+        return symmetric_partials(tokens, cols, group_name, _CPU)[0]
+
+    a, i = _setup.ATTN_SHAPE, _setup.INDEXER_SHAPE
+    if name == "glm5_3_moe_tp4":
+        m = _setup.MOE_SHAPE
+        E, N, SHI = m.num_experts, m.intermediate, m.shared_intermediate
+        weights = {
+            "router": empty(E, H, dtype=bf16),
+            "bias": empty(E),
+            "w13": empty(E, 2 * N, H // 2, dtype=torch.uint8),
+            "w13s": empty(E, 2 * N, H // 16, dtype=e4m3),
+            "w2": empty(E, H, N // 2, dtype=torch.uint8),
+            "w2s": empty(E, H, N // 16, dtype=e4m3),
+            "alpha1": empty(E),
+            "alpha2": empty(E),
+            "input_global": empty(1),
+            "act_global": empty(1),
+            "sw13": empty(2 * SHI, H, dtype=bf16),
+            "sw2": empty(H, SHI, dtype=bf16),
+        }
+        return (
+            empty(tokens, H, dtype=bf16),
+            *_setup.moe_weight_args(weights),
+            empty(tokens, H, dtype=bf16),
+            empty(H, dtype=bf16),
+            partial(H),
+            group_name,
+        )
+    if name == "glm5_3_attn_front_tp4":
+        return (
+            empty(tokens, H, dtype=bf16),
+            empty(a.q_lora // 4, H, dtype=bf16),
+            empty(a.kv_lora + a.rope, H, dtype=bf16),
+            empty(a.q_lora, dtype=bf16),
+            empty(a.kv_lora, dtype=bf16),
+            empty(a.heads * (a.nope + a.rope), a.q_lora, dtype=bf16),
+            empty(a.heads, a.kv_lora, a.nope, dtype=bf16),
+            empty(32768, a.rope),
+            empty(tokens, dtype=torch.int64),
+            empty(tokens, dtype=torch.int64),
+            empty(4096, a.kv_lora + a.rope, dtype=e4m3),
+            partial(a.q_lora // 4),
+            group_name,
+        )
+    if name == "glm5_3_attn_out_tp4":
+        return (
+            empty(tokens, a.heads, a.kv_lora + a.rope, dtype=e4m3),
+            empty(4096, a.kv_lora + a.rope, dtype=e4m3),
+            empty(tokens, a.top_k, dtype=torch.int32),
+            empty(a.heads, a.v_head, a.kv_lora, dtype=bf16),
+            empty(H, a.heads * a.v_head, dtype=bf16),
+            SCALE_LOG2,
+            empty(tokens, H, dtype=bf16),
+            empty(H, dtype=bf16),
+            partial(H),
+            group_name,
+        )
+    if name == "glm5_3_indexer_tp4":
+        # A served CUDA graph's page table (the max context's pages).
+        return (
+            empty(tokens, H, dtype=bf16),
+            empty(tokens, i.q_lora, dtype=bf16),
+            empty(192, H, dtype=bf16),
+            empty(i.heads * i.head_dim, i.q_lora, dtype=bf16),
+            empty(i.head_dim),
+            empty(i.head_dim),
+            empty(32768, i.rope),
+            empty(tokens, dtype=torch.int64),
+            *_setup.cache_views(empty(4096, 132 * i.page, dtype=torch.uint8)),
+            empty(3170, dtype=torch.int32),
+            empty(tokens, dtype=torch.int32),
+            _setup.INDEXER_WEIGHT_SCALE,
+        )
+    if name == "glm5_3_draft_eh_tp4":
+        return (
+            empty(tokens, dtype=torch.int64),
+            empty(_setup.VOCAB, H, dtype=bf16),
+            empty(tokens, H, dtype=bf16),
+            empty(H, dtype=bf16),
+            empty(H, dtype=bf16),
+            empty(H // 4, 2 * H, dtype=bf16),
+            empty(H, dtype=bf16),
+            partial(H // 4),
+            group_name,
+        )
+    ws = lm_head.make_workspaces(tokens, group_name, 4, device=_CPU)
+    return (
+        empty(tokens, H, dtype=bf16),
+        empty(_setup.VOCAB // 4, H, dtype=bf16),
+        ws.shard,
+        empty(tokens, 4, _setup.VOCAB // 4),
+        ws.block_max,
+        ws.block_arg,
+        ws.rank_max,
+        ws.rank_arg,
+        ws.need_logits,
+        ws.greedy_ids,
+        group_name,
+        0,
+        4,
+    )
+
+
+@_needs_gluon
+@pytest.mark.parametrize(
+    ("name", "tokens"),
+    [
+        (name, tokens)
+        for name, (windows, _) in _GLM5_3_KERNELS.items()
+        for tokens in windows
+    ],
+)
+def test_glm5_3_pinned_config(name: str, tokens: int) -> None:
+    from pretuned_kernels.megakernels._ring_config import ring_config_fields
+
+    module = importlib.import_module(f"pretuned_kernels.megakernels.glm5_3_tp4.{name}")
+    kernel = getattr(module, name)
+    config = kernel.configs[0].config
+    with _modelled_ranks(4) as group:
+        bound = kernel.bind(_glm5_3_args(name, group.group_name, tokens))
+    if hasattr(module, "_POINTER_OPS"):
+        facts = {
+            f.indexing_index: f"{f.kind} {f.tensor_name}"
+            for f in bound.config_spec.memory_op_facts
+        }
+        assert {
+            slot: facts[slot] for slot in module._POINTER_OPS
+        } == module._POINTER_OPS
+        assert len(facts) == module._MEMORY_OPS
+    else:
+        for key, derived in ring_config_fields(bound, module.RING_LOADS).items():
+            pinned = config[key]
+            trailing = len(pinned) - len(derived) if key == "indexing" else 0
+            assert pinned == derived + ["pointer"] * trailing, key
+    graph = bound.host_function.device_ir.tile_dependency_graph
+    candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
+    flags = config.get("cross_loop_dsmem", [False] * len(candidates))
+    dsmem = _GLM5_3_KERNELS[name][1]
     assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem

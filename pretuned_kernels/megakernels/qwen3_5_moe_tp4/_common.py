@@ -1,7 +1,8 @@
 """Helpers of the Qwen3.5 TP4 MoE megakernels (the MoE and the merged MoE + GDN
 layer): the 16-group scale tiles, the BF16 routing keys and the routing itself (a
-token's top-k and the window's distinct experts); the NVFP4 rounding and the
-128-row scale tiles are DeepSeek's (``deepseek_v3_moe_nvfp4/_common.py``)."""
+token's top-k and the window's distinct experts) and a token's picks as an expert
+bitmap (``pick_bits``, also GLM-5.3's); the NVFP4 rounding and the 128-row scale
+tiles are DeepSeek's (``deepseek_v3_moe_nvfp4/_common.py``)."""
 
 from __future__ import annotations
 
@@ -104,3 +105,16 @@ def route(
         0,
     )
     return ids, exps / torch.sum(exps), torch.sum(bits, dim=1)
+
+
+def pick_bits(ids: torch.Tensor, picked: torch.Tensor, words: int) -> torch.Tensor:
+    """A token's picks as a bitmap of ``words`` int32 words (bit b of word w:
+    expert 32 w + b), the bitmap of ``route`` for ids any router picks; the
+    picks are distinct, so the sum of their bits is their union."""
+    lanes = hl.arange(words)
+    bits = torch.where(
+        ((ids >> 5)[None, :] == lanes[:, None]) & picked[None, :],
+        1 << (ids & 31)[None, :],
+        0,
+    )
+    return torch.sum(bits, dim=1)

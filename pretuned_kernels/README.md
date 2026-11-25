@@ -16,11 +16,12 @@ Each kernel module has a `main()` that benchmarks against one or more named
 reference baselines, with these exceptions. The Llama, Qwen3-8B and DeepSeek-V3
 speculative-decoding verify megakernels so far have only a
 `correctness_check()`. The Muse Spark layer megakernel (`muse_spark/layer.py`),
-the GPT-OSS-120B layers (`gpt_oss_120b/`) and the Qwen3.5 TP4 MoE
-(`qwen3_5_moe_tp4/qwen3_5_moe_tp4.py`) run their checks in `main()` and time the
-kernel alone (their baseline is the serving engine's layer); the merged Qwen3.5
-layer (`qwen3_5_moe_tp4/qwen3_5_layer_tp4.py`) is timed against its two
-standalone kernels. The Inkling-2-Small kernels (`inkling2_small/`) run inside
+the GPT-OSS-120B layers (`gpt_oss_120b/`), the Qwen3.5 TP4 MoE
+(`qwen3_5_moe_tp4/qwen3_5_moe_tp4.py`) and the GLM-5.3 TP4 kernels
+(`glm5_3_tp4/`) run their checks in `main()` and time the kernel alone (their
+baseline is the serving engine's layer); the merged Qwen3.5 layer
+(`qwen3_5_moe_tp4/qwen3_5_layer_tp4.py`) is timed against its two standalone
+kernels. The Inkling-2-Small kernels (`inkling2_small/`) run inside
 vLLM and have neither (see their README).
 
 ## File structure
@@ -64,6 +65,7 @@ pretuned_kernels/
     ├── qwen3_5_moe_tp4/              # Qwen3.5 NVFP4 MoE + all-reduce + RMSNorm, TP4 verify; merged MoE + GDN layer
     ├── qwen3_5_gdn_tp4/              # Qwen3.5 Gated-DeltaNet mixer, TP4 verify
     ├── qwen3_5_attn_tp4/             # Qwen3.5 full-attention mixer, TP4 verify
+    ├── glm5_3_tp4/                   # GLM-5.3 NVFP4 TP4 verify (MLA, DSA indexer, MoE) and MTP draft
     ├── llama32_1b_decode_layer_bf16/ # Llama-3.2-1B BF16 decode and verify layers
     ├── gemma4_a4b_moe/               # Gemma 4 26B-A4B MoE
     ├── gpt_oss_moe/                  # gpt-oss MoE
@@ -120,6 +122,7 @@ At runtime Helion picks the file matching the current GPU.
 | `qwen3_5_gdn_mixer_tp4` | Qwen3.5 Gated-DeltaNet mixer (in_proj to the next RMSNorm) at TP4, 7-token verify window | SGLang's target-verify kernels per stage, torch for the projections and the all-reduce + norm (check); SGLang's stock sequence without the all-reduce (timing) |
 | `qwen3_5_attn_mixer_tp4` | Qwen3.5 full-attention mixer (FP8 paged KV cache) at TP4, 7-token verify window, committed contexts 2048 and 8192 | SGLang's target-verify kernels per stage (`trtllm_mha`), torch for the FP8 projections and the all-reduce + norm (check); SGLang's stock sequence without the all-reduce (timing) |
 | `qwen3_5_layer_tp4` | The Qwen3.5 MoE and the next layer's GDN mixer as one launch | the two standalone kernels (bitwise check and timing) |
+| `glm5_3_tp4` | GLM-5.3 NVFP4 at TP4, 6-token verify window: MLA prologue, sparse MLA + o_proj + all-reduce + norm, DSA indexer logits, MoE + all-reduce + norm; MTP draft input and LM head | torch references on synthetic weights (check); timed with cold weights, alone or (draft input, LM head) against the stock chain (README: served in SGLang) |
 | `inkling2_small` | Inkling-2-Small TP4 / EP4 verify, 8 rows, local / block / global attention layers and NVFP4 / MXFP8 MoE | the stock vLLM Inkling 2 path, end to end in vLLM |
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
 
@@ -207,8 +210,8 @@ python softmax.py
 ```
 
 The tensor-parallel modules (`deepseek_v3_*_tp/`, `muse_spark/`,
-`qwen3_5_*_tp4/`) run under `torchrun` on four local GPUs (the Muse Spark layer
-also on eight); their module docstrings give the command.
+`qwen3_5_*_tp4/`, `glm5_3_tp4/`) run under `torchrun` on four local GPUs (the
+Muse Spark layer also on eight); their module docstrings give the command.
 
 The external grouped-GEMM references need explicit pinned checkouts:
 

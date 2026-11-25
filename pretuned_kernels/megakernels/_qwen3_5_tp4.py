@@ -109,6 +109,19 @@ def say(text: str) -> None:
     sys.stdout.flush()
 
 
+def verdict(ok: bool, group: dist.ProcessGroup, name: str) -> None:
+    """Raise on every rank if the check failed on any: the ranks all-reduce
+    their results first, so no rank leaves early and strands the others in a
+    later collective."""
+    failed = torch.tensor([0 if ok else 1], dtype=torch.int32, device="cuda")
+    dist.all_reduce(failed, group=group)
+    if failed.item():
+        raise AssertionError(
+            f"rank {group.rank()}: {name} differs from its reference "
+            f"({failed.item()} rank(s) failed)"
+        )
+
+
 def same(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Bitwise equality: floats are compared as same-width integers, so ``-0.0``
     differs from ``+0.0`` and equal NaN bit patterns match."""
