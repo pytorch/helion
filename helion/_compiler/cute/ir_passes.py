@@ -79,12 +79,14 @@ def canonicalize_traced_graphs_pass(
     """Graph rewrites that must precede ``prepare_graph_lowerings``:
     reduction canonicalization, the one-hot sum fold, scaled-contraction and
     MXFP8 exposure, the no-op store / accumulation / u32-multiply peepholes,
+    the flat gather lane's place in its index's add chain,
     affine-reduction factoring under ``fast_math`` and the half-precision
     atomic output promotion (a host-AST rewrite as well as a graph one).
     The nested graphs' arguments follow the values the rewrites replace
     (``_remap_node_args``)."""
     from .canonicalize_reductions import canonicalize_reductions
     from .elide_split_join import elide_split_join_roundtrips
+    from .flat_gather_lane import reassociate_flat_gather_lanes
     from .fold_noop_stores import fold_noop_stores
     from .fold_one_hot_reductions import fold_one_hot_reductions
     from .fuse_mm_accumulation import fuse_mm_accumulation
@@ -101,6 +103,7 @@ def canonicalize_traced_graphs_pass(
     for graph_info in device_ir.graphs:
         replaced.update(elide_split_join_roundtrips(graph_info.graph))
         fold_noop_stores(graph_info.graph)
+        replaced.update(reassociate_flat_gather_lanes(graph_info.graph, device_ir))
         fuse_mm_accumulation(graph_info)
         replaced.update(fuse_u32_multiply(graph_info.graph))
         fuse_native_s2f6(
