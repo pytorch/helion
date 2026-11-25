@@ -13,6 +13,7 @@ from typing import Any
 from typing import cast
 
 from .block_scaled_config import block_scaled_workspace_shape
+from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
 
 if TYPE_CHECKING:
@@ -62,13 +63,6 @@ class _TileGeometry:
 
 
 _BYTE_REPLICATE = 0x0101010101010101
-
-
-def _scale_position(padded_groups: int) -> str:
-    return (
-        f"(row // 128 * {padded_groups // 4} + group // 4) * 512"
-        " + (row % 32) * 16 + ((row % 128) // 32) * 4 + group % 4"
-    )
 
 
 def preparation_source(plan: Mapping[str, object]) -> str:
@@ -138,7 +132,6 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             lines.append(
                 f"    {source}_words = cute.make_tensor(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint64), cute.make_layout(({cast('int', plan[side + '_span']) // 8},)))"
             )
-    scale_position = _scale_position(padded_groups)
     for (side, source, scale, rows, padded_rows, q_offset, sf_offset), (
         mode,
         first,
@@ -198,7 +191,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             lines.extend(
                 (
                     f"            words[{q_offset // 8} + row * {padded_groups} + group] = word",
-                    f"            sf_position = {sf_offset} + {scale_position}",
+                    f"            sf_position = {blocked_scale_position(sf_offset, 'row', 'group', padded_groups)}",
                     "            workspace[sf_position] = sf",
                 )
             )
@@ -299,7 +292,7 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             )
         lines.extend(
             (
-                f"                sf_words[({sf_offset} + {scale_position}) // 4] = packed",
+                f"                sf_words[({blocked_scale_position(sf_offset, 'row', 'group', padded_groups)}) // 4] = packed",
             )
         )
     lines.extend(

@@ -43,6 +43,18 @@ def _is_call(node: object, target: object) -> bool:
     )
 
 
+def call_node(node: object, target: object, nargs: int) -> torch.fx.Node | None:
+    """``node`` when it calls ``target`` with ``nargs`` positional arguments and no keywords, else None."""
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.target is target
+        and len(node.args) == nargs
+        and not node.kwargs
+    ):
+        return node
+    return None
+
+
 def _binary_args(
     node: object, targets: tuple[object, ...], *, exact_arity: bool = True
 ) -> tuple[object, object] | None:

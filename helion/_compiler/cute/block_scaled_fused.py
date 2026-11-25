@@ -18,7 +18,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from .block_scaled_config import block_scaled_workspace_shape
-from .block_scaled_prepare import _scale_position
+from .mxfp8_prepare import blocked_scale_position
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -92,7 +92,7 @@ def _swizzled_scales(
     a tensor that holds the ``padded_rows`` rows of the consumer's descriptor."""
     if scale_span < padded_rows * padded_groups:
         return False
-    position = _compile(_scale_position(padded_groups))
+    position = _compile(blocked_scale_position(0, "row", "group", padded_groups))
     recipe = _compile(scale_address)
     row_samples, group_samples = _sample(rows, groups)
     return all(

@@ -38,6 +38,8 @@ from ..type_info import SequenceType
 from ..type_info import TensorAttributeType
 from ..type_info import TensorType
 from ..variable_origin import GridOrigin
+from .block_scaled_match import k_contiguous_rows
+from .block_scaled_match import mn_major_scale_words
 from .block_scaled_mma import _metadata_resolver
 from .promote_output_axis import _FRESH_FACTORIES
 from .promote_output_axis import _FRESH_STRIDED_FACTORIES
@@ -716,22 +718,10 @@ def match_registered_mxfp8(
         for tensor, extent in ((scales[0], m), (scales[1], n)):
             if tuple(map(resolve, tensor.shape)) != (extent, (k + 127) // 128):
                 return None
-            row_stride, column_stride = map(resolve, tensor.stride())
-            if (
-                row_stride != 1
-                or column_stride is None
-                or column_stride < extent
-                or column_stride % 4
-            ):
+            if not mn_major_scale_words(tuple(map(resolve, tensor.stride())), extent):
                 return None
         for tensor in (a, b):
-            row_stride, column_stride = map(resolve, tensor.stride())
-            if (
-                column_stride != 1
-                or row_stride is None
-                or row_stride < k
-                or row_stride % 16
-            ):
+            if not k_contiguous_rows(tuple(map(resolve, tensor.stride())), k):
                 return None
         if any(env.tensor_input_source(tensor) is None for tensor in (a, b, *scales)):
             return None

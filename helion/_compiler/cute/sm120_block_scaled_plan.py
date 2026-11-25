@@ -14,7 +14,7 @@ A new plan kind (``format``):
 * subclass ``Sm120BlockScaledPlan``: set ``FORMAT``, give ``workspace_bytes``, and return the extra tensor operands
   of its host entry from ``extra_tensors`` (role -> tensor, passed after ``out``; each ``<role>_name`` must be
   listed in ``host_metadata._PLAN_TENSOR_NAME_KEYS``) and its own wrapper-dict keys from ``wrapper_options``;
-* prove the operands with ``row_major_output``, ``scale_byte_address`` and ``bindable_tensors``;
+* prove the operands with ``row_major_output``, ``scale_operand`` and ``bindable_tensors``;
 * register its host entry builder in ``sm120_block_scaled_entry.ENTRY_BUILDERS`` and its planner in
   ``block_scaled_mma.plan_block_scaled``, and set ``ConfigSpec.cute_sm120_block_scaled_available`` from its
   expose step (the same proof), which makes ``cute_scaled_mma`` default to the native plan on SM120.
@@ -173,17 +173,20 @@ def row_major_output(output: torch.Tensor, n: int) -> bool:
     )
 
 
-def scale_byte_address(scale: torch.Tensor) -> str | None:
-    """Byte offset of the E8M0 scale of (``row``, ``group``) (``mxfp8_prepare.scale_byte_offset``) in a [rows,
-    groups] byte tensor (uint8 / float8_e8m0fnu) or in packed int32 words [rows, ceil(groups / 4)] (four groups per
-    word, low byte first); None when a scale stride is not keyed."""
+def scale_operand(tensor: torch.Tensor, scale: torch.Tensor) -> Sm120Operand | None:
+    """The ``Sm120Operand`` of ``tensor`` and its block ``scale``; None when a scale stride is not keyed.
+
+    Its ``scale_address`` is the byte offset of the scale of (``row``, ``group``) (``mxfp8_prepare.scale_byte_offset``):
+    in a [rows, groups] byte tensor (E8M0 ``uint8`` / ``float8_e8m0fnu``), or in packed int32 words
+    [rows, ceil(groups / 4)] (four groups per word, low byte first)."""
     env = CompileEnvironment.current()
-    row_stride, column_stride = (env.keyed_hint(s) for s in scale.stride())
-    if row_stride is None or column_stride is None:
+    row_stride, group_stride = (env.keyed_hint(s) for s in scale.stride())
+    if row_stride is None or group_stride is None:
         return None
-    return scale_byte_offset(
-        row_stride, column_stride, packed_words=scale.dtype == torch.int32
+    address = scale_byte_offset(
+        row_stride, group_stride, packed_words=scale.dtype == torch.int32
     )
+    return Sm120Operand(tensor, scale, address)
 
 
 def bindable_tensors(

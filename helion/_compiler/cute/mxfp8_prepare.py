@@ -23,6 +23,19 @@ def _plan_int(plan: Mapping[str, object], key: str, default: int) -> int:
     return value
 
 
+def blocked_scale_position(
+    offset: int, row: str, group: str, padded_groups: int
+) -> str:
+    """The workspace byte of scale (``row``, ``group``), ``offset`` bytes into the workspace, in the 32x4x4 blocked
+    scale-factor layout the block-scaled MMAs read: 512-byte atoms of 128 rows by 4 groups, ``padded_groups // 4``
+    atoms per 128-row band; in an atom, row ``r`` starts at byte ``(r % 32) * 16 + (r % 128) // 32 * 4`` and holds
+    its 4 groups in consecutive bytes.  ``row`` and ``group`` name kernel variables."""
+    return (
+        f"{offset} + ({row} // 128 * {padded_groups // 4} + {group} // 4) * 512 + ({row} % 32) * 16"
+        f" + (({row} % 128) // 32) * 4 + {group} % 4"
+    )
+
+
 def scale_preparation_source(
     m: int,
     n: int,
@@ -63,7 +76,7 @@ def scale_preparation_source(
             "        sf = cutlass.Uint8(0)",
             f"        if row < {rows} and group < {groups}:",
             f"            sf = cutlass.Uint8(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint8)[{address}])",
-            f"        position = {offset} + (row // 128 * {padded_groups // 4} + group // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + group % 4",
+            f"        position = {blocked_scale_position(offset, 'row', 'group', padded_groups)}",
             "        workspace[position] = sf",
         ]
     return "\n".join(lines) + "\n", total

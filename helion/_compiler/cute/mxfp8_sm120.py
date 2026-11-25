@@ -36,7 +36,7 @@ from .sm120_block_scaled_plan import Sm120BlockScaledPlan
 from .sm120_block_scaled_plan import Sm120Operand
 from .sm120_block_scaled_plan import bindable_tensors
 from .sm120_block_scaled_plan import row_major_output
-from .sm120_block_scaled_plan import scale_byte_address
+from .sm120_block_scaled_plan import scale_operand
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -88,20 +88,15 @@ def sm120_mxfp8_operands(
         or not row_major_output(output, match.n)
     ):
         return None
-    lhs_address, rhs_address = (
-        scale_byte_address(match.scale_a),
-        scale_byte_address(match.scale_b),
-    )
-    if lhs_address is None or rhs_address is None:
+    lhs = scale_operand(match.lhs, match.scale_a)
+    rhs = scale_operand(match.rhs, match.scale_b)
+    if lhs is None or rhs is None:
         return None
     if not bindable_tensors(
         (match.lhs, match.rhs, match.scale_a, match.scale_b), output, bound=bound
     ):
         return None
-    return (
-        Sm120Operand(match.lhs, match.scale_a, lhs_address),
-        Sm120Operand(match.rhs, match.scale_b, rhs_address),
-    )
+    return lhs, rhs
 
 
 def generic_lowering_refuses(match: Mxfp8Match) -> bool:
