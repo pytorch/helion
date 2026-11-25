@@ -4,8 +4,8 @@ A bf16, fp16 or int16 element load has no ``cute.arch.load`` placeholder to
 carry the ``load_eviction_policies`` value of its slot: its scalar load
 lowers to ``nvvm.load.ext``, which rejects cache modifiers.  The passes that
 load such element loads' values as packets after lowering (the lane
-vectorizer of ``affine_vector_io``, the literal-offset merge) give the packet
-the hint every load of its tensor names, as the
+vectorizer of ``affine_vector_io``, the literal-offset merge, the staged-load
+image fill) give the packet the hint every load of its tensor names, as the
 packets of the load lowering carry their slot's: an L1 priority or the
 streaming operator as a ``cute.arch.load`` keyword, an L2 policy through its
 helper, a predicated packet's as its priority argument.  A tensor whose
@@ -95,12 +95,25 @@ def _cat_channel_sums(
 _CAT_SUMS = helion.kernel(_cat_channel_sums, backend="cute", static_shapes=True)
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _copy3d(x: torch.Tensor, out: torch.Tensor) -> None:
+    for tile_z, tile_y, tile_x in hl.tile(out.size()):
+        out[tile_z, tile_y, tile_x] = x[tile_z, tile_y, tile_x]
+
+
 # A flat tile of 4096 elements: 128 threads of four 8-element vectors.
 _FLAT = {
     "block_sizes": [128, 32],
     "flatten_loops": [True],
     "num_threads": [8, 16],
     "cute_vector_widths": [1, 8],
+}
+# The store side of a transposing copy's [1, 64, 64] tile, its x tile staged.
+_STAGED = {
+    "block_sizes": [1, 64, 64],
+    "num_threads": [1, 16, 8],
+    "cute_vector_widths": [1, 1, 8],
+    "cute_staged_load": True,
 }
 _BOUND: dict[tuple[str, torch.dtype], BoundKernel[object]] = {}
 
@@ -127,6 +140,9 @@ def _bound(name: str, dtype: torch.dtype) -> BoundKernel[object]:
             a = torch.empty(3 * c0 * hw, dtype=dtype)
             b = torch.empty(3 * c1 * hw, dtype=dtype)
             _BOUND[key] = cpu_bind(_CAT_SUMS, (a, b, torch.empty(c0 + c1), c0, c1, hw))
+        elif name == "copy":
+            x = torch.empty(2, 192, 128, dtype=dtype).transpose(1, 2)
+            _BOUND[key] = cpu_bind(_copy3d, (x, torch.empty(2, 128, 192, dtype=dtype)))
         else:
             x = torch.empty(4096, 32, dtype=torch.bfloat16)
             kernel = _spelled_scale_bias if name == "spelled" else _scale_bias
@@ -261,3 +277,16 @@ def test_a_literal_offset_packet_takes_the_hint_its_slots_agree_on(
     (value,) = _packets(code, "_helion_literal_vec")["pairs"]
     assert value.startswith(f"{head}pairs.iterator + "), value
     assert value.endswith(f"ir.VectorType.get([2], cutlass.Uint16.mlir_type){tail}")
+
+
+@pytest.mark.parametrize(
+    ("policy", "tail"),
+    [("", ")"), ("first", ", level1_eviction_priority='evict_first')")],
+)
+def test_the_staged_image_fill_takes_the_hint(policy: str, tail: str) -> None:
+    code = _code(
+        "copy", torch.bfloat16, {**_STAGED, "load_eviction_policies": [policy]}
+    )
+    fill = _packets(code, "_cta_image_packet")["x"]
+    assert len(fill) == 4, fill
+    assert all(value.endswith(f"{_VECTOR}{tail}") for value in fill), fill
