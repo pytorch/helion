@@ -95,11 +95,16 @@ import helion
 import helion.language as hl
 
 # Config.indexing slots lowered as pointer accesses (``config_spec.memory_op_facts``;
-# see ``qwen3_5_moe_tp4``): the core's checkpoint rows and history keys, row
-# gathers kept pointer accesses (as TMA gathers: not measured); every other
-# memory op is a tensor descriptor.
+# see ``qwen3_5_moe_tp4``): the core's checkpoint rows, history keys and window
+# q / k rows, row gathers kept pointer accesses (as TMA gathers: not measured);
+# every other memory op is a tensor descriptor.
 _MEMORY_OPS = 90
-_POINTER_OPS = {45: "load h0_2", 46: "load kc2"}
+_POINTER_OPS = {
+    45: "load h0_2",
+    46: "load kc2",
+    47: "load mixed_qkv",
+    48: "load mixed_qkv",
+}
 
 
 def _indexing() -> list[str]:

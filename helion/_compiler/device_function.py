@@ -467,8 +467,9 @@ class DeviceFunction:
         self.host_grid_size_exprs: set[sympy.Expr] = set()
         self._device_grid_products: dict[sympy.Expr, str] = {}
         self._tensor_args: dict[torch.Tensor, TensorArg] = {}
+        # By (tensor, box, swizzle, host-built, rows of a gather's buffer).
         self._tensor_descriptor_args: dict[
-            tuple[torch.Tensor, str, bool | None, bool], TensorDescriptorArg
+            tuple[torch.Tensor, str, bool | None, bool, int], TensorDescriptorArg
         ] = {}
         self.prefetch_map_args: dict[tuple[torch.Tensor, tuple[int, ...]], str] = {}
         self._expr_args: dict[sympy.Expr, NumericArgument] = {}
@@ -1575,9 +1576,12 @@ class DeviceFunction:
         *,
         ring_swizzle: bool | None = None,
         force_host: bool = False,
+        gather_rows: int = 0,
     ) -> TensorDescriptorArg:
         """``ring_swizzle`` set: a Gluon host descriptor filling the ring's
-        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales."""
+        slots (``gluon_ring.ring_descriptor``), swizzled unless it holds scales;
+        ``gather_rows``: a TMA gather's, its one-row box laid out for that many
+        rows (``indexing_strategy._row_gather``)."""
         host_function = HostFunction.current()
         block_size_expr = ", ".join(map(self.literal_expr, block_size))
         # A gluon plain descriptor is the ring's swizzled one: one per box (an
@@ -1588,12 +1592,13 @@ class DeviceFunction:
             force_host
             or CompileEnvironment.current().backend.host_tensor_descriptors(self.config)
         )
-        key = (fake_value, block_size_expr, swizzle, use_host)
+        key = (fake_value, block_size_expr, swizzle, use_host, gather_rows)
         if key not in self._tensor_descriptor_args:
             origin = host_function.tensor_argument_origin(fake_value)
             desc_name = self.new_var(
                 origin.suggest_var_name()
                 + ("_desc" if ring_swizzle is None else "_ring_desc")
+                + ("_gather" if gather_rows else "")
             )
             env = CompileEnvironment.current()
 
@@ -1652,6 +1657,8 @@ class DeviceFunction:
                 else:
                     descriptor = "_helion_ring.ring_descriptor("
                 ring_layout = "" if ring_swizzle is None else f", {ring_swizzle}"
+                if gather_rows:
+                    ring_layout += f", gather_rows={gather_rows}"
                 arg = TensorDescriptorArg(
                     desc_name,
                     fake_value,

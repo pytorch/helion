@@ -29,6 +29,7 @@ from helion._testing import skipUnlessGluon
 from helion._testing.gluon_kernels import filled_after_a_lagging_body
 from helion._testing.gluon_kernels import filled_beside_two_dots
 from helion._testing.gluon_kernels import gather_rms_norm
+from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
@@ -2569,6 +2570,44 @@ class TestGluonRing(TestCase):
                 # (Its barrier, set up per tile, is invalidated after the loop.)
                 self.assertIn("acc_free(tmem_mma)", code)
                 self.assertNotIn("tl.dot(", code)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_row_gathers(self) -> None:
+        """Rows an index tensor names, under tensor-descriptor indexing, are TMA
+        gathers: issued together, each waited for before its first read, and
+        read in place by MMAs in both orders; bitwise the pointer gathers'."""
+        torch.manual_seed(0)
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            cache = torch.randn([4096, 192], device=DEVICE).to(dtype)
+            rows = torch.randint(0, 4096, [6, 128], device=DEVICE, dtype=torch.int32)
+            q = (0.1 * torch.randn([6, 16, 192], device=DEVICE)).to(dtype)
+            spec = gathered_attention.bind((cache, rows, q)).config_spec
+            outs = {}
+            for indexing in ("pointer", "tensor_descriptor"):
+                code, outs[indexing] = code_and_output(
+                    gathered_attention,
+                    (cache, rows, q),
+                    block_sizes=[],
+                    indexing=[
+                        indexing if f.tensor_name == "cache" else "pointer"
+                        for f in spec.memory_op_facts
+                    ],
+                )
+            with self.subTest(dtype=dtype):
+                gathers = re.findall(r"tl\.gather_tensor_descriptor\(.*\)", code)
+                self.assertEqual(len(gathers), 2)
+                for gather in gathers:
+                    self.assertIn("TRANSPOSED=False, DEFER=True", gather)
+                self.assertEqual(code.count("_helion_gluon.copy_wait("), 2)
+                self.assertTrue(torch.equal(outs["pointer"], outs["tensor_descriptor"]))
+                keys = cache[rows.long()].float()
+                scores = keys @ q.float().transpose(1, 2)
+                prob = torch.exp2(scores - scores.amax(1, keepdim=True))
+                expected = keys[..., :128].transpose(1, 2) @ prob.to(dtype).float()
+                torch.testing.assert_close(
+                    outs["tensor_descriptor"], expected, atol=2e-2, rtol=2e-2
+                )
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

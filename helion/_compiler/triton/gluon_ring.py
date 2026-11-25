@@ -55,6 +55,7 @@ from ..autotuner_heuristics.triton import TritonB200FormulaMatmulHeuristic as _B
 from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import warn_dropped
+from ..cross_loop_codegen import DESCRIPTOR_LOADS
 from ..cross_loop_codegen import TaggedPeerFallback
 from ..cross_loop_codegen import _access_allocations
 from ..cross_loop_codegen import _all_names
@@ -133,10 +134,14 @@ def ring_descriptor(
     strides: list[int],
     block_shape: list[int],
     swizzle: bool = True,
+    gather_rows: int = 0,
 ) -> TensorDescriptor:
     """Host descriptor of a ring operand in Triton's default shared layout; an
-    unswizzled slot (scales for ``tcgen05.cp``) keeps its whole contiguous rows."""
-    layout = _ring_layout(tuple(block_shape), base.dtype, swizzle)
+    unswizzled slot (scales for ``tcgen05.cp``) keeps its whole contiguous rows.
+    A TMA gather's one-row box lands in a buffer of ``gather_rows`` such rows
+    (``gluon_ops._descriptor_gather``), laid out for that buffer."""
+    layout_shape = (gather_rows, *block_shape[1:]) if gather_rows else block_shape
+    layout = _ring_layout(tuple(layout_shape), base.dtype, swizzle)
     return TensorDescriptor(base, shape, strides, block_shape, layout)
 
 
@@ -3689,7 +3694,7 @@ def _computes_tensors(body: list[ast.stmt]) -> bool:
             "reshape",
             "broadcast_to",
             "tagged_load",
-            "load_tensor_descriptor",
+            *DESCRIPTOR_LOADS,
         )
         if call.func.attr in tensors:
             return True
