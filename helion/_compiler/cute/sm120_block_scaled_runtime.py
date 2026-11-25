@@ -127,6 +127,141 @@ class Sm120AlphaEpilogue(Sm120Epilogue):
         return (fragments[0] * alpha).to(c_dtype)
 
 
+class Sm120VectorScaleEpilogue(Sm120Epilogue):
+    """``(acc * vec[m]) * pts[0]``: ``epilogue_args == (vec, pts)``, an fp32 vector and a one-element fp32 tensor.
+
+    ``vec`` scales the whole tile first, indexed by the accumulator's M coordinate (one value per output row);
+    indices past the vector (a partial tile's padding rows) read its last element.  ``pts[0]`` multiplies each
+    subtile before the output conversion: the NVFP4 activation scale ``g[m]`` and per-tensor scale.
+    """
+
+    @cute.jit
+    def scale_accumulators(
+        self,
+        accumulators: cute.Tensor,
+        thr_mma: cute.ThrMma,
+        tile_coord_mnl: tuple[object, ...],
+        tile_shape_mnk: tuple[int, int, int],
+        epilogue_args: tuple[object, ...],
+    ) -> None:
+        acc, vec = _dsl(accumulators), _dsl(epilogue_args[0])
+        coordinates = _accumulator_coordinates(thr_mma, tile_shape_mnk)
+        base = _dsl(tile_coord_mnl[0]) * tile_shape_mnk[0]
+        last = cute.size(vec, mode=[0]) - 1
+        for i in cutlass.range(cute.size(acc), unroll_full=True):
+            acc[i] = acc[i] * vec[cutlass.min(base + coordinates[i][0], last)]
+
+    def combine(
+        self,
+        fragments: list[cute.TensorSSA],
+        epilogue_args: tuple[object, ...],
+        c_dtype: type[cutlass.Numeric],
+    ) -> cute.TensorSSA:
+        return (fragments[0] * _dsl(epilogue_args[1])[0]).to(c_dtype)
+
+
+class Sm120GateUpEpilogue(Sm120VectorScaleEpilogue):
+    """The fused gate_up layer of an FFN over a gate|up weight interleaved by ``epi_n`` rows (``fold = 2``: the
+    gate block of each pair is fragment 0, the up block fragment 1).  Both get the row-vector scale and ``pts[0]``
+    and round to the output dtype; the output is ``round(round(gate / (1 + exp(-gate))) * up)``, the arithmetic
+    in fp32.  ``epilogue_args == (vec, pts)``.
+    """
+
+    fold = 2
+
+    def combine(
+        self,
+        fragments: list[cute.TensorSSA],
+        epilogue_args: tuple[object, ...],
+        c_dtype: type[cutlass.Numeric],
+    ) -> cute.TensorSSA:
+        pts = _dsl(epilogue_args[1])[0]
+        return _silu_product(fragments[0] * pts, fragments[1] * pts, c_dtype)
+
+
+class Sm120GateUpScalesEpilogue(Sm120GateUpEpilogue):
+    """``Sm120GateUpEpilogue`` with a scale per weight half: ``gate = round((acc_gate * vec[m]) * gate_scale[r])``
+    and ``up = round((acc_up * vec[m]) * up_scale[r])``, ``r`` the output column (the weight row within its half),
+    then the same SiLU product.  ``epilogue_args == (vec, gate_scale, up_scale)``: ``gate_scale`` / ``up_scale``
+    hold one fp32 value per output column, or one element (a per-tensor scale: indices clamp to the last
+    element).  Both products run on the whole tile in ``scale_accumulators``, in that order (a per-row
+    scale of the gate|up weight).  ``interleave`` is the gate|up interleave of the B view, the epilogue tile's N.
+    """
+
+    def __init__(self, interleave: int) -> None:
+        super().__init__()
+        self.interleave = interleave
+
+    @cute.jit
+    def scale_accumulators(
+        self,
+        accumulators: cute.Tensor,
+        thr_mma: cute.ThrMma,
+        tile_coord_mnl: tuple[object, ...],
+        tile_shape_mnk: tuple[int, int, int],
+        epilogue_args: tuple[object, ...],
+    ) -> None:
+        acc = _dsl(accumulators)
+        vec, gate_scale, up_scale = _dsl(epilogue_args)
+        coordinates = _accumulator_coordinates(thr_mma, tile_shape_mnk)
+        row_base = _dsl(tile_coord_mnl[0]) * tile_shape_mnk[0]
+        column_base = _dsl(tile_coord_mnl[1]) * tile_shape_mnk[1]
+        last = cute.size(vec, mode=[0]) - 1
+        gate_last = cute.size(gate_scale, mode=[0]) - 1
+        up_last = cute.size(up_scale, mode=[0]) - 1
+        for i in cutlass.range(cute.size(acc), unroll_full=True):
+            # B view row ``v`` is row ``r`` of the gate half (even ``interleave`` blocks) or of the up half.
+            v = column_base + coordinates[i][1]
+            r = v // (2 * self.interleave) * self.interleave + v % self.interleave
+            scaled = acc[i] * vec[cutlass.min(row_base + coordinates[i][0], last)]
+            half_scale = (
+                gate_scale[cutlass.min(r, gate_last)]
+                if v // self.interleave % 2 == 0
+                else up_scale[cutlass.min(r, up_last)]
+            )
+            acc[i] = scaled * half_scale
+
+    def combine(
+        self,
+        fragments: list[cute.TensorSSA],
+        epilogue_args: tuple[object, ...],
+        c_dtype: type[cutlass.Numeric],
+    ) -> cute.TensorSSA:
+        return _silu_product(fragments[0], fragments[1], c_dtype)
+
+
+def _dsl(value: object) -> Any:  # noqa: ANN401
+    """A DSL value (a tensor, a dynamic integer) as ``Any``: Pyrefly types neither their indexing nor their
+    arithmetic, which the epilogue hooks are made of."""
+    return value
+
+
+def _accumulator_coordinates(
+    thr_mma: cute.ThrMma, tile_shape_mnk: tuple[int, int, int]
+) -> Any:  # noqa: ANN401
+    """This thread's accumulators' ``(m, n)`` coordinates within the CTA tile, laid out like the accumulators."""
+    return thr_mma.partition_C(
+        cute.make_identity_tensor(cute.slice_(tile_shape_mnk, (None, None, 0)))
+    )
+
+
+def _silu_product(
+    gate: cute.TensorSSA, up: cute.TensorSSA, c_dtype: type[cutlass.Numeric]
+) -> cute.TensorSSA:
+    """The gate_up epilogues' output from the scaled gate and up accumulators: ``round(round(gate / (1 + exp(-gate)))
+    * up)`` with ``gate`` and ``up`` first rounded to ``c_dtype``, the arithmetic in fp32 (the precise ``exp``; the
+    division compiles as the launcher's division option says, ``div.full.f32`` unless ``cute_exact_division``).
+    One copy: the per-tensor and scale-per-half modes must round alike, bit for bit."""
+    gate = gate.to(c_dtype).to(cutlass.Float32)
+    up = up.to(c_dtype).to(cutlass.Float32)
+    act = (
+        (gate / (1.0 + cute.math.exp(0.0 - gate, fastmath=False)))
+        .to(c_dtype)
+        .to(cutlass.Float32)
+    )
+    return (act * up).to(c_dtype)
+
+
 def _block_scaled_mma(
     a_dtype: type[cutlass.Numeric],
     b_dtype: type[cutlass.Numeric],

@@ -260,6 +260,7 @@
  "test/test_cute_numeric_extrema.py": 0.9,
  "test/test_cute_nvfp4_gemv.py": 2.3,
  "test/test_cute_nvfp4_n64.py": 2.9,
+ "test/test_cute_nvfp4_sm120.py": 0.1,
  "test/test_cute_one_cta_aligned_n.py": 16.7,
  "test/test_cute_one_trip_packets_gpu.py": 28.6,
  "test/test_cute_online_to_3pass.py": 5.3,

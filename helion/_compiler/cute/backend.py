@@ -1931,6 +1931,16 @@ class CuteBackend(Backend):
     def warns_fast_math_unused(self) -> bool:
         return True
 
+    def fast_math_reaches_code(self) -> bool:
+        # A kernel whose SM120 native plan is its only lowering
+        # (ConfigSpec.cute_sm120_block_scaled_native_only) runs the native GEMM and
+        # epilogue on every config, and fast_math reaches neither (the epilogue's
+        # exp is the precise one; its division follows the launcher's division
+        # option, cute_exact_division).
+        from ..compile_environment import CompileEnvironment
+
+        return not CompileEnvironment.current().config_spec.cute_sm120_block_scaled_native_only
+
     def fast_math_name(self, node: torch.fx.Node) -> str | None:
         # There is no float64 ex2.approx: a float64 exp is cute.math.exp under
         # fast_math too, and a float64 exp2 compiles to the same float64

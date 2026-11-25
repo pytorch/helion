@@ -821,9 +821,13 @@ def plan_block_scaled(graphs: Sequence[GraphInfo]) -> None:
         return
     from .mxfp8_mma import plan_mxfp8
     from .mxfp8_sm120 import plan_mxfp8_sm120
+    from .nvfp4_sm120 import plan_nvfp4_sm120
 
     plan: NativeBlockScaledPlan | None = (
-        plan_mxfp8(graphs) or plan_mxfp8_sm120(graphs) or _plan_block_scaled(graphs)
+        plan_mxfp8(graphs)
+        or plan_mxfp8_sm120(graphs)
+        or plan_nvfp4_sm120(graphs)
+        or _plan_block_scaled(graphs)
     )
     if plan is None:
         if not CompileEnvironment.current().dispatch_guards_enforced:

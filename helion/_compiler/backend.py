@@ -578,6 +578,14 @@ class Backend(abc.ABC):
         ``fast_math`` setting is off (``exc.FastMathUnused``)."""
         return False
 
+    def fast_math_reaches_code(self) -> bool:
+        """Whether the ``fast_math`` setting can change the code generated for
+        the current kernel, asked after the ``BEFORE_GRAPH_LOWERINGS`` rewrites
+        (a backend reads what its rewrites proved from the compile environment):
+        False suppresses ``exc.FastMathUnused`` (a native plan proved for every
+        root, whose code ignores the setting on every config)."""
+        return True
+
     def fast_math_name(self, node: torch.fx.Node) -> str | None:
         """The name ``exc.FastMathUnused`` reports ``node``, a floating-point
         operation, under when the ``fast_math`` setting changes how it lowers,

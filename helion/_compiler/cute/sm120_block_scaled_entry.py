@@ -22,9 +22,13 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
+from ... import exc
 from .block_scaled_config import SM120_EPI_TILE
 from .block_scaled_config import SM120_TILE
 from .block_scaled_config import block_scaled_workspace_shape
+from .block_scaled_config import sm120_nvfp4_tile_k_choices
+from .block_scaled_config import sm120_nvfp4_workspace_shape
+from .mxfp8_prepare import blocked_scale_position
 from .mxfp8_prepare import exec_entry
 from .mxfp8_prepare import scale_preparation_source
 
@@ -149,9 +153,177 @@ def _mxfp8_entry(plan: Mapping[str, object]) -> object:
     )
 
 
+def nvfp4_scale_preparation_source(plan: Mapping[str, object]) -> tuple[str, int]:
+    """The ``nvfp4`` plan's ``_prepare(sa, sb[, sbu], workspace)`` kernel and its thread count.
+
+    Copies the per-16 E4M3 scales into the 32x4x4 blocked layout of the workspace
+    (``mxfp8_prepare.blocked_scale_position``), zero padded to the ``sm120_nvfp4_workspace_shape`` extents, lhs
+    first.  The plan's ``lhs_scale_address`` / ``rhs_scale_address`` (and, for gate_up, ``rhs_up_scale_address``)
+    give the byte offset of the scale of (``row``, ``group``) in the ``sa`` / ``sb`` (/ ``sbu``) tensors.  The
+    scales are UE4M3 (``hl.dot_scaled``'s E4M3 scales are unsigned, and the MMA reads them so): the copy clears the
+    sign bit.  With ``scale_words`` a thread moves the four groups ``4q .. 4q + 3`` of a row, four contiguous bytes
+    in both layouts, as the 32-bit word at byte offset ``address(row, 4q)`` (unit group strides, 4-byte rows,
+    4-byte aligned bases), else one byte.  gate_up's blocked rows are the virtual rows of the gate|up interleave
+    (``SM120_EPI_TILE[1]`` gate rows, then as many up rows, ...), read from ``sb`` / ``sbu``.  Launch it with
+    ``(threads + 255) // 256`` CTAs of 256 threads.
+    """
+    m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
+    gate_up = bool(plan["gate_up"])
+    words = bool(plan["scale_words"])
+    interleave = SM120_EPI_TILE[1]
+    unit = 4 if words else 1
+    mp, np_, kp = sm120_nvfp4_workspace_shape(m, n, k, gate_up=gate_up)
+    groups, padded_groups = k // 16, kp // 32
+    per_row = padded_groups // unit
+    lhs_count, total = mp * per_row, (mp + np_) * per_row
+    element = "cutlass.Uint32" if words else "cutlass.Uint8"
+    mask = "0x7F7F7F7F" if words else "0x7F"
+
+    def load(source: str, address_key: str) -> str:
+        address = str(plan[address_key])
+        index = f"({address}) // 4" if words else address
+        return f"{element}(cute.recast_ptr({source}.iterator, dtype={element})[{index}]) & {element}({mask})"
+
+    lines = [
+        "@cute.kernel",
+        (
+            "def _prepare(sa: cute.Tensor, sb: cute.Tensor, "
+            f"{'sbu: cute.Tensor, ' if gate_up else ''}workspace: cute.Tensor):"
+        ),
+        "    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])",
+        f"    out = cute.recast_ptr(workspace.iterator, dtype={element})",
+    ]
+    for side, rows, offset, slot in (
+        ("lhs", m, 0, "linear"),
+        ("rhs", 2 * n if gate_up else n, mp * padded_groups, f"linear - {lhs_count}"),
+    ):
+        # ``blocked``: the row in the blocked layout; ``row``: the scale tensor's row; ``group``: the first group.
+        position = blocked_scale_position(offset, "blocked", "group", padded_groups)
+        lines += [
+            f"    {'if' if side == 'lhs' else 'elif'} linear < {lhs_count if side == 'lhs' else total}:",
+            f"        slot = {slot}",
+            f"        blocked = slot // {per_row}",
+            f"        group = slot % {per_row}{f' * {unit}' if words else ''}",
+            f"        sf = {element}(0)",
+            f"        if blocked < {rows} and group < {groups}:",
+        ]
+        if side == "lhs":
+            lines += [
+                "            row = blocked",
+                f"            sf = {load('sa', 'lhs_scale_address')}",
+            ]
+        elif not gate_up:
+            lines += [
+                "            row = blocked",
+                f"            sf = {load('sb', 'rhs_scale_address')}",
+            ]
+        else:
+            lines += [
+                f"            row = blocked // {2 * interleave} * {interleave} + blocked % {interleave}",
+                f"            if blocked // {interleave} % 2 == 0:",
+                f"                sf = {load('sb', 'rhs_scale_address')}",
+                "            else:",
+                f"                sf = {load('sbu', 'rhs_up_scale_address')}",
+            ]
+        lines.append(f"        out[{f'({position}) // 4' if words else position}] = sf")
+    return "\n".join(lines) + "\n", total
+
+
+def nvfp4_entry_source(plan: Mapping[str, object]) -> str:
+    """``nvfp4``: the E4M3 scale preparation + the E2M1 x E2M1 GEMM with the row-scale or gate_up epilogue.
+
+    The packed ``uint8 [rows, K / 2]`` operands are read in place as E2M1 (row stride ``2 * stride[0]``); gate_up
+    reads both weight halves through one hierarchical view of ``w_gate``: virtual row ``2 * I * j + I * h + r``
+    (``I = SM120_EPI_TILE[1]``) is weight row ``h * N / 2 + I * j + r``, which the binding proves is ``w_up``'s row
+    ``I * j + r`` for ``h = 1`` (``nvfp4_sm120._gate_up_adjacency``).
+    """
+    m, n, k = (cast("int", plan[key]) for key in ("m", "n", "k"))
+    gate_up = bool(plan["gate_up"])
+    interleave = SM120_EPI_TILE[1]
+    prepare, threads = nvfp4_scale_preparation_source(plan)
+    mp, np_, kp = sm120_nvfp4_workspace_shape(m, n, k, gate_up=gate_up)
+    if gate_up:
+        b_view = (
+            "    b3 = cute.make_tensor(cute.recast_ptr(b.iterator, dtype=cutlass.Float4E2M1FN), cute.make_layout("
+            f"(({interleave}, 2, {n // interleave}), {k}, 1), stride=((b.stride[0] * 2, b.stride[0] * {2 * n}, "
+            f"b.stride[0] * {2 * interleave}), 1, b.stride[0] * {4 * n})))"
+        )
+    else:
+        b_view = operand_view(
+            "b3",
+            "cute.recast_ptr(b.iterator, dtype=cutlass.Float4E2M1FN)",
+            n,
+            k,
+            "b.stride[0] * 2",
+        )
+    up_scale = "sbu, " if gate_up else ""
+    half_scales = bool(plan["half_scales"])
+    return prepare + "\n".join(
+        [
+            "",
+            "",
+            "@cute.jit",
+            (
+                "def _entry(a: cute.Tensor, b: cute.Tensor, sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor, "
+                "output: cute.Tensor, g: cute.Tensor, pts: cute.Tensor, "
+                f"{'sbu: cute.Tensor, ' if gate_up else ''}{'pts_up: cute.Tensor, ' if half_scales else ''}"
+                f"{ENTRY_TAIL_PARAMETERS}):"
+            ),
+            (
+                f"    _prepare(sa, sb, {up_scale}workspace).launch(grid=({(threads + 255) // 256}, 1, 1), "
+                "block=(256, 1, 1), stream=stream)"
+            ),
+            operand_view(
+                "a3",
+                "cute.recast_ptr(a.iterator, dtype=cutlass.Float4E2M1FN)",
+                m,
+                k,
+                "a.stride[0] * 2",
+            ),
+            b_view,
+            operand_view("c3", "output.iterator", m, n, "output.stride[0]"),
+            *scale_factor_views("cutlass.Float8E4M3FN", mp * kp // 32, np_ * kp // 32),
+            gemm_call(plan, "(g, pts, pts_up)" if half_scales else "(g, pts)"),
+            "",
+        ]
+    )
+
+
+def _nvfp4_entry(plan: Mapping[str, object]) -> object:
+    from .sm120_block_scaled_runtime import Sm120GateUpEpilogue
+    from .sm120_block_scaled_runtime import Sm120GateUpScalesEpilogue
+    from .sm120_block_scaled_runtime import Sm120VectorScaleEpilogue
+
+    tile_k = cast("int", plan["tile_k"])
+    if tile_k not in sm120_nvfp4_tile_k_choices(cast("int", plan["k"])):
+        raise exc.BackendUnsupported(
+            "cute", f"invalid SM120 NVFP4 CTA tile K {tile_k} for K={plan['k']}"
+        )
+    gate_up = bool(plan["gate_up"])
+    if gate_up:
+        # The fold pairs the epilogue's column blocks: whole gate|up pairs per CTA tile, the plan's N / 2 a multiple
+        # of a pair's output width (``nvfp4_sm120.sm120_nvfp4_operands``).
+        assert SM120_TILE[1] % (2 * SM120_EPI_TILE[1]) == 0
+        assert cast("int", plan["n"]) % (SM120_TILE[1] // 2) == 0
+    if plan["half_scales"]:
+        epilogue: Sm120Epilogue = Sm120GateUpScalesEpilogue(SM120_EPI_TILE[1])
+    elif gate_up:
+        epilogue = Sm120GateUpEpilogue()
+    else:
+        epilogue = Sm120VectorScaleEpilogue()
+    return build_entry(
+        plan,
+        nvfp4_entry_source(plan),
+        sf_vec_size=16,
+        epilogue=epilogue,
+        tile_mnk=(SM120_TILE[0], SM120_TILE[1], tile_k),
+    )
+
+
 # Plan ``format`` -> host entry builder.
 ENTRY_BUILDERS: dict[str, Callable[[Mapping[str, object]], object]] = {
     "mxfp8": _mxfp8_entry,
+    "nvfp4": _nvfp4_entry,
 }
 
 

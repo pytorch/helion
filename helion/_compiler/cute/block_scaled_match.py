@@ -12,6 +12,7 @@ from typing import cast
 import torch
 
 from ...language import creation_ops
+from ...language import view_ops
 from ..compile_environment import CompileEnvironment
 from ..indexing_strategy import subscript_tile_info
 from ..mxfp8 import host_tensor
@@ -88,12 +89,24 @@ def mn_major_scale_words(strides: Sequence[int | None], rows: int) -> bool:
     )
 
 
+def both_orders(node: torch.fx.Node) -> tuple[tuple[object, object], ...]:
+    """Both orders of a binary node's operands, for matching an op whose operands commute exactly (IEEE ``+``,
+    ``*``)."""
+    return ((node.args[0], node.args[1]), (node.args[1], node.args[0]))
+
+
 def rounding(node: object) -> tuple[object, torch.dtype] | None:
     """``(x, dtype)`` of ``x.to(dtype)``, or None."""
     convert = call_node(node, torch.ops.prims.convert_element_type.default, 2)
     if convert is None or not isinstance(convert.args[1], torch.dtype):
         return None
     return convert.args[0], convert.args[1]
+
+
+def strip_round(node: object, dtype: torch.dtype) -> object:
+    """``x.to(dtype)`` -> ``x``; None for anything else."""
+    found = rounding(node)
+    return found[0] if found is not None and found[1] == dtype else None
 
 
 def is_fp32_scaled_dot(dot: torch.fx.Node, fmt: str) -> bool:
@@ -158,6 +171,12 @@ def full_k_scale(
     return None
 
 
+def node_shape(node: object) -> tuple[int | torch.SymInt, ...] | None:
+    """The shape of a tensor-valued FX node, or None."""
+    value = node.meta.get("val") if isinstance(node, torch.fx.Node) else None
+    return tuple(value.shape) if isinstance(value, torch.Tensor) else None
+
+
 def store_target(store: torch.fx.Node, rows: Sequence[object]) -> torch.Tensor | None:
     """The output tensor of an unmasked ``out[rows...] = value`` store with exactly these indices, or None."""
     output = host_tensor(store.args[0])
@@ -170,3 +189,70 @@ def store_target(store: torch.fx.Node, rows: Sequence[object]) -> torch.Tensor |
     ):
         return None
     return output
+
+
+def vector_load(node: object) -> tuple[torch.Tensor, list[object]] | None:
+    """A 1-D unmasked ``hl.load`` of an FP32 host tensor, as ``(tensor, indices)`` (``mxfp8.tile_load`` at rank 1)."""
+    loaded = tile_load(node, ndim=1)
+    if loaded is None or loaded[0].dtype != torch.float32:
+        return None
+    return loaded
+
+
+def broadcast_vector(node: object, index: object, axis: int) -> torch.Tensor | None:
+    """The FP32 vector ``v`` of ``v[index]`` broadcast over a 2-D tile with the loaded tile on ``axis``, or None.
+
+    ``axis=0`` (one value per row): an [index tile, 1] view (``v[index][:, None]``, ``.unsqueeze(1)``,
+    ``.view(-1, 1)``).  ``axis=1`` (one value per column): the 1-D load itself or a [1, index tile] view
+    (``v[index][None, :]``, ``.unsqueeze(0)``, ``.view(1, -1)``).  Either optionally expanded.  The view's shape
+    must put the loaded tile on ``axis`` and a static unit on the other axis: a view the other way round (or, for
+    ``axis=0``, the bare 1-D load) broadcasts along the other axis and is refused.
+    """
+    env = CompileEnvironment.current()
+    node = unmask_zero_operand(node)
+    expand = call_node(node, torch.ops.aten.expand.default, 2)
+    if expand is not None:
+        node = unmask_zero_operand(expand.args[0])
+    loaded = vector_load(node)
+    if loaded is not None:
+        # A 1-D tile broadcasts as a [1, tile] row.
+        return loaded[0] if axis == 1 and loaded[1] == [index] else None
+    if not isinstance(node, torch.fx.Node) or node.kwargs or not node.args:
+        return None
+    source = unmask_zero_operand(node.args[0])
+    loaded, loaded_shape, shape = (
+        vector_load(source),
+        node_shape(source),
+        node_shape(node),
+    )
+    if (
+        loaded is None
+        or loaded[1] != [index]
+        or loaded_shape is None
+        or len(loaded_shape) != 1
+        or shape is None
+        or len(shape) != 2
+    ):
+        return None
+    if node.target is view_ops.subscript:
+        viewed = list(cast("Sequence[object]", node.args[1])) == (
+            [slice(None), None] if axis == 0 else [None, slice(None)]
+        )
+    elif node.target is torch.ops.aten.unsqueeze.default:
+        viewed = len(node.args) == 2 and node.args[1] in (
+            (1, -1) if axis == 0 else (0, -2)
+        )
+    else:
+        viewed = node.target in (
+            torch.ops.aten.view.default,
+            torch.ops.aten.reshape.default,
+        )
+    unit = shape[1 - axis]
+    if (
+        not viewed
+        or type(unit) is not int
+        or unit != 1
+        or not env.known_equal(shape[axis], loaded_shape[0])
+    ):
+        return None
+    return loaded[0]

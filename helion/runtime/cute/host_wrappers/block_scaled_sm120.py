@@ -2,7 +2,10 @@
 
 Like ``block_scaled_mma``: the device root is ``pass`` and the wrapper calls the plan's rendered host entry
 (``sm120_block_scaled_entry.make_sm120_entry``: the format's preparation, then the SM120 GEMM) with the plan's
-``operands`` tensors in order, the fp32 alpha and the stream.  A new plan format needs no change here.
+``operands`` tensors in order, the fp32 alpha and the stream.  A new plan format adds its planner module to this
+emitter's ``source_dependencies`` (and to ``_HOST_PLANNERS`` in ``test/test_cute_helper_cache_dependencies.py``), so
+that an edit of the planner invalidates the helper cache; nothing else here changes
+(``sm120_block_scaled_plan`` lists the other steps).
 """
 
 from __future__ import annotations
@@ -55,12 +58,14 @@ EMITTERS = (
         host_call=block_scaled_sm120_host_call,
         # The entry is rendered and exec'd (``__module__`` None) and its
         # imports are function-local, so the helper walk cannot reach these.
-        # ``mxfp8_sm120`` and ``sm120_block_scaled_plan`` are host planners.
+        # ``mxfp8_sm120``, ``nvfp4_sm120`` and ``sm120_block_scaled_plan`` are
+        # host planners.
         source_dependencies=(
             "exc.py",
             "_compiler/cute/block_scaled_config.py",
             "_compiler/cute/mxfp8_prepare.py",
             "_compiler/cute/mxfp8_sm120.py",
+            "_compiler/cute/nvfp4_sm120.py",
             "_compiler/cute/sm120_block_scaled_plan.py",
             "_compiler/cute/sm120_block_scaled_entry.py",
             "_compiler/cute/sm120_block_scaled_runtime.py",
