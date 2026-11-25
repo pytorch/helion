@@ -32,6 +32,7 @@ from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_commit
 from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_copy
 from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_mma
 from triton.experimental.gluon.language.nvidia.blackwell import tcgen05_mma_scaled
+from triton.experimental.gluon.language.nvidia.blackwell import tma as blackwell_tma
 from triton.experimental.gluon.language.nvidia.hopper import fence_async_shared
 from triton.experimental.gluon.language.nvidia.hopper import mbarrier
 from triton.experimental.gluon.language.nvidia.hopper import tma
@@ -62,6 +63,7 @@ from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
+from ..cross_loop_codegen import DESCRIPTOR_LOADS
 from ..cross_loop_codegen import _is_load
 from ..cross_loop_codegen import _is_tl_call
 from ..cross_loop_dsmem import cluster_layout
@@ -385,19 +387,6 @@ def _zeros(shape, dtype, layout=None, _semantic=None):
 
 
 @gluon.jit
-def _descriptor_smem(desc, offsets):
-    """A synchronous TMA copy of a box into shared memory."""
-    smem = gl.allocate_shared_memory(desc.dtype, desc.block_shape, desc.layout)
-    bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
-    mbarrier.init(bar, count=1)
-    mbarrier.expect(bar, desc.block_type.nbytes)
-    tma.async_load(desc, offsets, bar, smem)  # pyrefly: ignore [missing-attribute]
-    mbarrier.wait(bar, phase=0)
-    mbarrier.invalidate(bar)
-    return smem
-
-
-@gluon.jit
 def _mma_drain():
     """Wait for the MMAs this thread issued so far: buffers they read are free."""
     bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
@@ -408,23 +397,92 @@ def _mma_drain():
 
 
 @gluon.jit
-def _descriptor_load(desc, offsets, TRANSPOSED: gl.constexpr = None):  # pyrefly: ignore [bad-function-definition]
-    """``desc.load``: a synchronous TMA copy, read in the tile's vector layout; one
-    an MMA reads in place (``TRANSPOSED``, ``stage``'s: ``plan_load``) is the copy
-    where tcgen05 reads its order (``_k_major``), else restaged.  That MMA reads
-    asynchronously, so the copy waits for it first: a loop's next copy or
-    restage rewrites the buffer the last one read."""
+def _copy_buffer(
+    dtype: gl.constexpr,
+    shape: gl.constexpr,
+    layout: gl.constexpr,
+    TRANSPOSED: gl.constexpr,
+):  # pyrefly: ignore [bad-function-definition]
+    """A TMA copy's buffer and the barrier it completes on.  An MMA reading a
+    copy in place (``TRANSPOSED``) reads asynchronously, so the copy waits for
+    the MMAs first: a loop's next copy or restage rewrites the buffer the last
+    one read."""
     if TRANSPOSED is not None:
         _mma_drain()  # pyrefly: ignore [bad-argument-count]
-    smem = _descriptor_smem(desc, offsets)  # pyrefly: ignore [bad-argument-count]
+    smem = gl.allocate_shared_memory(dtype, shape, layout)
+    bar = gl.allocate_shared_memory(gl.int64, [1], mbarrier.MBarrierLayout())
+    mbarrier.init(bar, count=1)
+    return smem, bar
+
+
+@gluon.constexpr_function
+def _gather_rows_layout(num_warps):
+    """A TMA gather's row indices: each warp four consecutive ones a message
+    (Triton's translator's ``tl_gather_tensor_descriptor``)."""
+    return gl.SliceLayout(0, gl.BlockedLayout([1, 4], [32, 1], [1, num_warps], [1, 0]))
+
+
+@gluon.jit
+def _copied(smem, TRANSPOSED: gl.constexpr):  # pyrefly: ignore [bad-function-definition]
+    """A landed TMA copy's value: read in the tile's vector layout; one an MMA
+    reads in place (``TRANSPOSED``, ``stage``'s: ``plan_load``) is the copy where
+    tcgen05 reads its order (``_k_major``), else restaged."""
     if TRANSPOSED is None:
-        value = smem.load(vector_layout(desc.block_shape, desc.dtype, gl.num_warps()))  # pyrefly: ignore [missing-attribute]
-    elif _k_major(desc.dtype) and TRANSPOSED:
+        value = smem.load(vector_layout(smem.shape, smem.dtype, gl.num_warps()))  # pyrefly: ignore [missing-attribute]
+    elif _k_major(smem.dtype) and TRANSPOSED:
         value = stage(
             smem.load(vector_layout(smem.shape, smem.dtype, gl.num_warps())), True  # pyrefly: ignore [bad-argument-count, missing-attribute]
         )  # fmt: skip
     else:
         value = smem
+    return value
+
+
+@gluon.jit
+def copy_wait(copy, TRANSPOSED: gl.constexpr = None):  # pyrefly: ignore [bad-function-definition]
+    """A deferred TMA copy's value (``_copied``) once it lands
+    (``gluon_pipeline._deferred_waits``)."""
+    smem, bar = copy
+    mbarrier.wait(bar, phase=0)
+    mbarrier.invalidate(bar)
+    return _copied(smem, TRANSPOSED)  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def _descriptor_load(
+    desc, offsets, TRANSPOSED: gl.constexpr = None, DEFER: gl.constexpr = False
+):  # pyrefly: ignore [bad-function-definition]
+    """``desc.load``: a TMA copy of the box, its value (``copy_wait``) or with
+    ``DEFER`` the copy in flight."""
+    smem, bar = _copy_buffer(desc.dtype, desc.block_shape, desc.layout, TRANSPOSED)  # pyrefly: ignore [bad-argument-count]
+    mbarrier.expect(bar, desc.block_type.nbytes)
+    tma.async_load(desc, offsets, bar, smem)  # pyrefly: ignore [missing-attribute]
+    if DEFER:
+        value = (smem, bar)
+    else:
+        value = copy_wait((smem, bar), TRANSPOSED)  # pyrefly: ignore [bad-argument-count]
+    return value
+
+
+@gluon.jit
+def _descriptor_gather(
+    desc, rows, column, TRANSPOSED: gl.constexpr = None, DEFER: gl.constexpr = False
+):  # pyrefly: ignore [bad-function-definition]
+    """The rows ``rows`` (1-D) of a descriptor's one-row box at ``column``
+    (``indexing_strategy._row_gather``) by a TMA gather into the layout its host
+    laid out for them (``gluon_ring.ring_descriptor``'s ``gather_rows``), as
+    ``_descriptor_load``'s copy."""
+    ROWS: gl.constexpr = rows.shape[0]
+    smem, bar = _copy_buffer(
+        desc.dtype, [ROWS, desc.block_shape[1]], desc.layout, TRANSPOSED
+    )  # pyrefly: ignore [bad-argument-count]
+    mbarrier.expect(bar, ROWS * desc.block_type.nbytes)
+    rows = gl.convert_layout(rows, _gather_rows_layout(gl.num_warps()))
+    blackwell_tma.async_gather(desc, rows, column, bar, smem)
+    if DEFER:
+        value = (smem, bar)
+    else:
+        value = copy_wait((smem, bar), TRANSPOSED)  # pyrefly: ignore [bad-argument-count]
     return value
 
 
@@ -671,6 +729,7 @@ _TL: dict[str, object] = {
     "dot": _register_dot,
     "dot_scaled": _dot_scaled,
     "load_tensor_descriptor": _descriptor_load,
+    "gather_tensor_descriptor": _descriptor_gather,
     "store_tensor_descriptor": nvidia_helpers.tl_store_tensor_descriptor,
 }
 
@@ -1657,8 +1716,9 @@ def _transposed(lhs: bool, view: list[int]) -> bool:
 def plan_load(
     device_function: DeviceFunction, node: torch.fx.Node, value: ast.AST
 ) -> None:
-    """Put ``dot_input`` on the load calls of ``value`` (a load's code); a TMA load
-    MMAs read in place (``value`` itself) copies for them (``_descriptor_load``)."""
+    """Put ``dot_input`` on the load calls of ``value`` (a load's code); a TMA copy
+    MMAs read in place (``value`` itself: ``DESCRIPTOR_LOADS``) copies for them
+    (``_copied``), for MMAs reading it in either order too (``_read_both``)."""
     plan = dot_input(device_function, node)
     for call in ast.walk(value):
         if _is_load(call) and isinstance(call, ExtendedAST):
@@ -1680,9 +1740,24 @@ def plan_load(
                             f"{ALIAS}.load_branch({{value}})", value=branch
                         ),
                     )
-    if _is_tl_call(value, frozenset(["load_tensor_descriptor"])) and plan:
-        if plan[0] is not None:
-            value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(plan[0])))
+    if _is_tl_call(value, DESCRIPTOR_LOADS) and plan:
+        transposed = (
+            plan[0] if plan[0] is not None else _read_both(device_function, node)
+        )
+        if transposed is not None:
+            value.keywords.append(ast.keyword("TRANSPOSED", ast.Constant(transposed)))
+
+
+def _read_both(device_function: DeviceFunction, node: torch.fx.Node) -> bool | None:
+    """False (the copy as is) if MMAs read TMA copy ``node`` in place in both
+    orders, which tcgen05 reads but of a ``_k_major`` dtype; else None."""
+    value = cast("torch.Tensor", node.meta["val"])
+    uses = dot_operands(node)
+    if not uses or _k_major(_tl_type(value, [1]).element_ty):
+        return None
+    if any(_read_in_place(device_function, node, *use) is None for use in uses):
+        return None
+    return False
 
 
 def _tl_type(value: torch.Tensor, shape: list[int]) -> tl.block_type:

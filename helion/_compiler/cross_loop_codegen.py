@@ -2132,13 +2132,18 @@ def _is_tl_call(
     )
 
 
+# The Gluon backend's descriptor loads (``Backend.descriptor_call``): a box, and
+# the rows of a TMA gather.
+DESCRIPTOR_LOADS = frozenset(["load_tensor_descriptor", "gather_tensor_descriptor"])
+
+
 def _is_load(node: ast.AST) -> TypeGuard[ast.Call]:
     """A pointer or descriptor load: ``tl.load``, ``desc.load``, or the backend's
-    ``tl.load_tensor_descriptor`` (``Backend.descriptor_call``)."""
+    ``DESCRIPTOR_LOADS``."""
     return (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr in ("load", "load_tensor_descriptor")
+        and (node.func.attr == "load" or node.func.attr in DESCRIPTOR_LOADS)
     )
 
 

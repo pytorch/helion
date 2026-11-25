@@ -1086,6 +1086,11 @@ class GluonBackend(TritonBackend):
         # The ring's MMAs and TMA boxes take hardware-sized tiles.
         return True
 
+    @property
+    def tma_row_gathers(self) -> bool:
+        # Blackwell's ``tma.async_gather`` (``gluon_ops._descriptor_gather``).
+        return True
+
     def validate_environment(self) -> None:
         if not _compat.supports_gluon():
             raise exc.BackendUnsupported(

@@ -40,6 +40,7 @@ from helion._testing.gluon_kernels import crossed_parts
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import gated_wy_beside_scaled_vx
 from helion._testing.gluon_kernels import gated_wy_then_scaled_vx
+from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_mm_scale_mm
 from helion._testing.gluon_kernels import mm_then_mm
 from helion._testing.gluon_kernels import mm_then_scaled_mm
@@ -2456,6 +2457,150 @@ class TestTlNamespace(TestCase):
                 "make_tensor_descriptor",
                 "_experimental_make_tensor_descriptor",
             },
+        )
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_few_rows(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([*rows.shape, 64], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[rows[tile_b.begin, :], :64]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_misaligned(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([*rows.shape, 64], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[rows[tile_b.begin, :], 4:68]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_partial_tile(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([rows.size(0), 64], dtype=cache.dtype, device=cache.device)
+    for tile_r in hl.tile(rows.size(0), block_size=128):
+        out[tile_r, :] = cache[rows[tile_r], :64]
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def _gather_columns(cache: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+    out = torch.empty([rows.size(0), 64, 128], dtype=cache.dtype, device=cache.device)
+    for tile_b in hl.tile(rows.size(0), block_size=1):
+        out[tile_b.begin, :, :] = cache[:64, rows[tile_b.begin, :]]
+    return out
+
+
+class TestRowGathers(TestCase):
+    _LOG = "helion._compiler.indexing_strategy"
+
+    @staticmethod
+    def _code(kernel: object, args: tuple[object, ...], indexing: str) -> str:
+        bound = cast("helion.Kernel", kernel).bind(args)
+        config = helion.Config(
+            block_sizes=[],
+            num_warps=4,
+            indexing=[
+                indexing if f.tensor_name == "cache" else "pointer"
+                for f in bound.config_spec.memory_op_facts
+            ],
+        )
+        return bound.to_triton_code(config)
+
+    @skipIfRefEager("generates code")
+    def test_rows_lower_to_tma_gathers(self) -> None:
+        """``t[rows, columns]`` and ``t[rows[:, None], columns[None, :]]`` under
+        tensor-descriptor indexing: one TMA gather each, on a descriptor of one
+        row's column box laid out for the gathered rows; read in place by MMAs
+        in both orders (tcgen05 reads bf16 and fp8 either way), each waited
+        for before its first read.  Pointer indexing keeps pointer gathers."""
+        for dtype in (torch.bfloat16, torch.float8_e4m3fn):
+            args = (
+                torch.empty([4096, 192], dtype=dtype),
+                torch.empty([6, 128], dtype=torch.int32),
+                torch.empty([6, 16, 192], dtype=dtype),
+            )
+            with self.subTest(dtype=dtype), gluon_cpu_codegen():
+                code = self._code(gathered_attention, args, "tensor_descriptor")
+                self.assertEqual(code.count("tl.gather_tensor_descriptor("), 2)
+                self.assertIn("(cache_desc_gather, picked, ", code)
+                self.assertIn(
+                    "(cache_desc_gather_1, tl.reshape(subscript, [128]), ", code
+                )
+                self.assertEqual(code.count("TRANSPOSED=False, DEFER=True)"), 2)
+                self.assertIn("keys = _helion_gluon.copy_wait(keys, False)", code)
+                self.assertRegex(code, r"\[1, _RDIM_SIZE_\d\], gather_rows=128\)")
+                self.assertIn("[1, 64], gather_rows=128)", code)
+                code = self._code(gathered_attention, args, "pointer")
+                self.assertNotIn("gather_tensor_descriptor", code)
+
+    @skipIfRefEager("generates code")
+    def test_rows_a_tma_gather_cannot_read_stay_pointer_gathers(self) -> None:
+        """Fewer than 8 rows, a column start off 16 bytes, a partial tile of row
+        indices (a masked row would read the row its index names, not 0), or
+        gathered columns: a pointer gather, the reason logged."""
+        cache = torch.empty([4096, 128], dtype=torch.bfloat16)
+        for kernel, rows, reason in (
+            (_gather_few_rows, [6, 4], "at least 8 rows"),
+            (_gather_misaligned, [6, 128], "not provably 16-byte aligned"),
+            (_gather_partial_tile, [200], "a partial tile"),
+            (_gather_columns, [6, 128], "no t[rows, columns]"),
+        ):
+            args = (cache, torch.empty(rows, dtype=torch.int32))
+            with (
+                self.subTest(kernel=kernel.name),
+                gluon_cpu_codegen(),
+                self.assertLogs(self._LOG, "INFO") as logs,
+            ):
+                code = self._code(kernel, args, "tensor_descriptor")
+                self.assertNotIn("gather_tensor_descriptor", code)
+                self.assertIn(reason, "\n".join(logs.output))
+
+    def test_copies_wait_before_their_first_read(self) -> None:
+        """A TMA copy issues where it stands and waits before the first statement
+        of its block reading it (another copy's wait reads none: both land
+        together) or writing what it copies; one read right away keeps its own
+        wait."""
+        module = ast.parse(
+            "a = tl.gather_tensor_descriptor(d, r, 0, TRANSPOSED=False)\n"
+            "b = tl.load_tensor_descriptor(e, [0, 0])\n"
+            "tl.store(o + x, y)\n"
+            "c = a + b\n"
+            "for i in tl.range(4):\n"
+            "    f = tl.load_tensor_descriptor(e, [i, 0])\n"
+            "    g = i * 2\n"
+            "    h = f + g\n"
+            "k = tl.load_tensor_descriptor(e, [0, 0])\n"
+            "m = k\n"
+            "n = tl.load_tensor_descriptor(e, [1, 0])\n"
+            "q = x + 1\n"
+            "tl.store(e + x, y)\n"
+            "p = n\n"
+        )
+        gluon_pipeline._deferred_waits(module.body, {"d": 0, "e": 1, "o": 2})
+        self.assertEqual(
+            ast.unparse(module).splitlines(),
+            [
+                "a = tl.gather_tensor_descriptor(d, r, 0, TRANSPOSED=False, DEFER=True)",
+                "b = tl.load_tensor_descriptor(e, [0, 0], DEFER=True)",
+                "tl.store(o + x, y)",
+                "a = _helion_gluon.copy_wait(a, False)",
+                "b = _helion_gluon.copy_wait(b, None)",
+                "c = a + b",
+                "for i in tl.range(4):",
+                "    f = tl.load_tensor_descriptor(e, [i, 0], DEFER=True)",
+                "    g = i * 2",
+                "    f = _helion_gluon.copy_wait(f, None)",
+                "    h = f + g",
+                "k = tl.load_tensor_descriptor(e, [0, 0])",
+                "m = k",
+                "n = tl.load_tensor_descriptor(e, [1, 0], DEFER=True)",
+                "q = x + 1",
+                "n = _helion_gluon.copy_wait(n, None)",
+                "tl.store(e + x, y)",
+                "p = n",
+            ],
         )
 
 

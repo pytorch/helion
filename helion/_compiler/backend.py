@@ -772,6 +772,13 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def tma_row_gathers(self) -> bool:
+        """Whether a tensor-descriptor load of the rows an index tensor names
+        lowers to a TMA gather (``descriptor_call("gather", ...)`` of the rows
+        and the column box's start; ``indexing_strategy._row_gather``)."""
+        return False
+
+    @property
     def places_pdl_markers(self) -> bool:
         """Whether the backend's finalize hooks (``finalize_device_body`` and
         ``finalize_kernel_def``) take the kernel's entry markers

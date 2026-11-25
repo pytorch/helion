@@ -628,3 +628,30 @@ def live_mm_scale_mm(
                 acc2 = hl.dot(scaled[tile_q, tile_j], w[tile_j, tile_o], acc=acc2)
             out[tile_q, tile_o] = acc2
     return out
+
+
+@helion.kernel(
+    static_shapes=True,
+    backend="gluon",
+    ignore_warnings=[helion.exc.FastMathUnused],
+)
+def gathered_attention(
+    cache: torch.Tensor, rows: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """A sparse attention split per block of ``rows`` (cache row indices): the
+    scores of the gathered key rows (128 latent columns, then 64 rope columns
+    indexed Triton's way) against the block's queries, then the keys'
+    transpose times the probabilities: one MMA reads the gathered rows as they
+    are, another their transpose."""
+    blocks = rows.size(0)
+    out = torch.empty([blocks, 128, q.size(1)], dtype=torch.float32, device=q.device)
+    for tile_b in hl.tile(blocks, block_size=1):
+        block = tile_b.begin
+        picked = rows[block, :]
+        keys = cache[picked, :128]
+        rope = hl.load(cache, [picked[:, None], (128 + hl.arange(64))[None, :]])
+        scores = hl.dot(keys, q[block, :, :128].T, out_dtype=torch.float32)
+        scores = hl.dot(rope, q[block, :, 128:].T, acc=scores, out_dtype=torch.float32)
+        prob = torch.exp2(scores - torch.amax(scores, dim=0)[None, :])
+        out[block, :, :] = hl.dot(keys.T, prob.to(cache.dtype), out_dtype=torch.float32)
+    return out
