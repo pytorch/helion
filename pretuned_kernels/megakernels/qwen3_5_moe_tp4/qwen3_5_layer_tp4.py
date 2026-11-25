@@ -120,6 +120,10 @@ _POINTER_OPS = {
     77: "store mx_ba_partials",  # mixer ba
     80: "store mx_qkv_partials",  # mixer in_proj q|k|v
     83: "store mx_z_partials",  # mixer in_proj z
+    # mixer core: the checkpoint rows and the history keys, row gathers kept
+    # pointer accesses (as TMA gathers: not measured)
+    111: "load mx_h0_2",
+    112: "load mx_kc2",
     143: "load residual_output",  # mixer all-reduce
     148: "store mx_residual_output",
     149: "store mx_norm_partial",
