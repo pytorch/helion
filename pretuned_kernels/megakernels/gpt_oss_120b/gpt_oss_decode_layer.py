@@ -7,21 +7,23 @@ Roots (top-level ``hl.tile`` loops, chained by the static cross-loop pipeline;
 the projection and expert operands stream through the gluon TMA ring, and each
 of their K loops gets an MMA partition):
 
-  1. QKV projection (bf16 tcgen05, weight rows as M, 15 split-K partials,
-     which the attention sums in split order).  The weight carries ln1 and
-     the RMS is applied after the projection, so the operand is the previous
-     layer's raw outputs.
+  1. QKV projection (bf16 tcgen05, weight rows as M, 15 split-K partials
+     added with FP32 atomics).  The weight carries ln1 and the RMS is applied
+     after the projection, so the operand is the previous layer's raw
+     outputs.
   2. attention: (kv head, chunk) tasks over the paged cache; RoPE, the
      attention sink, the new token's K/V write; online-softmax partials.
   3. O projection (bf16 tcgen05, 16 split-K partials), the chunks merged with
      their softmax weights in the epilogue.
-  4. post-norm: the post-attention residual, router partials and the 4-term
-     MXFP4 activation (near-exact: the experts see the activation to ~2**-8
-     of its block maximum); its last task sums the router partials in chunk
-     order and routes.
+  4. post-norm: the post-attention residual, router partials (FP32 atomics)
+     and the 4-term MXFP4 activation (near-exact: the experts see the
+     activation to ~2**-8 of its block maximum).
   5. expert gate/up + clamped SwiGLU (MXFP4 x MXFP4 tcgen05 ``dot_scaled``),
-     4-term MXFP4 intermediate.
+     4-term MXFP4 intermediate; each task routes (top-4 of the router dots).
   6. expert down projection, weighted by the routing probability.
+
+The atomics' order varies from run to run, so the outputs are not bitwise
+reproducible across runs (they stay within the reference tolerances).
 
 The residual stream between layers stays FP32: a layer reads the previous
 layer's post-attention residual and its four weighted expert outputs, and
@@ -67,20 +69,18 @@ import helion
 import helion.language as hl
 
 
-def _route_table(router_part, ssq_part, router_b):
-    """Top-4 of the router logits (renormalized softmax): the 4 experts and
-    their weights.  Each logit's FP32 bits, as an order-preserving int, pack
+def _route(router_acc, ssq_part, router_b, slot):
+    """Top-4 of the router logits (renormalized softmax): the expert and weight
+    of ``slot``.  Each logit's FP32 bits, as an order-preserving int, pack
     with its index into one int64 key (ties to the lower index, the verify
     layer's order), so a round of the top-4 is one max reduction.
-    ``router_part`` [45, 128] holds per-chunk partial dots of the un-normalized
-    hidden with the router rows, summed here in chunk order; ``ssq_part``
-    per-chunk sums of squares."""
+    ``router_acc`` [128] holds the dots of the un-normalized hidden with the
+    router rows; ``ssq_part`` per-chunk sums of squares."""
     idx = hl.arange(128)
     inv_rms = _inv_rms(ssq_part)
-    dots = hl.load(router_part, [0, idx])
-    for c in hl.static_range(1, 45):
-        dots = dots + hl.load(router_part, [c, idx])
-    logits = dots * inv_rms + hl.load(router_b, [idx]).to(torch.float32)
+    logits = hl.load(router_acc, [idx]) * inv_rms + hl.load(router_b, [idx]).to(
+        torch.float32
+    )
     # (a negative float's magnitude bits reversed; picked keys drop below all)
     bits = logits.view(torch.int32)
     bits = torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
@@ -101,7 +101,9 @@ def _route_table(router_part, ssq_part, router_b):
     v4 = torch.where(bits4 < 0, bits4 ^ 0x7FFFFFFF, bits4).view(torch.float32)
     p4 = torch.exp(v4 - torch.amax(v4, dim=0))
     p4 = p4 / torch.sum(p4, dim=0)
-    return ids4, p4
+    expert = torch.sum(torch.where(k == slot, ids4, 0), dim=0)
+    weight = torch.sum(torch.where(k == slot, p4, 0.0), dim=0)
+    return expert, weight, inv_rms
 
 
 def _inv_rms(ssq):
@@ -115,10 +117,10 @@ def _inv_rms(ssq):
 # task's epilogue overlaps the next task's MMAs.  These are the fields
 # ``_ring_config.ring_config_fields(bound, RING_LOADS, warp_specialize="k_loops")``
 # derives from the bound kernel (test_verify_megakernels_codegen checks it).
-_RING_INDEXING = (2, 3, 74, 75, 146, 147, 148, 149, 150, 155, 156, 157, 158, 159)
+_RING_INDEXING = (2, 3, 32, 33, 55, 56, 57, 58, 59, 65, 66, 67, 68, 69)
 CONFIG = {
     "indexing": [
-        "tensor_descriptor" if i in _RING_INDEXING else "pointer" for i in range(162)
+        "tensor_descriptor" if i in _RING_INDEXING else "pointer" for i in range(72)
     ],
     "range_warp_specializes": [
         None,
@@ -175,7 +177,7 @@ def gpt_oss_decode_layer(
     w2_b,  # [E, 3072] fp32
     x_res,  # [2880] fp32 scratch
     ssq_a,  # [64] fp32 scratch (entries >= 15 stay zero)
-    qkv_part,  # [15, 5120] fp32 scratch: the QKV projection's K-split partials
+    qkv_acc,  # [5120] fp32 scratch: QKV projection (split-K atomics; zero on entry, re-zeroed by the post-norm)
     m_part,  # [64, 16] fp32 scratch: per (q head, chunk) running max
     l_part,  # [64, 16] fp32 scratch: per (q head, chunk) softmax sum
     attn_b,  # [16, 64, 256] bf16 scratch: block-diagonal O operand (zeros off-diagonal)
@@ -185,10 +187,7 @@ def gpt_oss_decode_layer(
     a_q,  # [4, 16, 1536] u8 scratch
     a_s,  # [4, 24, 32, 16] u8 scratch: packed intermediate scales (unused bytes hold 127)
     ssq_m,  # [64] fp32 scratch (rows >= 45 stay zero)
-    router_part,  # [45, 128] fp32 scratch: per-chunk router dots
-    route_cnt,  # [1] int32 scratch: finished post-norm tasks (zero between launches)
-    slot_ex,  # [4] int32 scratch: the routed experts
-    slot_w,  # [4] fp32 scratch: their weights
+    router_acc,  # [128] fp32 scratch: router dots (atomics)
     bq_out,  # [16, 2880] bf16: this layer's bq_in for the next layer (rows 0-4
     # written; the others must be zero: the next layer's QKV sums all 16 rows)
     h_out,  # [2880] fp32: this layer's post-attention residual
@@ -201,13 +200,13 @@ def gpt_oss_decode_layer(
     # one waits for the previous layer at entry
     hl.pdl_launch_dependents()
     hl.pdl_wait()
-    # 1. QKV projection, 15 K splits of 192, each split's partial stored for the
-    # attention to sum in split order (a fixed order: run to run equal).  The weight
+    # 1. QKV projection, 15 K splits of 192 (split-K atomics).  The weight
     # carries ln1 and the RMS applies after the projection, so the operand is
     # the previous layer's outputs as they are: the four weighted expert
     # outputs and the post-attention residual (bf16 rows, summed by the MMA's
     # N reduction).  Row tile 0 also forms the FP32 residual and the slice's
-    # sum of squares.
+    # sum of squares; the router accumulator is zeroed here (the previous
+    # layer's readers are done; this layer's post-norm adds into it later).
     for tile_m, tile_n, tile_s in hl.tile([5120, 16, 15], block_size=[128, 16, 1]):
         # row tile 0's residual slice: its loads go out before the K loop
         lead = tile_m.begin + tile_s.begin * 0
@@ -227,7 +226,7 @@ def gpt_oss_decode_layer(
                 bq_in[tile_n, tile_s.begin, tile_k].T,
                 acc=acc,
             )
-        qkv_part[tile_s.begin, tile_m] = torch.sum(acc, dim=1)
+        hl.atomic_add(qkv_acc, [tile_m], torch.sum(acc, dim=1))
         hl.store(x_res, [col], x, extra_mask=cm)
         sq = torch.sum(torch.where(cm, x * x, 0.0), dim=0)
         k4 = hl.arange(4)
@@ -236,6 +235,13 @@ def gpt_oss_decode_layer(
             [tile_s.begin + k4 * 0],
             sq + hl.zeros([4], dtype=torch.float32),
             extra_mask=(k4 == 0) & ((k4 * 0 + lead) == 0),
+        )
+        zi = hl.arange(128)
+        hl.store(
+            router_acc,
+            [zi],
+            hl.zeros([128], dtype=torch.float32),
+            extra_mask=(zi * 0 + lead + tile_s.begin) == 0,
         )
     # 2. attention: (kv head, chunk) tasks over the cached tokens; chunk 0 also
     # takes the sink and the new token (and writes its K/V to the cache).  Each
@@ -253,22 +259,18 @@ def gpt_oss_decode_layer(
         t0 = lo // 64
         nt = torch.where(pos > lo, (pos - 1) // 64 - t0 + 1, 0)
         per = (nt + 15) // 16
-        tb = t0 + torch.minimum(tile_c.begin * per, nt)
-        te = t0 + torch.minimum((tile_c.begin + 1) * per, nt)
+        t_begin = t0 + torch.minimum(tile_c.begin * per, nt)
+        t_end = t0 + torch.minimum((tile_c.begin + 1) * per, nt)
         # the chunk's first KV tile (its page, then K and V) ahead of the rest:
         # its loads overlap the projection's
-        has0 = tb < te
-        page0 = hl.load(page_table, [0, torch.where(has0, tb, 0)])
+        has0 = t_begin < t_end
+        page0 = hl.load(page_table, [0, torch.where(has0, t_begin, 0)])
         idx0 = (page0.to(torch.int64) * 64 + d)[:, None] * 512 + g * 64 + d[None, :]
         kt0 = hl.load(k_cache, [idx0])  # [tok, d]
         vt0 = hl.load(v_cache, [idx0])  # [tok, d]
-        q_raw = hl.load(qkv_part, [0, g * 512 + jq])
-        k_raw = hl.load(qkv_part, [0, 4096 + g * 64 + d])
-        v_raw = hl.load(qkv_part, [0, 4608 + g * 64 + d])
-        for ks in hl.static_range(1, 15):
-            q_raw = q_raw + hl.load(qkv_part, [ks, g * 512 + jq])
-            k_raw = k_raw + hl.load(qkv_part, [ks, 4096 + g * 64 + d])
-            v_raw = v_raw + hl.load(qkv_part, [ks, 4608 + g * 64 + d])
+        q_raw = hl.load(qkv_acc, [g * 512 + jq])
+        k_raw = hl.load(qkv_acc, [4096 + g * 64 + d])
+        v_raw = hl.load(qkv_acc, [4608 + g * 64 + d])
         q_bias = hl.load(qkv_b, [g * 512 + jq]).to(torch.float32)
         k_bias = hl.load(qkv_b, [4096 + g * 64 + d]).to(torch.float32)
         v_bias = hl.load(qkv_b, [4608 + g * 64 + d]).to(torch.float32)
@@ -292,7 +294,7 @@ def gpt_oss_decode_layer(
         l_i = torch.where(first, torch.exp(sink - m_i), 0.0) + e_new
         acc = vb.to(torch.float32)[:, None] * e_new[None, :]  # o^T [d, head]
         q_t = qb.T  # [64, 8]
-        tok = tb * 64 + d
+        tok = t_begin * 64 + d
         valid = (tok >= lo) & (tok < pos) & has0
         s = torch.where(
             valid[:, None], hl.dot(kt0, q_t) * 0.125, -1.0e30
@@ -303,7 +305,7 @@ def gpt_oss_decode_layer(
         l_i = l_i * alpha + torch.sum(p, dim=0)
         acc = acc * alpha[None, :] + hl.dot(vt0.T, p.to(torch.bfloat16))
         m_i = m_new
-        for tile_t in hl.tile(tb + 1, te, block_size=1):
+        for tile_t in hl.tile(t_begin + 1, t_end, block_size=1):
             page = hl.load(page_table, [0, tile_t.begin])
             tok = tile_t.begin * 64 + d
             idx = (page.to(torch.int64) * 64 + d)[:, None] * 512 + g * 64 + d[None, :]
@@ -363,7 +365,7 @@ def gpt_oss_decode_layer(
         rw = router_w[:, tile_c].to(torch.float32)
         x = xr + torch.sum(op, dim=0) + ob
         yu = x * ln2
-        router_part[tile_c.id, :] = torch.sum(rw * yu[None, :], dim=1)
+        hl.atomic_add(router_acc, [hl.arange(128)], torch.sum(rw * yu[None, :], dim=1))
         ssq_m[tile_c.id] = torch.sum(x * x, dim=0)
         r = yu.reshape(2, 32)
         e0 = e2m1_exponent(r)
@@ -378,18 +380,13 @@ def gpt_oss_decode_layer(
             ).to(torch.uint8)
         h_out[tile_c] = x
         bq_out[4, tile_c] = x.to(torch.bfloat16)
-        # the last task to finish routes: every slot's expert and weight
-        done = hl.atomic_add(route_cnt, [0], 1, sem="acq_rel")
-        if done == 44:
-            ids4, p4 = _route_table(router_part, ssq_m, router_b)
-            k4 = hl.arange(4)
-            hl.store(slot_ex, [k4], ids4.to(torch.int32))
-            hl.store(slot_w, [k4], p4)
-            hl.store(route_cnt, [0], done * 0)
+        zi = tile_c.id * 128 + hl.arange(128)
+        hl.store(
+            qkv_acc, [zi], hl.zeros([128], dtype=torch.float32), extra_mask=zi < 5120
+        )
     # 5. expert gate/up + SwiGLU, 4-term MXFP4 intermediate
     for tile_m, tile_n, tile_s in hl.tile([5888, 16, 4], block_size=[128, 16, 1]):
-        expert = hl.load(slot_ex, [tile_s.begin])
-        inv_rms = _inv_rms(ssq_m)
+        expert, _, inv_rms = _route(router_acc, ssq_m, router_b, tile_s.begin)
         rows = expert * 5888 + tile_m.begin
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         for tile_k in hl.tile(1536, block_size=128):
@@ -435,8 +432,7 @@ def gpt_oss_decode_layer(
         ] = s16.to(torch.uint8)
     # 6. expert down projection, weighted by the routing probability
     for tile_m, tile_n, tile_s in hl.tile([2944, 16, 4], block_size=[128, 16, 1]):
-        expert = hl.load(slot_ex, [tile_s.begin])
-        weight = hl.load(slot_w, [tile_s.begin])
+        expert, weight, _ = _route(router_acc, ssq_m, router_b, tile_s.begin)
         rows = expert * 3072 + tile_m.begin
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
         # 12 K steps of 128 B; the last one's upper half reads past the 1472
@@ -488,7 +484,7 @@ def make_scratch(device: torch.device) -> tuple[torch.Tensor, ...]:
     return (
         z(HIDDEN),  # x_res
         z(64),  # ssq_a
-        z(15, 5120),  # qkv_part
+        z(5120),  # qkv_acc
         z(64, 16),  # m_part
         z(64, 16),  # l_part
         z(16, 64, 256, dtype=bf16),  # attn_b
@@ -500,10 +496,7 @@ def make_scratch(device: torch.device) -> tuple[torch.Tensor, ...]:
         z(4, 16, 1536, dtype=u8),  # a_q
         torch.full((4, 24, 32, 128), 127, dtype=u8, device=device)[:, :, :, :16],
         z(64),  # ssq_m
-        z(45, 128),  # router_part
-        z(1, dtype=torch.int32),  # route_cnt
-        z(4, dtype=torch.int32),  # slot_ex
-        z(4),  # slot_w
+        z(128),  # router_acc
     )
 
 
@@ -543,7 +536,7 @@ def _make_case(served, cos_sin, pos: int, win: int, device, scratch=None):
 def correctness_check(verbose: bool = False) -> None:
     """One layer against the FP32 reference (attention, the K/V write, the
     MoE, and the next layer's operand rows).  The cases share one scratch, so
-    each launch must leave it ready for the next (``route_cnt`` back to zero)."""
+    each launch must leave it ready for the next (``qkv_acc`` back to zero)."""
     device = torch.device("cuda")
     raw, served = make_layer(seed=0, device=device)
     cos_sin = rope_cos_sin(device)
@@ -553,8 +546,8 @@ def correctness_check(verbose: bool = False) -> None:
             served, cos_sin, pos, win, device, scratch
         )
         gpt_oss_decode_layer(*args)
-        if int(scratch[-3].item()) != 0:  # route_cnt
-            raise AssertionError("route_cnt was not reset for the next launch")
+        if scratch[2].any():  # qkv_acc
+            raise AssertionError("qkv_acc was not re-zeroed for the next launch")
         x = (x_h + part_in.sum(0))[None]
         h_ref, k_ref, v_ref = reference_attention(raw, ctx, cos_sin, x)
         moe_ref, ids = reference_moe(raw, h_out[None])
