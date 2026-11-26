@@ -99,11 +99,13 @@ from .mpp_matmul import assigned_names
 from .mpp_matmul import call_name
 from .mpp_matmul import current_plan
 from .mpp_matmul import group_sides
+from .mpp_matmul import inside_dim
 from .mpp_matmul import is_tile_product
 from .mpp_matmul import matmul_operands
 from .mpp_matmul import metal_unsupported
 from .mpp_matmul import names_read
 from .mpp_matmul import op_dims
+from .mpp_matmul import outer_inside
 from .mpp_matmul import run_outer
 from .mpp_matmul import static_tile
 from .mpp_matmul import storage_key
@@ -541,7 +543,14 @@ def codegen_fragment_run(
             reach = _max_offset(view.tensor)
             wide = int(reach is None or reach >= 2**31)
             binds = []
-            outer = "".join(f"({x}, {s}, {st}, {a}), " for x, s, st, a in view_outer)
+            # An outer index inside its dim needs no check in each element's
+            # load, where its select costs the load its address arithmetic.
+            outer = "".join(
+                f"({x}, {'None' if inside else s}, {st}, {a}), "
+                for (x, s, st, a), inside in zip(
+                    view_outer, outer_inside(cg, view), strict=True
+                )
+            )
             past = None
             if tile_side(group, side):
                 shape = (op[group.m_block], k) if side == 0 else (k, op[group.n_block])
@@ -885,7 +894,8 @@ def _view_element(
         offset.append(
             f"{f'static_cast(long, {src(x)})' if wide else src(x)} * {src(stride)}"
         )
-        terms.append(f"0 <= {src(x)} and {src(x)} < {src(size)}")
+        if not inside_dim(size):
+            terms.append(f"0 <= {src(x)} and {src(x)} < {src(size)}")
     mask = " and ".join(terms) if terms else "None"
     other = ", other=0" if terms else ""
     return parse_expr(
@@ -1632,9 +1642,11 @@ class _TileCopy:
                 if e != size:
                     self.terms.append(f"{at} < {size}")
         for item in outer_dims:
-            x, size, stride = (expr(v) for v in cast("ast.Tuple", item).elts)
+            entry = cast("ast.Tuple", item).elts
+            x, size, stride = (expr(v) for v in entry)
             offset.append(f"{f'static_cast<long>({x})' if wide else x} * {stride}")
-            self.terms.append(f"0 <= {x} && {x} < {size}")
+            if not inside_dim(entry[1]):
+                self.terms.append(f"0 <= {x} && {x} < {size}")
         self.threads = SIMD_WIDTH * state.row_split
         self.thread = (
             LANE if state.row_split == 1 else f"{SIMDGROUP} * {SIMD_WIDTH} + {LANE}"
