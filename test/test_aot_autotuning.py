@@ -1315,6 +1315,7 @@ def test_a_static_export_under_held_overrides_keeps_its_calls_in_one_entry(
         AOTAutotuneCache.clear_caches()
 
 
+@skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
 @pytest.mark.parametrize(
     "source_kind",
@@ -1400,6 +1401,7 @@ def test_dynamic_standalone_checks_baked_inputs(
     hold.assert_not_called()
 
 
+@skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
 @pytest.mark.parametrize(
     ("value", "different"),
@@ -1463,6 +1465,7 @@ def test_standalone_constexpr_observes_the_bound_literal(
     hold.assert_not_called()
 
 
+@skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
 def test_standalone_shifted_tile_inlines_its_host_grid_length(tmp_path: Path) -> None:
     @helion.kernel(backend="triton", static_shapes=False)
@@ -1496,6 +1499,7 @@ def test_standalone_shifted_tile_inlines_its_host_grid_length(tmp_path: Path) ->
         torch.testing.assert_close(out, torch.tensor([-1, 1, 2, 3, 4, 5, 6]))
 
 
+@skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
 def test_standalone_loaded_range_links_its_device_overflow_check(
     tmp_path: Path,
@@ -1661,6 +1665,7 @@ def test_standalone_registers_private_selector_by_export_path(tmp_path: Path) ->
         assert sys.modules[selector.__module__].key_demo is selector
 
 
+@skipIfRefEager("generates code, which ref mode does not build")
 @onlyBackends(["triton"])
 def test_compile_saved_model_with_training_only_helion_import(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
