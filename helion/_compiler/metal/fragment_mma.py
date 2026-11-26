@@ -76,7 +76,11 @@ from ...language.memory_ops import load
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import _to_sympy
+from ..host_function import HostFunction
 from ..inductor_lowering import ReductionLowering
+from ..variable_origin import GridOrigin
+from ..variable_origin import TileBeginOrigin
+from ..variable_origin import TileIdOrigin
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import SIMD_WIDTH
 from .affine_fold import Affine
@@ -580,6 +584,42 @@ def row_block(plan: MppPlan) -> int:
         g.n_block if transposed(g) else g.m_block for g in plan.by_matmul.values()
     }
     return block
+
+
+def column_loops(plan: MppPlan) -> frozenset[int]:
+    """The loops whose indices set the output columns of the plan's K-loop
+    matmuls: an N tile's own loop, or the loops whose index (an ``hl.grid``
+    coordinate, a tile's ``begin`` or ``id``) a ``base + hl.arange``
+    column's base reads (a jagged grouped GEMM's ``n_tile * block_n``)."""
+    origins = HostFunction.current().expr_to_origin
+    loops: set[int] = set()
+    for group in plan.by_matmul.values():
+        if not group.levels:
+            continue
+        for operand in (group.lhs, group.rhs):
+            if operand.view is None:
+                continue
+            for dim in operand.view.dims:
+                if dim.block_id != group.n_block:
+                    continue
+                if dim.iota is None:
+                    loops.add(dim.block_id)
+                    continue
+                if not isinstance(dim.base, torch.fx.Node):
+                    continue
+                value = dim.base.meta.get("val")
+                if not isinstance(value, torch.SymInt):
+                    continue
+                for symbol in value.node.expr.free_symbols:
+                    origin = origins.get(symbol)
+                    # A loop's index (as ``mpp_matmul._scalar_index`` takes
+                    # it): an ``hl.grid`` coordinate, a tile's begin or id.
+                    if origin is not None and (
+                        type(origin.origin) is GridOrigin
+                        or isinstance(origin.origin, (TileBeginOrigin, TileIdOrigin))
+                    ):
+                        loops.add(origin.origin.block_id)
+    return frozenset(loops)
 
 
 def transposed(group: MppGroup) -> bool:
