@@ -22,11 +22,13 @@ Cold L2 by a 256 MB *read* flush before each call (no dirty lines to write
 back). "Single" is one CUDA-graph replay, event timed, trimmed mean; "steady" is
 20 x (flush, call) in one graph minus a graph of the flushes, per call (the
 graph launch amortized, as in a whole-model graph). The three run interleaved in
-one process (`mega_compare.py`); ranges over 4 processes of 3 rounds.
+one process (`mega_compare.py`); ranges over 4 processes of 3 rounds. The
+Helion row was re-measured alone for the 2-split q/k/v layout (on that node
+the 4-split layout measured 31.7-34.1 / 28.8-29.1).
 
 | | single | steady |
 |---|---|---|
-| Helion (this kernel) | 33.1-34.0 | 28.6-29.1 |
+| Helion (this kernel) | 31.7-32.9 | 27.7-28.5 |
 | sgl-nvidia-mega (3 PDL kernels) | 31.9-33.6 | 28.3-28.6 |
 | SGLang AUTO verify path | 37.0-37.9 | 30.9-31.2 |
 
@@ -38,11 +40,16 @@ caches and it looks faster than it is in a model.
 ## What matters
 
 - Split-K projections store a partial per split and their readers sum them in
-  split order (no atomics: deterministic; FP32 atomic sums were 0.5-1.0 us
-  faster in the steady state, not in a single replay). The recurrence sums the
-  4 q/k/v partials once and reads the shifted conv taps back through its
-  task-private scratch; summing the 4 partials in each of the 4 taps instead
-  reads 4x the L2 bytes (+0.3-0.8 us single, +0.2-0.3 us steady on GB300).
+  a fixed order (no atomics: deterministic). The q/k/v projection uses 2 K
+  splits of 3584 over 64-row tiles (144 tasks) with K steps of 128, so a ring
+  slot still holds a 16 KB weight tile (K steps of 64 on 64-row tiles halve
+  the bytes in flight per SM: +2-4%). 4 splits of 128-row tiles made every
+  recurrence task read 4 partials from L2 after the q/k/v wait: 0.9-1.2 us
+  slower in the steady state on GB300, about what FP32 atomic sums had saved.
+  Each conv tap sums the 2 partials at its shifted rows as two [8, C] loads
+  (the re-reads of shifted rows hit L1): no scratch round trip before the
+  conv, and no cross-warp reduction (a [S, 8, C] load summed over S reduces
+  across warps).
 - The recurrence waits for f_a first and computes the decay while the q/k/v
   projection finishes; it reads the q/k/v sums only after. The compiler places
   each scoped wait at the first read of what it orders, in source order: the
@@ -67,7 +74,9 @@ projection after the recurrence on its SMs; O-proj self-prefetch of its tail
 weights; 6-way K split; K = 128 projection steps; norm by last arriver in the
 recurrence. For the deterministic q/k/v sum (GB300): shifting the summed rows
 in registers (a select-and-sum: +43%; a 0/1 shift matrix dot: +5%), 32- or
-64-row recurrence tasks to share the sums (+7%, +39%), 2 K splits of 64-row
-tiles (+5%), 8-token projection tiles (shared memory overflow), and the conv
-per token in the delta rule's layout (one scratch round trip fewer, 4.5x
-slower).
+64-row recurrence tasks to share the sums (+7%, +39%), 2 K splits of 128-row
+tiles (72 tasks: +10%), one split of 32-row tiles (shared memory overflow),
+8-token projection tiles (shared memory overflow), and the conv per token in
+the delta rule's layout (one scratch round trip fewer, 4.5x slower). f_a in 4
+K splits (half the partials the recurrence sums) and the gate projection in 2
+K splits of 64-row tiles: no gain.

@@ -172,8 +172,8 @@ def test_kda_mtp_verify_generates_code() -> None:
         out = torch.empty(kmv.T, ref.HIDDEN, dtype=torch.bfloat16)
         bound = kmv.kda_mtp.bind(kmv.kernel_args(inputs, out))
         code = bound.to_triton_code(kmv.mk_config(bound))
-    # The projections' operands (hid4 feeds the q/k/v and gate projections).
-    assert _ring_tensors(code) == sorted([*kmv.RING_LOADS, "hid4"])
+    # The projections' operands: one ring load each.
+    assert _ring_tensors(code) == sorted(kmv.RING_LOADS)
 
 
 def _gpt_oss_served() -> dict[str, torch.Tensor]:

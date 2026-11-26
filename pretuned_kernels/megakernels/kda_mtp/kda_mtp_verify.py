@@ -5,8 +5,8 @@ the ReplaySSM cache ring (``_reference`` has the PyTorch reference and SGLang's
 verify path). The output projection's TP all-reduce is left out.
 
 Roots, in launch order (420 tasks on one persistent CTA per SM, 8-deep TMA ring):
-  1. q/k/v projection: [8, 7168] x [4608, 7168]^T in 4 K splits of 1792 (144
-     tasks), each split's partial into ``pq``.
+  1. q/k/v projection: [8, 7168] x [4608, 7168]^T in 2 K splits of 3584 over
+     64-row tiles (144 tasks, K steps of 128), each split's partial into ``pq``.
   2. f_a projection in 8 K splits of 896 (8 tasks); each task also computes its
      split of the beta projection by a register dot from a plain-load alias of
      the hidden states (``hidp``, off the ring); partials into ``pfa`` and
@@ -28,11 +28,12 @@ A task waits for a producer root at its first read of that root's output, in
 source order, so the order of the reads in the source is the order of the
 waits: the recurrence reads f_a's partials (and computes the decay) before the
 q/k/v projection's, which finishes later, and the norm reads the gate before
-the recurrence output. The recurrence sums the 4 q/k/v partials once and reads the
-shifted conv taps back through task-private scratch (the compiler places the
-CTA barriers between), so the delta rule runs in the state's layout: key
-vectors [1, 128], value columns [16, 1]. Measurements and the alternatives
-tried: README.md.
+the recurrence output. Each of the recurrence's conv taps sums the 2 q/k/v
+partials at its shifted rows (the shifted reads of the same rows hit L1), so
+there is no scratch round trip before the conv; the conv output goes through
+task-private scratch (the compiler places the CTA barriers between) so the
+delta rule runs in the state's layout: key vectors [1, 128], value columns
+[16, 1]. Measurements and the alternatives tried: README.md.
 """
 
 from __future__ import annotations
@@ -46,7 +47,6 @@ from pretuned_kernels.megakernels.kda_decode.kda_decode import LOWER_BOUND
 from pretuned_kernels.megakernels.kda_decode.kda_decode import SCALE
 from pretuned_kernels.megakernels.kda_mtp import _cold as cold
 from pretuned_kernels.megakernels.kda_mtp import _reference as ref
-from pretuned_kernels.megakernels.kda_mtp._common import conv_tap
 from pretuned_kernels.megakernels.kda_mtp._common import conv_weights
 from pretuned_kernels.megakernels.kda_mtp._common import conv_window
 from pretuned_kernels.megakernels.kda_mtp._common import delta_step
@@ -68,12 +68,24 @@ S = H * D
 T = 8
 
 
-def _psum(pq: torch.Tensor, col: torch.Tensor) -> torch.Tensor:
-    """The q/k/v projection's output at channels ``col`` [8, C]: its 4 K-split
-    partials summed in order, rounded to bf16 (the projection's dtype)."""
+def _tap(
+    pq: torch.Tensor, col: torch.Tensor, j: int, w: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Conv input at token t - j [8, C], channels ``col``: the q/k/v projection's
+    output at row t - j (its 2 K-split partials summed, rounded to bf16, the
+    projection's dtype), or the committed window ``w`` where t < j. The two
+    partials are separate [8, C] loads (a [2, 8, C] load summed over its first
+    dimension reduces across warps)."""
     tt = hl.arange(8)[:, None]
-    p = hl.load(pq, [hl.arange(4)[:, None, None], tt[None, :, :], col[None, None, :]])
-    return torch.sum(p, dim=0).to(torch.bfloat16).to(torch.float32)
+    zt = tt * 0
+    row = torch.clamp(tt - j, min=0)
+    live = tt >= j
+    p0 = hl.load(pq, [zt, row, col[None, :]], extra_mask=live)
+    p1 = hl.load(pq, [zt + 1, row, col[None, :]], extra_mask=live)
+    p = (p0 + p1).to(torch.bfloat16).to(torch.float32)
+    if w is None:
+        return p
+    return torch.where(live, p, w)
 
 
 def _win3(
@@ -109,7 +121,8 @@ def _win3(
 )
 def kda_mtp(
     hid4: torch.Tensor,  # [8, 4, 1792] bf16: hidden_states (4 K splits)
-    w_qkv: torch.Tensor,  # [4608, 4, 1792] bf16: input_weight rows q k v
+    w_qkv: torch.Tensor,  # [4608, 2, 3584] bf16: input_weight rows q k v
+    hid2: torch.Tensor,  # [8, 2, 3584] bf16: hidden_states (2 K splits)
     hid8: torch.Tensor,  # [8, 8, 896] bf16: hidden_states (8 K splits)
     w_fa: torch.Tensor,  # [128, 8, 896] bf16: input_weight rows f_a
     hidp: torch.Tensor,  # [8, 8, 896] bf16: hidden_states, plain loads (off the ring)
@@ -132,7 +145,7 @@ def kda_mtp(
     rg: torch.Tensor,  # [P, 12, C, 128] fp32
     rbeta: torch.Tensor,  # [P, 12, C] fp32
     # scratch, fp32 but ob
-    pq: torch.Tensor,  # [4, 8, 4608] q/k/v projection's split-K partials
+    pq: torch.Tensor,  # [2, 8, 4608] q/k/v projection's split-K partials
     pfa: torch.Tensor,  # [8, 8, 128] f_a projection's split-K partials
     pbeta: torch.Tensor,  # [8, 8, 16] beta projection's split-K partials
     pg: torch.Tensor,  # [4, 8, 1536] output-gate projection's split-K partials
@@ -150,14 +163,16 @@ def kda_mtp(
 ) -> None:
     hl.pdl_launch_dependents()
     hl.pdl_wait()
-    # 1. q/k/v projection (4608 rows), 4 K splits of 1792 (144 tasks), a
-    # partial per split
-    for tile_m, tile_n, tile_s in hl.tile([4608, 8, 4], block_size=[128, 16, 1]):
+    # 1. q/k/v projection (4608 rows), 2 K splits of 3584 (144 tasks of 64
+    # rows), a partial per split. K steps of 128 keep a ring slot's weight
+    # tile at 16 KB (the bytes in flight per SM that the 128-row, 4-split
+    # tiling had)
+    for tile_m, tile_n, tile_s in hl.tile([4608, 8, 2], block_size=[64, 16, 1]):
         acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(1792, block_size=64):
+        for tile_k in hl.tile(3584, block_size=128):
             acc = hl.dot(
                 w_qkv[tile_m, tile_s.begin, tile_k],
-                hid4[tile_n, tile_s.begin, tile_k].T,
+                hid2[tile_n, tile_s.begin, tile_k].T,
                 acc=acc,
             )
         pq[tile_s.begin, tile_n, tile_m] = acc.T
@@ -222,7 +237,7 @@ def kda_mtp(
         # a CTA barrier) between loads would serialize their latencies. The
         # f_a and beta sums (their 8 K-split partials in order) are this
         # task's first reads of a projection: it waits for f_a here and for
-        # q/k/v at the first _psum below.
+        # q/k/v at the first _tap below.
         s8 = hl.arange(8)[:, None, None]
         fa = torch.sum(hl.load(pfa, [s8, tt[None, :, None], d[None, None, :]]), dim=0)
         braw = torch.sum(
@@ -259,10 +274,8 @@ def kda_mtp(
         hl.store(sbeta, [task + zt, tt[:, None]], beta)
         cq = h * 128 + d
         cv = 3072 + h * 128 + vr
-        # the committed windows (inputs only), then the projection outputs once
-        # (4 partials each, not 4 per tap); the shifted taps read them back
-        # from this task's stg slots, which the normalized q, k, v overwrite
-        # below
+        # the committed windows (inputs only), then the conv taps from the
+        # projection's partials (the q/k/v wait)
         hq1 = conv_window(conv_state, sl, ok, cq, 1)
         hq2 = conv_window(conv_state, sl, ok, cq, 2)
         hq3 = conv_window(conv_state, sl, ok, cq, 3)
@@ -272,21 +285,18 @@ def kda_mtp(
         hv1 = conv_window(conv_state, sl, ok, cv, 1)
         hv2 = conv_window(conv_state, sl, ok, cv, 2)
         hv3 = conv_window(conv_state, sl, ok, cv, 3)
-        q_0 = _psum(pq, cq)
-        k_0 = _psum(pq, 1536 + cq)
-        v_0 = _psum(pq, cv)
-        hl.store(stg, [task + zt, zt, tt[:, None], d[None, :]], q_0)
-        hl.store(stg, [task + zt, zt + 1, tt[:, None], d[None, :]], k_0)
-        hl.store(stg, [task + zt, zt + 2, tt[:, None], (vr - v0)[None, :]], v_0)
-        q_1 = conv_tap(stg, task, 0, d, hq1, 1)
-        q_2 = conv_tap(stg, task, 0, d, hq2, 2)
-        q_3 = conv_tap(stg, task, 0, d, hq3, 3)
-        k_1 = conv_tap(stg, task, 1, d, hk1, 1)
-        k_2 = conv_tap(stg, task, 1, d, hk2, 2)
-        k_3 = conv_tap(stg, task, 1, d, hk3, 3)
-        v_1 = conv_tap(stg, task, 2, vr - v0, hv1, 1)
-        v_2 = conv_tap(stg, task, 2, vr - v0, hv2, 2)
-        v_3 = conv_tap(stg, task, 2, vr - v0, hv3, 3)
+        q_0 = _tap(pq, cq, 0)
+        k_0 = _tap(pq, 1536 + cq, 0)
+        v_0 = _tap(pq, cv, 0)
+        q_1 = _tap(pq, cq, 1, hq1)
+        q_2 = _tap(pq, cq, 2, hq2)
+        q_3 = _tap(pq, cq, 3, hq3)
+        k_1 = _tap(pq, 1536 + cq, 1, hk1)
+        k_2 = _tap(pq, 1536 + cq, 2, hk2)
+        k_3 = _tap(pq, 1536 + cq, 3, hk3)
+        v_1 = _tap(pq, cv, 1, hv1)
+        v_2 = _tap(pq, cv, 2, hv2)
+        v_3 = _tap(pq, cv, 3, hv3)
         _win3(iconv, scr, ok, cq, q_0, q_1, q_2, mine)
         _win3(iconv, scr, ok, 1536 + cq, k_0, k_1, k_2, mine)
         _win3(iconv, scr, ok, cv, v_0, v_1, v_2, vr >= 0)
@@ -381,7 +391,7 @@ def kda_mtp(
         out[tile_n, tile_m] = acc.T.to(torch.bfloat16)
 
 
-RING_LOADS = frozenset(["w_qkv", "w_fa", "w_g", "hid4", "hid8", "w_out", "ob"])
+RING_LOADS = frozenset(["w_qkv", "hid2", "w_fa", "w_g", "hid4", "hid8", "w_out", "ob"])
 # Each root's task loop in source order, followed by its K loop if it has one:
 # q/k/v, f_a and gate projections, recurrence, norm, output projection.
 WARP_SPECIALIZED_K_LOOPS = [None, True, None, True, None, True, None, None, None, True]
@@ -407,7 +417,7 @@ def scratch(device: torch.device) -> dict[str, torch.Tensor]:
     """The kernel's scratch buffers on ``device``, one set for every call."""
     f32 = torch.float32
     return {
-        "pq": torch.zeros(4, T, 3 * S, device=device, dtype=f32),
+        "pq": torch.zeros(2, T, 3 * S, device=device, dtype=f32),
         "pfa": torch.zeros(8, T, D, device=device, dtype=f32),
         "pbeta": torch.zeros(8, T, 16, device=device, dtype=f32),
         "pg": torch.zeros(4, T, S, device=device, dtype=f32),
@@ -428,7 +438,8 @@ def kernel_args(t: dict, out: torch.Tensor) -> tuple[object, ...]:
     hs, w = t["hidden_states"], t["input_weight"]
     return (
         hs.view(8, 4, 1792),
-        w[:4608].view(4608, 4, 1792),
+        w[:4608].view(4608, 2, 3584),
+        hs.view(8, 2, 3584),
         hs.view(8, 8, 896),
         w[6144:6272].view(128, 8, 896),
         hs.view(8, 8, 896),
