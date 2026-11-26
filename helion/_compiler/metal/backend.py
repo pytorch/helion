@@ -413,6 +413,7 @@ class MetalBackend(Backend):
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
+        from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
@@ -421,6 +422,7 @@ class MetalBackend(Backend):
             MetalRowReductionHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
+            MetalNaxMatmulHeuristic,
             MetalMppMatmulHeuristic,
             MetalSplitReductionHeuristic,
         )
@@ -783,7 +785,10 @@ class MetalBackend(Backend):
         from ..host_function import HostFunction
         from .fragment_mma import FragmentLowering
         from .fragment_mma import can_stage
+        from .fragment_mma import column_loops
         from .fragment_mma import loads_ahead
+        from .fragment_mma import nax_available
+        from .fragment_mma import nax_operands
         from .fragment_mma import row_block
         from .fragment_mma import row_split_refusal
         from .free_arange import free_arange_blocks
@@ -956,6 +961,7 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     if g.levels
                 ),
+                fragment_column_loops=column_loops(plan),
                 fragment_row_block=rows,
                 fragment_row_extent=row_extent if isinstance(row_extent, int) else None,
                 fragment_staging=any(
@@ -969,6 +975,7 @@ class MetalBackend(Backend):
                     for g in plan.by_matmul.values()
                     for o in (g.lhs, g.rhs)
                 ),
+                fragment_nax=nax_available() and nax_operands(plan.by_matmul.values()),
             )
             for block in blocks:
                 if block in known or block in tile_pipes:

@@ -16,6 +16,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.metal.search_surface import MetalSearchSurface
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -30,6 +31,7 @@ from helion._testing.metal_fragment import views_epilogue
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
 BF16 = torch.bfloat16
+F32 = torch.float32
 attention = helion.kernel(
     import_example("attention").attention.fn,
     backend="metal",
@@ -163,6 +165,60 @@ class TestFragmentNax(TestCase):
             msl,
             r"acc\[31\] \+= _frag_split\w*\[\(_s \* 32 \+ 31\) \* 32 \+ _frag_lane\];",
         )
+
+    def test_seeds(self) -> None:
+        """Where the runs can take the 16x16 atom, the search's first seeds
+        are configs it takes: 16 rows for each of 8 (then 4) SIMD groups,
+        32-wide key tiles, q built before the key loop and the query block
+        the fastest grid dim; the 8-SIMD-group seed stages k and v and
+        loads each key tile one ahead, the 4-SIMD-group one loads each
+        lane's elements.  A row split whose SIMD groups the rows can't give
+        16 each keeps the 8x8 seed (64 queries over 8).  Float operands, or
+        a GPU without the atom, keep the 8x8 seeds."""
+        fn = import_example("attention").attention.fn
+        # (nax, dtype, queries, [(block sizes, row split, 16x16 atom)]).
+        cases = [
+            (True, BF16, 256, [([1, 128, 32], 8, True), ([1, 64, 32], 4, True)]),
+            (True, BF16, 64, [([1, 64, 16], 8, False), ([1, 64, 32], 4, True)]),
+            (True, F32, 256, [([1, 64, 16], 8, False), ([1, 32, 16], 4, False)]),
+            (False, BF16, 256, [([1, 64, 16], 8, False), ([1, 32, 16], 4, False)]),
+        ]
+        for nax, dtype, queries, expected in cases:
+            with (
+                self.subTest(nax=nax, dtype=dtype, queries=queries),
+                fragment_atom(nax),
+            ):
+                # A kernel of its own: a bind is cached with its facts.
+                kernel = helion.kernel(
+                    fn, backend="metal", static_shapes=True, fast_math=True
+                )
+                shape = (1, 4, queries, 128)
+                args = tuple(torch.randn(*shape, dtype=dtype) for _ in range(3))
+                seeds = MetalSearchSurface().seed_configs(kernel.bind(args).config_spec)
+                featured = [
+                    s.config
+                    for s in seeds
+                    if s.config.get("metal_fragment_row_split", 1) > 1
+                ]
+                self.assertEqual(seeds[0].config, featured[0])
+                self.assertEqual(
+                    [
+                        (
+                            c["block_sizes"],
+                            c["metal_fragment_row_split"],
+                            "loop_orders" in c,
+                        )
+                        for c in featured
+                    ],
+                    expected,
+                )
+                for c, (_, row_split, atom16) in zip(featured, expected, strict=True):
+                    self.assertTrue(c["metal_fragment_hoist"])
+                    staged = not atom16 or row_split == 8
+                    self.assertEqual(c.get("metal_fragment_stage", False), staged)
+                    self.assertEqual(c.get("range_num_stages"), [2] if staged else None)
+                    if atom16:
+                        self.assertEqual(c["loop_orders"], [[1, 0]])
 
     def test_eight_by_eight(self) -> None:
         """Plans the 16x16 atom doesn't take keep the 8x8 one: float
