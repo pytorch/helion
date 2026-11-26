@@ -4832,6 +4832,15 @@ class CuteBackend(Backend):
     ) -> int | None:
         return synthetic_reduction_lanes(thread_count, size_hint)
 
+    @property
+    def walks_wide_persistent_reductions(self) -> bool:
+        # The synthetic lanes above walk the extent past the threads; a lane
+        # schedule the lowering cannot complete (two such rows in one loop)
+        # is refused with BackendUnsupported, not lowered short, and that
+        # config renders with the row rolled as before
+        # (``BoundKernel.render_override_fallback``).
+        return True
+
     def reduction_axis_first(self) -> bool:
         return True
 

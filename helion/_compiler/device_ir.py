@@ -1628,6 +1628,11 @@ class DeviceIR:
                 if allow_loop or reason is not None
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            # The override's entries name the slots by these positions, which
+            # the legacy layout above can reorder.
+            env.config_spec.mark_override_persistent_reductions(
+                env.settings.autotune_config_overrides or {}
+            )
 
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self

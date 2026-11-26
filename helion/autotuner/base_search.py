@@ -881,7 +881,10 @@ class BaseSearch(BaseAutotuner):
                     kernel_name=kernel_name,
                     specialization_key=specialization_key,
                     hardware=hardware_spec,
-                    config_overrides=self.settings.autotune_config_overrides or None,
+                    config_overrides=self.config_spec.effective_overrides(
+                        self.settings.autotune_config_overrides or {}
+                    )
+                    or None,
                     advanced_controls_files=self.settings.autotune_search_acf or None,
                 )
                 self._search_space_tracker = SearchSpaceTracker(report)
@@ -1543,7 +1546,10 @@ class BaseSearch(BaseAutotuner):
                         specialization_key=specialization_key,
                         hardware=hardware_spec,
                         config_overrides=(
-                            self.settings.autotune_config_overrides or None
+                            self.config_spec.effective_overrides(
+                                self.settings.autotune_config_overrides or {}
+                            )
+                            or None
                         ),
                         advanced_controls_files=(
                             self.settings.autotune_search_acf or None

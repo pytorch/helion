@@ -1109,6 +1109,22 @@ class Backend(abc.ABC):
         """Number of private uint32 words to zero for a local phase pipeline."""
         return 1
 
+    @property
+    def walks_wide_persistent_reductions(self) -> bool:
+        """Whether a persistent reduction wider than the reduction threads
+        (``max_reduction_threads``) walks the rest of its extent in a lane
+        loop on the threads it gets, so that a ``reduction_loops`` entry of
+        None that ``Settings.autotune_config_overrides`` gives a reduction
+        that wide can hold (``ConfigSpec.mark_override_persistent_reductions``).
+        Without it such a reduction would cover only its threads' share of
+        the extent, so the thread budget rolls it into chunks, the override
+        notwithstanding.  A backend with it may still refuse a lane walk it
+        cannot lower (BackendUnsupported); a config it refuses so renders
+        with the reduction rolled as before
+        (``BoundKernel.render_override_fallback``).  A backend without a
+        thread budget covers any persistent extent and never asks."""
+        return False
+
     def grid_barrier_stmt(self, sem_arg: str) -> str | None:
         """Statement emitted between persistent phases, if supported."""
         raise exc.BackendUnsupported(self.name, "hl.barrier()")

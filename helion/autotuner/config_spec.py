@@ -1450,6 +1450,13 @@ class ConfigSpec:
         # specialized matmul/reduction policy.
         self.kernel_grid_fact: KernelGridFact | None = None
         self.tensor_numel_constraints: list[TensorNumelConstraint] = []
+        # The numel constraints of the tiles over each rollable reduction
+        # dim, by block id, when that reduction is persistent and its tiles
+        # hold its whole padded extent (Triton codegen; checked for a None
+        # the override keeps, ``_fit_override_persistence_to_tiles``).
+        self.persistent_reduction_numel_constraints: dict[
+            int, list[TensorNumelConstraint]
+        ] = {}
         self.load_eviction_policies = ListOf(
             EnumFragment(choices=get_valid_eviction_policies(backend)),
             length=0,
@@ -2000,6 +2007,14 @@ class ConfigSpec:
         # The dense backward's register-MMA row family: the plan facts that
         # legalize its knobs (None off the dense bwd surface).
         self._cute_flash_bwd_row_facts: FlashBwdRowFacts | None = None
+        # Each reduction_loops slot, by position, whose entry the override
+        # sets to None: its value in the autotuning reference config without
+        # the override, which the slot takes where the backend cannot keep
+        # it persistent (``mark_override_persistent_reductions``).  A slot
+        # whose None stands unchecked (a runtime extent) has no entry.
+        self._override_reference_values: dict[int, object] = {}
+        # Whether ``warn_override_persistence_refused`` has warned.
+        self._override_refusal_warned = False
         self.compiler_default_config: helion.Config | None = None
         self.compiler_seed_configs: list[helion.Config] = []
         # A compiler may request complete initial coverage of its normalized
@@ -2503,6 +2518,7 @@ class ConfigSpec:
         config: helion.Config | Mapping[str, object],
         *,
         _cute_register_tiles: bool = True,
+        _override_persistence: bool = True,
     ) -> helion.Config:
         """Return a normalized copy without mutating the requested config."""
         values = config.config if isinstance(config, helion.Config) else config
@@ -2512,7 +2528,11 @@ class ConfigSpec:
         normalized = helion.Config(
             **copied_values  # pyrefly: ignore[bad-argument-type]
         )
-        self.normalize(normalized, _cute_register_tiles=_cute_register_tiles)
+        self.normalize(
+            normalized,
+            _cute_register_tiles=_cute_register_tiles,
+            _override_persistence=_override_persistence,
+        )
         return normalized
 
     def _normalize_amd_mfma(
@@ -2655,6 +2675,7 @@ class ConfigSpec:
         *,
         _fix_invalid: bool = False,
         _cute_register_tiles: bool = True,
+        _override_persistence: bool = True,
     ) -> None:
         """Normalize the config to match the block_sizes and validate the config.
 
@@ -2668,15 +2689,62 @@ class ConfigSpec:
                 (``cute_config_forms_register_tile``).  ``generate_ast`` uses
                 it to regenerate a kernel whose register tile the lowering
                 rejected as the config without the register tile.
+            _override_persistence: If False, the reductions that
+                ``autotune_config_overrides`` keeps persistent
+                (``ReductionLoopSpec.override_persistent``) normalize as
+                without the override: the thread budget rolls their None.
+                A config that keeping them makes invalid normalizes so too,
+                with a warning (``warn_override_persistence_refused``).
         """
         if isinstance(config, helion.Config):
             self.normalize(
                 config.config,
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=_override_persistence,
             )
             return
+        if not _override_persistence or not any(
+            spec.override_persistent for spec in self.reduction_loops
+        ):
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=False,
+            )
+            return
+        given = {key: _copy_config_structure(value) for key, value in config.items()}
+        try:
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=True,
+            )
+        except InvalidConfig as refusal:
+            # Rolled as without the override, the config may hold; if it does
+            # not either, its error is the one it raised before.
+            config.clear()
+            config.update(given)
+            self._normalize_values(
+                config,
+                _fix_invalid=_fix_invalid,
+                _cute_register_tiles=_cute_register_tiles,
+                _override_persistence=False,
+            )
+            self.warn_override_persistence_refused(refusal)
 
+    def _normalize_values(
+        self,
+        config: dict[str, object],
+        *,
+        _fix_invalid: bool,
+        _cute_register_tiles: bool,
+        _override_persistence: bool,
+    ) -> None:
+        """``normalize`` of a config's values, keeping the reductions the
+        override marks persistent where ``_override_persistence``."""
         surface = self.search_surface
         surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
 
@@ -2831,7 +2899,8 @@ class ConfigSpec:
 
         # Cap reduction loops at the backend's max loop chunk, while using the
         # live reduction thread threshold to decide when a persistent reduction
-        # must be rolled.
+        # must be rolled.  One the override keeps persistent stays so
+        # (``ReductionLoopSpec.override_persistent``).
         if self.max_reduction_threads is not None and self.reduction_loops:
             reduction_loops = config.get("reduction_loops", [])
             if isinstance(reduction_loops, list):
@@ -2846,7 +2915,11 @@ class ConfigSpec:
                     block_threshold, max_chunk = spec._limits(self)
                     if block_threshold is None:
                         continue
-                    if new_loops[i] is None and spec.size_hint > block_threshold:
+                    if (
+                        new_loops[i] is None
+                        and spec.size_hint > block_threshold
+                        and not (_override_persistence and spec.override_persistent)
+                    ):
                         new_loops[i] = min(spec.size_hint, block_threshold)
                         changed = True
                     elif (
@@ -2860,9 +2933,15 @@ class ConfigSpec:
                         changed = True
                 if changed:
                     config["reduction_loops"] = new_loops
+        elif self._override_reference_values:
+            self._fit_override_persistence_to_tiles(config, keep=_override_persistence)
 
         surface.normalize_reduction_threads(
-            self, config, fix_invalid=_fix_invalid, register_tiles=_cute_register_tiles
+            self,
+            config,
+            fix_invalid=_fix_invalid,
+            register_tiles=_cute_register_tiles,
+            override_persistence=_override_persistence,
         )
 
         # Disable range_* configs for static ranges
@@ -3768,6 +3847,173 @@ class ConfigSpec:
             return {}, {}
         return entries, self.search_surface.overrides_held_without_search(entries)
 
+    def effective_overrides(self, overrides: Mapping[str, object]) -> dict[str, object]:
+        """``overrides`` (Settings.autotune_config_overrides) as they apply to
+        this kernel.  The scalar ``reduction_loop`` becomes the
+        ``reduction_loops`` list that normalize() spreads it to, which a
+        generated config, holding that list, takes in its place.  Entries of
+        None past the kernel's reduction_loops slots go: they ask reductions
+        without a loop to roll to stay persistent, which they are.  An entry
+        of None that no persistent reduction of the backend can hold
+        (``mark_override_persistent_reductions``) becomes the slot's value in
+        the autotuning reference config, a chunk for a row that wide, so the
+        generated configs roll it too."""
+        result = dict(overrides)
+        slots = len(self.reduction_loops)
+        if "reduction_loop" in result and "reduction_loops" not in result:
+            result["reduction_loops"] = [result.pop("reduction_loop")] * max(slots, 1)
+        loops = result.get("reduction_loops")
+        if not isinstance(loops, (list, tuple)):
+            return result
+        if len(loops) > slots and all(value is None for value in loops[slots:]):
+            if not slots:
+                del result["reduction_loops"]
+                return result
+            loops = loops[:slots]
+        result["reduction_loops"] = [
+            self._override_reference_values[i]
+            if value is None
+            and i in self._override_reference_values
+            and not self.reduction_loops[i].override_persistent
+            else value
+            for i, value in enumerate(loops)
+        ]
+        return result
+
+    def mark_override_persistent_reductions(
+        self, overrides: Mapping[str, object]
+    ) -> None:
+        """Mark each rollable reduction_loops slot whose entry ``overrides``
+        (Settings.autotune_config_overrides) sets to None
+        (``ReductionLoopSpec.override_persistent``), by its position among
+        the slots as configs hold them.  The slots past the end of the
+        override's list stay unmarked: as in a config, they take their
+        defaults.  So does a reduction no persistent reduction of the
+        backend can hold: one wider than the reduction threads where its
+        persistent reductions cannot walk that far
+        (``Backend.walks_wide_persistent_reductions``), or, without a thread
+        budget, where a persistent reduction is one tile, one wider than a
+        tile (``Backend.max_tensor_numel``), a runtime extent by its size at
+        binding.  (A reduction whose tile has no size to check against that
+        limit, a runtime extent without
+        ``persistent_reduction_numel_constraints`` within the limit at
+        binding, where the reference config gives it a chunk, stays unmarked
+        too, but keeps the override's None, unchecked, in the configs that
+        hold it: the default config is the one without the override.)  Such
+        a slot rolls in the generated configs too (``effective_overrides``),
+        and a warning says so.  A config that keeping a marked slot makes the backend refuse
+        rolls it as before (``normalize``,
+        ``BoundKernel.render_override_fallback``)."""
+        loops = self.effective_overrides(overrides).get("reduction_loops")
+        if not isinstance(loops, (list, tuple)):
+            return
+        max_numel = self.backend.max_tensor_numel
+        rolled: list[str] = []
+        for i, (spec, value) in enumerate(
+            zip(self.reduction_loops, loops, strict=False)
+        ):
+            if value is not None or spec.persistent_reason is not None:
+                continue
+            self._override_reference_values[i] = spec._flat_config(
+                self, lambda fragment: fragment.default()
+            )
+            threshold, _ = spec._limits(self)
+            if threshold is not None:
+                limit = (
+                    f"past its {threshold} reduction threads"
+                    if spec.size_hint > threshold
+                    and not self.backend.walks_wide_persistent_reductions
+                    else None
+                )
+            elif max_numel is None:
+                limit = None
+            elif spec.size_hint > max_numel:
+                limit = f"past the {max_numel} elements of its tile"
+            elif (
+                self._override_reference_values[i] is not None
+                and spec.block_id not in self.persistent_reduction_numel_constraints
+            ):
+                # Its tile has no size to check against the limit (a runtime
+                # extent, which later calls may lengthen or shorten; one past
+                # the limit at binding rolls above), where the reference
+                # config gives it a chunk: the None stands
+                # unchecked in the configs that hold it, as a None does
+                # without the override, and the slot stays unmarked, so the
+                # default config is the one without the override.
+                del self._override_reference_values[i]
+                continue
+            else:
+                limit = None
+            if limit is None:
+                spec.override_persistent = True
+                continue
+            rolled.append(f"reduction_loops[{i}] ({spec.size_hint} wide, {limit})")
+        if rolled:
+            log.warning(
+                "The %s backend cannot keep %s persistent as "
+                "autotune_config_overrides asks, so these roll into chunks as "
+                "without the override",
+                self.backend_name,
+                ", ".join(rolled),
+            )
+
+    def _fit_override_persistence_to_tiles(
+        self, config: dict[str, object], *, keep: bool
+    ) -> None:
+        """On a backend without a reduction-thread budget, where a persistent
+        reduction is one tile over its whole padded extent, fit the Nones the
+        override gives (``_override_reference_values``) to its tiles: a slot
+        no tile holds (unmarked) takes its reference value, in an explicit
+        config too, and a marked slot whose tile in ``config`` passes
+        ``Backend.max_tensor_numel`` (``persistent_reduction_numel_constraints``)
+        refuses the config, which ``normalize`` then retries with ``keep``
+        False, rolling the slot to its reference value.  A slot whose
+        reference value is None keeps its None, as without the override."""
+        loops = config.get("reduction_loops")
+        if not isinstance(loops, list):
+            return
+        block_sizes = cast("list[int]", config.get("block_sizes", []))
+        for i, reference in self._override_reference_values.items():
+            if i >= len(loops) or loops[i] is not None or reference is None:
+                continue
+            spec = self.reduction_loops[i]
+            if not keep or not spec.override_persistent:
+                loops[i] = reference
+                continue
+            for constraint in self.persistent_reduction_numel_constraints.get(
+                spec.block_id, ()
+            ):
+                if not constraint.check_fn(
+                    *(block_sizes[j] for j in constraint.block_indices)
+                ):
+                    raise InvalidConfig(
+                        f"reduction_loops[{i}]=None makes a persistent tile past "
+                        f"the {self.backend.max_tensor_numel} elements a tile of "
+                        f"the {self.backend_name} backend holds "
+                        f"({constraint.expr_str})"
+                    )
+
+    def warn_override_persistence_refused(self, refusal: Exception) -> None:
+        """Warn, once for this binding, that the backend refused a config
+        that keeps the marked reductions persistent (``refusal``), and that
+        such a config rolls them as without the override."""
+        if self._override_refusal_warned:
+            return
+        self._override_refusal_warned = True
+        lines = str(refusal).strip().splitlines()
+        log.warning(
+            "The %s backend refused a config that keeps %s persistent as "
+            "autotune_config_overrides asks (%s); such a config rolls them "
+            "into chunks as without the override",
+            self.backend_name,
+            ", ".join(
+                f"reduction_loops[{i}]"
+                for i, spec in enumerate(self.reduction_loops)
+                if spec.override_persistent
+            ),
+            lines[0] if lines else type(refusal).__name__,
+        )
+
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
         self.search_surface.trim_reference_config(self, config)
@@ -3787,12 +4033,39 @@ class ConfigSpec:
         # the full base defaults so every other key — including user register_tunable defaults — is
         # preserved rather than dropped.
         merged = self.promoted_default_values(self.compiler_default_config.config)
-        config = helion.Config.from_dict(merged)
+        loops = merged.get("reduction_loops")
+        marked = [spec.override_persistent for spec in self.reduction_loops]
+        if isinstance(loops, list) and any(marked):
+            # The override's None holds over a chunk the promoted seed gives.
+            config = helion.Config.from_dict(
+                {
+                    **merged,
+                    "reduction_loops": [
+                        None if keep else value
+                        for keep, value in zip(marked, loops, strict=False)
+                    ]
+                    + loops[len(marked) :],
+                }
+            )
+        else:
+            config = helion.Config.from_dict(merged)
         # Then normalize, so a promoted compiler default has the same canonical field set as the
         # ``_base_default_config`` path: without this its ``repr``/equality differs from its own
         # flatten/unflatten round-trip, which breaks callers that key on the config identity
         # (e.g. benchmark result maps).
         self.normalize(config, _fix_invalid=True)
+        if any(
+            keep and value is not None
+            for keep, value in zip(
+                marked,
+                cast("list[int | None]", config.config.get("reduction_loops", [])),
+                strict=False,
+            )
+        ):
+            # The backend refused the override's None, which normalize rolled:
+            # the promoted seed's own chunk is the default without the override.
+            config = helion.Config.from_dict(merged)
+            self.normalize(config, _fix_invalid=True, _override_persistence=False)
         self.search_surface.trim_default_config(self, config)
         self._shrink_for_numel_constraints(config)
         return config
@@ -4706,6 +4979,16 @@ class FlattenLoopSpec(_BlockIdItem):
 
 
 class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
+    # Set by ``ConfigSpec.mark_override_persistent_reductions`` for a rollable
+    # dim whose entry Settings.autotune_config_overrides sets to None, where
+    # the backend can keep it persistent.  The default config holds None for
+    # it, and no thread budget rolls a None it holds into chunks
+    # (``ConfigSpec.normalize``, the CuTe thread repair,
+    # ``TileStrategyDispatch``); a chunk a config gives it loops as before.
+    # Unlike ``persistent_reason``, it leaves the slot rollable to the search
+    # space, the seeds and the knobs.
+    override_persistent: bool = False
+
     def __init__(
         self,
         *,
@@ -4776,6 +5059,9 @@ class ReductionLoopSpec(_PowerOfTwoBlockIdItem):
             high *= 2
             if default == old_high:
                 default = high
+        if self.override_persistent:
+            # The override's None is the default too.
+            default = high
         return BlockSizeFragment(low, high, default)
 
     def _fragment(self, base: ConfigSpec) -> BlockSizeFragment:

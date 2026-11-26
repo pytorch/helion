@@ -1024,6 +1024,16 @@ class MetalBackend(Backend):
     def max_reduction_threads(self) -> int | None:
         return MAX_THREADS_PER_THREADGROUP
 
+    @property
+    def walks_wide_persistent_reductions(self) -> bool:
+        # A persistent dimension its threads cannot cover walks the rest in
+        # a lane loop (``MetalPersistentReductionStrategy.serialize_lanes``),
+        # which a reduction folds; a fold it cannot show correct, or a row of
+        # runtime extent, is refused with BackendUnsupported
+        # (``create_reduction_strategy``), and that config renders with the
+        # row rolled as before (``BoundKernel.render_override_fallback``).
+        return True
+
     def autotune_grid_policy(self, config_spec: ConfigSpec) -> AutotuneGridPolicy:
         """Leave grid block sizes unfloored: candidates are screened on their
         work per threadgroup instead (``autotune_config_is_viable``, see
@@ -1497,7 +1507,9 @@ class MetalBackend(Backend):
 
         - Persistent covers the whole dimension in one pass.  Dimensions too
           wide for a threadgroup are normally rolled by the config spec, but
-          one the roller rejected (e.g. fused with a matmul) stays persistent.
+          one the roller rejected (e.g. fused with a matmul) stays persistent,
+          and so does one an override's ``reduction_loops`` entry of None
+          keeps (``walks_wide_persistent_reductions``).
         - Looped covers one rolled chunk per iteration.  The chunk is sized
           from ``reduction_loops``, then ``adjust_reduction_thread_count``
           shrinks the span to fit whatever the tile axes left over -- and can

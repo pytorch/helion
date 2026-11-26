@@ -5619,6 +5619,7 @@ def normalize_reduction_threads(
     *,
     fix_invalid: bool,
     register_tiles: bool,
+    override_persistence: bool,
 ) -> None:
     register_tile = False
     budget = config_spec.max_reduction_threads
@@ -5633,9 +5634,11 @@ def normalize_reduction_threads(
             # The persistent reductions of more than one element, which the
             # loop below rejects when the tile leaves them under two threads.
             # The reduction-loop cap in ``ConfigSpec.normalize`` already
-            # rolled the ones past their thread threshold, and a rolled
-            # reduction is never rejected: its threads scale down to what the
-            # tile leaves.  Nor is a pinned one, which stays persistent.
+            # rolled the ones past their thread threshold, but those the
+            # override keeps persistent (``override_persistent``), and a
+            # rolled reduction is never rejected: its threads scale down to
+            # what the tile leaves.  Nor is a pinned one, which stays
+            # persistent.
             persistent = [
                 spec.size_hint
                 for spec, loop in zip(
@@ -5695,6 +5698,10 @@ def normalize_reduction_threads(
                         # that is not one keeps its lane loop but drops
                         # them below.
                         register_tile = register_tile or forms_register_tile
+                        continue
+                    if override_persistence and spec.override_persistent:
+                        # The override's None holds: the threads left walk
+                        # the row in lanes rather than in a loop of chunks.
                         continue
                     chunk = min(spec.size_hint, available)
                     if config_spec.max_reduction_loop is not None:
@@ -7800,9 +7807,14 @@ class CuteSearchSurface(BackendSearchSurface):
         *,
         fix_invalid: bool,
         register_tiles: bool,
+        override_persistence: bool,
     ) -> None:
         normalize_reduction_threads(
-            config_spec, config, fix_invalid=fix_invalid, register_tiles=register_tiles
+            config_spec,
+            config,
+            fix_invalid=fix_invalid,
+            register_tiles=register_tiles,
+            override_persistence=override_persistence,
         )
         _normalize_cute_lane_knobs(config_spec, config)
 
