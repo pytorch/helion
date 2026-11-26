@@ -5,12 +5,19 @@ code and MSL."""
 
 from __future__ import annotations
 
+import contextlib
 import re
+from typing import TYPE_CHECKING
+from unittest import mock
 
 import torch
 
 import helion
+from helion._compiler.metal import fragment_mma
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 F32 = torch.float32
 
@@ -108,6 +115,24 @@ def views_epilogue(
             acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
         out[tile_m, tile_n] = torch.relu(acc + bias[tile_n][None, :])
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_bfloat(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The accumulator rounded to bfloat, which two stores read: a bfloat
+    value held in a lane's registers (``fragment_lines.plan_holds``)."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        p = acc.to(torch.bfloat16)
+        out[tile_m, tile_n] = p
+        out2[tile_m, tile_n] = (p.float() * -2.0).to(torch.bfloat16)
+    return out, out2
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -293,12 +318,85 @@ def affine_reference(
 def fragment_transposed(msl: str) -> bool:
     """Whether a fragment matmul's accumulator is transposed in its MSL: its
     A fragments' rows run over N (``fragment_mma.transposed``), under a row
-    split (``metal_fragment_row_split``) offset to the SIMD group's share."""
+    split (``metal_fragment_row_split``) offset to the SIMD group's share,
+    on either atom (``fragment_mma.FragmentAtom``)."""
     a_rows = re.search(
-        r"int (_e_[mn]) = 8 \* \(_fi >> 1\) \+ _fm(?: \+ _frag_sg \* \d+)?;", msl
+        r"int (_e_[mn]) = (?:8 \* \(_fi >> 1\)|16 \* \(_fi >> 4\) \+ "
+        r"8 \* \(\(_fi >> 2\) & 1\)) \+ _fm(?: \+ _frag_sg \* \d+)?;",
+        msl,
     )
     assert a_rows is not None, "no fragment run"
     return a_rows.group(1) == "_e_n"
+
+
+@contextlib.contextmanager
+def fragment_atom(nax: bool) -> Generator[None, None, None]:
+    """Fragment runs take the M5's 16x16 atom (``nax``) wherever a plan
+    admits it, or the 8x8 atom everywhere, whatever GPU (or none) runs the
+    codegen: ``fragment_mma.nax_available`` patched.  Tests of one atom's
+    MSL then hold on every machine; the 16x16 atom's kernels run correctly
+    only on a GPU whose cooperative tensors take its layout (an M5)."""
+    with mock.patch.object(fragment_mma, "nax_available", return_value=nax):
+        yield
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def jagged_rows(
+    a_packed: torch.Tensor, b: torch.Tensor, group_offsets: torch.Tensor
+) -> torch.Tensor:
+    """A jagged grouped GEMM over one ``hl.grid`` of (group, M tile, N tile)
+    work items (the Metal benchmark's grouped_gemm): each group's rows of
+    ``a_packed`` times ``b``, rows masked at the group's end, which is data,
+    columns at N's and K at its tail."""
+    block_m = hl.register_block_size(16, 128)
+    block_n = hl.register_block_size(16, 128)
+    total_m, k = a_packed.shape
+    n = b.size(1)
+    out = torch.zeros([total_m, n], dtype=F32, device=a_packed.device)
+    groups = group_offsets.size(0) - 1
+    num_m = (total_m + block_m - 1) // block_m
+    num_n = (n + block_n - 1) // block_n
+    for g, m_tile, n_tile in hl.grid([groups, num_m, num_n]):
+        start = group_offsets[g]
+        end = group_offsets[g + 1]
+        base = start + m_tile * block_m
+        if base < end:
+            rows = base + hl.arange(block_m)
+            cols = n_tile * block_n + hl.arange(block_n)
+            rv = rows < end
+            cv = cols < n
+            acc = hl.zeros([block_m, block_n], dtype=F32)
+            for tk in hl.tile(k):
+                a_blk = hl.load(
+                    a_packed,
+                    [rows, tk.index],
+                    extra_mask=rv[:, None],  # pyrefly: ignore[bad-index]
+                )
+                b_blk = hl.load(
+                    b,
+                    [tk.index, cols],
+                    extra_mask=cv[None, :],  # pyrefly: ignore[bad-index]
+                )
+                acc = torch.addmm(acc, a_blk, b_blk)
+            # pyrefly: ignore[bad-index]
+            valid = rv[:, None] & cv[None, :]
+            hl.store(out, [rows, cols], acc, extra_mask=valid)
+    return out
+
+
+def jagged_args(
+    sizes: tuple[int, ...], k: int, n: int, dtype: torch.dtype, device: str
+) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]:
+    """``jagged_rows``' arguments for groups of ``sizes`` rows on ``device``,
+    and its float64 reference on the CPU: every row of each group's ``a``
+    times ``b``."""
+    a = torch.randn(sum(sizes), k, device=device, dtype=dtype)
+    b = torch.randn(k, n, device=device, dtype=dtype)
+    starts = [0]
+    for size in sizes:
+        starts.append(starts[-1] + size)
+    offsets = torch.tensor(starts, device=device, dtype=torch.int32)
+    return (a, b, offsets), a.cpu().double() @ b.cpu().double()
 
 
 @helion.kernel(backend="metal", static_shapes=True)
