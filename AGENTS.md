@@ -235,7 +235,9 @@ tests and parametrization grids, so new tests must follow these rules:
   prefer small problem sizes, and render one representative seed rather than
   every seed in a search space.
 - Mark tests that spawn interpreters, run a real autotune search, or need more
-  than ~20s with `@pytest.mark.slow`; pull requests skip them.
+  than ~20s with `@pytest.mark.slow`; pull requests skip them. The exception:
+  a slow test that failed on main because only main ran it leaves the slow
+  tier in its fix, whatever its mark was for (fix-ci-main skill).
 - Check `pytest --durations=20 <file>` before landing a new test file.
 - The CuTe CI jobs balance PR-tier test modules using `test/shard_durations.json`.
   For modules with tests in the CuTe GPU PR lane (`not slow and (not cpu_only
@@ -480,7 +482,9 @@ only, because every rebase re-runs CI for the whole stack.
   request, so a small fix goes into the bottom pull request's commit instead
   and a larger one waits for the user to submit (fix-pr-stack skill). A
   failure you cannot reproduce on your hardware (ROCm, fbtriton, TPU) may be
-  skipped with a decorator that names the issue; say so in your report.
+  skipped with a decorator that names the issue; say so in your report. When
+  fixing main is the task itself, follow the fix-ci-main skill, which also
+  covers failures that only main's CI runs.
 - Keep drive-by refactors out of behavioral commits: give them their own
   commit or leave them for later.
 
