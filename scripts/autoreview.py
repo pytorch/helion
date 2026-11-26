@@ -325,7 +325,9 @@ Check for:
   generated source but do not bind on CPU in a `cpu_only` module; parametrize
   grids above 8 cases without a reason or `pairwise`; tests that spawn
   interpreters, run a real autotune search or take over ~20s without
-  `@pytest.mark.slow`; shared test helpers outside `helion/_testing/`; deleted
+  `@pytest.mark.slow` (except a slow test that failed on main and leaves the
+  tier in its fix, the rules' fix-ci-main exception); shared test helpers
+  outside `helion/_testing/`; deleted
   or renamed test modules still listed in `test/shard_durations.json`;
   changes to generated code that no test covers
 - AGENTS.md coding rules that lint cannot check: `print()` inside kernels,

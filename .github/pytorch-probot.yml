@@ -1,3 +1,11 @@
+# The ciflow/main label on a pull request tags its head commit
+# ciflow/main/<number>, which runs Tests as on main (test.yml). The bot
+# moves the tag on every push, and a tag runs the tagged tree's own
+# workflow files with the repository's secrets and OIDC token: label only
+# a pull request whose every commit, .github/ included, you have read, and
+# remove the label once its run is done.
+ciflow_push_tags:
+  - ciflow/main
 retryable_workflows:
   - "test"
   - "benchmark"
