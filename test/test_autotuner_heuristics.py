@@ -4430,6 +4430,9 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_fragment_row_carry",
     "cute_transposed_column_reduction",
     "cute_gathered_split_column",
+    "cute_segment_root_rows",
+    "cute_row_runs",
+    "cute_jammed_column_store",
 )
 
 

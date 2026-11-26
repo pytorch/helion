@@ -125,6 +125,7 @@ from .cute import CuteFp8GemmSkinnyMHeuristic
 from .cute import CuteGatheredSplitColumnHeuristic
 from .cute import CuteGdnRecurrenceHeuristic
 from .cute import CuteGridLaneJamHeuristic
+from .cute import CuteJammedColumnStoreHeuristic
 from .cute import CuteMaskedRolledClusterHeuristic
 from .cute import CuteNestedRowHeuristic
 from .cute import CutePackedSingleTokenRank1Heuristic
@@ -143,7 +144,9 @@ from .cute import CuteResidentRowWideClusterHeuristic
 from .cute import CuteRolledClusterLadderHeuristic
 from .cute import CuteRolledRowLadderHeuristic
 from .cute import CuteRolledRowLoadsFirstHeuristic
+from .cute import CuteRowRunsHeuristic
 from .cute import CuteScanTileHeuristic
+from .cute import CuteSegmentRootRowHeuristic
 from .cute import CuteSiblingRowHeuristic
 from .cute import CuteSplitColumnReductionHeuristic
 from .cute import CuteStridedReductionHeuristic
@@ -288,6 +291,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledRowLadderHeuristic,
     CuteRolledRowLoadsFirstHeuristic,
     CuteGridLaneJamHeuristic,
+    CuteJammedColumnStoreHeuristic,
     CuteReductionLaneJamHeuristic,
     CuteReductionLaneJamForwardingHeuristic,
     CuteRolledClusterLadderHeuristic,
@@ -355,6 +359,8 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CutePrivatizeAtomicsHeuristic,
     CuteTransposedStoreSeedsHeuristic,
     CuteLaneCarryRowHeuristic,
+    CuteSegmentRootRowHeuristic,
+    CuteRowRunsHeuristic,
 )
 
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,6 +29,8 @@ from helion._compiler.cute.autotune.heuristics.cute import CuteRolledRowLadderHe
 from helion._compiler.cute.autotune.heuristics.cute import (
     CuteRolledRowLoadsFirstHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute import CuteRowRunsHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import CuteSegmentRootRowHeuristic
 from helion._compiler.cute.autotune.heuristics.cute import _is_sole_row_reduction
 from helion._compiler.cute.autotune.heuristics.cute import _row_tile_axes
 from helion._compiler.cute.autotune.heuristics.cute import _row_tile_groups
@@ -50,6 +53,7 @@ from helion._testing.cute_row_seed_kernels import row_norm_then_grid_doubled_row
 from helion._testing.cute_row_seed_kernels import row_norm_then_grid_row_norm
 from helion._testing.cute_row_seed_kernels import row_norm_then_tiled_columns
 from helion._testing.cute_row_seed_kernels import row_norm_then_tiled_doubled_rows
+from helion._testing.cute_row_seed_kernels import row_norm_with_running_mean
 from helion._testing.cute_row_seed_kernels import rows_over_two_sums
 from helion._testing.cute_row_seed_kernels import softmax_rows
 from helion._testing.cute_row_seed_kernels import softmax_rows_inner_block_size_first
@@ -60,9 +64,11 @@ from helion._testing.cute_row_seed_kernels import (
 from helion._testing.cute_row_seed_kernels import (
     tiled_first_elements_then_grid_row_norm,
 )
+from helion._testing.cute_row_seed_kernels import two_part_row_means
 from helion._testing.cute_row_seed_kernels import two_row_norms_in_swapped_tile_orders
 from helion._testing.cute_row_seed_kernels import two_row_norms_over_tiles_of_their_own
 from helion._testing.cute_row_seed_kernels import two_row_norms_sharing_a_block_size
+from helion._testing.cute_row_seed_kernels import two_run_row_norm
 from helion.runtime.config import Config
 
 if TYPE_CHECKING:
@@ -349,7 +355,8 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
 # beside a second reduced block, its count drops here and the gate, which
 # would then withhold a seed that compiles, is due for another look.
 # ``knob`` says whether the loads-first rows, which need one tile axis and a
-# row store, keep their knob.
+# row store, keep their knob.  A row shorter than the loads-first chunk gets
+# a second seed there, its one-trip chunk (``get_seed_configs``).
 @pytest.mark.parametrize(
     ("kernel", "shapes", "row", "reduced", "knob", "ungated"),
     [
@@ -362,7 +369,7 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {
                 "cute_reduction_tile": (4, 4),
                 "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (1, 1),
+                "cute_rolled_row_loads_first": (2, 2),
             },
             id="half row beside the row",
         ),
@@ -375,7 +382,7 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {
                 "cute_reduction_tile": (1, 1),
                 "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (1, 1),
+                "cute_rolled_row_loads_first": (2, 2),
             },
             id="half row reduced first",
         ),
@@ -388,7 +395,7 @@ def test_warp_rows_take_the_innermost_tile_axis() -> None:
             {
                 "cute_reduction_tile": (4, 4),
                 "cute_rolled_row_ladder": (1, 1),
-                "cute_rolled_row_loads_first": (1, 1),
+                "cute_rolled_row_loads_first": (2, 2),
             },
             id="rows of a second tensor",
         ),
@@ -707,3 +714,101 @@ def test_row_loop_without_a_reduction_is_found_by_its_rolled_slice(
     # Without the gate the warp rows hold 2 and 4 "rows" of that other loop.
     warp_rows = _ungated(monkeypatch, bound)["cute_reduction_tile"][-2:]
     assert [seed.config["block_sizes"] for seed in warp_rows] == [[2], [4]]
+
+
+def test_a_row_shorter_than_the_loads_first_chunk_gets_its_one_trip_chunk() -> None:
+    """Rows of 392 elements beside an in-place running mean: the
+    loads-first chunk of 2048 normalizes to a persistent row, which renders
+    with the running mean's write-back behind a CTA barrier after the
+    reduction (``insert_deferred_barriers``), and the row's own power of
+    two, one trip of the rolled loop, renders too."""
+    bound = _bind(row_norm_with_running_mean, (2048, 392), (2048,))
+    seeds = _seeds(CuteRolledRowLoadsFirstHeuristic, bound)
+    chunks = [seed.config["reduction_loops"] for seed in seeds]
+    assert chunks == [[2048], [512]]
+    assert _refusal(bound, seeds[0]) is None
+    assert _refusal(bound, seeds[1]) is None
+
+
+def test_segment_roots_share_one_row_config() -> None:
+    """Two root loops over rows of 3136 bf16 elements, the parts of a cat that
+    helion.inductor emits as segment loops: each root gets the same row
+    config, one row per CTA and the row rounded to 4096 as two chunks of
+    2048 or one, a packet of 8 per thread over 256 or 512 threads, and both
+    seeds render. Rows of two lengths get none."""
+    bound = _bind(two_part_row_means, (64, 3136), (32, 3136))
+    seeds = _seeds(CuteSegmentRootRowHeuristic, bound)
+    spec = bound.config_spec
+    loops = [item.block_id for item in spec.block_sizes if item.size_hint == 3136]
+    assert len(loops) == 2
+    found = []
+    for seed in seeds:
+        blocks = dict(
+            zip(
+                (item.block_id for item in spec.block_sizes),
+                seed.block_sizes,
+                strict=True,
+            )
+        )
+        threads = dict(
+            zip(
+                (item.block_id for item in spec.num_threads),
+                seed.num_threads,
+                strict=True,
+            )
+        )
+        found.append(({blocks[b] for b in loops}, {threads[b] for b in loops}))
+        with patch(
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+            return_value=227 * 1024,
+        ):
+            assert _refusal(bound, seed) is None
+    assert found == [({2048}, {256}), ({4096}, {512})]
+    unequal = _bind(two_part_row_means, (64, 3136), (32, 1000))
+    assert not _seeds(CuteSegmentRootRowHeuristic, unequal)
+
+
+def test_a_row_of_runs_takes_one_chunk_of_packets() -> None:
+    """A persistent row of two runs of 784 bf16 elements, one load per run
+    (the kernel helion.inductor emits for a BatchNorm over two images): one
+    row per CTA and the run rounded to one chunk of 1024, over 128, 256 and
+    512 threads of 8, 4 and 2 elements, and every seed renders. A row of
+    one run gets none, and so do runs of 16, whose chunk fills no 32
+    threads of 2."""
+    bound = _bind(two_run_row_norm, (64, 2, 784), (64,))
+    seeds = _seeds(CuteRowRunsHeuristic, bound)
+    spec = bound.config_spec
+    (rdim,) = spec.reduction_loops.valid_block_ids()
+    found = []
+    for seed in seeds:
+        threads = dict(
+            zip(
+                (item.block_id for item in spec.num_threads),
+                seed.num_threads,
+                strict=True,
+            )
+        )
+        widths = dict(
+            zip(
+                (item.block_id for item in spec.cute_vector_widths),
+                seed.config["cute_vector_widths"],
+                strict=True,
+            )
+        )
+        found.append(
+            (seed.block_sizes, seed.reduction_loops, threads[rdim], widths[rdim])
+        )
+        with patch(
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+            return_value=227 * 1024,
+        ):
+            assert _refusal(bound, seed) is None
+    assert found == [
+        ([1], [1024], 128, 8),
+        ([1], [1024], 256, 4),
+        ([1], [1024], 512, 2),
+    ]
+    one_run = _bind(row_norm_with_running_mean, (64, 784), (64,))
+    assert not _seeds(CuteRowRunsHeuristic, one_run)
+    short = _bind(two_run_row_norm, (64, 2, 16), (64,))
+    assert not _seeds(CuteRowRunsHeuristic, short)
