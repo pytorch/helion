@@ -38,7 +38,7 @@ from .fragment_lines import element_reads
 from .fragment_lines import emit_hold_loop
 from .fragment_lines import emit_line_loop
 from .fragment_lines import emit_line_reduce
-from .fragment_mma import FRAGMENT_SLOT
+from .fragment_mma import BF16_BITS
 from .fragment_mma import EarlyLoad
 from .fragment_mma import emit_fragment_acc
 from .fragment_mma import emit_fragment_hoist
@@ -50,8 +50,10 @@ from .fragment_mma import is_fragment_acc
 from .fragment_mma import pipeline_tile_copies
 from .fragment_mma import prefetch_loads
 from .fragment_mma import split_runs
+from .fragment_mma import state_atom
 from .fragment_mma import tile_copy_groups
 from .lane_fold import BF16_CAST
+from .lane_fold import INSIDE_LOAD
 from .lane_fold import LANE_PUT
 from .lane_fold import MASKED_LOAD
 from .lane_fold import load_mask_other
@@ -208,6 +210,10 @@ class EmitState:
     row_base: str = ""
     #: The SIMD groups that split them, 1 when one holds them.
     row_split: int = 1
+    #: Whether the fragment runs take the M5's 16x16 atom
+    #: (``fragment_mma.FragmentAtom``); set from the kernel's fragment grids
+    #: with ``row_base``.
+    nax: bool = False
     #: The tiles of fragment runs' tile sides whose copies were emitted
     #: (``fragment_mma.tile_copy_groups``).
     tiles_copied: set[str] = dataclasses.field(default_factory=set)
@@ -374,6 +380,10 @@ def _emit_stmts(
                     # cast flushes bfloat subnormals, which the staged
                     # path's rounding keeps (mpp_matmul.ROUND).
                     value = f"{BF16_CAST}({value})"
+                elif state.put_type == BF16_BITS:
+                    # A fragment element, already a bfloat, kept as its bits
+                    # (fragment_mma.nax_storage).
+                    value = f"as_type<ushort>({value})"
                 elif state.put_type is not None:
                     value = f"static_cast<{state.put_type}>({value})"
                 parts.append(f"{pad}{state.put} = {value};")
@@ -931,7 +941,7 @@ def _emit_for(
             }
             product_names = {name for name, r in state.coop.items() if r in products}
             if root in state.fragments:
-                slot = FRAGMENT_SLOT
+                slot = state_atom(state).element("")
             else:
                 reads = {
                     n.id
@@ -1411,7 +1421,10 @@ def select_masked_loads(
     in *candidates* to ``_helion_masked(tl.load(buf + (offset if mask else
     0)), mask, other)``: load unconditionally, at element 0 when masked off,
     and select afterwards.  A load under the condition is a branch per load,
-    which keeps Metal from issuing loads together.
+    which keeps Metal from issuing loads together.  A load that carries its
+    own in-bounds pointer (``INSIDE_LOAD``, a fragment operand's element
+    with each masked position moved inside its dim) loads at that pointer
+    instead.
 
     *candidates* are the buffers with an element 0 that no other parameter
     shares storage with.  A candidate's loads still stay conditional where
@@ -1419,12 +1432,15 @@ def select_masked_loads(
     MPP operand), since another thread may write element 0 while a
     masked-off lane reads it."""
     loaded = Counter(
-        load.args[0].left.id
+        ptr.left.id
         for stmt in stmts
         for node in ast.walk(stmt)
         if (load := tl_load(node)) is not None
-        and isinstance(load.args[0], ast.BinOp)
-        and isinstance(load.args[0].left, ast.Name)
+        for ptr in (
+            load.args[0],
+            *(k.value for k in load.keywords if k.arg == INSIDE_LOAD),
+        )
+        if isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
     )
     named = Counter(
         node.id
@@ -1443,6 +1459,9 @@ def select_masked_loads(
                 return node
             mask, other = masked
             ptr = load.args[0]
+            inside = next(
+                (k.value for k in load.keywords if k.arg == INSIDE_LOAD), None
+            )
             if not (
                 other is not None
                 and isinstance(ptr, ast.BinOp)
@@ -1451,13 +1470,20 @@ def select_masked_loads(
                 and ptr.left.id in read_only
             ):
                 return node
-            safe = ast.BinOp(
-                left=ptr.left,
-                op=ast.Add(),
-                right=ast.IfExp(
-                    test=copy.deepcopy(mask), body=ptr.right, orelse=ast.Constant(0)
-                ),
-            )
+            if inside is not None:
+                # The load's own in-bounds pointer (``INSIDE_LOAD``): each
+                # masked position moved inside its dim rather than the whole
+                # offset to 0, so a lane's consecutive elements stay
+                # consecutive and Metal can load them together.
+                safe = inside
+            else:
+                safe = ast.BinOp(
+                    left=ptr.left,
+                    op=ast.Add(),
+                    right=ast.IfExp(
+                        test=copy.deepcopy(mask), body=ptr.right, orelse=ast.Constant(0)
+                    ),
+                )
             return ast.Call(
                 func=ast.Name(id=MASKED_LOAD, ctx=ast.Load()),
                 args=[

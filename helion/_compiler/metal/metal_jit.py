@@ -451,7 +451,7 @@ def _generate_msl_kernel(
     # such layout per SIMD group along z.
     split = _k_split(body_stmts)
     grid = _grid_runs(body_stmts)
-    row_split, row_base = _fragment_row_split(body_stmts)
+    row_split, row_base, nax = _fragment_row_split(body_stmts)
     assert split == 1 or row_split == 1, (split, row_split)
     simdgroups = split * row_split
     layout = required_threads_per_threadgroup
@@ -542,7 +542,8 @@ def _generate_msl_kernel(
     uses_mpp, uses_fragments, uses_registers = _matmul_kinds(body_stmts)
     if uses_fragments:
         msl_parts.append("#include <metal_simdgroup_matrix>")
-    if uses_mpp:
+    # The M5's fragment atom is MPP's ``matmul2d`` (``fragment_mma``).
+    if uses_mpp or nax:
         _raise_if_mpp_unsupported_device()
         msl_parts.extend(
             [
@@ -653,6 +654,7 @@ def _generate_msl_kernel(
         split=split,
         row_base=row_base,
         row_split=row_split,
+        nax=nax,
         slot_types={
             name[len(SLOT_TYPE_GLOBAL_PREFIX) :]: cast("str", kind)
             for name, kind in fn_globals.items()
@@ -793,13 +795,15 @@ def _k_split(body_stmts: list[ast.stmt]) -> int:
     return splits.pop() if splits else 1
 
 
-def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str]:
+def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str, bool]:
     """The SIMD groups that split the fragment grids' rows (each fragment
-    accumulator's ``fragment=(rows, cols, transposed, split)``;
-    ``fragment_mma``), 1 when one SIMD group holds them, and the first
-    grid row of a SIMD group's share (``EmitState.row_base``): every
-    statement that names a row, from the kernel's first, starts there,
-    a line's seed before any accumulator too."""
+    accumulator's ``fragment=(rows, cols, transposed, split, nax)``;
+    ``fragment_mma``), 1 when one SIMD group holds them, the first grid
+    row of a SIMD group's share (``EmitState.row_base``): every statement
+    that names a row, from the kernel's first, starts there, a line's seed
+    before any accumulator too; and whether the runs take the M5's 16x16
+    atom (``fragment_mma.FragmentAtom``), which a plan decides for all of
+    them."""
     grids = set()
     for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
@@ -808,14 +812,16 @@ def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str]:
                     if keyword.arg == "fragment":
                         grids.add(ast.literal_eval(keyword.value))
     splits = {grid[3] for grid in grids}
-    assert len(splits) <= 1, splits
+    atoms = {grid[4] for grid in grids}
+    assert len(splits) <= 1 and len(atoms) <= 1, (splits, atoms)
     split = splits.pop() if splits else 1
+    nax = bool(atoms.pop()) if atoms else False
     if split == 1:
-        return 1, ""
+        return 1, "", nax
     # ``row_split_refusal``: every fragment group's rows lie over one
     # block, in one grid.
     (rows,) = {grid[0] for grid in grids}
-    return split, f" + {SIMDGROUP} * {8 * rows}"
+    return split, f" + {SIMDGROUP} * {8 * rows}", nax
 
 
 def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:

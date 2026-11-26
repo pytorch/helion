@@ -295,6 +295,12 @@ def _every_loop_shares_a_load(stmts: list[ast.stmt], dependent: set[str]) -> boo
 #: other)``.
 MASKED_LOAD = "_helion_masked"
 
+#: The keyword of a masked ``tl.load`` that carries the same pointer with
+#: each masked position moved inside its dim, so the load can run
+#: unconditionally at an address that keeps a lane's consecutive elements
+#: consecutive (``msl_ast_walker.select_masked_loads``).
+INSIDE_LOAD = "_helion_inside"
+
 
 def tl_load(node: ast.AST) -> ast.Call | None:
     """*node* if it is a ``tl.load`` call: a read of device memory."""

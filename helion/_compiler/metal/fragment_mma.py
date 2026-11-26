@@ -38,6 +38,11 @@ from another group's result fragments (a chained operand,
 one SIMD group's 32 threads (``check_mpp_launch``) and multiples of 8
 (:func:`fragment_grid`).
 
+On an M5 a plan's runs take a 16x16 atom instead where its tiles allow
+(:class:`FragmentAtom`, :func:`nax_refusal`): ``matmul2d`` on the GPU's
+neural accelerators, fed from the same per-lane elements, in whole 16x16
+blocks and 32-deep K steps.
+
 A few-row matmul whose activation the planner reads as the 16-bit view it
 widens (``mpp_matmul._widen``) is transposed, the weight the MMA's A, and
 its runs (the accumulator's ``by_fragment``) order the MMAs as MLX's
@@ -79,7 +84,9 @@ from .affine_fold import Fact
 from .affine_fold import evaluate
 from .affine_fold import render
 from .backend import static_extent
+from .coop_layout import fast_half_inputs
 from .free_arange import live_graphs
+from .lane_fold import INSIDE_LOAD
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .mpp_matmul import ACC_SEED
@@ -132,6 +139,7 @@ from .search_surface import metal_tabulate_max_entries
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
     from ..device_ir import GraphInfo
@@ -159,6 +167,253 @@ def lane_facts(state: EmitState) -> dict[str, Fact]:
     if state.row_split > 1:
         facts[SIMDGROUP] = Fact(1, 0, state.row_split - 1)
     return facts
+
+
+#: The M5 atom's op (:class:`FragmentAtom`) is ``matmul2d`` of 16x16x32 at
+#: SIMD-group scope, its inputs cooperative tensors (one of M, N and K must
+#: then be 32, which 16x16x32 is the fastest choice for: 60 TFLOP/s against
+#: 39 for 16x32x16 on a 40-core M5 Max, copies included).
+def nax_descriptor(b_trans: bool) -> str:
+    """The 16x16 atom's ``matmul2d`` descriptor, its B input transposed
+    (held as N x K) when ``b_trans``."""
+    return (
+        f"matmul2d_descriptor(16, 16, 32, false, {str(b_trans).lower()}, false, "
+        "matmul2d_descriptor::mode::multiply_accumulate)"
+    )
+
+
+#: ``EmitState.put_type`` of a write of a bfloat element to its bits
+#: (:func:`nax_storage`).
+BF16_BITS = "bfloat bits"
+
+
+def nax_storage(element: str) -> str:
+    """The type a lane keeps its 16x16-atom fragment elements of type
+    ``element`` in: a bfloat element as its bits.  Metal miscompiles
+    thread arrays of bfloat (read back wrong once a thread holds eight of
+    them, on an M4 Max and an M5 Max alike), and a lane's elements are such
+    arrays; 16-bit integer ones are exact."""
+    return "ushort" if element == "bfloat" else element
+
+
+def nax_read(element: str, value: str) -> str:
+    """A lane's kept fragment element ``value`` (:func:`nax_storage`) as
+    its ``element`` type."""
+    return f"as_type<bfloat>({value})" if element == "bfloat" else value
+
+
+@dataclasses.dataclass(frozen=True)
+class FragmentAtom:
+    """The MMA atom of a plan's fragment runs and where a lane holds the
+    elements of its fragments.  Both atoms hold two elements per lane of
+    every 8x8 unit of a grid, in the same rows, so a grid's ``rows`` and
+    ``cols`` count 8x8 units, element ``_fi`` of a lane's accumulator runs
+    over ``2 * rows * cols`` of them, and a row value (``fragment_lines``)
+    is held alike: slot ``r`` of a lane holds row ``8 r + fm``.
+
+    - The 8x8 atom (``nax`` false): ``simdgroup_multiply_accumulate`` on
+      8x8 ``simdgroup_matrix`` fragments, an 8-deep K step; lane ``l``
+      holds ``(fm, fn)`` and ``(fm, fn + 1)`` of each fragment.
+    - The 16x16 atom (``nax``) of the M5's neural accelerators
+      (:func:`nax_descriptor`), a 32-deep K step, on cooperative tensors
+      copied from a lane's registers, as MLX's M5 kernels run it
+      (``steel/gemm/nax.h``).  Each of its operands, probed on an M5
+      (``coop_layout.probe``), is a row-major grid of 16x16 blocks, in
+      each of which lane ``l`` holds rows ``fm`` and ``fm + 8`` by columns
+      ``2 fn`` to ``2 fn + 3``, in that order: an accumulator element
+      ``_fi`` is element ``_fi & 7`` of block ``_fi >> 3``; an A fragment
+      (16 rows by the step's 32 K) holds two blocks side by side and a B
+      fragment (32 K by 16 columns) two stacked, 16 elements each.
+
+    The M5 runs half and bfloat inputs at over three times the 8x8 atom's
+    rate (56 to 60 against 16 TFLOP/s on a 40-core M5 Max) and float
+    inputs at the 8x8 atom's, so a plan takes the 16x16 atom where it pays
+    (:func:`nax_refusal`)."""
+
+    nax: bool
+
+    @property
+    def edge(self) -> int:
+        """The rows and columns a fragment takes of a grid."""
+        return 16 if self.nax else 8
+
+    @property
+    def depth(self) -> int:
+        """The K positions of an MMA step."""
+        return 32 if self.nax else 8
+
+    def side_elements(self, count: int) -> int:
+        """A lane's elements of an operand's fragments at one step, over
+        ``count`` 8-row (A) or 8-column (B) units of the grid."""
+        return (8 if self.nax else 2) * count
+
+    def element(self, array: str, fi: str = "_fi") -> str:
+        """Element ``fi`` of a lane's fragments in ``array``: the 8x8
+        atom's are ``simdgroup_matrix`` fragments holding two each, the
+        16x16 atom's a lane's plain array of them."""
+        if self.nax:
+            return f"{array}[{fi}]"
+        return f"{array}[{fi} >> 1].thread_elements()[{fi} & 1]"
+
+    def acc_position(self, cols: int, row_base: str) -> tuple[str, str]:
+        """Accumulator element ``_fi``'s grid row (this SIMD group's, past
+        ``row_base``) and column, in a grid of ``cols`` column units."""
+        if self.nax:
+            blocks = cols // 2
+            return (
+                f"16 * ((_fi >> 3) / {blocks}) + 8 * ((_fi >> 2) & 1) + _fm{row_base}",
+                f"16 * ((_fi >> 3) % {blocks}) + 2 * _fn + (_fi & 3)",
+            )
+        return (
+            f"8 * ((_fi >> 1) / {cols}) + _fm{row_base}",
+            f"8 * ((_fi >> 1) % {cols}) + _fn + (_fi & 1)",
+        )
+
+    def row_unit(self, cols: int) -> str:
+        """The 8-row unit, a line's slot (``fragment_lines``), of
+        accumulator element ``_fi`` in a grid of ``cols`` column units."""
+        if self.nax:
+            return f"(2 * ((_fi >> 3) / {cols // 2}) + ((_fi >> 2) & 1))"
+        return f"((_fi >> 1) / {cols})"
+
+    def row_elements(self, r: int, cols: int) -> list[tuple[int, str]]:
+        """The accumulator elements a lane holds of row unit ``r`` (row ``8
+        r + fm``), each as its index ``_fi`` and its column."""
+        if self.nax:
+            block, half = divmod(r, 2)
+            return [
+                (
+                    8 * (block * (cols // 2) + c) + 4 * half + j,
+                    f"16 * {c} + 2 * _fn + {j}",
+                )
+                for c in range(cols // 2)
+                for j in range(4)
+            ]
+        return [
+            (2 * (r * cols + c) + e, f"8 * {c} + _fn + {e}")
+            for c in range(cols)
+            for e in range(2)
+        ]
+
+    def side_decls(
+        self,
+        role: int,
+        position: str,
+        row_base: str,
+        natural: bool,
+        n_steps: int,
+        b_trans: bool = False,
+    ) -> tuple[str, str]:
+        """The declarations of an operand element ``_fi`` at step ``_fs``:
+        its A fragment's (``role`` 0) row in ``position`` (past
+        ``row_base``) and its K, or its B fragment's K and column.  In
+        natural order step ``s`` takes K positions ``depth * s`` to
+        ``depth * (s + 1) - 1``; otherwise a fragment's K position ``j``
+        at step ``s`` is ``n_steps * j + s`` (:func:`emit_fragment_run`).
+        A 16x16 atom's B fragment held transposed (``b_trans``, N x K, the
+        op's ``transpose_right``) is laid out as an A fragment: a lane's
+        four adjacent elements run along K, not N (:func:`b_transposed`)."""
+        if self.nax:
+            if role == 0 or b_trans:
+                k = "16 * ((_fi >> 3) & 1) + 2 * _fn + (_fi & 3)"
+                pos = f"16 * (_fi >> 4) + 8 * ((_fi >> 2) & 1) + _fm{row_base}"
+            else:
+                k = "16 * ((_fi >> 3) & 1) + 8 * ((_fi >> 2) & 1) + _fm"
+                pos = "16 * (_fi >> 4) + 2 * _fn + (_fi & 3)"
+        elif role == 0:
+            k, pos = "_fn + (_fi & 1)", f"8 * (_fi >> 1) + _fm{row_base}"
+        else:
+            k, pos = "_fm", "8 * (_fi >> 1) + _fn + (_fi & 1)"
+        if natural:
+            k_decl = f"_e_k = {self.depth} * _fs + {k}"
+        else:
+            k_decl = f"_e_k = {n_steps} * {k if k == '_fm' else f'({k})'} + _fs"
+        pos_decl = f"{position} = {pos}"
+        return (pos_decl, k_decl) if role == 0 else (k_decl, pos_decl)
+
+
+ATOM_8X8 = FragmentAtom(False)
+ATOM_NAX = FragmentAtom(True)
+
+
+def nax_available() -> bool:
+    """Whether the kernel runs on a GPU whose neural accelerators run half
+    inputs fast (``coop_layout.fast_half_inputs``): the M5's.  Codegen
+    bound on CPU tensors runs on no GPU.  The 16x16 atom's layout
+    (:class:`FragmentAtom`) is the M5's, so a GPU family that
+    ``coop_layout.FAST_HALF_FAMILIES`` adds needs its cooperative tensors'
+    layout checked against it (``coop_layout.probe``) first."""
+    return CompileEnvironment.current().device.type == "mps" and fast_half_inputs()
+
+
+def nax_operands(groups: Iterable[MppGroup]) -> bool:
+    """Whether each of ``groups`` has operands both half or both bfloat,
+    the cooperative tensors' types the 16x16 atom runs fast."""
+    return all(
+        g.lhs.dtype == g.rhs.dtype and g.lhs.dtype in (torch.float16, torch.bfloat16)
+        for g in groups
+    )
+
+
+def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
+    """Why the plan's fragment runs take the 8x8 atom rather than the M5's
+    16x16 one (:class:`FragmentAtom`), or None when they take the 16x16
+    one: on a GPU whose neural accelerators run half inputs fast
+    (:func:`nax_available`), every group's operands both half or both
+    bfloat (float ones run no faster there, and the operand types are the
+    cooperative tensors'), not a few-row group (whose MMAs go fragment by
+    fragment), its op's M and N whole 16x16 blocks, a SIMD group's share of
+    the rows included (``metal_fragment_row_split``), and its K tile whole
+    32-deep steps, at most :data:`MAX_STEPS` of them.  A plan's groups take
+    one atom, so a chained operand reads its source's fragments in its own
+    layout."""
+    if not nax_available():
+        return "the GPU has no neural accelerators that run half inputs fast"
+    if not nax_operands(plan.groups()):
+        return "a group's operands are not both half or both bfloat"
+    for group in plan.groups():
+        if group.lhs.few_rows:
+            return "a few-row group orders its MMAs fragment by fragment"
+        m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
+        m, n = op_dims(group, m, n)
+        rows = n if transposed(group) else m
+        if m % 16 or n % 16 or (rows // plan.row_split) % 16:
+            return f"a {m}x{n} tile over {plan.row_split} SIMD groups"
+        if k % 32 or k // 32 > MAX_STEPS:
+            return f"a K tile of {k}"
+    return None
+
+
+def plan_atom(cg: GenerateAST) -> FragmentAtom:
+    """The atom of the current plan's fragment runs (:func:`nax_refusal`),
+    decided once per plan."""
+    plan = current_plan()
+    if plan.nax is None:
+        plan.nax = nax_refusal(cg, plan) is None
+    return ATOM_NAX if plan.nax else ATOM_8X8
+
+
+def state_atom(state: EmitState) -> FragmentAtom:
+    """The atom of the kernel's fragment runs, as its accumulators declare
+    it (``metal_jit._fragment_row_split``)."""
+    return ATOM_NAX if state.nax else ATOM_8X8
+
+
+def b_transposed(group: MppGroup, atom: FragmentAtom) -> bool:
+    """Whether a 16x16 atom's run holds its B fragments transposed
+    (``FragmentAtom.side_decls``): the MMA's B operand (the rhs, or the lhs
+    of a group transposed for its computed rhs) is a device view, or the
+    tile copied from one, whose K is its unit-stride dim, so a lane's four
+    adjacent elements are adjacent in memory (attention's ``k`` read as
+    ``k^T``).  A chained or computed B keeps the accumulator's layout."""
+    if not atom.nax:
+        return False
+    side = 0 if transposed(group) else 1
+    operand = (group.lhs, group.rhs)[side]
+    if operand.elements is not None or operand.hoist is not None:
+        return False
+    view = tile_view(group, side) if tile_side(group, side) else operand.view
+    return view is not None and view.strides[1 - side] == 1
 
 
 def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
@@ -345,14 +600,16 @@ def transposed(group: MppGroup) -> bool:
 MAX_STEPS = 16
 
 
-def k_tile_refusal(k: int) -> str | None:
+def k_tile_refusal(k: int, atom: FragmentAtom = ATOM_8X8) -> str | None:
     """Why a fragment run can't take a K tile of ``k``, or None when it can:
-    whole 8-deep MMA steps, at most :data:`MAX_STEPS` of them."""
-    if k % 8:
-        return f"a fragment matmul K tile of {k}: K must be a multiple of 8"
-    if k // 8 > MAX_STEPS:
+    whole MMA steps of ``atom`` (8-deep for the 8x8 atom), at most
+    :data:`MAX_STEPS` of them."""
+    depth = atom.depth
+    if k % depth:
+        return f"a fragment matmul K tile of {k}: K must be a multiple of {depth}"
+    if k // depth > MAX_STEPS:
         return (
-            f"a fragment matmul K tile of {k}: its {k // 8} MMA steps are "
+            f"a fragment matmul K tile of {k}: its {k // depth} MMA steps are "
             f"unrolled (max {MAX_STEPS})"
         )
     return None
@@ -372,33 +629,37 @@ def _whole_k_tile(block: int) -> int | None:
     return env.backend.static_rdim_size(max(1, env.block_sizes[block].size_hint()))
 
 
-def fragment_grid(group: MppGroup, m: int, n: int, k: int) -> tuple[int, int, int]:
-    """The accumulator's ``(rows, cols, transposed)``: its 8x8 fragments
-    over the op's M and N (N and M when transposed), for an op of ``m`` x
-    ``n`` over a K tile of ``k``, the rows those of one SIMD group's share
-    when SIMD groups split them (``MppPlan.row_split``).  A wide tile keeps
-    many fragments live in each lane; that is slower, not wrong, and the
-    autotuner times it."""
-    if m % 8 or n % 8:
+def fragment_grid(
+    group: MppGroup, m: int, n: int, k: int, atom: FragmentAtom = ATOM_8X8
+) -> tuple[int, int, int]:
+    """The accumulator's ``(rows, cols, transposed)``: its 8x8 units over
+    the op's M and N (N and M when transposed), for an op of ``m`` x ``n``
+    over a K tile of ``k`` on ``atom``'s fragments, the rows those of one
+    SIMD group's share when SIMD groups split them
+    (``MppPlan.row_split``).  A wide tile keeps many fragments live in each
+    lane; that is slower, not wrong, and the autotuner times it."""
+    edge = atom.edge
+    if m % edge or n % edge:
         raise metal_unsupported(
-            f"a fragment matmul tile {m}x{n}x{k}: M and N must be multiples of 8"
+            f"a fragment matmul tile {m}x{n}x{k}: M and N must be multiples of {edge}"
         )
-    if (why := k_tile_refusal(k)) is not None:
+    if (why := k_tile_refusal(k, atom)) is not None:
         raise metal_unsupported(f"{why}; use a smaller K block")
     rows, cols, flipped = (
         (n // 8, m // 8, 1) if transposed(group) else (m // 8, n // 8, 0)
     )
     split = current_plan().row_split
-    if rows % split:
+    if rows % split or (rows // split) % (edge // 8):
         raise metal_unsupported(
             f"a fragment matmul tile of {rows * 8} rows split over {split} SIMD "
-            "groups (metal_fragment_row_split): each takes whole 8-row fragments"
+            "groups (metal_fragment_row_split): each takes whole "
+            f"{edge}-row fragments"
         )
     return rows // split, cols, flipped
 
 
 #: How a view's element load treats a dim (:func:`_dim_mode`).
-_UNMASKED, _MASKED, _BROADCAST, _CLAMPED = 0, 1, 2, 3
+_UNMASKED, _MASKED, _BROADCAST, _CLAMPED, _SIGNED = 0, 1, 2, 3, 4
 
 
 def _dim_mode(
@@ -408,13 +669,16 @@ def _dim_mode(
     view's origin): a tile over a dim of size 1 broadcasts it (index 0, K
     masked at the loop's end only); otherwise the dim's extent masks it
     unless a tile dim's positions stay inside it at every tile, or a ``:``
-    dim's inside its size.  An M or N tile whose loop's end is the dim's
-    size clamps it instead of masking it (:func:`_view_element`): a
-    position past the size is past the loop's end, where the element loops
-    store nothing."""
+    dim's inside its size.  A dim whose index adds a base that may be
+    negative (one loaded from data) is masked below 0 as well.  An M or N
+    tile whose loop's end is the dim's size clamps it instead of masking it
+    (:func:`_view_element`): a position past the size is past the loop's
+    end, where the element loops store nothing."""
     size = static_extent(view.tensor.size(view.positions[d]))
     if dim.full:
         return _MASKED if size is None or op > size else _UNMASKED
+    if dim.base is not None and not (isinstance(dim.base, int) and dim.base >= 0):
+        return _SIGNED
     if dim.iota is not None or dim.base is not None or dim.factor != 1:
         return _MASKED
     if size == 1:
@@ -613,27 +877,36 @@ def codegen_fragment_run(
         assert end is not None  # loads_ahead admits known bounds only
         k_step = (k_fact[0], k_loop[2])
         k_tiles = -(-(end - k_loop[1]) // k_loop[2])
-    natural, element = run_form(group)
+    atom = plan_atom(cg)
+    natural, element = run_form(group, atom)
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts)}, "
-        f"anchors=[{anchor_list}], outer=[{', '.join(outers)}], steps={k // 8}, "
+        f"anchors=[{anchor_list}], outer=[{', '.join(outers)}], "
+        f"steps={k // atom.depth}, "
         f"k_live={k_live}, facts={facts!r}, "
         f"tables={metal_tabulate_max_entries(cg.device_function.config)}, "
         f"k_step={k_step!r}, split={_split(cg, group, k_tiles)!r}, "
         f"natural={int(natural)}, element={element!r}, pipe={int(pipe)}, "
+        f"b_trans={int(b_transposed(group, atom))}, "
         f"fragment=[{', '.join(sides)}])"
     )
 
 
-def run_form(group: MppGroup) -> tuple[bool, str]:
+def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
     """Whether the group's run takes K in its natural order, and its
     operand fragments' element type.  A chained side reads its source's
     fragments a K step at a time, in order, and a tile side loads them so
     (:func:`tile_side`); such a run's operand fragments hold the operands'
     own type (half or bfloat); any other run keeps the order
-    :func:`emit_fragment_run` describes and float fragments."""
-    natural = any(o.elements is not None for o in (group.lhs, group.rhs)) or any(
-        tile_side(group, side) for side in (0, 1)
+    :func:`emit_fragment_run` describes and float fragments.  A 16x16
+    atom's run takes K in order, so a lane's four adjacent elements of a
+    fragment that run along K are adjacent K positions, and holds the
+    operands' type (:func:`nax_refusal`), the cooperative tensors' input
+    type, which their values take exactly."""
+    natural = (
+        atom.nax
+        or any(o.elements is not None for o in (group.lhs, group.rhs))
+        or any(tile_side(group, side) for side in (0, 1))
     )
     element = "float"
     if natural and group.lhs.dtype in (torch.float16, torch.bfloat16):
@@ -740,19 +1013,21 @@ def codegen_fragment_hoist(state: CodegenState, group: MppGroup, side: int) -> a
     cg = state.codegen
     backend = CompileEnvironment.current().backend
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
-    rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n), k)
+    atom = plan_atom(cg)
+    rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n), k, atom)
     role = side ^ flipped
     operand, blocks, k_pos = group_sides(group)[side]
     position = "_e_m" if side == 0 else "_e_n"
     binds = virtual_thread(cg, ((blocks[1 - k_pos], position), (group.k_block, "_e_k")))
     value = cg.lift(backend.cast_ast(state.ast_arg(0), operand.dtype), prefix="_mpp_fv")
-    natural, element = run_form(group)
+    natural, element = run_form(group, atom)
     k_live = _k_live(cg, group, k)
+    # A hoisted B is never held transposed (:func:`b_transposed`).
     return cg.lift(
         expr_from_string(
             f"{FRAG_HOIST}({value.id}, {hoist_name(group, side)!r}, {role}, "
-            f"{position!r}, {k // 8}, {cols if role else rows}, {int(natural)}, "
-            f"{element!r}, {k_live}, [{', '.join(binds)}])"
+            f"{position!r}, {k // atom.depth}, {cols if role else rows}, "
+            f"{int(natural)}, {element!r}, {k_live}, [{', '.join(binds)}])"
         ),
         prefix="_frag_hv",
     )
@@ -863,13 +1138,41 @@ def _view_element(
     element: str = "float",
 ) -> ast.expr:
     """A view's element at ``index`` (the op's two positions from its
-    origin) as an ``element`` (the run's fragment type): a load, masked to 0 past each masked dim's extent
-    and where an outer index lies outside its dim; a broadcast dim reads
-    index 0, and a clamped dim its origin past its extent
-    (:func:`_dim_mode`).  A ``wide`` view, one that may hold 2**31 elements
-    or more, computes its offset in ``long``."""
+    origin) as an ``element`` (the run's fragment type): a load, masked to
+    0 past each masked dim's extent, below 0 on a dim whose base may be
+    negative, and where an outer index lies outside its dim; a broadcast
+    dim reads index 0, and a clamped dim its origin past its extent
+    (:func:`_dim_mode`).
+
+    The masks compare positions in their own type, an ``hl.grid``
+    coordinate's ``long`` included.  The address takes each position once
+    it lies inside its dim, in ``long`` for a ``wide`` view, one that may
+    hold 2**31 elements or more, and in ``int`` otherwise, which keeps the
+    per-element index arithmetic 32-bit.
+
+    A masked load also carries the pointer with each masked position moved
+    inside its dim (``INSIDE_LOAD``): a position below 0 reads index 0, one
+    past the tensor's size its last index, an outer index outside its dim
+    index 0.  Where the walker loads unconditionally
+    (``msl_ast_walker.select_masked_loads``), it loads there and selects 0
+    for the masked elements; a lane's elements that run along an unmasked
+    dim then stay consecutive, which Metal loads together, where a select of
+    the whole offset makes each element's address its own."""
     tensor, *dims = args
+
+    def term(position: str, stride: ast.expr, narrow: bool = True) -> str:
+        """A position inside its dim times its stride, in the address's
+        type; an outer index (not ``narrow``) keeps its own unless wide."""
+        if wide:
+            position = f"static_cast(long, {position})"
+        elif narrow:
+            position = f"static_cast(int, {position})"
+        return f"{position} * {src(stride)}"
+
     offset: list[str] = []
+    # The offset with each masked position moved inside its dim, for an
+    # unconditional load (``INSIDE_LOAD``).
+    inside: list[str] = []
     terms: list[str] = []
     for d, i in enumerate(index):
         o, e, size, stride = dims[4 * d : 4 * d + 4]
@@ -885,22 +1188,36 @@ def _view_element(
             # stored, so its value is free: it reads the tile's first, which
             # lies inside the extent at every tile the loop runs.
             at = f"({at} if {at} < {src(e)} else {src(o)})"
-        offset.append(f"{f'static_cast(long, {at})' if wide else at} * {src(stride)}")
-        if masks[d] == _MASKED:
+        offset.append(term(at, stride))
+        if masks[d] in (_MASKED, _SIGNED):
+            if masks[d] == _SIGNED:
+                terms.append(f"0 <= {at}")
             terms.append(f"{at} < {src(e)}")
             if ast.dump(e) != ast.dump(size):
                 terms.append(f"{at} < {src(size)}")
+            # An unmasked element lies inside the dim, so its own offset is
+            # exact in ``int``; a masked one may lie anywhere.
+            moved = f"(0 if {at} < 0 else ({at} if {at} < {src(size)} else {src(size)} - 1))"
+            inside.append(term(moved, stride))
+        else:
+            inside.append(offset[-1])
     for x, size, stride in outer:
-        offset.append(
-            f"{f'static_cast(long, {src(x)})' if wide else src(x)} * {src(stride)}"
-        )
+        offset.append(term(src(x), stride, narrow=False))
         if not inside_dim(size):
-            terms.append(f"0 <= {src(x)} and {src(x)} < {src(size)}")
-    mask = " and ".join(terms) if terms else "None"
-    other = ", other=0" if terms else ""
+            live = f"0 <= {src(x)} and {src(x)} < {src(size)}"
+            terms.append(live)
+            inside.append(term(f"({src(x)} if {live} else 0)", stride, narrow=False))
+        else:
+            inside.append(offset[-1])
+    if not terms:
+        return parse_expr(
+            f"static_cast({element}, tl.load({src(tensor)} + "
+            f"({' + '.join(offset) or '0'}), None))"
+        )
     return parse_expr(
         f"static_cast({element}, tl.load({src(tensor)} + "
-        f"({' + '.join(offset) or '0'}), {mask}{other}))"
+        f"({' + '.join(offset) or '0'}), {' and '.join(terms)}, other=0, "
+        f"{INSIDE_LOAD}={src(tensor)} + ({' + '.join(inside) or '0'})))"
     )
 
 
@@ -922,7 +1239,19 @@ def fragment_run(
     extents (:func:`_view_element`)."""
     grid = keyword(acc_call, "fragment")
     assert grid is not None
-    steps, k_live, facts, tables, k_step, split, natural, element_arg, pipe, sides = (
+    (
+        steps,
+        k_live,
+        facts,
+        tables,
+        k_step,
+        split,
+        natural,
+        element_arg,
+        pipe,
+        b_trans,
+        sides,
+    ) = (
         keyword(call, name)
         for name in (
             "steps",
@@ -934,15 +1263,16 @@ def fragment_run(
             "natural",
             "element",
             "pipe",
+            "b_trans",
             "fragment",
         )
     )
     assert grid is not None and steps is not None and facts is not None
     assert tables is not None and k_step is not None and split is not None
     assert natural is not None and element_arg is not None and pipe is not None
-    assert isinstance(sides, ast.List)
+    assert b_trans is not None and isinstance(sides, ast.List)
     element = ast.literal_eval(element_arg)
-    _, _, flipped, _ = ast.literal_eval(grid)
+    flipped = ast.literal_eval(grid)[2]
     outer = run_outer(call)
     pos = 2
     loops: list[list[ast.stmt]] = []
@@ -1046,6 +1376,7 @@ def fragment_run(
                 natural,
                 element_arg,
                 pipe,
+                b_trans,
             ],
             [],
         ),
@@ -1080,11 +1411,6 @@ def _copies(pad: str, count: int, lines: list[str]) -> list[str]:
     return out
 
 
-#: The element ``_fi`` of a lane's fragments, after an array of them: the
-#: lane holds two elements of each 8x8 fragment.
-FRAGMENT_SLOT = "[_fi >> 1].thread_elements()[_fi & 1]"
-
-
 def fragment_elements(
     coop: str,
     root: str,
@@ -1101,11 +1427,10 @@ def fragment_elements(
     row, col = _element_names(flipped)
     block_m, block_n = state.coop_tile[root]
     inner = pad + "    "
-    element = f"{coop}{FRAGMENT_SLOT}"
-    lines = [
-        f"{inner}int {row} = 8 * ((_fi >> 1) / {cols}) + _fm{state.row_base};",
-        f"{inner}int {col} = 8 * ((_fi >> 1) % {cols}) + _fn + (_fi & 1);",
-    ]
+    atom = state_atom(state)
+    element = atom.element(coop)
+    row_at, col_at = atom.acc_position(cols, state.row_base)
+    lines = [f"{inner}int {row} = {row_at};", f"{inner}int {col} = {col_at};"]
     saved = state.put
     state.put = element
     value = [f"float _fv = {element};"] if read else []
@@ -1126,16 +1451,19 @@ def emit_fragment_acc(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
     """Declare a fragment group's accumulator, its ``rows * cols`` float
-    fragments, filled with the seed value or from the staged seed tile.
-    When SIMD groups split the K loops, only the first starts from the
-    seed value; the others add their tiles to 0 (:func:`emit_split_combine`)."""
+    8x8 fragments or, on the 16x16 atom, a lane's ``2 * rows * cols`` float
+    elements of its blocks (:class:`FragmentAtom`), filled with the seed
+    value or from the staged seed tile.  When SIMD groups split the K
+    loops, only the first starts from the seed value; the others add their
+    tiles to 0 (:func:`emit_split_combine`)."""
     grid = keyword(call, "fragment")
     assert grid is not None
-    rows, cols, flipped, split = ast.literal_eval(grid)
-    # This SIMD group's rows of the tile, set before the kernel's first
-    # statement (``metal_jit._fragment_row_split``).
+    rows, cols, flipped, split, nax = ast.literal_eval(grid)
+    # This SIMD group's rows of the tile and the plan's atom, set before the
+    # kernel's first statement (``metal_jit._fragment_row_split``).
     assert state.row_split == split, (state.row_split, split)
     assert state.row_base == (f" + {SIMDGROUP} * {8 * rows}" if split > 1 else "")
+    assert state.nax == bool(nax), (state.nax, nax)
     fill = ast.literal_eval(call.args[7])
     block_m, block_n = (ast.literal_eval(a) for a in call.args[11:ACC_SEED])
     tm, tn = (ast.literal_eval(a) for a in call.args[1:3])
@@ -1162,11 +1490,16 @@ def emit_fragment_acc(
     start = f"{value!r}f"
     if value and state.split > 1:
         start = f"{SIMDGROUP} == 0 ? {start} : 0.0f"
-    parts.append(f"{pad}simdgroup_float8x8 {name}[{rows * cols}];")
-    parts += [
-        f"{pad}{name}[{i}] = make_filled_simdgroup_matrix<float, 8, 8>({start});"
-        for i in range(rows * cols)
-    ]
+    if nax:
+        count = 2 * rows * cols
+        parts.append(f"{pad}float {name}[{count}];")
+        parts += [f"{pad}{name}[{i}] = {start};" for i in range(count)]
+    else:
+        parts.append(f"{pad}simdgroup_float8x8 {name}[{rows * cols}];")
+        parts += [
+            f"{pad}{name}[{i}] = make_filled_simdgroup_matrix<float, 8, 8>({start});"
+            for i in range(rows * cols)
+        ]
     if seed is not None:
         # As ``_emit_coop_acc``'s staged seed: between barriers.
         parts += [
@@ -1189,13 +1522,15 @@ def _run_setup(
     stmt: ast.For, state: EmitState, root: str
 ) -> tuple[int, list[tuple[ast.For, str, int, tuple[str, str]]], dict[str, Fact], int]:
     """A fragment run's step count, its sides ``(loop, fragment array,
-    fragments, position declarations)``, the facts its elements fold
-    over and its table cap (``metal_tabulate_max_entries``); ``root`` is its
-    accumulator's.  A run in natural K order (a chained side,
-    :func:`_chain_refusal`) takes K positions ``8 s`` to ``8 s + 7`` at step
-    ``s``; any other the order :func:`emit_fragment_run` describes."""
+    units, position declarations)``, the facts its elements fold over and
+    its table cap (``metal_tabulate_max_entries``); ``root`` is its
+    accumulator's.  A side's units are the grid's 8-row (A) or 8-column
+    (B) units its fragments cover.  A run in natural K order (a chained
+    side, :func:`_chain_refusal`) takes K positions ``depth * s`` to
+    ``depth * (s + 1) - 1`` at step ``s`` (:class:`FragmentAtom`); any
+    other the order :func:`emit_fragment_run` describes."""
     assert isinstance(stmt.iter, ast.Call)
-    _, steps, facts_arg, tables, _, _, natural, _, _ = stmt.iter.args
+    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans = stmt.iter.args
     rows, cols, flipped = _grid(state, root)
     row, col = _element_names(flipped)
     a_loop, b_loop = stmt.body
@@ -1204,20 +1539,23 @@ def _run_setup(
     for name, multiple, least, _ in ast.literal_eval(facts_arg):
         facts[name] = Fact(multiple, least)
     n_steps = ast.literal_eval(steps)
-    if ast.literal_eval(natural):
-        a_k = "_e_k = 8 * _fs + _fn + (_fi & 1)"
-        b_k = "_e_k = 8 * _fs + _fm"
-    else:
-        a_k = f"_e_k = {n_steps} * (_fn + (_fi & 1)) + _fs"
-        b_k = f"_e_k = {n_steps} * _fm + _fs"
+    in_order = bool(ast.literal_eval(natural))
+    atom = state_atom(state)
     sides = [
         (
             a_loop,
             "_frag_a",
             rows,
-            (f"{row} = 8 * (_fi >> 1) + _fm{state.row_base}", a_k),
+            atom.side_decls(0, row, state.row_base, in_order, n_steps),
         ),
-        (b_loop, "_frag_b", cols, (b_k, f"{col} = 8 * (_fi >> 1) + _fn + (_fi & 1)")),
+        (
+            b_loop,
+            "_frag_b",
+            cols,
+            atom.side_decls(
+                1, col, "", in_order, n_steps, bool(ast.literal_eval(b_trans))
+            ),
+        ),
     ]
     return n_steps, sides, facts, ast.literal_eval(tables)
 
@@ -1279,11 +1617,14 @@ def emit_fragment_run(
     if pending:
         parts += emit_tile_copies(pending, " " * indent, state, expr)
     elem_type = ast.literal_eval(stmt.iter.args[7])
-    frag_type = (
-        "simdgroup_float8x8"
-        if elem_type == "float"
-        else f"simdgroup_matrix<{elem_type}, 8, 8>"
-    )
+    atom = state_atom(state)
+    if atom.nax:
+        # A lane's elements, which the MMAs copy into cooperative tensors.
+        frag_type = elem_type
+    elif elem_type == "float":
+        frag_type = "simdgroup_float8x8"
+    else:
+        frag_type = f"simdgroup_matrix<{elem_type}, 8, 8>"
     k, early, elements = state.prefetch.get(stmt, ("", {}, {}))
     elements = dict(elements)
     for step in range(n_steps):
@@ -1291,7 +1632,7 @@ def emit_fragment_run(
             if not loop.body:
                 # Hoisted, or loaded from its tile.
                 continue
-            for i in range(2 * count):
+            for i in range(atom.side_elements(count)):
                 if (side, step, i) not in elements:
                     elements[side, step, i] = element_body(
                         loop, decls, step, i, facts, tables, state
@@ -1317,11 +1658,21 @@ def emit_fragment_run(
         return [*lines, f"{at}}}"]
 
     # Each side's fragment ``i`` of step ``s``: built at the step, or
-    # hoisted, built before the loop (``codegen_fragment_hoist``).
+    # hoisted, built before the loop (``codegen_fragment_hoist``).  On the
+    # 16x16 atom, its element ``_e``: a lane holds 16 elements of each
+    # 16-row A or 16-column B fragment.
     names: list[Callable[[int, int], str]] = []
     for loop, array, count, _ in sides:
         hoisted = _hoisted(loop)
-        if hoisted is None:
+        if atom.nax:
+            per_step = atom.side_elements(count)
+            if hoisted is None:
+                names.append(lambda s, i, a=array: f"{a}[{16 * i} + _e]")
+            else:
+                names.append(
+                    lambda s, i, h=hoisted, e=per_step: f"{h}[{s * e + 16 * i} + _e]"
+                )
+        elif hoisted is None:
             names.append(lambda s, i, a=array: f"{a}[{i}]")
         else:
             names.append(lambda s, i, h=hoisted, c=count: f"{h}[{s * c + i}]")
@@ -1336,17 +1687,21 @@ def emit_fragment_run(
         names,
         int(flipped),
         element_lines,
+        atom,
+        bool(ast.literal_eval(stmt.iter.args[9])),
     )
-    saved = state.put
+    saved = state.put, state.put_type
     if state.coop[acc.id] in state.by_fragment and not any(
         c is not None or _hoisted(loop) is not None
         for c, (loop, *_) in zip(copies, sides, strict=True)
     ):
         assert not early, "the planner keeps a prefetching K loop's x computed"
+        # A few-row group takes the 8x8 atom (``nax_refusal``).
+        assert not atom.nax
         _emit_by_fragment(run, parts, indent, state)
     else:
         _emit_steps(run, parts, indent, state)
-    state.put = saved
+    state.put, state.put_type = saved
 
 
 def _hoisted(loop: ast.For) -> str | None:
@@ -1359,12 +1714,13 @@ def _hoisted(loop: ast.For) -> str | None:
 @dataclasses.dataclass
 class _Run:
     """A fragment run as :func:`emit_fragment_run` emits it: its
-    accumulator, the fragments' ``simdgroup_matrix`` type, the grid's rows
-    and columns, its MMA steps, its sides (:func:`_run_setup`), each side's
-    tile copy or None (:func:`_side_tile`), each side's fragment ``i`` of
-    step ``s`` (``names``), the side the A fragments come from
-    (``flipped``), and the block that writes a lane's element of a fragment
-    at a side, step, element and indent (``element_lines``)."""
+    accumulator, the fragments' ``simdgroup_matrix`` type (the 16x16
+    atom's element type), the grid's rows and columns (8x8 units), its MMA
+    steps, its sides (:func:`_run_setup`), each side's tile copy or None
+    (:func:`_side_tile`), each side's fragment ``i`` of step ``s``
+    (``names``), the side the A fragments come from (``flipped``), the
+    block that writes a lane's element of a fragment at a side, step,
+    element and indent (``element_lines``), and the atom."""
 
     acc: str
     frag_type: str
@@ -1376,6 +1732,8 @@ class _Run:
     names: list[Callable[[int, int], str]]
     flipped: int
     element_lines: Callable[[int, int, int, str], list[str]]
+    atom: FragmentAtom
+    b_trans: bool
 
 
 def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> None:
@@ -1384,6 +1742,10 @@ def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> N
     computes the others', then runs its MMAs (:func:`emit_fragment_run`)."""
     pad = " " * indent
     inner = pad + "    "
+    atom = run.atom
+    if atom.nax:
+        _emit_nax_steps(run, parts, indent, state)
+        return
     for step in range(run.n_steps):
         parts += [f"{pad}{{", f"{inner}constexpr short _fs = {step};"]
         for loop, array, count, _ in run.sides:
@@ -1399,15 +1761,22 @@ def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> N
                 parts += [
                     f"{inner}{line}"
                     for line in _tile_loads(
-                        copy_call, side, run.flipped, step, array, count, state
+                        copy_call,
+                        side,
+                        run.flipped,
+                        step,
+                        array,
+                        count,
+                        state,
+                        run.b_trans,
                     )
                 ]
         for side, (loop, array, count, _) in enumerate(run.sides):
             if not loop.body:
                 # Hoisted, or loaded from its tile.
                 continue
-            state.put = f"{array}{FRAGMENT_SLOT}"
-            for i in range(2 * count):
+            state.put = atom.element(array)
+            for i in range(atom.side_elements(count)):
                 parts += run.element_lines(side, step, i, inner)
         parts += [
             f"{inner}simdgroup_multiply_accumulate({run.acc}[{a * run.cols + b}], "
@@ -1417,6 +1786,104 @@ def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> N
             for b in range(run.cols)
         ]
         parts.append(f"{pad}}}")
+
+
+def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> None:
+    """A 16x16 atom's run steps in turn (:func:`_emit_steps`): each builds
+    its A fragments, then per B fragment that fragment's 16 elements and
+    the MMAs that read it (:func:`_nax_mmas`), so a lane holds one B
+    fragment at a time rather than the step's whole B side (attention's
+    ``v`` tile is 128 elements a lane)."""
+    pad = " " * indent
+    inner = pad + "    "
+    atom = run.atom
+    for step in range(run.n_steps):
+        parts += [f"{pad}{{", f"{inner}constexpr short _fs = {step};"]
+        for loop, array, count, _ in run.sides:
+            if _hoisted(loop) is None:
+                parts.append(
+                    f"{inner}{nax_storage(run.frag_type)} {array}"
+                    f"[{atom.side_elements(count)}];"
+                )
+
+        def build(side: int, first: int, end: int, step: int = step) -> list[str]:
+            """Elements ``first`` to ``end - 1`` of the side's fragments at
+            ``step``: loaded from its tile or computed, or built before the
+            loop."""
+            loop, array, count, _ = run.sides[side]
+            copy_call = run.copies[side]
+            if copy_call is not None:
+                return [
+                    f"{inner}{line}"
+                    for line in _tile_loads(
+                        copy_call,
+                        side ^ run.flipped,
+                        run.flipped,
+                        step,
+                        array,
+                        count,
+                        state,
+                        run.b_trans,
+                        range(first, end),
+                        run.frag_type,
+                    )
+                ]
+            if not loop.body:
+                return []
+            state.put = atom.element(array)
+            if run.frag_type == "bfloat":
+                state.put_type = BF16_BITS
+            return [
+                line
+                for i in range(first, end)
+                for line in run.element_lines(side, step, i, inner)
+            ]
+
+        parts += build(0, 0, atom.side_elements(run.sides[0][2]))
+        for b in range(run.cols // 2):
+            parts += build(1, 16 * b, 16 * (b + 1))
+            parts += _nax_mmas(run, step, b, inner)
+        parts.append(f"{pad}}}")
+
+
+def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
+    """Step ``step``'s MMAs on the 16x16 atom that read B fragment ``b``:
+    per accumulator block of its column, its A fragment's 16 elements, the
+    B fragment's 16 and its own 8 copied into the op's cooperative
+    tensors, whose layout is the lane's (:class:`FragmentAtom`), the op
+    run, and the block copied back.  The copies are register moves, which
+    MLX's M5 kernels make the same way."""
+    t = run.frag_type
+    blocks = run.cols // 2
+    op = f"matmul2d<{nax_descriptor(run.b_trans)}, execution_simdgroup> _nax_op;"
+    tensors = [
+        f"auto _nax_a = _nax_op.get_left_input_cooperative_tensor<{t}, {t}, float>();",
+        f"auto _nax_b = _nax_op.get_right_input_cooperative_tensor<{t}, {t}, float>();",
+        (
+            "auto _nax_c = _nax_op.get_destination_cooperative_tensor"
+            "<decltype(_nax_a), decltype(_nax_b), float>();"
+        ),
+    ]
+    lines: list[str] = []
+    for a in range(run.rows // 2):
+        c = 8 * (a * blocks + b)
+        body = [
+            op,
+            *tensors,
+            (
+                "for (short _e = 0; _e < 16; _e++) _nax_a[_e] = "
+                f"{nax_read(t, run.names[0](step, a))};"
+            ),
+            (
+                "for (short _e = 0; _e < 16; _e++) _nax_b[_e] = "
+                f"{nax_read(t, run.names[1](step, b))};"
+            ),
+            f"for (short _e = 0; _e < 8; _e++) _nax_c[_e] = {run.acc}[{c} + _e];",
+            "_nax_op.run(_nax_a, _nax_b, _nax_c);",
+            f"for (short _e = 0; _e < 8; _e++) {run.acc}[{c} + _e] = _nax_c[_e];",
+        ]
+        lines += [f"{pad}{{", *(f"{pad}    {line}" for line in body), f"{pad}}}"]
+    return lines
 
 
 def _emit_by_fragment(
@@ -1440,7 +1907,7 @@ def _emit_by_fragment(
             f"{inner}{{",
             f"{inner}    constexpr short _fs = {step};",
         ]
-        state.put = f"_frag_b{step}{FRAGMENT_SLOT}"
+        state.put = ATOM_8X8.element(f"_frag_b{step}")
         for i in range(2 * cols):
             parts += element_lines(1, step, i, inner + "    ")
         parts.append(f"{inner}}}")
@@ -1451,7 +1918,7 @@ def _emit_by_fragment(
                 f"{inner}    constexpr short _fs = {step};",
                 f"{inner}    {frag_type} _frag_a[{rows}];",
             ]
-            state.put = f"_frag_a{FRAGMENT_SLOT}"
+            state.put = ATOM_8X8.element("_frag_a")
             for i in (2 * a, 2 * a + 1):
                 parts += element_lines(0, step, i, inner + "    ")
             parts += [
@@ -1482,19 +1949,40 @@ def _tile_loads(
     array: str,
     count: int,
     state: EmitState,
+    b_trans: bool = False,
+    elements: range | None = None,
+    element: str = "",
 ) -> list[str]:
     """A tile side's ``simdgroup_load`` of each of its ``count`` fragments of
     MMA step ``step`` (K positions ``8 step`` to ``8 step + 7``, the run's
     natural order) into ``array``, for the operand on ``side`` (0 the lhs,
-    1 the rhs).  The operand's two dims are the op's (M, K) on the lhs and
-    (K, N) on the rhs; its A fragments (the side
-    ``flipped`` names) run over the grid rows, this SIMD group's share
+    1 the rhs); on the 16x16 atom, each lane's ``elements`` loaded one by
+    one (:func:`_nax_tile_loads`, a B fragment transposed when
+    ``b_trans``, of fragment type ``element``).  The operand's two dims are
+    the op's (M, K) on the lhs and (K, N) on the rhs; its A fragments (the
+    side ``flipped`` names) run over the grid rows, this SIMD group's share
     (``EmitState.row_base``), its B fragments over the grid columns.  A
     fragment whose rows are the tile's columns loads transposed."""
     buf = cast("ast.Name", call.args[0]).id
     _, outer, pitch, _, _, widen = ast.literal_eval(call.args[1])
     k_dim = 1 - side
     role_a = side == flipped
+    if state.nax:
+        assert elements is not None
+        return _nax_tile_loads(
+            buf,
+            outer,
+            pitch,
+            k_dim,
+            role_a or b_trans,
+            role_a,
+            step,
+            array,
+            elements,
+            state,
+            element,
+            widen,
+        )
     lines = []
     for i in range(count):
         at = [""] * 2
@@ -1518,6 +2006,48 @@ def _tile_loads(
             f"    {array}[{i}].thread_elements()[1] = _frag_w.thread_elements()[1];",
             "}",
         ]
+    return lines
+
+
+def _nax_tile_loads(
+    buf: str,
+    outer: int,
+    pitch: int,
+    k_dim: int,
+    k_runs: bool,
+    role_a: bool,
+    step: int,
+    array: str,
+    elements: range,
+    state: EmitState,
+    element: str,
+    widen: str | None,
+) -> list[str]:
+    """A tile side's loads on the 16x16 atom (:func:`_tile_loads`): each
+    of a lane's ``elements`` of its fragments at step ``step`` read from
+    the tile at its position (``FragmentAtom.side_decls``:
+    a lane's adjacent elements run along K, ``k_runs``, for an A fragment
+    and a transposed B one, else along N), an A fragment's rows from this
+    SIMD group's.  The tile holds the fragments' ``element`` type, or a
+    widened view's type, ``widen``, which each element is converted from,
+    and a lane keeps each element as :func:`nax_storage` says."""
+    lines = []
+    base = state.row_base if role_a else ""
+    for i in elements:
+        block, half, pair, j = i >> 4, (i >> 3) & 1, (i >> 2) & 1, i & 3
+        at = [""] * 2
+        if k_runs:
+            at[1 - k_dim] = f"{16 * block + 8 * pair} + _fm{base}"
+            at[k_dim] = f"{32 * step + 16 * half + j} + 2 * _fn"
+        else:
+            at[k_dim] = f"{32 * step + 16 * half + 8 * pair} + _fm"
+            at[1 - k_dim] = f"{16 * block + j} + 2 * _fn"
+        value = f"{buf}[({at[outer]}) * {pitch} + {at[1 - outer]}]"
+        if widen is not None:
+            value = f"static_cast<{element}>({value})"
+        if nax_storage(element) != element:
+            value = f"as_type<{nax_storage(element)}>({value})"
+        lines.append(f"{array}[{i}] = {value};")
     return lines
 
 
@@ -1594,8 +2124,8 @@ def emit_tile_copy(
     raw bits, ``vector`` elements at a time, in tile-row order, so
     consecutive threads read consecutive addresses; an element past a
     masked or clamped dim's extent (a clamped one's value is free:
-    :func:`_dim_mode`), or where an outer index lies outside its dim, is
-    written as 0.  A pipelined tile (:func:`pipeline_tile_copies`) is
+    :func:`_dim_mode`), below 0 on a dim whose base may be negative, or
+    where an outer index lies outside its dim, is written as 0.  A pipelined tile (:func:`pipeline_tile_copies`) is
     written from the registers its copy loaded the iteration before."""
     copy = _TileCopy(call, state, expr)
     regs = state.tile_regs.get(copy.buf)
@@ -1638,6 +2168,8 @@ class _TileCopy:
             at = f"({o} + {position[d]})"
             offset.append(f"{f'static_cast<long>({at})' if wide else at} * {stride}")
             if masks[d] != _UNMASKED:
+                if masks[d] == _SIGNED:
+                    self.terms.append(f"0 <= {at}")
                 self.terms.append(f"{at} < {e}")
                 if e != size:
                     self.terms.append(f"{at} < {size}")
@@ -1802,7 +2334,13 @@ def _chain_subs(loop: ast.For, side: int, state: EmitState) -> dict[str, str]:
     ``_fi >> 1`` and column fragment ``_fs``, a B side's at row fragment
     ``_fs`` and column fragment ``_fi >> 1``): the source result's names,
     its row values (``fragment_lines``) at their row slot and its held
-    values at the element's slot; none for another side."""
+    values at the element's slot; none for another side.  On the 16x16
+    atom (:class:`FragmentAtom`) an A side's element ``_fi`` is element
+    ``_fi & 7`` of the source's block at block row ``_fi >> 4`` and block
+    column ``2 _fs + ((_fi >> 3) & 1)``, a B side's of the block at block
+    row ``2 _fs + ((_fi >> 3) & 1)`` and block column ``_fi >> 4``: the
+    layouts agree within a block, as the 8x8 atom's do within a
+    fragment."""
     assert isinstance(loop.iter, ast.Call)
     chain = ast.literal_eval(loop.iter.args[0])
     if chain is None:
@@ -1810,6 +2348,23 @@ def _chain_subs(loop: ast.For, side: int, state: EmitState) -> dict[str, str]:
     root = state.coop[chain]
     _, cols, flipped = _grid(state, root)
     assert not flipped
+    if state.nax:
+        blocks = cols // 2
+        half = "((_fi >> 3) & 1)"
+        pair = "((_fi >> 2) & 1)"
+        if side == 0:
+            block = f"((_fi >> 4) * {blocks} + 2 * _fs + {half})"
+            unit = f"(2 * (_fi >> 4) + {pair})"
+        else:
+            block = f"((2 * _fs + {half}) * {blocks} + (_fi >> 4))"
+            unit = f"(4 * _fs + 2 * {half} + {pair})"
+        index = f"(8 * {block} + (_fi & 7))"
+        subs = {name: f"{root}[{index}]" for name, r in state.coop.items() if r == root}
+        subs |= {name: f"{name}[{unit}]" for name in state.lines}
+        subs |= {
+            name: f"{name}[{index}]" for name, r in state.held.items() if r == root
+        }
+        return subs
     row, col = ("(_fi >> 1)", "_fs") if side == 0 else ("_fs", "(_fi >> 1)")
     slot = f"({row} * {cols} + {col})"
     subs = {
@@ -1846,27 +2401,33 @@ def emit_fragment_hoist(
     name, role, position, n_steps, count, natural, element = (
         ast.literal_eval(a) for a in stmt.iter.args
     )
-    frag_type = (
-        "simdgroup_float8x8"
-        if element == "float"
-        else f"simdgroup_matrix<{element}, 8, 8>"
+    atom = state_atom(state)
+    decls = atom.side_decls(
+        role, position, state.row_base if role == 0 else "", bool(natural), n_steps
     )
-    if role == 0:
-        k_decl = (
-            "_e_k = 8 * _fs + _fn + (_fi & 1)"
-            if natural
-            else f"_e_k = {n_steps} * (_fn + (_fi & 1)) + _fs"
-        )
-        decls = (f"{position} = 8 * (_fi >> 1) + _fm{state.row_base}", k_decl)
+    per_step = atom.side_elements(count)
+    if atom.nax:
+        # A lane's elements of every step's fragments (:func:`_nax_mmas`).
+        parts.append(f"{pad}{nax_storage(element)} {name}[{n_steps * per_step}];")
     else:
-        k_decl = "_e_k = 8 * _fs + _fm" if natural else f"_e_k = {n_steps} * _fm + _fs"
-        decls = (k_decl, f"{position} = 8 * (_fi >> 1) + _fn + (_fi & 1)")
-    parts.append(f"{pad}{frag_type} {name}[{n_steps * count}];")
+        frag_type = (
+            "simdgroup_float8x8"
+            if element == "float"
+            else f"simdgroup_matrix<{element}, 8, 8>"
+        )
+        parts.append(f"{pad}{frag_type} {name}[{n_steps * count}];")
     facts = lane_facts(state)
-    saved = state.put
+    saved = state.put, state.put_type
+    if atom.nax and element == "bfloat":
+        state.put_type = BF16_BITS
     for step in range(n_steps):
-        for i in range(2 * count):
-            state.put = f"{name}[{step * count + (i >> 1)}].thread_elements()[{i & 1}]"
+        for i in range(per_step):
+            if atom.nax:
+                state.put = f"{name}[{step * per_step + i}]"
+            else:
+                state.put = (
+                    f"{name}[{step * count + (i >> 1)}].thread_elements()[{i & 1}]"
+                )
             lines = [
                 f"{pad}{{",
                 f"{inner}constexpr short _fs = {step};",
@@ -1877,7 +2438,7 @@ def emit_fragment_hoist(
             with state.isolated_scope():
                 emit_body(body, lines, indent + 4, state, {})
             parts += [*lines, f"{pad}}}"]
-    state.put = saved
+    state.put, state.put_type = saved
 
 
 #: A load a fragment run reads a K tile early: its tensor, its index without
@@ -2016,9 +2577,10 @@ def prefetch_loads(
         early: dict[EarlyLoad, str] = {}
         # The elements built here, which the run's emission reuses.
         elements: dict[tuple[int, int, int], ElementBody] = {}
+        per_unit = state_atom(state).side_elements(1)
         for s in range(n_steps):
             for side, (loop, _, count, decls) in enumerate(sides):
-                for i in range(2 * count):
+                for i in range(per_unit * count):
                     element = element_body(loop, decls, s, i, facts, tables, state)
                     elements[side, s, i] = element
                     stmts, env, element_facts = element
@@ -2083,8 +2645,8 @@ def emit_split_combine(
 ) -> None:
     """After a K loop the SIMD groups split, add their accumulators (those
     the loop's ``runs`` update) into the first's (``emit_split_adds``): a
-    lane's two elements of each fragment, each fragment then refilled with
-    0."""
+    lane's two elements of each 8x8 fragment, or each of its elements of
+    the 16x16 atom's accumulator, then refilled with 0."""
     fragments: list[str] = []
     for run in runs:
         assert isinstance(run.iter, ast.Call)
@@ -2092,9 +2654,26 @@ def emit_split_combine(
         assert isinstance(acc, ast.Name)
         root = state.coop[acc.id]
         rows, cols, _ = _grid(state, root)
-        held = [f"{root}[{i}]" for i in range(rows * cols)]
+        # The 16x16 atom's accumulator is a lane's elements, two per unit.
+        held = [f"{root}[{i}]" for i in range((1 + state.nax) * rows * cols)]
         if held[0] not in fragments:
             fragments += held
+    if state.nax:
+        count = len(fragments)
+        state.split_slots = max(
+            state.split_slots, (state.split - 1) * count * SIMD_WIDTH
+        )
+        emit_split_adds(
+            fragments,
+            [f"{element} = 0.0f;" for element in fragments],
+            lambda simdgroup, i: (
+                f"{SPLIT_BUFFER}[({simdgroup} * {count} + {i}) * {SIMD_WIDTH} + {LANE}]"
+            ),
+            state.split,
+            parts,
+            pad,
+        )
+        return
     count = len(fragments)
     lanes = 2 * SIMD_WIDTH
     state.split_slots = max(state.split_slots, (state.split - 1) * count * lanes)
@@ -2124,17 +2703,21 @@ def fragment_acc_keywords(
     cg: GenerateAST, group: MppGroup, m: int, n: int, k: int
 ) -> str:
     """The keywords of a fragment group's ``_helion_mpp_acc``: its grid
-    (:func:`fragment_grid`) and the SIMD groups splitting its rows, and ``by_fragment=True`` for a few-row group
-    (``_Operand.few_rows``)."""
-    grid = fragment_grid(group, m, n, k)
+    (:func:`fragment_grid`), the SIMD groups splitting its rows and whether
+    the plan takes the 16x16 atom (:func:`plan_atom`), and
+    ``by_fragment=True`` for a few-row group (``_Operand.few_rows``)."""
+    atom = plan_atom(cg)
+    grid = fragment_grid(group, m, n, k, atom)
     # A few-row group's runs order their MMAs fragment by fragment
     # (:func:`_emit_by_fragment`): the case that order was measured in.  A
     # transposed group whose activation is already a float32 view keeps the
     # step order, though the overlap the order buys doesn't depend on it.
     by_fragment = ", by_fragment=True" if group.lhs.few_rows else ""
     rows, cols, flipped = grid
+    plan = current_plan()
     return (
-        f", fragment={(rows, cols, flipped, current_plan().row_split)!r}{by_fragment}"
+        f", fragment={(rows, cols, flipped, plan.row_split, int(atom.nax))!r}"
+        f"{by_fragment}"
     )
 
 
