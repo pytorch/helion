@@ -52,7 +52,7 @@ for entry in sys.stdin.read().split("\0"):
 Each commit message ends with its `autoreview passed: ...` line, above any
 `stack-info:` trailer. Rewording keeps both. A rewrite that changes a commit's
 content can make the line stale: AGENTS.md (Recording the review) says when
-it does, and which folds and squashes keep it.
+it does, and which rebases, folds and squashes keep it.
 
 Rewrite only with the recipes below. They keep each commit's message, and so
 its trailer, unless you edit it. Do not rebuild commits from saved copies of
@@ -171,7 +171,10 @@ git range-diff <base>..<rollback sha> origin/main..HEAD
 ```
 
 shows what the rebase changed per commit. Rerun the lanes for files the
-upstream commits also touched.
+upstream commits also touched. A commit whose own lines the rebase left as
+they were keeps its review line, and one that it changed needs a new review:
+AGENTS.md (Recording the review) gives the `git patch-id` check that decides
+which.
 
 ## Check the result of any rewrite
 
