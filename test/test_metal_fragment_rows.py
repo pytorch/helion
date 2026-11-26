@@ -184,16 +184,22 @@ class TestFragmentRows(TestCase):
         msl = render_msl(
             views_epilogue, (x, y, torch.randn(20)), fragment_config([16, 16, 16])
         )
+        # The K tail's mask selects 0 for a load that reads inside K
+        # (the view's moved pointer, ``INSIDE_LOAD``).
+        k_inside = (
+            "static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : "
+            "(((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1))))"
+        )
         self.assertIn(
-            "_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? "
-            "(offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], "
+            "_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? "
+            f"(offset_0 + _e_m) : offset_0)) * 40) + {k_inside})], "
             "((offset_2 + _e_k) < 40), 0)",
             msl,
         )
         self.assertIn(
-            "_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + "
-            "(((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], "
-            "((offset_2 + _e_k) < 40), 0)",
+            f"_helion_masked(y[(({k_inside} * 20) + "
+            "static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : "
+            "offset_1)))], ((offset_2 + _e_k) < 40), 0)",
             msl,
         )
 
@@ -284,14 +290,18 @@ class TestFragmentRows(TestCase):
     def test_rows_past_tensor(self) -> None:
         """A view whose M loop runs past the tensor's rows keeps its row
         mask: those rows are stored, as zeros, and a tile past the rows has
-        no first row inside the tensor to clamp to."""
+        no first row inside the tensor to clamp to.  The masked load reads
+        inside the tensor's rows and K instead (``INSIDE_LOAD``) and selects
+        0."""
         x, y = _xy(torch.float16)
         msl = render_msl(
             rows_of_c, (x, y, torch.randn(16, 1)), fragment_config([16, 16, 16])
         )
         self.assertIn(
-            "_helion_masked(x[((((offset_0 + _e_m) < 13) && ((offset_2 + _e_k) < 40)) ? "
-            "(((offset_0 + _e_m) * 40) + (offset_2 + _e_k)) : 0)], "
+            "_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 0) ? 0 : "
+            "(((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : (13 - 1)))) * 40) + "
+            "static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : "
+            "(((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], "
             "(((offset_0 + _e_m) < 13) && ((offset_2 + _e_k) < 40)), 0)",
             msl,
         )

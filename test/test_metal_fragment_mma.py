@@ -21,6 +21,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
 )
@@ -38,8 +39,12 @@ from helion._testing.metal_fragment import chained_rhs
 from helion._testing.metal_fragment import e4m3
 from helion._testing.metal_fragment import filled
 from helion._testing.metal_fragment import fp8_rows
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import held_bfloat
+from helion._testing.metal_fragment import jagged_args
+from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import nvfp4_rows
@@ -77,6 +82,14 @@ _FEW_ROWS = [
 ]
 F32 = torch.float32
 S = {"backend": "metal", "static_shapes": True}
+
+# jagged_rows' lhs load when it runs unconditionally: at its row moved inside
+# the tensor (``fragment_mma.INSIDE_LOAD``), not at element 0 of the whole
+# offset when the row is masked off.
+_MOVED_ROW = (
+    r"_helion_masked\(a_packed\[\(\(static_cast<int>\(\(\(\(\w+ \+ _e_m\) < 0\) \? 0 : "
+)
+_WHOLE_OFFSET = r"a_packed\[[^\]]*: 0\)\]"
 
 # Metal kernels on macOS only: other backends' suites skip the module.
 pytestmark = [
@@ -336,6 +349,9 @@ def signed_zero_rows(
 class TestFragmentMma(unittest.TestCase):
     def setUp(self) -> None:
         torch.manual_seed(0)
+        # The 8x8 form these tests check, on every Apple GPU; the M5's 16x16
+        # atom has its own (TestFragmentNax).
+        self.enterContext(fragment_atom(False))
 
     def _assert_fragments(self, msl: str, transposed: bool | None = None) -> None:
         """The op is MMAs on register fragments: no matmul2d, no threadgroup
@@ -351,6 +367,27 @@ class TestFragmentMma(unittest.TestCase):
 
     def _close(self, out: torch.Tensor, ref: torch.Tensor, tol: float = 1e-2) -> None:
         torch.testing.assert_close(out.cpu().double(), ref.double(), atol=tol, rtol=tol)
+
+    def test_jagged_rows(self) -> None:
+        """A jagged grouped GEMM (``jagged_rows``): groups of 37, 0, 64 and
+        29 rows, so tiles straddle a group's end and the last passes the
+        tensor's; N and K have tails.  Masked loads read at each masked
+        position moved inside its dim (``INSIDE_LOAD``), not at element 0
+        of the whole offset, and select 0, over 1 and 2 SIMD groups of
+        rows."""
+        args, ref = jagged_args((37, 0, 64, 29), 72, 40, torch.float16, DEVICE)
+        for split in (1, 2):
+            with self.subTest(row_split=split):
+                config = fragment_config(
+                    [32, 32, 16],
+                    metal_fragment_row_split=split,
+                    loop_orders=[[2, 0, 1]],
+                )
+                out, msl = _run(jagged_rows, args, config)
+                self._close(out, ref)
+                self._assert_fragments(msl)
+                self.assertRegex(msl, _MOVED_ROW)
+                self.assertNotRegex(msl, _WHOLE_OFFSET)
 
     def test_dequant_rows(self) -> None:
         """int4 weights decoded into the rhs, the computed operand, with M
@@ -458,7 +495,8 @@ class TestFragmentMma(unittest.TestCase):
         self.assertNotIn("_helion_table", msl)
         self.assertRegex(
             msl,
-            r"\bx\[\(\(\(offset_\d+ \+ _e_m\) \* 256\) \+ \(offset_\d+ \+ _e_k\)\)\]",
+            r"\bx\[\(\(static_cast<int>\(\(offset_\d+ \+ _e_m\)\) \* 256\) \+ "
+            r"static_cast<int>\(\(offset_\d+ \+ _e_k\)\)\)\]",
         )
 
     def test_fp8(self) -> None:
@@ -1107,6 +1145,183 @@ def _seeds(spec: ConfigSpec) -> list[helion.Config]:
     """The spec's compiler seeds completed from the defaults, as the
     search benchmarks them."""
     return [config for _, config in ConfigGeneration(spec).seed_flat_config_pairs()]
+
+
+@_requires_mps
+@unittest.skipUnless(
+    sys.platform == "darwin"
+    and torch.backends.mps.is_available()
+    and fast_half_inputs(),
+    "requires an M5's neural accelerators",
+)
+class TestFragmentNax(unittest.TestCase):
+    """The M5's 16x16 atom (``fragment_mma.FragmentAtom``) on the GPU, which
+    its layout is the cooperative tensors' on: each kernel's values against
+    a float64 reference on the CPU, and its MSL for the atom's ops."""
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+        self.enterContext(fragment_atom(True))
+
+    def _close(self, out: torch.Tensor, ref: torch.Tensor, tol: float = 1e-2) -> None:
+        torch.testing.assert_close(out.cpu().double(), ref.double(), atol=tol, rtol=tol)
+
+    def _assert_nax(self, msl: str) -> None:
+        self.assertIn("_nax_op.run(_nax_a, _nax_b, _nax_c);", msl)
+        self.assertNotIn("simdgroup_multiply_accumulate", msl)
+
+    def test_views(self) -> None:
+        """Views with tails along M, N and K (M = 45, N = 40, K = 96 in
+        tiles of 32, 32 and 64), half and bfloat, a rhs whose K is its
+        unit-stride dim read as the op's transposed B, and the same over K
+        loops that SIMD groups split (``num_warps=2``) or that load a tile
+        ahead (``range_num_stages=2``)."""
+        for dtype in (torch.float16, torch.bfloat16):
+            x = torch.randn(45, 96, device=DEVICE, dtype=dtype)
+            bias = torch.randn(40, device=DEVICE)
+            for y in (
+                torch.randn(96, 40, device=DEVICE, dtype=dtype),
+                torch.randn(40, 96, device=DEVICE, dtype=dtype).T,
+            ):
+                ref = torch.relu(
+                    x.cpu().double() @ y.cpu().double() + bias.cpu().double()
+                )
+                for knobs in ({}, {"num_warps": 2}, {"range_num_stages": [2]}):
+                    with self.subTest(dtype=dtype, k_unit=y.stride(0) == 1, **knobs):
+                        config = fragment_config([32, 32, 64], **knobs)
+                        out, msl = _run(views_epilogue, (x, y, bias), config)
+                        self._close(out, ref)
+                        self._assert_nax(msl)
+                        b_trans = "true" if y.stride(0) == 1 else "false"
+                        self.assertIn(f"16, 16, 32, false, {b_trans}, false,", msl)
+
+    def test_computed(self) -> None:
+        """Computed operands: a 4-bit weight dequantized at each element as
+        the MMA's A (the accumulator transposed) under a K split and from
+        threadgroup tiles, a seeded accumulator over a computed rhs, two
+        groups of one K loop and a filled one."""
+        args, ref = _quantized("int4", 48, 64, 256)
+        for knobs in ({}, {"num_warps": 2}, {"metal_fragment_stage": True}):
+            with self.subTest(**knobs):
+                out, msl = _run(
+                    dequant_rows, args, fragment_config([16, 32, 128], **knobs)
+                )
+                self._close(out, ref)
+                self._assert_nax(msl)
+                self.assertTrue(fragment_transposed(msl))
+        x, y = (
+            torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16)
+            for shape in ((48, 64), (64, 32))
+        )
+        c = torch.randn(48, 32, device=DEVICE)
+        out, msl = _run(seeded_rhs, (x, y, c), fragment_config([16, 32, 32]))
+        xd, yd = x.cpu().double(), y.cpu().double()
+        self._close(out, c.cpu().double() + xd @ (2 * yd))
+        self._assert_nax(msl)
+        z = torch.randn(64, 32, device=DEVICE, dtype=torch.bfloat16)
+        out2, _, msl = run_with_msl(
+            two_groups, (x, y, z), fragment_config([16, 32, 32])
+        )
+        a, b = cast("tuple[torch.Tensor, torch.Tensor]", out2)
+        self._close(a, xd @ yd)
+        self._close(b, xd @ z.cpu().double())
+        self._assert_nax(msl)
+        out, msl = _run(filled, (x, y), fragment_config([32, 32, 64]))
+        self._close(out, xd @ yd + 0.5)
+        self._assert_nax(msl)
+
+    def test_jagged_rows(self) -> None:
+        """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
+        groups of 37, 0, 64 and 29 rows, N and K tails, rows split over 4
+        SIMD groups; the masked loads read inside each dim
+        (``INSIDE_LOAD``)."""
+        args, ref = jagged_args((37, 0, 64, 29), 72, 40, torch.bfloat16, DEVICE)
+        for blocks, split in (([64, 32, 32], 4), ([32, 32, 32], 2)):
+            with self.subTest(blocks=blocks, row_split=split):
+                config = fragment_config(
+                    blocks, metal_fragment_row_split=split, loop_orders=[[2, 0, 1]]
+                )
+                out, msl = _run(jagged_rows, args, config)
+                self._close(out, ref)
+                self._assert_nax(msl)
+                self.assertRegex(msl, _MOVED_ROW)
+                self.assertNotRegex(msl, _WHOLE_OFFSET)
+
+    def test_held(self) -> None:
+        """A bfloat value two stores read, held per element of the atom's
+        accumulator in a lane's registers, 32 and 128 of them a lane."""
+        x = torch.randn(64, 96, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(96, 64, device=DEVICE, dtype=torch.bfloat16)
+        ref = (x.cpu().double() @ y.cpu().double()).to(torch.bfloat16).double()
+        for blocks in ([32, 32, 32], [64, 64, 32]):
+            with self.subTest(blocks=blocks):
+                out, _, msl = run_with_msl(held_bfloat, (x, y), fragment_config(blocks))
+                p, q = cast("tuple[torch.Tensor, torch.Tensor]", out)
+                # One bfloat ulp: the float sum's order differs from torch's.
+                self._close(p, ref, tol=8e-3)
+                self._close(q, -2 * ref, tol=8e-3)
+                self._assert_nax(msl)
+                self.assertRegex(msl, r"bfloat _held_\d+\[\d+\];")
+
+    def test_attention(self) -> None:
+        """Attention (``examples/attention.py``, bfloat, S = 96): P built in
+        place from the scores' blocks, row values over a lane's two rows of
+        each block, over 1, 2 and 4 SIMD groups of 16 rows, queries hoisted,
+        k and v from threadgroup tiles; and S = 80 in tiles of 32, whose
+        last K tile is P's tail."""
+        ex = import_example("attention")
+        kernel = helion.kernel(
+            ex.attention.fn, backend="metal", static_shapes=True, fast_math=True
+        )
+        q, k, v = (
+            torch.randn(2, 3, 96, 128, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        for seq, block_m, split, knobs in (
+            (96, 16, 1, {}),
+            (96, 32, 2, {"metal_fragment_hoist": True}),
+            (96, 64, 4, {"metal_fragment_hoist": True, "metal_fragment_stage": True}),
+            (80, 16, 1, {}),
+        ):
+            with self.subTest(seq=seq, block_m=block_m, split=split, **knobs):
+                qs, ks, vs = (t[:, :, :seq] for t in (q, k, v))
+                ref, ref_lse = ex._attention_reference(
+                    qs.cpu().float(), ks.cpu().float(), vs.cpu().float()
+                )
+                config = fragment_config(
+                    [1, block_m, 32], metal_fragment_row_split=split, **knobs
+                )
+                (out, lse), _, msl = run_with_msl(kernel, (qs, ks, vs), config)
+                self._close(cast("torch.Tensor", out), ref, tol=2e-2)
+                self._close(cast("torch.Tensor", lse), ref_lse, tol=2e-2)
+                self._assert_nax(msl)
+
+    def test_causal_attention(self) -> None:
+        """``examples/attention.py``'s causal_attention (bfloat), whose mask
+        loads ``tile.index`` with new axes, over 1 and 2 SIMD groups of 16
+        rows: 104 queries against 72 keys, so the last query tile has a
+        tail and the last key tile 8 keys that its queries see."""
+        ex = import_example("attention")
+        kernel = helion.kernel(
+            ex.causal_attention.fn, backend="metal", static_shapes=True, fast_math=True
+        )
+        q = torch.randn(2, 3, 104, 64, device=DEVICE, dtype=torch.bfloat16)
+        k, v = (
+            torch.randn(2, 3, 72, 64, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        s = q.cpu().double() @ k.cpu().double().transpose(-1, -2) / 8.0
+        keep = torch.arange(104)[:, None] >= torch.arange(72)[None, :]
+        p = torch.softmax(s.masked_fill(~keep, float("-inf")), -1)
+        ref = p @ v.cpu().double()
+        for block_m, split in ((16, 1), (32, 2)):
+            with self.subTest(block_m=block_m, split=split):
+                config = fragment_config(
+                    [1, block_m, 32], metal_fragment_row_split=split
+                )
+                (out, _), _, msl = run_with_msl(kernel, (q, k, v), config)
+                self._close(cast("torch.Tensor", out), ref, tol=2e-2)
+                self._assert_nax(msl)
 
 
 class _TimedSearch(FiniteSearch):

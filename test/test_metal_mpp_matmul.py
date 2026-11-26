@@ -31,10 +31,12 @@ from helion import exc
 from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal import msl_ast_walker
 from helion._compiler.metal import tile_sharing
+from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.staged_matmul_heuristic import MetalStagedMatmulHeuristic
 from helion._testing import import_example
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_staged import dequant_args
 from helion._testing.metal_staged import dequant_mm
@@ -429,6 +431,21 @@ def shifted_rows(
                 b_blk = hl.load(b, [tk.index, cols], extra_mask=cv[None, :])
                 acc = torch.addmm(acc, a_blk, b_blk)
             hl.store(out, [rows, cols], acc, extra_mask=rv[:, None] & cv[None, :])
+    return out
+
+
+@helion.kernel(**S)
+def literal_base_rows(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The lhs rows are ``tile_m.index + 4``: the last tile's rows past the
+    tensor read as zeros."""
+    m, k = x.shape
+    _, n = y.shape
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m.index + 4, tk], y[tk, tile_n])
+        out[tile_m, tile_n] = acc
     return out
 
 
@@ -4570,6 +4587,73 @@ class TestMppMatmul(_MppCase):
         config = helion.Config(block_sizes=[64, 16, 32])
         out, _, _ = _run(masked_rows, (a3, b3, lim, nbm3, nbn3), config)
         _close(out, torch.zeros(45, 90, dtype=torch.float64))
+
+    def test_extent_range_fragments(self) -> None:
+        """``test_extent_range``'s row bases loaded from data, past int32's
+        top and below 0, on fragments of each atom the GPU runs: the masks
+        compare the 64-bit positions, and the loads that run unconditionally
+        read inside the tensor (``fragment_mma.INSIDE_LOAD``)."""
+        a, b, nbm, nbn = self._free_args(45, 32, 32)
+        mm = _mm(a, b)
+        zero = torch.zeros_like(mm)
+        tail = zero.clone()
+        tail[:40] = mm[5:]
+        # Rows below 0 pass the bound and read as zeros.
+        head = zero.clone()
+        head[16:] = mm[:29]
+
+        def i64(v: int) -> torch.Tensor:
+            return torch.tensor([v], device=DEVICE, dtype=torch.int64)
+
+        config = fragment_config([32, 32, 32])
+        staged = fragment_config([32, 32, 32], metal_fragment_stage=True)
+        # The 16x16 atom runs only on a GPU whose cooperative tensors take
+        # its layout (an M5).
+        for nax in (False, True) if fast_half_inputs() else (False,):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                for off, lim, ref in (
+                    (2**32, 45, zero),
+                    (-16, -32, zero),
+                    (5, 2**32 + 5, tail),
+                    (-16, 45, head),
+                ):
+                    args = (a, b, i64(off), i64(lim), nbm, nbn)
+                    out, _, msl = _run(shifted_rows, args, config, f"nax{nax}")
+                    _close(out, ref)
+                # The rows' base is loaded, so it may be negative: the masks
+                # check 0 as well, here and in a staged tile copy.
+                self.assertRegex(msl, r"0 <= \(\w+ \+ _e_m\)")
+                args = (a, b, i64(-16), i64(45), nbm, nbn)
+                out, _, staged_msl = _run(shifted_rows, args, staged, f"st{nax}")
+                _close(out, head)
+                self.assertRegex(staged_msl, r"if \(0 <= \(\w+ \+ _tr\) && ")
+                # The unconditional load's row: below 0 reads row 0, past
+                # the tensor its last.
+                self.assertRegex(
+                    msl,
+                    r"_helion_masked\(a\[\(\(static_cast<int>\(\(\(\(\w+ \+ _e_m\) < 0\) "
+                    r"\? 0 : \(\(\(\w+ \+ _e_m\) < 45\) \? \(\w+ \+ _e_m\) : "
+                    r"\(45 - 1\)\)\)\) \* 72\)",
+                )
+
+    def test_literal_base_fragments(self) -> None:
+        """A row index of ``tile.index`` plus a literal stays masked at the
+        tensor's end on fragments, plain and staged: the tiles cover the
+        tensor, but the shifted rows of the last one do not."""
+        x = torch.randn(64, 64, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(64, 32, device=DEVICE, dtype=torch.bfloat16)
+        ref = torch.zeros(64, 32, dtype=torch.float64)
+        ref[:60] = x.cpu().double()[4:] @ y.cpu().double()
+        configs = (
+            fragment_config([16, 32, 32]),
+            fragment_config([16, 32, 32], metal_fragment_stage=True),
+        )
+        for nax in (False, True) if fast_half_inputs() else (False,):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                for i, config in enumerate(configs):
+                    out, _, msl = _run(literal_base_rows, (x, y), config, f"lb{nax}{i}")
+                    _close(out, ref)
+                    self.assertRegex(msl, r"\(\(4 \+ offset_\d+\) \+ (_e_m|_tr)\) < 64")
 
     def test_wide_tiles_at_four_simdgroups(self) -> None:
         """One op covers 256 rows or columns on four SIMD groups: a K loop
