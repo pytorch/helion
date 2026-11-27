@@ -824,7 +824,8 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
             if f.kind == "load"
             and config["indexing"][f.indexing_index] == "tensor_descriptor"
         }
-        assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
+        expected = {*module.RING_LOADS, *getattr(module, "GATHER_LOADS", ())}
+        assert ring == expected, ring ^ expected
 
 
 # The GLM-5.3 Flash TP4 kernels (``glm5_3_flash_tp4/``) bound at their served
