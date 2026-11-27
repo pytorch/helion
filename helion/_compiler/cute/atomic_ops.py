@@ -39,6 +39,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..variable_origin import GridOrigin
 from ..variable_origin import NameOrigin
+from ._ast_pass_utils import own_nodes
 from .atomic_pointer import cute_coord_pointer_expr
 from .atomic_privatization import privatizes
 from .cute_reshape import cute_lane_loops_active
@@ -1508,7 +1509,7 @@ def _guard_on_later_axes(statements: list[ast.stmt], launch: frozenset[int]) -> 
                 )
             )
             continue
-        if any(_later_axes(node, launch) for node in _own_nodes(statement)):
+        if any(_later_axes(node, launch) for node in own_nodes(statement)):
             raise exc.BackendUnsupported("cute", _LATER_AXIS_ATOMIC_RESULT)
 
 
@@ -1536,16 +1537,6 @@ def _nested_statement_lists(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
                 yield clause.body
         elif nested:
             yield nested
-
-
-def _own_nodes(statement: ast.stmt) -> Iterator[ast.AST]:
-    """The nodes of ``statement`` outside the statement lists it holds."""
-    for field, value in ast.iter_fields(statement):
-        if field in _STATEMENT_LIST_FIELDS:
-            continue
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, ast.AST):
-                yield from ast.walk(item)
 
 
 def _cute_uniform_lane_vars(
