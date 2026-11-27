@@ -54,6 +54,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import expert_of
 from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
@@ -68,48 +69,43 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-# Config.indexing slots (one per load / store, in the order Helion visits them)
-# lowered as pointer accesses; every other memory op is a tensor descriptor.
-# ``qwen3_5_moe_tp4``'s choice root for root, picked from the bound kernel's
-# ``config_spec.memory_op_facts``; re-derive the table after editing the roots.
-# Numbered for 4 ranks: the all-reduce loads each rank's partial (slots 45-48).
-_MEMORY_OPS = 57
-_POINTER_OPS = {
-    2: "store router_partials",  # router
-    # routing: bias, router partials, logits, top-k ids and weights, bitmap
-    8: "load correction_bias",
-    9: "load router_partials",
-    10: "store router_logits",
-    11: "store topk_ids",
-    12: "store topk_weights",
-    13: "store token_experts",
-    16: "store shared_partials",  # shared gate / up
-    19: "store shared_act",  # shared activation
-    22: "store shared_output",  # shared down
-    23: "load token_experts",  # W13: expert bitmaps, activation and its scales
-    30: "store activation_q_groups",
-    31: "store activation_scale_groups",
-    32: "load token_experts",  # W2
-    40: "load shared_output",  # combine: shared output, routed rows, top-k weights
-    41: "load routed_output",
-    42: "load topk_weights",
-    44: "load residual",  # all-reduce
-    49: "store residual_output",
-    50: "store norm_partial",
-    51: "store norm_input",
-    52: "load norm_weight",  # norm
-    53: "load norm_partial",
-    54: "load norm_input",
-    55: "store output",
-    56: "load None",  # an int32 [64] load Helion adds to the quant root
-}
-
-
-def _indexing():
-    return [
-        "pointer" if op in _POINTER_OPS else "tensor_descriptor"
-        for op in range(_MEMORY_OPS)
-    ]
+# The memory ops lowered as pointer accesses, by (kind, tensor); every other
+# memory op is a tensor descriptor (``qwen3_5_moe_tp4``'s choice root for root).
+# ``mk_config`` derives the indexing from the binding, so one source serves every
+# world size (the all-reduce loads a partial per rank) and window.
+POINTER_ACCESSES = frozenset(
+    {
+        "store router_partials",  # router
+        # routing: bias, router partials, logits, top-k ids and weights, bitmap
+        "load correction_bias",
+        "load router_partials",
+        "store router_logits",
+        "store topk_ids",
+        "store topk_weights",
+        "store token_experts",
+        "store shared_partials",  # shared gate / up
+        "store shared_act",  # shared activation
+        "store shared_output",  # shared down
+        "load token_experts",  # W13 and W2: the expert bitmaps
+        "store activation_q_groups",  # W13: the activation and its scales
+        "store activation_scale_groups",
+        "load shared_output",  # combine: shared output, routed rows, weights
+        "load routed_output",
+        "load topk_weights",
+        "load residual",  # all-reduce
+        "store residual_output",
+        "store norm_partial",
+        "store norm_input",
+        "load norm_weight",  # norm
+        "load norm_partial",
+        "load norm_input",
+        "store output",
+        "load None",  # an int32 [64] load Helion adds to the quant root
+    }
+)
+# Over DSMEM: a token's norm input and row partial sums (six of them, in
+# clusters of six).
+DSMEM_TENSORS = frozenset({"norm_partial", "norm_input"})
 
 
 def _route(logits, bias, live, experts, routed_scale):
@@ -148,20 +144,40 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    "range_warp_specializes": [True] * 17,
-    "indexing": _indexing(),
     "cross_loop_inband_protocol": ["lamport"],
-    # Over DSMEM: a token's norm input and row partial sums (six of them, in
-    # clusters of six).
-    "cross_loop_dsmem": [False] * 14 + [True, True],
 }
+
+
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the per-op and per-loop lists derived from ``bound``: the
+    indexing (``POINTER_ACCESSES``), every loop warp-specialized and DSMEM on the
+    candidates that move ``DSMEM_TENSORS``."""
+    spec = bound.config_spec
+    accesses = {
+        fact.indexing_index: f"{fact.kind} {fact.tensor_name}"
+        for fact in spec.memory_op_facts
+    }
+    count = len(spec.default_config().config["indexing"])
+    graph = bound.host_function.device_ir.tile_dependency_graph
+    return helion.Config(
+        **CONFIG,
+        indexing=[
+            "pointer"
+            if accesses.get(op, "load None") in POINTER_ACCESSES
+            else "tensor_descriptor"
+            for op in range(count)
+        ],
+        range_warp_specializes=[True] * len(spec.range_warp_specialize),
+        cross_loop_dsmem=[
+            load.tensor_name in DSMEM_TENSORS for _, load in graph.dsmem_candidates
+        ],
+    )
 
 
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
     triton_do_not_specialize=False,
-    config=helion.Config(**CONFIG),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glm5_3_moe_tp4(
@@ -598,6 +614,12 @@ def glm5_3_moe_tp4(
     )
 
 
+def compile_kernel(args: tuple):
+    """``glm5_3_moe_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    return compiled(glm5_3_moe_tp4, mk_config, args)
+
+
 # The served verify window (speculative-num-draft-tokens: EAGLE 5/1/6).
 TOKENS = (6,)
 
@@ -644,9 +666,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         for name, xf in cases.items():
             tokens = xf.size(0)
             x, res = xf.to(torch.bfloat16), residual[:tokens]
-            out = glm5_3_moe_tp4(
-                x, *weight_args, res, norm_weight, partials[tokens][0], group.group_name
+            args = (
+                x,
+                *weight_args,
+                res,
+                norm_weight,
+                partials[tokens][0],
+                group.group_name,
             )
+            out = compile_kernel(args)(*args)
             torch.cuda.synchronize()
             ids = out[4][:tokens, : shape.top_k]
             distinct = len(set(ids.flatten().tolist()))
@@ -669,9 +697,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             )
             ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
             ok &= report(rows, "output", out[0], output, 2e-2)
-            again = glm5_3_moe_tp4(
-                x, *weight_args, res, norm_weight, partials[tokens][1], group.group_name
+            args = (
+                x,
+                *weight_args,
+                res,
+                norm_weight,
+                partials[tokens][1],
+                group.group_name,
             )
+            again = compile_kernel(args)(*args)
             deterministic = torch.equal(again[0], out[0])
             rows.append(
                 f"  {'determinism':<22} "
@@ -724,9 +758,15 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         def launch(
             i: int, x=x, args=args, residual=residual, partials=partials
         ) -> tuple[torch.Tensor, ...]:
-            return glm5_3_moe_tp4(
-                x, *args[i], residual, norm_weight, partials[i % 2], group.group_name
+            call = (
+                x,
+                *args[i],
+                residual,
+                norm_weight,
+                partials[i % 2],
+                group.group_name,
             )
+            return compile_kernel(call)(*call)
 
         def step(launch=launch) -> None:
             for i in range(layers):

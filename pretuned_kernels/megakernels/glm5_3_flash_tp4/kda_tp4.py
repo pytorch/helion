@@ -61,6 +61,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _mhc
 from pretuned_kernels.megakernels.glm5_3_flash_tp4 import _setup
@@ -745,7 +746,7 @@ def symmetric_partial_spec(tokens: int) -> tuple[tuple[int, ...], torch.dtype]:
 
 def compile_kernel(args: tuple):
     """``glmf_kda_tp4`` compiled for ``args`` (once per binding)."""
-    return _setup.compiled(glmf_kda_tp4, mk_config, args)
+    return compiled(glmf_kda_tp4, mk_config, args)
 
 
 def _args(t: dict, partial, mhc, out, group_name, raw=False) -> tuple:

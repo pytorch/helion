@@ -10,13 +10,12 @@ MLA front and output weights and references, the MLA cache with its top-k lists
 (Flash pools the index keys: a row's list holds 512 closed pools of 4 tokens, then
 its open pool), and the MTP draft's eh and LM head inputs. Flash's own: the NVFP4
 shared expert and dense MLP, the pooled DSA indexer, the mHC layer boundary, KDA
-and the MTP draft's BF16 MoE. ``compiled`` compiles every module's kernel with the
-config its ``mk_config`` derives at bind.
+and the MTP draft's BF16 MoE. Every module's kernel compiles with the config its
+``mk_config`` derives at bind (``_ring_config.compiled``).
 """
 
 from __future__ import annotations
 
-import functools
 from itertools import starmap
 import math
 import os
@@ -84,19 +83,6 @@ def repeat_bitwise(launches, poisoned) -> tuple[bool, bool]:
     torch.cuda.synchronize()
     poisoned_ok = all(starmap(same, zip(launches[-1][1], first[-1], strict=True)))
     return back_to_back, poisoned_ok
-
-
-def compiled(kernel, mk_config, args: tuple):
-    """``kernel`` compiled for ``args`` with the config ``mk_config`` derives from
-    its binding (Flash's configs are derived at bind, as ``kda_mtp``'s and the
-    Inkling-2-Small kernels' are): derived and compiled once per binding, which
-    the kernel caches by its specialization key."""
-    return _compiled(kernel.bind(args), mk_config)
-
-
-@functools.cache
-def _compiled(bound, mk_config):
-    return bound.compile_config(mk_config(bound))
 
 
 # -------------------------------------------------------------------------- mHC

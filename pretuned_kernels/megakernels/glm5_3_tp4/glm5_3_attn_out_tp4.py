@@ -1,4 +1,4 @@
-# ruff: noqa: ANN001, ANN201, ANN202
+# ruff: noqa: ANN001, ANN201
 # pyrefly: ignore-errors
 """GLM-5.3 (GlmMoeDsa) attention output side for a TP4 speculative-verify
 window (one request, T <= 8 tokens), from the FP8 MLA queries and the indexer's
@@ -51,6 +51,8 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import NORM_EPS
 import torch
@@ -59,29 +61,18 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-# The weight streams ride the TMA ring (``_ring_config.ring_config_fields(bound,
-# RING_LOADS)``: W_UV and o_proj, with their activation operands); every other
-# memory op, the gathered cache rows among them, is a pointer access. Numbered
-# for 4 ranks (the all-reduce loads each rank's partial after every ring slot).
+# The weight streams ride the TMA ring: W_UV and o_proj, with their activation
+# operands; every other memory op, the gathered cache rows among them, is a
+# pointer access. ``mk_config`` derives the indexing and warp specialization
+# from the binding (``ring_config_fields``), so one source serves every world
+# size (the all-reduce loads a partial per rank) and window.
 RING_LOADS = ("w_uv", "attn", "op_w0", "op_x0", "op_w1", "op_x1", "op_w2", "op_x2")
-_RING_INDEXING = (10, 11, 13, 14, 16, 17, 19, 20)
-_MEMORY_OPS = 40
 
-
-def _indexing():
-    return [
-        "tensor_descriptor" if op in _RING_INDEXING else "pointer"
-        for op in range(_MEMORY_OPS)
-    ]
-
-
+# W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
+# tasks' waits: tiles a loop, by (T, heads); else 4 each.
+TAIL_TILES = {(1, 16): [8, 9, 9, 9], (6, 16): [4] * 4, (6, 8): [7] * 4}
 CONFIG = {
     "block_sizes": [16, 64, 16, 64, 16, 64, 16, 64],
-    "indexing": _indexing(),
-    "range_warp_specializes": [None] * 2 + [True, None] * 4 + [None] * 2,
-    # W_UV's 8 weight tiles (all its K steps) and o_proj's last 13 a chunk stream
-    # into tensor memory ahead of their tasks' waits.
-    "cross_loop_tmem_prefetch": [8, 13, 13, 13],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -91,11 +82,21 @@ CONFIG = {
 }
 
 
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the ring's indexing and warp specialization (the roots
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    tails = TAIL_TILES.get(tuple(map(int, bound.fake_args[0].shape[:2])), [4] * 4)
+    return helion.Config(
+        **CONFIG,
+        **ring_config_fields(bound, RING_LOADS),
+        cross_loop_tmem_prefetch=tails,
+    )
+
+
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
     triton_do_not_specialize=False,
-    config=helion.Config(**CONFIG),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glm5_3_attn_out_tp4(
@@ -300,6 +301,12 @@ def glm5_3_attn_out_tp4(
     return output, residual_output, attn, attn_v
 
 
+def compile_kernel(args: tuple):
+    """``glm5_3_attn_out_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    return compiled(glm5_3_attn_out_tp4, mk_config, args)
+
+
 # The served windows: the target's verify window (EAGLE 5/1/6; the MTP draft
 # extend's is 6 too) and the MTP draft's decode step.
 TOKENS = (6, 1)
@@ -338,9 +345,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 w["o_proj"],
                 SCALE_LOG2,
             )
-            out = glm5_3_attn_out_tp4(
-                *args, residual, norm_weight, partials[0], group.group_name
-            )
+            launch = (*args, residual, norm_weight, partials[0], group.group_name)
+            out = compile_kernel(launch)(*launch)
             torch.cuda.synchronize()
             attn, v, partial = _setup.out_reference(
                 c["q"], c["kv_cache"], c["topk"], w, shape
@@ -353,9 +359,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             )
             ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
             ok &= report(rows, "output", out[0], output, 2e-2)
-            again = glm5_3_attn_out_tp4(
-                *args, residual, norm_weight, partials[1], group.group_name
-            )
+            launch = (*args, residual, norm_weight, partials[1], group.group_name)
+            again = compile_kernel(launch)(*launch)
             deterministic = torch.equal(again[0], out[0])
             rows.append(
                 f"  {'determinism':<22} "
@@ -403,12 +408,15 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         partials = symmetric_partials(tokens, shape.hidden, group.group_name, device)
 
         def step(
-            args=args, residual=residual, norm_weight=norm_weight, partials=partials
+            args=args,
+            residual=residual,
+            norm_weight=norm_weight,
+            partials=partials,
+            group_name=group.group_name,
         ) -> None:
             for i in range(layers):
-                glm5_3_attn_out_tp4(
-                    *args[i], residual, norm_weight, partials[i % 2], group.group_name
-                )
+                launch = (*args[i], residual, norm_weight, partials[i % 2], group_name)
+                compile_kernel(launch)(*launch)
 
         median, minimum = graph_time(step, layers, reps)
         if verbose:
