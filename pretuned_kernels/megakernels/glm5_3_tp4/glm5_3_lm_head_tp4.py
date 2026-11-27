@@ -260,8 +260,9 @@ def make_workspaces(
 ) -> LmHeadWorkspaces:
     """The group's buffers (its vocab shard: the vocabulary over its ranks) on
     ``device`` (default: the current CUDA device)."""
-    # The G root reads whole 64-row blocks (unmasked TMA): 605 of them a rank.
-    assert VOCAB % (world * G_BLOCK) == 0, world
+    # The G root reads 64-row blocks by TMA: 605 whole ones a TP4 rank; a TP8
+    # shard (19360 rows) ends in a half block, whose missing rows TMA zero-fills.
+    assert VOCAB % world == 0, world
     rows = VOCAB // world
     blocks = math.ceil(rows / M_BLOCK)
     device = device or torch.device("cuda", torch.cuda.current_device())

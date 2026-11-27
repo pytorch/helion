@@ -157,8 +157,8 @@ def glm5_3_attn_out_tp4(
     # o_proj in three K chunks of 5, 5 and 6 heads: 3 x 48 tasks fit one per
     # worker (4 x 48 left 40 of them a second task, after the attention).
     op_chunks = 3
-    op_k1 = 5 * v_head
-    op_k2 = 10 * v_head
+    op_k1 = heads // 3 * v_head
+    op_k2 = 2 * (heads // 3) * v_head
     attn_v_rows = attn_v.view(rows, q_width)
     op_w0 = o_proj[:, :op_k1]
     op_w1 = o_proj[:, op_k1:op_k2]
