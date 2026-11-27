@@ -47,6 +47,8 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 import torch
 import torch.distributed as dist
@@ -54,12 +56,10 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-# The weight streams ride the TMA ring with their activation operands
-# (``_ring_config.ring_config_fields(bound, RING_LOADS)``); every other memory
-# op is a pointer access. Memory-op slots in source order, for the 4 ranks: the
-# q_a and kv_a roots (0-5); the publish's 6 * 4 chunk loads and its store; the q
-# norm's 4 loads, then 4 (load, norm weight, store) triples; q_b (weight,
-# activation, store), its absorb's 4 partials, W_UK; 33 more after it.
+# The weight streams ride the TMA ring with their activation operands; every
+# other memory op is a pointer access. ``mk_config`` derives the indexing and
+# warp specialization from the binding (``ring_config_fields``), so one source
+# serves every world size (the q_a gather reads a shard per rank) and window.
 RING_LOADS = (
     "qa_w",
     "x_qa_chunked",
@@ -69,10 +69,6 @@ RING_LOADS = (
     "q_lora_chunked",
     "w_uk",
 )
-_WORLD = 4
-_QB = 7 + 10 * _WORLD
-_RING_INDEXING = (0, 1, 3, 4, _QB, _QB + 1, _QB + 7)
-_MEMORY_OPS = _QB + 41
 
 CONFIG = {
     "block_sizes": [16, 64, 16, 64, 16, 64, 16, 64],
@@ -81,19 +77,17 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    "indexing": [
-        "tensor_descriptor" if op in _RING_INDEXING else "pointer"
-        for op in range(_MEMORY_OPS)
-    ],
-    "range_warp_specializes": [True, None] * 2
-    + [None] * 2
-    + [True, None] * 2
-    + [None] * 2,
     "cross_loop_inband_protocol": ["lamport"],
     # q_b's 8 weight tiles (all its K steps) stream into tensor memory ahead of its
     # tasks' waits (the absorb's W_UK loop takes none: its dot issues from the body).
     "cross_loop_tmem_prefetch": [8, 0],
 }
+
+
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the ring's indexing and warp specialization (the roots
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
 def rope_interleaved(x, cos, sin, sin_first=False):
@@ -111,7 +105,6 @@ def rope_interleaved(x, cos, sin, sin_first=False):
     static_shapes=False,
     backend="gluon",
     triton_do_not_specialize=False,
-    config=helion.Config(**CONFIG),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glm5_3_attn_front_tp4(
@@ -311,6 +304,12 @@ def glm5_3_attn_front_tp4(
     return q_lora, q8
 
 
+def compile_kernel(args: tuple):
+    """``glm5_3_attn_front_tp4`` compiled for ``args`` with ``mk_config`` (once
+    per binding)."""
+    return compiled(glm5_3_attn_front_tp4, mk_config, args)
+
+
 # The served windows: the target's verify window (EAGLE 5/1/6; the MTP draft
 # extend's is 6 too) and the MTP draft's decode step.
 TOKENS = (6, 1)
@@ -320,7 +319,7 @@ def _inputs(shape, layer: int, rank: int, tokens: int, device, context: int = 10
     """Layer ``layer``'s (replicated) weights with this rank's q_a rows, an input
     window and an MLA cache."""
     w = _setup.front_weights(shape, seed=1000 * layer, device=device)
-    q_local = shape.q_lora // _WORLD
+    q_local = shape.q_lora // dist.get_world_size()
     w["q_a_local"] = w["qkv_a"][rank * q_local : (rank + 1) * q_local].contiguous()
     w["kv_a"] = w["qkv_a"][shape.q_lora :].contiguous()
     g = torch.Generator(device=device)
@@ -366,13 +365,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             shape, 0, rank, tokens, device
         )
         partials = symmetric_partials(
-            tokens, shape.q_lora // _WORLD, group.group_name, device
+            tokens, shape.q_lora // group.size(), group.group_name, device
         )
-        q_lora, q8 = glm5_3_attn_front_tp4(
-            *_args(
-                w, x, cs, positions, kv_cache, cache_loc, partials[0], group.group_name
-            )
+        args = _args(
+            w, x, cs, positions, kv_cache, cache_loc, partials[0], group.group_name
         )
+        q_lora, q8 = compile_kernel(args)(*args)
         torch.cuda.synchronize()
         ref_lora, ref_q8, ref_kv8 = _setup.front_reference(x, w, positions, cs, shape)
         rows = []
@@ -385,11 +383,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             ref_kv8.float(),
             2e-2,
         )
-        again = glm5_3_attn_front_tp4(
-            *_args(
-                w, x, cs, positions, kv_cache, cache_loc, partials[1], group.group_name
-            )
+        args = _args(
+            w, x, cs, positions, kv_cache, cache_loc, partials[1], group.group_name
         )
+        again = compile_kernel(args)(*args)
         deterministic = torch.equal(again[1].view(torch.uint8), q8.view(torch.uint8))
         rows.append(
             f"  {'determinism':<22} {'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
@@ -412,7 +409,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     megabytes = (
         2
         * (
-            (shape.q_lora // _WORLD + shape.kv_lora + shape.rope) * shape.hidden
+            (shape.q_lora // group.size() + shape.kv_lora + shape.rope) * shape.hidden
             + shape.heads * (shape.nope + shape.rope) * shape.q_lora
             + shape.heads * shape.kv_lora * shape.nope
         )
@@ -421,7 +418,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
     results = {}
     for tokens in TOKENS:
         partials = symmetric_partials(
-            tokens, shape.q_lora // _WORLD, group.group_name, device
+            tokens, shape.q_lora // group.size(), group.group_name, device
         )
         args = [
             _args(
@@ -434,7 +431,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         def step(args=args) -> None:
             for a in args:
-                glm5_3_attn_front_tp4(*a)
+                compile_kernel(a)(*a)
 
         median, minimum = graph_time(step, layers, reps)
         if verbose:
