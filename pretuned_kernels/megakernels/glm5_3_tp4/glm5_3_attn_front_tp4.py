@@ -10,9 +10,11 @@ Per rank: 16 heads. The roots:
   computes a quarter of the q_a rows (BF16 [512, 6144]) as FP32 partials of 24
   K chunks and publishes their chunk-order sum, rounded to BF16 (the GEMM
   output), in symmetric memory; the kv_a | k_pe rows (BF16 [576, 6144]) stay
-  replicated, FP32 partials of 6 K chunks in 64-row tasks.
-- q norm: per token, every rank's q_a in rank order, the q_a RMSNorm (BF16):
-  ``q_lora``, the indexer's input.
+  replicated, FP32 partials of 6 K chunks in 64-row tasks. Given every q_a row
+  and a 1-rank group (TP8, where the exchange spans two trays), nothing is
+  published.
+- q norm: per token, every rank's q_a in rank order (or the rank's own
+  partials, summed), the q_a RMSNorm (BF16): ``q_lora``, the indexer's input.
 - q_b: BF16 [16 * 256, 2048] as FP32 partials of 4 K chunks.
 - absorb: per (head, 128 latent rows), W_UK over the head's 192 nope dims of
   q (the q_b partials summed, BF16), BF16, then E4M3.
@@ -86,8 +88,13 @@ CONFIG = {
 
 def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization (the roots
-    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
-    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``; a 1-rank
+    group (every q_a row on the rank) has no in-band transport to choose a
+    protocol for."""
+    config = dict(CONFIG)
+    if dist.distributed_c10d._resolve_process_group(bound.fake_args[-1]).size() == 1:
+        config["cross_loop_inband_protocol"] = []
+    return helion.Config(**config, **ring_config_fields(bound, RING_LOADS))
 
 
 def rope_interleaved(x, cos, sin, sin_first=False):
@@ -109,7 +116,7 @@ def rope_interleaved(x, cos, sin, sin_first=False):
 )
 def glm5_3_attn_front_tp4(
     hidden_states,  # [T, 6144] bf16: the layer's input RMSNorm output
-    q_a_local,  # [2048 / world, 6144] bf16: this rank's q_a rows
+    q_a_local,  # [2048 / world or 2048, 6144] bf16: this rank's q_a rows
     kv_a,  # [576, 6144] bf16: kv_a (512) | k_pe (64), replicated
     q_a_norm,  # [2048] bf16
     kv_a_norm,  # [512] bf16
@@ -119,7 +126,7 @@ def glm5_3_attn_front_tp4(
     positions,  # [T] int64
     cache_loc,  # [T] int64: the window's MLA cache slots
     kv_cache,  # [slots, 576] e4m3: one layer's raw MLA cache
-    symmetric_q_a,  # [T, 2048 / world] bf16 symmetric memory: this rank's q_a
+    symmetric_q_a,  # [T, q_a rows] bf16 (symmetric memory when split): this rank's q_a
     group_name: hl.ProcessGroupName,
 ):
     hl.specialize(hidden_states.size())
@@ -166,6 +173,10 @@ def glm5_3_attn_front_tp4(
     kv_w = kv_a.view(kv_n, a_chunks, a_chunk_k)
     qa_parts = torch.empty((qa_chunks, rows, q_local), dtype=torch.float32, device=dev)
     remote_q_a = torch.ops.symm_mem.get_remote_tensors(symmetric_q_a, group_name)
+    # With every q_a row on this rank (a 1-rank group: TP8, where the
+    # cross-tray exchange costs more than the replicated rows' stream), the q
+    # norm sums the partials itself and nothing is published.
+    replicated = len(remote_q_a) == 1
     kv_parts = torch.empty((a_chunks, rows, kv_n), dtype=torch.float32, device=dev)
     q_lora = torch.empty((rows, q_lora_n), dtype=torch.bfloat16, device=dev)
     b_chunks = 4
@@ -209,27 +220,38 @@ def glm5_3_attn_front_tp4(
     # Publish per (token, 128 columns): this rank's q_a, the chunk-order sum
     # rounded to BF16 (the GEMM output), into its symmetric buffer.
     for qs_t, qs_n in hl.tile([rows, q_local], block_size=[1, 128]):
-        qs_x = qa_parts[0, qs_t.begin, qs_n]
-        for qs_a in hl.static_range(1, qa_chunks):
-            qs_x = qs_x + qa_parts[qs_a, qs_t.begin, qs_n]
-        symmetric_q_a[qs_t.begin, qs_n] = qs_x.to(torch.bfloat16)
+        if not replicated:
+            qs_x = qa_parts[0, qs_t.begin, qs_n]
+            for qs_a in hl.static_range(1, qa_chunks):
+                qs_x = qs_x + qa_parts[qs_a, qs_t.begin, qs_n]
+            symmetric_q_a[qs_t.begin, qs_n] = qs_x.to(torch.bfloat16)
 
     # q norm per token: every rank's q_a (in rank order), the q_a RMSNorm
     # (BF16): q_lora, the indexer's input.
     for ql_t in hl.tile(rows, block_size=1):
         ql_token = ql_t.begin
-        ql_sumsq = hl.zeros([1], dtype=torch.float32)
-        for ql_remote in remote_q_a:
-            ql_x = ql_remote[ql_token, :].to(torch.float32)
-            ql_sumsq = ql_sumsq + torch.sum(ql_x * ql_x)
-        ql_inv = torch.rsqrt(ql_sumsq / q_lora_n + eps)
-        for ql_r, ql_remote in enumerate(remote_q_a):
-            ql_cols = ql_r * q_local + hl.arange(q_local)
-            q_lora[ql_token, ql_cols] = (
-                ql_remote[ql_token, :].to(torch.float32)
-                * ql_inv
-                * q_a_norm[ql_cols].to(torch.float32)
-            ).to(torch.bfloat16)
+        if replicated:
+            ql_q = qa_parts[0, ql_token, :]
+            for ql_a in hl.static_range(1, qa_chunks):
+                ql_q = ql_q + qa_parts[ql_a, ql_token, :]
+            ql_q = ql_q.to(torch.bfloat16).to(torch.float32)
+            ql_inv = torch.rsqrt(torch.sum(ql_q * ql_q) / q_lora_n + eps)
+            q_lora[ql_token, :] = (ql_q * ql_inv * q_a_norm[:].to(torch.float32)).to(
+                torch.bfloat16
+            )
+        else:
+            ql_sumsq = hl.zeros([1], dtype=torch.float32)
+            for ql_remote in remote_q_a:
+                ql_x = ql_remote[ql_token, :].to(torch.float32)
+                ql_sumsq = ql_sumsq + torch.sum(ql_x * ql_x)
+            ql_inv = torch.rsqrt(ql_sumsq / q_lora_n + eps)
+            for ql_r, ql_remote in enumerate(remote_q_a):
+                ql_cols = ql_r * q_local + hl.arange(q_local)
+                q_lora[ql_token, ql_cols] = (
+                    ql_remote[ql_token, :].to(torch.float32)
+                    * ql_inv
+                    * q_a_norm[ql_cols].to(torch.float32)
+                ).to(torch.bfloat16)
 
     # q_b: FP32 partials of 4 K chunks of q_lora. K chunks first: a head's tasks
     # are consecutive, so its absorb starts early.
