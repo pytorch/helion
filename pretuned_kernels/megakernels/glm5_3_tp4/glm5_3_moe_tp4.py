@@ -230,7 +230,8 @@ def glm5_3_moe_tp4(
     shared_intermediate = shared_twice // 2
     # Eight picks; the 8-word expert bitmaps.
     assert experts == 256 and top_k == 8
-    assert intermediate == 512 and packed_intermediate == 256
+    # W2 takes a rank's whole intermediate as one K step (TP4 512, TP8 256).
+    assert intermediate in (256, 512)
     # Token rows padded to a power of two: the routing table's rows.
     assert rows <= 8
     padded_rows = 8
@@ -243,6 +244,7 @@ def glm5_3_moe_tp4(
     w2_parts = 6
     w2_part_tiles = w2_tiles // w2_parts
     w2_rows = w2.view(experts, w2_tiles, 128, packed_intermediate)
+    w2_scale_groups = intermediate // 64  # of four E4M3 scales (16 FP4 values each)
 
     # 16 K chunks: the router's 64-task stream ends first (it heads the routing
     # chain), the routing sums 16 partials.
@@ -511,7 +513,9 @@ def glm5_3_moe_tp4(
                 for _q_k in hl.tile(1, block_size=1):
                     q_acc = hl.dot_scaled(
                         w2_rows[q_expert, q_row_tile, :, :],
-                        scale_tile(w2_scale[q_expert, q_row_tile, :, :]),
+                        scale_tile(
+                            w2_scale[q_expert, q_row_tile, :, :], w2_scale_groups
+                        ),
                         "e2m1",
                         activation_q[q_j.begin, q_t, :].T,
                         activation_scale[q_j.begin, q_t, :],

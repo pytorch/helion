@@ -178,7 +178,7 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
         w["w13"],
         w["w13s"].view(E, (2 * N // 128) * (H // 512), 16, 256),
         w["w2"],
-        w["w2s"].view(E, H // 128, (N // 512) * 16, 256),
+        w["w2s"].view(E, H // 128, N // 32, 256),
         w["alpha1"],
         w["alpha2"],
         w["input_global"],

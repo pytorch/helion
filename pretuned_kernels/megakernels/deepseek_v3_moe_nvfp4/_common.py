@@ -98,9 +98,11 @@ def swizzle_scales(scale: torch.Tensor) -> torch.Tensor:
     )
 
 
-def scale_tile(chunk: torch.Tensor) -> torch.Tensor:
-    """[16, 256] swizzled scale bytes of a 128-row tile and K step -> [128, 32]."""
-    return chunk.reshape(8, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, 32)
+def scale_tile(chunk: torch.Tensor, groups: int = 8) -> torch.Tensor:
+    """[2 groups, 256] swizzled scale bytes of a 128-row tile and K step (groups
+    of four scale columns, 128x4-interleaved) -> [128, 4 groups]: a K step of
+    512 FP4 values has 8 ([16, 256] -> [128, 32])."""
+    return chunk.reshape(groups, 32, 4, 4).permute(2, 1, 0, 3).reshape(128, 4 * groups)
 
 
 def popcount(v: torch.Tensor) -> torch.Tensor:
