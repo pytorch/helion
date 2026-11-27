@@ -47,6 +47,8 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import HIDDEN
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import VOCAB
@@ -56,17 +58,14 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
-_WORLD = 4
 # The served windows: the MTP draft's decode step and its extend.
 TOKENS = (1, 6)
 
-# The eh weight stream rides the TMA ring with its activation operand
-# (``_ring_config.ring_config_fields(bound, RING_LOADS)``); every other memory
-# op is a pointer access. Every ring slot precedes the gather's 4 memory ops per
-# rank.
+# The eh weight stream rides the TMA ring with its activation operand; every
+# other memory op is a pointer access. ``mk_config`` derives the indexing and
+# warp specialization from the binding (``ring_config_fields``), so one source
+# serves every world size (the gather reads a shard per rank) and window.
 RING_LOADS = ("eh_w", "eh_in_chunked")
-_RING_INDEXING = (14, 15)
-_MEMORY_OPS = 37 + 4 * _WORLD
 
 CONFIG = {
     "block_sizes": [16, 64],
@@ -75,12 +74,13 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    "indexing": [
-        "tensor_descriptor" if op in _RING_INDEXING else "pointer"
-        for op in range(_MEMORY_OPS)
-    ],
-    "range_warp_specializes": [None, None, None, None, True, None, None, None, None],
 }
+
+
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the ring's indexing and warp specialization (the roots
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
 def glm5_3_draft_eh(
@@ -218,13 +218,18 @@ glm5_3_draft_eh_tp4 = helion.kernel(
     static_shapes=False,
     backend="gluon",
     triton_do_not_specialize=False,
-    config=helion.Config(**CONFIG),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 
 
+def compile_kernel(args: tuple):
+    """``glm5_3_draft_eh_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    return compiled(glm5_3_draft_eh_tp4, mk_config, args)
+
+
 def _args(ids, prev, w, rank, sym, group_name):
-    n_local = HIDDEN // _WORLD
+    n_local = HIDDEN // dist.get_world_size()
     return (
         ids,
         w["embed"],
@@ -250,17 +255,15 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         sym = symmetric_partials(tokens, HIDDEN // world, group.group_name, device)
         for seed in (1, 2):
             ids, prev = _setup.eh_inputs(tokens, device, seed)
-            out, res = glm5_3_draft_eh_tp4(
-                *_args(ids, prev, w, rank, sym[0], group.group_name)
-            )
+            args = _args(ids, prev, w, rank, sym[0], group.group_name)
+            out, res = compile_kernel(args)(*args)
             torch.cuda.synchronize()
             ref_out, ref_res = _setup.eh_reference(ids, prev, w)
             rows = []
             ok &= report(rows, "residual (eh out)", res, ref_res, 1e-2)
             ok &= report(rows, "normed output", out, ref_out, 1e-2)
-            again = glm5_3_draft_eh_tp4(
-                *_args(ids, prev, w, rank, sym[1], group.group_name)
-            )
+            args = _args(ids, prev, w, rank, sym[1], group.group_name)
+            again = compile_kernel(args)(*args)
             same = torch.equal(again[0], out) and torch.equal(again[1], res)
             peers = [torch.empty_like(res) for _ in range(world)]
             dist.all_gather(peers, res, group=group)
@@ -319,7 +322,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         def step(args=args) -> None:
             for a in args:
-                glm5_3_draft_eh_tp4(*a)
+                compile_kernel(a)(*a)
 
         median, minimum = graph_time(step, layers, reps)
         stocks = [_stock_step(ids, prev, w, group) for w in weights]

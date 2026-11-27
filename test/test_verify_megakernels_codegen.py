@@ -8,10 +8,9 @@ head), and every Inkling-2-Small kernel build its vLLM driver makes (over a
 synthetic model). The GPT-OSS decode and verify layers' pinned ring configs are
 checked against ``ring_config_fields`` of the bound kernels, the Qwen3.5 TP4
 kernels' pinned pointer slots and enabled DSMEM transports against theirs, the
-GLM-5.3 TP4 verify and MTP draft kernels' pinned configs at every served window,
-the GLM-5.3 Flash TP4 kernels' ring tensors (their configs derived at bind time),
-and the verify layers' tile dependencies against the enumeration oracle. Their
-checks run on GPUs in ``test_pretuned_kernels``."""
+GLM-5.3 kernels (at TP4 and TP8) and GLM-5.3 Flash TP4 kernels' configs derived at
+bind time, and the verify layers' tile dependencies against the enumeration oracle.
+Their checks run on GPUs in ``test_pretuned_kernels``."""
 
 from __future__ import annotations
 
@@ -639,29 +638,32 @@ def test_qwen3_5_gdn_search_configs_stay_valid() -> None:
         assert len(generation.random_population(20)) == 20
 
 
-# The GLM-5.3 TP4 kernels (``glm5_3_tp4/``) bound at their served windows: the
-# target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one row:
-# the attention, eh and LM head kernels) and its extend (6 rows). The MoE pins
-# its pointer accesses by indexing slot (``_POINTER_OPS``) and its DSMEM
-# transports (tensor and root) like the Qwen3.5 MoE; the others pin their ring
-# indexing and warp specialization (``ring_config_fields`` of ``RING_LOADS``).
-# One table serves both windows: a window that binds fewer memory ops (the
-# attention output's longer splits past 4 rows) leaves the table's trailing
-# entries, pointer accesses, unread.
+# The GLM-5.3 kernels (``glm5_3_tp4/``) bound at their served windows at TP4 and
+# TP8: the target's verify window (EAGLE 5/1/6), the MTP draft's decode step (one
+# row: the attention, eh and LM head kernels) and its extend (6 rows). Each
+# derives its config at bind (``mk_config``): the ring kernels' descriptor loads
+# must be ``RING_LOADS``, the MoE's pointer accesses must all still bind
+# (``POINTER_ACCESSES``) and its DSMEM transports move the norm's tensors.
 _GLM5_3_HIDDEN = 6144
 _GLM5_3_KERNELS = {
-    "glm5_3_moe_tp4": ((6,), [("norm_partial", 10), ("norm_input", 10)]),
-    "glm5_3_attn_front_tp4": ((6, 1), []),
-    "glm5_3_attn_out_tp4": ((6, 1), []),
-    "glm5_3_indexer_tp4": ((6,), []),
-    "glm5_3_draft_eh_tp4": ((1, 6), []),
-    "glm5_3_lm_head_tp4": ((1,), []),
+    "glm5_3_moe_tp4": (6,),
+    "glm5_3_attn_front_tp4": (6, 1),
+    "glm5_3_attn_out_tp4": (6, 1),
+    "glm5_3_indexer_tp4": (6,),
+    "glm5_3_draft_eh_tp4": (1, 6),
+    "glm5_3_lm_head_tp4": (1,),
 }
 
 
-def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
-    """Kernel ``name``'s arguments for a ``tokens``-row window, uninitialized:
-    binding needs only shapes, strides and dtypes."""
+def _glm5_3_args(
+    name: str, group_name: str, tokens: int, world: int
+) -> tuple[object, ...]:
+    """Kernel ``name``'s arguments for a ``tokens``-row window on one of ``world``
+    ranks (its shards: 64 / world heads, 2048 / world of q_a and the MoE's
+    intermediates, hidden / world eh columns, vocab / world LM head rows),
+    uninitialized: binding needs only shapes, strides and dtypes."""
+    import dataclasses
+
     from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
     from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
@@ -676,8 +678,13 @@ def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
         return symmetric_partials(tokens, cols, group_name, _CPU)[0]
 
     a, i = _setup.ATTN_SHAPE, _setup.INDEXER_SHAPE
+    heads = 64 // world
     if name == "glm5_3_moe_tp4":
-        m = _setup.MOE_SHAPE
+        m = dataclasses.replace(
+            _setup.MOE_SHAPE,
+            intermediate=2048 // world,
+            shared_intermediate=2048 // world,
+        )
         E, N, SHI = m.num_experts, m.intermediate, m.shared_intermediate
         weights = {
             "router": empty(E, H, dtype=bf16),
@@ -695,7 +702,7 @@ def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
         }
         return (
             empty(tokens, H, dtype=bf16),
-            *_setup.moe_weight_args(weights),
+            *_setup.moe_weight_args(weights, m),
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
             partial(H),
@@ -704,26 +711,26 @@ def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
     if name == "glm5_3_attn_front_tp4":
         return (
             empty(tokens, H, dtype=bf16),
-            empty(a.q_lora // 4, H, dtype=bf16),
+            empty(a.q_lora // world, H, dtype=bf16),
             empty(a.kv_lora + a.rope, H, dtype=bf16),
             empty(a.q_lora, dtype=bf16),
             empty(a.kv_lora, dtype=bf16),
-            empty(a.heads * (a.nope + a.rope), a.q_lora, dtype=bf16),
-            empty(a.heads, a.kv_lora, a.nope, dtype=bf16),
+            empty(heads * (a.nope + a.rope), a.q_lora, dtype=bf16),
+            empty(heads, a.kv_lora, a.nope, dtype=bf16),
             empty(32768, a.rope),
             empty(tokens, dtype=torch.int64),
             empty(tokens, dtype=torch.int64),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
-            partial(a.q_lora // 4),
+            partial(a.q_lora // world),
             group_name,
         )
     if name == "glm5_3_attn_out_tp4":
         return (
-            empty(tokens, a.heads, a.kv_lora + a.rope, dtype=e4m3),
+            empty(tokens, heads, a.kv_lora + a.rope, dtype=e4m3),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
             empty(tokens, a.top_k, dtype=torch.int32),
-            empty(a.heads, a.v_head, a.kv_lora, dtype=bf16),
-            empty(H, a.heads * a.v_head, dtype=bf16),
+            empty(heads, a.v_head, a.kv_lora, dtype=bf16),
+            empty(H, heads * a.v_head, dtype=bf16),
             SCALE_LOG2,
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
@@ -753,17 +760,17 @@ def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
             empty(H, dtype=bf16),
-            empty(H // 4, 2 * H, dtype=bf16),
+            empty(H // world, 2 * H, dtype=bf16),
             empty(H, dtype=bf16),
-            partial(H // 4),
+            partial(H // world),
             group_name,
         )
-    ws = lm_head.make_workspaces(tokens, group_name, 4, device=_CPU)
+    ws = lm_head.make_workspaces(tokens, group_name, world, device=_CPU)
     return (
         empty(tokens, H, dtype=bf16),
-        empty(_setup.VOCAB // 4, H, dtype=bf16),
+        empty(_setup.VOCAB // world, H, dtype=bf16),
         ws.shard,
-        empty(tokens, 4, _setup.VOCAB // 4),
+        empty(tokens, world, _setup.VOCAB // world),
         ws.block_max,
         ws.block_arg,
         ws.rank_max,
@@ -772,46 +779,45 @@ def _glm5_3_args(name: str, group_name: str, tokens: int) -> tuple[object, ...]:
         ws.greedy_ids,
         group_name,
         0,
-        4,
+        world,
     )
 
 
 @_needs_gluon
+@pytest.mark.parametrize("world", [4, 8])
 @pytest.mark.parametrize(
     ("name", "tokens"),
-    [
-        (name, tokens)
-        for name, (windows, _) in _GLM5_3_KERNELS.items()
-        for tokens in windows
-    ],
+    [(name, tokens) for name, windows in _GLM5_3_KERNELS.items() for tokens in windows],
 )
-def test_glm5_3_pinned_config(name: str, tokens: int) -> None:
-    from pretuned_kernels.megakernels._ring_config import ring_config_fields
-
+def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
     module = importlib.import_module(f"pretuned_kernels.megakernels.glm5_3_tp4.{name}")
     kernel = getattr(module, name)
-    config = kernel.configs[0].config
-    with _modelled_ranks(4) as group:
-        bound = kernel.bind(_glm5_3_args(name, group.group_name, tokens))
-    if hasattr(module, "_POINTER_OPS"):
-        facts = {
-            f.indexing_index: f"{f.kind} {f.tensor_name}"
-            for f in bound.config_spec.memory_op_facts
-        }
-        assert {
-            slot: facts[slot] for slot in module._POINTER_OPS
-        } == module._POINTER_OPS
-        assert len(facts) == module._MEMORY_OPS
+    with _modelled_ranks(world) as group:
+        bound = kernel.bind(_glm5_3_args(name, group.group_name, tokens, world))
+        config = module.mk_config(bound)
+    facts = bound.config_spec.memory_op_facts
+    if hasattr(module, "POINTER_ACCESSES"):
+        bound_names = {f"{f.kind} {f.tensor_name}" for f in facts}
+        assert bound_names >= module.POINTER_ACCESSES, (
+            module.POINTER_ACCESSES - bound_names
+        )
+        graph = bound.host_function.device_ir.tile_dependency_graph
+        dsmem = [
+            load.tensor_name
+            for (_, load), on in zip(
+                graph.dsmem_candidates, config["cross_loop_dsmem"], strict=True
+            )
+            if on
+        ]
+        assert dsmem == ["norm_partial", "norm_input"]
     else:
-        for key, derived in ring_config_fields(bound, module.RING_LOADS).items():
-            pinned = config[key]
-            trailing = len(pinned) - len(derived) if key == "indexing" else 0
-            assert pinned == derived + ["pointer"] * trailing, key
-    graph = bound.host_function.device_ir.tile_dependency_graph
-    candidates = [(load.tensor_name, load.root) for _, load in graph.dsmem_candidates]
-    flags = config.get("cross_loop_dsmem", [False] * len(candidates))
-    dsmem = _GLM5_3_KERNELS[name][1]
-    assert [n for n, on in zip(candidates, flags, strict=True) if on] == dsmem
+        ring = {
+            f.tensor_name
+            for f in facts
+            if f.kind == "load"
+            and config["indexing"][f.indexing_index] == "tensor_descriptor"
+        }
+        assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
 
 
 # The GLM-5.3 Flash TP4 kernels (``glm5_3_flash_tp4/``) bound at their served
