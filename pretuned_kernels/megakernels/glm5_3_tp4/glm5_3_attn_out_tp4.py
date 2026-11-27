@@ -131,7 +131,8 @@ def glm5_3_attn_out_tp4(
     v_head, kv_lora = w_uv.shape[1:]
     hidden, q_width = o_proj.shape
     rope_dim = qk_dim - kv_lora
-    assert rows <= 8 and heads == 16 and qk_dim == 576 and kv_lora == 512
+    # Heads a rank: 16 at TP4, 8 at TP8 (the QK / PV MMAs' N).
+    assert rows <= 8 and heads in (8, 16) and qk_dim == 576 and kv_lora == 512
     assert q_width == heads * v_head
     dev = residual.device
     # Literals: a module-level int reaches the kernel as a runtime scalar.
