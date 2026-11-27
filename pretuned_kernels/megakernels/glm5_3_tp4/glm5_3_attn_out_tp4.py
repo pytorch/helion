@@ -12,10 +12,10 @@ Per rank: 16 heads. The roots:
   the softmax (log2 domain), P (E4M3, times 256; 448 for 128 picks) V over the
   512 latent dims; BF16 partials and the log2-sum-exp2 per head (FP32): stock's
   trtllm-gen sparse MLA stores its multi-CTA KV-split partials so too.
-- merge: per (token, 32 latent columns), the splits combined in split order,
-  rounded to BF16 (the trtllm kernel's output).
-- value up-projection: per (head, 128 value rows), W_UV over the 512 latent
-  dims, BF16 (SGLang's bmm).
+- value up-projection with the splits' merge: per (head, 128 value rows), W_UV
+  over the 512 latent dims of every split's partial of every token (the MMA's
+  columns), then the splits combined in split order by their log2-sum-exp2
+  weights, BF16 (SGLang's bmm output; the merged latent is not rounded first).
 - o_proj: BF16 [6144, 4096] in three K chunks (5, 5 and 6 heads), a root each:
   the first two store FP32 partials, the last chunk's task adds them to its own
   in chunk order and publishes the BF16 sum (SGLang's BF16 o_proj output) into
@@ -66,18 +66,21 @@ import helion.language as hl
 # pointer access. ``mk_config`` derives the indexing and warp specialization
 # from the binding (``ring_config_fields``), so one source serves every world
 # size (the all-reduce loads a partial per rank) and window.
-RING_LOADS = ("w_uv", "attn", "op_w0", "op_x0", "op_w1", "op_x1", "op_w2", "op_x2")
+RING_LOADS = ("w_uv", "att_rows", "op_w0", "op_x0", "op_w1", "op_x1", "op_w2", "op_x2")
 
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
 # tasks' waits: tiles a loop, by (T, heads); else 4 each.
 TAIL_TILES = {(1, 16): [8, 9, 9, 9], (6, 16): [4] * 4, (6, 8): [7] * 4}
 CONFIG = {
-    "block_sizes": [16, 64, 16, 64, 16, 64, 16, 64],
+    # W_UV's K, then per o_proj chunk its rows and K.
+    "block_sizes": [64, 16, 64, 16, 64, 16, 64],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
-    "num_stages": 6,
+    # Four ring slots: six of W_UV's [128, 64] weight and partial boxes
+    # overflow shared memory.
+    "num_stages": 4,
     "cross_loop_inband_protocol": ["lamport"],
 }
 
@@ -149,12 +152,16 @@ def glm5_3_attn_out_tp4(
     splits = top_k // split_n
     p_scale = 256.0 + 192.0 * longer
     assert splits * split_n == top_k
-    # Latent-major split outputs: a split task stores its [512, 16] O^T as is.
+    # Head-major split outputs (latent contiguous): W_UV reads a head's rows of
+    # every (split, token) as its MMA's columns, the tokens padded to a power of
+    # two (splits x padded rows = 64 or 128 columns; the padding rows, which no
+    # split writes, are masked off).
+    padded_rows = 1 << (rows - 1).bit_length()
     att_ws = torch.empty(
-        (splits, rows, kv_lora, heads), dtype=torch.bfloat16, device=dev
+        (splits, padded_rows, heads, kv_lora), dtype=torch.bfloat16, device=dev
     )
-    lse_ws = torch.empty((splits, rows, heads), dtype=torch.float32, device=dev)
-    attn = torch.empty((rows, heads, kv_lora), dtype=torch.bfloat16, device=dev)
+    att_rows = att_ws.view(splits * padded_rows, heads, kv_lora)
+    lse_ws = torch.empty((splits, padded_rows, heads), dtype=torch.float32, device=dev)
     attn_v = torch.empty((rows, heads, v_head), dtype=torch.bfloat16, device=dev)
     # o_proj in three K chunks of 5, 5 and 6 heads: 3 x 48 tasks fit one per
     # worker (4 x 48 left 40 of them a second task, after the attention).
@@ -214,37 +221,43 @@ def glm5_3_attn_out_tp4(
         )
         seen = sp_sum > 0.0
         safe_sum = torch.where(seen, sp_sum, 1.0)
-        att_ws[sp_s.begin, sp_token, :, :] = (acc / (p_scale * safe_sum[None, :])).to(
+        att_ws[sp_s.begin, sp_token, :, :] = (acc / (p_scale * safe_sum[None, :])).T.to(
             torch.bfloat16
         )
         lse_ws[sp_s.begin, sp_token, :] = torch.where(
             seen, safe_max + torch.log2(safe_sum), float("-inf")
         )
 
-    # Merge per (token, 32 latent columns): the splits in split order.
-    for mg_t, mg_c in hl.tile([rows, kv_lora], block_size=[1, 32]):
-        mg_token = mg_t.begin
-        mg_lse = lse_ws[:, mg_token, :]
-        mg_best = torch.amax(mg_lse, dim=0)
-        mg_best = torch.where(mg_best == float("-inf"), 0.0, mg_best)
-        mg_w = torch.exp2(mg_lse - mg_best[None, :])
-        mg_vals = att_ws[:, mg_token, mg_c, :].to(torch.float32)
-        mg_out = torch.sum(mg_w[:, None, :] * mg_vals, dim=0)
-        mg_den = torch.sum(mg_w, dim=0)
-        attn[mg_token, :, mg_c] = (
-            mg_out / torch.where(mg_den > 0, mg_den, 1.0)[None, :]
-        ).T.to(torch.bfloat16)
-
-    # Value up-projection per (head, 128 value rows).
-    for uv_h, uv_n, uv_t in hl.tile([heads, v_head, rows], block_size=[1, 128, None]):
-        uv_acc = hl.zeros([uv_n, uv_t], dtype=torch.float32)
+    # Value up-projection per (head, 128 value rows) over every split's partial
+    # of every token, then the splits merged in split order (their weights from
+    # the log2-sum-exp2s).
+    for uv_h, uv_n in hl.tile([heads, v_head], block_size=[1, 128]):
+        uv_acc = hl.zeros([uv_n, splits * padded_rows], dtype=torch.float32)
         for uv_k in hl.tile(kv_lora):
             uv_acc = hl.dot(
                 w_uv[uv_h.begin, uv_n, uv_k],
-                attn[uv_t, uv_h.begin, uv_k].T,
+                att_rows[:, uv_h.begin, uv_k].T,
                 acc=uv_acc,
             )
-        attn_v[uv_t, uv_h.begin, uv_n] = uv_acc.T.to(torch.bfloat16)
+        uv_live = hl.arange(padded_rows) < rows
+        uv_lse = torch.where(uv_live[None, :], lse_ws[:, :, uv_h.begin], float("-inf"))
+        uv_best = torch.amax(uv_lse, dim=0)
+        uv_best = torch.where(uv_best == float("-inf"), 0.0, uv_best)
+        uv_w = torch.exp2(uv_lse - uv_best[None, :])
+        uv_den = torch.sum(uv_w, dim=0)
+        uv_parts = uv_acc.reshape(uv_acc.size(0), splits, padded_rows)
+        uv_parts = torch.where(uv_live[None, None, :], uv_parts, 0.0)
+        uv_out = torch.sum(uv_parts * uv_w[None, :, :], dim=1)
+        uv_out = uv_out / torch.where(uv_den > 0, uv_den, 1.0)[None, :]
+        hl.store(
+            attn_v_rows,
+            [
+                hl.arange(padded_rows)[:, None],
+                (uv_h.begin * v_head + uv_n.index)[None, :],
+            ],
+            uv_out.T.to(torch.bfloat16),
+            extra_mask=uv_live[:, None],
+        )
 
     # o_proj: the three K chunks, a root each.
     for o0_n, o0_t in hl.tile([hidden, rows], block_size=[128, None]):
@@ -298,7 +311,7 @@ def glm5_3_attn_out_tp4(
         output[norm_token, norm_tile_n] = (
             norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
         ).to(torch.bfloat16)
-    return output, residual_output, attn, attn_v
+    return output, residual_output, attn_v
 
 
 def compile_kernel(args: tuple):
@@ -316,7 +329,7 @@ SCALE_LOG2 = _setup.SOFTMAX_SCALE * math.log2(math.e)
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Every rank against ``_setup.out_reference`` per served window, for a
     short context (every slot picked, the rest -1) and a long one (2048 random
-    picks): the sparse MLA, the value rows, the residual output (the ranks'
+    picks): the value rows (the sparse MLA merged inside), the residual output (the ranks'
     reference partials in rank order plus the residual) and the normed output
     within 2e-2 relative RMS (P in E4M3 over 128-pick splits above 4 rows:
     ~1.0e-2 at the short context), and a second launch bitwise equal."""
@@ -348,12 +361,11 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             launch = (*args, residual, norm_weight, partials[0], group.group_name)
             out = compile_kernel(launch)(*launch)
             torch.cuda.synchronize()
-            attn, v, partial = _setup.out_reference(
+            _, v, partial = _setup.out_reference(
                 c["q"], c["kv_cache"], c["topk"], w, shape
             )
             rows = []
-            ok &= report(rows, "sparse MLA", out[2], attn, 2e-2)
-            ok &= report(rows, "value rows", out[3], v, 2e-2)
+            ok &= report(rows, "value rows", out[2], v, 2e-2)
             output, residual_output = all_reduce_norm(
                 partial, residual, norm_weight, NORM_EPS
             )
