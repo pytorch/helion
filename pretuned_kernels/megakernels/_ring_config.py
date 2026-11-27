@@ -3,13 +3,16 @@ tensors it streams through tensor descriptors (the TMA ring)."""
 
 from __future__ import annotations
 
+import functools
 from itertools import pairwise
 from typing import TYPE_CHECKING
 from typing import Literal
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
 
+    import helion
     from helion.runtime.kernel import BoundKernel
 
 
@@ -75,3 +78,23 @@ def ring_config_fields(
         ],
         "range_warp_specializes": [True if c else None for c in chosen],
     }
+
+
+def compiled(
+    kernel: helion.Kernel,
+    mk_config: Callable[[BoundKernel], helion.Config],
+    args: tuple[object, ...],
+) -> Callable[..., object]:
+    """``kernel`` compiled for ``args`` with the config ``mk_config`` derives from
+    its binding: derived and compiled once per binding, which the kernel caches
+    by its specialization key. The kernels whose positional config lists follow
+    from their source this way (``ring_config_fields``) serve every world size
+    and window from one source."""
+    return _compiled(kernel.bind(args), mk_config)
+
+
+@functools.cache
+def _compiled(
+    bound: BoundKernel, mk_config: Callable[[BoundKernel], helion.Config]
+) -> Callable[..., object]:
+    return bound.compile_config(mk_config(bound))

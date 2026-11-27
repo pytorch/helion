@@ -51,6 +51,8 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
+from pretuned_kernels.megakernels._ring_config import compiled
+from pretuned_kernels.megakernels._ring_config import ring_config_fields
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_attn_front_tp4 import (
     rope_interleaved,
@@ -61,6 +63,8 @@ import torch.distributed as dist
 import helion
 import helion.language as hl
 
+# The GEMMs' operands ride the TMA ring; every other memory op is a pointer
+# access (``mk_config``).
 RING_LOADS = ("kw_w", "x_chunked", "qb_w", "q_lora_chunked")
 
 CONFIG = {
@@ -70,13 +74,13 @@ CONFIG = {
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
     "num_stages": 4,
-    # The GEMMs' operands on the TMA ring (ring_config_fields(bound,
-    # RING_LOADS)); 55 memory ops at 6 rows (three 2-row logits groups).
-    "indexing": [
-        "tensor_descriptor" if op in (0, 1, 3, 4) else "pointer" for op in range(55)
-    ],
-    "range_warp_specializes": [True, None, True, None, None, None, None, None],
 }
+
+
+def mk_config(bound) -> helion.Config:
+    """``CONFIG`` with the ring's indexing and warp specialization (the roots
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
 def page_logits(pos, keys, kscale, row_q, row_w, logits):
@@ -148,7 +152,6 @@ def _logits_page(
     static_shapes=False,
     backend="gluon",
     triton_do_not_specialize=False,
-    config=helion.Config(**CONFIG),
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
 def glm5_3_indexer_tp4(
@@ -387,6 +390,12 @@ def glm5_3_indexer_tp4(
     return logits, q8, weights, k_new, k_new_scale
 
 
+def compile_kernel(args: tuple):
+    """``glm5_3_indexer_tp4`` compiled for ``args`` with ``mk_config`` (once per
+    binding)."""
+    return compiled(glm5_3_indexer_tp4, mk_config, args)
+
+
 # The served verify window (EAGLE 5/1/6; the MTP draft extend's is 6 too).
 TOKENS = (6,)
 
@@ -445,7 +454,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 _setup.indexer_inputs(tokens, context, seed=11 + context), width
             )
             ref = _setup.indexer_reference(inp, w)
-            out = glm5_3_indexer_tp4(*_args(inp, w))
+            args = _args(inp, w)
+            out = compile_kernel(args)(*args)
             torch.cuda.synchronize()
             rows = []
             ok &= report(
@@ -474,7 +484,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             got = torch.cat([out[0][i, :n] for i, n in enumerate(valid)])
             exp = torch.cat([ref["logits"][i, :n] for i, n in enumerate(valid)])
             ok &= report(rows, "logits", got, exp, 1e-2)
-            again = glm5_3_indexer_tp4(*_args(inp, w))
+            args = _args(inp, w)
+            again = compile_kernel(args)(*args)
             same = all(
                 torch.equal(_bits(a), _bits(b))
                 for a, b in zip(
@@ -517,7 +528,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         def step(args=args) -> None:
             for a in args:
-                glm5_3_indexer_tp4(*a)
+                compile_kernel(a)(*a)
 
         median, minimum = graph_time(step, layers, reps)
         if verbose:
