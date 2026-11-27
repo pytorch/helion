@@ -2405,6 +2405,27 @@ class TestLayoutSemantic(TestCase):
             self.assertIsNot(consume([other])[0], other)
         self.assertEqual(copies, [own, other])
 
+    def test_reduction_takes_lane_rows_into_registers(self) -> None:
+        """A [128, 16] tensor-memory tile (a row per thread) summed over its rows:
+        four row lane bases trade places with the columns' registers (80
+        shuffles -> 1, for 32 moves).  Not for a whole-warp ``redux`` combine
+        (16 -> 1), over its columns (registers already), or a [16, 512] row
+        reduction in the default layout (20 -> 3 shuffles, for 128 moves)."""
+        regs = [[0, 1], [0, 2], [0, 4], [0, 8]]
+        lanes = [[1, 0], [2, 0], [4, 0], [8, 0], [16, 0]]
+        self.assertEqual(
+            gluon_layout._reduce_bases(regs, lanes, 0, False),
+            (
+                [[1, 0], [2, 0], [4, 0], [8, 0]],
+                [[0, 1], [0, 2], [0, 4], [0, 8], [16, 0]],
+            ),
+        )
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 0, True))
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 1, False))
+        regs = [[0, 32], [0, 64], [0, 128], [0, 256], [4, 0], [8, 0]]
+        lanes = [[0, 1], [0, 2], [0, 4], [0, 8], [0, 16]]
+        self.assertIsNone(gluon_layout._reduce_bases(regs, lanes, 1, False))
+
 
 class TestTlNamespace(TestCase):
     def test_every_emitted_name_resolves(self) -> None:
