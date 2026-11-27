@@ -154,7 +154,9 @@ def glm5_3_attn_front_tp4(
     heads, _, nope = w_uk.shape
     qk_head = q_b.size(0) // heads
     rope = qk_head - nope
-    assert rows <= 8 and heads == 16 and kv_lora == 512 and nope == 192 and rope == 64
+    assert (
+        rows <= 8 and heads in (8, 16) and kv_lora == 512 and nope == 192 and rope == 64
+    )
     dev = hidden_states.device
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
