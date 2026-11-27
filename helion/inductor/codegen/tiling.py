@@ -11,6 +11,7 @@ from torch._inductor.codegen.simd_kernel_features import EnableReduction
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
+from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import Identity
 from torch.utils._sympy.functions import ModularIndexing
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from torch._inductor.codegen.simd_kernel_features import NodeScheduleEntry
+    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 
 # The most dims HelionKernel tiles of each kind: tile_z, tile_y and tile_x, and
 # tile_r (HelionKernel.supports_tiling()).
@@ -367,111 +369,140 @@ def natural_tiling(
     )
 
 
-def broadcast_runs(
-    node_schedule: list[NodeScheduleEntry],
-    numel: sympy.Expr,
-    reduction_numel: sympy.Expr,
-    runs: tuple[int, int],
-) -> bool:
+def run_reads(
+    features: SIMDKernelFeatures, runs: tuple[int, int]
+) -> list[tuple[SchedulerNode, list[tuple[str | None, bool, bool]], list[str]]]:
+    """The kernel's nodes, in order, each with the buffers it stores and its
+    loads and index expressions over Q runs of W elements (reduction_runs(),
+    `runs`: the flat rdim r = W * q + w): each one's buffer (None for an index
+    expression) and whether its index reads one element along w and along q,
+    its value at the first element of three values of x, of run 0, against
+    element 1 of the run and element 0 of run 1. The sizes are constants:
+    reduction_runs() finds runs of constant sizes only, of which a node's
+    ranges are factors."""
+    numel, rnumel = int(features.numel), int(features.reduction_numel)
+    starts = [x * rnumel for x in sorted({0, numel // 2, numel - 1})]
+    nodes = []
+    for node in EnableReduction.filter(features.node_schedule):
+        body = node._body
+        variables = [*body.iter_vars, *body.reduce_vars]
+        sizes = [int(body.var_ranges[var]) for var in variables]
+        spans: dict[sympy.Symbol, tuple[int, int]] = {}
+        step = 1
+        for var, size in reversed([*zip(variables, sizes, strict=True)]):
+            spans[var] = (step, size)
+            step *= size
+        reads = []
+        for kind in (MemoryUsageType.LOAD, MemoryUsageType.INDEX_EXPR):
+            for entry in body.memory_usage[kind]:
+                index = body.indexing_exprs[entry.index_name].replace(
+                    Identity, lambda arg: arg
+                )
+                assert isinstance(index, sympy.Expr)
+                # The value at each start, one element on and one run on.
+                at = [
+                    [
+                        index.subs({v: (f // st) % n for v, (st, n) in spans.items()})
+                        for f in (start, start + 1, start + runs[1])
+                    ]
+                    for start in starts
+                ]
+                along_w = all(a == w for a, w, _ in at)
+                reads.append(
+                    (entry.buffer_name, along_w, all(a == q for a, _, q in at))
+                )
+        stores = [
+            entry.buffer_name
+            for kind in (MemoryUsageType.STORE, MemoryUsageType.STORE_REDUCTION)
+            for entry in body.memory_usage[kind]
+            if entry.buffer_name is not None
+        ]
+        nodes.append((node, reads, stores))
+    return nodes
+
+
+def broadcast_runs(features: SIMDKernelFeatures, runs: tuple[int, int]) -> bool:
     """Whether a reduction of the kernel reduces a value that does not vary
     along the elements of a run or along the runs (reduction_runs(): Q runs of
     W elements, the flat rdim r = W * q + w), as x[0].expand_as(x).sum([0,
     2]) reads x at w + W*c, whatever q. Read as the runs' tile, such a value
     reaches tile_q, or the rdim, by a broadcast alone. A node's value is
     taken not to vary along w (or q) when every load and index expression of
-    its body reads one element along it, a load of a buffer that a node
-    before it in the kernel writes counting as that node's value (y =
-    x[0].expand_as(x) * 2 stored and summed in one kernel). A gather is read
-    by its own terms with its indirect values held fixed: those come from
-    loads of the same body, which count too, so table[idx] reads one element
-    along q wherever idx does (table[idx][None].expand(4, 64, 128).sum([0,
-    2]), idx of [64, 128]). A node whose sizes are not constants counts as
-    one whose value does not vary."""
-    numel_int, rnumel_int = static_int(numel), static_int(reduction_numel)
-    if numel_int is None or rnumel_int is None:
-        return True
-    _, run = runs
-    # The first element of three values of x, of run 0: against element 1 of the
-    # run (along w), and against element 0 of run 1 (along q).
-    xs = sorted({0, numel_int // 2, numel_int - 1})
-    offsets = ([1] if run > 1 else []) + [run]
+    its body reads one element along it (run_reads()), a load of a buffer
+    that a node before it in the kernel writes counting as that node's value
+    (y = x[0].expand_as(x) * 2 stored and summed in one kernel). A gather is
+    read by its own terms with its indirect values held fixed: those come
+    from loads of the same body, which count too, so table[idx] reads one
+    element along q wherever idx does (table[idx][None].expand(4, 64,
+    128).sum([0, 2]), idx of [64, 128])."""
     # Per buffer a node of the kernel writes: whether its value is constant
-    # along each offset.
-    written: dict[str, tuple[bool, ...]] = {}
-    for node in EnableReduction.filter(node_schedule):
-        if not isinstance(node, SchedulerNode):
-            continue
-        body = node._body
-        variables = [*body.iter_vars, *body.reduce_vars]
-        sizes = [static_int(body.var_ranges[var]) for var in variables]
-        if any(size is None for size in sizes):
+    # along w and along q.
+    written: dict[str | None, tuple[bool, bool]] = {}
+    for node, reads, stores in run_reads(features, runs):
+        along_w = along_q = True
+        for name, w, q in reads:
+            w, q = written.get(name, (w, q))
+            along_w, along_q = along_w and w, along_q and q
+        if node.is_reduction() and (along_w or along_q):
             return True
-        spans: dict[sympy.Symbol, tuple[int, int]] = {}
-        step = 1
-        for var, size in reversed([*zip(variables, sizes, strict=True)]):
-            spans[var] = (step, size)  # pyrefly: ignore [unsupported-operation]
-            step *= size  # pyrefly: ignore [unsupported-operation]
-        constant = [True] * len(offsets)
-        for kind in (MemoryUsageType.LOAD, MemoryUsageType.INDEX_EXPR):
-            for entry in body.memory_usage[kind]:
-                if entry.buffer_name in written:
-                    flags = written[entry.buffer_name]
-                    constant = [a and b for a, b in zip(constant, flags, strict=True)]
-                    continue
-                index = body.indexing_exprs[entry.index_name].replace(
-                    Identity, lambda arg: arg
-                )
-                assert isinstance(index, sympy.Expr)
-                constant = [
-                    keep
-                    and all(
-                        _value_at(index, spans, x * rnumel_int)
-                        == _value_at(index, spans, x * rnumel_int + offset)
-                        for x in xs
-                    )
-                    for keep, offset in zip(constant, offsets, strict=True)
-                ]
-        if node.is_reduction() and any(constant):
-            return True
-        for entry in (
-            *body.memory_usage[MemoryUsageType.STORE],
-            *body.memory_usage[MemoryUsageType.STORE_REDUCTION],
-        ):
-            if entry.buffer_name is not None:
-                written[entry.buffer_name] = tuple(constant)
+        written.update(dict.fromkeys(stores, (along_w, along_q)))
     return False
 
 
-def _value_at(
-    index: sympy.Expr, spans: dict[sympy.Symbol, tuple[int, int]], flat: int
-) -> object:
-    """`index` at flat position `flat` of the space its variables' `spans`
-    place them in (accesses())."""
-    return index.subs(
-        {var: (flat // step) % size for var, (step, size) in spans.items()}
-    )
+def broadcast_run_loads(features: SIMDKernelFeatures, runs: tuple[int, int]) -> bool:
+    """Whether a load or an index expression of the kernel reads a value
+    that varies along the elements of a run but not along the runs
+    (reduction_runs(): Q runs of W elements, the flat rdim r = W * q + w),
+    as an index of w alone, torch.arange(196).view(1, 1, 14, 14) added to an
+    NCHW [4, 32, 14, 14] before its BatchNorm. Read as the runs' tile, its
+    tile is [x, r] beside the runs' [x, q, r], which unroll_runs() cannot
+    tell from the runs' own: an [x] value that meets it is reshaped to
+    [tile_x, 1], and the unroll would drop that 1 as the runs' dim,
+
+        tmp2 = hl.arange(rdim).to(torch.float32)
+        tmp3 = tmp1.reshape([tile_x])        # was tmp1.reshape([tile_x, 1])
+        tmp4 = tmp3 * tmp2                   # [tile_x] against [rdim]
+
+    which does not compile. A load of a buffer a node of the kernel writes is
+    that node's value. The test samples each index at a run's first
+    element, its second and the next run's first (run_reads()) and declines
+    before a probe, where HelionKernel.runs_unroll() tests the probed
+    kernel's values exactly (and catches (r // 14) % 14 over runs of 196,
+    equal at those three). The samples also take an index of q // 2 for one
+    constant along q: y.repeat_interleave(2, 0) added to a BatchNorm's
+    output, y read at w + 1568*(q // 2) + 49*c, keeps the rdim flat where
+    runs_unroll() would unroll it (y at 1568 * (k // 2) in run k)."""
+    written: OrderedSet[str] = OrderedSet()
+    for _, reads, stores in run_reads(features, runs):
+        if any(name not in written and not w and q for name, w, q in reads):
+            return True
+        written.update(stores)
+    return False
 
 
 def reduction_runs(
-    node_schedule: list[NodeScheduleEntry],
-    numel: sympy.Expr,
-    reduction_numel: sympy.Expr,
+    features: SIMDKernelFeatures, max_runs: int
 ) -> tuple[int, int] | None:
     """The runs a kernel reduces over, (Q, W): Q runs of W elements, when its
-    rdim is two dims (natural_tiling()) whose outer one has 2 to
-    REDUCTION_RUNS_MAX elements, as the sum over N and W of a [4, 1024, 364]
-    tensor reduces 4 runs of 364 elements for each of the 1024 channels.
+    rdim is two dims (natural_tiling()) whose outer one has 2 to `max_runs`
+    elements, as the sum over N and W of a [4, 1024, 364] tensor reduces 4
+    runs of 364 elements for each of the 1024 channels.
     HelionKernel reads the runs as a tile of its outer loop beside one run of
     the rdim (HelionKernel.rdim_runs()), at an index affine in both where the
     flat rdim takes // and % of it; None when the rdim is one dim (a
     contiguous rdim) or has more runs."""
-    dims = natural_tiling(node_schedule, numel, reduction_numel, max_reduction_dims=2)
+    dims = natural_tiling(
+        features.node_schedule,
+        features.numel,
+        features.reduction_numel,
+        max_reduction_dims=2,
+    )
     if dims is None:
         return None
     _, reduction_dims = dims
     if len(reduction_dims) != 2:
         return None
     runs, run = (static_int(size) for size in reduction_dims)
-    if runs is None or run is None or not 2 <= runs <= REDUCTION_RUNS_MAX:
+    if runs is None or run is None or not 2 <= runs <= max_runs:
         return None
     return runs, run

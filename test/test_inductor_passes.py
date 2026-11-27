@@ -44,6 +44,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import skipIfPallasTpu
+from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import cuda_tensor
@@ -61,6 +62,9 @@ from helion.inductor import config as helion_config
 from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
 from helion.inductor.choices import memory_order
+from helion.inductor.choices import normalized_by
+from helion.inductor.choices import rdim_operand_bytes
+from helion.inductor.choices import reads_masked_parts
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -1673,6 +1677,176 @@ class TestLayoutSplit(TestCase):
         )
         self.assertEqual(len(sources), 3)
         self.assertIn("hl.tile([4, 16, 9216])", sources[0])
+
+    @skipUnlessBackends(["cute"])
+    @skipUnlessCuteAvailable("fills_the_sms() decides for the CuTe backend")
+    def test_persistent_batch_norm_fills_the_sms(self):
+        # A BatchNorm in training whose statistics normalize a bf16
+        # [8, C, 56, 56] and add a residual, as a ResNet block's: 8 runs of
+        # 3136 per channel, which its persistent kernel unrolls into one
+        # block. One trip cannot hold x and the residual (32768 * (2 + 2)
+        # bytes, past ONE_TRIP_PACKET_BYTES), so the one kernel stays only
+        # with PERSISTENT_CHANNELS_PER_SM channels per SM or more (2 * 152 on
+        # the GB300 stand-in): 256 channels take the layout split's three
+        # kernels, 512 keep one. Without the residual one trip holds x
+        # (32768 * 2 bytes), and 256 channels keep one kernel; so do they
+        # with config.triton.persistent_reductions off, whose kernel loops.
+        def batch_norm(x, mean, var, weight, bias, *residual):
+            y = F.batch_norm(x, mean, var, weight, bias, True, 0.1)
+            return torch.relu(y + residual[0] if residual else y)
+
+        for channels, residual, options, kernels in (
+            (256, True, {}, 3),
+            (512, True, {}, 1),
+            (256, False, {}, 1),
+            (256, True, {"triton.persistent_reductions": False}, 1),
+        ):
+            with self.subTest(channels=channels, residual=residual, **options):
+                x = cuda_tensor(8, channels, 56, 56, dtype=torch.bfloat16)
+                params = [cuda_tensor(channels) for _ in range(4)]
+                extra = [cuda_tensor(8, channels, 56, 56, dtype=torch.bfloat16)]
+                sources = helion_sources(
+                    batch_norm, x, *params, *(extra if residual else []), **options
+                )
+                self.assertEqual(len(sources), kernels)
+
+    def test_rdim_operand_bytes(self):
+        # The bytes of an element of each tensor a bf16 BatchNorm's own
+        # kernel reads along its rdim. A ResNet block's reads x and its
+        # residual (2 + 2); the next block's, whose input a convolution
+        # computes from this block's output, reads that convolution's output
+        # and this block's output as its residual, and the walk from the
+        # first stops at that residual add, also through two bottleneck
+        # blocks' three convolutions and BatchNorms each (the first two
+        # BatchNorms of a block read their input alone) and where a path
+        # longer than RDIM_OPERAND_NODES leads there. A downsampling block
+        # adds another BatchNorm's output, converted to bf16 in the kernel
+        # (2). A squeeze-and-excitation product, whose scale a mean over the
+        # output computes, is another kernel's, and so is the residual add
+        # after it. A copy_ writes its destination and reads only the output.
+        def batch_norm(t, weight, bias):
+            return F.batch_norm(t, None, None, weight, bias, True)
+
+        def two_blocks(x, r, weight, bias, kernel):
+            y = torch.relu(batch_norm(x, weight, bias) + r)
+            z = F.conv2d(y, kernel, padding=1)
+            return torch.relu(batch_norm(z, weight, bias) + y)
+
+        def bottlenecks(x, weight, bias, kernel):
+            y = x
+            for _ in range(2):
+                out = torch.relu(
+                    batch_norm(F.conv2d(y, kernel, padding=1), weight, bias)
+                )
+                out = torch.relu(
+                    batch_norm(F.conv2d(out, kernel, padding=1), weight, bias)
+                )
+                out = batch_norm(F.conv2d(out, kernel, padding=1), weight, bias)
+                y = torch.relu(out + y)
+            return y
+
+        def long_path(x, r, weight, bias, kernel):
+            y = torch.relu(batch_norm(x, weight, bias) + r)
+            z = F.conv2d(y, kernel, padding=1)
+            for _ in range(80):
+                z = torch.sin(z)
+            return torch.relu(batch_norm(z, weight, bias) + y)
+
+        def squeeze_excite(x, r, weight, bias, w1, w2):
+            y = batch_norm(x, weight, bias)
+            scale = torch.sigmoid(
+                F.linear(torch.relu(F.linear(y.mean([2, 3]), w1)), w2)
+            )
+            return torch.relu(y * scale[:, :, None, None] + r)
+
+        def downsample(x, r, weight, bias):
+            return torch.relu(batch_norm(x, weight, bias) + batch_norm(r, weight, bias))
+
+        def into(x, out, weight, bias):
+            return out.copy_(batch_norm(x, weight, bias))
+
+        x, r, out = (torch.empty(2, 16, 5, 3, dtype=torch.bfloat16) for _ in range(3))
+        weight, bias = (torch.empty(16) for _ in range(2))
+        kernel = torch.empty(16, 16, 3, 3, dtype=torch.bfloat16)
+        w1, w2 = (
+            torch.empty(4, 16, dtype=torch.bfloat16),
+            torch.empty(16, 4, dtype=torch.bfloat16),
+        )
+        cases = (
+            (two_blocks, (x, r, weight, bias, kernel), [4, 4]),
+            (bottlenecks, (x, weight, bias, kernel), [2, 2, 4, 2, 2, 4]),
+            (long_path, (x, r, weight, bias, kernel), [4, 4]),
+            (squeeze_excite, (x, r, weight, bias, w1, w2), [2]),
+            (downsample, (x, r, weight, bias), [4, 4]),
+            (into, (x, out, weight, bias), [2]),
+        )
+        for fn, args, expected in cases:
+            gm = make_fx(
+                fn, decomposition_table=select_decomp_table(), tracing_mode="fake"
+            )(*args)
+            nodes = [
+                n
+                for n in gm.graph.nodes
+                if n.target is torch.ops.aten.var_mean.correction
+            ]
+            with self.subTest(fn.__name__):
+                self.assertEqual([rdim_operand_bytes(n) for n in nodes], expected)
+
+    def test_normalized_by(self):
+        # A BatchNorm's var_mean, whose statistics normalize its input, also
+        # where it reads its bf16 input converted to float32 and the
+        # normalization the input itself (sub(x, mean) promotes it); a
+        # var_mean whose outputs only leave the graph is not, also where the
+        # graph returns its input beside them.
+        def batch_norm(x):
+            var, mean = torch.var_mean(x.float(), [0, 2, 3], correction=0)
+            return (x - mean[None, :, None, None]) * torch.rsqrt(var + 1e-5)[
+                None, :, None, None
+            ]
+
+        def statistics(x):
+            return torch.var_mean(x.float(), [0, 2, 3], correction=0)
+
+        def input_and_statistics(x):
+            y = x * 2
+            return y, *torch.var_mean(y, [0, 2, 3], correction=0)
+
+        x = torch.empty(16, 32, 28, 28, dtype=torch.bfloat16)
+        cases = (
+            (batch_norm, True),
+            (statistics, False),
+            (input_and_statistics, False),
+        )
+        for fn, expected in cases:
+            gm = make_fx(fn, tracing_mode="fake")(x)
+            (node,) = [
+                n
+                for n in gm.graph.nodes
+                if n.target is torch.ops.aten.var_mean.correction
+            ]
+            with self.subTest(fn.__name__):
+                self.assertEqual(normalized_by(node), expected)
+
+    def test_reads_masked_parts(self):
+        # A var_mean over a cat of channels reads its masked parts, also
+        # through a dtype conversion; one over a plain tensor does not.
+        def cat_statistics(a, b):
+            return torch.var_mean(torch.cat([a, b], 1).float(), [0, 2, 3])
+
+        def statistics(a, b):
+            return torch.var_mean((a * 2).float(), [0, 2, 3])
+
+        a = torch.empty(4, 16, 14, 14, dtype=torch.bfloat16)
+        b = torch.empty(4, 8, 14, 14, dtype=torch.bfloat16)
+        for fn, expected in ((cat_statistics, True), (statistics, False)):
+            gm = make_fx(fn, tracing_mode="fake")(a, b)
+            (node,) = [
+                n
+                for n in gm.graph.nodes
+                if n.target is torch.ops.aten.var_mean.correction
+            ]
+            with self.subTest(fn.__name__):
+                self.assertEqual(reads_masked_parts(node), expected)
 
 
 if __name__ == "__main__":
