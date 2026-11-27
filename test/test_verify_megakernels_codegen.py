@@ -656,12 +656,18 @@ _GLM5_3_KERNELS = {
 
 
 def _glm5_3_args(
-    name: str, group_name: str, tokens: int, world: int
+    name: str,
+    group_name: str,
+    tokens: int,
+    world: int,
+    heads: int | None = None,
+    q_a_rows: int | None = None,
 ) -> tuple[object, ...]:
     """Kernel ``name``'s arguments for a ``tokens``-row window on one of ``world``
     ranks (its shards: 64 / world heads, 2048 / world of q_a and the MoE's
-    intermediates, hidden / world eh columns, vocab / world LM head rows),
-    uninitialized: binding needs only shapes, strides and dtypes."""
+    intermediates, hidden / world eh columns, vocab / world LM head rows; or
+    ``heads`` / ``q_a_rows``), uninitialized: binding needs only shapes, strides
+    and dtypes."""
     import dataclasses
 
     from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
@@ -678,7 +684,8 @@ def _glm5_3_args(
         return symmetric_partials(tokens, cols, group_name, _CPU)[0]
 
     a, i = _setup.ATTN_SHAPE, _setup.INDEXER_SHAPE
-    heads = 64 // world
+    heads = heads or 64 // world
+    q_a_rows = q_a_rows or a.q_lora // world
     if name == "glm5_3_moe_tp4":
         m = dataclasses.replace(
             _setup.MOE_SHAPE,
@@ -711,7 +718,7 @@ def _glm5_3_args(
     if name == "glm5_3_attn_front_tp4":
         return (
             empty(tokens, H, dtype=bf16),
-            empty(a.q_lora // world, H, dtype=bf16),
+            empty(q_a_rows, H, dtype=bf16),
             empty(a.kv_lora + a.rope, H, dtype=bf16),
             empty(a.q_lora, dtype=bf16),
             empty(a.kv_lora, dtype=bf16),
@@ -721,7 +728,7 @@ def _glm5_3_args(
             empty(tokens, dtype=torch.int64),
             empty(tokens, dtype=torch.int64),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
-            partial(a.q_lora // world),
+            partial(q_a_rows),
             group_name,
         )
     if name == "glm5_3_attn_out_tp4":
@@ -1009,5 +1016,32 @@ def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
         for fact in bound.config_spec.memory_op_facts
         if fact.kind == "load"
         and config["indexing"][fact.indexing_index] == "tensor_descriptor"
+    }
+    assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
+
+
+@_needs_gluon
+@pytest.mark.parametrize("tokens", [6, 1])
+def test_glm5_3_front_replicated_q_a(tokens: int) -> None:
+    """TP8's front: every q_a row on the rank, "gathered" over a 1-rank group,
+    so the q norm sums the q_a partials itself and nothing is published."""
+    from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_attn_front_tp4 as module
+
+    with _modelled_ranks(1) as group:
+        args = _glm5_3_args(
+            "glm5_3_attn_front_tp4", group.group_name, tokens, 1, heads=8, q_a_rows=2048
+        )
+        bound = module.glm5_3_attn_front_tp4.bind(args)
+        config = module.mk_config(bound)
+        # The served config generates code: no refusal (a 1-rank group has
+        # no in-band transport, so the config requests no protocol).
+        bound.to_triton_code(config)
+    facts = bound.config_spec.memory_op_facts
+    assert not [f for f in facts if f.tensor_name in ("symmetric_q_a", "remote_q_a")]
+    ring = {
+        f.tensor_name
+        for f in facts
+        if f.kind == "load"
+        and config["indexing"][f.indexing_index] == "tensor_descriptor"
     }
     assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
