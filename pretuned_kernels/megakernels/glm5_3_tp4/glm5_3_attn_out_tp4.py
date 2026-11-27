@@ -62,11 +62,13 @@ import helion
 import helion.language as hl
 
 # The weight streams ride the TMA ring: W_UV and o_proj, with their activation
-# operands; every other memory op, the gathered cache rows among them, is a
-# pointer access. ``mk_config`` derives the indexing and warp specialization
-# from the binding (``ring_config_fields``), so one source serves every world
-# size (the all-reduce loads a partial per rank) and window.
+# operands; the split tasks' cache rows are TMA gathers, which their dots read
+# in place; every other memory op is a pointer access. ``mk_config`` derives
+# the indexing and warp specialization from the binding
+# (``ring_config_fields``), so one source serves every world size (the
+# all-reduce loads a partial per rank) and window.
 RING_LOADS = ("w_uv", "att_rows", "op_w0", "op_x0", "op_w1", "op_x1", "op_w2", "op_x2")
+GATHER_LOADS = ("kv_cache",)
 
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
 # tasks' waits: tiles a loop, by (T, heads); else 4 each.
@@ -87,11 +89,19 @@ CONFIG = {
 
 def mk_config(bound) -> helion.Config:
     """``CONFIG`` with the ring's indexing and warp specialization (the roots
-    whose dots read a ``RING_LOADS`` operand) derived from ``bound``."""
+    whose dots read a ``RING_LOADS`` operand) derived from ``bound``.
+
+    The split tasks fit one wave of workers: their loads' cp.async pipe (the
+    first loop's) takes one slot, not ``num_stages - 1`` (no next task to
+    prefetch), which leaves shared memory for the gathered latent rows (read
+    in place until the P V product)."""
+    stages = [0] * len(bound.config_spec.default_config().config["range_num_stages"])
+    stages[0] = 2
     tails = TAIL_TILES.get(tuple(map(int, bound.fake_args[0].shape[:2])), [4] * 4)
     return helion.Config(
         **CONFIG,
-        **ring_config_fields(bound, RING_LOADS),
+        **ring_config_fields(bound, RING_LOADS, gathers=GATHER_LOADS),
+        range_num_stages=stages,
         cross_loop_tmem_prefetch=tails,
     )
 

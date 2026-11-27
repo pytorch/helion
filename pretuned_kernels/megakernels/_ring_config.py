@@ -21,12 +21,15 @@ def ring_config_fields(
     loads: Collection[str],
     stores: Collection[str] = (),
     warp_specialize: Literal["roots", "root_loops", "k_loops"] = "roots",
+    gathers: Collection[str] = (),
 ) -> dict[str, list[object]]:
     """``indexing`` and ``range_warp_specializes`` for ``bound``.
 
     ``indexing``: tensor descriptors for the loads of the tensors named in
-    ``loads`` and the stores of those in ``stores`` (host argument names),
-    pointers for every other memory op (``config_spec.memory_op_facts``).
+    ``loads`` and the stores of those in ``stores`` (host argument names), and
+    for the loads of those in ``gathers`` (row gathers: TMA gathers, which make
+    no root a ring root), pointers for every other memory op
+    (``config_spec.memory_op_facts``).
 
     ``range_warp_specializes``, with ``warp_specialize``:
 
@@ -47,7 +50,7 @@ def ring_config_fields(
     ring = {
         fact.indexing_index
         for fact in facts
-        if fact.tensor_name in (loads if fact.kind == "load" else stores)
+        if fact.tensor_name in ((*loads, *gathers) if fact.kind == "load" else stores)
     }
     grid = spec.kernel_grid_fact
     assert grid is not None
