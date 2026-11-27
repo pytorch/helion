@@ -295,7 +295,10 @@ def glm5_3_attn_front_tp4(
         for qr_c in hl.static_range(1, b_chunks):
             qr_pe = qr_pe + qb_parts[qr_c, qr_token, :, nope:]
         qr_pe = qr_pe.to(torch.bfloat16).to(torch.float32)
-        q8[qr_token, :, kv_lora:] = rope_interleaved(
+        # The pe columns by index: a slice (``kv_lora:``) gets a whole-row region
+        # in the dependency analysis, so this root would wait for every absorb
+        # task (a false write-after-write barrier on q8).
+        q8[qr_token, :, kv_lora + hl.arange(rope)] = rope_interleaved(
             qr_pe, qr_cos[None, :], qr_sin[None, :]
         ).to(torch.float8_e4m3fn)
 
