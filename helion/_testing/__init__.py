@@ -812,13 +812,14 @@ def cpu_render_target(
     ``forbid_native_compile`` (``forbid_native``) and a ``torch.cuda._lazy_init``
     guard raising ``AssertionError(forbid_cuda_init)`` (``None`` leaves CUDA
     initialization alone).  ``fake_device_sm_count`` additionally traces the
-    CPU inputs as ``cuda:0`` tensors (``cute_codegen.cuda_fake``; ``torch.cuda``'s
+    CPU inputs as ``cuda:0`` tensors (``cute_codegen.device_inputs``; ``torch.cuda``'s
     current device 0 with the modelled capability, the kernel's argument
     device ``cuda:0``, inductor's ``DeviceProperties`` with that SM count),
     which the tcgen05 planners need to see a CUDA target.
     """
+    from .._compiler.cute.backend import CuteBackend
     from .._compiler.cute.target_facts import B200
-    from .cute_codegen import cuda_fake
+    from .cute_codegen import device_inputs
     from .cute_codegen import forbid_native_compile
     from .cute_codegen import mock_cuda_unavailable
 
@@ -864,13 +865,7 @@ def cpu_render_target(
                     return_value=torch.device("cuda:0"),
                 )
             )
-            stack.enter_context(
-                patch(
-                    "helion._compiler.cute.backend.CuteBackend"
-                    ".normalize_input_fake_tensor",
-                    new=cuda_fake,
-                )
-            )
+            stack.enter_context(device_inputs(CuteBackend))
             stack.enter_context(
                 patch(
                     "torch._inductor.runtime.hints.DeviceProperties.create",

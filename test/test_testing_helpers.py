@@ -16,14 +16,17 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensor
 
 import helion
 from helion import _compat
 from helion import _hardware
+from helion._compiler.compile_environment import shape_env_var_hints
 from helion._compiler.cute.autotune.search_surface import CuteSearchSurface
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.target_facts import B200
 from helion._testing import cpu_render_target
+from helion._testing import default_cute_mma_support
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import pairwise
@@ -280,6 +283,82 @@ def test_cpu_render_target_constructs_cache_without_host_cuda_runtime(monkeypatc
         assert cache.key.runtime_name == B200.runtime_version
         assert cache.key.hardware == B200.hardware_name
     assert torch.version.cuda is None and torch.version.hip is None
+
+
+@onlyBackends(["cute"])
+def test_a_fake_device_traces_the_inputs_that_a_bind_on_the_device_makes() -> None:
+    """``fake_device_sm_count`` traces the CPU arguments as tensors of
+    ``cuda:0`` (``device_inputs``), each the tensor that a bind on the device
+    makes. A copy of the compiler's tensor was another input to it: one
+    tensor passed as two arguments rendered as two inputs."""
+
+    def doubled(result: torch.Tensor, x: torch.Tensor) -> None:
+        num_tokens, hidden = x.shape
+        for tile_m in hl.tile(num_tokens, block_size=1):
+            for tile_n in hl.tile(hidden):
+                result[tile_m, tile_n] = x[tile_m, tile_n] * 2.0
+
+    dynamic = helion.kernel(doubled, backend="cute", static_shapes=False)
+    static = helion.kernel(doubled, backend="cute", static_shapes=True)
+    x = torch.zeros(8, 64)
+    with cpu_render_target(
+        mma_support=default_cute_mma_support(), fake_device_sm_count=B200.num_sm
+    ):
+        bound = dynamic.bind((x, x))
+        config = bound.config_spec.default_config()
+        code = bound.to_code(config, output_origin_lines=False)
+        (fake,) = bound.env.input_sources
+        # Views of one storage still share it.
+        first, second = dynamic.bind((x[:4], x[4:])).env.input_sources
+        # A static-shape kernel gets a tensor for every argument.
+        made = list(static.bind((x, x)).env.input_sources)
+    assert "def _helion_doubled(result, hidden):" in code
+    assert "_launcher(_helion_doubled, (num_tokens,), result, hidden," in code
+    assert first.untyped_storage()._cdata == second.untyped_storage()._cdata
+    assert len(made) == 2
+    for tensor in (fake, first, second, *made):
+        assert tensor.device == torch.device("cuda:0")
+        # The device's dispatch keys, not only its name: autocast and the
+        # like route by them.
+        assert "AutocastCUDA" in str(torch._C._dispatch_keys(tensor))
+
+
+@onlyBackends(["cute"])
+def test_a_fake_device_gives_a_scalar_input_no_value() -> None:
+    """torch's converter gives a 0-D integer argument on the CPU a symbol for
+    its value, which the tensor answers ``item()`` with. It asks the argument
+    itself where it is, and an argument on the device gets neither: so the
+    input of a render gets neither."""
+
+    def scaled(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] * 2.0
+        return out
+
+    def scalar_input(dtype: torch.dtype) -> tuple[object, set[str]]:
+        # A kernel of its own: no bind is answered with an earlier one.
+        kernel = helion.kernel(scaled, backend="cute", static_shapes=False)
+        bound = kernel.bind((torch.zeros(64), torch.tensor(7, dtype=dtype)))
+        fake = bound.fake_args[1]
+        assert isinstance(fake, FakeTensor)
+        return fake.item_memo, set(map(str, shape_env_var_hints(bound.env.shape_env)))
+
+    with cpu_render_target():
+        memo, with_value = scalar_input(torch.int64)
+    # What the converter makes of the CPU argument, without a fake device.
+    assert memo is not None and str(memo) in with_value
+    with cpu_render_target(fake_device_sm_count=B200.num_sm):
+        memos, symbols = zip(
+            *map(
+                scalar_input, (torch.int64, torch.int32, torch.float64, torch.float32)
+            ),
+            strict=True,
+        )
+    assert memos == (None, None, None, None)
+    # A float32 argument has no such symbol on any device: nor have the others.
+    assert symbols[0] == symbols[1] == symbols[2] == symbols[3]
+    assert symbols[0] == with_value - {str(memo)}
 
 
 def test_patch_target_runtime_versions_restore_nested_models(monkeypatch):

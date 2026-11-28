@@ -16,7 +16,6 @@ from helion._compiler.cute import target_facts
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import cpu_render_target
-from helion._testing.cute_codegen import cuda_fake
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion.autotuner.config_fragment import BooleanFragment
 from helion.autotuner.config_fragment import EnumFragment
@@ -310,10 +309,6 @@ def test_ffi_validation_rejects_existing_illegal_combinations(
         values.update(invalid)
         with pytest.raises(InvalidConfig):
             bound.config_spec.normalized_config(values)
-
-
-# The ``cuda:0`` fake-input stand-in the fixture files share.
-_cuda_fake = cuda_fake
 
 
 _PREFETCH = "cute.nvgpu.cpasync.prefetch_descriptor("
