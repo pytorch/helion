@@ -6,6 +6,8 @@ The weights are packed outside timing:
   (``int4_gemm_tritonbench``): two int4 values per int8 along K, row 2i in
   the low nibble, row-major [K/2, N].  Torch eager is the example's
   ``reference_matmul_bf16_int4``, which unpacks them for a bf16 matmul.
+  Helion runs ``_int4_gemm_metal``'s copy of the example's kernel, which
+  skips the zero fill of its output (see its docstring).
 - MLX gets its native 4-bit format (``w + 8`` with scale 1 and bias -8), the
   layout ``mx.quantized_matmul`` reads.
 
@@ -21,11 +23,10 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
+from ._int4_gemm_metal import matmul_bf16_int4
 from helion._testing import import_example
 
-_examples_int4_gemm = import_example("int4_gemm")
-matmul_bf16_int4 = _examples_int4_gemm.matmul_bf16_int4
-reference_matmul_bf16_int4 = _examples_int4_gemm.reference_matmul_bf16_int4
+reference_matmul_bf16_int4 = import_example("int4_gemm").reference_matmul_bf16_int4
 
 if TYPE_CHECKING:
     import mlx.core as mx

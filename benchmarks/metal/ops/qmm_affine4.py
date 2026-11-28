@@ -5,9 +5,11 @@ q in [0, 15], packed eight to a uint32 word along K (code i of a word in
 bits 4i), scales and biases fp16 [N, K / 64]: what ``mx.quantize(w,
 group_size=64, bits=4)`` writes and an LLM's linears hold at 4 bits.
 
-- helion: one kernel (``affine_qmm``) for every row count; the autotuner
-  picks its tiles and its Metal lowering per shape.  It reads the words as
-  int16 (a zero-copy view).
+- helion: one kernel for every row count, ``affine_qmm_rounded``: the LLM
+  study's ``affine_qmm`` with the weight rounded to x's dtype past 32 rows,
+  as MLX's mat-mat kernels round it, written for this benchmark (its
+  docstring says why).  The autotuner picks its tiles and its Metal lowering
+  per shape.  It reads the words as int16 (a zero-copy view).
 - mlx: ``mx.quantized_matmul``, MLX's hand-written quantized mat-vec and
   mat-mat Metal kernels.
 - torch_eager: dequantizes W to fp16 and multiplies (PyTorch has no MPS
@@ -25,7 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import torch
 
-from ._llm_kernels import affine_qmm
+from ._affine_qmm_rounded import affine_qmm_rounded
 
 if TYPE_CHECKING:
     import mlx.core as mx
@@ -33,7 +35,7 @@ if TYPE_CHECKING:
     from ..manifest import Case
 
 MODE = "fwd"
-HELION_KERNELS = (affine_qmm,)
+HELION_KERNELS = (affine_qmm_rounded,)
 GROUP = 64
 BITS = 4
 
@@ -80,7 +82,7 @@ def eager(
 def helion(
     x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
 ) -> torch.Tensor:
-    return affine_qmm(x, w.view(torch.int16), scales, biases)
+    return affine_qmm_rounded(x, w.view(torch.int16), scales, biases)
 
 
 def mlx(x: mx.array, w: mx.array, scales: mx.array, biases: mx.array) -> mx.array:
