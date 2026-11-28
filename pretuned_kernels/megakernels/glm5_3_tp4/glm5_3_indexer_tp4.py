@@ -17,11 +17,12 @@ The roots (SGLang's ``Indexer._fused_q_prepare_and_store`` + DeepGEMM's
   the paged index-K cache at the window's slot.
 - query, per token: RoPE of each head's leading 64 dims, an FP8 scale per head;
   the head weights gate * softmax_scale * heads^-0.5 * q_scale.
-- logits, per page of 64 keys (the window's own keys from the key root), a
-  fixed number of tasks each looping over every logit_tasks-th page up to the
-  last row's key count (the page table may be a CUDA graph's: the max
-  context's pages): the FP8 scores of the page's keys against each 2-row
-  group's heads (one MMA a group), then
+- logits, per work item (the window's own keys from the key root): a page of
+  64 keys and one 2-row group while the pages' groups fit the tasks (short
+  contexts), else a page and every group; a fixed number of tasks each looping
+  over every logit_tasks-th item up to the last row's key count (the page
+  table may be a CUDA graph's: the max context's pages): the FP8 scores of the
+  page's keys against each group's heads (one MMA a group), then
   DeepGEMM's FP32 epilogue in its order: relu as (s + |s|), four FMA chains over
   the heads (h = 4 k + m, k ascending), (c0 + c2) + (c1 + c3), halved, times the
   key's scale.
@@ -83,7 +84,7 @@ def mk_config(bound) -> helion.Config:
     return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
-def page_logits(pos, keys, kscale, row_q, row_w, logits):
+def page_logits(pos, keys, kscale, row_q, row_w, logits, first_group=0):
     """The logits of a page of 64 keys at positions ``pos`` (``keys`` FP8, scales
     ``kscale``) into ``logits``: each 2-row group's FP8 scores and DeepGEMM's
     epilogue (relu as s + |s|, four FMA chains over h = 4 k + m, (c0 + c2) +
@@ -92,7 +93,7 @@ def page_logits(pos, keys, kscale, row_q, row_w, logits):
     page = 64
     kk = hl.arange(8)
     for g in hl.static_range(len(row_q)):
-        group_rows = g * 2 + hl.arange(2)
+        group_rows = (first_group + g) * 2 + hl.arange(2)
         s = hl.dot(keys, row_q[g].T, out_dtype=torch.float32)
         r = (s + torch.abs(s)).reshape(page, 2, 8, 4)
         c = hl.zeros([page, 2, 4], dtype=torch.float32)
@@ -105,7 +106,7 @@ def page_logits(pos, keys, kscale, row_q, row_w, logits):
         hl.store(logits, [group_rows[:, None], pos[None, :]], out.T)
 
 
-def _logits_page(
+def _merge_page(
     start,
     phys,
     keys,
@@ -116,13 +117,11 @@ def _logits_page(
     k_new_scale,
     cache_keys,
     cache_scales,
-    row_q,
-    row_w,
-    logits,
+    store,
 ):
     """One page of 64 keys from key ``start`` (cache page ``phys``, its keys and
-    scales loaded): the window's keys merged in (and stored into the cache),
-    then their logits (``page_logits``)."""
+    scales loaded) with the window's keys merged in (and, with ``store``,
+    stored into the cache): their positions, keys and scales."""
     page = 64
     pos = start + hl.arange(page)
     new = (pos >= first) & (pos < first + rows)
@@ -140,12 +139,15 @@ def _logits_page(
         cache_keys,
         [phys_rows[:, None], hl.arange(page)[:, None], hl.arange(128)[None, :]],
         keys,
-        extra_mask=new[:, None],
+        extra_mask=new[:, None] & store,
     )
     hl.store(
-        cache_scales, [phys_rows, 32 * page + hl.arange(page)], kscale, extra_mask=new
+        cache_scales,
+        [phys_rows, 32 * page + hl.arange(page)],
+        kscale,
+        extra_mask=new & store,
     )
-    page_logits(pos, keys, kscale, row_q, row_w, logits)
+    return pos, keys, kscale
 
 
 @helion.kernel(
@@ -332,61 +334,46 @@ def glm5_3_indexer_tp4(
     # increasing key counts: the last row's bounds the pages, the window's keys
     # start at the first row's count - 1. A task takes the pages w, w +
     # logit_tasks, ...
+    # Work items: (page, row group) while the pages' groups fit the tasks
+    # (short contexts: more tasks, a shorter chain each), else whole pages; a
+    # task takes the items w, w + logit_tasks, ...
     for lg_w in hl.tile(logit_tasks, block_size=1):
-        # The task's first page (w < the table's width) ahead of its waits; a
-        # task past the rows' pages computes it anyway: logits past a row's
-        # key count are garbage the top-k never reads, and none of its keys is
-        # the window's, so it stores nothing into the cache.
-        lg_phys = page_table[lg_w.begin]
-        lg_keys = cache_keys[lg_phys, :page, :]
-        lg_kscale = cache_scales[lg_phys, 32 * page + hl.arange(page)]
         lg_len = lengths[rows - 1]
         lg_first = lengths[0] - 1
         lg_pages = (lg_len + page - 1) // page
-        lg_steps = (lg_pages - lg_w.begin + logit_tasks - 1) // logit_tasks
-        # Every row group's queries and head weights, once a task (after the
-        # waits).
-        lg_q = [
-            q8_rows[lg_g * 2 * heads + hl.arange(2 * heads), :]
-            for lg_g in hl.static_range(row_groups)
-        ]
-        lg_wts = [
-            weights[lg_g * 2 + hl.arange(2), :].reshape(2, 8, 4)
-            for lg_g in hl.static_range(row_groups)
-        ]
-        _logits_page(
-            lg_w.begin * page,
-            lg_phys,
-            lg_keys,
-            lg_kscale,
-            lg_first,
-            rows,
-            k_new,
-            k_new_scale,
-            cache_keys,
-            cache_scales,
-            lg_q,
-            lg_wts,
-            logits,
-        )
-        for lg_i in hl.tile(1, lg_steps, block_size=1):
-            lg_page = lg_w.begin + lg_i.begin * logit_tasks
-            lg_phys_i = page_table[lg_page]
-            _logits_page(
+        lg_ipp = torch.where(lg_pages * row_groups <= logit_tasks, row_groups, 1)
+        lg_gpi = row_groups // lg_ipp
+        lg_items = lg_pages * lg_ipp
+        lg_steps = (lg_items - lg_w.begin + logit_tasks - 1) // logit_tasks
+        for lg_i in hl.tile(lg_steps, block_size=1):
+            lg_item = lg_w.begin + lg_i.begin * logit_tasks
+            lg_page = lg_item // lg_ipp
+            lg_g0 = lg_item % lg_ipp * lg_gpi
+            lg_phys = page_table[lg_page]
+            lg_pos, lg_keys, lg_kscale = _merge_page(
                 lg_page * page,
-                lg_phys_i,
-                cache_keys[lg_phys_i, :page, :],
-                cache_scales[lg_phys_i, 32 * page + hl.arange(page)],
+                lg_phys,
+                cache_keys[lg_phys, :page, :],
+                cache_scales[lg_phys, 32 * page + hl.arange(page)],
                 lg_first,
                 rows,
                 k_new,
                 k_new_scale,
                 cache_keys,
                 cache_scales,
-                lg_q,
-                lg_wts,
-                logits,
+                lg_g0 == 0,
             )
+            for lg_gt in hl.tile(lg_g0, lg_g0 + lg_gpi, block_size=1):
+                lg_g = lg_gt.begin
+                page_logits(
+                    lg_pos,
+                    lg_keys,
+                    lg_kscale,
+                    [q8_rows[lg_g * 2 * heads + hl.arange(2 * heads), :]],
+                    [weights[lg_g * 2 + hl.arange(2), :].reshape(2, 8, 4)],
+                    logits,
+                    lg_g,
+                )
     return logits, q8, weights, k_new, k_new_scale
 
 
