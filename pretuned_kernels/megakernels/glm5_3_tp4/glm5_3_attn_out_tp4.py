@@ -213,7 +213,11 @@ def glm5_3_attn_out_tp4(
         sp_q_rope = q[sp_token, :, kv_lora:]
         slot = topk[sp_token, sp_s.begin * split_n + hl.arange(split_n)]
         valid = slot >= 0
-        safe = torch.where(valid, slot, 0)
+        # An unused pick (-1) reads the row at its top-k position (its P is
+        # 0): one shared row for every unused pick would be a hot spot, and
+        # TMA's zero fill of an out-of-bounds row is slower than a read. (A
+        # cache of fewer slots than picks reads zeros there.)
+        safe = torch.where(valid, slot, sp_s.begin * split_n + hl.arange(split_n))
         key_lat = hl.load(kv_cache, [safe[:, None], hl.arange(kv_lora)[None, :]])
         key_rope = hl.load(
             kv_cache, [safe[:, None], (kv_lora + hl.arange(rope_dim))[None, :]]
