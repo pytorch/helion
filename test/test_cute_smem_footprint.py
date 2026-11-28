@@ -23,11 +23,14 @@ from itertools import product
 from pathlib import Path
 import textwrap
 import time
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import reduce_routing
 from helion._compiler.cute import target_facts
 from helion._compiler.cute.pdl_release import spread_pad_bytes
@@ -36,6 +39,7 @@ from helion._compiler.cute.reduce_routing import use_interleaved_shared_reduce
 from helion._compiler.cute.reduce_routing import use_serial_block_reduce
 from helion._compiler.cute.smem_footprint import RootDispatch
 from helion._compiler.cute.smem_footprint import SmemFootprint
+from helion._compiler.cute.smem_footprint import check_smem_budget
 from helion._compiler.cute.smem_footprint import kernel_smem_footprint
 from helion._compiler.cute.smem_footprint import smem_footprint
 from helion._compiler.program_id import PersistentPhase
@@ -303,6 +307,177 @@ def test_an_allocation_bound_another_way_or_after_a_return_is_not_certain() -> N
         f"p = {alloc}\nshared = cute.make_tensor(p, layout)\n"
         "out[0] = shared.iterator[tid]\n"
     ) == SmemFootprint(280000, 280000)
+
+
+def test_a_resident_stage_counts_for_the_per_block_check() -> None:
+    # The stage of a pipelined resident reduction is filled and read in its
+    # row loops, whose range is built from the block index: a read the walk
+    # cannot show, so the bounds leave the stage out.  The per-block check
+    # counts it (``resident_stages``) by its bytes: 49152 here, with no
+    # alignment padding and none of the reduction's scratch, which is
+    # dynamic memory.
+    stage = (
+        "stage = cute.make_tensor(cute.arch.alloc_smem("
+        "cutlass.Float32, 12288, alignment=16), cute.make_layout(12288))\n"
+        "scratch = cutlass.utils.SmemAllocator().allocate_tensor("
+        "cutlass.Float32, cute.make_layout(8))\n"
+        "offset = cutlass.Int32(cute.arch.block_idx()[0]) * 32\n"
+        "for group in range(cutlass.Int64(offset), cutlass.Int64(offset + 32), 2):\n"
+        "    _cute_resident_copy_async(x, stage, group, 0, 4)\n"
+        "    scratch[0] = _cute_resident_load_vector(stage, 0, 4)[0]\n"
+        "    out[group] = scratch[0]\n"
+    )
+    body = ast.parse(stage).body
+    assert smem_footprint(body).low == 0
+    assert smem_footprint(body, resident_stages=True).low == 49152
+    # Only what a stage copy fills: another allocation read in such a loop
+    # stays out of the bound.
+    unfilled = ast.parse(
+        stage.replace("_cute_resident_copy_async(x, stage, group, 0, 4)", "pass")
+    ).body
+    assert smem_footprint(unfilled, resident_stages=True).low == 0
+    # Nor a stage that only loops without a trip fill, which the compiler
+    # drops with it: a dynamic loop over a static empty range, an unrolled
+    # loop of no trips, and a loop that runs inside one of them.
+    row_loop = (
+        "for group in range(cutlass.Int64(offset), cutlass.Int64(offset + 32), 2):"
+    )
+    for header in (
+        "for group in range(0):",
+        "for group in range(cutlass.Int32(8), cutlass.Int32(8), 2):",
+        "for group in cutlass.range_constexpr(0):",
+    ):
+        assert header in (empty := stage.replace(row_loop, header))
+        assert smem_footprint(ast.parse(empty).body, resident_stages=True).low == 0
+    nested = stage.replace(
+        row_loop, "for outer in cutlass.range_constexpr(0):\n  " + row_loop
+    ).replace("\n    ", "\n      ")
+    assert smem_footprint(ast.parse(nested).body, resident_stages=True).low == 0
+    # One loop with a trip is enough.
+    both = (
+        stage
+        + "for group in range(0):\n    _cute_resident_copy_async(x, stage, group, 0, 4)\n"
+    )
+    assert smem_footprint(ast.parse(both).body, resident_stages=True).low == 49152
+    # The lowering copies a stage's first group ahead of its row loop, in a
+    # prologue ``if begin < end``.  A static row range without a row leaves
+    # that test false and the loop without a trip, and the compiler drops
+    # both with the stage; the range of the block index keeps them.
+    prologue = "if {test}:\n    _cute_resident_copy_async(x, stage, 0, 0, 4)\n"
+    never = "cutlass.Int64(cutlass.Int32(0)) < cutlass.Int64(cutlass.Int32(0))"
+    static_rows = stage.replace(
+        row_loop, "for group in range(cutlass.Int64(0), cutlass.Int64(0), 2):"
+    )
+    for test, low in (
+        (never, 0),
+        ("cutlass.Int64(cutlass.Int32(0)) < cutlass.Int64(cutlass.Int32(4))", 49152),
+        ("cutlass.Int64(offset) < cutlass.Int64(offset + 32)", 49152),
+    ):
+        source = static_rows + prologue.format(test=test)
+        assert smem_footprint(ast.parse(source).body, resident_stages=True).low == low
+    # The branch such a test does take counts, on either side of it.
+    untaken_else = (
+        static_rows
+        + "if 1 < 0:\n    pass\nelse:\n"
+        + ("    _cute_resident_copy_async(x, stage, 0, 0, 4)\n")
+    )
+    assert (
+        smem_footprint(ast.parse(untaken_else).body, resident_stages=True).low == 49152
+    )
+    taken_else = untaken_else.replace("1 < 0", "0 < 1")
+    assert smem_footprint(ast.parse(taken_else).body, resident_stages=True).low == 0
+    # A deeper ring fills its first groups in an unrolled loop, each under
+    # ``if begin + trip * rows < end``: dropped when no trip passes the test.
+    ring = (
+        "for trip in cutlass.range_constexpr(3):\n"
+        "    first = cutlass.Int64(cutlass.Int32({begin})) + cutlass.Int64(trip) * 2\n"
+        "    if first < cutlass.Int64(cutlass.Int32({end})):\n"
+        "        _cute_resident_copy_async(x, stage, 0, 0, 4)\n"
+    )
+    for begin, end, low in (
+        ("0", "0", 0),
+        ("8", "8", 0),
+        ("0", "4", 49152),
+        ("0", "8", 49152),
+        ("offset", "offset + 32", 49152),
+    ):
+        source = static_rows + ring.format(begin=begin, end=end)
+        assert smem_footprint(ast.parse(source).body, resident_stages=True).low == low
+    # The walk reads a name by its binding when the name has one alone.  A
+    # generated target can carry Load context and is a binding all the same,
+    # and the launch binds a kernel's formals: a name bound twice decides no
+    # test.
+    named = (
+        static_rows
+        + "end = cutlass.Int32(0)\n"
+        + prologue.format(test="cutlass.Int32(0) < end")
+    )
+    live = named.replace("end = cutlass.Int32(0)", "end = cutlass.Int32(4)")
+    assert live != named
+    for generated in (False, True):
+        once = ast.parse(named).body
+        twice = ast.parse(named + "end = cutlass.Int32(4)\n").body
+        # The test takes its branch with the value that reaches it; the
+        # binding after it hides no stage.
+        later = ast.parse(live + "end = cutlass.Int32(0)\n").body
+        if generated:
+            for binding in (once[-2], twice[-1], later[-1]):
+                assert isinstance(binding, ast.Assign)
+                assert isinstance(binding.targets[0], ast.Name)
+                binding.targets[0].ctx = ast.Load()
+        assert smem_footprint(once, resident_stages=True).low == 0
+        assert smem_footprint(twice, resident_stages=True).low == 49152
+        assert smem_footprint(later, resident_stages=True).low == 49152
+    formal = ast.parse(
+        "def kernel(x, out, end):\n"
+        + textwrap.indent(
+            static_rows
+            + prologue.format(test="cutlass.Int32(0) < end")
+            + "end = cutlass.Int32(0)\n",
+            "    ",
+        )
+    ).body[0]
+    assert isinstance(formal, ast.FunctionDef)
+    assert kernel_smem_footprint(formal, {}, resident_stages=True).low == 49152
+
+
+@pytest.mark.parametrize(("elements", "refused"), [(12288, False), (12292, True)])
+def test_the_per_block_check_holds_a_resident_stage_to_the_static_limit(
+    elements: int, refused: bool
+) -> None:
+    # Below sm_90 a stage of exactly the 48 KiB that libNVVM compiles passes
+    # the check, beside dynamic scratch, and one more 16-byte vector fails
+    # it: the check compares the allocations' bytes alone.
+    kernel = ast.parse(
+        "def kernel(x, out):\n"
+        "    stage = cute.make_tensor(cute.arch.alloc_smem("
+        f"cutlass.Float32, {elements}, alignment=16), cute.make_layout({elements}))\n"
+        "    scratch = cutlass.utils.SmemAllocator().allocate_tensor("
+        "cutlass.Float32, cute.make_layout(8))\n"
+        "    offset = cutlass.Int32(cute.arch.block_idx()[0]) * 32\n"
+        "    for group in range(cutlass.Int64(offset), cutlass.Int64(offset + 32), 2):\n"
+        "        _cute_resident_copy_async(x, stage, group, 0, 4)\n"
+        "        scratch[0] = _cute_resident_load_vector(stage, 0, 4)[0]\n"
+        "        out[group] = scratch[0]\n"
+    ).body[0]
+    assert isinstance(kernel, ast.FunctionDef)
+    env = SimpleNamespace(
+        device=torch.device("cpu"),
+        config_spec=SimpleNamespace(target_device_capability=(8, 0)),
+    )
+    # A model of an A100: 166912 bytes to opt in to, 48 KiB of them static.
+    with (
+        patch.object(CompileEnvironment, "current", return_value=env),
+        patch.object(target_facts, "per_cta_smem_capacity_bytes", return_value=166912),
+    ):
+        if refused:
+            with pytest.raises(
+                helion.exc.BackendUnsupported,
+                match="49168 bytes of shared memory, over the 49152-byte",
+            ):
+                check_smem_budget(kernel, {})
+        else:
+            check_smem_budget(kernel, {})
 
 
 def test_a_read_counts_for_the_binding_it_sees() -> None:
