@@ -257,6 +257,37 @@ def test_the_registry_read_from_its_source_is_the_runner_s(tmp_path: Path) -> No
         pretuned_codegen._registered(tmp_path)
 
 
+def test_the_records_in_the_repository_fit_the_kernels_they_name() -> None:
+    """A checked-in record lies beside the module of a registered kernel and
+    names files and configs that exist. Whether a record is still current is
+    not checked here: recording needs the kernel's hardware, and ``compare``
+    says which records are out of date."""
+    registered = set(pretuned_codegen._registered(REPO_ROOT))
+    paths = sorted((REPO_ROOT / "pretuned_kernels").rglob("*.launches.*.json"))
+    assert paths
+    for path in paths:
+        record = pretuned_codegen.read_launches(path)
+        name, hardware = record["kernel"], record["hardware"]
+        assert name in registered, path
+        directory = pretuned_codegen._kernel_directory(REPO_ROOT, name)
+        assert path == pretuned_codegen.launches_path(directory, name, hardware)
+        assert record["launches"], path
+        assert set(record["files"]) >= {
+            Path(launch["function"][0]).as_posix() for launch in record["launches"]
+        }, path
+        for launch in record["launches"]:
+            assert (REPO_ROOT / launch["function"][0]).is_file(), path
+            assert 0 <= launch["config"] < len(record["configs"]), path
+            assert all(pretuned_codegen.summarize(item) for item in launch["args"])
+            if hardware in pretuned_codegen.MODELLED_HARDWARE:
+                assert isinstance(launch["cpu_matches_device"], bool), path
+                # Only a launch without a CPU render says so, and such a
+                # launch is not what the device compiled.
+                if "cpu_renders" in launch:
+                    assert launch["cpu_renders"] is False, path
+                    assert launch["cpu_matches_device"] is False, path
+
+
 def test_the_files_of_a_record_are_what_its_benchmark_ran(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

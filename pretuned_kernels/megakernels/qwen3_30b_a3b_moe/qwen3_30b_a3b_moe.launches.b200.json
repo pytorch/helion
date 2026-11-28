@@ -1,0 +1,12 @@
+{
+  "kernel": "qwen3_30b_a3b_moe",
+  "hardware": "b200",
+  "files": {"pretuned_kernels/_bench.py": "31cf7e3756320ee467859ca271072fa0b4d0219ee34f891aac00b06945e42b73", "pretuned_kernels/megakernels/qwen3_30b_a3b_moe/_helion_aot_qwen3_30b_a3b_moe_cuda_sm100.py": "7188d32ec6efd52f8b6c3523b0c51ca86fb412ab36ec8d33e91dfde398632871", "pretuned_kernels/megakernels/qwen3_30b_a3b_moe/qwen3_30b_a3b_moe.py": "8002794786a833a1435fe1dacdf0e68b7b7dbc1649b383722e118a0a5d18bda3"},
+  "configs": [
+    {"atomic_indexing": [], "block_sizes": [256, 256, 8, 16, 32, 256], "cross_loop_pipeline": "static", "host_tensor_descriptors": false, "indexing": ["pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer", "pointer"], "l2_groupings": [1, 1, 1, 1], "load_eviction_policies": ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""], "loop_orders": [[0, 1], [0, 1, 2], [0, 1, 2], [0, 1]], "maxnreg": 128, "num_sm_multiplier": 4, "num_stages": 1, "num_warps": 4, "pid_type": "persistent_blocked", "range_flattens": [null, null, null, null, null, null], "range_multi_buffers": [null, null, null, null, null, null], "range_num_stages": [0, 0, 3, 0, 3, 0], "range_unroll_factors": [0, 0, 0, 0, 0, 0], "range_warp_specializes": [null, null, null, null, null, null], "reduction_fusion": false, "reduction_loops": [null]}
+  ],
+  "launches": [
+    {"args": [{"dtype": "bfloat16", "shape": [1, 2048]}, {"dtype": "bfloat16", "shape": [2048]}, {"dtype": "bfloat16", "shape": [128, 2048]}, {"dtype": "bfloat16", "shape": [128, 1536, 2048]}, {"dtype": "bfloat16", "shape": [128, 2048, 768]}, 8, 1e-06], "backend": "triton", "config": 0, "cpu_matches_device": true, "device_source": "3282e1e170f4e447", "function": ["pretuned_kernels/megakernels/qwen3_30b_a3b_moe/qwen3_30b_a3b_moe.py", "qwen3_30b_a3b_moe"], "inference": true, "module": "_helion_pretuned_run_qwen3_30b_a3b_moe"}
+  ],
+  "skipped": []
+}
