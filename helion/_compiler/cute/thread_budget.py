@@ -290,10 +290,19 @@ def record_root_read_axes(
     )
 
 
-def shared_memory_budget_bytes() -> int:
-    """The current CUDA device's per-block shared memory budget (opt-in when
-    larger).  Read through this module at call time: tests patch it here."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+def shared_memory_budget_bytes(device: torch.device | None = None) -> int:
+    """The per-block shared memory budget (opt-in when larger) of ``device``:
+    by default the device of the kernel being compiled, which is the one its
+    blocks run on, and the current CUDA device when the kernel's tensors are
+    on none (a CPU bind).  Read through this module at call time: tests patch
+    it here."""
+    if device is None:
+        from ..compile_environment import CompileEnvironment
+
+        device = CompileEnvironment.current().device
+    props = torch.cuda.get_device_properties(
+        device if device.type == "cuda" else torch.cuda.current_device()
+    )
     default_shared = int(props.shared_memory_per_block)
     optin_shared = int(getattr(props, "shared_memory_per_block_optin", 0) or 0)
     return max(default_shared, optin_shared)
