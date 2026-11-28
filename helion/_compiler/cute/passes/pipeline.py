@@ -791,6 +791,13 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
         and s.ctx.env.settings.static_shapes
         and s.ctx.env.index_dtype == torch.int32
     )
+    # Not in a binding whose code an unversioned AOT bundle may hold
+    # (``ConfigSpec.unversioned_aot_code``): the bundle launches the code
+    # for inputs at any base residue, where a lane loop with assembly
+    # stored single elements, at any address, before the knob.
+    inline_asm = (
+        s.ctx.config.cute_asm_packets and not s.ctx.env.config_spec.unversioned_aot_code
+    )
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
             s.kernel_body,
@@ -800,6 +807,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             store_tiers=store_tiers,
             launch=_launch_extents(s),
             device_pointers=device_pointers,
+            inline_asm=inline_asm,
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
@@ -809,6 +817,7 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             store_tiers=store_tiers,
             launch=_launch_extents(s),
             device_pointers=device_pointers,
+            inline_asm=inline_asm,
         )
 
 

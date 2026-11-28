@@ -130,9 +130,17 @@ def is_pure_inline_asm_call(call: ast.Call) -> bool:
     width changes the register ABI, not the purity.
     """
     operands = inline_asm_operands(call)
-    if operands is None:
-        return False
-    asm, constraints, pure = operands
+    return operands is not None and is_lane_assembly(*operands)
+
+
+def is_lane_assembly(asm: object, constraints: object, is_pure: object) -> bool:
+    """Whether the lane passes may relocate and duplicate an inline assembly
+    with these constants: pure scalar arithmetic
+    (:func:`is_pure_scalar_assembly`) other than the compiler's own uniform
+    stream.  The one answer for a rendered call
+    (:func:`is_pure_inline_asm_call`) and for the kernel's graph
+    (``asm_packets.has_scalar_arithmetic_assembly``), so that a search opens
+    ``cute_asm_packets`` only where the pass has a call to take."""
     from .philox_stream import SCALAR_ASM
 
     if asm == SCALAR_ASM:
@@ -143,7 +151,7 @@ def is_pure_inline_asm_call(call: ast.Call) -> bool:
         # per-lane RNG loop inside the vector path, where the packet guard's
         # branches disagree on the collected store list.
         return False
-    return is_pure_scalar_assembly(asm, constraints, pure)
+    return is_pure_scalar_assembly(asm, constraints, is_pure)
 
 
 def is_pure_scalar_assembly(asm: object, constraints: object, is_pure: object) -> bool:

@@ -227,6 +227,7 @@ from .config_generation_ext import CuteConfigGenerationExtension
 from .config_generation_ext import launch_release_measured
 from .config_keys import COMPACT_ROWS_KEY
 from .config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
+from .config_keys import CUTE_ASM_PACKETS_KEY
 from .config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
 from .config_keys import CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY
 from .config_keys import CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY
@@ -3580,6 +3581,91 @@ def open_pointer_packets(config_spec: ConfigSpec, config: dict[str, object]) -> 
         config[CUTE_POINTER_PACKETS_KEY] = True
 
 
+def _normalize_cute_asm_packets(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_asm_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed renders the element loads and stores a
+    lane loop with inline assembly was tuned with.  Like
+    ``cute_pointer_packets`` it is not in the flat search layout (with the
+    knob off the same lanes move the same values one element at a time):
+    ``open_asm_packets`` sets it on the configs the search decodes.  On a
+    lane-loop kernel without such assembly it says nothing and renders
+    nothing, so a config that turns it on there normalizes to the one that does
+    not: the config of a kernel whose assembly depends on its arguments is
+    then the search's own candidate for every one of them.  (A kernel with a
+    matmul has no such sites whatever its assembly, so there a config keeps
+    what it names.)"""
+    if CUTE_ASM_PACKETS_KEY not in config:
+        return
+    value = config[CUTE_ASM_PACKETS_KEY]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_ASM_PACKETS_KEY} must be a boolean")
+        value = False
+    if value and not config_spec.cute_asm_packet_sites and not config_spec.matmul_facts:
+        del config[CUTE_ASM_PACKETS_KEY]
+        return
+    config[CUTE_ASM_PACKETS_KEY] = value
+
+
+def open_asm_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Give a config decoded from the flat search layout the packets of its
+    lane loops with inline assembly (``cute_asm_packets``) when the kernel
+    has assembly that is proven scalar arithmetic and the config has vector
+    lanes.
+
+    With the knob off such a loop loads and stores single elements at every
+    ``cute_vector_widths`` wherever the plain packet staging does not take
+    it first (rows of a stack tensor, a packed call, two lanes, a kernel
+    without pointwise facts, among the loops it declines), so a search over
+    the lanes of such a kernel timed one element per transaction whatever
+    widths it chose.  The
+    lanes are read as ``open_pointer_packets`` reads them
+    (``has_vector_lanes``: the widths in any spelling ``normalize`` takes),
+    and as there only decoded configs are touched: a config given to
+    ``normalize`` (a saved or pinned one) keeps what it names."""
+    if config_spec.cute_asm_packet_sites and has_vector_lanes(config):
+        config[CUTE_ASM_PACKETS_KEY] = True
+
+
+def settle_asm_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Drop a ``cute_asm_packets`` that is on from a config that ends up
+    without vector lanes, in a kernel whose decoded configs take the knob
+    (``cute_asm_packet_sites``).
+
+    ``open_asm_packets`` reads the widths a config was decoded with, and
+    ``normalize`` can take the last of them away afterwards (a register-run
+    axis on one thread: ``_normalize_cute_register_runs``).  The knob moves
+    nothing without a lane loop of several elements, so the config that
+    turns it on there is the config that does not, and decoding a config's
+    own flat form gives the config back.  Runs behind every step of
+    ``normalize`` that settles the widths."""
+    if (
+        config_spec.cute_asm_packet_sites
+        and config.get(CUTE_ASM_PACKETS_KEY) is True
+        and not has_vector_lanes(config)
+    ):
+        del config[CUTE_ASM_PACKETS_KEY]
+
+
+def reopen_asm_packets(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """``open_asm_packets`` again for a decoded config whose
+    ``cute_vector_widths`` an override (``autotune_config_overrides``)
+    replaced: the knob follows the lanes the config runs with, not the
+    sampled ones the override threw away, so the candidates of a search with
+    fixed lanes render the same loads and stores and one with none carries no
+    knob.  A knob the overrides name themselves stays as they set it."""
+    if "cute_vector_widths" not in overrides or CUTE_ASM_PACKETS_KEY in overrides:
+        return
+    config.pop(CUTE_ASM_PACKETS_KEY, None)
+    open_asm_packets(config_spec, config)
+
+
 def _normalize_cute_scan_warp_totals(
     config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -5645,6 +5731,7 @@ def normalize_knobs(
     _normalize_accumulate_stores_sink(config, fix_invalid=fix_invalid)
     _normalize_cute_load_hint_forms(config, fix_invalid=fix_invalid)
     _normalize_cute_pointer_packets(config, fix_invalid=fix_invalid)
+    _normalize_cute_asm_packets(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_scan_warp_totals(config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -8262,6 +8349,7 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
             config.pop(key, None)
     open_load_hint_forms(config)
     open_pointer_packets(config_spec, config)
+    open_asm_packets(config_spec, config)
     open_scan_warp_totals(config_spec, config)
 
 
@@ -8699,6 +8787,7 @@ class CuteSearchSurface(BackendSearchSurface):
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
     ) -> None:
         normalize_after_defaults(config_spec, config, fix_invalid=fix_invalid)
+        settle_asm_packets(config_spec, config)
 
     def normalize_recurrence_families(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
@@ -8764,6 +8853,7 @@ class CuteSearchSurface(BackendSearchSurface):
         prepare_override_normalization(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
         reopen_pointer_packets(config_spec, config, overrides)
+        reopen_asm_packets(config_spec, config, overrides)
         # The partition, then a page order, which the partition must
         # run, then a depth of the raw V ring, which the partition's CTA
         # must hold, and its count in tiles, then the spare warp's look,

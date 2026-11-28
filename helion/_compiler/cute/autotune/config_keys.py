@@ -293,6 +293,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scalar_load_hints",
     "cute_narrow_load_hints",
     "cute_pointer_packets",
+    "cute_asm_packets",
     "cute_scan_warp_totals",
 )
 # The knobs that carry ``load_eviction_policies`` onto load forms which
@@ -308,6 +309,12 @@ CUTE_LOAD_HINT_FORM_KEYS: tuple[str, ...] = (
 # The packet form of the accesses through a device pointer (a stack tensor's
 # lanes), which were single elements before the knob existed.
 CUTE_POINTER_PACKETS_KEY = "cute_pointer_packets"
+# The packets of a lane loop whose arithmetic has inline assembly proven to
+# be scalar arithmetic, where the plain packet staging does not take the
+# loop first (rows of a stack tensor, a packed call, two lanes, a kernel
+# without pointwise facts, among the loops it declines): any inline assembly
+# kept such a loop to single elements before the knob existed.
+CUTE_ASM_PACKETS_KEY = "cute_asm_packets"
 # How a scan over several warps carries between them: one warp-level scan
 # of the warp totals (``scan_ops.scan_warp_totals``) or every thread folding
 # them.  An absent key means the warp scan for a scan that computes in

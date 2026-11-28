@@ -201,6 +201,7 @@ class Config(Mapping[str, object]):
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
         cute_pointer_packets: bool | None = None,
+        cute_asm_packets: bool | None = None,
         cute_scan_warp_totals: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
@@ -764,6 +765,41 @@ class Config(Mapping[str, object]):
                 narrower (which the backend widens to 32 bits), the autotuner
                 does not set it, and the lanes of a stack tensor
                 keep their element loads and stores under every config.
+            cute_asm_packets: Keep the packets of a vector lane loop
+                (``cute_vector_widths``) whose arithmetic has inline assembly
+                (``hl.inline_asm_elementwise``) that is declared pure and is
+                scalar arithmetic on registers alone: no memory operand, no
+                branch, no special register. Such a call computes one lane's
+                value from that lane's values, as any other arithmetic does,
+                and stays as written, once per lane; the loads and stores
+                around it move in the packets a loop without the call takes.
+                Values and their order are unchanged. The loops it concerns
+                are all but those the plain packet staging takes first, and
+                those with ``hl.rand``, which another pass owns. That
+                staging runs only in a kernel of pointwise facts and takes
+                only a loop of 4, 8 or 16 lanes with ordinary loads, one
+                store apart from them and no packed call (``pack``); what it
+                takes, it takes around unpacked assembly with or without the
+                option. Off by default: in every other loop (rows of a stack
+                tensor, a packed call, two lanes, a kernel without pointwise
+                facts, among those the staging declines) such a call keeps
+                the loads and stores to single elements, as it always has.
+                A loop that takes its packets through this option keeps the
+                masks of its loads and stores as the run-time values they
+                are: where a loop without assembly drops a select whose mask
+                is known to hold, this one keeps it, since assembly cannot
+                take the constant such a mask would become. The
+                autotuner sets it on every config it tries that gives vector
+                lanes to a kernel with such assembly and no matmul; for a
+                kernel with a matmul it leaves the option out, and a config
+                keeps the value it names. A kernel without such assembly
+                (and without a matmul) renders the same code with or without
+                it, and a config that turns it on there is the config that
+                does not; so is, in a kernel with such assembly, a config
+                that turns it on without vector lanes. A binding whose code
+                an AOT bundle without versions may hold keeps the single
+                elements under the option: the bundle runs the code for
+                inputs at any address, and the packets need an aligned one.
             cute_scan_warp_totals: How a scan over more than one warp of
                 threads (``torch.cumsum`` / ``hl.associative_scan`` along a
                 tile axis) carries between its warps. Each warp scans its own
@@ -1082,6 +1118,7 @@ class Config(Mapping[str, object]):
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
             "cute_pointer_packets": cute_pointer_packets,
+            "cute_asm_packets": cute_asm_packets,
             "cute_scan_warp_totals": cute_scan_warp_totals,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
@@ -1438,6 +1475,10 @@ class Config(Mapping[str, object]):
     @property
     def cute_pointer_packets(self) -> bool:
         return self.config.get("cute_pointer_packets") is True
+
+    @property
+    def cute_asm_packets(self) -> bool:
+        return self.config.get("cute_asm_packets") is True
 
     @property
     def cute_scan_warp_totals(self) -> bool | None:

@@ -1366,6 +1366,13 @@ class ConfigSpec:
         # the configs it decodes ``cute_pointer_packets`` where they have
         # vector lanes (``pointer_packets.has_device_pointer_accesses``).
         self.cute_pointer_packet_sites = False
+        # Set by DeviceIR analysis: whether the kernel has inline assembly
+        # (``hl.inline_asm_elementwise``) that is declared pure and proven to
+        # be scalar arithmetic, the compiler's own uniform stream
+        # (``hl.rand``) apart.  The search then gives the configs it decodes
+        # ``cute_asm_packets`` where they have vector lanes
+        # (``asm_packets.has_scalar_arithmetic_assembly``).
+        self.cute_asm_packet_sites = False
         # Set by DeviceIR analysis: whether the kernel has a scan
         # (``torch.cumsum``, ``hl.associative_scan``), none in a kernel with a
         # matmul or without static shapes.  The search then gives the configs

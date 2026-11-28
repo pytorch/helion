@@ -128,6 +128,7 @@ def rewrite(
     store_tiers: bool = False,
     register_tensors: bool = False,
     device_pointers: bool = False,
+    inline_asm: bool = False,
 ) -> tuple[ast.Module, int]:
     tree = ast.parse(source)
     function = tree.body[0]
@@ -151,6 +152,7 @@ def rewrite(
         if register_tensors
         else frozenset(),
         device_pointers=device_pointers,
+        inline_asm=inline_asm,
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed
@@ -165,6 +167,7 @@ def execute(
     int64: Callable[..., Any] = int,
     extra_args: tuple[object, ...] = (),
     out_stride: tuple[int, ...] = (1,),
+    extra_globals: dict[str, object] | None = None,
 ) -> tuple[list[float], dict[str, int]]:
     stats = dict.fromkeys(
         ("scalar_loads", "scalar_stores", "vector_loads", "vector_stores"), 0
@@ -195,6 +198,7 @@ def execute(
         # The printer's integer remainder (integer_helpers.python_mod): the
         # floor remainder, Python's own.
         "_cute_python_mod": operator.mod,
+        **(extra_globals or {}),
     }
     Uint32.mlir_type = "i32"
     exec(compile(tree, "<affine-lane-check>", "exec"), namespace)

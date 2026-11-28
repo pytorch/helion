@@ -40,7 +40,7 @@ pytestmark = pytest.mark.cpu_only
 # ``VALID_KEYS``.
 _BASE_VALID_KEYS = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_pipeline
-    cute_affine_scan_schedule cute_async_load_cache cute_async_load_group_rows
+    cute_affine_scan_schedule cute_asm_packets cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
     cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16_kv_attn_bn cute_bf16_kv_attn_ctas cute_bf16_kv_attn_rev cute_bf16_kv_attn_tail
@@ -239,7 +239,7 @@ _BASE_VALID_KEYS = """
 
 # ``BACKEND_SPECIFIC_KEYS``.
 _BASE_BACKEND_SPECIFIC_KEYS = """
-    cross_loop_pipeline cute_affine_scan_schedule cute_async_load_cache
+    cross_loop_pipeline cute_affine_scan_schedule cute_asm_packets cute_async_load_cache
     cute_async_load_group_rows cute_async_load_lookahead cute_async_load_stages
     cute_async_store_policy cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16_kv_attn_bn cute_bf16_kv_attn_ctas cute_bf16_kv_attn_rev cute_bf16_kv_attn_tail
@@ -435,7 +435,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
 
 # ``_CUTE_IMPLICIT_DEFAULT_KEYS``.
 _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
-    atomic_indexing cute_async_load_cache cute_async_load_group_rows
+    atomic_indexing cute_asm_packets cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
     cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16_kv_attn_bn cute_bf16_kv_attn_ctas cute_bf16_kv_attn_rev cute_bf16_kv_attn_tail
@@ -506,7 +506,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
 # ``{k in VALID_KEYS: CuteBackend().supports_config_key(k)}``.
 _BASE_CUTE_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_pipeline
-    cute_affine_scan_schedule cute_async_load_cache cute_async_load_group_rows
+    cute_affine_scan_schedule cute_asm_packets cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
     cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16_kv_attn_bn cute_bf16_kv_attn_ctas cute_bf16_kv_attn_rev cute_bf16_kv_attn_tail
