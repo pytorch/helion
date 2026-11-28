@@ -12,7 +12,9 @@ positionally in the order ``inputs`` returns them:
   its example in ``examples/`` checks Helion against; also what
   ``torch_compile`` compiles.
 - ``helion(*inputs)``: for a nightly kernel, the Helion example the
-  dashboard runs; for an LLM operator, kernels of ``_llm_kernels.py``.
+  dashboard runs (int4_gemm's copy of it in ``_int4_gemm_metal.py``); for
+  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's of
+  ``_affine_qmm_rounded.py``).
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
@@ -29,7 +31,11 @@ is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); and
 every kernel uses the same timing budgets, where ``benchmarks/run.py`` raises
 gemm's ``--rep`` to 3000 ms; and grouped_gemm's ``helion`` runs a kernel of
 this package (``_grouped_gemm_grid``) rather than the example's, so that its
-config chooses the launch (see ``grouped_gemm.py``).
+config chooses the launch (see ``grouped_gemm.py``); qmm_affine4's runs
+``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
+its many-row cells multiply fp16 operands as MLX's do (see its docstring);
+and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
+zero fill of its output.
 """
 
 from __future__ import annotations
