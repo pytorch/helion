@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -15,8 +16,10 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
 from helion._compiler.cute.resident_reductions import proven_resident_tensor_alignments
+from helion._compiler.cute.smem_footprint import kernel_smem_footprint
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_function import TensorArg
+from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
@@ -134,6 +137,104 @@ def test_original_normalization_seeds_survive_search_and_emit_resident_pipeline(
             else:
                 assert "_cute_resident_load_vector" in code
                 assert "_cute_resident_copy_async" not in code
+
+
+@pytest.mark.parametrize(
+    ("capability", "optin_bytes", "wide_stage_renders"),
+    [((8, 0), 166912, False), ((9, 0), 232448, True)],
+)
+def test_a_staged_row_group_keeps_to_the_static_shared_memory_of_its_target(
+    capability: tuple[int, int], optin_bytes: int, wide_stage_renders: bool
+) -> None:
+    # The stage is static shared memory.  Below sm_90 libNVVM compiles 48 KiB
+    # of it, whatever a block opts in to (166912 bytes on an A100): the
+    # per-block check refuses a stage past that, where the DSL's compile
+    # would fail.  The two slots of two tensors' 4096 BF16 features are
+    # 32 KiB for one row and 64 KiB for a two-row group, and two staged
+    # scalars a row add 16 and 32 bytes.
+    kernel, args = _kernel_and_arguments(
+        "layer_norm", torch.bfloat16, static_shapes=True
+    )
+    with cpu_render_target(
+        capability=capability,
+        smem_capacity_bytes=optin_bytes,
+        reduction_smem_budget_bytes=optin_bytes,
+    ):
+        bound = cpu_bind(kernel, args, capability=capability)
+        host = bound.host_function
+        assert host is not None
+        seeds = CuteResidentReductionHeuristic.get_seed_configs(
+            bound.env, host.device_ir
+        )
+
+        def staged(threads: int, group_rows: int) -> helion.Config:
+            return next(
+                seed
+                for seed in seeds
+                if seed.config["cute_reduction_schedule"] == "pipelined"
+                and max(seed.num_threads) == threads
+                and seed.config["cute_reduction_group_rows"] == group_rows
+            )
+
+        assert "_cute_resident_copy_async" in bound.to_code(staged(128, 1))
+        if wide_stage_renders:
+            assert "_cute_resident_copy_async" in bound.to_code(staged(256, 2))
+        else:
+            with pytest.raises(
+                helion.exc.BackendUnsupported,
+                match="65568 bytes of shared memory, over the 49152-byte",
+            ):
+                bound.to_code(staged(256, 2))
+
+
+@pytest.mark.parametrize(("rows", "counted"), [(0, False), (4, True)])
+def test_the_per_block_check_leaves_out_the_stage_of_a_row_range_without_a_row(
+    rows: int, counted: bool
+) -> None:
+    # A row loop over a dim of its own has static bounds.  Over no rows the
+    # lowering still writes the stage: its prologue under a test that is
+    # never true (``if 0 < 0``, and ``if 0 + trip < 0`` for the deeper ring)
+    # and a row loop of no trips, which the compiler drops with the stage.
+    # The per-block check counts no stage there, and counts that of four rows.
+    args = (
+        torch.empty((), dtype=torch.bfloat16),
+        torch.empty(512),
+        torch.empty((64, rows)),
+        torch.empty((64, rows, 512), dtype=torch.bfloat16),
+    )
+    with (
+        mock_cuda_unavailable(),
+        patch(
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+            return_value=232448,
+        ),
+    ):
+        bound = cpu_bind(_split_rows_rms_norm_bwd, args)
+        host = bound.host_function
+        assert host is not None
+        heuristic = CuteResidentReductionHeuristic
+        # One pipelined seed for each ring depth: the prologue has two forms.
+        staged: dict[int, helion.Config] = {}
+        for seed in (
+            *(heuristic.get_seed_configs(bound.env, host.device_ir) or []),
+            *heuristic.pipeline_depth_seed_configs(bound.env, host.device_ir),
+        ):
+            if seed.config["cute_reduction_schedule"] == "pipelined":
+                staged.setdefault(
+                    seed.config.get("cute_reduction_pipeline_depth", 2), seed
+                )
+        assert set(staged) == {2, 4}
+        for seed in staged.values():
+            code = bound.to_code(seed)
+            assert "_cute_resident_copy_async" in code
+            kernel = next(
+                node
+                for node in ast.parse(code).body
+                if isinstance(node, ast.FunctionDef) and node.decorator_list
+            )
+            # As ``check_smem_budget`` reads it: with the kernel's formals.
+            low = kernel_smem_footprint(kernel, {}, resident_stages=True).low
+            assert (low > 0) is counted
 
 
 @pytest.mark.parametrize("kind", ["layer_norm", "rms_norm"])
