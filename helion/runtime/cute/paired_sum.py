@@ -37,7 +37,10 @@ if TYPE_CHECKING:
 # check (MPS added to the accepted devices); the pinned header hashes below are
 # unchanged. The 2026-10-14 pin had been audited against 332a69317e (2026-08-29
 # nightly, main e2dee2a4b9): the reduction tree and the per-element cast
-# rounding were unchanged there too.
+# rounding were unchanged there too. A new pin also compares
+# BinaryDivTrueKernel.cu, whose division by a scalar the scaled full sum
+# reproduces (full_sum._reciprocal_factor); it is the same at the three pins
+# named here.
 _ATEN_SUM_GIT = "bb84fa86fa8ba26f77e2cbdc3c8e7820b7c3b18f"
 _ATEN_SUM_HEADERS = {
     "ATen/native/cuda/thread_constants.h": "61e0f733a01a729f96036cd84b78645731d126534f3ecc972a3e91d3c37416d2",
