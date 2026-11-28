@@ -46,6 +46,12 @@ class StructuralPolicy(Protocol):
         """Snapshot the effective structural settings without activating them."""
         ...
 
+    def matches_settings(self, settings: Settings) -> bool:
+        """Whether :meth:`from_settings` of ``settings`` is this policy,
+        without building one: every call of a policy-bound kernel asks.  False
+        where :meth:`from_settings` would raise."""
+        ...
+
 
 class StructuralConfig:
     """A detached Config snapshot and the policy that defines its axes.
