@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.overrides import TorchFunctionMode
+from torch.utils._python_dispatch import TorchDispatchMode
 
 import helion
 from helion._compiler.cute.host_full_sum import prove_host_full_sum
@@ -18,7 +20,9 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 import helion.language as hl
+from helion.runtime.cute import full_sum
 from helion.runtime.cute.full_sum import full_sum_plan
+from helion.runtime.cute.full_sum import try_full_sum
 from helion.runtime.cute.paired_sum import _compatible_aten_sum
 
 if TYPE_CHECKING:
@@ -320,12 +324,15 @@ def test_unproven_sites_keep_the_host_call(
         assert "_cute_try_full_sum(" not in _host_code(bound, "off")
 
 
-def test_runtime_helper_declines_unsupported_tensors() -> None:
-    from helion.runtime.cute.full_sum import try_full_sum
-
+def test_runtime_helper_declines_unsupported_tensors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def forbidden(*args: object, **kwargs: object) -> None:
         raise AssertionError("no launch expected")
 
+    # The helper asks the library build first: admit it, so that an unaudited
+    # build is not what declines these calls.
+    monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
     for tensor in (
         torch.zeros(128),  # cpu
         torch.zeros((2, 64), device=torch.device("meta")),  # rank
@@ -348,6 +355,57 @@ def test_runtime_helper_declines_unsupported_tensors() -> None:
             torch.zeros(128, device=DEVICE, requires_grad=True),
         ):
             assert try_full_sum(tensor, mean=False, _launcher=forbidden) is None
+
+
+def test_runtime_helper_declines_under_a_mode_before_any_tensor_operation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A divisor's reciprocal is computed with tensors. Under a mode of the
+    # caller the helper must decline before it: the mode would see those
+    # operations, and a device mode would move or refuse them.
+    class FunctionMode(TorchFunctionMode):
+        def __torch_function__(self, func, types, args=(), kwargs=None):
+            raise AssertionError("the helper called a torch function under a mode")
+
+    class DispatchMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            raise AssertionError("the helper dispatched an operation under a mode")
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("no launch expected")
+
+    monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: True)
+    tensor = torch.zeros(128)
+    for mode in (FunctionMode(), DispatchMode(), torch.device("meta")):
+        with mode:
+            assert (
+                try_full_sum(tensor, mean=False, divisor=2, _launcher=forbidden) is None
+            )
+
+
+def test_runtime_helper_declines_an_unaudited_build_before_every_other_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("an unaudited build must decline first")
+
+    # The proofs cost host time on every call of the kernel; on a build that
+    # admits no call they must not run. Neither the divisor, the dispatch
+    # state nor the argument is read: the argument here is no tensor.
+    monkeypatch.setattr(full_sum, "_compatible_aten_sum", lambda: False)
+    monkeypatch.setattr(torch._C, "_is_torch_function_mode_enabled", forbidden)
+    monkeypatch.setattr(full_sum, "_reciprocal_factor", forbidden)
+    monkeypatch.setattr(full_sum, "_get_current_dispatch_mode_stack", forbidden)
+    monkeypatch.setattr(full_sum, "_ordinary_tensor", forbidden)
+    assert (
+        try_full_sum(
+            object(),
+            mean=False,
+            divisor=2,
+            _launcher=forbidden,
+        )
+        is None
+    )
 
 
 @_requires_pinned_aten_build
@@ -396,7 +454,6 @@ def test_scaled_total_is_bit_identical_to_torch(rows: int) -> None:
 def test_divisor_values_share_one_compiled_kernel() -> None:
     from helion._compiler.cute.full_sum_runtime import full_sum_kernel
     from helion.runtime import default_cute_launcher
-    from helion.runtime.cute.full_sum import try_full_sum
 
     torch.manual_seed(1037)
     # A length no other test reduces: its ``(numel, width, scale)`` kernel is
