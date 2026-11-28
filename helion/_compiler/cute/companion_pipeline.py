@@ -25,10 +25,31 @@ about the roots and their dependencies, none about a particular kernel:
   constant block size 1, the producers' task counts agree, and task ``r`` of
   each is its work for row ``r``.  A producer has no atomic access and no
   store without an allocation identity;
-* the allocations a producer stores and the consumer accesses are its shared
-  tensors (some producer has one), each stored under one name; the consumer
-  only loads them.  The consumer stores nothing a producer accesses and has
-  no access without an allocation identity;
+* the allocations a producer stores and the consumer loads are its shared
+  tensors (some producer has one), each stored under one name.  The consumer
+  has no access without an allocation identity, and stores nothing a
+  producer accesses but windows of a flat tensor (next item);
+* one flat tensor of the caller may take stores of a producer and of the
+  consumer where no root loads it and each lays rows out from a base that
+  is one value of the launch: the producer a row a task from element
+  ``table[index] // divisor`` on, each row's place a product of 64 bits,
+  the consumer a window of its worklist's program
+  (``fragment_epilogue.worklist_window``), every group's rows from the one
+  position its field names.  Stores into windows that lie apart need no
+  order, and nothing but the two integers says whether they do: the launch
+  compares them in 64 bits before any root stores, and keeps the order of
+  the source where they meet (``CompanionWindows``; ``companion_device.py``,
+  Alias guard).  The integers lie in tensors no root stores, under their
+  own name or as the memory of another tensor.  A window is
+  the rows its root can store: where every store a root has into the tensor
+  is masked by a row count of the launch (a producer's ``row <
+  table[index]``; a worklist's rows of a group, which end below an integer
+  of its layout), the launch compares those rows
+  (``CompanionWindowRows``), and a tensor laid out for the rows of a call
+  takes both.  The worklist's stores are masked so: a layout's integer
+  that is negative or past the worklist's rows gives a group rows outside
+  the window, which the worklist stores wherever their index lies inside
+  the tensor, and the launch keeps the order of the source for it;
 * the producers are independent: none accesses an allocation another stores,
   so their tasks may run in any order;
 * what a root stores is no memory another root reaches under another
@@ -108,7 +129,10 @@ from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
 
 from ... import exc
+from ...language import _tracing_ops
 from ...language import memory_ops
+from ...language import tile_ops
+from ...language import view_ops
 from ...language.inline_asm_ops import inline_asm_elementwise
 from ...language.tunable_ops import register_block_size
 from ...runtime.kernel import Kernel
@@ -122,6 +146,7 @@ from ..type_info import CallableType
 from ..type_info import TensorType
 from .companion_config import WARPS_MAX
 from .companion_device import OWN_NAMES
+from .fragment_epilogue import worklist_window
 from .ordered_phases import _capture_phase_bundle
 from .promote_output_axis import _fresh_tensors
 from .pure_lane_packets import is_pure_scalar_assembly
@@ -201,6 +226,147 @@ class CompanionAddresses:
 
 
 @dataclasses.dataclass(frozen=True)
+class CompanionWindowBase:
+    """Where a root's rows start in a flat tensor: element
+    ``(table[index] // divisor) * scale``, one value of the launch."""
+
+    # The one-dimensional tensor of integers that holds the value, by its
+    # host name: contiguous, read by the root and stored by none.
+    table: str
+    index: int
+    divisor: int
+    scale: int
+    # Bytes of one of the table's integers.
+    itemsize: int
+
+
+@dataclasses.dataclass(frozen=True)
+class CompanionWindowRows:
+    """The rows of its window a root can store, where its stores say: those
+    below the largest of ``count`` integers of ``table`` from ``first`` on,
+    values of the launch.  A producer's limit that is negative reads as
+    zero; an integer of a worklist's layout that is negative, or past the
+    worklist's rows, makes the launch keep the order of the source."""
+
+    # The one-dimensional tensor of integers, by its host name: contiguous,
+    # read by the root and stored by none.
+    table: str
+    first: int
+    count: int
+    # Bytes of one of the table's integers.
+    itemsize: int
+
+
+# Capability markers: kernels outside this repository read them by module
+# and name before they have a producer and the consumer store windows of one
+# flat tensor (``CompanionWindows``), and keep the two loops in launches of
+# their own when the marker is missing or not 1.  The second says that the
+# launch compares the rows the two roots can store (``CompanionWindowRows``),
+# so that a tensor laid out for the rows of a call takes both.
+COMPANION_WINDOWS_ABI = 1
+COMPANION_LIVE_WINDOWS_ABI = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class CompanionWindows:
+    """A caller's flat tensor that a producer and the consumer both store
+    and no root loads: each lays rows out from a base the launch reads, and
+    the launch compares the two windows before any root stores (module
+    docstring)."""
+
+    # The tensor, by its host name, and its elements.
+    name: str
+    elements: int
+    # The producer that stores into it, by its index.
+    producer: int
+    # Its rows: from its base, a row every ``mover_pitch`` elements for each
+    # of its ``mover_rows`` tasks, ``mover_elements`` to the end of the last.
+    mover: CompanionWindowBase
+    mover_elements: int
+    mover_rows: int
+    mover_pitch: int
+    # The tasks that can store: every store the producer has into the tensor
+    # is masked by ``row < table[first]``.  None where one is not: every task
+    # may store.
+    mover_live: CompanionWindowRows | None
+    # The consumer's rows, a window of its worklist's program
+    # (``fragment_epilogue.worklist_window``): from its base, a row of
+    # ``worklist_pitch`` elements for each of the worklist's
+    # ``worklist_rows`` rows.
+    worklist: CompanionWindowBase
+    worklist_elements: int
+    worklist_rows: int
+    worklist_pitch: int
+    # The rows it can store: a group's rows start at one integer of the
+    # worklist's layout and end below another (the mask of every store it has
+    # into the tensor), so none lies at or past the largest, and none ahead
+    # of row 0 or past the worklist's rows where every integer lies in
+    # ``[0, worklist_rows]``.  The analysis names windows only with it; None
+    # in facts built otherwise: every row of the worklist, and no other, may
+    # be stored.
+    worklist_live: CompanionWindowRows | None
+
+    def apart(
+        self,
+        saved: int,
+        field: int,
+        mover_limit: int | None = None,
+        worklist_end: int | None = None,
+        worklist_begin: int | None = None,
+    ) -> bool:
+        """What the launch's guard decides about these two windows for the
+        integers it reads (``companion_device``'s check of ``GuardWindows``):
+        whether they let the roots run side by side.  ``saved`` is the
+        producer's base and ``field`` the worklist's; ``mover_limit`` is the
+        integer ``mover_live`` names, ``worklist_end`` the largest of those
+        ``worklist_live`` names and ``worklist_begin`` the smallest (None,
+        or where the facts name none: every row of the root, and for the
+        smallest an integer inside the worklist's rows).
+
+        The windows lie apart where the producer's base names rows of the
+        tensor (it is not negative, and the rows the producer can store end
+        inside the tensor: past it the index type of its store says where
+        they land, if anywhere), the worklist's rows are a window of the
+        tensor (the field is not negative and the rows end inside the
+        tensor: the worklist stores what lies inside the tensor of any
+        others; and no integer of its layout is negative or past the
+        worklist's rows: such a group has rows outside the window), and the
+        rows the two can store share no element.  It is the verdict on this
+        pair alone:
+        the launch runs the roots side by side where every check of its
+        guard passes, those of its address tables and of its other windows
+        too.  A caller that lays the tensor out can ask this much before it
+        launches."""
+        kept = self.mover_elements
+        if self.mover_live is not None and mover_limit is not None:
+            # To the end of the last task that stores; nothing without one,
+            # whatever a row's columns are to the pitch.
+            gap = self.mover_rows * self.mover_pitch - self.mover_elements
+            live = min(max(mover_limit, 0), self.mover_rows)
+            kept = max(live * self.mover_pitch - gap, 0) if live else 0
+        taken = self.worklist_elements
+        if (
+            self.worklist_live is not None
+            and worklist_begin is not None
+            and not 0 <= worklist_begin <= self.worklist_rows
+        ):
+            return False
+        if self.worklist_live is not None and worklist_end is not None:
+            if not 0 <= worklist_end <= self.worklist_rows:
+                return False
+            taken = worklist_end * self.worklist_pitch
+        rows = field // self.worklist.divisor * self.worklist.scale
+        save = saved // self.mover.divisor * self.mover.scale
+        return (
+            saved >= 0
+            and field >= 0
+            and (kept == 0 or save + kept <= self.elements)
+            and rows + taken <= self.elements
+            and (kept == 0 or taken == 0 or save >= rows + taken or rows >= save + kept)
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class CompanionProducer:
     """What the device IR proves about one producer root (module docstring)."""
 
@@ -251,6 +417,9 @@ class CompanionFacts:
     # apart (``_stores_lie_apart``), each argument by its path in a call
     # (``ArgumentPath``).
     apart: tuple[tuple[ArgumentPath, ArgumentPath], ...] = ()
+    # The flat tensors a producer and the consumer both store, whose windows
+    # the launch's guard compares.
+    windows: tuple[CompanionWindows, ...] = ()
 
 
 @dataclasses.dataclass
@@ -502,6 +671,533 @@ def _address_tables(
     return tables
 
 
+def _integer(value: object) -> int | None:
+    """An integer a subscript names: a literal, or a size the binding made
+    static."""
+    if isinstance(value, torch.fx.Node):
+        value = value.meta.get("val")
+    if type(value) is int:
+        return value
+    if isinstance(value, torch.SymInt):
+        env = CompileEnvironment.current()
+        expression = env.specialize_expr(env.shape_env.replace(value._sympy_()))
+        if isinstance(expression, sympy.Integer):
+            return int(expression)
+    return None
+
+
+def _binary(node: object, target: object) -> tuple[object, object] | None:
+    """The operands of ``node`` where it is the call ``target(a, b)``."""
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is target
+        and not node.kwargs
+        and len(node.args) == 2
+    ):
+        return node.args[0], node.args[1]
+    return None
+
+
+def _as_int64(node: object) -> object:
+    """``node`` without the conversions to 64-bit integers around it."""
+    while (
+        isinstance(node, torch.fx.Node)
+        and node.target is torch.ops.prims.convert_element_type.default
+        and len(node.args) == 2
+        and node.args[1] is torch.int64
+    ):
+        node = node.args[0]
+    return node
+
+
+def _tile_block(env: CompileEnvironment, node: object, target: object) -> int | None:
+    """The block of a tile whose begin or index ``node`` is (``target``)."""
+    node = _as_int64(node)
+    if not (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is target
+        and len(node.args) == 1
+        and isinstance(node.args[0], torch.fx.Node)
+    ):
+        return None
+    return env.resolve_block_id(node.args[0].meta.get("val"))
+
+
+def _launch_integer(
+    node: object,
+) -> tuple[torch.fx.Node, int, int] | None:
+    """``(table, index, divisor)`` of ``table[index] // divisor`` (the division
+    optional): one element of a one-dimensional host tensor of integers,
+    loaded without a mask.  The division is one of the table's integers: a
+    divisor they do not hold is another number there (it wraps), and is
+    none the launch could divide by."""
+
+    divisor: int | None = 1
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is torch.ops.aten.div.Tensor_mode
+        and node.kwargs == {"rounding_mode": "floor"}
+        and len(node.args) == 2
+    ):
+        divisor = _integer(node.args[1])
+        node = node.args[0]
+    if not (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is memory_ops.load
+        and len(node.args) == 4
+        and node.args[2:] == (None, None)
+        and isinstance(table := node.args[0], torch.fx.Node)
+        and table.op == "call_function"
+        and table.target is _tracing_ops._host_tensor
+        and isinstance(node.args[1], (list, tuple))
+        and len(node.args[1]) == 1
+    ):
+        return None
+    values = table.meta.get("val")
+    index = _integer(node.args[1][0])
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.ndim != 1
+        or values.dtype not in (torch.int32, torch.int64)
+        or index is None
+        or not 0 <= index < values.shape[0]
+        or divisor is None
+        or not 0 < divisor <= torch.iinfo(values.dtype).max
+    ):
+        return None
+    return table, index, divisor
+
+
+def _mover_window(
+    env: CompileEnvironment, store: torch.fx.Node
+) -> tuple[torch.fx.Node, int, int, int, int, int] | None:
+    """What a producer's store ``buffer[base + row * pitch + column]`` into a
+    flat tensor names: ``(table, index, divisor, pitch, row block, column
+    block)``, where ``base = table[index] // divisor`` (the division
+    optional) is one value of the launch, ``row`` the begin of a tile and
+    ``column`` the index of another; None for any other subscript.  The
+    row is written ``value * 0 + row`` with a 64-bit ``value`` (the base,
+    where it is one), which makes ``row * pitch`` a product of 64 bits, as
+    the guard's is: one of 32 bits wraps where the guard's does not, and a
+    plain ``row * pitch`` is a product of the trace's integers, which this
+    does not read.  The sums are of 64 bits as well: the place of the row,
+    and the subscript, whose column a tile gives in the kernel's index type
+    and the kernel converts (a sum with an unconverted column is one of the
+    column's bits, whatever the place is)."""
+
+    subscripts = store.args[1] if len(store.args) > 1 else None
+    if not (
+        store.target is memory_ops.store
+        and isinstance(subscripts, (list, tuple))
+        and len(subscripts) == 1
+    ):
+        return None
+    add, mul = torch.ops.aten.add.Tensor, torch.ops.aten.mul.Tensor
+    flat = _binary(subscripts[0], add)
+    if flat is None:
+        return None
+    slot, column = flat
+    column_block = _tile_block(env, column, tile_ops.tile_index)
+    placed = _binary(slot, add)
+    if placed is None or column_block is None:
+        return None
+    base, scaled = placed
+    rows = _binary(scaled, mul)
+    start = _launch_integer(base)
+    if rows is None or start is None:
+        return None
+    row, pitch = rows[0], _integer(rows[1])
+    widened = _binary(row, add)
+    if widened is not None:
+        # ``value * 0 + row``: the row as an integer of the value's width.
+        zero = _binary(widened[0], mul)
+        if zero is None or _integer(zero[1]) != 0:
+            return None
+        row = widened[1]
+    row_block = _tile_block(env, row, tile_ops.tile_begin)
+    if row_block is None or pitch is None or pitch <= 0:
+        return None
+    for computed in (scaled, slot, subscripts[0]):
+        value = (
+            computed.meta.get("val") if isinstance(computed, torch.fx.Node) else None
+        )
+        if not (isinstance(value, torch.Tensor) and value.dtype is torch.int64):
+            return None
+    table, index, divisor = start
+    return table, index, divisor, pitch, row_block, column_block
+
+
+def _mover_limit(
+    env: CompileEnvironment, store: torch.fx.Node, row_block: int
+) -> tuple[torch.fx.Node, int] | None:
+    """``(table, index)`` where ``store`` is masked by ``row < table[index]``:
+    the row the begin of ``row_block``'s tile, the integer one element of a
+    one-dimensional host tensor, loaded without a mask.  Tasks from that
+    integer on store nothing through it."""
+
+    mask = store.args[3] if len(store.args) > 3 else None
+    compared = _binary(mask, torch.ops.aten.gt.Scalar)
+    limit = None if compared is None else _launch_integer(compared[0])
+    if (
+        compared is None
+        or limit is None
+        or limit[2] != 1
+        or _tile_block(env, compared[1], tile_ops.tile_begin) != row_block
+    ):
+        return None
+    return limit[0], limit[1]
+
+
+def _without_new_axis(node: object) -> object:
+    """``node`` without a trailing new axis (``value[:, None]``)."""
+
+    if (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is view_ops.subscript
+        and not node.kwargs
+        and len(node.args) == 2
+        and isinstance(node.args[1], (list, tuple))
+        and list(node.args[1]) == [slice(None, None, None), None]
+    ):
+        return node.args[0]
+    return node
+
+
+def _layout_entry(node: object) -> tuple[torch.fx.Node, object] | None:
+    """``(layout, index)`` of ``layout[index]``: one element of a
+    one-dimensional host tensor of integers, loaded without a mask."""
+
+    if not (
+        isinstance(node, torch.fx.Node)
+        and node.op == "call_function"
+        and node.target is memory_ops.load
+        and len(node.args) == 4
+        and node.args[2:] == (None, None)
+        and isinstance(table := node.args[0], torch.fx.Node)
+        and table.op == "call_function"
+        and table.target is _tracing_ops._host_tensor
+        and isinstance(node.args[1], (list, tuple))
+        and len(node.args[1]) == 1
+    ):
+        return None
+    values = table.meta.get("val")
+    if (
+        not isinstance(values, torch.Tensor)
+        or values.ndim != 1
+        or values.dtype not in (torch.int32, torch.int64)
+    ):
+        return None
+    return table, node.args[1][0]
+
+
+def _group_layout(
+    env: CompileEnvironment, store: torch.fx.Node, rows: object
+) -> torch.fx.Node | None:
+    """The layout of the rows ``store`` writes, or None: the host tensor
+    ``layout`` where ``rows`` is ``layout[g] + index`` of a tile and the
+    store's mask is ``index < layout[g + 1] - layout[g]`` (each may carry a
+    trailing new axis).  Every row the store writes then lies below
+    ``layout[g + 1]``, an integer of the layout."""
+
+    add, sub = torch.ops.aten.add.Tensor, torch.ops.aten.sub.Tensor
+    mask = store.args[3] if len(store.args) > 3 else None
+    placed = _binary(_without_new_axis(rows), add)
+    masked = _binary(_without_new_axis(mask), torch.ops.aten.lt.Tensor)
+    if placed is None or masked is None:
+        return None
+    start, index = placed
+    size = _binary(masked[1], sub)
+    first = _layout_entry(start)
+    block = _tile_block(env, index, tile_ops.tile_index)
+    if (
+        size is None
+        or first is None
+        or block is None
+        or size[1] is not start
+        or _tile_block(env, masked[0], tile_ops.tile_index) != block
+    ):
+        return None
+    end = _layout_entry(size[0])
+    following = None if end is None else _binary(end[1], add)
+    if (
+        end is None
+        or following is None
+        or end[0].args != first[0].args
+        or following[0] is not first[1]
+        or _integer(following[1]) != 1
+    ):
+        return None
+    return first[0]
+
+
+def _window_rows(
+    table: torch.fx.Node,
+    first: int,
+    count: int,
+    accesses: Sequence[TileAccess],
+    stored: set[int],
+) -> CompanionWindowRows | None:
+    """``count`` integers of ``table`` from ``first`` on as the rows a root
+    can store, or None where the table is not a contiguous tensor with a
+    name that the root (``accesses``) reads and no root stores (``stored``)."""
+    name = table.args[0] if table.args else None
+    values = table.meta.get("val")
+    loads = [
+        access
+        for access in accesses
+        if access.tensor_name == name and access.kind == "load"
+    ]
+    if not (
+        isinstance(name, str)
+        and isinstance(values, torch.Tensor)
+        and values.is_contiguous()
+        and loads
+        and all(access.allocation_id >= 0 for access in loads)
+        and not {access.allocation_id for access in loads} & stored
+    ):
+        return None
+    return CompanionWindowRows(
+        table=name, first=first, count=count, itemsize=values.element_size()
+    )
+
+
+def _window_base(
+    table: torch.fx.Node,
+    index: int,
+    divisor: int,
+    scale: int,
+    accesses: Sequence[TileAccess],
+    stored: set[int],
+) -> CompanionWindowBase | None:
+    """The base ``(table[index] // divisor) * scale`` of a root's window, or
+    None where the table is not a contiguous tensor with a name that the
+    root (``accesses``) reads and no root stores (``stored``)."""
+    name = table.args[0] if table.args else None
+    values = table.meta.get("val")
+    loads = [
+        access
+        for access in accesses
+        if access.tensor_name == name and access.kind == "load"
+    ]
+    if not (
+        isinstance(name, str)
+        and isinstance(values, torch.Tensor)
+        and values.is_contiguous()
+        and loads
+        and all(access.allocation_id >= 0 for access in loads)
+        and not {access.allocation_id for access in loads} & stored
+    ):
+        return None
+    return CompanionWindowBase(
+        table=name,
+        index=index,
+        divisor=divisor,
+        scale=scale,
+        itemsize=values.element_size(),
+    )
+
+
+def _row_tiles(row: object) -> list[torch.fx.Node]:
+    """The begins and indexes of tiles that the value ``row`` is computed
+    from, each once.  Every value of the expression is read once, however
+    often the expression uses it, and a load ends the walk: a group's first
+    row is a value the worklist loads, not a tile's."""
+    tiles: list[torch.fx.Node] = []
+    pending: list[object] = [row]
+    seen: set[torch.fx.Node] = set()
+    while pending:
+        item = pending.pop()
+        if (
+            not isinstance(item, torch.fx.Node)
+            or item in seen
+            or item.target is memory_ops.load
+        ):
+            continue
+        seen.add(item)
+        if item.target in (tile_ops.tile_index, tile_ops.tile_begin):
+            tiles.append(item)
+            continue
+        for argument in item.args:
+            pending.extend(
+                argument if isinstance(argument, (list, tuple)) else [argument]
+            )
+    return tiles
+
+
+def _stored_windows(
+    env: CompileEnvironment,
+    ir: DeviceIR,
+    producers: Sequence[Sequence[TileAccess]],
+    consumer: Sequence[TileAccess],
+    allocation: int,
+) -> CompanionWindows | None:
+    """The windows of ``allocation``, which the consumer and a producer both
+    store, or None where the launch could not tell them apart: no root loads
+    it, one producer stores rows of it from a base of the launch
+    (``_mover_window``), a row a task and the columns of one tile, and the
+    consumer's stores are one window of its worklist's program."""
+
+    graph = ir.tile_dependency_graph
+    assert graph is not None
+    roots = [*producers, consumer]
+    touching = [
+        [access for access in accesses if access.allocation_id == allocation]
+        for accesses in roots
+    ]
+    movers = [index for index, found in enumerate(touching[:-1]) if found]
+    names = {access.tensor_name for found in touching for access in found}
+    if (
+        len(movers) != 1
+        or len(names) != 1
+        or None in names
+        or any(access.kind != "store" for found in touching for access in found)
+    ):
+        return None
+    (producer,) = movers
+    (name,) = names
+    assert name is not None
+    stored = {
+        access.allocation_id
+        for accesses in roots
+        for access in accesses
+        if access.kind == "store"
+    }
+
+    def node_of(access: TileAccess) -> torch.fx.Node | None:
+        nodes = list(ir.graphs[access.graph_id].graph.nodes)
+        if not 0 <= access.graph_node_index < len(nodes):
+            return None
+        node = nodes[access.graph_node_index]
+        return node if node.target is memory_ops.store else None
+
+    def extent(root: int, block: int) -> int | None:
+        for axis in graph.task_families[root].axes:
+            # An axis whose block size is reused over another extent has none.
+            if axis.block_id != block or axis.extent is None:
+                continue
+            size = sympy.sympify(axis.extent)
+            if axis.canonical_origin and size.is_Integer:
+                return int(size)
+        return None
+
+    # The buffer: one dimension, every element where the tensor lays it.
+    first = node_of(touching[producer][0])
+    stored_into = first.args[0] if first is not None else None
+    buffer = (
+        stored_into.meta.get("val") if isinstance(stored_into, torch.fx.Node) else None
+    )
+    if not (
+        isinstance(buffer, torch.Tensor) and buffer.ndim == 1 and buffer.is_contiguous()
+    ):
+        return None
+    elements = int(buffer.shape[0])
+
+    # The mover's rows: task ``r`` writes the columns of one tile from
+    # element ``base + r * pitch`` on.
+    family = graph.task_families[producer]
+    forms = set()
+    saves: list[torch.fx.Node] = []
+    for access in touching[producer]:
+        node = node_of(access)
+        found = None if node is None else _mover_window(env, node)
+        if node is None or found is None:
+            return None
+        forms.add(found)
+        saves.append(node)
+    if len(forms) != 1:
+        return None
+    ((table, index, divisor, pitch, row_block, column_block),) = forms
+    tasks = extent(producer, row_block)
+    columns = extent(producer, column_block)
+    if (
+        row_block != family.axes[0].block_id
+        or column_block == row_block
+        or tasks is None
+        or columns is None
+        or tasks < 1
+        or columns < 1
+    ):
+        return None
+    mover = _window_base(table, index, divisor, 1, producers[producer], stored)
+    # The tasks that can store: below one integer, where every store says so.
+    mover_live = None
+    limits = [_mover_limit(env, node, row_block) for node in saves]
+    limit = limits[0]
+    if limit is not None and all(
+        other is not None and (other[0].args, other[1]) == (limit[0].args, limit[1])
+        for other in limits
+    ):
+        mover_live = _window_rows(limit[0], limit[1], 1, producers[producer], stored)
+
+    # The worklist's rows: one window, a row of it for every row of the
+    # worklist (the lowering places every group's rows from one position).
+    windows = []
+    layouts: list[torch.fx.Node | None] = []
+    for access in touching[-1]:
+        node = node_of(access)
+        window = None if node is None else worklist_window(node)
+        if node is None or window is None:
+            return None
+        windows.append(window)
+        layouts.append(_group_layout(env, node, window.row))
+    place = windows[0]
+    if not all(place.same_place(window) for window in windows[1:]):
+        return None
+    # The tile whose rows the window's rows are.
+    blocks = {_tile_block(env, tile, tile.target) for tile in _row_tiles(place.row)}
+    if len(blocks) != 1 or None in blocks:
+        return None
+    (row_tile,) = blocks
+    assert row_tile is not None
+    rows = extent(len(producers), row_tile)
+    worklist = _window_base(
+        place.field, place.index, place.divisor, place.scale, consumer, stored
+    )
+    if mover is None or worklist is None or rows is None or rows < 1:
+        return None
+    # The rows it can store: below the largest integer of one layout, where
+    # every store's rows are a group's (``_group_layout``).
+    worklist_live = None
+    layout = layouts[0]
+    if layout is not None and all(
+        other is not None and other.args == layout.args for other in layouts
+    ):
+        entries = layout.meta["val"].shape[0]
+        worklist_live = _window_rows(layout, 0, int(entries), consumer, stored)
+    if worklist_live is None:
+        # Rows the launch cannot bound: the worklist stores a row ahead of
+        # row 0 or past its last wherever that row's index lies inside the
+        # tensor, and only a layout the launch reads says that it has none.
+        return None
+    mover_elements = (tasks - 1) * pitch + columns
+    worklist_elements = rows * place.pitch
+    # The launch compares in 64 bits (``companion_device``'s check of
+    # ``GuardWindows``): windows whose ends it could not hold are none it
+    # compares.
+    if max(mover_elements, worklist_elements, elements + place.scale) >= 1 << 62:
+        return None
+    return CompanionWindows(
+        name=name,
+        elements=elements,
+        producer=producer,
+        mover=mover,
+        mover_elements=mover_elements,
+        mover_rows=tasks,
+        mover_pitch=pitch,
+        mover_live=mover_live,
+        worklist=worklist,
+        worklist_elements=worklist_elements,
+        worklist_rows=rows,
+        worklist_pitch=place.pitch,
+        worklist_live=worklist_live,
+    )
+
+
 def _stores_lie_apart(
     env: CompileEnvironment,
     host: HostFunction,
@@ -714,10 +1410,19 @@ def analyze_companion_roots(
         if one != other
     ):
         return None
-    consumer_stores = [a for a in consumer if a.kind == "store"]
-    if {a.allocation_id for a in consumer_stores} & set().union(*touched):
-        return None
-    consumed = {a.allocation_id for a in consumer}
+    # What the consumer stores of the producers' tensors: flat tensors whose
+    # rows each root lays out from a base of its own, for the launch to
+    # compare (``CompanionWindows``), or nothing.
+    consumer_stores = {a.allocation_id for a in consumer if a.kind == "store"}
+    windows = []
+    for allocation in sorted(consumer_stores & set().union(*touched)):
+        found = _stored_windows(env, ir, producers, consumer, allocation)
+        if found is None:
+            return None
+        windows.append(found)
+    consumed = {a.allocation_id for a in consumer} - (
+        consumer_stores & set().union(*touched)
+    )
     if not any(allocations & consumed for allocations in stored):
         return None
 
@@ -735,6 +1440,7 @@ def analyze_companion_roots(
         extent = sympy.sympify(axis.extent)
         if not (
             axis.canonical_origin
+            and extent is not None
             and extent.is_Integer
             and isinstance(source := block.block_size_source, FixedBlockSizeSource)
             and isinstance(source.value, int)
@@ -945,8 +1651,19 @@ def analyze_companion_roots(
     # storage (``_stores_lie_apart``), which a kernel whose root analysis
     # fails has no use for.  A kernel the heuristic declines afterwards
     # (roots that do not bind, ``worklist_refusal``) has the specialization.
-    tables = frozenset(found.table for found in addresses)
-    apart = _stores_lie_apart(env, host, [*producers, consumer], tables)
+    tables = {found.table for found in addresses}
+    for pair in windows:
+        tables |= {
+            placed.table
+            for placed in (
+                pair.mover,
+                pair.worklist,
+                pair.mover_live,
+                pair.worklist_live,
+            )
+            if placed is not None
+        }
+    apart = _stores_lie_apart(env, host, [*producers, consumer], frozenset(tables))
     if apart is None:
         return None
     return CompanionFacts(
@@ -957,6 +1674,7 @@ def analyze_companion_roots(
         rows=tuple(rows),
         addresses=tuple(addresses),
         apart=apart,
+        windows=tuple(windows),
     )
 
 

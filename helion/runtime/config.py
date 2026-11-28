@@ -1064,14 +1064,17 @@ class Config(Mapping[str, object]):
                 before any loop stores, so two such launches must not run on
                 one device at the same time (from two streams), and a search
                 takes this form for such a kernel only where
-                ``autotune_config_overrides`` names it. A batched MXFP8
-                contraction does not take such a kernel: it rejects this
-                value there.
+                ``autotune_config_overrides`` names it. Where a mover and
+                the worklist store windows of one flat tensor of the
+                caller's, the launch compares the windows, with the same
+                wait for its blocks and the same rule for a search. A
+                batched MXFP8 contraction takes neither kind of kernel: it
+                rejects this value there.
                 Unsupported kernels reject this field.
-                A launch that compares addresses is for a context that holds
-                the whole device: in one that holds a part of its SMs (a
-                green context, an MPS limit on the active threads) its
-                blocks may never all start.
+                A launch that compares addresses or windows is for a context
+                that holds the whole device: in one that holds a part of its
+                SMs (a green context, an MPS limit on the active threads)
+                its blocks may never all start.
             num_sm_multiplier: Positive integer multiplier for the number of SMs
                 in persistent kernels. The autotuner searches powers of two, but
                 explicit configurations may use intermediate values.
