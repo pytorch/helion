@@ -897,6 +897,10 @@ class CompileEnvironment:
         # (``DeviceIR._record_legacy_reduction_loops``).
         self.subscript_extent_block_ids: set[int] = set()
         self.subscript_extent_reductions: dict[int, int] = {}
+        # The static extents whose factory tensors device IR types on the dim
+        # of the full slices of that extent
+        # (``renew_factory_pinned_extents``).
+        self.factory_joined_extents: set[int] = set()
         # The root device loop type propagation is typing
         # (``TypePropagation.visit_For``); for each subscript extent's dim, the
         # root loops whose subscripts typed it while its size was literal; the
@@ -3319,6 +3323,34 @@ class CompileEnvironment:
                 self.subscript_extent_block_ids.update(
                     range(count, len(self.block_sizes))
                 )
+
+    def renew_factory_pinned_extents(self) -> None:
+        """Replace each full slice's dim that a padded factory tensor pinned
+        to its power of two with a fresh dim of the same extent, for a
+        backend that asks (``Backend.joins_factory_extents``).
+
+        Type propagation pads ``weight.new_zeros(n)`` to the next power of
+        two of a static ``n`` (``tensor_utils._PadTensorFactoryMode``).  An
+        op between that tensor and ``x[tile, :]`` over ``n`` columns pins
+        the slice's dim to the power of two; the values of the axis then
+        carry the literal, and the reductions over them take a dim of that
+        size beside the slice's.  Device IR tracing types the slices again on
+        the fresh dim, and the factory tensors of an extent recorded here
+        with them (``factory_joined_extents``), so the axis has one dim and
+        nothing pins it, as when ``n`` is a power of two.
+        """
+        for info in list(self.block_sizes):
+            size = info.size
+            if (
+                info.reduction
+                and not info.literal_size
+                and isinstance(size, int)
+                and size != next_power_of_2(size)
+                and info.var._sympy_() == next_power_of_2(size)
+            ):
+                info.retire_reduction()
+                self.factory_joined_extents.add(size)
+                self.padded_extent_dim(size)
 
     def record_full_slice_dim(self, block_id: int) -> None:
         """Note that a full slice's dim is the reduction dim ``block_id``.

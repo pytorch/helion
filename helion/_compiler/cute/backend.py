@@ -1690,6 +1690,12 @@ class CuteBackend(Backend):
     def name(self) -> str:
         return "cute"
 
+    def joins_factory_extents(self, host_function: HostFunction) -> bool:
+        # The language modules import this one.
+        from .serial_row_nest import serial_row_nest
+
+        return serial_row_nest(host_function)
+
     def default_final_selection_regime(self) -> str | None:
         """Finalists are timed from the CUDA activity trace (``kernel``):
         CUDA events read tcgen05 GEMM finalists that differ by 2-3% alike

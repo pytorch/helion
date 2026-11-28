@@ -63,18 +63,56 @@ _Request = tuple[str, np.float32 | None, int]
 _Lane = Generator[_Request, np.float32 | None, np.ndarray]
 
 
-def _run_sums(values: np.ndarray) -> tuple[np.ndarray, int, int]:
-    """Interpret warp shuffles and barriers; all other helper code runs unchanged."""
+class _Iterator:
+    """A pointer into the shared array: ``scratch.iterator + offset``."""
+
+    def __init__(self, shared: _Shared, offset: int = 0) -> None:
+        self.shared = shared
+        self.offset = offset
+
+    def __add__(self, offset: int) -> _Iterator:
+        return _Iterator(self.shared, self.offset + offset)
+
+
+class _Slice:
+    """``cute.make_tensor`` over a pointer: one slot's partials."""
+
+    def __init__(self, iterator: _Iterator, size: int) -> None:
+        self.iterator = iterator
+        self.size = size
+
+    def __getitem__(self, index: int) -> np.float32:
+        assert 0 <= index < self.size
+        return self.iterator.shared[self.iterator.offset + index]
+
+    def __setitem__(self, index: int, value: np.float32) -> None:
+        assert 0 <= index < self.size
+        self.iterator.shared[self.iterator.offset + index] = value
+
+
+def _run_sums(
+    values: np.ndarray, *, disjoint_slot: int | None = None
+) -> tuple[np.ndarray, int, int]:
+    """Interpret warp shuffles and barriers; all other helper code runs unchanged.
+
+    ``disjoint_slot`` runs ``_cute_resident_sums_disjoint`` on that slot of a
+    caller's scratch array of ``disjoint_slot + 1`` slots.
+    """
     threads, statistics = values.shape
     path = (
         Path(__file__).parent.parent
         / "helion/_compiler/cute/resident_reduction_runtime.py"
     )
     tree = ast.parse(path.read_text())
+    name = (
+        "_cute_resident_sums"
+        if disjoint_slot is None
+        else "_cute_resident_sums_disjoint"
+    )
     function = next(
         node
         for node in tree.body
-        if isinstance(node, ast.FunctionDef) and node.name == "_cute_resident_sums"
+        if isinstance(node, ast.FunctionDef) and node.name == name
     )
     function.decorator_list = []
     function.returns = None
@@ -84,7 +122,8 @@ def _run_sums(values: np.ndarray) -> tuple[np.ndarray, int, int]:
     tree = ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[]))
 
     current_thread = 0
-    shared = _Shared(statistics * (threads // 32))
+    slot_size = statistics * (threads // 32)
+    shared = _Shared(slot_size * (1 if disjoint_slot is None else disjoint_slot + 1))
 
     def allocate(dtype: object, size: int) -> _Shared:
         assert dtype is np.float32
@@ -104,13 +143,19 @@ def _run_sums(values: np.ndarray) -> tuple[np.ndarray, int, int]:
         "cute": SimpleNamespace(
             size=lambda value: value.size,
             make_layout=lambda size: size,
+            make_tensor=_Slice,
             make_rmem_tensor=lambda shape, dtype: np.empty(shape, dtype=dtype),
             arch=SimpleNamespace(thread_idx=lambda: (current_thread, 0, 0)),
         ),
     }
     exec(compile(tree, str(path), "exec"), namespace)
-    helper = cast("Callable[[np.ndarray, int], _Lane]", namespace[function.name])
-    lanes = [helper(values[thread], threads) for thread in range(threads)]
+    helper = cast("Callable[..., _Lane]", namespace[function.name])
+    arguments = (
+        ()
+        if disjoint_slot is None
+        else (SimpleNamespace(iterator=_Iterator(shared)), disjoint_slot)
+    )
+    lanes = [helper(values[thread], threads, *arguments) for thread in range(threads)]
     responses: list[np.float32 | None] = [None] * threads
     barriers = 0
     while True:
@@ -125,6 +170,8 @@ def _run_sums(values: np.ndarray) -> tuple[np.ndarray, int, int]:
             assert len(results) == threads, (
                 "threads reached different collective counts"
             )
+            # A disjoint caller's other slots stay untouched.
+            assert not shared.written[: shared.values.size - slot_size].any()
             return np.stack(results), barriers, shared.reads
         assert len(requests) == threads
         kind, _value, group = requests[0]
@@ -157,6 +204,30 @@ def test_resident_sum_reaches_every_feature_lane(threads: int, statistics: int) 
     assert barriers == (2 if threads > 32 else 0)
     # One published partial per lane replaces serially loading every warp.
     assert reads == (threads * statistics if threads > 32 else 0)
+
+
+@pytest.mark.parametrize("threads", [96, 160, 480, 992])
+@pytest.mark.parametrize("statistics", [1, 3])
+def test_resident_sum_pads_a_warp_count_that_is_no_power_of_two(
+    threads: int, statistics: int
+) -> None:
+    # 3, 5, 15 and 31 warps: every warp combines the published partials in
+    # subgroups of the next power of two (4, 8, 16, 32 threads), whose members
+    # past the warp count bring zero.
+    values = (
+        np.arange(threads * statistics).reshape(threads, statistics) % 37 - 18
+    ).astype(np.float32)
+    expected = values.sum(axis=0, dtype=np.float64)
+    actual, barriers, reads = _run_sums(values)
+    np.testing.assert_array_equal(actual, np.broadcast_to(expected, actual.shape))
+    assert barriers == 2
+    assert reads == threads * statistics
+    # The caller of the disjoint helper retires the row group itself: one
+    # barrier, on its own slot of the scratch array.
+    actual, barriers, reads = _run_sums(values, disjoint_slot=1)
+    np.testing.assert_array_equal(actual, np.broadcast_to(expected, actual.shape))
+    assert barriers == 1
+    assert reads == threads * statistics
 
 
 @pytest.mark.parametrize("threads", [64, 128, 256, 512, 1024])

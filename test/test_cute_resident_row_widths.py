@@ -1,0 +1,831 @@
+"""Resident feature rows whose length is no power of two.
+
+The normalization backward kernels keep one accumulator of a row's length per
+CTA (``weight.new_zeros(n)``).  A factory tensor of static dims pads them to
+powers of two, and at a row length that is none the padded accumulators split
+the feature axis into two reduction dims, which no resident schedule owns.
+For the loop nest the resident family schedules (``serial_row_nest``), device
+IR types the accumulators on the row's own dim, and threads that tile the row
+run it unpadded: whole warps, of any count.  The IR, the layouts and the
+refusals are checked on CPU; the ``cuda`` tests run the kernels against
+eager autograd.
+"""
+
+from __future__ import annotations
+
+import ast
+import functools
+import math
+from typing import TYPE_CHECKING
+
+import pytest
+import torch
+
+import helion
+from helion import exc
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    CuteResidentReductionHeuristic,
+)
+from helion._compiler.cute.serial_row_nest import _nest_function
+from helion._compiler.cute.serial_row_nest import _nest_method
+from helion._compiler.cute.serial_row_nest import serial_row_nest
+from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
+from helion._compiler.cute.unpadded_rows import resident_row_layout
+from helion._compiler.tensor_utils import patch_tensor_factories
+from helion._testing import DEVICE
+from helion._testing import cpu_render_target
+from helion._testing import import_example
+from helion._testing import skipIfNotCUDA
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from helion.runtime.kernel import BoundKernel
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
+
+_layer_norm_bwd = import_example("layer_norm").layer_norm_bwd.fn
+_rms_norm_bwd = import_example("rms_norm").rms_norm_bwd.fn
+
+# The shared memory an sm100 CTA can opt into, which the staged rows budget.
+_SMEM_BYTES = 232448
+
+
+def _two_row_loops(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The RMS norm backward nest with its row loop split in two."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            acc += (x_m * do_m * rsqrt[mb, :].to(torch.float32)).sum(0)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _language_call(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The RMS norm backward nest with a language call in its row loop."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = (
+                rsqrt[mb, :].to(torch.float32)
+                + hl.tile_index(mb).to(torch.float32)[:, None] * 0.0
+            )
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _arange_call(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The nest with ``hl.arange``: a plain function of the language, where
+    ``hl.tile_index`` is an API function."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32) + hl.arange(n)[None, :] * 0.0
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _unscaled(row: torch.Tensor) -> torch.Tensor:
+    return row * 1.0
+
+
+def _helper_call(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The nest with a helper function, whose body the host AST leaves out."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = _unscaled(rsqrt[mb, :].to(torch.float32))
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _matmul_operator(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The nest with a matrix product of its rows and its accumulator."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32) + (x_m @ acc[:, None]) * 0.0
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _torch_arange(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The nest with the index tensor of ``_arange_call`` spelled in torch."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            index = torch.arange(n, device=x.device)
+            r_m = rsqrt[mb, :].to(torch.float32) + index[None, :] * 0.0
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _saved_method(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The matrix product of ``_matmul_operator`` as a method that the nest
+    saved under a name: its call names no ``mm``."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            product = x_m.mm
+            r_m = rsqrt[mb, :].to(torch.float32) + product(acc[:, None]) * 0.0
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _factories(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The RMS norm backward nest, its accumulator the sum of a zero tensor
+    from every tensor factory that pads a static size.  The uninitialized
+    ones give their shape to zeros: their values are not read."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb_cta in hl.tile(x.size(0), block_size=m_block):
+        zero = x.new_zeros(n, dtype=torch.float32)
+        acc = (
+            zero
+            + torch.zeros(n, device=x.device, dtype=torch.float32)
+            + torch.ones(n, device=x.device, dtype=torch.float32) * zero
+            + torch.full([n], 0.0, device=x.device, dtype=torch.float32)
+            + torch.zeros_like(torch.empty(n, device=x.device, dtype=torch.float32))
+            + x.new_ones(n, dtype=torch.float32) * zero
+            + x.new_full([n], 0.0, dtype=torch.float32)
+            + torch.zeros_like(x.new_empty(n, dtype=torch.float32))
+            + hl.zeros([n], dtype=torch.float32)
+            + hl.full([n], 0.0, dtype=torch.float32)
+        )
+        for mb in hl.tile(mb_cta.begin, mb_cta.end):
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32)
+            acc += (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb_cta.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _while_row_loop(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A padded accumulator over a ``while`` loop whose trip count the
+    kernel reads from a tensor (a constant one is unrolled away)."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    for mb in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        steps = weight[0] * 0.0
+        while steps < 1.0:
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32)
+            acc = acc + (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+            steps = steps + 1.0
+        partial[mb.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _sequence_row_loop(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A padded accumulator over a ``for`` loop of a Python tuple, which the
+    kernel unrolls: a device loop to type propagation, and no row loop."""
+    m_block = hl.register_block_size(x.size(0))
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty(
+        [(x.size(0) + m_block - 1) // m_block, *weight.shape], dtype=torch.float32
+    )
+    n = hl.specialize(weight.size(0))
+    passes = (1,)
+    for mb in hl.tile(x.size(0), block_size=m_block):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        for _ in passes:
+            x_m = x[mb, :].to(torch.float32)
+            do_m = grad_out[mb, :].to(torch.float32)
+            r_m = rsqrt[mb, :].to(torch.float32)
+            acc = acc + (x_m * do_m * r_m).sum(0)
+            w_m = weight[None, :].to(torch.float32)
+            grad_x[mb, :] = (
+                w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+            ).to(x.dtype)
+        partial[mb.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+def _one_loop(
+    grad_out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, rsqrt: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A padded accumulator in a single loop over the rows."""
+    grad_x = torch.empty_like(x)
+    partial = x.new_empty([x.size(0), *weight.shape], dtype=torch.float32)
+    n = hl.specialize(weight.size(0))
+    for mb in hl.tile(x.size(0)):
+        acc = weight.new_zeros(n, dtype=torch.float32)
+        x_m = x[mb, :].to(torch.float32)
+        do_m = grad_out[mb, :].to(torch.float32)
+        r_m = rsqrt[mb, :].to(torch.float32)
+        acc += (x_m * do_m * r_m).sum(0)
+        w_m = weight[None, :].to(torch.float32)
+        grad_x[mb, :] = (
+            w_m * do_m * r_m - x_m * r_m**3 * (w_m * do_m * x_m).mean(-1)[:, None]
+        ).to(x.dtype)
+        partial[mb.id, :] = acc
+    return grad_x, partial.sum(0)
+
+
+# "layer_no_bias" is the layer norm kernel called without a bias: the branches
+# of its constant ``compute_bias_grad`` are not part of the kernel.
+_KERNELS: dict[str, Callable[..., object]] = {
+    "layer": _layer_norm_bwd,
+    "layer_no_bias": _layer_norm_bwd,
+    "rms": _rms_norm_bwd,
+    "two_row_loops": _two_row_loops,
+    "language_call": _language_call,
+    "arange_call": _arange_call,
+    "torch_arange": _torch_arange,
+    "helper_call": _helper_call,
+    "matmul_operator": _matmul_operator,
+    "saved_method": _saved_method,
+    "factories": _factories,
+    "while_row_loop": _while_row_loop,
+    "sequence_row_loop": _sequence_row_loop,
+    "one_loop": _one_loop,
+}
+
+
+def _kernel(kind: str) -> helion.Kernel:
+    return helion.kernel(
+        _KERNELS[kind],
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[exc.TensorOperationInWrapper, exc.FastMathUnused],
+    )
+
+
+def _args(
+    kind: str,
+    rows: int,
+    columns: int,
+    dtype: torch.dtype,
+    device: torch.device | str | None = None,
+) -> tuple[object, ...]:
+    """Arguments of a kernel of ``_KERNELS``: random on ``device``, or
+    uninitialized on the CPU, where a bind reads their shapes and dtypes."""
+    if device is None:
+        grad_out, x = (torch.empty(rows, columns, dtype=dtype) for _ in range(2))
+        weight = torch.empty(columns, dtype=dtype)
+        if kind in ("layer", "layer_no_bias"):
+            bias = kind == "layer"
+            return (grad_out, x, torch.empty(rows), torch.empty(rows), weight, bias)
+        return (grad_out, x, weight, torch.empty(rows, 1))
+    generator = torch.Generator().manual_seed(rows * 100003 + columns)
+
+    def tensor(*shape: int) -> torch.Tensor:
+        return torch.randn(shape, generator=generator).to(device=device, dtype=dtype)
+
+    grad_out, x, weight = tensor(rows, columns), tensor(rows, columns), tensor(columns)
+    precise = x.float()
+    if kind in ("layer", "layer_no_bias"):
+        mean = precise.mean(-1)
+        rstd = torch.rsqrt(precise.var(-1, unbiased=False) + 1e-5)
+        return (grad_out, x, mean, rstd, weight, kind == "layer")
+    rsqrt = torch.rsqrt(precise.pow(2).mean(-1, keepdim=True) + 1e-6)
+    return (grad_out, x, weight, rsqrt)
+
+
+@functools.cache
+def _bind(
+    kind: str, columns: int, dtype: torch.dtype = torch.float32, rows: int = 64
+) -> BoundKernel:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES):
+        return cpu_bind(_kernel(kind), _args(kind, rows, columns, dtype))
+
+
+def _reduction_dims(bound: BoundKernel) -> list[int]:
+    return sorted(
+        int(block.numel) for block in bound.env.block_sizes if block.reduction
+    )
+
+
+def _layout(
+    bound: BoundKernel,
+    *,
+    threads: int,
+    vec: int,
+    coarse: int = 32,
+    **overrides: object,
+) -> helion.Config:
+    """``threads`` threads of ``vec``-wide feature vectors over the row, the
+    row group staged one ahead (each sequence spelled by its block ids)."""
+    assert bound.host_function is not None
+    spec = bound.config_spec
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None
+    values = dict(spec.default_config().config) | {
+        "block_sizes": [
+            coarse if item.block_id == plan.coarse_block else 1
+            for item in spec.block_sizes
+        ],
+        "num_threads": [
+            threads if item.block_id == plan.reduction_block else 1
+            for item in spec.num_threads
+        ],
+        "cute_vector_widths": [
+            vec if item.block_id == plan.reduction_block else 1
+            for item in spec.cute_vector_widths
+        ],
+        "cute_lane_layouts": ["strided" for _ in spec.cute_lane_layouts],
+        "cute_reduction_reloads": ["register" for _ in spec.cute_reduction_reloads],
+        "cute_reduction_schedule": "pipelined",
+        "cute_reduction_group_rows": 1,
+        "cute_cluster_n": 1,
+    }
+    return helion.Config.from_dict(values | overrides)
+
+
+def _render(bound: BoundKernel, config: helion.Config) -> str:
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES):
+        return bound.to_code(config)
+
+
+@pytest.mark.parametrize("kind", ["layer", "layer_no_bias", "rms"])
+def test_the_nest_keeps_the_row_on_one_dim(kind: str) -> None:
+    bound = _bind(kind, 2560)
+    assert bound.host_function is not None
+    assert serial_row_nest(bound.host_function)
+    # The accumulators are typed on the row's dim instead of the 4096 their
+    # factory padded them to: one reduction dim, which the resident plan owns.
+    assert bound.env.factory_joined_extents == {2560}
+    assert _reduction_dims(bound) == [2560]
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None and plan.features == 2560
+
+
+def test_a_power_of_two_row_has_nothing_to_join() -> None:
+    bound = _bind("rms", 4096)
+    assert bound.env.factory_joined_extents == set()
+    assert _reduction_dims(bound) == [4096]
+
+
+# One nest per reason the join is withheld: each reads another branch of
+# ``serial_row_nest``.
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "two_row_loops",
+        "language_call",
+        "arange_call",
+        "torch_arange",
+        "helper_call",
+        "matmul_operator",
+        "saved_method",
+        "while_row_loop",
+        "sequence_row_loop",
+        "one_loop",
+    ],
+)
+def test_other_nests_keep_the_padded_extent(kind: str) -> None:
+    # A second row loop, a call of the language (an API function, a plain
+    # one), a torch function outside the list, a helper, a matmul as an
+    # operator and as a method saved under a name, a ``while`` loop for the
+    # rows, a ``for`` loop over a Python tuple in their place, a loop without
+    # a row loop: lowerings outside the resident family read the padded
+    # literal, so the accumulators keep the dim of their own next to the
+    # row's.
+    bound = _bind(kind, 2560)
+    assert bound.host_function is not None
+    assert not serial_row_nest(bound.host_function)
+    assert bound.env.factory_joined_extents == set()
+    assert _reduction_dims(bound) == [2560, 4096]
+
+
+def test_a_while_row_loop_renders_as_it_did() -> None:
+    # The resident family plans no ``while`` loop, and the lowering that
+    # runs one does not take the joined dim ("lane reduction under a guard
+    # whose thread uniformity cannot be proven"): with its padded literal
+    # the default config renders.
+    bound = _bind("while_row_loop", 2560)
+    assert "while " in _render(bound, bound.config_spec.default_config())
+
+
+def test_the_functions_a_nest_may_call() -> None:
+    # The loops and factories of the language, the listed torch functions
+    # and Python's own; no other callable of the language, no helper, and no
+    # torch function outside the list: a matrix product in any spelling, an
+    # index tensor, a function of another torch namespace.
+    for function in (
+        hl.tile,
+        hl.grid,
+        hl.zeros,
+        hl.full,
+        torch.sum,
+        torch.rsqrt,
+        torch.zeros,
+        len,
+        math.sqrt,
+    ):
+        assert _nest_function(function), function
+    for function in (
+        hl.arange,
+        hl.tile_index,
+        hl.dot,
+        torch.matmul,
+        torch.mm,
+        torch.bmm,
+        torch.addmm,
+        torch.baddbmm,
+        torch.addbmm,
+        torch.einsum,
+        torch.arange,
+        torch.nn.functional.linear,
+        _unscaled,
+    ):
+        assert not _nest_function(function), function
+    for method in ("sum", "mean", "to", "new_zeros", "size"):
+        assert _nest_method(method), method
+    for method in ("mm", "matmul", "bmm", "addmm", "baddbmm", "view", "index_select"):
+        assert not _nest_method(method), method
+
+
+def test_a_factory_with_a_memory_format_keeps_its_padded_literal() -> None:
+    # The zeros twin of an uninitialized tensor takes no memory format, so a
+    # tensor that asks for one is not joined: it keeps the padded literal
+    # and the strides of its format.  A kernel cannot spell a memory format
+    # (type propagation refuses the value), so the mode is called directly.
+    bound = _bind("layer", 2560)
+    assert bound.env.factory_joined_extents == {2560}
+    with bound.env, patch_tensor_factories():
+        formatted = torch.empty((1, 2560, 2, 2), memory_format=torch.channels_last)
+    assert formatted.shape == (1, 4096, 2, 2)
+    assert formatted.is_contiguous(memory_format=torch.channels_last)
+
+
+def test_every_factory_takes_the_joined_dim() -> None:
+    # Zeros, ones and full tensors are lowered on the row's dim.  An
+    # uninitialized one is lowered from a literal size: it is created as
+    # zeros of the dim instead (``patch_tensor_factories``).
+    bound = _bind("factories", 2560)
+    assert bound.host_function is not None
+    assert serial_row_nest(bound.host_function)
+    assert bound.env.factory_joined_extents == {2560}
+    assert _reduction_dims(bound) == [2560]
+    assert "4096" not in _render(bound, bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize(
+    ("kind", "columns", "dtype", "padded"),
+    [("layer", 2560, torch.float32, 4096), ("rms", 6144, torch.bfloat16, 8192)],
+)
+def test_the_default_config_renders_the_row_on_one_dim(
+    kind: str, columns: int, dtype: torch.dtype, padded: int
+) -> None:
+    # The joined dim is every config's, not the resident schedules' alone.
+    # The default config walks the row in masked lanes of its own length; on
+    # two dims no lowering owned its reductions ("reduction marker is nested
+    # in a different lane owner").
+    bound = _bind(kind, columns, dtype)
+    code = _render(bound, bound.config_spec.default_config())
+    assert "_cute_resident_sums" not in code, code
+    assert f"< {columns}" in code, code
+    assert str(padded) not in code, code
+
+
+@pytest.mark.parametrize(
+    ("threads", "numel", "expected"),
+    [
+        # Whole warps that tile the row, of any count.
+        (160, 2560, True),
+        (128, 2560, True),
+        (992, 15872, True),
+        (256, 2560, True),
+        # Warps that do not tile it, and threads that are no whole warps.
+        (192, 2560, False),
+        (48, 96, False),
+        # At most one warp: a power of two, which one warp reduction sums.
+        (32, 96, True),
+        (16, 96, True),
+        (24, 96, False),
+        (0, 96, False),
+        (None, 96, False),
+    ],
+)
+def test_resident_row_layout(threads: object, numel: int, expected: bool) -> None:
+    assert resident_row_layout(threads, numel) is expected
+
+
+@pytest.mark.parametrize(
+    ("threads", "vec", "schedule"),
+    [(160, 4, "pipelined"), (320, 8, "resident"), (128, 4, "pipelined")],
+)
+def test_threads_that_tile_the_row_run_it_unpadded(
+    threads: int, vec: int, schedule: str
+) -> None:
+    bound = _bind("layer", 2560)
+    code = _render(
+        bound,
+        _layout(bound, threads=threads, vec=vec, cute_reduction_schedule=schedule),
+    )
+    assert f"block=({threads}, 1, 1)" in code, code
+    assert f"_cute_resident_sums(resident_partials, {threads})" in code, code
+    # Nothing is sized or masked by the padded extent.
+    assert "4096" not in code, code
+
+
+def test_threads_that_do_not_tile_the_row_are_refused() -> None:
+    bound = _bind("layer", 2560)
+    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+        _render(bound, _layout(bound, threads=192, vec=4))
+
+
+def test_the_local_tree_needs_a_power_of_two_of_lanes() -> None:
+    # The tree pairs complete subtrees of a thread's lanes: 16 lanes have
+    # them, the 20 of 128 threads do not.
+    bound = _bind("layer", 2560)
+    tree = {"cute_reduction_local_tree": True}
+    assert "resident_tree" in _render(bound, _layout(bound, threads=160, vec=4, **tree))
+    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+        _render(bound, _layout(bound, threads=128, vec=4, **tree))
+
+
+def test_a_staged_row_is_whole_copies() -> None:
+    # 2564 float16 elements end in half a 16-byte copy, which would stage
+    # past the row into the next slot: such a row runs unstaged only.
+    bound = _bind("layer", 2564, torch.float16)
+    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+        _render(bound, _layout(bound, threads=4, vec=1))
+    code = _render(
+        bound, _layout(bound, threads=4, vec=1, cute_reduction_schedule="resident")
+    )
+    assert "_cute_resident_sums(resident_partials, 4)" in code, code
+
+
+def _reference(kind: str, args: tuple[object, ...]) -> tuple[torch.Tensor, ...]:
+    """The gradients by eager autograd, in fp32 like the kernels' arithmetic."""
+    layer = kind in ("layer", "layer_no_bias")
+    if layer:
+        grad_out, x, _mean, _rstd, weight, _bias = args
+    else:
+        grad_out, x, weight, _rsqrt = args
+    assert isinstance(grad_out, torch.Tensor) and isinstance(x, torch.Tensor)
+    assert isinstance(weight, torch.Tensor)
+    # Copies: the arguments are shared by the configs of a kernel
+    # (``_cuda_case``), and a gradient accumulates in its leaf.
+    x = x.detach().float().clone().requires_grad_(True)
+    weight = weight.detach().float().clone().requires_grad_(True)
+    if layer:
+        bias = torch.zeros_like(weight).requires_grad_(True) if _bias else None
+        out = torch.nn.functional.layer_norm(x, [x.size(1)], weight, bias, 1e-5)
+        out.backward(grad_out.float())
+        assert x.grad is not None and weight.grad is not None
+        if bias is None:
+            return x.grad, weight.grad
+        assert bias.grad is not None
+        return x.grad, weight.grad, bias.grad
+    out = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + 1e-6) * weight
+    out.backward(grad_out.float())
+    assert x.grad is not None and weight.grad is not None
+    return x.grad, weight.grad
+
+
+@functools.cache
+def _cuda_case(
+    kind: str, columns: int, dtype: torch.dtype
+) -> tuple[tuple[object, ...], BoundKernel]:
+    """Random arguments on the device and the kernel bound to them, shared
+    by the configs of one kernel.  37 rows in coarse tiles of 8: the last
+    CTA's tile is partial."""
+    args = _args(kind, 37, columns, dtype, DEVICE)
+    return args, _kernel(kind)._bind_isolated(args)
+
+
+def _assert_gradients(
+    kind: str,
+    dtype: torch.dtype,
+    bound: BoundKernel,
+    config: helion.Config,
+    args: tuple[object, ...],
+) -> None:
+    # Without a bias the layer norm kernel returns None for its gradient.
+    outputs = [
+        output for output in bound.compile_config(config)(*args) if output is not None
+    ]
+    tolerance = 1e-4 if dtype == torch.float32 else 2e-2
+    for actual, expected in zip(outputs, _reference(kind, args), strict=True):
+        error = (actual.float() - expected).norm() / expected.norm()
+        assert float(error) < tolerance, (kind, config, float(error))
+
+
+# The layouts the device runs.  Each staged row's two slots fit the static
+# shared memory that libNVVM compiles below sm_90 (48 KiB), the least of the
+# targets: ``test_a_device_case_fits_the_smallest_static_shared_memory``.
+_CUDA_CASES = [
+    # Five warps over 16 lanes each, staged; ten warps of one vector,
+    # unstaged; the serial row schedule's sums on their own scratch slots.
+    ("layer", 2560, torch.float32, 160, 4, {}),
+    ("layer", 2560, torch.float32, 320, 8, {"cute_reduction_schedule": "resident"}),
+    ("layer", 2560, torch.float32, 160, 4, {"cute_reduction_row_schedule": "serial"}),
+    # Eleven warps of 16-bit rows; one warp over three lanes a thread.
+    ("rms", 5632, torch.bfloat16, 352, 8, {}),
+    ("rms", 96, torch.float32, 32, 1, {}),
+    # Four warps of 5 lanes a thread, in a four-row group.
+    ("layer", 640, torch.float32, 128, 1, {"cute_reduction_group_rows": 4}),
+    # An accumulator of every tensor factory.
+    ("factories", 2560, torch.float32, 160, 4, {}),
+    # The layer norm kernel without a bias: one accumulator.
+    ("layer_no_bias", 2560, torch.float32, 160, 4, {}),
+]
+_CUDA_CASE_NAMES = ("kind", "columns", "dtype", "threads", "vec", "overrides")
+
+
+def _static_smem_bytes(code: str) -> int:
+    """The shared memory that the kernel of rendered module ``code``
+    allocates statically."""
+    element_bytes = {"Float32": 4, "BFloat16": 2, "Float16": 2}
+    total = 0
+    for node in ast.walk(ast.parse(code)):
+        if (
+            isinstance(node, ast.Call)
+            and ast.unparse(node.func) == "cute.arch.alloc_smem"
+        ):
+            dtype, count = node.args[:2]
+            assert isinstance(dtype, ast.Attribute)
+            assert isinstance(count, ast.Constant)
+            total += element_bytes[dtype.attr] * count.value
+    return total
+
+
+@pytest.mark.parametrize(_CUDA_CASE_NAMES, _CUDA_CASES)
+def test_a_device_case_fits_the_smallest_static_shared_memory(
+    kind: str,
+    columns: int,
+    dtype: torch.dtype,
+    threads: int,
+    vec: int,
+    overrides: dict[str, object],
+) -> None:
+    bound = _bind(kind, columns, dtype, rows=37)
+    config = _layout(bound, threads=threads, vec=vec, coarse=8, **overrides)
+    staged = config.config["cute_reduction_schedule"] == "pipelined"
+    allocated = _static_smem_bytes(_render(bound, config))
+    assert (allocated > 0) is staged
+    assert allocated <= SM8X_STATIC_SMEM_LIMIT_BYTES
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(_CUDA_CASE_NAMES, _CUDA_CASES)
+def test_cuda_gradients_match_eager_autograd(
+    kind: str,
+    columns: int,
+    dtype: torch.dtype,
+    threads: int,
+    vec: int,
+    overrides: dict[str, object],
+) -> None:
+    args, bound = _cuda_case(kind, columns, dtype)
+    config = _layout(bound, threads=threads, vec=vec, coarse=8, **overrides)
+    assert f"block=({threads}, 1, 1)" in bound.to_code(config)
+    _assert_gradients(kind, dtype, bound, config, args)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("kind", ["layer", "factories"])
+def test_cuda_default_config_matches_eager_autograd(kind: str) -> None:
+    # The default config runs the joined row too, in one warp's masked lanes.
+    args, bound = _cuda_case(kind, 2560, torch.float32)
+    config = bound.config_spec.default_config()
+    assert "_cute_resident_sums" not in bound.to_code(config)
+    _assert_gradients(kind, torch.float32, bound, config, args)

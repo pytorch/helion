@@ -3873,12 +3873,15 @@ def _cute_reduction_plans(
     where no loop takes it (the knob-off code is then generated,
     ``LaneUnrollNotApplied``).  A full slice that runs on another block's
     threads (``plan_axis_partner``) is modeled on its own threads, which can
-    miss its lanes, and the model does not know a resident reduction
-    (``supports_resident_threads``): the emitter refuses an unpadded row in
-    either place (``_unpadded_lanes``).  The search never meets the first,
-    as it opens ``cute_unpadded_rows`` only on a lone row, persistent or
-    rollable (``cute_lone_row_reduction``), and on the one row under a device
-    loop (``cute_lane_carry_row``), which have no other block to run on.
+    miss its lanes: the emitter refuses an unpadded row there
+    (``_unpadded_lanes``).  The search never meets it, as it opens
+    ``cute_unpadded_rows`` only on a lone row, persistent or rollable
+    (``cute_lone_row_reduction``), and on the one row under a device loop
+    (``cute_lane_carry_row``), which have no other block to run on.  Nor
+    does the model know a resident reduction (``supports_resident_threads``),
+    whose row the emitter runs unpadded on the threads that tile it in whole
+    lanes, with the knob or without (``plan_unpadded_extent``,
+    ``resident_row_layout``).
     """
     nt_list = cast("list[int]", config.get("num_threads", []) or [])
     rl_list = cast("list[int | None]", config.get("reduction_loops", []) or [])

@@ -357,6 +357,56 @@ def test_a_marker_sums_the_carry_that_its_position_reads() -> None:
         _assert_grouped_rows_match(below, rewritten, 2, group_rows)
 
 
+@pytest.mark.parametrize(
+    ("features", "stride", "resident"),
+    [
+        (24, 24, True),
+        # 2**32 + 8 wraps to 8 as an Int32 offset: rows 0 and 1 would share
+        # 16 of their 24 elements.  Its period is 2**29 rows, which three
+        # rows are within.
+        (24, 2**32 + 8, False),
+        # 16 features divide 2**32: the stride wraps to a whole span.
+        (16, 2**32 + 16, True),
+        # A period of two rows, fewer than the loop runs.
+        (16, 2**31, False),
+    ],
+)
+def test_row_stores_stay_apart_modulo_the_int32_offset(
+    features: int, stride: int, resident: bool
+) -> None:
+    literal = f"cutlass.Int32(row) * {features} + cutlass.Int32(column)).store"
+    source = _source(features=features)
+    assert literal in source
+    source = source.replace(
+        literal,
+        "cutlass.Int32(row) * cutlass.Int32(out.layout.stride[0])"
+        " + cutlass.Int32(column)).store",
+    )
+    rewritten = _rewrite(source, features=features, tensor_strides={("out", 0): stride})
+    assert ("resident_state" in rewritten) is resident
+
+
+@pytest.mark.parametrize(
+    ("features", "staged"),
+    [
+        # Whole 16-byte copies of fp32 rows, and rows shorter than one copy,
+        # which move whole.
+        (24, True),
+        (16, True),
+        (2, True),
+        (3, True),
+        # A last copy that would run past the row's end.
+        (6, False),
+    ],
+)
+def test_a_staged_row_is_whole_copies(features: int, staged: bool) -> None:
+    source = _source(features=features)
+    assert "resident_state" in _rewrite(source, features=features)
+    rewritten = _rewrite(source, features=features, pipelined=True)
+    assert ("_cute_resident_copy_async" in rewritten) is staged
+    assert ("resident_state" in rewritten) is staged
+
+
 def test_resident_requires_nonaliasing_outputs() -> None:
     assert "resident_state" not in _rewrite(_source(), disjoint=False)
 

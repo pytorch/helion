@@ -40,6 +40,7 @@ from .persistent_branch_vec import _scalar_pointer_calls_are_known
 from .scalar_recipe import build_recipe
 from .tile_bounds import clipped_tile_width
 from .tile_bounds import minimum_terms
+from .unpadded_rows import resident_row_layout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -667,7 +668,11 @@ def _plan(
         or _ascending_lane_loop_form(loop) is None
         or layout.feature_extent != layout.threads * layout.lane_extent
         or layout.feature_extent <= 0
-        or layout.feature_extent & (layout.feature_extent - 1)
+        # The row's sum over the CTA combines whole warps, or one
+        # power-of-two subgroup of a warp (``_cute_resident_sums``).
+        or not resident_row_layout(layout.threads, layout.feature_extent)
+        # The local tree pairs complete subtrees of each thread's lanes.
+        or (options.local_tree and layout.lane_extent & (layout.lane_extent - 1))
         or layout.vector_width not in (1, 2, 4, 8)
         or layout.lane_extent % layout.vector_width
         or options.group_rows not in (1, 2, 3, 4)
@@ -925,6 +930,17 @@ def _plan(
             period = (1 << 32) // math.gcd(row_form[0], 1 << 32)
             if row_count > period:
                 return None
+            # Their feature spans stay apart as well when the span divides
+            # 2**32: the wrapped difference of two rows is then a multiple
+            # of it.  A span that is no power of two has no such multiples
+            # (96 features at a stride of 2**32 + 32: rows 0 and 1 share 64
+            # elements), so no difference of two rows may come within a span
+            # of 2**32.
+            if (
+                layout.feature_extent & (layout.feature_extent - 1)
+                and (row_count - 1) * row_form[0] + layout.feature_extent > 1 << 32
+            ):
+                return None
         elif row_name in _reads(parts[1]):
             return None
         write_roots.append(parts[0])
@@ -1037,6 +1053,16 @@ def _plan(
             ):
                 staged_loads[key] = access
         if not any(access.feature_stride for access in staged_loads.values()):
+            return None
+        # A row is staged in copies of one width (``_stage_width``): a row
+        # that is no whole number of them would copy past its end, into the
+        # next row's slot.
+        if any(
+            access.feature_stride
+            and layout.feature_extent
+            % _stage_width(layout.feature_extent, access.dtype)
+            for access in staged_loads.values()
+        ):
             return None
         shared_bytes = sum(
             options.pipeline_depth
@@ -1310,6 +1336,12 @@ def _feature_loop(
     )
 
 
+def _stage_width(span: int, dtype: str) -> int:
+    """The elements one staged copy moves: 16 bytes of them, or the whole of
+    a shorter row."""
+    return min(span, 4 if dtype == "cutlass.Float32" else 8)
+
+
 def _stage_group(
     plan: _Plan,
     shared: Mapping[str, str],
@@ -1325,7 +1357,7 @@ def _stage_group(
     for key, access in plan.staged_loads.items():
         relative = new_var("resident_stage_row")
         span = plan.layout.feature_extent if access.feature_stride else 1
-        width = min(span, 4 if access.dtype == "cutlass.Float32" else 8)
+        width = _stage_width(span, access.dtype)
         column = new_var("resident_stage_column") if access.feature_stride else "0"
         offset = _freeze_definition(
             access.offset,

@@ -515,12 +515,13 @@ def postprocess_seed_configs(
     )
     if env.config_spec.cute_resident_reduction_blocks:
         # Keep every existing witness in order and expose both summation trees
-        # on the same general resident schedules.
-        for seed in tuple(configs):
-            if seed.config.get("cute_reduction_schedule") in ("resident", "pipelined"):
-                values = deepcopy(seed.config)
-                values["cute_reduction_local_tree"] = True
-                configs.append(Config.from_dict(values))
+        # on the same general resident schedules, where the tree is complete.
+        for seed in CuteResidentReductionHeuristic.local_tree_seeds(
+            env, device_ir, tuple(configs)
+        ):
+            values = deepcopy(seed.config)
+            values["cute_reduction_local_tree"] = True
+            configs.append(Config.from_dict(values))
     # Preserve the complete old prefix. A declared coverage witness below
     # admits the static-layout policy without displacing coupled schedules
     # from a bounded initial population.
