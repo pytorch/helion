@@ -1573,6 +1573,30 @@ class TestLayoutSplit(TestCase):
             self.assertTrue(pays(8 * 14 * 14, 1024))
             self.assertFalse(pays(64 * 64 * 64, 2))
 
+    def test_whole_batch_norm_fits(self):
+        # The sizes at which a BatchNorm in training keeps its one kernel where
+        # layout_split_pays() would split it (HelionChoices.
+        # batch_norm_stays_whole()): fewer than WHOLE_BATCH_NORM_VALUES values
+        # over at most WHOLE_BATCH_NORM_OUTPUTS channels, under CuTe only.
+        fits = HelionChoices.whole_batch_norm_fits
+        with helion_config.patch(backend="cute"):
+            # [32, 512, 14, 14] (3.2M values over 512 channels), [128, 32, 16,
+            # 16] (1M over 32) and [96, 384, 14, 14] (7.2M over 384): one kernel.
+            self.assertTrue(fits(32 * 14 * 14, 512))
+            self.assertTrue(fits(128 * 16 * 16, 32))
+            self.assertTrue(fits(96 * 14 * 14, 384))
+            # 12.8M values ([128, 512, 14, 14]) and 2048 channels ([32, 2048,
+            # 7, 7], 3.2M values): the split.
+            self.assertFalse(fits(128 * 14 * 14, 512))
+            self.assertFalse(fits(32 * 7 * 7, 2048))
+            # The edges: one channel short of 2**23 values, and 1024 channels.
+            self.assertTrue(fits(2**13, 1023))
+            self.assertFalse(fits(2**13, 1024))
+            self.assertTrue(fits(1000, 1024))
+            self.assertFalse(fits(1000, 1025))
+        with helion_config.patch(backend="triton"):
+            self.assertFalse(fits(32 * 14 * 14, 512))
+
     def test_layout_split_of_the_node(self):
         # layout_split() of the sum over N and W of a bf16 [4, 8, 94828] that
         # V.graph.current_node lowers: its 4 runs of W per channel, cut in
