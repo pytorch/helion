@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -14,6 +15,7 @@ from helion._testing.cute_resident_reductions import _FEATURES
 from helion._testing.cute_resident_reductions import _TENSORS
 from helion._testing.cute_resident_reductions import _namespace
 from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _run_pipeline
 from helion._testing.cute_resident_reductions import _source
 from helion._testing.cute_resident_reductions import _Tensor
 
@@ -405,6 +407,96 @@ def test_a_staged_row_is_whole_copies(features: int, staged: bool) -> None:
     rewritten = _rewrite(source, features=features, pipelined=True)
     assert ("_cute_resident_copy_async" in rewritten) is staged
     assert ("resident_state" in rewritten) is staged
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+@pytest.mark.parametrize("width", [1, 4])
+@pytest.mark.parametrize("group_rows", [1, 2])
+def test_a_reloading_second_pass_computes_the_row_again(
+    pipelined: bool, width: int, group_rows: int
+) -> None:
+    original = _source(rows=7, width=width)
+    held, reloading = (
+        _rewrite(
+            original,
+            width=width,
+            group_rows=group_rows,
+            pipelined=pipelined,
+            reload=reload,
+        )
+        for reload in (False, True)
+    )
+    # The sums' second pass reads two values of each feature that the first
+    # pass computed. A reloading pass keeps none of them in registers: it
+    # computes them from the row again, which it loads a second time, or
+    # reads in the stage, whose slot holds the row until the pass is done.
+    values = r"resident_value_\d+ = cute\.make_rmem_tensor\("
+    assert len(re.findall(values, held)) == 2
+    assert not re.findall(values, reloading)
+    depth = 2 if pipelined else 0
+    _run_pipeline(held, 7, depth, group_rows)
+    _run_pipeline(reloading, 7, depth, group_rows, row_loads=1 if pipelined else 2)
+
+
+def test_a_value_computed_from_a_carry_stays_in_registers() -> None:
+    # The second pass reads the carry of before the row. The carry holds the
+    # next row's value by then, so the value cannot be computed again.
+    source = _source().replace(
+        "first = normalized * coefficient",
+        "first = (normalized + old_carry) * coefficient",
+    )
+    assert "resident_state" in _rewrite(source)
+    assert _rewrite(source, reload=True) == _rewrite(source)
+
+
+@pytest.mark.parametrize("pipelined", [False, True])
+def test_a_reloading_pass_computes_a_value_that_no_register_holds(
+    pipelined: bool,
+) -> None:
+    # The holding pass keeps FP32 values: a boolean of the feature that the
+    # second pass reads refuses the row. A reloading pass computes the
+    # boolean again, so the row is rewritten, and computes what the loop does.
+    source = (
+        _source(rows=7)
+        .replace(
+            "normalized = centered * scale_value",
+            "normalized = centered * scale_value\n        flag = column < limit",
+        )
+        .replace("if column < limit:", "if flag:")
+    )
+    assert "resident_state" not in _rewrite(source, pipelined=pipelined)
+    reloading = _rewrite(source, pipelined=pipelined, reload=True)
+    assert "resident_state" in reloading
+    _run_pipeline(
+        reloading, 7, 2 if pipelined else 0, 1, row_loads=1 if pipelined else 2
+    )
+
+
+def test_a_row_group_that_cannot_replay_a_value_keeps_its_registers() -> None:
+    # Computing the centered row again reads the row's mean in the second
+    # pass. A row group runs a row's own statements again for each of its
+    # rows, which it proves for integers only: with an FP16 mean the reload
+    # fails that proof, and the pass that holds its values stays.
+    source = (
+        _source()
+        .replace(
+            "mean_value = (mean.iterator + cutlass.Int32(row)).load()",
+            "mean_value = cutlass.Float16(row)",
+        )
+        .replace(
+            "centered = x_value - mean_value",
+            "centered = x_value - cutlass.Float32(mean_value)",
+        )
+    )
+    held = _rewrite(source, group_rows=2)
+    assert "resident_state" in held
+    assert _rewrite(source, group_rows=2, reload=True) == held
+    # A group of one row runs the row's FP16 value again as well, which only
+    # a larger group is limited from: there the pass reloads.
+    assert "resident_value" in _rewrite(source)
+    reloading = _rewrite(source, reload=True)
+    assert "resident_state" in reloading
+    assert "resident_value" not in reloading
 
 
 def test_resident_requires_nonaliasing_outputs() -> None:

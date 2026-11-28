@@ -240,7 +240,10 @@ class ResidentReductionOptions:
     """The ``cute_reduction_*`` knobs of one config, read once.
 
     ``shared_memory_budget`` is supplied by the caller (only a pipelined
-    schedule prices shared memory, and the budget is a patched test seam).
+    schedule prices shared memory, and the budget is a patched test seam), and
+    so is ``reload_blocks``: the reduction blocks whose
+    ``cute_reduction_reloads`` entry is ``"gmem"``, a per-block knob that the
+    config spec resolves.
     """
 
     group_rows: int = 1
@@ -250,6 +253,7 @@ class ResidentReductionOptions:
     pack_output: bool = False
     local_tree: bool = False
     shared_memory_budget: int = 0
+    reload_blocks: frozenset[int] = frozenset()
 
     @classmethod
     def from_config(cls, config: Config) -> ResidentReductionOptions:
@@ -626,6 +630,23 @@ def _vector_accesses(
 
 
 @dataclasses.dataclass
+class _Passes:
+    """A row's statements as its two passes run them (``_plan``): each pass's
+    statements of a feature and of the row, the values of the first pass
+    that the second reads (of a feature, of the row) and the statements of
+    the row that a later row of the group runs again."""
+
+    producer: list[ast.stmt]
+    consumer: list[ast.stmt]
+    invariant_producer: list[ast.stmt]
+    invariant_consumer: list[ast.stmt]
+    stash: set[str]
+    row_stash: set[str]
+    replay_row: list[ast.stmt]
+    terminal_product: str | None
+
+
+@dataclasses.dataclass
 class _Plan:
     layout: ResidentReductionLayout
     lane_name: str
@@ -980,53 +1001,113 @@ def _plan(
     producer_names = {
         name for stmt in producer if (name := _assignment(stmt)) is not None
     }
-    live = _live_in(consumer) & producer_names
-    stash = live & varying
-    row_stash = {
-        name for name in live - varying if types.get(name) == "cutlass.Float32"
-    }
-    if any(types.get(name) != "cutlass.Float32" for name in stash):
-        return None
-    invariant_producer = [
-        statement for statement in producer if _assignment(statement) not in varying
-    ]
-    invariant_consumer = [
-        statement
-        for statement in consumer
-        if _assignment(statement) is not None and _assignment(statement) not in varying
-    ]
-    producer = [
-        statement for statement in producer if statement not in invariant_producer
-    ]
-    consumer = [
-        statement for statement in consumer if statement not in invariant_consumer
-    ]
-    replay_row = _slice(
-        [stmt for stmt in invariant_producer if _assignment(stmt) not in row_stash],
-        _live_in([*invariant_consumer, *consumer]),
-    )
-    if options.group_rows > 1 and any(
-        _memory_load_calls(stmt)
-        or (
-            types.get(_assignment(stmt) or "")
-            not in {"int", "bool", "cutlass.Int32", "cutlass.Int64", "cutlass.Boolean"}
-            # CUDA decomposition can replace division by a constant with a
-            # reciprocal literal. Re-emitting that same literal is exact and
-            # preserves the original consumer arithmetic, including its type.
-            and not (isinstance(stmt, ast.Assign) and _floating_literal(stmt.value))
+    first_pass = producer
+
+    def passes(second_pass: list[ast.stmt]) -> _Passes | None:
+        """The row's two passes when the second runs ``second_pass``, or
+        ``None`` when a proof of the values it reads fails."""
+        live = _live_in(second_pass) & producer_names
+        stash = live & varying
+        row_stash = {
+            name for name in live - varying if types.get(name) == "cutlass.Float32"
+        }
+        if any(types.get(name) != "cutlass.Float32" for name in stash):
+            return None
+        invariant_producer = [
+            statement
+            for statement in first_pass
+            if _assignment(statement) not in varying
+        ]
+        invariant_consumer = [
+            statement
+            for statement in second_pass
+            if _assignment(statement) is not None
+            and _assignment(statement) not in varying
+        ]
+        producer = [
+            statement for statement in first_pass if statement not in invariant_producer
+        ]
+        consumer = [
+            statement
+            for statement in second_pass
+            if statement not in invariant_consumer
+        ]
+        replay_row = _slice(
+            [stmt for stmt in invariant_producer if _assignment(stmt) not in row_stash],
+            _live_in([*invariant_consumer, *consumer]),
         )
-        for stmt in replay_row
+        if options.group_rows > 1 and any(
+            _memory_load_calls(stmt)
+            or (
+                types.get(_assignment(stmt) or "")
+                not in {
+                    "int",
+                    "bool",
+                    "cutlass.Int32",
+                    "cutlass.Int64",
+                    "cutlass.Boolean",
+                }
+                # CUDA decomposition can replace division by a constant with a
+                # reciprocal literal. Re-emitting that same literal is exact and
+                # preserves the original consumer arithmetic, including its type.
+                and not (isinstance(stmt, ast.Assign) and _floating_literal(stmt.value))
+            )
+            for stmt in replay_row
+        ):
+            return None
+        terminal_product = (
+            _terminal_output_product(consumer, types, context.tensor_dtypes)
+            if options.pack_output
+            else None
+        )
+        if options.pack_output and (
+            layout.vector_width not in (2, 4, 8) or terminal_product is None
+        ):
+            return None
+        return _Passes(
+            producer,
+            consumer,
+            invariant_producer,
+            invariant_consumer,
+            stash,
+            row_stash,
+            replay_row,
+            terminal_product,
+        )
+
+    # The second pass as the loop has it: it holds the values it reads of
+    # the first pass in registers.
+    split = passes(consumer)
+    # ``cute_reduction_reloads`` "gmem": the second pass holds none of the
+    # first pass's values in registers.  It runs the statements that computed
+    # them again, on the row's loads: from the stage under a pipelined
+    # schedule, from global memory (the row is still in L2) otherwise.  Three
+    # rows keep their registers.  Deferred retirement has no barrier after
+    # the second pass: the next group's copies would land in the slot it
+    # still reads.  A value computed from a carry cannot be computed again,
+    # because the carry holds the next row's value by then.  And the
+    # statements that run again bring what they read into the second pass:
+    # where that fails a proof the holding pass passes (a row group replays
+    # a value of the row that is no integer), the holding pass stays, so
+    # every config that compiled before compiles now.
+    held = _live_in(consumer) & producer_names & varying
+    if (
+        layout.block_id in options.reload_blocks
+        and held
+        and options.row_schedule != "serial_deferred"
     ):
+        recompute = _slice(
+            [stmt for stmt in first_pass if _assignment(stmt) in varying], held
+        )
+        if not _live_in(recompute) & carries:
+            split = passes([*recompute, *consumer]) or split
+    if split is None:
         return None
-    terminal_product = (
-        _terminal_output_product(consumer, types, context.tensor_dtypes)
-        if options.pack_output
-        else None
-    )
-    if options.pack_output and (
-        layout.vector_width not in (2, 4, 8) or terminal_product is None
-    ):
-        return None
+    producer, consumer = split.producer, split.consumer
+    invariant_producer = split.invariant_producer
+    invariant_consumer = split.invariant_consumer
+    stash, row_stash = split.stash, split.row_stash
+    replay_row, terminal_product = split.replay_row, split.terminal_product
     staged_loads = {}
     if options.pipelined:
         candidates = _vector_accesses(
@@ -1627,7 +1708,8 @@ def _emit(
         statement_from_string(f"{name} = {fragment}[{row_index}]")
         for name, fragment in stash.items()
     )
-    consumer.extend(map(_clone, plan.consumer))
+    # A second pass that reloads the row (``reload_blocks``) reads the stage.
+    consumer.extend(_shared_loads(plan, plan.consumer, shared, slot, relative))
     consumer_row.append(
         _feature_loop(plan, consumer, new_var, pack_output=options.pack_output)
     )

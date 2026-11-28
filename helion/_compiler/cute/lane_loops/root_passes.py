@@ -25,7 +25,9 @@ from ...ast_extension import clone_ast
 from ...ast_read_writes import ReadWrites
 from ...ast_read_writes import dead_assignment_elimination
 from ...ast_read_writes import dead_expression_elimination
+from ...compile_environment import CompileEnvironment
 from ..passes.hoist_chunk_recurrence import hoist_lane_invariant_chunk_recurrence
+from ..passes.pipeline import _reload_modes
 from ..register_tile_admission import RegisterTileOptions
 from ..tile_bounds import SerialRangeFacts
 from .defer_tile_reductions import defer_tile_reductions
@@ -79,7 +81,16 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             from ..resident_reductions import materialize_resident_reductions
             from ..thread_budget import shared_memory_budget_bytes
 
-            options = ResidentReductionOptions.from_config(fn.config)
+            options = dataclasses.replace(
+                ResidentReductionOptions.from_config(fn.config),
+                reload_blocks=frozenset(
+                    block_id
+                    for block_id, mode in _reload_modes(
+                        fn, CompileEnvironment.current()
+                    ).items()
+                    if mode == "gmem"
+                ),
+            )
             if options.pipelined:
                 options = dataclasses.replace(
                     options, shared_memory_budget=shared_memory_budget_bytes()
