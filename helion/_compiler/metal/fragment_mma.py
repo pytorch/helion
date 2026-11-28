@@ -1648,6 +1648,13 @@ class _TileCopy:
             f"*reinterpret_cast<device const {self.bits}*>({expr(tensor)} + "
             f"{' + '.join(offset)})"
         )
+        # The copy reads the tensor through a device pointer, which a runtime
+        # that binds a small input in constant memory (MLX) can't give it.
+        root = tensor
+        while isinstance(root, ast.BinOp):
+            root = root.left
+        if isinstance(root, ast.Name):
+            state.device_views.add(root.id)
 
     def position(self, pad: str) -> list[str]:
         """The chunk ``_c``'s tile row and column."""
