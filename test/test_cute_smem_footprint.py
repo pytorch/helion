@@ -33,6 +33,7 @@ import helion
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import reduce_routing
 from helion._compiler.cute import target_facts
+from helion._compiler.cute import thread_budget
 from helion._compiler.cute.pdl_release import spread_pad_bytes
 from helion._compiler.cute.reduce_call import GROUPED_REDUCE_HELPERS
 from helion._compiler.cute.reduce_routing import use_interleaved_shared_reduce
@@ -1432,3 +1433,37 @@ def test_an_unqueried_device_takes_its_capabilitys_maximum() -> None:
         assert target_facts.max_smem_per_block(device, (9, 0)) == 232448
         assert target_facts.max_smem_per_block(device, None) == 232448
         assert target_facts.max_smem_per_block(device, (8, 0)) == 48 * 1024
+
+
+def test_the_reduction_budget_is_that_of_the_kernels_device() -> None:
+    # The reduction strategies price a block's shared memory for the device
+    # its blocks run on: the device of the kernel being compiled, whatever
+    # the current device is (an sm_120 part beside a B200 here).  A kernel
+    # bound on CPU names no such device and reads the current one.
+    optin = {0: 101376, 1: 232448}
+
+    def properties(device: torch.device | int) -> SimpleNamespace:
+        if isinstance(device, torch.device):
+            # As torch.cuda.get_device_properties: no device but a CUDA one.
+            if device.type != "cuda":
+                raise ValueError(f"Expected a cuda device, but got: {device}")
+            device = 0 if device.index is None else device.index
+        return SimpleNamespace(
+            shared_memory_per_block=49152,
+            shared_memory_per_block_optin=optin[device],
+        )
+
+    kernels = torch.device("cuda:1")
+    with (
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(torch.cuda, "get_device_properties", side_effect=properties),
+    ):
+        assert thread_budget.shared_memory_budget_bytes(kernels) == 232448
+        assert thread_budget.shared_memory_budget_bytes(torch.device("cpu")) == 101376
+        for device, expected in ((kernels, 232448), (torch.device("cpu"), 101376)):
+            with patch.object(
+                CompileEnvironment,
+                "current",
+                return_value=SimpleNamespace(device=device),
+            ):
+                assert thread_budget.shared_memory_budget_bytes() == expected
