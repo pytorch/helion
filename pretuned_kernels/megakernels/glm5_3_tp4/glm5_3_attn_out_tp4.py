@@ -195,7 +195,9 @@ def glm5_3_attn_out_tp4(
     )
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
-    communication_n = 1024
+    # All-reduce / norm tiles of 512 columns: each task polls every rank's
+    # tile, so more, smaller tasks shorten the tail (1024: +0.5 us at TP8).
+    communication_n = 512
     norm_tasks = hidden // communication_n
     norm_partial = torch.empty((rows, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=dev)
