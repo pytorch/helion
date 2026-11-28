@@ -1577,6 +1577,28 @@ def _host_function_tma_proof_scope(
             env.bound_runtime_input_specialization_results = saved
 
 
+def _tcgen05_per_group_tensormaps(plan: Tcgen05PipelinePlan) -> tuple[bool, bool]:
+    """Whether the kernel replaces the TMA descriptor of physical A, and of
+    physical B, for each group (``TensorMapManager.update_tensormap``) and
+    loads through that copy.
+
+    Every operand of a kernel with dynamic A/B descriptors but those whose one
+    host-created descriptor addresses the whole allocation for every group:
+    the shared RHS (physical A of the N,M orientation) and a full-allocation
+    operand, which the bounded output shift requires of both. The device
+    decides; the AB wrapper plan records ``per_group_a_tensormap`` and
+    ``per_group_b_tensormap``, and the host encodes such an operand's
+    descriptor from 16 bytes of it (``per_group_atom_lines``).
+    """
+    dynamic = plan.tcgen05_grouped_dynamic_ab_tensormaps
+    return (
+        dynamic
+        and not plan.tcgen05_shared_rhs
+        and not plan.tcgen05_grouped_full_allocation_a,
+        dynamic and not plan.tcgen05_grouped_full_allocation_b,
+    )
+
+
 def _tcgen05_b_stage_select(plan: Tcgen05PipelinePlan) -> bool:
     """Whether the plan's staged B layout takes its stage 0 through
     ``cute.select`` (``tcgen05_smem_stage_expr``): a 16-bit 2-CTA pair whose
@@ -13611,6 +13633,14 @@ def _ab_tma_wrapper_plan(
         ab_tma_plan["dynamic_ab_tensormaps"] = True
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
             ab_tma_plan["dynamic_ab_tensormap_rank"] = 2
+    # The descriptors the kernel replaces for each group
+    # (``_tcgen05_per_group_tensormaps``), recorded only where it replaces
+    # one so other wrapper plans stay byte-identical.
+    per_group_a, per_group_b = _tcgen05_per_group_tensormaps(plan)
+    if per_group_a:
+        ab_tma_plan["per_group_a_tensormap"] = True
+    if per_group_b:
+        ab_tma_plan["per_group_b_tensormap"] = True
     if plan.lhs_operand.is_leading_passthrough:
         ab_tma_plan["lhs_tma_order"] = (1, 2, 0)
     elif plan.lhs_operand.source_to_logical_order is not None:
@@ -13691,6 +13721,9 @@ def _emit_mma_pipeline(
     if isinstance(outcome, SimtGemmPlan):
         return outcome.mark(cg)
     plan = outcome
+    # Whether the kernel replaces the descriptor of physical A, and of
+    # physical B, for each group: one decision for every site below.
+    per_group_tensormaps = _tcgen05_per_group_tensormaps(plan)
     # The epilogue warps' cp.async A copies (``plan.tcgen05_cp_async_a``).
     tcgen05_cpa_plan: Tcgen05CpAsyncAPlan | None = None
     df = cg.device_function
@@ -17642,12 +17675,15 @@ def _emit_mma_pipeline(
                         grouped_tensormap_real_b_stride_expr,
                     ),
                 ]
-                if plan.tcgen05_shared_rhs or plan.tcgen05_grouped_full_allocation_a:
-                    # N,M orientation puts the shared RHS in physical A.
-                    # It keeps its one immutable host-created descriptor.
-                    dynamic_operands = dynamic_operands[1:]
-                if plan.tcgen05_grouped_full_allocation_b:
-                    dynamic_operands = dynamic_operands[:-1]
+                dynamic_operands = [
+                    operand
+                    for operand, per_group in zip(
+                        dynamic_operands,
+                        per_group_tensormaps,
+                        strict=True,
+                    )
+                    if per_group
+                ]
                 dynamic_init = "".join(
                     f"        {grouped_tensormap_manager}.init_tensormap_from_atom("
                     f"{atom}, {smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
@@ -18294,15 +18330,12 @@ def _emit_mma_pipeline(
                         use_tma_b_mcast_mask=tcgen05_use_tma_b_mcast_mask,
                         tma_desc_ptr_a=(
                             grouped_tensormap_a_desc_ptr
-                            if plan.tcgen05_grouped_dynamic_ab_tensormaps
-                            and not plan.tcgen05_shared_rhs
-                            and not plan.tcgen05_grouped_full_allocation_a
+                            if per_group_tensormaps[0]
                             else None
                         ),
                         tma_desc_ptr_b=(
                             grouped_tensormap_b_desc_ptr
-                            if plan.tcgen05_grouped_dynamic_ab_tensormaps
-                            and not plan.tcgen05_grouped_full_allocation_b
+                            if per_group_tensormaps[1]
                             else None
                         ),
                         tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
@@ -19104,17 +19137,10 @@ def _emit_mma_pipeline(
                 tma_gA2=tma_gA2 if plan.tcgen05_m_subtile_count > 1 else "",
                 tma_sA2=tma_sA2 if plan.tcgen05_m_subtile_count > 1 else "",
                 tma_desc_ptr_a=(
-                    grouped_tensormap_a_desc_ptr
-                    if plan.tcgen05_grouped_dynamic_ab_tensormaps
-                    and not plan.tcgen05_shared_rhs
-                    and not plan.tcgen05_grouped_full_allocation_a
-                    else None
+                    grouped_tensormap_a_desc_ptr if per_group_tensormaps[0] else None
                 ),
                 tma_desc_ptr_b=(
-                    grouped_tensormap_b_desc_ptr
-                    if plan.tcgen05_grouped_dynamic_ab_tensormaps
-                    and not plan.tcgen05_grouped_full_allocation_b
-                    else None
+                    grouped_tensormap_b_desc_ptr if per_group_tensormaps[1] else None
                 ),
                 tma_desc_acquire_fence_src=(
                     (
@@ -19122,28 +19148,15 @@ def _emit_mma_pipeline(
                         f"{tma_k_tile} == cutlass.Int32(0):\n"
                         + "\n".join(
                             f"    {grouped_tensormap_manager}.fence_tensormap_update({pointer})"
-                            for pointer, dynamic in (
-                                (
-                                    grouped_tensormap_a_ptr,
-                                    not plan.tcgen05_shared_rhs
-                                    and not plan.tcgen05_grouped_full_allocation_a,
-                                ),
-                                (
-                                    grouped_tensormap_b_ptr,
-                                    not plan.tcgen05_grouped_full_allocation_b,
-                                ),
+                            for pointer, per_group in zip(
+                                (grouped_tensormap_a_ptr, grouped_tensormap_b_ptr),
+                                per_group_tensormaps,
+                                strict=True,
                             )
-                            if dynamic
+                            if per_group
                         )
                     )
-                    if plan.tcgen05_grouped_dynamic_ab_tensormaps
-                    and not (
-                        (
-                            plan.tcgen05_shared_rhs
-                            or plan.tcgen05_grouped_full_allocation_a
-                        )
-                        and plan.tcgen05_grouped_full_allocation_b
-                    )
+                    if any(per_group_tensormaps)
                     else None
                 ),
                 scalar_smem_sync=scalar_smem_sync,

@@ -11,6 +11,67 @@ from helion._testing import import_example
 jagged_dense_bmm = import_example("jagged_dense_bmm").jagged_dense_bmm
 
 CUDA_DEVICE = "cuda"
+# The caching allocator takes a request of this size from the driver as an
+# allocation of its own, and returns it to the driver from ``empty_cache``.
+_DRIVER_BLOCK = 32 << 20
+
+
+def _kept_blocks(blocks: list[torch.Tensor], count: int) -> list[torch.Tensor]:
+    """``count`` of ``blocks`` (in address order), none directly behind
+    another: first those with one of ``blocks`` behind them, which the caller
+    releases, then those with none."""
+    starts = {block.data_ptr() for block in blocks}
+    kept: list[torch.Tensor] = []
+    behind_kept: set[int] = set()
+    for followed in (True, False):
+        for block in blocks:
+            behind = block.data_ptr() + _DRIVER_BLOCK
+            if (
+                len(kept) < count
+                and block.data_ptr() not in behind_kept
+                and (behind in starts) == followed
+            ):
+                kept.append(block)
+                behind_kept.add(behind)
+    return kept
+
+
+def _before_unmapped_memory(*tensors: torch.Tensor) -> list[torch.Tensor]:
+    """Copies of ``tensors`` that each end where a driver allocation ends, so
+    that a load past such a tensor's end is likely to fault the launch
+    (``CUDA_ERROR_ILLEGAL_ADDRESS``) instead of reading a neighbour.
+
+    Best effort: nothing reserves the addresses behind a kept block, and of
+    what lies there only the blocks sampled here are known. The driver lays
+    consecutive allocations next to each other or leaves a gap behind each,
+    so a kept block is usually followed by a sampled block, which is released
+    here, or by a gap, and the small allocations a test makes afterwards come
+    from a cached block. An allocation that was live before the sampling can
+    already sit behind a kept block, and a larger allocation made afterwards,
+    or one of a CUDA graph's private pool, is a new driver allocation that
+    can land there: the guard then misses, and the test passes as it would
+    without it.
+    """
+    torch.cuda.empty_cache()
+    blocks = sorted(
+        (
+            torch.empty(_DRIVER_BLOCK, dtype=torch.uint8, device=CUDA_DEVICE)
+            for _ in range(2 * len(tensors) + 2)
+        ),
+        key=torch.Tensor.data_ptr,
+    )
+    kept = _kept_blocks(blocks, len(tensors))
+    cached = torch.empty(1 << 20, dtype=torch.uint8, device=CUDA_DEVICE)
+    del blocks
+    torch.cuda.empty_cache()
+    del cached
+    placed = []
+    for tensor, block in zip(tensors, kept, strict=True):
+        nbytes = tensor.numel() * tensor.element_size()
+        assert nbytes % 16 == 0 and nbytes <= _DRIVER_BLOCK
+        view = block[_DRIVER_BLOCK - nbytes :].view(tensor.dtype).view(tensor.shape)
+        placed.append(view.copy_(tensor))
+    return placed
 
 
 def _reference(
@@ -134,8 +195,15 @@ def test_grouped_fp32_modes_numerics_and_graph_replay(
     offsets = torch.tensor(
         list(accumulate(lengths, initial=0)), dtype=offset_dtype, device=CUDA_DEVICE
     )
-    jagged = values((rows, reduction)).to(CUDA_DEVICE)
-    dense = values((groups, reduction, columns)).to(CUDA_DEVICE)
+    # The matmul's operands end where their mappings end. A dynamic descriptor
+    # encoded over the whole packed operand let the loads of a one-row group
+    # reach 110 KiB behind the group, here behind ``jagged``: in the first
+    # launch of the 37 groups, and in the replay that puts a one-row group
+    # last of the 5.
+    jagged, dense = _before_unmapped_memory(
+        values((rows, reduction)).to(CUDA_DEVICE),
+        values((groups, reduction, columns)).to(CUDA_DEVICE),
+    )
     bias = values((groups, columns)).to(CUDA_DEVICE)
     inputs = (offsets, jagged, dense, bias)
     kernel = helion.kernel(

@@ -63,6 +63,7 @@ from helion._testing import import_example
 from helion._testing import matchesBackends
 from helion._testing import onlyBackends
 from helion._testing import skipUnlessTcgen05RuntimeNPtx
+from helion._testing.cute_codegen import per_group_tensormap_operands
 
 # Renders on a CPU target: the CPU lane runs them without a GPU.
 pytestmark = pytest.mark.cpu_only
@@ -165,6 +166,19 @@ def _dense_config(mode: str) -> helion.Config:
 
 @onlyBackends(["cute"])
 class TestRoleLocalGroupedRenders(RenderPins):
+    def _pin(
+        self,
+        code: str,
+        *present: str,
+        absent: tuple[str, ...] = (),
+        per_group: str = "",
+    ) -> None:
+        # ``per_group``: the A/B operands whose TMA descriptor the kernel
+        # replaces for each group. Its wrapper plan records them and the host
+        # encodes exactly their descriptors from 16 bytes of the operand.
+        self.assertEqual(per_group_tensormap_operands(code), set(per_group))
+        super()._pin(code, *present, absent=absent)
+
     # F3 / F4: grouped static persistent.
     def test_f3_generic_grouped_static(self) -> None:
         code = _render(_rank3_rhs_grouped_nt, _rank3_grouped_args(), _grouped_config())
@@ -197,6 +211,7 @@ class TestRoleLocalGroupedRenders(RenderPins):
             STATIC_GROUP_QUOTA,
             "cute.arch.grid_dim()[2] >= cutlass.Int32(4)",
             GROUP_TILE_SCHEDULER,
+            per_group="ab",
         )
 
     # F5: the selected N,M worklist consumers.
@@ -210,6 +225,7 @@ class TestRoleLocalGroupedRenders(RenderPins):
             RUNTIME_DIRECT_LINEAR_INDEX,
             RUNTIME_DIRECT_GRID_STRIDE,
             absent=(GROUP_TILE_SCHEDULER, MAILBOX_VALID, CLC_BIDX),
+            per_group="ab",
         )
 
     def test_f5_scheduler_mailbox(self) -> None:
@@ -221,6 +237,7 @@ class TestRoleLocalGroupedRenders(RenderPins):
             MAILBOX_VALID,
             GROUP_TILE_SCHEDULER,
             absent=(RUNTIME_DIRECT_LINEAR_INDEX, PANEL_LOCAL_INDEX),
+            per_group="ab",
         )
 
     @skipUnlessTcgen05RuntimeNPtx

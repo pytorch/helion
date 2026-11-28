@@ -165,7 +165,12 @@ def test_public_binding_uses_direct_TMA_ring_and_preserves_other_role_bodies(
         body, args = [], []
         for plan in plans:
             _append_cute_wrapper_plan(body, args, plan, num_sm=148)
-        assert "\n".join(body).count("internal_type=cutlass.TFloat32") == 2
+        # Both descriptors convert. The kernel replaces a dynamic one for each
+        # group, so the host encodes it twice: over the operand for the
+        # coordinates, and from 16 bytes of it for the atom.
+        assert "\n".join(body).count("internal_type=cutlass.TFloat32") == (
+            2 if wrapped else 4
+        )
         assert plans[0]["operand_transform"] == "tf32_tma_rn"
         assert plans[0]["converter_warps"] == 0
 

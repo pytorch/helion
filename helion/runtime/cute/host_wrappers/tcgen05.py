@@ -9,6 +9,7 @@ static persistent grouped scheduler's parameters and grid
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from typing import cast
 
 from .... import exc
@@ -36,6 +37,42 @@ from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 from .grouped_static import grouped_static_active_clusters
 from .grouped_static import grouped_static_quotas
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+
+def per_group_atom_lines(
+    atom: str, tensor: str, atom_call: Callable[[str], str]
+) -> tuple[str, ...]:
+    """The wrapper lines that rebind ``atom`` to a TMA atom whose descriptor
+    is encoded from the first 16 bytes of ``tensor`` along each dim: a part
+    of the tensor, at its base and with its strides. The coordinate tensor
+    stays the whole tensor's.
+
+    For an operand whose descriptor the kernel replaces for each group. The
+    replacement (``TensorMapManager.update_tensormap``) rewrites the address,
+    the shape and the strides and keeps every other field as the host encoded
+    it, and the driver marks a descriptor whose dims hold 128 KiB or more
+    (bit 21 of its second word, whatever the strides and the L2 promotion).
+    With the mark of the whole packed operand, the loads of a smaller group
+    touch memory far behind the group: 110 KiB behind a one-row group of 128
+    fp32 columns. The results stay right, and the launch faults when the
+    operand ends its mapping. CUTLASS encodes the initial descriptors of its
+    grouped GEMM from tensors of 16 bytes per dim as well
+    (``grouped_gemm.py``).
+    """
+    extent, initial = f"{atom}_initial_extent", f"{atom}_initial"
+    return (
+        f"    {extent} = 16 * 8 // {tensor}.element_type.width",
+        (
+            f"    {initial} = cute.make_tensor({tensor}.iterator, "
+            "layout=cute.make_layout("
+            f"tuple(cutlass.min(size, {extent}) for size in {tensor}.shape), "
+            f"stride={tensor}.stride))"
+        ),
+        f"    {atom}, {initial}_coordinates = {atom_call(initial)}",
+    )
 
 
 def append_epilogue_tma_wrapper(
@@ -560,6 +597,11 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
     # (``cute_mma``'s ``tcgen05_cp_async_a``; no TensorMap can address it), so
     # the wrapper builds B's TMA atom only.
     a_cp_async = bool(plan.get("a_cp_async"))
+    # The operands whose descriptor the kernel replaces for each group; the
+    # device decides (``cute_mma``'s ``_tcgen05_per_group_tensormaps``, the
+    # flat grouped kernel). A plan without the keys keeps the whole operand's.
+    per_group_a = bool(plan.get("per_group_a_tensormap"))
+    per_group_b = bool(plan.get("per_group_b_tensormap"))
     if a_cp_async:
         assert len(kernel_args) == 2
         tma_atom_b, tma_tensor_b = kernel_args
@@ -761,6 +803,41 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         () if lhs_tma_order is not None or a_cp_async else lhs_tma_setup
     )
     rhs_tma_setup_lines = () if rhs_tma_order is not None else rhs_tma_setup
+
+    def atom_a_call(tensor: str) -> str:
+        return (
+            "cute.nvgpu.make_tiled_tma_atom_A("
+            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
+            f"{cluster_shape}, {tiled_mma}.thr_id), "
+            f"{tensor}, "
+            f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
+            f"({bm}, {bn}, {bk}), {tiled_mma}"
+            + (
+                f", cute.tiled_divide(cute.make_layout({row_profile.producer_cluster!r}), ({tiled_mma}.thr_id.shape,)).shape"
+                if row_profile is not None
+                else f", {cluster_layout_vmnk}.shape"
+                if cluster_n > 1
+                else ""
+            )
+            + tma_internal_type_arg
+            + ")"
+        )
+
+    def atom_b_call(tensor: str) -> str:
+        return (
+            "cute.nvgpu.make_tiled_tma_atom_B("
+            "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
+            f"{cluster_shape}, {tiled_mma}.thr_id), "
+            f"{tensor}, "
+            + tcgen05_smem_stage_expr(
+                smem_b_layout,
+                select=row_profile is not None or bool(plan.get("b_stage_select")),
+            )
+            + ", "
+            + f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
+            f"{tma_internal_type_arg})"
+        )
+
     ctx.body.extend(
         (
             (
@@ -807,40 +884,22 @@ def emit_ab_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 ()
                 if a_cp_async
                 else (
-                    (
-                        f"    {tma_atom_a}, {tma_tensor_a} = cute.nvgpu.make_tiled_tma_atom_A("
-                        "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_A("
-                        f"{cluster_shape}, {tiled_mma}.thr_id), "
-                        f"{lhs_tma_arg}, "
-                        f"cute.slice_({smem_a_layout}, (None, None, None, 0)), "
-                        f"({bm}, {bn}, {bk}), {tiled_mma}"
-                        + (
-                            f", cute.tiled_divide(cute.make_layout({row_profile.producer_cluster!r}), ({tiled_mma}.thr_id.shape,)).shape"
-                            if row_profile is not None
-                            else f", {cluster_layout_vmnk}.shape"
-                            if cluster_n > 1
-                            else ""
-                        )
-                        + tma_internal_type_arg
-                        + ")"
+                    f"    {tma_atom_a}, {tma_tensor_a} = {atom_a_call(lhs_tma_arg)}",
+                    *(
+                        per_group_atom_lines(tma_atom_a, lhs_tma_arg, atom_a_call)
+                        if per_group_a
+                        else ()
                     ),
                 )
             ),
             # See the asymmetry comment above ``make_tiled_tma_atom_A``
             # for why ``_B`` always passes the cluster shape and ``_A``
             # only does at cluster_n>1.
-            (
-                f"    {tma_atom_b}, {tma_tensor_b} = cute.nvgpu.make_tiled_tma_atom_B("
-                "cutlass.utils.blackwell_helpers.cluster_shape_to_tma_atom_B("
-                f"{cluster_shape}, {tiled_mma}.thr_id), "
-                f"{rhs_tma}, "
-                + tcgen05_smem_stage_expr(
-                    smem_b_layout,
-                    select=row_profile is not None or bool(plan.get("b_stage_select")),
-                )
-                + ", "
-                + f"({bm}, {bn}, {bk}), {tiled_mma}, {cluster_layout_vmnk}.shape"
-                f"{tma_internal_type_arg})"
+            f"    {tma_atom_b}, {tma_tensor_b} = {atom_b_call(rhs_tma)}",
+            *(
+                per_group_atom_lines(tma_atom_b, rhs_tma, atom_b_call)
+                if per_group_b
+                else ()
             ),
         )
     )

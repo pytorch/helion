@@ -94,6 +94,12 @@ def flat_grouped_wrapper_plans(
         plans[0]["fixed_grouped_b_rank3"] = True
         for plan in plans:
             plan["wrapped_grouped_descriptors"] = schedule.descriptors.cache_identity()
+    else:
+        # The kernel replaces both descriptors for each group
+        # (``tcgen05_flat_grouped_kernel``), so the host encodes them from 16
+        # bytes of each operand (``per_group_atom_lines``).
+        plans[0]["per_group_a_tensormap"] = True
+        plans[0]["per_group_b_tensormap"] = True
     return plans
 
 

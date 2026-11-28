@@ -32,6 +32,7 @@ from .._compiler.tensor_utils import host_dispatch_mode
 from .._utils import triton_is_available
 from ..runtime.config import Config
 from ..runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
+from ..runtime.cute.launcher import _append_cute_wrapper_plan
 from ..runtime.ref_mode import RefMode
 from ..runtime.ref_mode import RefModeContext
 from ..runtime.ref_mode import RefModeTorchFunctionMode
@@ -240,6 +241,67 @@ def kernel_body(code: str) -> str:
         for line in code[start : end if end >= 0 else len(code)].splitlines()
         if "# src[" not in line
     )
+
+
+def per_group_tensormap_operands(code: str) -> set[str]:
+    """The A/B operands (``"a"``, ``"b"``) of rendered module ``code`` whose
+    TMA descriptor the kernel replaces for each group: the atoms it passes to
+    ``update_tensormap``.
+
+    Asserts that the two other parties name the same operands: the kernel's
+    A/B wrapper plan (``per_group_a_tensormap``, ``per_group_b_tensormap``) and
+    the host wrapper, which encodes those descriptors from 16 bytes of the
+    operand (``per_group_atom_lines``). A replaced descriptor encoded from the
+    whole operand lets a small group's loads reach far behind the group, and
+    one encoded from 16 bytes that the kernel does not replace maps no more
+    than those bytes.
+    """
+    tree = ast.parse(code)
+    (plans,) = (
+        ast.literal_eval(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Attribute)
+        and node.targets[0].attr == "_helion_cute_wrapper_plans"
+    )
+    replaced = {
+        ast.unparse(atom)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "update_tensormap"
+        for atom in cast("ast.Tuple", node.args[1]).elts
+    }
+    device: set[str] = set()
+    planned: set[str] = set()
+    host: set[str] = set()
+    for plan in plans:
+        if plan["kind"] not in (
+            "tcgen05_ab_tma",
+            "tcgen05_grouped_rna",
+            "tcgen05_grouped_tma_rn",
+        ):
+            continue
+        body: list[str] = []
+        _append_cute_wrapper_plan(body, [], plan, num_sm=148)
+        # ``[atom A, tensor A, atom B, tensor B]``, or B's pair alone.
+        for operand, atom in zip(
+            "ba", reversed(plan["kernel_args"][::2]), strict=False
+        ):
+            if atom in replaced:
+                device.add(operand)
+            if plan.get(f"per_group_{operand}_tensormap"):
+                planned.add(operand)
+            for line in body:
+                if line.startswith(f"    {atom}, {atom}_initial_coordinates = "):
+                    # The atom is rebound from the 16-byte tensor, not from
+                    # the operand again.
+                    (rebinding,) = ast.parse(line.strip()).body
+                    call = cast("ast.Call", cast("ast.Assign", rebinding).value)
+                    assert ast.unparse(call.args[1]) == f"{atom}_initial", line
+                    host.add(operand)
+    assert device == planned == host, (device, planned, host)
+    return device
 
 
 def cpu_bind(

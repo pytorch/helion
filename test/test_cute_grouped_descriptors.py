@@ -35,11 +35,44 @@ from helion._compiler.cute.tcgen05_grouped_descriptors import (
 from helion._compiler.cute.tcgen05_grouped_descriptors import (
     wrapped_grouped_descriptor_supported,
 )
+from helion._testing.cute_codegen import per_group_tensormap_operands
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.runtime.cute.host_wrappers.tcgen05 import per_group_atom_lines
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 from helion.runtime.cute.launcher import _create_cute_wrapper
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(("width", "extent"), [(16, 8), (32, 4)])
+def test_a_per_group_atom_is_encoded_from_sixteen_bytes_a_dim(
+    width: int, extent: int
+) -> None:
+    # The lines run in the host wrapper. Here they run on a stand-in for a
+    # rank-3 operand view of four groups, (N, K, G) of a contiguous (G, N, K).
+    operand = SimpleNamespace(
+        iterator="base",
+        shape=(128, 1536, 4),
+        stride=(1536, 1, 196608),
+        element_type=SimpleNamespace(width=width),
+    )
+    namespace: dict[str, object] = {
+        "operand": operand,
+        "cutlass": SimpleNamespace(min=min),
+        "cute": SimpleNamespace(
+            make_layout=lambda shape, stride: (shape, stride),
+            make_tensor=lambda iterator, layout: (iterator, *layout),
+        ),
+        "make_atom": lambda tensor: (("atom of", tensor), ("coordinates of", tensor)),
+    }
+    lines = per_group_atom_lines("atom", "operand", "make_atom({})".format)
+    exec("\n".join(line.removeprefix("    ") for line in lines), namespace)
+    # A part of the operand: its first 16 bytes along each dim, at its base
+    # and with its strides, so no two dims of it overlap. The atom is the
+    # one of that part.
+    initial = ("base", (extent, extent, 4), (1536, 1, 196608))
+    assert namespace["atom_initial"] == initial
+    assert namespace["atom"] == ("atom of", initial)
 
 
 def signed(value: int, bits: int) -> int:
@@ -109,6 +142,14 @@ def test_typed_plan_wrapper_device_and_cache_agree(
         assert new.cache_identity()[-1] == descriptors.cache_identity()
         native = flat_grouped_kernel_module(new)
         assert "TensorMapManager" not in native and "tma_desc_ptr=" not in native
+        # The dynamic kernel replaces both A/B descriptors for each group and
+        # the host encodes both from 16 bytes of the operand; the wrapped
+        # kernel loads through the host's descriptors of the whole operands.
+        assert per_group_tensormap_operands(flat_grouped_kernel_module(old)) == {
+            "a",
+            "b",
+        }
+        assert per_group_tensormap_operands(native) == set()
         assert "convert_and_publish_operand_stage" in native
         assert "ld_volatile_shared_u32" in native
         plans = flat_grouped_wrapper_plans(new)

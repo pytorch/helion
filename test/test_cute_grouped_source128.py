@@ -32,11 +32,15 @@ from helion._testing import DEVICE
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_codegen import per_group_tensormap_operands
 from helion._testing.cute_flash import seeds_per_codegen_branch
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch
 from helion.runtime.cute.launcher import _tcgen05_grouped_device_source_m_tile_supported
 from helion.runtime.cute.launcher import _validate_tcgen05_grouped_device_split_sizes
+
+# Every test but the ``cuda`` one reads generated source or host-side plans.
+pytestmark = pytest.mark.cpu_only
 
 SOURCE = "tcgen05_grouped_worklist_source_m_tile"
 MODE = "tcgen05_grouped_mode"
@@ -135,6 +139,12 @@ def test_source128_codegen_retains_live_offsets_and_feature_tail(
     assert source.count(".allocate(") == 1
     assert source.count(".relinquish_alloc_permit()") == 1
     assert source.count(".free(") == 1
+    # One CTA loads B through the host's descriptor of the whole allocation;
+    # every other descriptor is replaced for each group, and the host encodes
+    # exactly those from 16 bytes of the operand.
+    assert per_group_tensormap_operands(source) == (
+        {"a"} if cluster_m == 1 else {"a", "b"}
+    )
 
 
 @pytest.mark.parametrize(
@@ -169,7 +179,6 @@ def test_source128_launcher_rejects_other_metadata_and_geometry(
 
 
 @pytest.mark.parametrize("metadata_kind", ["offsets", "split_sizes"])
-@pytest.mark.cpu_only
 @pytest.mark.usefixtures("isolated_cute_requirement_cache")
 def test_typed_device_seeds_and_promotion_survive_newer_dsl(
     metadata_kind: str,
@@ -258,7 +267,6 @@ def test_source128_seeds_reach_a_cold_full_initial_population() -> None:
             random.setstate(state)
 
 
-@pytest.mark.cpu_only
 @pytest.mark.usefixtures("isolated_cute_requirement_cache")
 def test_external_worklist_retains_the_runtime_n_dsl_gate() -> None:
     kernel = helion.kernel(

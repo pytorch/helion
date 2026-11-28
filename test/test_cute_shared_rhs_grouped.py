@@ -21,6 +21,7 @@ import helion
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
 from helion._testing import import_example
 from helion._testing.cute_codegen import compile_reference
+from helion._testing.cute_codegen import per_group_tensormap_operands
 from helion._testing.cute_codegen import reference_host_function
 from helion._testing.cute_codegen import run_cpu_reference
 from helion._testing.cute_structural_kernels import _offset_mm
@@ -154,6 +155,9 @@ def test_original_example_emits_shared_rank2_worklist(
     assert "init_tensormap_from_atom(tma_atom_b" in source
     assert "update_tensormap((tcgen05_grouped_tensormap_real_b,)" in source
     assert "tma_desc_ptr=tcgen05_grouped_tensormap_a_desc_ptr" not in source
+    # The host encodes the descriptor that the kernel replaces, B's, from 16
+    # bytes of the operand, and the shared RHS's from the whole operand.
+    assert per_group_tensormap_operands(source) == {"b"}
     assert "cute.gemm(" in source
     body: list[str] = []
     _append_cute_wrapper_plan(body, [], ab)
