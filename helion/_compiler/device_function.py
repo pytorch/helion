@@ -629,6 +629,10 @@ class DeviceFunction:
         self.backend_codegen_state: dict[str, Any] = {}
         # Pallas: id(fake_tensor) → [DimensionTiling], recorded during `plan_tiling`
         self.pallas_tensor_dim_tilings: dict[int, list[DimensionTiling]] = {}
+        # Pallas: id(fake_tensor) → number of trailing size-1 dims (1 or 2)
+        # appended to satisfy per-tensor TPU sublane/lane alignment without
+        # inflating shared block_id constraints for unrelated tensors.
+        self.pallas_tensor_trailing_unit_dims: dict[int, int] = {}
         # Pallas: tensor dimensions selected by scalar metadata indexed by one
         # outer grid axis. The launcher scalar-prefetches the metadata and uses
         # it directly in the selected tensor's BlockSpec index map.

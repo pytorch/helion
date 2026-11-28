@@ -31,6 +31,31 @@ if TYPE_CHECKING:
     from helion._compiler.tile_strategy import ForiLoopState
 
 
+def trailing_unit_dims(state: CodegenState, tensor: torch.Tensor) -> int:
+    """Return trailing size-1 alignment dims added to *tensor* (0, 1, or 2)."""
+    return state.device_function.pallas_tensor_trailing_unit_dims.get(id(tensor), 0)
+
+
+def squeeze_trailing_unit_dims(value: ast.AST, count: int) -> ast.AST:
+    """Drop *count* trailing singleton alignment dims after loading from a ref."""
+    if count <= 0:
+        return value
+    if count == 1:
+        return expr_from_string("jnp.squeeze({value}, axis=-1)", value=value)
+    axes = tuple(range(-count, 0))
+    return expr_from_string(f"jnp.squeeze({{value}}, axis={axes!r})", value=value)
+
+
+def expand_trailing_unit_dims(value: ast.AST, count: int) -> ast.AST:
+    """Append *count* trailing singleton alignment dims before storing to a ref."""
+    if count <= 0:
+        return value
+    if count == 1:
+        return expr_from_string("jnp.expand_dims({value}, axis=-1)", value=value)
+    axes = tuple(range(-count, 0))
+    return expr_from_string(f"jnp.expand_dims({{value}}, axis={axes!r})", value=value)
+
+
 def _host_tensor_arg_name(state: CodegenState, tensor: torch.Tensor) -> str | None:
     """Return the Pallas argument name for a host-backed tensor."""
     from helion._compiler.host_function import HostFunction
@@ -110,9 +135,15 @@ def load_expr(
         indexing_patterns=patterns,
         tensor_name=arg_name,
     )
-    scalar_load = classify_vmem_scalar_load(state, tensor, parts, patterns)
+    trailing = trailing_unit_dims(state, tensor)
+    scalar_load = (
+        None
+        if trailing > 0
+        else classify_vmem_scalar_load(state, tensor, parts, patterns)
+    )
     if scalar_load is None:
         result = expr_from_string(f"{active_name}[{', '.join(parts)}]")
+        result = squeeze_trailing_unit_dims(result, trailing)
         result = _padded_value_for_load(
             state, tensor, subscript, parts, result, ref_name=active_name
         )
@@ -752,6 +783,9 @@ def index_parts(
         out_pos += 1
         tensor_dim += 1
 
+    if trailing := trailing_unit_dims(state, tensor):
+        parts.extend([":"] * trailing)
+
     return parts, none_dims
 
 
@@ -1189,10 +1223,11 @@ def _ds_expr(
 
                 backend = CompileEnvironment.current().backend
                 assert isinstance(backend, PallasBackend)
-                dim_from_end = tensor.ndim - 1 - tensor_dim
+                eff_ndim = tensor.ndim + trailing_unit_dims(state, tensor)
+                dim_from_end = eff_ndim - 1 - tensor_dim
                 bitwidth = tensor.dtype.itemsize * 8
                 required = backend._get_pallas_required_alignment(
-                    dim_from_end, tensor.ndim, bitwidth
+                    dim_from_end, eff_ndim, bitwidth
                 )
                 if alignment % required == 0:
                     offset = f"pl.multiple_of({offset}, {alignment})"

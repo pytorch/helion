@@ -3790,6 +3790,12 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                     block_shape_parts.append(str(int(shape[dim_idx])))
                     lambda_parts.append("0")
 
+        if trailing := state.device_function.pallas_tensor_trailing_unit_dims.get(
+            id(fake), 0
+        ):
+            block_shape_parts.extend(["1"] * trailing)
+            lambda_parts.extend(["0"] * trailing)
+
         numel = 1
         for part in block_shape_parts:
             dim = _static_block_dim(state, ast.parse(part, mode="eval").body)
@@ -3862,6 +3868,10 @@ def _codegen_emit_pipeline(state: CodegenState) -> object:
                 parts.append(":")
         if not needs_slice:
             return hbm_name
+        if trailing := state.device_function.pallas_tensor_trailing_unit_dims.get(
+            id(fake), 0
+        ):
+            parts.extend([":"] * trailing)
         return f"{hbm_name}.at[{', '.join(parts)}]"
 
     # --- Handle loop-carried state as scratch VMEM buffers ---
@@ -4297,6 +4307,11 @@ def _can_stream_inner_tile(
         if state.device_function.carry_tiles
         else None
     )
+    if trailing := state.device_function.pallas_tensor_trailing_unit_dims.get(
+        id(fake), 0
+    ):
+        base_full = full_shape if full_shape is not None else (None,) * fake.ndim
+        full_shape = (*base_full, *(1,) * trailing)
     if is_tpu_dma_aligned_shape(vmem_shape, fake.dtype, full_shape):
         return True
     if direction != "load":
@@ -4349,6 +4364,10 @@ def _compute_vmem_shapes(
                 parts.append(
                     1 if is_scalar_index(idx_meta) else int(fake.shape[dim_idx])
                 )
+        if trailing := state.device_function.pallas_tensor_trailing_unit_dims.get(
+            id(fake), 0
+        ):
+            parts.extend([1] * trailing)
         vmem_shapes.append(tuple(parts))
     return vmem_shapes
 
@@ -4365,6 +4384,7 @@ def _runtime_vmem_shape_sources(
     launch-time scratch allocation must still follow untiled runtime dimensions
     when ``static_shapes=False``.
     """
+    from ..device_function import DeviceFunction
     from helion._utils import is_scalar_index
 
     dim_to_bid = _get_dim_block_ids(sub_meta, env)
@@ -4377,6 +4397,10 @@ def _runtime_vmem_shape_sources(
             result.append((fake, dim))
         else:
             result.append(None)
+    if trailing := DeviceFunction.current().pallas_tensor_trailing_unit_dims.get(
+        id(fake), 0
+    ):
+        result.extend([None] * trailing)
     return tuple(result)
 
 
@@ -5563,6 +5587,11 @@ def _codegen_fori_loop(state: CodegenState, *, static_unroll: bool = False) -> o
                 else:
                     hbm_parts.append(":")
                 vmem_parts.append(":")
+        if trailing := state.device_function.pallas_tensor_trailing_unit_dims.get(
+            id(fake), 0
+        ):
+            hbm_parts.extend([":"] * trailing)
+            vmem_parts.extend([":"] * trailing)
         # ``.at[]`` (Ref transform), not ``[]`` which would materialize a
         # dynamically-shaped array; make_async_copy operates on Refs.  Each side
         # falls back to the bare ref when it has no slices.

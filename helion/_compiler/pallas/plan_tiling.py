@@ -129,6 +129,7 @@ def plan_tiling(
             graph_info, graph_lookup, parent_ids
         )
         _analyze_indexing_expressions(graph_info, config, local_access_keys)
+    _finalize_tiling_alignment(graphs, config)
 
 
 def plan_grid_scalar_indices(graphs: list[GraphInfo], config: Config) -> None:
@@ -933,27 +934,152 @@ def _update_tiling_decision(
     elif isinstance(pattern, NonePattern):
         pass
 
-    if isinstance(pattern, (TilePattern, TileBeginWithOffsetPattern)):
-        block_size = env.block_sizes[pattern.block_id].from_config(config)
-        if isinstance(block_size, int):
-            from ..compile_environment import CompileEnvironment
 
-            backend = CompileEnvironment.current().backend
-            from helion._compiler.pallas.backend import PallasBackend
+def _finalize_tiling_alignment(graphs: list[GraphInfo], config: Config) -> None:
+    """Resolve per-tensor TPU alignment and trailing singleton-dim promotion.
 
-            assert isinstance(backend, PallasBackend)
+    When a tensor's tiled dimension has a configured ``block_size`` smaller than
+    Mosaic's native alignment for that axis (e.g. a 2D ``lse[B*H, S]`` sharing
+    ``block_b=2`` with 3D ``Q/K/V/out[B*H, S, D]``), promote only that tensor
+    with the smallest ``p in {1, 2}`` trailing size-1 dimensions that shifts its
+    tiled axes out of Mosaic's sublane/lane positions.  Ineligible tensors keep
+    ``p = 0`` and fall back to ``can_tile = False`` on unaligned dims.
+    """
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+    from ..compile_environment import CompileEnvironment
+    from ..device_function import DeviceFunction
+    from ..device_function import PallasMemorySpace
+    from ..host_function import HostFunction
+    from .backend import PallasBackend
 
-            dim_from_end = tensor.ndim - tensor_dim - 1
-            bitwidth = tensor.dtype.itemsize * 8
-            required_alignment = backend._get_pallas_required_alignment(
-                dim_from_end, tensor.ndim, bitwidth
+    env = CompileEnvironment.current()
+    backend = env.backend
+    assert isinstance(backend, PallasBackend)
+    device_fn = DeviceFunction.current()
+    host_tensors = HostFunction.current().tensor_to_origin
+
+    access_targets = ATOMIC_OPS | {memory_ops.load, memory_ops.store}
+    tensors_by_id: dict[int, torch.Tensor] = {}
+    tile_pattern_accesses: dict[int, list[tuple[int, int]]] = {}
+    all_tiled_accesses: dict[int, list[tuple[int, int]]] = {}
+    scalar_access_dims: dict[int, set[int]] = {}
+    ineligible_tensor_ids: set[int] = set()
+
+    for graph_info in graphs:
+        for node in graph_info.graph.nodes:
+            if node.op != "call_function" or node.target not in access_targets:
+                continue
+            tensor_arg = node.args[0]
+            if not isinstance(tensor_arg, torch.fx.Node):
+                continue
+            tensor = tensor_arg.meta.get("val")
+            patterns = node.meta.get("indexing_patterns")
+            if not isinstance(tensor, torch.Tensor) or not isinstance(patterns, list):
+                continue
+            tid = id(tensor)
+            tensors_by_id[tid] = tensor
+            tensor_dim = 0
+            for pattern in patterns:
+                if isinstance(pattern, NonePattern):
+                    continue
+                if isinstance(pattern, TilePattern):
+                    tile_pattern_accesses.setdefault(tid, []).append(
+                        (tensor_dim, pattern.block_id)
+                    )
+                    all_tiled_accesses.setdefault(tid, []).append(
+                        (tensor_dim, pattern.block_id)
+                    )
+                elif isinstance(pattern, TileBeginWithOffsetPattern):
+                    all_tiled_accesses.setdefault(tid, []).append(
+                        (tensor_dim, pattern.block_id)
+                    )
+                if isinstance(
+                    pattern, (ContiguousRangeIndexPattern, TensorIndexPattern)
+                ):
+                    ineligible_tensor_ids.add(tid)
+                if isinstance(
+                    pattern, (ArbitraryIndexPattern, TileBeginWithOffsetPattern)
+                ) or (
+                    isinstance(pattern, TensorIndexPattern) and pattern.index_ndim == 0
+                ):
+                    scalar_access_dims.setdefault(tid, set()).add(tensor_dim)
+                tensor_dim += 1
+
+    def _is_full_dim(dim_size: int | torch.SymInt, bs: int) -> bool:
+        if isinstance(dim_size, int):
+            return dim_size <= bs
+        return env.size_hint(dim_size) <= bs
+
+    def _is_aligned(
+        tensor: torch.Tensor,
+        tid: int,
+        accesses: list[tuple[int, int]],
+        bitwidth: int,
+        extra_unit_dims: int,
+    ) -> bool:
+        eff_ndim = tensor.ndim + extra_unit_dims
+        # Avoid promoting a tensor into a state where a scalar-indexed dim
+        # still lies in the physical minor two dims (vmem_scalar_load
+        # assumes logical == physical rank).
+        if extra_unit_dims > 0 and any(
+            eff_ndim - 1 - d < 2 for d in scalar_access_dims.get(tid, ())
+        ):
+            return False
+        for tdim, bid in accesses:
+            bs = env.block_sizes[bid].from_config(config)
+            if not isinstance(bs, int):
+                continue
+            if _is_full_dim(tensor.shape[tdim], bs):
+                continue
+            dim_from_end = eff_ndim - 1 - tdim
+            req = backend._get_pallas_required_alignment(
+                dim_from_end, eff_ndim, bitwidth
             )
+            if bs % req != 0:
+                return False
+        return True
 
-            if (
-                block_size < tensor.shape[tensor_dim]
-                and block_size % required_alignment != 0
-            ):
-                _disallow_tiling()
+    for tid, accesses in all_tiled_accesses.items():
+        tensor = tensors_by_id[tid]
+        dim_tilings = device_fn.pallas_tensor_dim_tilings.get(tid)
+        if dim_tilings is None:
+            continue
+        bitwidth = tensor.dtype.itemsize * 8
+
+        tile_accesses = tile_pattern_accesses.get(tid, [])
+        eligible = (
+            bool(tile_accesses)
+            and tid not in ineligible_tensor_ids
+            and tensor in host_tensors
+            and tensor.ndim >= 1
+            and tensor.dtype != torch.float4_e2m1fn_x2
+            and device_fn.pallas_internal_scratch_name(tensor) is None
+            and not device_fn.is_pallas_remote_copy_operand(tensor)
+            and device_fn.pallas_memory_space.get(tid) != PallasMemorySpace.SMEM
+        )
+
+        chosen_extra = 0
+        if eligible and not _is_aligned(tensor, tid, tile_accesses, bitwidth, 0):
+            for candidate in (1, 2):
+                if _is_aligned(tensor, tid, tile_accesses, bitwidth, candidate):
+                    chosen_extra = candidate
+                    break
+
+        if chosen_extra > 0:
+            device_fn.pallas_tensor_trailing_unit_dims[tid] = chosen_extra
+
+        eff_ndim = tensor.ndim + chosen_extra
+        for tdim, bid in accesses:
+            bs = env.block_sizes[bid].from_config(config)
+            if not isinstance(bs, int):
+                continue
+            dim_from_end = eff_ndim - 1 - tdim
+            req = backend._get_pallas_required_alignment(
+                dim_from_end, eff_ndim, bitwidth
+            )
+            if not _is_full_dim(tensor.shape[tdim], bs) and bs % req != 0:
+                dim_tilings[tdim].can_tile = False
 
 
 def resident_block_elements(

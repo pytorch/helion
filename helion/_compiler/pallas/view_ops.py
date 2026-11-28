@@ -1311,6 +1311,8 @@ def _analyze_resident_chain(
 
 def plan_resident_ref_views(graphs: list[GraphInfo], config: Config) -> None:
     """Mark conservative resident Ref transform chains on config graph copies."""
+    from ..device_function import DeviceFunction
+
     captures, parents, placeholder_to_outer = _capture_edges(graphs)
     mutated_storages = _mutated_storage_ids(graphs)
     context = _PlanningContext(
@@ -1326,6 +1328,22 @@ def plan_resident_ref_views(graphs: list[GraphInfo], config: Config) -> None:
         for producer in info.graph.find_nodes(op="call_function", target=load):
             tensor = _node_value(producer.args[0])
             dma_plan = _indirect_dma_plan(producer)
+            if (
+                isinstance(tensor, torch.Tensor)
+                and DeviceFunction.current().pallas_tensor_trailing_unit_dims.get(
+                    id(tensor), 0
+                )
+                > 0
+            ):
+                _record_descendant_failure(
+                    producer,
+                    context,
+                    exc.BackendUnsupported(
+                        "pallas",
+                        "the tensor carries trailing alignment unit dims",
+                    ),
+                )
+                continue
             # Keeping a Ref defers the physical read until its consumer. A device
             # write through an alias could therefore change program semantics.
             if (

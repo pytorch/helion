@@ -301,6 +301,7 @@ def default_pallas_jax_launcher(
     _scratch_shapes: list[object] | None = None,
     _hbm_arg_indices: list[int] | None = None,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None = None,
+    _trailing_unit_dims: list[tuple[int, int]] | None = None,
     _smem_arg_indices: list[int] | None = None,
     _pallas_interpret: bool | None = None,
     _collective_id: int | None = None,
@@ -322,6 +323,7 @@ def default_pallas_jax_launcher(
     """
     from ..settings import is_pallas_interpret
     from .launcher import _pallas_apply_ds_padding
+    from .launcher import _pallas_apply_trailing_unit_dims
     from .launcher import _pallas_jax_call
 
     interpret = (
@@ -332,21 +334,25 @@ def default_pallas_jax_launcher(
     inplace_indices = set(_inplace_indices or [])
     wrapper_args = args
 
-    # Capture original shapes BEFORE padding so output-only tensors can
-    # be sliced back after the pallas_call.  ``_pallas_apply_ds_padding``
-    # calls ``F.pad`` on each entry, which the adapter intercepts and
-    # mirrors on the JAX side, so no JAX-side duplicate is needed here.
+    # Capture original shapes BEFORE promotion/padding so outputs can be
+    # sliced and reshaped back after the pallas_call.
     orig_shapes: dict[int, tuple[int, ...]] = {}
-    if _ds_pad_dims:
-        for arg_idx, _, _, _ in _ds_pad_dims:
-            if arg_idx in orig_shapes:
-                continue
-            a = args[arg_idx]
-            if isinstance(a, _JaxExportTensor):
-                orig_shapes[arg_idx] = tuple(int(s) for s in a._jax_arr.shape)  # type: ignore[union-attr]
-            elif isinstance(a, torch.Tensor):  # output-only: a plain meta tensor
-                orig_shapes[arg_idx] = tuple(int(s) for s in a.shape)
+    shape_tracking_indices = {
+        *(arg_idx for arg_idx, _, _, _ in (_ds_pad_dims or ())),
+        *(arg_idx for arg_idx, count in (_trailing_unit_dims or ()) if count > 0),
+    }
+    for arg_idx in shape_tracking_indices:
+        a = args[arg_idx]
+        if isinstance(a, _JaxExportTensor):
+            orig_shapes[arg_idx] = tuple(int(s) for s in a._jax_arr.shape)  # type: ignore[union-attr]
+        elif isinstance(a, torch.Tensor):  # output-only: a plain meta tensor
+            orig_shapes[arg_idx] = tuple(int(s) for s in a.shape)
 
+    if _trailing_unit_dims:
+        args, _ = _pallas_apply_trailing_unit_dims(
+            args, output_indices, _trailing_unit_dims
+        )
+    if _ds_pad_dims:
         args, _ = _pallas_apply_ds_padding(args, output_indices, _ds_pad_dims)
 
     device = next(
@@ -409,6 +415,7 @@ def default_pallas_jax_launcher(
         compact=compact,
         orig_shapes=orig_shapes,
         ds_pad_dims=_ds_pad_dims,
+        trailing_unit_dims=_trailing_unit_dims,
         return_all_outputs=True,
     )
 

@@ -918,12 +918,13 @@ class _LauncherFastPath:
     __slots__ = (
         "specialization_key",  # actual argument metadata and scratch shapes
         "ds_pad_required",  # bool|None: any non-zero pad? (None til 1st call)
-        "ds_pad_orig_output_arg_indices",  # padded outputs that are also inputs
+        "ds_pad_orig_output_arg_indices",  # padded/promoted outputs that are also inputs
         "output_only_count",  # number of write-only output tensors
         "output_only_descriptors",  # (out_idx, orig_pos) per output-only result
         "inplace_output_descriptors",  # (orig_pos, tensor_pos) per aliased output
         "padded_output_arg_indices",  # output args that get padded
         "padded_output_dims_by_arg",  # {arg: [padded dims]} (to slice back)
+        "trailing_output_arg_indices",  # output args that get trailing unit dims
         "tensor_arg_indices_tuple",  # tensor arg positions (tuple = fast iter)
     )
 
@@ -934,6 +935,7 @@ class _LauncherFastPath:
         _output_indices: list[int],
         _ds_pad_dims: list[tuple[int, int, int, int]] | None,
         *,
+        _trailing_unit_dims: list[tuple[int, int]] | None = None,
         specialization_key: tuple[object, ...] | None = None,
     ) -> None:
         self.specialization_key = specialization_key
@@ -953,22 +955,34 @@ class _LauncherFastPath:
         # ``None`` sentinel: filled in on the first call once we know if any pad is non-zero.
         self.ds_pad_required: bool | None = None
 
+        output_set = set(_output_indices)
         if _ds_pad_dims:
             self.padded_output_dims_by_arg: dict[int, list[int]] = (
-                _pallas_padded_output_dims_by_arg(_ds_pad_dims, set(_output_indices))
+                _pallas_padded_output_dims_by_arg(_ds_pad_dims, output_set)
             )
             self.padded_output_arg_indices: frozenset[int] = frozenset(
                 self.padded_output_dims_by_arg.keys()
             )
-            self.ds_pad_orig_output_arg_indices: frozenset[int] = frozenset(
-                idx
-                for idx in self.padded_output_arg_indices
-                if idx in arg_to_tensor_pos
-            )
         else:
             self.padded_output_dims_by_arg = {}
             self.padded_output_arg_indices = frozenset()
-            self.ds_pad_orig_output_arg_indices = frozenset()
+
+        if _trailing_unit_dims:
+            self.trailing_output_arg_indices: frozenset[int] = frozenset(
+                arg_idx
+                for arg_idx, count in _trailing_unit_dims
+                if count > 0 and arg_idx in output_set
+            )
+        else:
+            self.trailing_output_arg_indices = frozenset()
+
+        self.ds_pad_orig_output_arg_indices: frozenset[int] = frozenset(
+            idx
+            for idx in (
+                self.padded_output_arg_indices | self.trailing_output_arg_indices
+            )
+            if idx in arg_to_tensor_pos
+        )
 
 
 def _pallas_slice_to_orig(
@@ -1024,16 +1038,24 @@ def _pallas_collect_outputs(
     if not isinstance(results, (tuple, list)):
         results = (results,)
 
-    # (1) Copy padded in-place outputs back into the caller's tensors.
+    # (1) Copy padded / reshaped in-place outputs back into the caller's tensors.
     if orig_output_tensors:
         for arg_idx in inplace_output_arg_indices:
             orig = orig_output_tensors.get(arg_idx)
+            if orig is None:
+                continue
             dims = padded_dims_by_arg.get(arg_idx)
-            if orig is not None and dims:
-                padded = cast("torch.Tensor", args[arg_idx])
-                orig.copy_(_pallas_slice_to_orig(padded, dims, orig.shape))
+            val = cast("torch.Tensor", args[arg_idx])
+            if dims:
+                val = _pallas_slice_to_orig(val, dims, orig.shape)
+            if val.shape != orig.shape:
+                val = val.reshape(orig.shape)
+            # When unpadded and contiguous, trailing-unit-dim reshape was a view
+            # over ``orig``'s storage so the kernel already updated it in-place.
+            if dims or not orig.is_contiguous():
+                orig.copy_(val)
 
-    # (2) Collect (and unpad) the output-only results.
+    # (2) Collect (and unpad / reshape) the output-only results.
     output_only_results: list[object] = []
     for out_idx, orig_pos in output_only_descriptors:
         result = results[out_idx]
@@ -1049,8 +1071,11 @@ def _pallas_collect_outputs(
         if orig_output_tensors is not None:
             orig = orig_output_tensors.get(orig_pos)
             dims = padded_dims_by_arg.get(orig_pos)
-            if orig is not None and dims and isinstance(result, torch.Tensor):
-                result = _pallas_slice_to_orig(result, dims, orig.shape)
+            if orig is not None and isinstance(result, torch.Tensor):
+                if dims:
+                    result = _pallas_slice_to_orig(result, dims, orig.shape)
+                if result.shape != orig.shape:
+                    result = result.reshape(orig.shape)
                 out_tensor = orig
         output_only_results.append(_pallas_restore_output_metadata(result, out_tensor))
 
@@ -1572,12 +1597,39 @@ def _pallas_apply_ds_padding(
     return tuple(args_list), orig_output_tensors
 
 
+def _pallas_apply_trailing_unit_dims(
+    args: tuple[object, ...],
+    _output_indices: Iterable[int],
+    _trailing_unit_dims: list[tuple[int, int]],
+) -> tuple[tuple[object, ...], dict[int, torch.Tensor]]:
+    """Append trailing singleton dims to alignment-promoted tensor args.
+
+    ``_trailing_unit_dims`` contains ``(arg_index, count)`` pairs.  Returns
+    the reshaped args tuple and a dict mapping promoted output arg indices to
+    their original tensors for post-call reshape / copy-back.
+    """
+    args_list = list(args)
+    orig_output_tensors: dict[int, torch.Tensor] = {}
+    output_set = set(_output_indices)
+    for arg_idx, count in _trailing_unit_dims:
+        if count <= 0:
+            continue
+        a = args_list[arg_idx]
+        if not isinstance(a, torch.Tensor):
+            continue
+        if arg_idx in output_set and arg_idx not in orig_output_tensors:
+            orig_output_tensors[arg_idx] = a
+        args_list[arg_idx] = a.reshape((*a.shape, *(1,) * count))
+    return tuple(args_list), orig_output_tensors
+
+
 def _pallas_make_ds_padded_meta_args(
     args: tuple[object, ...],
     output_indices: list[int],
     ds_pad_dims: list[tuple[int, int, int, int]] | None,
+    trailing_unit_dims: list[tuple[int, int]] | None = None,
 ) -> tuple[object, ...]:
-    """Returns ``device='meta'`` stand-ins for ``args`` (ds-padded when needed).
+    """Returns ``device='meta'`` stand-ins for ``args`` (promoted & ds-padded when needed).
 
     Avoids leaking device buffers in the ``jit_fn`` closure during compilation.
     """
@@ -1587,6 +1639,10 @@ def _pallas_make_ds_padded_meta_args(
         else a
         for a in args
     )
+    if trailing_unit_dims:
+        spec_args, _ = _pallas_apply_trailing_unit_dims(
+            spec_args, output_indices, trailing_unit_dims
+        )
     if ds_pad_dims:
         spec_args, _ = _pallas_apply_ds_padding(spec_args, output_indices, ds_pad_dims)
     return spec_args
@@ -2378,6 +2434,7 @@ def _pallas_jax_call(
     compact: dict[str, object] | None = None,
     orig_shapes: dict[int, tuple[int, ...]] | None = None,
     ds_pad_dims: list[tuple[int, int, int, int]] | None = None,
+    trailing_unit_dims: list[tuple[int, int]] | None = None,
     return_all_outputs: bool = False,
 ) -> list[object]:
     """Drive the shared compile core (``pl.kernel``) + jit_fn on raw ``jax.Array``s
@@ -2457,6 +2514,12 @@ def _pallas_jax_call(
                     dims,
                     cast("torch.Size", orig_shape),
                 )
+    if trailing_unit_dims and orig_shapes:
+        trailing_set = {arg_idx for arg_idx, count in trailing_unit_dims if count > 0}
+        for i, orig_pos in enumerate(output_orig_pos):
+            orig_shape = orig_shapes.get(orig_pos)
+            if orig_pos in trailing_set and orig_shape is not None:
+                output_results[i] = cast("Any", output_results[i]).reshape(orig_shape)
 
     return output_results
 
@@ -2474,6 +2537,7 @@ def _pallas_install_launcher_cache(
     _scratch_shapes: list[object] | None,
     _hbm_arg_indices: list[int] | None,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None,
+    _trailing_unit_dims: list[tuple[int, int]] | None,
     _pallas_interpret: bool | None,
     _collective_id: int | None,
     _use_low_level_scheduler: bool,
@@ -2503,7 +2567,9 @@ def _pallas_install_launcher_cache(
 
     output_indices = _output_indices if _output_indices is not None else []
 
-    spec_args = _pallas_make_ds_padded_meta_args(args, output_indices, _ds_pad_dims)
+    spec_args = _pallas_make_ds_padded_meta_args(
+        args, output_indices, _ds_pad_dims, _trailing_unit_dims
+    )
 
     _pallas_check_dtypes(spec_args)
 
@@ -2547,6 +2613,7 @@ def _pallas_install_launcher_cache(
         result.arg_to_tensor_pos,
         output_indices,
         _ds_pad_dims,
+        _trailing_unit_dims=_trailing_unit_dims,
         specialization_key=specialization_key,
     )
     cache = (
@@ -2568,6 +2635,7 @@ def _pallas_invoke_cached_launcher(
     *,
     cache_attr: str,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None,
+    _trailing_unit_dims: list[tuple[int, int]] | None = None,
 ) -> object:
     """Shared fast-invoke tail: lift direct-call snapshot, ds-pad, dispatch."""
     _grid = cache[0]
@@ -2591,13 +2659,27 @@ def _pallas_invoke_cached_launcher(
             setattr(pallas_kernel, cache_attr, cache)
 
     _orig_output_tensors: dict[int, torch.Tensor] | None = None
+    if _trailing_unit_dims:
+        args, _trailing_orig = _pallas_apply_trailing_unit_dims(
+            args,
+            fast_path.trailing_output_arg_indices,
+            _trailing_unit_dims,
+        )
+        if _trailing_orig:
+            _orig_output_tensors = _trailing_orig
     if _ds_pad_dims and fast_path.ds_pad_required is not False:
-        args, _orig_output_tensors, _ = _pallas_apply_ds_padding_fast(
+        args, _pad_orig, _ = _pallas_apply_ds_padding_fast(
             args,
             _ds_pad_dims,
             fast_path,
             fast_path.padded_output_arg_indices,
         )
+        if _pad_orig:
+            if _orig_output_tensors is None:
+                _orig_output_tensors = _pad_orig
+            else:
+                for idx, orig in _pad_orig.items():
+                    _orig_output_tensors.setdefault(idx, orig)
     return _pallas_invoke_and_return_fast(
         jax_callable, args, fast_path, _orig_output_tensors, direct_call
     )
@@ -2614,6 +2696,7 @@ def default_pallas_launcher(
     _scratch_shapes: list[tuple[tuple[int, ...], str | None, str]] | None = None,
     _hbm_arg_indices: list[int] | None = None,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None = None,
+    _trailing_unit_dims: list[tuple[int, int]] | None = None,
     _pallas_interpret: bool | None = None,
     _collective_id: int | None = None,
     _use_low_level_scheduler: bool = False,
@@ -2752,6 +2835,7 @@ def default_pallas_launcher(
                 _scratch_shapes=cast("list[object] | None", _scratch_shapes),
                 _hbm_arg_indices=_hbm_arg_indices,
                 _ds_pad_dims=_ds_pad_dims,
+                _trailing_unit_dims=_trailing_unit_dims,
                 _pallas_interpret=_pallas_interpret,
                 _compact_build_worklist=_compact_build_worklist,
                 _compact_fill_worklist=_compact_fill_worklist,
@@ -2782,6 +2866,7 @@ def default_pallas_launcher(
                 _scratch_shapes=cast("list[object] | None", _scratch_shapes),
                 _hbm_arg_indices=_hbm_arg_indices,
                 _ds_pad_dims=_ds_pad_dims,
+                _trailing_unit_dims=_trailing_unit_dims,
                 _pallas_interpret=_pallas_interpret,
                 _collective_id=_collective_id,
                 _use_low_level_scheduler=_use_low_level_scheduler,
@@ -2797,6 +2882,7 @@ def default_pallas_launcher(
         args,
         cache_attr=_PALLAS_CACHE_ATTR,
         _ds_pad_dims=_ds_pad_dims,
+        _trailing_unit_dims=_trailing_unit_dims,
     )
 
 
@@ -3383,6 +3469,7 @@ def _pallas_install_compact_launcher_cache(
     _scratch_shapes: list[object] | None,
     _hbm_arg_indices: list[int] | None,
     _ds_pad_dims: list[tuple[int, int, int, int]] | None,
+    _trailing_unit_dims: list[tuple[int, int]] | None,
     _pallas_interpret: bool | None,
     _compact_offset_arg_indices: list[int] | None,
     _compact_metadata_fields: list[str] | None,
@@ -3425,7 +3512,9 @@ def _pallas_install_compact_launcher_cache(
         _ensure_torch_tpu_cpu_export_info()
     output_indices = _output_indices if _output_indices is not None else []
 
-    spec_args = _pallas_make_ds_padded_meta_args(args, output_indices, _ds_pad_dims)
+    spec_args = _pallas_make_ds_padded_meta_args(
+        args, output_indices, _ds_pad_dims, _trailing_unit_dims
+    )
     _pallas_check_dtypes(spec_args)
 
     result = _pallas_compile_compact_jit_fn(
@@ -3475,6 +3564,7 @@ def _pallas_install_compact_launcher_cache(
         result.arg_to_tensor_pos,
         output_indices,
         _ds_pad_dims,
+        _trailing_unit_dims=_trailing_unit_dims,
         specialization_key=specialization_key,
     )
     cache = (

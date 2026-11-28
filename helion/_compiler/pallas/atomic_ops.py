@@ -61,10 +61,29 @@ def _pallas_atomic_load_prev(
     index_str, _ = pallas_codegen.index_str(state, index, target)
 
     prev_var = state.device_function.new_var("_prev", dce=True)
+    trailing = pallas_codegen.trailing_unit_dims(state, target)
+    prev_expr = pallas_codegen.squeeze_trailing_unit_dims(
+        expr_from_string(f"{name}[{index_str}]"), trailing
+    )
     state.codegen.add_statement(
-        statement_from_string(f"{prev_var} = {name}[{index_str}]")
+        statement_from_string(f"{prev_var} = {{prev}}", prev=prev_expr)
     )
     return name, index_str, prev_var  # pyrefly: ignore[bad-return]
+
+
+def _pallas_atomic_store(
+    state: CodegenState, name: str, index_str: str, expr: ast.AST
+) -> None:
+    from . import codegen as pallas_codegen
+
+    target = state.proxy_arg(0)
+    assert isinstance(target, torch.Tensor)
+    expr = pallas_codegen.expand_trailing_unit_dims(
+        expr, pallas_codegen.trailing_unit_dims(state, target)
+    )
+    state.codegen.add_statement(
+        statement_from_string(f"{name}[{index_str}] = {{val}}", val=expr)
+    )
 
 
 def _clamp_atomic_value(
@@ -122,8 +141,8 @@ def _(state: CodegenState) -> ast.AST:
     # Cast the sum to the target dtype so the store doesn't fail when
     # the value dtype differs (e.g. float32 accumulator into bfloat16 ref).
     cast = backend.cast_expr(f"{prev_var} + {{value}}", target_dtype)
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{index_str}] = {cast}", value=value_ast)
+    _pallas_atomic_store(
+        state, name, index_str, expr_from_string(cast, value=value_ast)
     )
     return _pallas_atomic_result(state, prev_var, name)
 
@@ -132,9 +151,7 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(f"{name}[{index_str}] = {{value}}", value=value_ast)
-    )
+    _pallas_atomic_store(state, name, index_str, value_ast)
     return _pallas_atomic_result(state, prev_var, name)
 
 
@@ -142,10 +159,11 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = {prev_var} & {{value}}", value=value_ast
-        )
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(f"{prev_var} & {{value}}", value=value_ast),
     )
     return _pallas_atomic_result(state, prev_var, name)
 
@@ -154,10 +172,11 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = {prev_var} | {{value}}", value=value_ast
-        )
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(f"{prev_var} | {{value}}", value=value_ast),
     )
     return _pallas_atomic_result(state, prev_var, name)
 
@@ -166,10 +185,11 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = {prev_var} ^ {{value}}", value=value_ast
-        )
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(f"{prev_var} ^ {{value}}", value=value_ast),
     )
     return _pallas_atomic_result(state, prev_var, name)
 
@@ -178,11 +198,11 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = jnp.maximum({prev_var}, {{value}})",
-            value=value_ast,
-        )
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(f"jnp.maximum({prev_var}, {{value}})", value=value_ast),
     )
     return _pallas_atomic_result(state, prev_var, name)
 
@@ -191,45 +211,28 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     name, index_str, prev_var = _pallas_atomic_load_prev(state)
     value_ast = _clamp_atomic_value(state, 2, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = jnp.minimum({prev_var}, {{value}})",
-            value=value_ast,
-        )
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(f"jnp.minimum({prev_var}, {{value}})", value=value_ast),
     )
     return _pallas_atomic_result(state, prev_var, name)
 
 
 @_decorators.codegen(atomic_cas, "pallas")
 def _(state: CodegenState) -> ast.AST:
-    from . import codegen as pallas_codegen
-
-    target = state.proxy_arg(0)
-    index = state.proxy_arg(1)
-    assert isinstance(target, torch.Tensor)
-    assert isinstance(index, (list, tuple))
-
-    host_function = HostFunction.current()
-    if target not in host_function.tensor_to_origin:
-        raise exc.AtomicOnDeviceTensor("pallas atomic_cas")
-
-    name = pallas_codegen.vmem_name(
-        state, state.device_function.pallas_tensor_ref_name(target)
-    )
-    index_str, _ = pallas_codegen.index_str(state, index, target)
-
-    prev_var = state.device_function.new_var("_prev", dce=True)
-    state.codegen.add_statement(
-        statement_from_string(f"{prev_var} = {name}[{index_str}]")
-    )
-
+    name, index_str, prev_var = _pallas_atomic_load_prev(state)
     exp_ast = _clamp_atomic_value(state, 2, name)
     val_ast = _clamp_atomic_value(state, 3, name)
-    state.codegen.add_statement(
-        statement_from_string(
-            f"{name}[{index_str}] = jnp.where({prev_var} == {{exp}}, {{val}}, {prev_var})",
+    _pallas_atomic_store(
+        state,
+        name,
+        index_str,
+        expr_from_string(
+            f"jnp.where({prev_var} == {{exp}}, {{val}}, {prev_var})",
             exp=exp_ast,
             val=val_ast,
-        )
+        ),
     )
     return _pallas_atomic_result(state, prev_var, name)

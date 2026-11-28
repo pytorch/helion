@@ -85,6 +85,9 @@ def _(state: CodegenState) -> None:
 
     if isinstance(plan, OneHotScatterPlan):
         value = emit_scatter_store(state, plan.plan, name, idx_str, value)
+    value = pallas_codegen.expand_trailing_unit_dims(
+        value, pallas_codegen.trailing_unit_dims(state, tensor)
+    )
     state.codegen.add_statement(
         statement_from_string(f"{name}[{idx_str}] = {{value}}", value=value)
     )

@@ -4966,7 +4966,7 @@ class TestPallas(TestCase):
                 if name == "load":
                     load_code = code
 
-        self.assertIn("((2, 4, 8, 128), 'jnp.float32', 'vmem')", load_code)
+        self.assertIn("((2, 2, 8, 128), 'jnp.float32', 'vmem')", load_code)
         self.assertIn("((2,), None, 'dma_semaphore')", load_code)
         self.assertIn("pltpu.make_async_copy(x.at", load_code)
         self.assertNotIn("one_hot", load_code)

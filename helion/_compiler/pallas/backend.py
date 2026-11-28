@@ -831,7 +831,18 @@ class PallasBackend(Backend):
             def __init__(self, backend: PallasBackend) -> None:
                 super().__init__()
                 self.backend = backend
-                self.required_alignments: dict[int, int] = {}
+                # Per-tensor alignments collected from promotable subscript
+                # accesses: taking ``min`` across tensors sharing a block_id
+                # avoids inflating low-alignment tensors (e.g. 3D Q/K/V/out)
+                # to match a higher-alignment sibling (e.g. 2D lse).  Any
+                # tensor whose chosen block size is below its native TPU
+                # alignment gets per-tensor trailing unit-dim promotion in
+                # ``plan_tiling``.
+                self.promotable_alignments: dict[int, list[int]] = {}
+                # Strict per-block_id floors (external fake_tensor_loads,
+                # non-promotable dtypes, size-1 kernel tensor guards) that
+                # cannot be satisfied by trailing unit-dim promotion.
+                self.strict_alignments: dict[int, int] = {}
                 self.update_requirements_from_fake_tensor_loads()
 
             def visit_Subscript(self, node: ast.Subscript) -> None:
@@ -874,6 +885,7 @@ class PallasBackend(Backend):
                         if isinstance(el_type, TileIndexType):
                             tile_index_types.append(el_type)
 
+                promotable = tensor.ndim >= 1 and tensor.dtype != torch.float4_e2m1fn_x2
                 for i, tile_index_type in enumerate(tile_index_types):
                     bid = tile_index_type.block_id
                     accessed_dim = accessed_dim_start + i
@@ -883,17 +895,32 @@ class PallasBackend(Backend):
                     required_alignment = self.backend._get_pallas_required_alignment(
                         dim_from_end, tensor.ndim, bitwidth
                     )
-                    self.maybe_update_required_alignment(bid, required_alignment)
+                    if promotable:
+                        self.promotable_alignments.setdefault(bid, []).append(
+                            required_alignment
+                        )
+                    else:
+                        self.maybe_update_strict_alignment(bid, required_alignment)
 
-            def maybe_update_required_alignment(
+            def maybe_update_strict_alignment(
                 self, bid: int, required_alignment: int
             ) -> None:
-                if bid not in self.required_alignments:
-                    self.required_alignments[bid] = required_alignment
+                if bid not in self.strict_alignments:
+                    self.strict_alignments[bid] = required_alignment
                 else:
-                    self.required_alignments[bid] = max(
-                        self.required_alignments[bid], required_alignment
+                    self.strict_alignments[bid] = max(
+                        self.strict_alignments[bid], required_alignment
                     )
+
+            def required_alignment_for(self, bid: int) -> int | None:
+                promotable = self.promotable_alignments.get(bid)
+                strict = self.strict_alignments.get(bid)
+                if promotable is None and strict is None:
+                    return None
+                floor = min(promotable) if promotable else 1
+                if strict is not None:
+                    floor = max(floor, strict)
+                return floor
 
             def update_requirements_from_fake_tensor_loads(self) -> None:
                 # When tensors are indexed within external lambdas called by the kernel,
@@ -917,7 +944,7 @@ class PallasBackend(Backend):
                                         dim_from_end, tensor.ndim, bitwidth
                                     )
                                 )
-                                self.maybe_update_required_alignment(
+                                self.maybe_update_strict_alignment(
                                     info.block_id, required_alignment
                                 )
 
@@ -936,15 +963,15 @@ class PallasBackend(Backend):
                     if math.prod(shape) == info.var:
                         # avoid creating size-1 kernel tensors, which triggers Pallas Mosaic lowering failure:
                         # https://github.com/jax-ml/jax/issues/36970
-                        analyzer.maybe_update_required_alignment(bid, 2)
+                        analyzer.maybe_update_strict_alignment(bid, 2)
 
         for spec in block_specs:
             if not isinstance(spec, BlockSizeSpec):
                 continue
             bid = spec.block_ids[0]
-            if bid not in analyzer.required_alignments:
+            requirement_alignment = analyzer.required_alignment_for(bid)
+            if requirement_alignment is None:
                 continue
-            requirement_alignment = analyzer.required_alignments[bid]
             dim_size = next_power_of_2(max(spec.size_hint, 1))
             # Cap the alignment requirement by the tensor lane dim: when
             # the dim is smaller than the requirement, the full-dim access
@@ -1174,6 +1201,11 @@ class PallasBackend(Backend):
                         continue
                 block_shape.append(None)
                 grid_dims.append(None)
+            if trailing := device_fn.pallas_tensor_trailing_unit_dims.get(
+                id(tensor), 0
+            ):
+                block_shape.extend([None] * trailing)
+                grid_dims.extend([None] * trailing)
             result.append((tuple(block_shape), tuple(grid_dims)))
         return result
 
@@ -1786,6 +1818,21 @@ class PallasBackend(Backend):
         if pad_info:
             launcher_args.append(f"_ds_pad_dims={pad_info!r}")
 
+        if sorted_args is not None and device_fn.pallas_tensor_trailing_unit_dims:
+            trailing_unit_dims = [
+                (i, trailing)
+                for i, arg in enumerate(sorted_args)
+                if isinstance(arg, TensorArg)
+                and (
+                    trailing := device_fn.pallas_tensor_trailing_unit_dims.get(
+                        id(arg.fake_value), 0
+                    )
+                )
+                > 0
+            ]
+            if trailing_unit_dims:
+                launcher_args.append(f"_trailing_unit_dims={trailing_unit_dims!r}")
+
         from ..device_function import PallasMemorySpace
 
         mem_space = device_fn.pallas_memory_space
@@ -2379,6 +2426,7 @@ class JaxLaunchMeta:
     hbm_arg_indices: list[int]
     smem_arg_indices: list[int]
     ds_pad_dims: list[tuple[int, int, int, int]]
+    trailing_unit_dims: list[tuple[int, int]]
     out_shape_exprs: list[list[str]]
     out_dtypes: list[str]
     interpret: bool
@@ -2811,6 +2859,13 @@ def capture_jax_launch_metadata(
             )
             or []
         ),
+        trailing_unit_dims=list(
+            cast(
+                "list[tuple[int, int]] | None",
+                kw.get("_trailing_unit_dims"),
+            )
+            or []
+        ),
         out_shape_exprs=out_shape_exprs,
         out_dtypes=out_dtypes,
         interpret=interpret,
@@ -3003,6 +3058,7 @@ def build_jax_fn_ast(
         ast.parse(f"_HBM_ARG_INDICES = {meta.hbm_arg_indices!r}").body[0],
         ast.parse(f"_SMEM_ARG_INDICES = {meta.smem_arg_indices!r}").body[0],
         ast.parse(f"_DS_PAD_DIMS = {meta.ds_pad_dims!r}").body[0],
+        ast.parse(f"_TRAILING_UNIT_DIMS = {meta.trailing_unit_dims!r}").body[0],
         ast.parse(f"_OUTPUT_INDICES = {meta.output_indices!r}").body[0],
         ast.parse(f"_INPLACE_INDICES = {meta.inplace_indices!r}").body[0],
         ast.parse(f"_USER_POSITIONS = {meta.user_positions!r}").body[0],
@@ -3065,6 +3121,10 @@ def _jax_entrypoint_source(meta: JaxLaunchMeta, device_kernel: str) -> str:
         *const_lines,
         f"    _scratch_shapes = {scratch_shapes}",
         "    orig_shapes = {pos: tuple(slots[pos].shape) for pos in _OUTPUT_INDICES}",
+        "    for arg_idx, trailing in _TRAILING_UNIT_DIMS:",
+        "        value = slots[arg_idx]",
+        "        if trailing > 0:",
+        "            slots[arg_idx] = jnp.reshape(value, (*value.shape, *(1,) * trailing))",
         "    for arg_idx, dim, block_size, extra_pad in _DS_PAD_DIMS:",
         "        value = slots[arg_idx]",
         "        pad_amount = (-value.shape[dim]) % block_size + extra_pad",
@@ -3088,6 +3148,7 @@ def _jax_entrypoint_source(meta: JaxLaunchMeta, device_kernel: str) -> str:
         "        compact=None,",
         "        orig_shapes=orig_shapes,",
         "        ds_pad_dims=_DS_PAD_DIMS,",
+        "        trailing_unit_dims=_TRAILING_UNIT_DIMS,",
         "    )",
         "    return results[0] if len(results) == 1 else tuple(results)",
     ]
