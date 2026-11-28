@@ -772,6 +772,18 @@ def _plan(
     # Never reorder an online reduction or a reduction feeding the row carry.
     if dependent & carries or any(marker.input_name in dependent for marker in markers):
         return None
+    # The rewrite sums a marker's input when the row's other statements have
+    # run for the feature, so the name has to hold then what the marker read.
+    # A row assigns a name once, and only a carry is read ahead of its
+    # assignment: a marker above ``carry = old_carry + increment`` sums the
+    # carry the row started with, where the rewrite would sum the updated one.
+    for position, statement in enumerate(row_body):
+        marker = _is_lane_reduce_marker_assign(statement)
+        if marker is not None and any(
+            _assignment(later) == marker.input_name
+            for later in row_body[position + 1 :]
+        ):
+            return None
     if any(
         _is_lane_reduce_marker_assign(statement) is not None
         for statement in [*prefix, *suffix]
@@ -943,6 +955,12 @@ def _plan(
     varying = _tainted(
         [*replay, *producer, *consumer], {lane_name, layout.index_name, *state}
     )
+    # Each feature keeps its own carry, which the feature loop loads and
+    # stores around the row's statements.  An update that reads nothing of
+    # its feature (``carry = cutlass.Float32(row)``) would run once for the
+    # row, ahead of that loop, which then stores the carry's old value back.
+    if not carries <= varying:
+        return None
     producer_names = {
         name for stmt in producer if (name := _assignment(stmt)) is not None
     }
