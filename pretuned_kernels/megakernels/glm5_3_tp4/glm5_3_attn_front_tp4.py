@@ -108,6 +108,136 @@ def rope_interleaved(x, cos, sin, sin_first=False):
     return hl.join(even, odd).reshape(n, 64)
 
 
+# The front's task bodies, shared by ``glm5_3_attn_front_tp4`` and by kernels
+# that run the front's roots beside other work (a fused MoE + front launch).
+# A task body is everything in a root's task but its K loop (a Helion loop
+# stays in the kernel): the kernel gives a root's tile loop, K loop and dots,
+# and these helpers its partial sums, norms, RoPE and stores. They read the
+# host names of ``glm5_3_attn_front_tp4``'s prologue, which such a kernel
+# repeats (the ring rules name its tensors). In a helper, an access indexed by
+# a scalar and slices only is an explicit ``hl.load`` / ``hl.store`` (the
+# subscript form needs a tile index there).
+
+
+def front_q_a_store(qa_parts, qa_n, qa_c, qa_t, qa_acc):
+    """A q_a task's FP32 partial: ``qa_n`` rows of K chunk ``qa_c``."""
+    qa_parts[qa_c.begin, qa_t, qa_n] = qa_acc.T
+
+
+def front_kv_a_store(kv_parts, kv_r, kv_c, kv_t, kv_acc):
+    """A kv_a | k_pe task's FP32 partial: ``kv_r`` rows of K chunk ``kv_c``."""
+    kv_parts[kv_c.begin, kv_t, kv_r] = kv_acc.T
+
+
+def front_publish_q_a(qa_parts, qa_chunks, symmetric_q_a, qs_t, qs_n):
+    """This rank's q_a for (token, 128 columns): the chunk-order sum rounded to
+    BF16 (the GEMM output), into its symmetric buffer."""
+    qs_x = qa_parts[0, qs_t.begin, qs_n]
+    for qs_a in hl.static_range(1, qa_chunks):
+        qs_x = qs_x + qa_parts[qs_a, qs_t.begin, qs_n]
+    symmetric_q_a[qs_t.begin, qs_n] = qs_x.to(torch.bfloat16)
+
+
+def front_q_norm_replicated(qa_parts, qa_chunks, q_a_norm, q_lora, q_lora_n, eps, ql_t):
+    """A token's q_lora from this rank's every q_a row: the chunk-order sum
+    rounded to BF16, the q_a RMSNorm (BF16)."""
+    ql_token = ql_t.begin
+    ql_q = hl.load(qa_parts, [0, ql_token, slice(None)])
+    for ql_a in hl.static_range(1, qa_chunks):
+        ql_q = ql_q + hl.load(qa_parts, [ql_a, ql_token, slice(None)])
+    ql_q = ql_q.to(torch.bfloat16).to(torch.float32)
+    ql_inv = torch.rsqrt(torch.sum(ql_q * ql_q) / q_lora_n + eps)
+    ql_w = hl.load(q_a_norm, [slice(None)]).to(torch.float32)
+    hl.store(q_lora, [ql_token, slice(None)], (ql_q * ql_inv * ql_w).to(torch.bfloat16))
+
+
+def front_q_b_store(qb_parts, qk_head, qb_c, qb_n, qb_t, qb_acc):
+    """A q_b task's FP32 partial: ``qb_n`` rows (of ``heads * qk_head``) of K
+    chunk ``qb_c``, by head and head dim."""
+    qb_parts[qb_c.begin, qb_t, qb_n.begin // qk_head, qb_n.index % qk_head] = qb_acc.T
+
+
+def front_absorb_q(qb_parts, b_chunks, ab_h, ab_t, ab_k):
+    """An absorb K step's q operand: head ``ab_h``'s nope dims ``ab_k``, the
+    q_b partials summed in chunk order (FP32; the dot takes it in BF16)."""
+    ab_q = qb_parts[0, ab_t, ab_h.begin, ab_k]
+    for ab_c in hl.static_range(1, b_chunks):
+        ab_q = ab_q + qb_parts[ab_c, ab_t, ab_h.begin, ab_k]
+    return ab_q
+
+
+def front_absorb_store(q8, ab_h, ab_l, ab_t, ab_acc):
+    """An absorb task's 128 latent rows of a head's q: BF16, then E4M3."""
+    q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
+
+
+def front_q_rope(qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t):
+    """A token's q rope: every head's pe dims (the q_b partials summed, BF16),
+    interleaved RoPE, E4M3."""
+    qr_token = qr_t.begin
+    qr_pos = hl.load(positions, [qr_token])
+    qr_cos = hl.load(cos_sin, [qr_pos, slice(None, rope // 2)])
+    qr_sin = hl.load(cos_sin, [qr_pos, slice(rope // 2, None)])
+    qr_pe = hl.load(qb_parts, [0, qr_token, slice(None), slice(nope, None)])
+    for qr_c in hl.static_range(1, b_chunks):
+        qr_pe = qr_pe + hl.load(
+            qb_parts, [qr_c, qr_token, slice(None), slice(nope, None)]
+        )
+    qr_pe = qr_pe.to(torch.bfloat16).to(torch.float32)
+    # The pe columns by index: a slice (``kv_lora:``) gets a whole-row region
+    # in the dependency analysis, so this root would wait for every absorb
+    # task (a false write-after-write barrier on q8).
+    qr_q = rope_interleaved(qr_pe, qr_cos[None, :], qr_sin[None, :])
+    hl.store(
+        q8,
+        [qr_token, slice(None), kv_lora + hl.arange(rope)],
+        qr_q.to(torch.float8_e4m3fn),
+    )
+
+
+def front_kv_cache(
+    kv_parts,
+    a_chunks,
+    kv_lora,
+    rope,
+    eps,
+    kv_a_norm,
+    positions,
+    cache_loc,
+    cos_sin,
+    kv_cache,
+    kc_t,
+):
+    """A token's cache row: the kv_a rows (BF16) through the kv_a RMSNorm (BF16)
+    and the RoPE'd k_pe, E4M3 into its slot."""
+    kc_token = kc_t.begin
+    kc_w = hl.load(kv_a_norm, [slice(None)]).to(torch.float32)
+    kc_pos = hl.load(positions, [kc_token])
+    kc_slot = hl.load(cache_loc, [kc_token])
+    kc_cos = hl.load(cos_sin, [kc_pos, slice(None, rope // 2)])
+    kc_sin = hl.load(cos_sin, [kc_pos, slice(rope // 2, None)])
+    kc_x = hl.load(kv_parts, [0, kc_token, slice(None, kv_lora)])
+    kc_pe = hl.load(kv_parts, [0, kc_token, slice(kv_lora, None)])
+    for kc_c in hl.static_range(1, a_chunks):
+        kc_x = kc_x + hl.load(kv_parts, [kc_c, kc_token, slice(None, kv_lora)])
+        kc_pe = kc_pe + hl.load(kv_parts, [kc_c, kc_token, slice(kv_lora, None)])
+    kc_x = kc_x.to(torch.bfloat16).to(torch.float32)
+    kc_inv = torch.rsqrt(torch.sum(kc_x * kc_x) / kv_lora + eps)
+    hl.store(
+        kv_cache,
+        [kc_slot, slice(None, kv_lora)],
+        (kc_x * kc_inv * kc_w).to(torch.bfloat16).to(torch.float8_e4m3fn),
+    )
+    kc_pe = kc_pe.to(torch.bfloat16).to(torch.float32)
+    hl.store(
+        kv_cache,
+        [kc_slot, slice(kv_lora, None)],
+        rope_interleaved(kc_pe[None, :], kc_cos[None, :], kc_sin[None, :])
+        .reshape(rope)
+        .to(torch.float8_e4m3fn),
+    )
+
+
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
@@ -204,7 +334,7 @@ def glm5_3_attn_front_tp4(
                 x_qa_chunked[qa_t, qa_c.begin, qa_k].T,
                 acc=qa_acc,
             )
-        qa_parts[qa_c.begin, qa_t, qa_n] = qa_acc.T
+        front_q_a_store(qa_parts, qa_n, qa_c, qa_t, qa_acc)
 
     # kv_a | k_pe rows.
     for kv_r, kv_c, kv_t in hl.tile([kv_n, a_chunks, rows], block_size=[64, 1, None]):
@@ -215,31 +345,24 @@ def glm5_3_attn_front_tp4(
                 x_chunked[kv_t, kv_c.begin, kv_k].T,
                 acc=kv_acc,
             )
-        kv_parts[kv_c.begin, kv_t, kv_r] = kv_acc.T
+        front_kv_a_store(kv_parts, kv_r, kv_c, kv_t, kv_acc)
 
-    # Publish per (token, 128 columns): this rank's q_a, the chunk-order sum
-    # rounded to BF16 (the GEMM output), into its symmetric buffer.
+    # Publish per (token, 128 columns) (split q_a only).
     for qs_t, qs_n in hl.tile([rows, q_local], block_size=[1, 128]):
         if not replicated:
-            qs_x = qa_parts[0, qs_t.begin, qs_n]
-            for qs_a in hl.static_range(1, qa_chunks):
-                qs_x = qs_x + qa_parts[qs_a, qs_t.begin, qs_n]
-            symmetric_q_a[qs_t.begin, qs_n] = qs_x.to(torch.bfloat16)
+            front_publish_q_a(qa_parts, qa_chunks, symmetric_q_a, qs_t, qs_n)
 
-    # q norm per token: every rank's q_a (in rank order), the q_a RMSNorm
-    # (BF16): q_lora, the indexer's input.
+    # q norm per token: q_lora, the indexer's input.
     for ql_t in hl.tile(rows, block_size=1):
-        ql_token = ql_t.begin
         if replicated:
-            ql_q = qa_parts[0, ql_token, :]
-            for ql_a in hl.static_range(1, qa_chunks):
-                ql_q = ql_q + qa_parts[ql_a, ql_token, :]
-            ql_q = ql_q.to(torch.bfloat16).to(torch.float32)
-            ql_inv = torch.rsqrt(torch.sum(ql_q * ql_q) / q_lora_n + eps)
-            q_lora[ql_token, :] = (ql_q * ql_inv * q_a_norm[:].to(torch.float32)).to(
-                torch.bfloat16
+            front_q_norm_replicated(
+                qa_parts, qa_chunks, q_a_norm, q_lora, q_lora_n, eps, ql_t
             )
         else:
+            # Every rank's published q_a in rank order. (A loop over the remote
+            # buffers stays in the kernel: a helper's loop would see plain
+            # tensors, not the kernel's per-rank arguments.)
+            ql_token = ql_t.begin
             ql_sumsq = hl.zeros([1], dtype=torch.float32)
             for ql_remote in remote_q_a:
                 ql_x = ql_remote[ql_token, :].to(torch.float32)
@@ -268,63 +391,39 @@ def glm5_3_attn_front_tp4(
                 q_lora_chunked[qb_t, qb_c.begin, qb_k].T,
                 acc=qb_acc,
             )
-        qb_parts[qb_c.begin, qb_t, qb_n.begin // qk_head, qb_n.index % qk_head] = (
-            qb_acc.T
-        )
+        front_q_b_store(qb_parts, qk_head, qb_c, qb_n, qb_t, qb_acc)
 
     hl.pdl_launch_dependents()
     # Absorb per (head, 128 latent rows): W_UK over the head's BF16 nope dims.
     for ab_h, ab_l, ab_t in hl.tile([heads, kv_lora, rows], block_size=[1, 128, None]):
         ab_acc = hl.zeros([ab_l, ab_t], dtype=torch.float32)
         for ab_k in hl.tile(nope):
-            ab_q = qb_parts[0, ab_t, ab_h.begin, ab_k]
-            for ab_c in hl.static_range(1, b_chunks):
-                ab_q = ab_q + qb_parts[ab_c, ab_t, ab_h.begin, ab_k]
+            ab_q = front_absorb_q(qb_parts, b_chunks, ab_h, ab_t, ab_k)
             ab_acc = hl.dot(
                 w_uk[ab_h.begin, ab_l, ab_k], ab_q.to(torch.bfloat16).T, acc=ab_acc
             )
-        q8[ab_t, ab_h.begin, ab_l] = ab_acc.T.to(torch.bfloat16).to(torch.float8_e4m3fn)
+        front_absorb_store(q8, ab_h, ab_l, ab_t, ab_acc)
 
     # q rope per token: every head's pe dims.
     for qr_t in hl.tile(rows, block_size=1):
-        qr_token = qr_t.begin
-        qr_pos = positions[qr_token]
-        qr_cos = cos_sin[qr_pos, : rope // 2]
-        qr_sin = cos_sin[qr_pos, rope // 2 :]
-        qr_pe = qb_parts[0, qr_token, :, nope:]
-        for qr_c in hl.static_range(1, b_chunks):
-            qr_pe = qr_pe + qb_parts[qr_c, qr_token, :, nope:]
-        qr_pe = qr_pe.to(torch.bfloat16).to(torch.float32)
-        # The pe columns by index: a slice (``kv_lora:``) gets a whole-row region
-        # in the dependency analysis, so this root would wait for every absorb
-        # task (a false write-after-write barrier on q8).
-        q8[qr_token, :, kv_lora + hl.arange(rope)] = rope_interleaved(
-            qr_pe, qr_cos[None, :], qr_sin[None, :]
-        ).to(torch.float8_e4m3fn)
+        front_q_rope(
+            qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t
+        )
 
     # kv per token: the normed latent and the RoPE'd k_pe into the cache slot.
     for kc_t in hl.tile(rows, block_size=1):
-        kc_token = kc_t.begin
-        kc_w = kv_a_norm[:].to(torch.float32)
-        kc_pos = positions[kc_token]
-        kc_slot = cache_loc[kc_token]
-        kc_cos = cos_sin[kc_pos, : rope // 2]
-        kc_sin = cos_sin[kc_pos, rope // 2 :]
-        kc_x = kv_parts[0, kc_token, :kv_lora]
-        kc_pe = kv_parts[0, kc_token, kv_lora:]
-        for kc_c in hl.static_range(1, a_chunks):
-            kc_x = kc_x + kv_parts[kc_c, kc_token, :kv_lora]
-            kc_pe = kc_pe + kv_parts[kc_c, kc_token, kv_lora:]
-        kc_x = kc_x.to(torch.bfloat16).to(torch.float32)
-        kc_inv = torch.rsqrt(torch.sum(kc_x * kc_x) / kv_lora + eps)
-        kv_cache[kc_slot, :kv_lora] = (
-            (kc_x * kc_inv * kc_w).to(torch.bfloat16).to(torch.float8_e4m3fn)
-        )
-        kc_pe = kc_pe.to(torch.bfloat16).to(torch.float32)
-        kv_cache[kc_slot, kv_lora:] = (
-            rope_interleaved(kc_pe[None, :], kc_cos[None, :], kc_sin[None, :])
-            .reshape(rope)
-            .to(torch.float8_e4m3fn)
+        front_kv_cache(
+            kv_parts,
+            a_chunks,
+            kv_lora,
+            rope,
+            eps,
+            kv_a_norm,
+            positions,
+            cache_loc,
+            cos_sin,
+            kv_cache,
+            kc_t,
         )
     return q_lora, q8
 
