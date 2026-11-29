@@ -409,6 +409,7 @@ def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
 def column_softmax_stats(
     k: torch.Tensor, q: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
