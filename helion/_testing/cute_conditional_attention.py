@@ -45,19 +45,24 @@ def observe_fragment_discovery(
 
     records: list[dict[str, object]] = []
     code = computed_fragment_supported.__code__
+    root_code = codegen_computed_fragment_root.__code__
     previous = sys.gettrace()
     assert previous is None
+
+    def codegen_root(frame: FrameType | None) -> FrameType | None:
+        """The frame of the codegen root that asks for the support check:
+        ``frame`` itself, or the caller of the functions nested in the root
+        that ``frame`` runs (their code objects are constants of its code)."""
+        while frame is not None and frame.f_code in root_code.co_consts:
+            frame = frame.f_back
+        return frame if frame is not None and frame.f_code is root_code else None
 
     def observe(frame: FrameType, event: str, argument: object) -> TraceFunction | None:
         if frame.f_code is not code:
             return None
         if event == "call":
-            parent = frame.f_back
-            final_codegen = (
-                on_codegen_graphs is not None
-                and parent is not None
-                and parent.f_code is codegen_computed_fragment_root.__code__
-            )
+            parent = codegen_root(frame.f_back)
+            final_codegen = on_codegen_graphs is not None and parent is not None
             destination = directory / "codegen" if final_codegen else directory
             destination.mkdir(exist_ok=True)
             metadata = []
