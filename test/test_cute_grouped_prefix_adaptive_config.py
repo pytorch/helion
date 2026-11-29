@@ -14,7 +14,6 @@ from test._cute_grouped_gemm_split_sizes import _device_split_sizes_kernel
 
 from .cute_population_contracts import _target
 from .cute_population_contracts import checked_initial_population
-from .test_cute_grouped_fp32_output import _grouped_fp32_output
 import helion
 from helion._compiler.cute import cute_mma
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
@@ -25,6 +24,7 @@ from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_grouped_configs import prefix_recipe_args as _args
 from helion._testing.cute_grouped_configs import prefix_recipes as _recipes
+from helion._testing.cute_grouped_gemm import _grouped_fp32_output
 from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.surrogate_pattern_search import LFBOTreeSearch

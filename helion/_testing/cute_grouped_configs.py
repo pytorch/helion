@@ -1,4 +1,4 @@
-"""Arguments and seed filters that the paired prefix recipes' test modules share."""
+"""Configs, arguments and seed filters that several grouped GEMM test modules share."""
 
 from __future__ import annotations
 
@@ -6,9 +6,28 @@ from typing import TYPE_CHECKING
 
 import torch
 
+import helion
+
 if TYPE_CHECKING:
-    import helion
     from helion.autotuner.config_spec import ConfigSpec
+
+
+def grid_multiplier_config(multiplier: int) -> helion.Config:
+    """A worklist config that launches ``multiplier`` CTAs per SM
+    (``num_sm_multiplier``), on 32-row source tiles."""
+    return helion.Config(
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        num_sm_multiplier=multiplier,
+        tcgen05_cluster_m=1,
+        tcgen05_cluster_n=1,
+        tcgen05_ab_stages=5,
+        tcgen05_acc_stages=2,
+        tcgen05_c_stages=2,
+        tcgen05_num_epi_warps=4,
+        tcgen05_grouped_mode="worklist_nm",
+        tcgen05_grouped_worklist_source_m_tile=32,
+    )
 
 
 def prefix_recipe_args(
