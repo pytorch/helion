@@ -2215,9 +2215,11 @@ def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
     base residue, whatever built its cache: the kernel's default cache, a
     ``Cache[Search]`` factory or a cache constructed for the binding.  Once
     such a cache has taken the binding, a lane of 16 bytes loads a byte at a
-    time, as it did before the word packet; code that the binding compiled
-    before is dropped.  A structural policy's bundle keeps a variant for
-    each residue class and takes the packet."""
+    time, as it did before the word packet, and the MMA lowerings leave
+    signed byte rows to the scalar dot; code that the binding compiled
+    before is dropped.  The cache takes the binding after a search laid its
+    fields out, so the fields stay.  A structural policy's bundle keeps a
+    variant for each residue class and takes the lowerings."""
     policy = CuteStructuralPolicy() if owner == "structural" else None
     kernel = helion.kernel(
         _relocate(_byte_gemv, tmp_path),
@@ -2237,10 +2239,20 @@ def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
         cute_vector_widths=[1, 16],
         cute_lane_layouts=["blocked", "strided"],
     )
+    fragments = helion.Config(
+        block_sizes=[16, 1024],
+        num_threads=[8, 4],
+        cute_vector_widths=[1, 16],
+        cute_lane_layouts=["strided", "strided"],
+        cute_dot_fragment_mma=True,
+    )
+    knob = "cute_dot_fragment_mma"
     bound = kernel._bind_isolated(args)
     spec = bound.config_spec
     assert not spec.unversioned_aot_code
     assert "_cute_load_v16b_if(w.iterator" in bound.to_code(words)
+    assert knob in spec._flat_fields()
+    assert spec.normalized_config(fragments).config[knob]
     # Code that the binding compiled with the word packet.
     bound._compile_cache[bound._normalized_config_copy(words)] = Mock()
     assert bound.has_compiled_config(words)
@@ -2255,6 +2267,21 @@ def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
     code = bound.to_code(words)
     assert ("_cute_load_v16b_if(w.iterator" in code) is (policy is not None)
     assert ("cutlass.Uint32.mlir_type" in code) is (policy is not None)
+    # The cache's search laid its fields out before the cache took the
+    # binding: the knob stays offered and the search decodes its points.  A
+    # config that turns the knob on normalizes it to off, the seeds that the
+    # binding made before it had the cache included.
+    assert knob in spec._flat_fields()
+    generation = cache.autotuner.config_gen
+    assert knob in generation.unflatten(generation.default_flat()).config
+    assert spec.normalized_config(fragments).config[knob] is (policy is not None)
+    if policy is None:
+        seeds = [
+            helion.Config.from_dict(dict(seed.config))
+            for seed in spec.compiler_seed_configs
+        ]
+        assert any(seed.config.get(knob) for seed in seeds)
+        assert not any(spec.normalized_config(seed).config.get(knob) for seed in seeds)
 
 
 def test_an_unversioned_aot_cache_measures_other_inputs_as_it_exports(

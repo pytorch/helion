@@ -105,6 +105,7 @@ from ..fragment_launch import fragment_option_fits_shared_block
 from ..fragment_mma_dot import FRAGMENT_MMA_K_THREADS
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..fragment_mma_dot import FRAGMENT_MMA_ROW_THREADS
+from ..fragment_mma_dot import byte_row_conversion_capability
 from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
@@ -176,6 +177,7 @@ from ..split_k_workspace_config import STAGES_KEY as SPLIT_K_STAGES_KEY
 from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
+from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
 from ..tcgen05_config import seeds
@@ -3224,15 +3226,118 @@ def cute_fragment_mma_fact(config_spec: ConfigSpec) -> MatmulFact | None:
     return None
 
 
-def _cute_fragment_mma_searchable(config_spec: ConfigSpec) -> bool:
-    """Whether the fragment-MMA knob is offered to the search: a GEMV dot
-    on a device with ``mma.sync`` (compute capability 8.0 and up)."""
+def cute_dot_row_dtype(config_spec: ConfigSpec, fact: MatmulFact) -> torch.dtype:
+    """The dtype of the dot's row operand in memory: that of the tensor its
+    ``lhs`` load reads (signed bytes for rows that the kernel converts to
+    the vector's dtype, ``w[m, k].to(x.dtype)``), and the operand's dtype
+    where the loads do not agree on one."""
+    dtypes = {
+        memory_fact.dtype
+        for memory_fact in config_spec.memory_op_facts
+        if memory_fact.kind == "load"
+        and memory_fact.matmul_operand == "lhs"
+        and memory_fact.dtype is not None
+    }
+    if len(dtypes) == 1:
+        return dtypes.pop()
+    return fact.lhs_dtype
+
+
+_UNVERSIONED_BYTE_ROWS_REASON = (
+    "an unversioned AOT bundle keeps no alignment class for the "
+    "16-byte reads of signed byte rows"
+)
+
+
+def _cute_dot_row_reason(config_spec: ConfigSpec, fact: MatmulFact) -> str | None:
+    """Why the MMA lowerings of the GEMV dot cannot read its row operand on
+    the target (None: they can): rows of the vector's own dtype, or signed
+    bytes converted to it, which have the exact packed conversion where the
+    device has its instructions (``cute/fragment_mma_dot.py``).
+
+    Signed byte rows keep the scalar dot in a binding whose code an
+    unversioned AOT bundle may hold: both lowerings read the rows 16 bytes
+    at aligned addresses, the bundle launches a binding's code for inputs
+    at any base residue, and its configs ran the scalar dot of such rows,
+    at any address, before these lowerings took them.  This reason reads
+    what the binding knew when it was made
+    (``ConfigSpec.unversioned_aot_bundle``): the knobs that are offered
+    rest on it, and a search lays them out once.  A cache that takes the
+    binding afterwards is each config's to answer for
+    (``_cute_dot_row_config_reason``)."""
+    row_dtype = cute_dot_row_dtype(config_spec, fact)
+    if row_dtype == fact.lhs_dtype:
+        return None
+    if row_dtype != torch.int8:
+        return "a converted row operand must be signed bytes"
+    if config_spec.unversioned_aot_bundle:
+        return _UNVERSIONED_BYTE_ROWS_REASON
+    minimum = byte_row_conversion_capability(fact.lhs_dtype)
+    capability = config_spec.target_device_capability
+    if capability is None or capability < minimum:
+        return (
+            "the packed conversion of signed byte rows needs compute capability "
+            f">= {minimum[0]}.{minimum[1]}"
+        )
+    return None
+
+
+def _cute_dot_row_config_reason(
+    config_spec: ConfigSpec, fact: MatmulFact
+) -> str | None:
+    """``_cute_dot_row_reason`` as a config meets it: also where an AOT
+    cache without a structural policy took the binding after it was made
+    (``ConfigSpec.unversioned_aot_owner``).  The knobs stay in the search
+    surface then, as the searches that exist laid it out, and a config that
+    turns one on for signed byte rows normalizes it to off."""
+    reason = _cute_dot_row_reason(config_spec, fact)
+    if (
+        reason is None
+        and config_spec.unversioned_aot_owner
+        and cute_dot_row_dtype(config_spec, fact) != fact.lhs_dtype
+    ):
+        return _UNVERSIONED_BYTE_ROWS_REASON
+    return reason
+
+
+def _cute_fragment_mma_valid(config_spec: ConfigSpec) -> bool:
+    """Whether a config may turn the fragment-MMA knob on: a GEMV dot on a
+    device with ``mma.sync`` (compute capability 8.0 and up).  Elsewhere True
+    is an error; here a config that cannot take the fragments normalizes the
+    knob to False (``_cute_dot_fragment_mma_reason``)."""
     capability = config_spec.target_device_capability
     return (
         config_spec.supports_config_key(FRAGMENT_MMA_KEY)
         and cute_fragment_mma_fact(config_spec) is not None
         and capability is not None
         and capability >= (8, 0)
+    )
+
+
+def _cute_fragment_k_widths(
+    config_spec: ConfigSpec, fact: MatmulFact
+) -> tuple[int, ...]:
+    """The K vector widths at which the fragment rewrite reads the dot's
+    operands on the target: 16- or 32-byte packets of the 16-bit vector (8
+    or 16 elements) that a tile lane of the device loads
+    (``widest_packet_bytes``).  A row of one-byte elements needs 16 of
+    them, its packet of four words."""
+    widest = widest_packet_bytes(config_spec.target_device_capability)
+    widths = (16,) if cute_dot_row_dtype(config_spec, fact).itemsize == 1 else (8, 16)
+    return tuple(width for width in widths if width * fact.rhs_dtype.itemsize <= widest)
+
+
+def _cute_fragment_mma_searchable(config_spec: ConfigSpec) -> bool:
+    """Whether the fragment-MMA knob is offered to the search and seeded:
+    where some config takes the fragments, that is where the knob is valid,
+    the rewrite reads the row operand on the target (``_cute_dot_row_reason``)
+    and the device loads a K packet of a width the rewrite takes."""
+    fact = cute_fragment_mma_fact(config_spec)
+    return (
+        fact is not None
+        and _cute_fragment_mma_valid(config_spec)
+        and _cute_dot_row_reason(config_spec, fact) is None
+        and bool(_cute_fragment_k_widths(config_spec, fact))
     )
 
 
@@ -3243,7 +3348,9 @@ def _cute_dot_fragment_mma_reason(
 
     The rewrite permutes the lanes of one warp into the ``m16n8k16``
     fragment layout, so it needs exactly eight threads on the dot's M
-    block and four on its K block, and 16- or 32-byte K packets.
+    block and four on its K block, and 16- or 32-byte K packets.  Rows the
+    kernel converts to the vector's dtype must be signed bytes, in 16-byte
+    packets (``_cute_dot_row_config_reason``).
     """
     fact = cute_fragment_mma_fact(config_spec)
     if fact is None or fact.m_block_id is None or fact.k_block_id is None:
@@ -3263,7 +3370,14 @@ def _cute_dot_fragment_mma_reason(
     k_width = config_spec.cute_vector_widths.config_get(widths, fact.k_block_id, 1)
     if k_width not in (8, 16):
         return "needs 16- or 32-byte K packets (cute_vector_widths 8 or 16)"
-    return None
+    if cute_dot_row_dtype(config_spec, fact).itemsize == 1 and k_width != 16:
+        return "needs 16-byte K packets of one-byte rows (cute_vector_widths 16)"
+    if k_width not in _cute_fragment_k_widths(config_spec, fact):
+        return (
+            f"needs K packets of {k_width} vector elements, which a tile lane "
+            "of this device does not load"
+        )
+    return _cute_dot_row_config_reason(config_spec, fact)
 
 
 def _normalize_cute_dot_fragment_mma(
@@ -3281,7 +3395,7 @@ def _normalize_cute_dot_fragment_mma(
         return
     if not value:
         return
-    if not _cute_fragment_mma_searchable(config_spec):
+    if not _cute_fragment_mma_valid(config_spec):
         # No dot the rewrite could take: the knob is invalid for the kernel.
         if not fix_invalid:
             raise InvalidConfig(
@@ -3296,17 +3410,38 @@ def _normalize_cute_dot_fragment_mma(
         config[FRAGMENT_MMA_KEY] = False
 
 
-def _cute_dot_ring_searchable(config_spec: ConfigSpec) -> bool:
-    """Whether the ring-MMA knobs (``cute_dot_ring_mma`` and its stage and
-    split knobs) are offered to the search: the GEMV dot of
+def _cute_dot_ring_valid(config_spec: ConfigSpec) -> bool:
+    """Whether a config may turn the ring-MMA knob on: the GEMV dot of
     ``cute_fragment_mma_fact`` with a static K on a device with
-    ``mma.sync`` and ``cp.async`` (compute capability 8.0 and up)."""
+    ``mma.sync`` and ``cp.async`` (compute capability 8.0 and up).
+    Elsewhere True is an error; here a config that cannot run the ring
+    normalizes the knob to False (``_cute_dot_ring_mma_reason``)."""
     fact = cute_fragment_mma_fact(config_spec)
     return (
         config_spec.supports_config_key(RING_MMA_KEY)
         and fact is not None
         and fact.static_k is not None
-        and _cute_fragment_mma_searchable(config_spec)
+        and _cute_fragment_mma_valid(config_spec)
+    )
+
+
+def _cute_dot_ring_row_reason(config_spec: ConfigSpec, fact: MatmulFact) -> str | None:
+    """Why the ring cannot stream the dot's row operand (None: it can): the
+    rows must be of the vector's dtype."""
+    if cute_dot_row_dtype(config_spec, fact) == fact.lhs_dtype:
+        return None
+    return "needs rows of the vector's dtype"
+
+
+def _cute_dot_ring_searchable(config_spec: ConfigSpec) -> bool:
+    """Whether the ring-MMA knobs (``cute_dot_ring_mma`` and its stage and
+    split knobs) are offered to the search and seeded: where the knob is
+    valid and the ring streams the row operand."""
+    fact = cute_fragment_mma_fact(config_spec)
+    return (
+        fact is not None
+        and _cute_dot_ring_valid(config_spec)
+        and _cute_dot_ring_row_reason(config_spec, fact) is None
     )
 
 
@@ -3328,6 +3463,9 @@ def _cute_dot_ring_mma_reason(
     capability = config_spec.target_device_capability
     if capability is None or capability < (8, 0):
         return "needs mma.sync and cp.async (compute capability >= 8.0)"
+    row_reason = _cute_dot_ring_row_reason(config_spec, fact)
+    if row_reason is not None:
+        return row_reason
     threads = _as_sequence(config.get("num_threads"))
     m_threads = config_spec.num_threads.config_get(threads, fact.m_block_id, 0)
     k_threads = config_spec.num_threads.config_get(threads, fact.k_block_id, 0)
@@ -3384,7 +3522,7 @@ def _normalize_cute_dot_ring_mma(
         if not fix_invalid:
             raise InvalidConfig(f"{RING_SPLIT_KEY} must be one of {RING_SPLIT_CHOICES}")
         split = RING_DEFAULT_SPLIT
-    if value and not _cute_dot_ring_searchable(config_spec):
+    if value and not _cute_dot_ring_valid(config_spec):
         if not fix_invalid:
             raise InvalidConfig(
                 f"{RING_MMA_KEY}=True {_cute_dot_ring_mma_reason(config_spec, config)}"
@@ -6725,8 +6863,7 @@ def cute_flat_fields(
             # FMA contraction.  Searched on every such kernel, with knob-on
             # witnesses on the first vector seeds (``register_coverage_groups``).
             fields["cute_uniform_lane_compares"] = BooleanFragment()
-        fragment_mma_searchable = _cute_fragment_mma_searchable(config_spec)
-        if fragment_mma_searchable:
+        if _cute_fragment_mma_searchable(config_spec):
             # The GEMV dot on mma.sync fragments; configs whose thread
             # layout cannot take it normalize to False.
             fields[FRAGMENT_MMA_KEY] = EnumFragment((False, True))
@@ -6739,7 +6876,7 @@ def cute_flat_fields(
             fields[RING_STAGES_KEY] = EnumFragment(RING_STAGE_CHOICES)
             fields[RING_SPLIT_KEY] = EnumFragment(RING_SPLIT_CHOICES)
         if len(config_spec.cute_lane_layouts) > 0 and (
-            not config_spec.matmul_facts or fragment_mma_searchable
+            not config_spec.matmul_facts or _cute_fragment_mma_valid(config_spec)
         ):
             sink_seeded = any(
                 seed.config.get("cute_vloop_sink") is True

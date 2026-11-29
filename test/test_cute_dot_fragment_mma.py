@@ -10,6 +10,7 @@ import torch
 from torch import Tensor
 
 import helion
+from helion._compiler.cute import fragment_mma_dot
 from helion._compiler.cute.pdl_release import SPREAD_PAD_NAME
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
@@ -128,6 +129,23 @@ def _cpu_code(
         )
         bound = cpu_bind(kernel, args)
         return bound.to_code(config)
+
+
+def _cpu_spec(
+    fn: Callable[..., object],
+    args: tuple[object, ...],
+    capability: tuple[int, int] = (10, 0),
+    **settings: Any,
+) -> Any:
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(
+            fn,
+            backend="cute",
+            static_shapes=True,
+            ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            **settings,
+        )
+        return cpu_bind(kernel, args, capability=capability).config_spec
 
 
 @pytest.mark.parametrize(
@@ -498,6 +516,186 @@ def test_gathered_byte_rows_load_predicated_words() -> None:
     assert "else w_view.iterator" not in code
 
 
+_BYTE_ROW_FRAGMENTS = [
+    (torch.float16, "_cute_signed_bytes_to_f16_words", "_cute_mma_f16"),
+    (torch.bfloat16, "_cute_signed_bytes_to_bf16_words", "_cute_mma_bf16"),
+]
+
+
+@pytest.mark.parametrize(("dtype", "convert", "mma"), _BYTE_ROW_FRAGMENTS, ids=str)
+def test_signed_byte_rows_take_the_fragments(
+    dtype: torch.dtype, convert: str, mma: str
+) -> None:
+    """A row of signed bytes that the kernel converts to the vector's dtype
+    (``w[m, k].to(x.dtype)``) feeds the fragments through the exact packed
+    conversion of its packet's four words: no byte is extracted, converted
+    or multiplied on its own.  The packet keeps its predicated load (the row
+    tile's mask and the bound of the K tail), whose zeros convert to zero."""
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=dtype),
+    )
+    code = _cpu_code(gemv_bytes, args, _fragment_config())
+    assert code.count("_cute_load_v16b_if(w.iterator") == 1
+    assert (
+        "mask_0 and lane_base_1 < 4000, "
+        "ir.VectorType.get([4], cutlass.Uint32.mlir_type))" in code
+    )
+    for word in range(4):
+        assert (
+            f"_fmma_a{2 * word}, _fmma_a{2 * word + 1} = "
+            f"{convert}(cutlass.Uint32(_tile_unroll_vec_1_0[{word}]))" in code
+        )
+    assert code.count(f" = {mma}(") == 4
+    assert ".bitcast(cutlass.Int8)" not in code
+    assert "_cute_grouped_reduce_warp(" not in code
+    # The vector chunk is staged as for 16-bit rows: 1024 elements, 2 KB.
+    assert "alloc_smem(cutlass.Uint32, 512, alignment=16)" in code
+
+
+def test_gathered_signed_byte_rows_take_the_fragments() -> None:
+    """examples/gather_gemv.py on one-byte weights: the gathered row's bound
+    predicates the packet, and the packet feeds the fragments."""
+    S = 4096
+    args = (
+        torch.empty(8, S, S, dtype=torch.int8),
+        torch.zeros(2, dtype=torch.int64),
+        torch.empty(S, dtype=torch.bfloat16),
+    )
+    code = _cpu_code(gather_gemv_bytes, args, _fragment_config())
+    assert code.count("_cute_load_v16b_if(w_view.iterator") == 1
+    assert code.count(" = _cute_signed_bytes_to_bf16_words(") == 4
+    assert code.count(" = _cute_mma_bf16(") == 4
+    assert "_cute_grouped_reduce_warp(" not in code
+
+
+def test_bool_rows_keep_the_scalar_dot() -> None:
+    """Only signed bytes have the packed conversion: the knob is inert for a
+    bool row, whose dot stays the scalar fallback."""
+    args = (
+        torch.empty(250, 4000, dtype=torch.bool),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    code = _cpu_code(gemv_bytes, args, _fragment_config())
+    assert "_cute_mma_" not in code
+    assert "_cute_grouped_reduce_warp(" in code
+    spec = _cpu_spec(gemv_bytes, args)
+    assert not spec.normalized_config(_fragment_config()).config[
+        "cute_dot_fragment_mma"
+    ]
+
+
+def test_byte_rows_on_fragments_need_16_byte_packets() -> None:
+    """A byte row's packet is the four words of 16 bytes: an 8-byte packet (a
+    packed integer) leaves the knob inert, where 16-bit rows take it."""
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    spec = _cpu_spec(gemv_bytes, args)
+    assert spec.normalized_config(_fragment_config()).config["cute_dot_fragment_mma"]
+    narrow = _fragment_config()
+    narrow.config["cute_vector_widths"] = [1, 8]
+    assert not spec.normalized_config(narrow).config["cute_dot_fragment_mma"]
+
+
+def test_byte_rows_need_the_packed_conversion_of_the_target() -> None:
+    """The packed conversion to BF16 subtracts with ``sub.bf16x2``: a target
+    below the capability its row names keeps the scalar dot."""
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    convert, minimum = fragment_mma_dot._BYTE_ROW_CONVERSIONS["cutlass.BFloat16"]
+    assert minimum == (9, 0)
+    with patch.dict(
+        fragment_mma_dot._BYTE_ROW_CONVERSIONS,
+        {"cutlass.BFloat16": (convert, (10, 1))},
+    ):
+        code = _cpu_code(gemv_bytes, args, _fragment_config())
+    assert "_cute_mma_" not in code
+    assert "_cute_grouped_reduce_warp(" in code
+
+
+def test_byte_rows_keep_the_scalar_dot_in_an_unversioned_aot_bundle() -> None:
+    """The fragments read a byte row 16 bytes at aligned addresses, and an
+    unversioned AOT bundle launches a binding's code for inputs at any base
+    residue: there the knob is neither offered nor seeded for such rows and
+    is inert in a config, which ran the scalar dot before.  A cache that
+    takes the binding later finds its search laid out
+    (``ConfigSpec.unversioned_aot_owner``): the knob stays offered and is
+    inert in a config.  Rows of the vector's dtype keep what they had."""
+    half = torch.empty(4000, dtype=torch.bfloat16)
+    bundle = {"autotune_cache": "AOTAutotuneCache"}
+    key = "cute_dot_fragment_mma"
+    spec = _cpu_spec(gemv_bytes, (torch.empty(250, 4000, dtype=torch.int8), half))
+    assert spec.normalized_config(_fragment_config()).config[key]
+    spec.unversioned_aot_owner = True
+    assert _offers(spec, key)
+    assert not spec.normalized_config(_fragment_config()).config[key]
+    spec = _cpu_spec(
+        gemv_bytes, (torch.empty(250, 4000, dtype=torch.int8), half), **bundle
+    )
+    assert spec.unversioned_aot_bundle
+    assert not _offers(spec, key)
+    assert not spec.normalized_config(_fragment_config()).config[key]
+    spec = _cpu_spec(
+        gemv, (torch.empty(250, 4000, dtype=torch.bfloat16), half), **bundle
+    )
+    assert _offers(spec, key)
+    assert spec.normalized_config(_fragment_config()).config[key]
+
+
+def _offers(spec: Any, key: str) -> bool:
+    """Whether the search has ``key``, and a compiler seed turns it on."""
+    offered = key in spec._flat_fields()
+    seeded = any(seed.config.get(key) is True for seed in spec.compiler_seed_configs)
+    assert offered or not seeded
+    return offered
+
+
+def test_search_offers_the_fragments_where_a_config_takes_them() -> None:
+    """The fragment knob is searched and seeded for rows the rewrite reads on
+    the target.  Signed bytes need the vector's 32-byte packet (16 elements),
+    which a tile lane loads from sm_100 on, and their packed conversion; rows
+    of the vector's dtype also take 16-byte packets.  Where no config takes
+    the fragments the knob stays valid in a config, and inert."""
+    half = torch.empty(4000, dtype=torch.bfloat16)
+    bytes_args = (torch.empty(250, 4000, dtype=torch.int8), half)
+    half_args = (torch.empty(250, 4000, dtype=torch.bfloat16), half)
+    wide, narrow = _fragment_config(), _fragment_config()
+    narrow.config["cute_vector_widths"] = [1, 8]
+    key = "cute_dot_fragment_mma"
+
+    spec = _cpu_spec(gemv_bytes, bytes_args)
+    assert _offers(spec, key)
+    assert spec.normalized_config(wide).config[key]
+
+    # sm_90 has the conversion, not the packet.
+    spec = _cpu_spec(gemv_bytes, bytes_args, capability=(9, 0))
+    assert not _offers(spec, key)
+    assert not spec.normalized_config(wide).config[key]
+
+    # Rows of the vector's dtype: 16-byte packets below sm_100, which the
+    # seeds carry, so that they keep the knob.
+    spec = _cpu_spec(gemv, half_args, capability=(9, 0))
+    assert _offers(spec, key)
+    assert not spec.normalized_config(wide).config[key]
+    assert spec.normalized_config(narrow).config[key]
+    seeds = [seed for seed in spec.compiler_seed_configs if seed.config.get(key)]
+    assert seeds
+    for seed in seeds:
+        assert seed.config["cute_vector_widths"] == [1, 8]
+        assert spec.normalized_config(seed).config[key]
+
+    # No conversion of bool rows; the kernel keeps its other lane knobs.
+    spec = _cpu_spec(gemv_bytes, (torch.empty(250, 4000, dtype=torch.bool), half))
+    assert not _offers(spec, key)
+    assert not _offers(spec, "cute_dot_ring_mma")
+    assert "cute_lane_unroll" in spec._flat_fields()
+    assert not spec.normalized_config(wide).config[key]
+
+
 @pytest.mark.cuda
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernels")
 @pytest.mark.parametrize("vector", [torch.bfloat16, torch.float16], ids=str)
@@ -662,3 +860,64 @@ def test_gather_gemv_fragments_match_torch() -> None:
     out = kernel(w, idx, x)
     expected = (w[idx].float() @ x.float()).to(torch.float16)
     torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+
+@pytest.mark.cuda
+@_needs_32_byte_packets
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize(("chunk", "unroll"), [(1024, 1), (1024, 4), (128, 1)])
+def test_gemv_of_signed_bytes_on_fragments_matches_torch(
+    dtype: torch.dtype, chunk: int, unroll: int
+) -> None:
+    """Every byte value, a row tail and a K tail: the conversion is exact and
+    so is each product, so the result is the fp32 sum's rounding (a staged
+    vector chunk, an unrolled one and one kept in registers)."""
+    torch.manual_seed(0)
+    w = torch.randint(-128, 128, (250, 4000), device=DEVICE, dtype=torch.int8)
+    w[0, :256] = torch.arange(-128, 128, device=DEVICE, dtype=torch.int8)
+    x = torch.randn(4000, device=DEVICE, dtype=dtype)
+    config = _fragment_config(cute_lane_unroll=unroll)
+    config.config["block_sizes"] = [16, chunk]
+    kernel = helion.kernel(
+        gemv_bytes, backend="cute", static_shapes=True, config=config
+    )
+    code = kernel.bind((w, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_signed_bytes_to_" in code
+    assert "_cute_mma_" in code
+    out = kernel(w, x)
+    expected = (w.double() @ x.double()).to(dtype)
+    torch.testing.assert_close(out.float(), expected.float(), rtol=2e-2, atol=1.0)
+    # One-hot vectors read single bytes back: every value converts exactly.
+    for position in (0, 127, 128, 255):
+        probe = torch.zeros(4000, device=DEVICE, dtype=dtype)
+        probe[position] = 1.0
+        assert kernel(w, probe)[0].item() == float(w[0, position].item())
+
+
+@pytest.mark.cuda
+@_needs_32_byte_packets
+def test_gather_gemv_of_signed_bytes_on_fragments_matches_torch() -> None:
+    torch.manual_seed(0)
+    S = 2048
+    w = torch.randint(-128, 128, (8, S, S), device=DEVICE, dtype=torch.int8)
+    idx = torch.randint(0, 8, (2,), device=DEVICE, dtype=torch.int64)
+    x = torch.randn(S, device=DEVICE, dtype=torch.bfloat16)
+    kernel = helion.kernel(
+        gather_gemv_bytes,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config(
+            block_sizes=[8, 512],
+            num_threads=[8, 4],
+            cute_vector_widths=[1, 16],
+            cute_lane_layouts=["strided", "strided"],
+            cute_dot_fragment_mma=True,
+            cute_min_blocks_per_mp=1,
+        ),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    code = kernel.bind((w, idx, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_signed_bytes_to_bf16_words(" in code
+    out = kernel(w, idx, x)
+    expected = (w[idx].double() @ x.double()).to(torch.bfloat16)
+    torch.testing.assert_close(out.float(), expected.float(), rtol=2e-2, atol=1.0)

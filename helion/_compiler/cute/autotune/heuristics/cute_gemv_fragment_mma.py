@@ -25,6 +25,7 @@ from ...fragment_mma_dot import FRAGMENT_MMA_K_THREADS
 from ...fragment_mma_dot import FRAGMENT_MMA_KEY
 from ...fragment_mma_dot import FRAGMENT_MMA_ROW_THREADS
 from ..flash_surface import pdl_searched
+from ..search_surface import _cute_fragment_k_widths
 from ..search_surface import _cute_fragment_mma_searchable
 from ..search_surface import cute_fragment_mma_fact
 from .cute import _seq_config_list
@@ -91,8 +92,9 @@ class CuteGemvFragmentMmaHeuristic(AutotunerHeuristic):
         k_block_id = cast("int", fact.k_block_id)
         m_spec = spec.block_sizes.block_id_lookup(m_block_id)
         k_spec = spec.block_sizes.block_id_lookup(k_block_id)
-        # 32-byte packets of the 16-bit operands.
-        packet = 32 // fact.lhs_dtype.itemsize
+        # The widest K packet of the vector that a tile lane of the target
+        # loads and the rewrite takes: 32 bytes from sm_100 on, 16 below.
+        packet = max(_cute_fragment_k_widths(spec, fact))
         # The read-only evict-first packets for the row operand (the memory
         # proofs keep ordinary loads where they do not apply).
         eviction: list[object] | None = None
