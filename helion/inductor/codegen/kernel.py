@@ -4,6 +4,7 @@ import collections
 import contextlib
 from dataclasses import dataclass
 import itertools
+import math
 import re
 from typing import TYPE_CHECKING
 from typing import Any
@@ -12,6 +13,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch._inductor import config as inductor_config
 from torch._inductor.choices import InductorChoices
 from torch._inductor.codegen.common import CSEProxy
 from torch._inductor.codegen.common import CSEVariable
@@ -374,6 +376,12 @@ class HelionCSEProxy(CSEProxy):
         return value
 
 
+def significand_bits(dtype: torch.dtype) -> int:
+    """The significand bits of float `dtype`, the implicit one included: 8 for
+    bfloat16, 11 for float16, 24 for float32 (eps is 2**(1 - bits))."""
+    return 1 - int(math.log2(torch.finfo(dtype).eps))
+
+
 def exact_cast(src: torch.dtype | None, dst: torch.dtype | None) -> bool:
     """Whether a cast from the bool or integer dtype `src` to `dst` and back is
     the identity: bool to any dtype but float8_e8m0fnu (whose values are the
@@ -543,6 +551,20 @@ def reduction_types(features: SIMDKernelFeatures) -> OrderedSet[str | None]:
     )
 
 
+def stock_persistent_variant(features: SIMDKernelFeatures, cooperative: bool) -> bool:
+    """Whether stock Inductor compiles the kernel of `features` persistent as
+    well: Triton's rule as config.triton.multi_kernel asks it, which raises its
+    bound 16-fold (inner rdims of up to 16384 elements) and benchmarks that
+    persistent kernel against the loop, as better-benchmark's baseline
+    (inductor_cdmk) runs them. That kernel computes a Welford's statistics in
+    two sums, the mean, then the squared deviations from it
+    (welford_reduce_fallback()); past the bound stock only loops, with
+    Welford's updates. Asked with the kernel's tiling scores, as the kernel
+    asks should_use_persistent_reduction()."""
+    with inductor_config.patch({"triton.multi_kernel": 1}):
+        return InductorChoices.should_use_persistent_reduction(features, cooperative)
+
+
 def as_less(relation: sympy.Rel) -> tuple[sympy.Basic, sympy.Basic, bool]:
     """`relation` as lhs < rhs or lhs <= rhs, and whether it is strict: a > b
     as b < a (HelionKernel.proven(), masked_extents())."""
@@ -620,8 +642,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.unrolls_runs = self.runs is not None and welford
         # Runs a persistent Welford would unroll but reads flat, as whole
         # packets (packet_runs()), in a loop over its rdim where no input names
-        # it (HelionScheduling.create_kernel_choices()): each block keeps the
-        # corrected two-pass of the persistent rdim it replaces (welford()).
+        # it (HelionScheduling.create_kernel_choices()): each block takes the
+        # two-pass welford() picks for it.
         # Asked without override_persistent_reduction: the looped kernel
         # create_kernel_choices() builds with it False finds the runs its
         # persistent first build would have unrolled.
@@ -684,6 +706,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # The value each cast that keeps every value exactly was cast from
         # (HelionCSEProxy.to_dtype()).
         self.cast_sources: dict[str, CSEVariable] = {}
+        # The 16-bit float of each load upcast to the compute type, by the
+        # load's name (load()).
+        self.upcast_loads: dict[str, torch.dtype] = {}
         self.accumulator_count = 0
         self.has_fp32_dot = False
         # The 16-bit dtypes of the dots' operands (split_k_reduction).
@@ -697,6 +722,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # rdim_code() and codegen_rdim().
         self.uses_rdim = False
         self.rdim_anchor: tuple[str, list[str]] | None = None
+        # The buffers each node of a persistent reduction loads along its rdim
+        # (an index that moves with r), by node name; see
+        # HelionScheduling.late_reads().
+        self.rdim_reads: dict[str, OrderedSet[str]] = {}
         # Dot accumulators and the casts of them that run after the K loop.
         self.dot_results: OrderedSet[CSEVariable] = OrderedSet()
         # Values stored outside the current reduction loop; see disable_reduction().
@@ -2305,6 +2334,12 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         buffer = V.graph.get_buffer(name)
         index = self.tile_index(index)
         axes = self.index_axes(index)
+        if (
+            self.persistent_reduction
+            and "r0_" in axes
+            and (node := self.current_node) is not None
+        ):
+            self.rdim_reads.setdefault(node.get_name(), OrderedSet()).add(name)
         mask, mask_axes = self.load_mask(
             axes,
             bool(self.indirect_vars(index))
@@ -2340,6 +2375,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if not feeds_only_dots(V.interpreter.current_node):
             dtype = upcast_compute_type(dtype)
         cast_suffix = "" if dtype == buffer.get_dtype() else f".to({dtype})"
+        # A float16 or bfloat16 load upcast to float32 (exact_binade_sums()).
+        upcast_from = buffer.get_dtype() if cast_suffix else None
         subscript = ", ".join(coordinates)
         if mask is None:
             line = f"{arg.ref}[{subscript}]{cast_suffix}"
@@ -2361,7 +2398,10 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             if mask is not None or self.indirect_vars(index)
             else self.loads
         )
-        return self.cse.generate(buffer, line, dtype=dtype, shape=shape)
+        result = self.cse.generate(buffer, line, dtype=dtype, shape=shape)
+        if upcast_from is not None:
+            self.upcast_loads[result.name] = upcast_from
+        return result
 
     def is_number(self, value: object) -> bool:
         """Whether `value` is a CSE variable that holds a Python number."""
@@ -3538,36 +3578,37 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # B200 in the CuTe backend, and an rdim whose sum overflows (4096
             # values of 1e37) gets the mean inf and the variance inf, as from
             # those, where eager's Welford keeps them finite.
-            # A persistent rdim that Triton's rule would loop over, which the
-            # rereads_rdim() rule of HelionChoices reads as one block, keeps
-            # the loop's numerics: the scaled sum, so that 4096 values of 1e37
-            # get a finite mean (inf, and the normalized outputs nan,
-            # otherwise), and the corrected two-pass (below): an rdim of 3072
-            # values of 0.7 summed to a mean a float32 spacing off, whose
-            # deviations made the variance 7.6e-14 rather than 0 and a
-            # LayerNorm's outputs of 0 come out as +-2.5e-5, where eager's and
-            # the loop's Welford give 0. A persistent rdim of Triton's rule
-            # (asked as the kernel asks it, with its tiling scores) keeps its
-            # two-pass, as Triton's persistent reductions compute it, and so
-            # does a mix-order reduction's, which Inductor makes persistent
-            # itself (override_persistent_reduction). A flat_runs kernel,
-            # which reads flat the runs of a persistent rdim (packet_runs()),
-            # takes the corrected two-pass in every block: as those runs did
-            # where Triton's rule loops, and where it does not as well, since
-            # its flat block sum adds their values in another order than the
-            # runs' elementwise sums did: a float64 BatchNorm normalize over
-            # [4, 32, 14, 14] of 1000 + 0.01 * randn() came out at 21076 ulp
-            # in the plain two-pass, against stock Inductor's 20046 (the
-            # runs: 17933).
+            # A persistent rdim takes Inductor's own two-pass wherever stock
+            # Inductor compiles its kernel persistent as well
+            # (stock_persistent_variant(): inner rdims of up to 16384), as
+            # Triton's persistent reductions compute it, also where the kernel
+            # reads the rdim's runs flat (flat_runs), and so does a mix-order
+            # reduction's, which Inductor makes persistent itself
+            # (override_persistent_reduction). Its numerics are that stock
+            # kernel's, the bar of these lowerings (no worse than stock
+            # Inductor): an rdim of 3072 values of 0.7 may sum to a mean a
+            # float32 spacing off, as stock's persistent kernel's does, and a
+            # LayerNorm then normalizes it to +-1.9e-5 rather than 0. Past that
+            # bound stock only loops, with Welford's
+            # updates, and a persistent rdim there (the rereads_rdim() rule of
+            # HelionChoices) keeps the loop's numerics: the scaled sum, so that
+            # 4096 values of 1e37 get a finite mean, and the corrected
+            # two-pass (below), which gives a constant rdim the variance 0, as
+            # stock's loop does. A loop over flat runs (packet_runs()) keeps
+            # it in every block too, unless its input is a float16 or
+            # bfloat16 load whose values of one binade sum exactly
+            # (exact_binade_sums()): each block then takes the plain
+            # two-pass, as stock's persistent kernel takes the rdim. Its
+            # constant channels still get the variance 0, and float32 inputs
+            # keep the correction, which their blocks of a large mean and a
+            # small spread need to stay within stock's errors.
             corrected = not self.mix_order_reduction and (
-                self.flat_runs
-                or (
-                    self.persistent_reduction
-                    and not InductorChoices.should_use_persistent_reduction(
-                        self.features.with_tiling_scores(self.tiling_scores),
-                        self.cooperative_reduction,
-                    )
+                (
+                    self.flat_runs
+                    and not self.persistent_reduction
+                    and not self.exact_binade_sums(value)
                 )
+                or (self.persistent_reduction and not self.stock_persistent())
             )
             if self.persistent_reduction:
                 # The rdim is one block of R values: the number 300.0,
@@ -3712,14 +3753,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # mean times its share rounds. The deviations are of the halves,
             # m / 2 - first / 2, within float32 where m - first can overflow
             # (-3e38 from a first pass of 3e38), and their weighted sum s is
-            # added twice, first + s + s. Where the first pass is not finite (a
-            # rdim with an inf) it is the mean. Equal means, as of a constant
-            # rdim's chunks, give that mean itself (their max equals their min),
-            # as Triton's welford_combine gives them (delta 0), where the
-            # weighted sum would round. (An anchor at the largest mean would
-            # make every deviation as large as the spread of the means, and
-            # their rounding with it: one value of 1e5 among 1025 of randn()
-            # moved the mean by 7e-3.)
+            # added doubled, first + (s + s): s + s is exact, so the mean rounds
+            # once, where first + s + s rounded twice at the mean's magnitude
+            # and lost a correction under one spacing of it (the normalize of a
+            # BatchNorm over 1000 + 0.01 * randn() came out at 1.7x eager's
+            # error). Where s + s overflows (means near 3e38 of both signs),
+            # first + s + s, which can stay finite, is the mean. Where the first
+            # pass is not finite (a rdim with an inf) it is the mean. Equal
+            # means, as of a constant rdim's chunks, give that mean itself
+            # (their max equals their min), as Triton's welford_combine gives
+            # them (delta 0), where the weighted sum would round. (An anchor at
+            # the largest mean would make every deviation as large as the spread
+            # of the means, and their rounding with it: one value of 1e5 among
+            # 1025 of randn() moved the mean by 7e-3.)
             valid = ops.gt(part_weight, zero)
             neg_inf = ops.constant(float("-inf"), dtype)
             pos_inf = ops.constant(float("inf"), dtype)
@@ -3734,10 +3780,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             half = ops.constant(0.5, dtype)
             shift = ops.sub(ops.mul(value, half), ops.mul(first, half))
             shifts = block_sum(ops.where(valid, ops.mul(shift, fraction), zero))
+            twice = ops.add(shifts, shifts)
             corrected = ops.where(
                 ops.logical_or(ops.isinf(first), ops.isnan(first)),
                 first,
-                ops.add(ops.add(first, shifts), shifts),
+                ops.where(
+                    ops.isinf(twice),
+                    ops.add(ops.add(first, shifts), shifts),
+                    ops.add(first, twice),
+                ),
             )
             combined = ops.where(ops.eq(top, bottom), top, corrected)
             empty_mean = zero if accumulators is None else accumulators[0]
@@ -3814,3 +3865,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         self.compute.writeline(f"{mean_carry} = {mean_lost}")
         self.compute.writeline(f"{m2_carry} = {m2_lost}")
         return acc_mean, acc_m2, acc_weight
+
+    def stock_persistent(self) -> bool:
+        """Whether stock Inductor compiles this kernel persistent as well
+        (stock_persistent_variant()), asked with its tiling scores."""
+        return stock_persistent_variant(
+            self.features.with_tiling_scores(self.tiling_scores),
+            self.cooperative_reduction,
+        )
+
+    def exact_binade_sums(self, value: CSEVariable) -> bool:
+        """Whether values of `value` that share an exponent, a constant rdim
+        among them, sum exactly over the rdim in float32 in any order: `value`
+        is a float16 or bfloat16 load upcast to float32 (load()), and its
+        significand bits and ceil(log2(rdim)) fit float32's 24. A BatchNorm
+        over a bf16 [4, 448, 28, 28] reads channels of 3136 values, 8 + 12
+        bits. Values spread over more binades can round (welford())."""
+        dtype = self.upcast_loads.get(value.name)
+        rdim = static_int(self.numels["r0_"])
+        if dtype is None or rdim is None:
+            return False
+        bits = significand_bits(dtype) + (rdim - 1).bit_length()
+        return bits <= significand_bits(torch.float32)

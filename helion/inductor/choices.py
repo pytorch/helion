@@ -1438,7 +1438,9 @@ class HelionChoices(InductorChoices):
         config.triton.persistent_reductions off still asks for loops. The kernel
         keeps an rdim it cannot write as one block in a loop, whatever this says
         (names_rdim()), and so does an rdim past UNROLLED_RDIM_MAX that no
-        input's full rdim names (HelionScheduling.create_kernel_choices())."""
+        input's full rdim names (HelionScheduling.create_kernel_choices()),
+        unless Helion can roll its factory dim
+        (HelionScheduling.rolls_factory_rdim())."""
         if dot_keeps_k_loop(features):
             return False
         devices = {
