@@ -75,6 +75,7 @@ from ..cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import paged_attention_release_lead_renders
 from ..flash_knobs import FLASH_COVERAGE_CHILD_PARENTS
+from ..flash_knobs import FLASH_SMALL_BIASED_KEY
 from ..packet_store_policy import store_policy_reaches_a_packet
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
@@ -2200,10 +2201,18 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         """Whether ``goal`` is a conditional child whose parent value the
         overrides pin away (``FLASH_COVERAGE_CHILD_PARENTS``): unreachable by
         the design's construction, so uncovered telemetry rather than a
-        defect (like a family the overrides make unreachable)."""
+        defect (like a family the overrides make unreachable). A pin of
+        ``cute_flash_small_biased`` selects a body only on a small biased
+        plan's surface: elsewhere the resolver ignores it, and it excuses
+        nothing."""
+        overrides = self.generation._override_values
         return any(
-            key in self.generation._override_values
-            and self.generation._override_values[key] != value
+            key in overrides
+            and overrides[key] != value
+            and (
+                key != FLASH_SMALL_BIASED_KEY
+                or self.generation.config_spec._cute_flash_small_biased_candidate
+            )
             for key, value in FLASH_COVERAGE_CHILD_PARENTS.get(goal, ())
         )
 
