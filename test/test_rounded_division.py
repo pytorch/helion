@@ -19,6 +19,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -28,7 +29,7 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing.cute_codegen import cpu_bind
-from helion._testing.cute_codegen import cuda_fake
+from helion._testing.cute_codegen import device_inputs
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -174,13 +175,7 @@ def _render(
             # context (``cpu_render_target`` re-homes them for CuTe).
             args = (x, x, y)
             stack.enter_context(cpu_render_target(fake_device_sm_count=148))
-            stack.enter_context(
-                patch(
-                    "helion._compiler.triton.backend.TritonBackend"
-                    ".normalize_input_fake_tensor",
-                    new=cuda_fake,
-                )
-            )
+            stack.enter_context(device_inputs(TritonBackend))
         else:
             stack.enter_context(cpu_render_target())
         bound = cpu_bind(helion.kernel(fn, static_shapes=True, **settings), args)

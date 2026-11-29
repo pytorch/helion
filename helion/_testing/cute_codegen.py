@@ -23,6 +23,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
 
+from .._compiler.backend import Backend
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
@@ -52,6 +53,7 @@ if TYPE_CHECKING:
     from unittest.mock import MagicMock
 
     from torch._dynamo.source import Source
+    from torch._subclasses.meta_utils import MetaTensorDesc
 
     from .._compiler.cute.full_tile_bounds import FullTilePlan
     from ..runtime.kernel import BoundKernel
@@ -451,25 +453,79 @@ def cpu_target(*, forbid_native: bool = True) -> Generator[None, None, None]:
         yield
 
 
-def cuda_fake(backend: object, tensor: torch.Tensor) -> torch.Tensor:
-    """Stand-in for a backend's ``normalize_input_fake_tensor`` on a CPU process.
+@contextmanager
+def device_inputs(backend: type[Backend]) -> Generator[None, None, None]:
+    """Trace the CPU inputs of ``backend``'s kernels as tensors of ``cuda:0``.
 
-    Re-homes a CPU fake tensor on ``cuda:0`` so code generation sees device
-    inputs without a CUDA context: CuTe's device-type gates (the tcgen05
-    planners, the recurrence planners and the TMA routes) then see a CUDA
-    target, and so do the Inductor lowerings that differ by device
-    (addcdiv's ``div_rn``), which a Triton test patches it in for.
+    Code generation then sees device inputs without a CUDA context: CuTe's
+    device-type gates (the tcgen05 planners, the recurrence planners and the
+    TMA routes) see a CUDA target, and so do the Inductor lowerings that
+    differ by device (addcdiv's ``div_rn``), which a Triton test uses this for.
+
+    Each input is the tensor that a bind on the device makes for it. The
+    compiler knows its inputs by their fake tensors, so a copy of one is
+    another input to it: a tensor passed as two arguments became two inputs,
+    and a dynamic-shape kernel that reads an input's layout rendered with
+    other parameters than the device gives it. For a dynamic-shape kernel
+    torch's converter makes the fake tensor, one per argument tensor and with
+    the views it has; told that the argument is on the device, it makes that
+    tensor for the device, with the device's dispatch keys and not only its
+    name. A static-shape kernel gets a new tensor for every argument, on a
+    device too, and here that tensor is made again on ``cuda:0``.
     """
-    assert isinstance(tensor, FakeTensor)
-    with torch._C._DisableTorchDispatch():
-        meta = torch.empty_strided(
-            tensor.shape,
-            tensor.stride(),
-            dtype=tensor.dtype,
-            device=torch.device("meta"),
-            requires_grad=tensor.requires_grad,
-        )
-    return FakeTensor(tensor.fake_mode, meta, torch.device("cuda:0"))
+    device = torch.device("cuda:0")
+    to_fake_tensor = CompileEnvironment._to_fake_tensor
+
+    def input_on_device(
+        env: CompileEnvironment, tensor: torch.Tensor, source: Source
+    ) -> torch.Tensor:
+        if not isinstance(env.backend, backend):
+            return to_fake_tensor(env, tensor, source)
+        converter = env.fake_mode.fake_tensor_converter
+        describer = converter.meta_converter.describer
+        describe_tensor = describer.describe_tensor
+
+        def described_on_device(
+            tensor: torch.Tensor, **options: bool
+        ) -> MetaTensorDesc[torch.Tensor]:
+            description = describe_tensor(tensor, **options)
+            if description.device.type == "cpu":
+                description = dataclasses.replace(description, device=device)
+            return description
+
+        # Both changes are to this environment's converter, for this input.
+        # The description says where the tensor is. One thing the converter
+        # asks the argument itself: a 0-D integer or float64 argument on the
+        # CPU gets a symbol for its value in the shape environment, which
+        # the tensor then answers ``item()`` with, and an argument on the
+        # device gets neither. A converter that exports gives none.
+        with (
+            patch.object(describer, "describe_tensor", described_on_device),
+            patch.object(converter, "export", True),
+        ):
+            return to_fake_tensor(env, tensor, source)
+
+    def made_on_device(_backend: Backend, tensor: torch.Tensor) -> torch.Tensor:
+        """``normalize_input_fake_tensor``: the converter's tensor as it is,
+        the tensor of a static-shape kernel's argument made for the device."""
+        assert isinstance(tensor, FakeTensor)
+        if tensor.device == device:
+            return tensor
+        with torch._C._DisableTorchDispatch():
+            meta = torch.empty_strided(
+                tensor.shape,
+                tensor.stride(),
+                dtype=tensor.dtype,
+                device=torch.device("meta"),
+                requires_grad=tensor.requires_grad,
+            )
+        return FakeTensor(tensor.fake_mode, meta, device)
+
+    with (
+        patch.object(CompileEnvironment, "_to_fake_tensor", input_on_device),
+        patch.object(backend, "normalize_input_fake_tensor", made_on_device),
+    ):
+        yield
 
 
 def full_tile_launch_plan(
@@ -505,7 +561,6 @@ def full_tile_launch_plan(
 def cuda_metadata_trace() -> Generator[None, None, None]:
     """Real static converter, with only the traced device replaced by CUDA."""
     old_init = CompileEnvironment.__init__
-    old_convert = CompileEnvironment._to_fake_tensor
     old_threads = torch.get_num_threads()
     initial_cuda_state = torch.cuda.is_initialized()
     torch.set_num_threads(1)
@@ -529,14 +584,6 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             wide_empty_grid=wide_empty_grid,
         )
 
-    def convert(
-        env: CompileEnvironment, tensor: torch.Tensor, origin: Source
-    ) -> FakeTensor:
-        result = old_convert(env, tensor, origin)
-        assert isinstance(result, FakeTensor) and result.fake_mode is env.fake_mode
-        result.fake_device = torch.device("cuda:0")
-        return result
-
     try:
         with ExitStack() as stack:
             stack.enter_context(
@@ -554,9 +601,7 @@ def cuda_metadata_trace() -> Generator[None, None, None]:
             stack.enter_context(
                 patch.object(CompileEnvironment, "__init__", initialize)
             )
-            stack.enter_context(
-                patch.object(CompileEnvironment, "_to_fake_tensor", convert)
-            )
+            stack.enter_context(device_inputs(Backend))
             stack.enter_context(mock_cuda_unavailable())
             stack.enter_context(
                 patch(

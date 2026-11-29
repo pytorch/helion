@@ -10,14 +10,15 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch._subclasses.fake_tensor import FakeTensor
 
 import helion
 from helion import exc
 from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler.ast_extension import unparse
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.fx_matcher import _xyz_grid_fits
 from helion._testing import onlyBackends
+from helion._testing.cute_codegen import device_inputs
 import helion.language as hl
 
 pytest.importorskip("cutlass")
@@ -166,18 +167,6 @@ _precise_rank1 = helion.kernel(
 )
 
 
-def _to_cuda_fake_tensor(_backend: object, tensor: torch.Tensor) -> torch.Tensor:
-    assert isinstance(tensor, FakeTensor)
-    with torch._C._DisableTorchDispatch():
-        elem = torch.empty_strided(
-            tensor.size(),
-            tensor.stride(),
-            dtype=tensor.dtype,
-            device="meta",  # @ignore-device-lint
-        )
-    return FakeTensor(tensor.fake_mode, elem, torch.device("cuda"))
-
-
 def _inputs(
     value_width: int = 128,
     slot_dtype: torch.dtype = torch.int32,
@@ -288,12 +277,7 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
                     return_value=torch.device("cuda"),
                 )
             )
-            stack.enter_context(
-                patch(
-                    "helion._compiler.cute.backend.CuteBackend.normalize_input_fake_tensor",
-                    new=_to_cuda_fake_tensor,
-                )
-            )
+            stack.enter_context(device_inputs(CuteBackend))
             stack.enter_context(
                 patch(
                     "helion.runtime.kernel.target_device_capability",
@@ -560,12 +544,7 @@ class TestCuteSingleTokenRank1Recurrence(unittest.TestCase):
                     return_value=torch.device("cuda"),
                 )
             )
-            stack.enter_context(
-                patch(
-                    "helion._compiler.cute.backend.CuteBackend.normalize_input_fake_tensor",
-                    new=_to_cuda_fake_tensor,
-                )
-            )
+            stack.enter_context(device_inputs(CuteBackend))
             stack.enter_context(
                 patch(
                     "helion.runtime.kernel.target_device_capability",

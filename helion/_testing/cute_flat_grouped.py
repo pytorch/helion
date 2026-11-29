@@ -13,12 +13,13 @@ from unittest.mock import patch
 import torch
 
 import helion
+from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.tcgen05_flat_grouped_config import K_KEY
 from helion._compiler.cute.tcgen05_flat_grouped_config import WARPS_KEY
 from helion._compiler.cute.tcgen05_flat_grouped_ir import prove_flat_grouped_rna
 from helion._compiler.cute.tcgen05_flat_grouped_plan import flat_grouped_rna_schedule
 from helion._testing import import_example
-from helion._testing.cute_codegen import cuda_fake
+from helion._testing.cute_codegen import device_inputs
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_target as _target
 import helion.language as hl
@@ -162,10 +163,7 @@ def cuda_binding(
         patch(
             "helion.runtime.kernel._find_device", return_value=torch.device("cuda:0")
         ),
-        patch(
-            "helion._compiler.cute.backend.CuteBackend.normalize_input_fake_tensor",
-            new=cuda_fake,
-        ),
+        device_inputs(CuteBackend),
         patch(
             "torch._inductor.runtime.hints.DeviceProperties.create",
             return_value=SimpleNamespace(
