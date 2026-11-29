@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import logging
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -10,6 +11,8 @@ import torch
 from torch import Tensor
 
 import helion
+from helion._compiler.cute.ring_mma_dot import _guards_every_effect
+from helion._compiler.cute.ring_mma_dot import _is_row_bound
 from helion._compiler.cute.ring_mma_dot import ring_mma_smem_budget
 from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
 from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
@@ -85,6 +88,68 @@ def masked_gather_gemv(w: Tensor, idx: Tensor, x: Tensor) -> Tensor:
             acc += hl.dot(gathered, x2[tile_k, :])
         out[tile, :] = acc
     return out.view(N, S)
+
+
+def gemv_of_kept_rows(w: Tensor, x: Tensor) -> Tensor:
+    """``w @ x`` with the odd rows masked off by the row load itself: they
+    read as zeros and their results, zeros, are stored."""
+    M, K = w.size()
+    x2 = x.view(K, 1)
+    out = torch.empty([M, 1], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(M):
+        acc = hl.zeros([tile_m, 1], dtype=torch.float32)
+        kept = (tile_m.index % 2 == 0)[:, None]
+        for tile_k in hl.tile(K):
+            rows = hl.load(w, [tile_m, tile_k], extra_mask=kept)
+            acc = hl.dot(rows, x2[tile_k, :], acc=acc)
+        out[tile_m, :] = acc
+    return out.view(M)
+
+
+def gemv_of_listed_rows(w: Tensor, idx: Tensor, x: Tensor) -> Tensor:
+    """``w[idx] @ x`` for an index list padded with the table's row count:
+    the row load masks the padding off itself, so those rows read as zeros
+    and their results, zeros, are stored."""
+    M, K = w.size()
+    N = idx.size(0)
+    x2 = x.view(K, 1)
+    out = torch.empty([N, 1], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(N):
+        acc = hl.zeros([tile_n, 1], dtype=torch.float32)
+        rows = idx[tile_n]
+        listed = (rows < M)[:, None]
+        for tile_k in hl.tile(K):
+            gathered = hl.load(w, [rows, tile_k], extra_mask=listed)
+            acc = hl.dot(gathered, x2[tile_k, :], acc=acc)
+        out[tile_n, :] = acc
+    return out.view(N)
+
+
+def gemv_of_listed_rows_of_two(
+    w: Tensor, idx: Tensor, flags: Tensor, x: Tensor
+) -> Tensor:
+    """``w[idx] @ x`` over operands that the wrapper doubles, for the listed
+    rows that ``flags`` keeps: the index of another row is not read (an
+    ``extra_mask`` of its gather).  Every size is specialized, so each copy's
+    extents are literals that come from the specialized sizes."""
+    hl.specialize(w.size(0))
+    K = hl.specialize(w.size(1))
+    N = hl.specialize(idx.size(0))
+    hl.specialize(flags.size(0))
+    hl.specialize(x.size(0))
+    table = torch.cat((w, w))
+    listed = torch.cat((idx, idx))
+    kept = torch.cat((flags, flags))
+    x2 = torch.cat((x, x)).view(K, 1)
+    out = torch.empty([2 * N, 1], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(2 * N):
+        acc = hl.zeros([tile_n, 1], dtype=torch.float32)
+        row = hl.load(listed, [tile_n], extra_mask=kept[tile_n] > 0)
+        for tile_k in hl.tile(K):
+            rows = table[row, tile_k].to(x.dtype)
+            acc = hl.dot(rows, x2[tile_k, :], acc=acc)
+        out[tile_n, :] = acc
+    return out.view(2 * N)
 
 
 def _ring_config(
@@ -260,6 +325,157 @@ def test_masked_gather_keeps_its_value_select() -> None:
     )
     assert "= _ring_gather" in code
     assert code.count("else cutlass.Int32(0)") >= 16
+
+
+def test_masked_rows_take_a_zero_rows_value_where_they_are_stored() -> None:
+    """A row that an ``extra_mask`` of its load takes out is stored like any
+    other.  The ring streams row 0's bytes for it, with the copies of every
+    other row (the ring carries no per-row state), and the epilogue, which
+    evaluates the mask again, replaces the dot the row accumulated by a zero
+    row's: +0.0, or NaN for a vector that is not finite.  The dot of row 0
+    less itself is that value where the dot is finite.  One that is not (an
+    infinity or a NaN in row 0 or in the vector, finite bf16 operands that
+    overflow fp32) is settled by zero times the vector's elements."""
+    half, bf16 = torch.float16, torch.bfloat16
+    for dtype, helper in ((half, "_cute_mma_f16("), (bf16, "_cute_mma_bf16(")):
+        code = _cpu_code(
+            gemv_of_kept_rows,
+            (torch.empty(256, 4096, dtype=dtype), torch.empty(4096, dtype=dtype)),
+            _ring_config(),
+        )
+        assert helper in code
+        assert "_cute_ring_cp_async_16_zfill(" not in code
+        for line in (
+            "_ring_val_e0 = _ring_tot0\n",
+            "if not v_3_copy_0_e0:\n",
+            "_ring_val_e0 = _ring_val_e0 - _ring_val_e0\n",
+            "if _ring_val_e0 != _ring_val_e0:\n",
+            "while _ring_kz_e0 < 4096:\n",
+            "_ring_val_e0 = _ring_val_e0 + cutlass.Float32(0.0) * cutlass.Float32((x2.iterator + ",
+            "_ring_kz_e0 = _ring_kz_e0 + 1 if _ring_val_e0 == _ring_val_e0 else cutlass.Int32(4096)\n",
+            "acc_e0 = acc_e0 + _ring_val_e0\n",
+        ):
+            assert line in code
+    # The mask of the row tile itself is not decided there: the store
+    # carries it, so a row past the tile is never stored.
+    ragged = _cpu_code(
+        gemv_of_kept_rows,
+        (torch.empty(250, 4096, dtype=half), torch.empty(4096, dtype=half)),
+        _ring_config(),
+    )
+    assert " if v_3_copy_0_p0 and mask_0_p0 else cutlass.Int32(0)\n" in ragged
+    assert "if not v_3_copy_0_e0:\n" in ragged
+    assert "if mask_0_e0:\n" in ragged
+    # An index list padded past its table, under a mask that says what the
+    # load's bound says: the mask is the kernel's and is decided, the bound
+    # is not (``test_rows_past_their_tile_or_table_keep_their_accumulated_dot``).
+    listed = _cpu_code(
+        gemv_of_listed_rows,
+        (
+            torch.empty(300, 4096, dtype=half),
+            torch.zeros(256, dtype=torch.int32),
+            torch.empty(4096, dtype=half),
+        ),
+        _ring_config(),
+    )
+    assert (
+        " if v_1_copy_0_p0 and cutlass.Int32(rows_copy_0_p0) < 300 else cutlass.Int32(0)\n"
+        in listed
+    )
+    assert "if not v_1_copy_0_e0:\n" in listed
+
+
+def test_rows_past_their_tile_or_table_keep_their_accumulated_dot() -> None:
+    """A row that fails the mask of its own tile is never stored, and a row
+    index that fails the load's bound is outside its table, which is no
+    valid program (eager PyTorch raises).  Such a row streams row 0, which
+    its operand holds, and the epilogue has nothing to decide: these kernels
+    keep the code they had."""
+    half = torch.float16
+    gathered = (
+        torch.empty(8, 2048, 2048, dtype=half),
+        torch.zeros(2, dtype=torch.int32),
+        torch.empty(2048, dtype=half),
+    )
+    ragged_gathered = (
+        torch.empty(8, 2000, 2000, dtype=half),
+        torch.zeros(2, dtype=torch.int32),
+        torch.empty(2000, dtype=half),
+    )
+    for fn, args, select in (
+        (
+            gemv,
+            (torch.empty(250, 4096, dtype=half), torch.empty(4096, dtype=half)),
+            " if mask_0_p0 else cutlass.Int32(0)\n",
+        ),
+        (
+            gather_gemv,
+            gathered,
+            " if cutlass.Int32(v_6_p0) < 16384 else cutlass.Int32(0)\n",
+        ),
+        (
+            gather_gemv,
+            ragged_gathered,
+            " if mask_0_p0 and cutlass.Int32(v_6_p0) < 16000 else cutlass.Int32(0)\n",
+        ),
+        (
+            masked_gather_gemv,
+            gathered,
+            " if cutlass.Int32(v_10_p0) < 16384 else cutlass.Int32(0)\n",
+        ),
+    ):
+        code = _cpu_code(fn, args, _ring_config())
+        assert "_cute_ring_cp_async_16(" in code
+        assert select in code
+        assert "_ring_val_" not in code
+        assert "acc_e0 = acc_e0 + _ring_tot0\n" in code
+    # Rows without a mask stream their own bytes.
+    plain = _cpu_code(
+        gemv,
+        (torch.empty(256, 4096, dtype=half), torch.empty(4096, dtype=half)),
+        _ring_config(),
+    )
+    assert "_ring_rowidx0 = cutlass.Int32(indices_0_p0)\n" in plain
+    assert "_ring_val_" not in plain
+    assert "acc_e0 = acc_e0 + _ring_tot0\n" in plain
+
+
+def test_row_mask_is_what_a_stored_row_can_fail() -> None:
+    """The two kinds of conjunct that the epilogue leaves alone, read from
+    the code: the load's bound on the row index, and a test that every store
+    sits under."""
+
+    def expr(text: str) -> ast.expr:
+        return ast.parse(text, mode="eval").body
+
+    row = expr("v_6")
+    assert _is_row_bound(expr("cutlass.Int32(v_6) < 16384"), row, 16384)
+    # Another bound, another index, another comparison: masks of the kernel.
+    assert not _is_row_bound(expr("cutlass.Int32(v_6) < 100"), row, 16384)
+    assert not _is_row_bound(expr("cutlass.Int32(v_5) < 16384"), row, 16384)
+    assert not _is_row_bound(expr("cutlass.Int32(v_6) <= 16384"), row, 16384)
+    assert not _is_row_bound(expr("cutlass.Int32(v_6 + 1) < 16384"), row, 16384)
+
+    def guarded(text: str) -> bool:
+        return _guards_every_effect(ast.parse(text).body, ast.dump(expr("mask_0")))
+
+    assert guarded("v_4 = cutlass.Float16(acc)\nif mask_0:\n    p.store(v_4)")
+    assert guarded("if mask_0 and keep:\n    p.store(v_4)")
+    assert guarded("if keep:\n    if mask_0:\n        p.store(v_4)")
+    # A store outside the test, under another one, or in its ``else``; a
+    # call the pass cannot see into.
+    assert not guarded("p.store(v_4)")
+    assert not guarded("if keep:\n    p.store(v_4)")
+    assert not guarded("if mask_0:\n    v_5 = v_4\nelse:\n    p.store(v_4)")
+    assert not guarded("if mask_0 or keep:\n    p.store(v_4)")
+    assert not guarded("if mask_0:\n    p.store(v_4)\nq.store(v_4)")
+    assert not guarded("old = _cute_atomic_add_float32(p, v_4)")
+    # Reading is no effect, and statements that hold no such test say
+    # nothing about the row: a value that only flows on is decided.
+    assert guarded("v_5 = cutlass.Float32(q.load())\nif mask_0:\n    p.store(v_5)")
+    assert not guarded("v_4 = cutlass.Float16(acc)")
+    assert not guarded("if keep:\n    v_4 = cutlass.Float16(acc)")
+    assert guarded("if keep:\n    v_5 = v_4\nif mask_0:\n    p.store(v_4)")
 
 
 def test_knob_needs_one_k_packet_per_thread() -> None:
@@ -467,8 +683,12 @@ def _generic_gather_text() -> str:
     )
 
 
-def _run_ring_pass(text: str) -> tuple[bool, bool]:
-    """``(fired, untouched)`` of the ring pass on the kernel of ``text``."""
+def _run_ring_pass(
+    text: str, *, maybe_empty: tuple[str, ...] = (), **tensors_of: Tensor
+) -> tuple[bool, bool]:
+    """``(fired, untouched)`` of the ring pass on the kernel of ``text``, whose
+    tensor arguments are the fixture's unless ``tensors_of`` names another.
+    The binding shows an element of each but those of ``maybe_empty``."""
     from helion._compiler.ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
     from helion._compiler.cute.ring_mma_dot import ring_mma_dot
 
@@ -492,6 +712,7 @@ def _run_ring_pass(text: str) -> tuple[bool, bool]:
         "x2": torch.empty(s, dtype=torch.float16).view(s, 1),
         "idx": torch.empty(2, dtype=torch.int32),
         "out": torch.empty(2 * s, 1, dtype=torch.float16),
+        **tensors_of,
     }
     tensors = {arg.arg: shapes[arg.arg] for arg in kernel.args.args}
     counter = [0]
@@ -510,6 +731,7 @@ def _run_ring_pass(text: str) -> tuple[bool, bool]:
         k_block_var="_BLOCK_SIZE_1",
         tensors=tensors,
         aligned=set(tensors),
+        nonempty=set(tensors) - set(maybe_empty),
         new_var=new_var,
     )
     # Untouched: the returned statements are the kernel's own, and the
@@ -559,6 +781,105 @@ def test_declines_a_k_mask_that_is_not_the_loop_extent() -> None:
         vector_line, vector_line.replace("lane_base_1 < 2048", "lane_base_1 < 1024")
     )
     assert _run_ring_pass(text) == (False, True)
+
+
+def test_declines_a_masked_load_of_a_tensor_that_may_be_empty(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A masked load reads without its branch: a row that fails its predicate
+    # streams row 0 of the row operand, and the row's masked gather reads the
+    # first index.  A valid program can mask every element of a tensor
+    # without elements (an ``extra_mask``), which has neither.
+    text = _generic_gather_text()
+    for name, empty in (
+        ("w_view", torch.empty(0, 2048, dtype=torch.float16)),
+        ("idx", torch.empty(0, dtype=torch.int32)),
+    ):
+        caplog.clear()
+        with caplog.at_level(
+            logging.DEBUG, logger="helion._compiler.cute.ring_mma_dot"
+        ):
+            assert _run_ring_pass(text, **{name: empty}) == (False, True)
+        assert f"a masked load reads the first element of {name}" in caplog.text
+
+
+def test_declines_a_masked_load_the_binding_shows_no_element_of(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The static extents of a tensor are not all that says it holds an
+    # element: code that runs without the binding's dispatch guards meets
+    # extents that came from a size only the binding fixes.  The pass takes
+    # the tensors that hold one in every call the code serves from its
+    # caller, and declines for a row operand and for a gathered index list
+    # that are not among them.
+    text = _generic_gather_text()
+    for name in ("w_view", "idx"):
+        caplog.clear()
+        with caplog.at_level(
+            logging.DEBUG, logger="helion._compiler.cute.ring_mma_dot"
+        ):
+            assert _run_ring_pass(text, maybe_empty=(name,)) == (False, True)
+        assert f"a masked load reads the first element of {name}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("dtype", "config"),
+    [(torch.float16, _ring_config())],
+    ids=["half"],
+)
+def test_ring_reads_no_first_element_without_dispatch_guards(
+    dtype: torch.dtype, config: helion.Config
+) -> None:
+    # The index list is a copy that the wrapper makes; its extent is a
+    # literal that comes from a specialized size.  The binding's own launches
+    # come with that size, so the list holds an element and the ring reads
+    # its first one for a row whose gather is masked off.  The graph that
+    # Inductor renders the kernel into guards no specialized size and serves
+    # a list without elements too: there the ring declines, and the gather
+    # stays a load behind its mask.
+    x_dtype = dtype if dtype.is_floating_point else torch.bfloat16
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                gemv_of_listed_rows_of_two,
+                backend="cute",
+                static_shapes=False,
+                autotune_effort="none",
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            ),
+            (
+                torch.zeros(128, 4096, dtype=dtype),
+                torch.zeros(256, dtype=torch.int32),
+                torch.zeros(256, dtype=torch.int32),
+                torch.zeros(2048, dtype=x_dtype),
+            ),
+        )
+        own = bound.to_code(config)
+        with bound.env.without_dispatch_guards():
+            unguarded = bound.to_code(config)
+    first_index = " else listed.iterator + cutlass.Int32(0) * "
+    assert "_cute_ring_cp_async_16(" in own
+    assert first_index in own
+    assert "_cute_ring_cp_async_16(" not in unguarded
+    assert first_index not in unguarded
+    assert ".load() if " in unguarded and " else cutlass.Int32(0)" in unguarded
+
+
+def test_declines_a_row_operand_that_does_not_hold_the_k_range(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # A row that fails its predicate streams the K range of row 0 in its
+    # place, whatever the row packet's own K mask.  A valid program can mask
+    # every row of a table narrower than the vector (an ``extra_mask``), so
+    # the row operand has to hold the range: here its rows have 16 elements
+    # of the 2048.
+    text = _generic_gather_text()
+    row_line = next(line for line in text.split("\n") if "w_view.iterator" in line)
+    assert "lane_base_1 < 2048" in row_line
+    narrow = torch.empty(8 * 2048, 16, dtype=torch.float16)
+    with caplog.at_level(logging.DEBUG, logger="helion._compiler.cute.ring_mma_dot"):
+        assert _run_ring_pass(text, w_view=narrow) == (False, True)
+    assert "the row operand does not hold the K range" in caplog.text
 
 
 def test_declines_a_store_reading_a_lane_body_value() -> None:
@@ -657,6 +978,97 @@ def test_gemv_ring_ragged_extents_match_torch(m: int, k: int) -> None:
     out = kernel(w, x)
     expected = (w.float() @ x.float()).to(torch.float16)
     torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
+
+
+@pytest.mark.cuda
+@_needs_mma
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("split", ["k", "m"])
+def test_ring_gives_masked_rows_a_zero_rows_value(
+    dtype: torch.dtype, split: str
+) -> None:
+    """Rows under an ``extra_mask`` of the row load, with a row tail and a K
+    tail: the masked rows' results are those of rows of zeros, as the scalar
+    dot stores them (the ring stored the dot of row 0 for them)."""
+    torch.manual_seed(0)
+    w = torch.randn(250, 4000, device=DEVICE, dtype=dtype)
+    x = torch.randn(4000, device=DEVICE, dtype=dtype)
+    kernel = helion.kernel(
+        gemv_of_kept_rows,
+        backend="cute",
+        static_shapes=True,
+        config=_ring_config(rows=32, chunk=128, threads=64, stages=3, split=split),
+    )
+    code = kernel.bind((w, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_ring_cp_async_16(" in code
+    out = kernel(w, x)
+    expected = (w.float() @ x.float()).to(dtype)
+    expected[1::2] = 0
+    assert torch.count_nonzero(out[1::2]) == 0
+    torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
+    # Zero times an infinity is a NaN: the masked rows of a vector that is
+    # not finite, which the dot of row 0 (an infinity or a NaN) announces.
+    x_inf = x.clone()
+    x_inf[1234] = float("inf")
+    out = kernel(w, x_inf)
+    assert torch.isnan(out[1::2]).all()
+    kept = w[0::2].float() @ x_inf.float()
+    torch.testing.assert_close(
+        out[0::2].float(), kept.to(dtype).float(), rtol=1e-2, atol=1e-1, equal_nan=True
+    )
+    # A row 0 that is not finite says nothing about the vector: its dot is
+    # stored, and the masked rows are zeros all the same.
+    for value in (float("nan"), float("inf")):
+        w_bad = w.clone()
+        w_bad[0, 7] = value
+        out = kernel(w_bad, x)
+        assert not torch.isfinite(out[0])
+        assert torch.count_nonzero(out[1::2]) == 0
+    if dtype is torch.bfloat16:
+        # Finite operands whose dot overflows fp32 look the same to the
+        # accumulated value; the zero row's products settle it: zeros.
+        w_big = w.clone()
+        w_big[0] = 1e30
+        out = kernel(w_big, torch.full_like(x, 1e30))
+        assert torch.isinf(out[0])
+        assert torch.count_nonzero(out[1::2]) == 0
+
+
+@pytest.mark.cuda
+@_needs_mma
+def test_ring_stores_zeros_for_the_padding_of_an_index_list() -> None:
+    """An index that an ``extra_mask`` of the row load takes out need not be
+    in the table: the padding of an index list streams row 0 and is stored
+    as zeros, between rows that are stored as they are."""
+    torch.manual_seed(0)
+    w = torch.randn(300, 4000, device=DEVICE, dtype=torch.float16)
+    idx = torch.randint(0, 300, (250,), device=DEVICE, dtype=torch.int32)
+    idx[1::2] = 300
+    x = torch.randn(4000, device=DEVICE, dtype=torch.float16)
+    kernel = helion.kernel(
+        gemv_of_listed_rows,
+        backend="cute",
+        static_shapes=True,
+        config=_ring_config(rows=32, chunk=128, threads=64, stages=3),
+    )
+    code = kernel.bind((w, idx, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_ring_cp_async_16(" in code
+    out = kernel(w, idx, x)
+    assert torch.count_nonzero(out[1::2]) == 0
+    expected = (w[idx[0::2].long()].float() @ x.float()).to(torch.float16)
+    torch.testing.assert_close(
+        out[0::2].float(), expected.float(), rtol=1e-2, atol=1e-1
+    )
+    # A table without rows, where every listed row is padding: there is no
+    # row 0 to stream, so the ring declines, and the table's loads stay
+    # scalar behind their predicate.
+    empty = torch.empty(0, 4000, device=DEVICE, dtype=torch.float16)
+    padding = torch.zeros(250, device=DEVICE, dtype=torch.int32)
+    code = kernel.bind((empty, padding, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_ring_cp_async_16(" not in code
+    out = kernel(empty, padding, x)
+    assert out.shape == (250,)
+    assert torch.count_nonzero(out) == 0
 
 
 @pytest.mark.cuda

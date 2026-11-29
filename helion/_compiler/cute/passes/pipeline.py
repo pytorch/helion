@@ -912,6 +912,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     # ``mma.sync`` fragments (``cute/ring_mma_dot.py``).  The knob-off code is
     # regenerated when no dot takes the rewrite.
     from ..memory_ops import cute_tensor_base_is_aligned
+    from ..memory_ops import cute_tensor_is_empty
     from ..ring_mma_dot import RING_DEFAULT_SPLIT
     from ..ring_mma_dot import RING_DEFAULT_STAGES
     from ..ring_mma_dot import RING_SPLIT_KEY
@@ -955,6 +956,12 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
             for arg in fn.arguments
             if isinstance(arg, TensorArg)
             and cute_tensor_base_is_aligned(env, arg.fake_value, 16)
+        },
+        nonempty={
+            arg.name
+            for arg in fn.arguments
+            if isinstance(arg, TensorArg)
+            and cute_tensor_is_empty(env, arg.fake_value) is False
         },
         new_var=s.ctx.new_var,
         rename_groups=s.ctx.rename_groups,
