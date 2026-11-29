@@ -40,7 +40,8 @@ def _kernel(**attributes: object) -> SimpleNamespace:
     module statements and the standalone emitters (row_resident_codegen,
     row_matrix_transport_codegen, packed_operand_codegen) assign them."""
     return SimpleNamespace(
-        **{f"_helion_cute_{name}": value for name, value in attributes.items()}
+        __name__="cute_kernel",
+        **{f"_helion_cute_{name}": value for name, value in attributes.items()},
     )
 
 
@@ -178,7 +179,7 @@ def test_the_fa4_topology_launches_one_cta_per_sm() -> None:
 def test_cooperative_marker_changes_the_launch_and_its_cache_key() -> None:
     keys = []
     for marked in (False, True):
-        kernel = SimpleNamespace(_helion_cute_source_hash="same source")
+        kernel = _kernel(source_hash="same source")
         if marked:
             kernel._helion_cute_cooperative = True
         wrapper = launcher._create_cute_wrapper(kernel, (), (32, 1, 1))
