@@ -123,6 +123,7 @@ from .lane_fold import folded_lanes
 from .lane_fold import is_lane_loop
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
+from .lane_fold import tl_store
 from .matmul_ops import scalar_contraction
 from .msl_expr import PURE_CALLS
 from .msl_reduction import REDUCTION_NAMESPACE
@@ -589,6 +590,11 @@ class MppPlan:
     #: Whether the plan's fragment runs take the M5's 16x16 atom, decided
     #: at codegen's first fragment group (``fragment_mma.plan_atom``).
     nax: bool | None = None
+    #: The stores that write exactly a group's tile of a tensor, each to the
+    #: view of the tile it writes (:func:`_plan_tile_stores`): its element
+    #: loop writes the values into a cooperative tensor of the tensor's
+    #: dtype, which one ``cooperative_tensor::store`` writes to the view.
+    tile_stores: dict[Node, View] = dataclasses.field(default_factory=dict)
 
     def groups(self) -> list[MppGroup]:
         """Every group that holds a cooperative tensor: each matmul's, and
@@ -1316,6 +1322,8 @@ def _plan_matmuls(
             _finalize(group, plan, known)
             if fragment is not None:
                 fragment.check_group(group, plan, known)
+            else:
+                _plan_tile_stores(group, plan, known)
             if registers is not None:
                 registers.check_group(group, plan, known)
     return plan
@@ -3256,6 +3264,91 @@ def _finalize(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     )
 
 
+#: The 16-bit float dtypes a ``matmul2d`` destination may take when both
+#: inputs have it (MPPTensorOpsMatMul2d.h: ``half x half -> half``, ``bfloat
+#: x bfloat -> bfloat``); any op's destination may take its accumulator's.
+_TILE_STORE_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _plan_tile_stores(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
+    """Record each of ``group``'s stores that writes exactly its tile
+    (:func:`_tile_store_view`) in ``plan.tile_stores``."""
+    for st in group.stores:
+        view = _tile_store_view(group, st, graphs)
+        if view is not None:
+            plan.tile_stores[st] = view
+
+
+def _tile_store_view(group: MppGroup, st: Node, graphs: Graphs) -> View | None:
+    """The view of the tile ``st`` writes, when it writes exactly the
+    group's M x N tile: its two non-scalar subscript entries are the M and
+    N tiles' own indices, in that order, over dims with compile-time
+    strides, N's 1; every other entry is a uniform integer; it has no mask
+    of its own; its tensor's dtype is one the op's destination can take
+    (:data:`_TILE_STORE_DTYPES`); and every thread reaches it.  A store
+    under any other condition keeps its element-wise form, as does one
+    whose loop ends turn out at codegen not to be the tensor's sizes
+    (:func:`tile_store_keyword`)."""
+    host, subscript, value, extra_mask = st.args[:4]
+    if extra_mask is not None or group.batch_block is not None:
+        return None
+    assert isinstance(host, Node) and isinstance(value, Node)
+    tensor = host.meta["val"]
+    val = value.meta["val"]
+    assert isinstance(tensor, torch.Tensor) and isinstance(val, torch.Tensor)
+    # The op's input types: a bfloat operand staged in float is a float one
+    # (``_acc_expr``).
+    lhs, rhs = (
+        torch.float32 if o.float_tile else o.dtype for o in (group.lhs, group.rhs)
+    )
+    if not (
+        tensor.dtype == group.acc_dtype
+        or (tensor.dtype == lhs == rhs and tensor.dtype in _TILE_STORE_DTYPES)
+    ):
+        return None
+    index = _seq(subscript)
+    if len(index) != tensor.ndim or val.ndim != 2:
+        return None
+    positions: list[int] = []
+    outer: list[tuple[int, Node | int]] = []
+    for i, x in enumerate(index):
+        if _scalar_index(x, graphs):
+            assert isinstance(x, (Node, int))
+            outer.append((i, x))
+        else:
+            positions.append(i)
+    if len(positions) != 2:
+        return None
+    dims: list[Dim] = []
+    for j, p in enumerate(positions):
+        try:
+            dim = _view_dim(index[p], val.size(j), graphs)
+        except _NotAView:
+            return None
+        if dim.iota is not None or dim.base is not None or dim.full or dim.factor != 1:
+            return None
+        dims.append(dim)
+    if (dims[0].block_id, dims[1].block_id) != (group.m_block, group.n_block):
+        return None
+    env = CompileEnvironment.current()
+    strides = [env.known_stride(tensor, p) for p in positions]
+    # A destination's handle lists N first, with no transpose flag: N is the
+    # unit-stride dim.
+    if None in strides or strides[1] != 1:
+        return None
+    try:
+        check_uniform(st, graphs, "a cooperative store")
+    except exc.BackendUnsupported:
+        return None
+    return View(
+        tensor,
+        (dims[0], dims[1]),
+        (positions[0], positions[1]),
+        (cast("int", strides[0]), cast("int", strides[1])),
+        tuple(outer),
+    )
+
+
 def _stage_epilogue_vecs(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Stage each input of a kept derived value that no element can
     recompute (:func:`_vec_input`) into a ``_mpp_vec`` tile, right after the
@@ -4007,6 +4100,73 @@ def _anchor(node: Node | None) -> str | None:
     assert node is not None
     code = node.meta["codegen"]
     return code.id if isinstance(code, ast.Name) else None
+
+
+def tile_store_keyword(state: CodegenState, store_ast: ast.AST) -> ast.AST:
+    """``store_ast``, a ``tl.store`` call, with the view of the tile it
+    writes as its ``tile`` keyword when the planner took its store as a tile
+    store (``MppPlan.tile_stores``), the M and N loops end at the tensor's
+    sizes, as the store's tile masks then test, and an MPP handle can index
+    the tile (its strides and span fit int32, and no negative literal outer
+    index counts from the end of a symbolic dim): ``(origin, extent, size,
+    stride)`` per dim (``view_args``, without the tensor, which is the
+    store's pointer's base), its outer dims' ``(index, size, stride)``, the
+    tensor's MSL element type and the M and N blocks.  The walker writes
+    the stored values into a cooperative tensor and stores it to that view
+    (``msl_ast_walker._coop_tile_store``), or, where it can't, emits the
+    store as it stands."""
+    from .backend import MetalBackend
+    from .backend import static_extent
+
+    backend = CompileEnvironment.current().backend
+    assert isinstance(backend, MetalBackend)
+    plan, node = backend.mpp_plan, state.fx_node
+    view = None if plan is None or node is None else plan.tile_stores.get(node)
+    call = tl_store(store_ast)
+    if view is None or call is None:
+        return store_ast
+    cg = state.codegen
+    for dim, i in zip(view.dims, view.positions, strict=True):
+        info = cg.active_device_loops[dim.block_id][-1].block_id_to_info.get(
+            dim.block_id
+        )
+        if info is None or not info.is_end_matching_keyed(view.tensor.size(i)):
+            return store_ast
+    # A negative literal outer index counts from the end of its dim, which a
+    # view names only when the dim's size is static (``view_args``); the
+    # element-wise store reads the size at run time.
+    if any(
+        isinstance(x, int) and x < 0 and static_extent(view.tensor.size(i)) is None
+        for i, x in view.outer
+    ):
+        return store_ast
+    blocks = static_tile(cg, [d.block_id for d in view.dims])
+    # MPP tensor handles hold their strides, and index, in int32
+    # (``view_span``); a block of one row spans less than its stride.
+    if max(view_span(view, blocks), *view.strides) >= 2**31:
+        return store_ast
+    parts, anchors, always_live, outer = view_args(cg, view, -1, None)
+    # Two tiles from their loops' offsets, no base or bound.
+    assert not anchors and all(always_live), (anchors, always_live)
+
+    def exprs(texts: Sequence[str]) -> list[ast.expr]:
+        return [cast("ast.expr", expr_from_string(t)) for t in texts]
+
+    tile = ast.Tuple(
+        [
+            *exprs(parts[1:]),
+            ast.List(
+                [ast.Tuple(exprs(entry[:3]), ast.Load()) for entry in outer],
+                ast.Load(),
+            ),
+            ast.Constant(DTYPE_TO_METAL[view.tensor.dtype]),
+            ast.Constant(blocks[0]),
+            ast.Constant(blocks[1]),
+        ],
+        ast.Load(),
+    )
+    call.keywords.append(ast.keyword("tile", tile))
+    return store_ast
 
 
 def view_args(
@@ -5185,8 +5345,7 @@ def elementize(
                 put = ast.Expr(
                     ast.Call(ast.Name(PUT, ast.Load()), [ast.Name(new, ast.Load())], [])
                 )
-                # The update runs once per iteration of its loop: unrolled.
-                out.append(element_loop(root, put, seen, unroll=True))
+                out.append(element_loop(root, put, seen))
                 alias_stmt = ast.Assign(
                     [ast.Name(t, ast.Store())], ast.Name(carry, ast.Load())
                 )
@@ -5347,9 +5506,7 @@ def elementize(
         ordered = sorted(chosen.values(), key=lambda s: order[id(s)])
         return head + [copy.deepcopy(s) for s in ordered], ordered
 
-    def element_loop(
-        root: str, store_stmt: ast.stmt, seen: list[ast.stmt], unroll: bool = False
-    ) -> ast.stmt:
+    def element_loop(root: str, store_stmt: ast.stmt, seen: list[ast.stmt]) -> ast.stmt:
         binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
         last: ast.AST = store_stmt
         if isinstance(store_stmt, ast.Expr) and call_name(store_stmt.value) == PUT:
@@ -5370,12 +5527,9 @@ def elementize(
             - set(folds.values())
         )
         assert set(partners) <= classes.get(root, frozenset()), (root, partners)
-        keywords = (
-            [ast.keyword("unroll", ast.Constant(True))] if unroll or partners else []
-        )
+        keywords: list[ast.keyword] = []
         if partners:
-            # The partners are read at the loop's slot index, which only an
-            # unrolled loop has.
+            # The partners are read at the loop's slot index.
             keywords.append(
                 ast.keyword(
                     "partners",
