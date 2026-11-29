@@ -605,8 +605,11 @@ def baseline_factories(case: Any) -> dict[str, Callable]:
         def quack_gemv() -> Callable:
             gemm = importlib.import_module("quack.gemm_interface").gemm
 
+            # quack's gemm takes operands of one dtype: weights of another
+            # (the tritonbench operator's int8) are converted first, as the
+            # ATen form of this baseline converts them.
             return lambda w, index, x: gemm(
-                x.reshape(1, -1), w.reshape(-1, x.numel()).T
+                x.reshape(1, -1), w.to(x.dtype).reshape(-1, x.numel()).T
             ).reshape(w.shape[:2])[index]
 
         result["aten.vectorized"] = lambda: vectorized_gather
