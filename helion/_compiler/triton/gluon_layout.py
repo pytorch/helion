@@ -129,6 +129,18 @@ _WRITES = 0
 def _wrote() -> None:
     global _WRITES
     _WRITES += 1
+    _ordered()
+
+
+# Ordering points traced so far: the writes, and the calls and volatile loads that may wait
+# (a callee traced once is a bare call after, its writes uncounted): a load re-issues only
+# before the next (``_reload_into``).
+_ORDERS = 0
+
+
+def _ordered() -> None:
+    global _ORDERS
+    _ORDERS += 1
 
 
 @dataclasses.dataclass
@@ -138,7 +150,8 @@ class _Meta:
     ai: _AI | None = None  # integer and pointer values
     consumed: bool = False  # an auto value already has its one consumer
     writes: int | None = None  # a replayable value reading memory: _WRITES then
-    # a concrete load's (pointer, mask, other, flags): re-issued in a wider layout (``_reload_into``)
+    # a concrete load's (pointer, mask, other, flags, block, _ORDERS then): re-issued in a
+    # wider layout (``_reload_into``)
     reload: tuple | None = None
 
     def consume(self) -> None:
@@ -632,7 +645,7 @@ class HelionGluonSemantic(GluonSemantic):
             return super().convert_layout(x, layout)
         m = self.meta[x.handle.id()]
         if m.recipe is None:  # a load ``layout`` widens (``_reload_into``)
-            ptr, mask, other, flags = m.reload  # pyrefly: ignore [not-iterable]
+            ptr, mask, other, flags = m.reload[:4]  # pyrefly: ignore [not-iterable]
             ptr, mask, other = (self.remat(a, layout) for a in (ptr, mask, other))
             return self._loaded(
                 GluonSemantic.load(self, ptr, mask, other, *flags),
@@ -950,6 +963,8 @@ class HelionGluonSemantic(GluonSemantic):
             ptr = new
             mask, other = (self.remat(x, ptr.type.layout) for x in (mask, other))
         out = super().load(ptr, mask, other, *args)
+        if args[-1]:
+            _ordered()  # a volatile load (a poll) orders what follows
         if _is_block(out) and not _is_auto(out):
             self.anchors.add(out.type.layout)
         return self._loaded(out, *given, args)
@@ -960,16 +975,21 @@ class HelionGluonSemantic(GluonSemantic):
             m = self._m(out)
             if m.recipe is None and m.reload is None:
                 self.popularity[out.type.layout] += 1
-                m.reload, m.writes = (ptr, mask, other, flags), _WRITES
+                block = self.builder.get_insertion_block().id()
+                m.reload = (ptr, mask, other, flags, block, _ORDERS)
         return out
 
     def _reload_into(self, x: Any, layout: Any) -> bool:
         """Whether load ``x`` is re-issued in ``layout`` rather than converted: as Triton's coalesce,
         which gives an access the widest vector of the same-shape accesses around it, ``layout``
         holds at least as many of its contiguous elements per thread (it never narrows a load),
-        and no write intervened since (the reload reads what the load read)."""
+        no write intervened since (the reload reads what the load read), and it is emitted in
+        the load's own block (not under a branch the load was not, nor per iteration of a loop
+        whose later iterations follow a write)."""
         m = self.meta.get(x.handle.id())
-        if m is None or m.reload is None or m.writes != _WRITES:
+        if m is None or m.reload is None or m.reload[5] != _ORDERS:
+            return False
+        if m.reload[4] != self.builder.get_insertion_block().id():
             return False
         lay = x.type.layout
         if not (
@@ -1482,6 +1502,7 @@ def install(enabled: Any) -> None:
             return call_jit(self, fn, args, kwargs, *rest, **kw)
         finally:
             _CALLERS.pop()
+            _ordered()
 
     code_generator.CodeGenerator.call_JitFunction = call_JitFunction
     # A side-effecting inline asm whose tensor operands are all auto (``bar.warp.sync`` on an
