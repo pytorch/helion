@@ -1213,6 +1213,23 @@ class TestMetalIndexArithmetic(unittest.TestCase):
     def _scale_rows(self, x: torch.Tensor, factors: list[int]) -> torch.Tensor:
         return x * torch.tensor(factors, device=DEVICE, dtype=x.dtype)[:, None]
 
+    def test_negative_index_into_dynamic_dim(self) -> None:
+        """A negative literal index into a dynamic dim whose stride is not 1
+        counts back from its size: the offset scales the whole index."""
+
+        @helion.kernel(backend="metal", autotune_effort="none", static_shapes=False)
+        def last_rows(x: torch.Tensor) -> torch.Tensor:
+            (cols,) = x.shape[1:]
+            for tile_c in hl.tile(cols):
+                x[-2, tile_c] = x[-1, tile_c] + 1.0
+            return x
+
+        for shape in ([64, 128], [33, 50]):
+            x = torch.randn(shape, device=DEVICE)
+            expected = x.clone()
+            expected[-2] = expected[-1] + 1.0
+            torch.testing.assert_close(last_rows(x), expected)
+
     def test_floordiv_tile_offset_by_group(self) -> None:
         """A non-power-of-two group: 9 rows in groups of 3."""
         x = torch.randn(3, 40, device=DEVICE)
