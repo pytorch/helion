@@ -45,6 +45,7 @@ from .packet_access import render_packet_load
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -220,7 +221,10 @@ def _needed_definition_names(
 
 
 def _definition_snapshots(
-    statements: list[ast.stmt], *, required_names: set[str] | None = None
+    statements: list[ast.stmt],
+    *,
+    required_names: set[str] | None = None,
+    storage: Collection[str] = (),
 ) -> list[dict[str, ast.expr]] | None:
     """Return the definitions dominating each top-level statement.
 
@@ -228,6 +232,13 @@ def _definition_snapshots(
     Keep every write invalidation, including mutations through aliases, so the
     selected definitions match the corresponding full snapshots. An oversized
     definition in the selected dependency closure still declines the proof.
+
+    ``storage`` names register fragments the caller proved private (bound
+    once, read and written through subscripts alone): their definitions are
+    storage, never frozen, so a write to their slots invalidates what reads
+    them by name and nothing else.  Frozen, the allocation would make the
+    write a mutation through an alias of what the call reads, the ``cute``
+    and ``cutlass`` modules every address reads.
     """
     if required_names is not None:
         required_names = _needed_definition_names(statements, required_names)
@@ -266,6 +277,8 @@ def _definition_snapshots(
             invalidated = newly_invalidated
         for name, value in exact_definitions.items():
             if required_names is not None and name not in required_names:
+                continue
+            if name in storage:
                 continue
             frozen = _freeze_definition(value, definitions)
             if frozen is None:
@@ -489,11 +502,12 @@ def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
 
 
 def _memory_definition_snapshots(
-    statements: list[ast.stmt],
+    statements: list[ast.stmt], *, storage: Collection[str] = ()
 ) -> list[dict[str, ast.expr]] | None:
-    """Freeze only the definitions needed by scalar addresses and their guards."""
+    """Freeze only the definitions needed by scalar addresses and their guards
+    (``storage``: ``_definition_snapshots``'s)."""
     return _definition_snapshots(
-        statements, required_names=_memory_definition_names(statements)
+        statements, required_names=_memory_definition_names(statements), storage=storage
     )
 
 

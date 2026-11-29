@@ -127,6 +127,8 @@ from .indexing import match_cute_shifted_tile_index
 from .indexing import unwrap_cute_broadcast_index
 from .iota_utils import cute_free_arange_lanes
 from .store_only_loads import load_fill_is_dead
+from .store_only_loads import reduction_lane_fill_is_dead
+from .store_only_loads import rolled_reduction_copies
 from .tcgen05.store_epilogue import _codegen_cute_store_tcgen05_tile
 from .tile_ops import cute_masked_block_end
 from .tile_ops import cute_tile_begin_expr
@@ -1085,10 +1087,11 @@ def _cute_register_unroll_vec_hoist(
     vec_width: int,
     mask_expr: str | None = None,
     eviction_suffix: str = "",
-) -> str | None:
+) -> tuple[str, str] | None:
     """Register a packed vec load (an integer carrier, or the V bytes of one
     packed integer) to be hoisted above the constexpr V-loop in the active
-    lane body and return the per-element extract expression.
+    lane body and return the per-element extract expression with the
+    packet's variable.
 
     The hoist runs once per outer-lane iter; the constexpr V-loop's body
     receives the lane's element as a scalar (``_cute_unroll_vec_extract``: a
@@ -1180,8 +1183,96 @@ def _cute_register_unroll_vec_hoist(
             # A bool element loads as Int8; the select's branches must agree
             # with the extract's Uint8.
             scalar_load = f"cutlass.Uint8({scalar_load})"
-        return f"({extract} if {chunk_full_var} else {scalar_load})"
-    return extract
+        return f"({extract} if {chunk_full_var} else {scalar_load})", hoist_var
+    return extract, hoist_var
+
+
+def _cute_reduction_packet_fill_is_dead(
+    state: CodegenState,
+    strategy: object,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    mask_expr: str | None,
+    extra_mask: ast.AST | None,
+) -> bool:
+    """Whether a looped reduction's packet lane needs no ``value if mask
+    else 0`` select: the packet (``_cute_register_unroll_vec_hoist``, with
+    no straddling tail re-read) reads an in-bounds anchor where its guard is
+    off, and no consumer observes such a lane
+    (``store_only_loads.reduction_lane_fill_is_dead``) in any sweep that
+    re-reads the load (``rolled_reduction_copies``): the sweeps then compute
+    the same values from it, which is what lets the register reloads hand a
+    value of one sweep to the next (``fuse_two_pass_loads``).  That proof
+    follows the value, not the subscript, so each term of the mask the load
+    renders must be one it covers: the mask of a block of a dim of the load's
+    value, the ``extra_mask``, or the ``index < size`` term of a gathered
+    coordinate that the masks of its tiles keep inside its dim
+    (``gathered_bounds.proven_gather_positions``, which the mask builder only
+    drops under ``cute_guarded_lanes`` and ``cute_vloop_sink``); and the
+    reduction's bounds mask is among them only where the sweep is one trip
+    (one chunk of one lane)."""
+    from ..reduction_strategy import LoopedReductionStrategy
+
+    env = CompileEnvironment.current()
+    fx_node = state.fx_node
+    if (
+        mask_expr is None
+        or fx_node is None
+        or tensor.dtype is torch.bool
+        or not isinstance(strategy, LoopedReductionStrategy)
+        or (
+            strategy._mask_var is not None
+            and strategy.lane_context.chunk_full_var is not None
+        )
+        or not all(
+            reduction_lane_fill_is_dead(copy, state.codegen.codegen_graphs)
+            for copy in rolled_reduction_copies(fx_node, state.codegen.codegen_graphs)
+        )
+    ):
+        return False
+    covered: set[str] = set()
+    value = fx_node.meta.get("val")
+    assert isinstance(value, torch.Tensor)
+    for size in value.shape:
+        block_id = env.get_block_id(size)
+        if block_id is not None and (
+            mask_var := _cute_active_mask_var(state, block_id)
+        ):
+            covered.add(ast.dump(expr_from_string(mask_var)))
+    if isinstance(extra_mask, ast.Name):
+        covered.add(ast.dump(expr_from_string(extra_mask.id)))
+    ast_subscript = state.ast_args[1]
+    assert isinstance(ast_subscript, (list, tuple))
+    index_dtype = env.backend.dtype_str(env.index_dtype)
+    proven = proven_gather_positions(state, tensor, subscript, through_loop_inputs=True)
+    tensor_dim = 0
+    for position, index in enumerate(subscript):
+        if index is None:
+            continue
+        if position in proven and isinstance(ast_subscript[position], ast.Name):
+            index_var = ast_subscript[position].id
+            dim_size = _cute_tensor_dim_size_expr(state, tensor, tensor_dim)
+            covered.add(
+                ast.dump(expr_from_string(f"{index_dtype}({index_var}) < {dim_size}"))
+            )
+        tensor_dim += 1
+    terms = _cute_and_terms(cast("ast.expr", expr_from_string(mask_expr)))
+    if strategy._mask_var is not None and any(
+        isinstance(term, ast.Name) and term.id == strategy._mask_var for term in terms
+    ):
+        # The reduction's own bounds mask takes another value on each trip
+        # of a sweep of several: NVVM unrolls such a short sweep and folds
+        # the selects of its full trips, and without them it keeps the
+        # sweep rolled (a G02 sum over 5804 lanes ran 20% slower).  The
+        # select goes only where that mask is one value for the thread.
+        numel = env.specialize_expr(env.block_sizes[strategy.block_index].numel)
+        if not (
+            numel.is_Integer
+            and int(numel) <= strategy._loop_block_size
+            and strategy._cute_reduction_lane_extent == 1
+        ):
+            return False
+    return all(ast.dump(term) in covered for term in terms)
 
 
 def _persistent_assignment_definitions(state: CodegenState) -> dict[str, ast.expr]:
@@ -8279,7 +8370,7 @@ def _(state: CodegenState) -> object:
                 strategy,
                 (LoopedReductionStrategy, PersistentReductionStrategy),
             )
-            load_expr = _cute_register_unroll_vec_hoist(
+            hoisted = _cute_register_unroll_vec_hoist(
                 state,
                 strategy,
                 tensor,
@@ -8289,17 +8380,30 @@ def _(state: CodegenState) -> object:
                 mask_expr=site.mask_expr,
                 eviction_suffix=eviction_suffix,
             )
+            load_expr = None if hoisted is None else hoisted[0]
             # A persistent vec wrapper cannot hoist an address component
             # produced by its own root body. ``None`` keeps that site scalar
             # until the late branch-local vectorizer can place it legally.
             if (
-                load_expr is None
+                hoisted is None
                 and isinstance(strategy, PersistentReductionStrategy)
                 and _persistent_vec_is_exact_aligned(
                     state, strategy, site.index_exprs, tensor, vec_width
                 )
             ):
                 branch_vec_candidate = (vec_block_id, vec_width)
+            elif hoisted is not None and _cute_reduction_packet_fill_is_dead(
+                state, strategy, tensor, subscript, site.mask_expr, extra_mask
+            ):
+                # Every consumer masks the lanes the packet's guard turns
+                # off: the packet lane is the load's whole value, and the
+                # packet one whose masked-off lanes hold the anchor's bytes
+                # (whatever the extract's form: a carrier lane, or a byte
+                # shifted out of a packed integer).
+                value_expr = expr_from_string(hoisted[0])
+                state.device_function.cute_state.lanes.unselected_packets.add(
+                    hoisted[1]
+                )
         else:
             assert vec_mode == "tile_unroll"
             # Same hoist protocol as ``LoopedReductionStrategy``'s

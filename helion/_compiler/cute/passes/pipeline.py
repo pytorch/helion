@@ -1554,6 +1554,7 @@ def _hoist_exact_invariant_divisions(s: _DeviceBodyState) -> None:
         tensor_dtypes=ctx.tensor_dtypes_str_skip,
         argument_names=set(ctx.signature_names),
         proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        unselected_packets=frozenset(ctx.fn.cute_state.lanes.unselected_packets),
     )
 
 

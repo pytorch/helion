@@ -18,6 +18,7 @@ cyclic lanes its parallel scan walks.  The kernels render on CPU; the
 from __future__ import annotations
 
 import functools
+import re
 from typing import TYPE_CHECKING
 
 import pytest
@@ -225,7 +226,10 @@ def test_one_packet_per_thread_keeps_its_layout() -> None:
     code = _code(_shifted_softmax, _shifted_args(4, 512), 16)
     assert "for synthetic_lane_1 in cutlass.range_constexpr(16):" in code, code
     assert "reduction_lane_base_1 + cutlass.Int32(synthetic_lane_1)" in code, code
-    assert "synthetic_lane_1 //" not in code, code
+    # No chunk of lanes (``synthetic_lane_1 // V * 32V``) in any address.
+    # The shifted rows' loads, which fill a register cache, read their lanes
+    # off two 8-element packets under a run-time alignment guard.
+    assert not re.search(r"synthetic_lane_1 // \d+ \*", code), code
     assert code.count("ir.VectorType.get([16], cutlass.Uint16.mlir_type)") == 1, code
 
 

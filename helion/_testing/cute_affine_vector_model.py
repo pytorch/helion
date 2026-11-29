@@ -14,11 +14,13 @@ them.
 from __future__ import annotations
 
 import ast
+import operator
 import struct
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
 
+from .._compiler.cute.affine_vector_io import _register_tensor_accesses
 from .._compiler.cute.affine_vector_io import _Vectorizer
 
 if TYPE_CHECKING:
@@ -119,6 +121,7 @@ def rewrite(
     strides: dict[tuple[str, int], int] | None = None,
     builtin_abs: bool = True,
     store_tiers: bool = False,
+    register_tensors: bool = False,
 ) -> tuple[ast.Module, int]:
     tree = ast.parse(source)
     function = tree.body[0]
@@ -134,6 +137,13 @@ def rewrite(
         unshadowed_abs=builtin_abs
         and all(arg.arg != "abs" for arg in function.args.args),
         store_tiers=store_tiers,
+        # vectorize_affine_tile_lanes's facts about the kernel's register
+        # tensors (cute.make_rmem_tensor bound once, parameters counted).
+        register_accesses=_register_tensor_accesses(
+            function.body, (arg.arg for arg in function.args.args)
+        )
+        if register_tensors
+        else frozenset(),
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed
@@ -167,11 +177,17 @@ def execute(
             Boolean=bool,
             range_constexpr=range,
         ),
-        "cute": SimpleNamespace(arch=SimpleNamespace(load=vector_load)),
+        "cute": SimpleNamespace(
+            arch=SimpleNamespace(load=vector_load),
+            make_rmem_tensor=lambda size, dtype: [None] * size,
+        ),
         "ir": SimpleNamespace(
             VectorType=SimpleNamespace(get=lambda shape, dtype: (shape, dtype))
         ),
         "_cute_store_u32_vec": vector_store,
+        # The printer's integer remainder (integer_helpers.python_mod): the
+        # floor remainder, Python's own.
+        "_cute_python_mod": operator.mod,
     }
     Uint32.mlir_type = "i32"
     exec(compile(tree, "<affine-lane-check>", "exec"), namespace)

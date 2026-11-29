@@ -4,7 +4,7 @@ A channel's elements sit at ``c * HW + (r // HW) * (C * HW) + r % HW`` for
 the tile index ``r``: every lane's pointer has the lane under the ``//`` and
 the ``%``.  With ``HW`` a multiple of the vector width, the affine vectorizer
 reads the pointer on the copy whose quotients and remainders divide the lane
-base (``lane_invariant_division.divided_vector_loops``), where the lane has
+base (``lane_invariant_division.uniform_load_predicates``), where the lane has
 coefficient one, and loads and stores the V lanes as one packet; a load of
 the channel's own parameter, one address for every lane, stays scalar.
 Rendered on CPU.
@@ -19,7 +19,8 @@ import pytest
 import torch
 
 import helion
-from helion._compiler.cute.affine_vector_io import _masked_packet
+from helion._compiler.cute.cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
+from helion._compiler.cute.packet_access import render_masked_packet_load
 from helion._compiler.cute.persistent_branch_vec import _DTYPE_INFO
 from helion._compiler.cute.persistent_branch_vec import _pointer_integer_affine_form
 from helion._testing import DEVICE
@@ -211,7 +212,10 @@ def test_a_predicated_packet_loads_its_store_carrier(dtype: str) -> None:
     a predicated sixteen-byte packet as the integers its stores use."""
     carrier, itemsize, _ = _DTYPE_INFO[dtype]
     width = 16 // itemsize
-    load = _masked_packet("ptr", "pred", width, dtype)
+    # The vectorizer's predicated load (``vectorize_affine_tile_lanes``).
+    load = render_masked_packet_load(
+        MASKED_PACKET_LOAD_HELPERS[width * itemsize], "ptr", "pred", width, carrier, ""
+    )
     assert load.startswith("_cute_load_v16b_if(ptr, pred, "), load
     assert f"[{width}], {carrier}.mlir_type" in load, load
 

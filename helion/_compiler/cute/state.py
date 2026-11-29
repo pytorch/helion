@@ -551,6 +551,12 @@ class CuteLaneState:
     # a template over its ``{pointer}`` (``guarded_lanes`` renders it for a
     # packet whose whole predicate the guard of its store implies).
     zero_filled_packets: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The hoisted packets of a looped reduction whose lanes take no select
+    # although their guard turns threads off: no consumer observes those
+    # lanes (``memory_ops._cute_reduction_packet_fill_is_dead``), which hold
+    # the bytes of the in-bounds anchor.  The exact division reads them as
+    # it reads a masked select (``hoist_loop_invariant_recip``).
+    unselected_packets: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.

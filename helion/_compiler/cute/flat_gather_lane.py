@@ -263,18 +263,8 @@ def match_flat_gather_lane(
         # beside a [tile_z, tile_y, tile_r, 1] row varies along the last dim
         # (helion.inductor's flat subscripts add the innermost tile's index
         # unreshaped, HelionKernel.flat_subscript()).
-        lane_shape = (1,) * (ndim - lane_value.ndim) + tuple(lane_value.shape)
-        row_shape = (1,) * (ndim - row_value.ndim) + tuple(row_value.shape)
-        lane_dims = [
-            dim
-            for dim in range(ndim)
-            if not (isinstance(lane_shape[dim], int) and lane_shape[dim] == 1)
-        ]
-        if len(lane_dims) != 1:
-            continue
-        (lane_dim,) = lane_dims
-        row_extent = row_shape[lane_dim]
-        if not (isinstance(row_extent, int) and row_extent == 1):
+        lane_dim = _lane_dim(lane_value, ndim)
+        if lane_dim is None or not _is_one(_aligned_shape(row_value, ndim)[lane_dim]):
             continue
         return FlatGatherLaneSplit(row=row, lane_block_id=block_id, lane_dim=lane_dim)
     return None
@@ -306,6 +296,15 @@ def _aligned_shape(value: torch.Tensor, ndim: int) -> tuple[int | torch.SymInt, 
     """``value``'s shape padded on the left to ``ndim`` dims, as an add
     broadcasts it."""
     return (1,) * (ndim - value.ndim) + tuple(value.shape)
+
+
+def _lane_dim(value: torch.Tensor, ndim: int) -> int | None:
+    """The one dim of ``value``'s shape aligned to ``ndim`` dims
+    (``_aligned_shape``) whose extent is not 1, or None."""
+    dims = [
+        dim for dim, size in enumerate(_aligned_shape(value, ndim)) if not _is_one(size)
+    ]
+    return dims[0] if len(dims) == 1 else None
 
 
 def _broadcast_shape(
@@ -687,11 +686,9 @@ def _lane_positions(
         lane_value = node_tensor(term)
         if lane_value is None or not _is_lane_term(term, env):
             continue
-        lane_shape = _aligned_shape(lane_value, ndim)
-        lane_dims = [dim for dim in range(ndim) if not _is_one(lane_shape[dim])]
-        if len(lane_dims) != 1:
+        lane_dim = _lane_dim(lane_value, ndim)
+        if lane_dim is None:
             continue
-        (lane_dim,) = lane_dims
         others = [
             value
             for index, (other, _) in enumerate(terms)
