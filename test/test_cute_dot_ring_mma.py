@@ -18,7 +18,9 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-pytestmark = skipUnlessBackends(["cute"])
+# Source checks bind on CPU and run in the CPU lane; the tests that launch
+# kernels are marked ``cuda``.
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
 def gemv(w: Tensor, x: Tensor) -> Tensor:
@@ -518,6 +520,7 @@ _needs_mma = pytest.mark.skipif(
 )
 
 
+@pytest.mark.cuda
 @_needs_mma
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
@@ -543,6 +546,7 @@ def test_gemv_ring_matches_torch(
     torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
 
 
+@pytest.mark.cuda
 @_needs_mma
 @pytest.mark.parametrize(
     ("m", "k"),
@@ -570,6 +574,7 @@ def test_gemv_ring_ragged_extents_match_torch(m: int, k: int) -> None:
     torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
 
 
+@pytest.mark.cuda
 @_needs_mma
 def test_masked_gather_gemv_ring_matches_torch() -> None:
     torch.manual_seed(0)
@@ -594,6 +599,7 @@ def test_masked_gather_gemv_ring_matches_torch() -> None:
     torch.testing.assert_close(out.view(-1), expected, rtol=1e-2, atol=1e-1)
 
 
+@pytest.mark.cuda
 @_needs_mma
 def test_gather_gemv_ring_matches_torch() -> None:
     torch.manual_seed(0)
