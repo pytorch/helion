@@ -389,20 +389,23 @@ def scores_with_reversed_bias(
 @helion.kernel(static_shapes=True, backend="gluon")
 def column_softmax_stats(
     k: torch.Tensor, q: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per 128 rows of k, each column of k @ q.T's max and its exp2 sum, the
     softmax statistics of attention with keys as the MMA's rows: reductions over
-    the rows of a tensor-memory tile, a row per thread."""
+    the rows of a tensor-memory tile, a row per thread (and the integer part's
+    max)."""
     m = k.size(0)
     n = q.size(0)
     peak = torch.empty([m // 128, n], dtype=torch.float32, device=k.device)
     total = torch.empty([m // 128, n], dtype=torch.float32, device=k.device)
+    whole = torch.empty([m // 128, n], dtype=torch.int32, device=k.device)
     for tile_m in hl.tile(m, block_size=128):
         scores = hl.dot(k[tile_m, :], q[:, :].T, out_dtype=torch.float32)
         best = torch.amax(scores, dim=0)
         peak[tile_m.id, :] = best
         total[tile_m.id, :] = torch.sum(torch.exp2(scores - best[None, :]), dim=0)
-    return peak, total
+        whole[tile_m.id, :] = torch.amax(scores.to(torch.int32), dim=0)
+    return peak, total, whole
 
 
 def _asm(
@@ -754,18 +757,29 @@ class TestGluon(TestCase):
         torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
 
     def test_reduction_over_tensor_memory_rows(self) -> None:
-        # The sum over the 128 rows of a [128, 16] tile (a row per thread) takes
-        # the rows into registers first: one butterfly shuffle for the row lane
-        # left, not five for each of the 16 columns.
-        k = torch.randn(256, 64, device=DEVICE, dtype=torch.bfloat16)
-        q = torch.randn(16, 64, device=DEVICE, dtype=torch.bfloat16)
-        asm, (peak, total) = _asm(column_softmax_stats, (k, q), num_stages=1)
+        # The f32 sum over the 128 rows of a [128, 16] tile (a row per thread),
+        # and the max where no f32 redux.sync takes it (sm_103), take the rows
+        # into registers first: one butterfly shuffle for the row lane left, not
+        # five for each of the 16 columns (80).
+        k, q = (
+            torch.randint(-3, 4, shape, device=DEVICE).to(torch.bfloat16)
+            for shape in ((256, 64), (16, 64))
+        )  # integer scores: exact in fp32
+        asm, (peak, total, whole) = _asm(column_softmax_stats, (k, q), num_stages=1)
         scores = (k.float() @ q.float().T).view(2, 128, 16)
         best = scores.amax(1)
         torch.testing.assert_close(peak, best, rtol=1e-3, atol=1e-3)
         expected = torch.exp2(scores - best[:, None, :]).sum(1)
         torch.testing.assert_close(total, expected, rtol=1e-3, atol=1e-3)
-        self.assertLess(asm["ptx"].count("shfl.sync.bfly"), 2 * 16)
+        # (The conversions stay in the warp: shared memory, no shuffles.)
+        self.assertLess(asm["ptx"].count("shfl.sync"), 5 * 16)
+        # The int32 max reduces a whole warp with one redux.sync a column: kept.
+        torch.testing.assert_close(whole, scores.int().amax(1))
+        self.assertIn("redux.sync.max.s32", asm["ptx"])
+        # gluon_layout's model of Triton's warpReduce: no f32 redux.sync on
+        # sm_103, so a Triton that starts emitting one fails here.
+        if torch.cuda.get_device_capability() == (10, 3):
+            self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
 
     def test_pipelined_pointer_loads(self) -> None:
         # Pointer loads feeding a dot stream num_stages - 1 steps ahead (cp.async):
