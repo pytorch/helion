@@ -2705,6 +2705,23 @@ class TestIndexing(RefEagerTestBase, TestCase):
             expected[:, -2] = expected[:, -1] + 1.0
             torch.testing.assert_close(kernel(x), expected)
 
+    def test_negative_indexing_dynamic_leading_dim(self):
+        """A negative index into a dynamic dim whose stride is not 1 counts
+        back from its size: the offset scales the whole index."""
+
+        @helion.kernel(autotune_effort="none", static_shapes=False)
+        def kernel(x: torch.Tensor) -> torch.Tensor:
+            (cols,) = x.shape[1:]
+            for tile_c in hl.tile(cols):
+                x[-2, tile_c] = x[-1, tile_c] + 1.0
+            return x
+
+        for shape in ([64, 128], [33, 50]):
+            x = torch.randn(shape, device=DEVICE)
+            expected = x.clone()
+            expected[-2] = expected[-1] + 1.0
+            torch.testing.assert_close(kernel(x), expected)
+
     def test_negative_indexing_multidim(self):
         """Test negative indexing on multiple dimensions: x[-1, -1]"""
 
