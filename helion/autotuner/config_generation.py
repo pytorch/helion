@@ -336,6 +336,27 @@ class ConfigGeneration:
         self.config_spec.normalize(config.config)
         return config
 
+    def layer_overrides(self, config: Config) -> Config:
+        """``config``, which a search built outside its flat fields, under
+        this generation's overrides.
+
+        Every config this generation decodes carries the overrides
+        (``unflatten``). A config that reaches a search another way, such as
+        one an LLM proposes, gets them here by the same rule: the overridden
+        values are layered over a copy of it and the result is normalized
+        strictly, so ``InvalidConfig`` rejects a config on which the
+        overrides are not legal. Without overrides ``config`` itself is
+        returned."""
+        if not self._override_values:
+            return config
+        layered = self._apply_overrides(
+            Config.from_dict(_copy_config_structure(config.config))
+        )
+        # As in ``_unflatten``: overrides may reintroduce pointer stores that
+        # break subtiled outputs.
+        self.config_spec.fix_epilogue_subtile_store_indexing(layered.config)
+        return layered
+
     @staticmethod
     def _largest_power_of_two_at_most(value: int) -> int:
         return 1 << (max(value, 1).bit_length() - 1)

@@ -471,7 +471,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_config_overrides
 
-   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options.
+   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options. A search builds every candidate it generates with them, including the configs an LLM proposes in an LLM-guided or LLM-seeded search.
    Provide JSON via ``HELION_AUTOTUNE_CONFIG_OVERRIDES='{"num_warps": 4}'`` for global overrides.
 
 .. autoattribute:: Settings.autotune_effort
