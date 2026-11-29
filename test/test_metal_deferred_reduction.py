@@ -139,6 +139,45 @@ def test_gemv_sums_threads_once_after_k_loop():
     assert inside == 0 and after > 0
 
 
+#: The GEMV with one element of K's tile per thread, whose contraction sums
+#: inside its add.
+ONE_PER_THREAD_CONFIG = helion.Config(
+    block_sizes=[1, 8, 32], metal_matmul="scalar", num_threads=[1, 8, 32]
+)
+
+
+@pytest.mark.parametrize("decay", [False, True])
+def test_inline_sum_moves_after_k_loop(decay: bool):
+    """A sum inside its add gets its own statement and leaves the loop like
+    any other, unless the loop reads the accumulator (``decay``)."""
+    msl = render_msl(gemv, _args(decay), ONE_PER_THREAD_CONFIG)
+    inside, after = _sums_in_k_loop(msl)
+    assert (inside > 0, after > 0) == (decay, not decay)
+
+
+@pytest.mark.parametrize("cast_sum", [False, True])
+def test_inline_sum_takes_a_free_name(cast_sum: bool):
+    """The statement a sum inside its add gets, bare or under a float cast,
+    is named after the add's target, past the names the kernel uses, and
+    leaves the loop."""
+    gsum = "helion_red.group_sum(site, scratch, static_cast(float, part), tid)"
+    operand = f"static_cast(float, {gsum})" if cast_sum else gsum
+    source = textwrap.dedent(
+        f"""\
+        acc_sum = scale
+        for offset_1 in range(0, 1024, 32):
+            acc_copy = acc
+            acc = static_cast(float, static_cast(float, acc_copy) + {operand})
+        """
+    )
+    stmts = defer_group_sums(ast.parse(source).body, ())
+    text = "\n".join(ast.unparse(s) for s in stmts)
+    loop = next(s for s in stmts if isinstance(s, ast.For))
+    assert not any("group_sum" in ast.unparse(s) for s in loop.body), text
+    assert "acc_sum_ = helion_red.group_sum(" in text, text
+    assert "acc_sum = scale" in text, text
+
+
 def test_accumulator_read_in_loop_keeps_its_sum():
     """``acc * 0.5`` reads the accumulator every iteration, so each tile's
     sum must land in it before the next."""
