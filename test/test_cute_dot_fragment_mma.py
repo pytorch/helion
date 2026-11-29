@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -9,6 +10,7 @@ import torch
 from torch import Tensor
 
 import helion
+from helion._compiler.cute.pdl_release import SPREAD_PAD_NAME
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -77,7 +79,10 @@ def _fragment_config(**extra: Any) -> helion.Config:
 
 
 def _cpu_code(
-    fn: Callable[..., object], args: tuple[object, ...], config: helion.Config
+    fn: Callable[..., object],
+    args: tuple[object, ...],
+    config: helion.Config,
+    **settings: Any,
 ) -> str:
     with (
         mock_cuda_unavailable(),
@@ -88,6 +93,7 @@ def _cpu_code(
             backend="cute",
             static_shapes=True,
             ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            **settings,
         )
         bound = cpu_bind(kernel, args)
         return bound.to_code(config)
@@ -115,7 +121,8 @@ def test_gemv_dot_runs_on_mma_fragments(dtype: torch.dtype, helper: str) -> None
     # per lane and step: 2 steps, 2 shared stores each) and read back as two
     # 16-byte shared loads per packet.
     assert "ir.VectorType.get([8], cutlass.Uint32.mlir_type)" in code
-    assert "cute.arch.alloc_smem(cutlass.Uint32, 512)" in code
+    # The stage is aligned to the 16 bytes of its shared loads and stores.
+    assert "cute.arch.alloc_smem(cutlass.Uint32, 512, alignment=16)" in code
     assert code.count("_cute_sts_v4_b32(") == 4
     assert code.count("_cute_lds_v4_b32(") == 2
     assert code.count("cute.arch.sync_warp()") == 2
@@ -145,6 +152,46 @@ def test_gathered_row_operand_takes_the_fragments() -> None:
     assert "_cute_grouped_reduce_warp(" not in code
     # The row-bounds mask moves from the elements to the packet words.
     assert code.count("else _fmma_zero") == 8
+
+
+def test_stage_is_aligned_beside_the_pdl_spread_pad() -> None:
+    # ``cute_pdl_spread`` pads the kernel's shared memory by an odd byte
+    # count, and the compiler lays the stage out behind the pad: aligned to
+    # its words only, the stage's 16-byte packets faulted there.
+    code = _cpu_code(
+        gemv,
+        (
+            torch.empty(256, 4096, dtype=torch.float16),
+            torch.empty(4096, dtype=torch.float16),
+        ),
+        _fragment_config(cute_pdl=True, cute_pdl_spread=True),
+    )
+    pad = re.search(
+        rf"{SPREAD_PAD_NAME} = cute\.arch\.alloc_smem\(cutlass\.Uint8, (\d+), ", code
+    )
+    assert pad is not None
+    assert int(pad.group(1)) % 16
+    assert "cute.arch.alloc_smem(cutlass.Uint32, 512, alignment=16)" in code
+
+
+def test_stage_starts_at_the_chunk_under_64_bit_indices() -> None:
+    """The stage is addressed from the chunk's offset: the lane base of lane
+    0 and K thread 0, whatever type the index arithmetic casts the thread
+    index to.  With 64-bit indices (a tensor of 2**31 elements or more) the
+    offset kept the K thread, so every thread read the stage from a base of
+    its own and the dot took the wrong vector elements."""
+    args = (
+        torch.empty(256, 4096, dtype=torch.float16),
+        torch.empty(4096, dtype=torch.float16),
+    )
+    code = _cpu_code(gemv, args, _fragment_config(), index_dtype=torch.int64)
+    assert "_cute_mma_f16(" in code
+    (offset,) = [
+        line.strip() for line in code.splitlines() if "_fmma_xs_off = " in line
+    ]
+    assert offset == (
+        "_fmma_xs_off = tile_offset_1 + (cutlass.Int32(0) * 4 + cutlass.Int64(0)) * 16"
+    )
 
 
 def test_short_chunk_keeps_the_vector_in_registers() -> None:
@@ -311,6 +358,47 @@ def test_gemv_fragments_match_torch(
     assert "_cute_mma_" in code
     out = kernel(w, x)
     expected = (w.float() @ x.float()).to(dtype)
+    torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
+
+
+@pytest.mark.cuda
+@_needs_32_byte_packets
+def test_staged_fragments_match_torch_beside_the_pdl_spread_pad() -> None:
+    # The stage shares the kernel's shared memory with the spread pad
+    # (``test_stage_is_aligned_beside_the_pdl_spread_pad``).
+    torch.manual_seed(0)
+    w = torch.randn(256, 4096, device=DEVICE, dtype=torch.float16)
+    x = torch.randn(4096, device=DEVICE, dtype=torch.float16)
+    config = _fragment_config(cute_pdl=True, cute_pdl_spread=True)
+    kernel = helion.kernel(gemv, backend="cute", static_shapes=True, config=config)
+    code = kernel.bind((w, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_mma_" in code
+    assert "alloc_smem(cutlass.Uint32, 512, alignment=16)" in code
+    out = kernel(w, x)
+    expected = (w.float() @ x.float()).to(torch.float16)
+    torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
+
+
+@pytest.mark.cuda
+@_needs_32_byte_packets
+def test_staged_fragments_match_torch_with_64_bit_indices() -> None:
+    # ``test_stage_starts_at_the_chunk_under_64_bit_indices``: a row tail
+    # and a K tail under the index type of a tensor of 2**31 elements.
+    torch.manual_seed(0)
+    w = torch.randn(250, 4000, device=DEVICE, dtype=torch.float16)
+    x = torch.randn(4000, device=DEVICE, dtype=torch.float16)
+    kernel = helion.kernel(
+        gemv,
+        backend="cute",
+        static_shapes=True,
+        config=_fragment_config(),
+        index_dtype=torch.int64,
+    )
+    code = kernel.bind((w, x)).to_triton_code(kernel.configs[0])
+    assert "_cute_mma_" in code
+    assert "_fmma_xs_off" in code
+    out = kernel(w, x)
+    expected = (w.float() @ x.float()).to(torch.float16)
     torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
 
 

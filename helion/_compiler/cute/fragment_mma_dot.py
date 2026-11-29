@@ -437,7 +437,7 @@ def _element_bound(
     vec_var: str,
     width: int,
 ) -> tuple[str, int] | None:
-    """``NAME = IDX < K`` with ``IDX = LANE_BASE + cutlass.Int32(VEC)`` (the
+    """``NAME = IDX < K`` with ``IDX = LANE_BASE + <index type>(VEC)`` (the
     element loop's K bound) -> ``(LANE_BASE, K)`` when ``K`` is a whole number
     of packets, so the bound holds for all or none of a packet's elements and
     ``LANE_BASE < K`` decides it at packet level; None for any other shape."""
@@ -457,7 +457,8 @@ def _element_bound(
         isinstance(index, ast.BinOp)
         and isinstance(index.op, ast.Add)
         and isinstance(index.left, ast.Name)
-        and ast.unparse(index.right) == f"cutlass.Int32({vec_var})"
+        and ast.unparse(index.right)
+        in (f"cutlass.Int32({vec_var})", f"cutlass.Int64({vec_var})")
     ):
         return None
     extent = bound.comparators[0].value
@@ -697,6 +698,17 @@ class _NameSubstitution(ast.NodeTransformer):
         return node
 
 
+class _KThreadZero(ast.NodeTransformer):
+    """``cute.arch.thread_idx()[1]`` -> ``0`` under whatever cast the index
+    type gives it (``cutlass.Int32`` or, for 64-bit indices, ``cutlass.Int64``)."""
+
+    def visit_Subscript(self, node: ast.Subscript) -> ast.AST:
+        self.generic_visit(node)
+        if ast.unparse(node) == "cute.arch.thread_idx()[1]":
+            return ast.Constant(0)
+        return node
+
+
 def _lane_base_name(match: _Match) -> str | None:
     """The name of the K lane base the vector packet's address reads: the
     lane body statement ``NAME = <chunk offset> + (lane * 4 + k_thread) * V``."""
@@ -754,11 +766,15 @@ def _rewrite(
         smem = new_var("_fmma_xs")
         smem_addr = new_var("_fmma_xs_addr")
         # The allocation is a kernel top-level statement (prepended once the
-        # walk is done).
+        # walk is done).  The stage is read and written 16 bytes at a time,
+        # so it is aligned to 16 bytes: aligned to its words only, it lands
+        # at any multiple of four among the kernel's other shared
+        # allocations (behind the PDL spread pad's odd byte count, for one).
         prologue.extend(
             [
                 statement_from_string(
-                    f"{smem} = cute.arch.alloc_smem(cutlass.Uint32, {chunk_bytes // 4})"
+                    f"{smem} = cute.arch.alloc_smem(cutlass.Uint32, "
+                    f"{chunk_bytes // 4}, alignment=16)"
                 ),
                 statement_from_string(f"{smem_addr} = cutlass.Int32({smem}.toint())"),
             ]
@@ -787,14 +803,13 @@ def _rewrite(
             and stmt.targets[0].id == lane_base
         )
         base_text = ast.unparse(
-            _NameSubstitution(lane_var, "0").visit(
-                statement_from_string(ast.unparse(base_stmt))
+            _KThreadZero().visit(
+                _NameSubstitution(lane_var, "0").visit(
+                    statement_from_string(ast.unparse(base_stmt))
+                )
             )
         )
         base_text = base_text.split("=", 1)[1].strip()
-        base_text = base_text.replace(
-            "cutlass.Int32(cute.arch.thread_idx()[1])", "cutlass.Int32(0)"
-        )
         fill.append(statement_from_string(f"{chunk_offset} = {base_text}"))
         for i in range(steps):
             element = (
