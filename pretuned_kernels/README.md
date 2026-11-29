@@ -46,6 +46,8 @@ pretuned_kernels/
 ├── nvfp4_gemv_cute/                  # B200 Helion CuTe NVFP4 decode GEMV
 ├── mxfp8_gemm/                       # B200 Triton packed MXFP8 dense GEMM
 ├── mxfp8_gemm_cute/                  # B200 Helion CuTe packed MXFP8 dense GEMM
+├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
+├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -92,6 +94,8 @@ there rather than replacing the discovery file.
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
+| `layer_norm_bwd_cute` | The ten FP32 inputs of TritonBench's layer_norm-bwd that the benchmark runs, `M=4096, N` from 1024 to 15872 (B200 CuTe only) | backward of `F.layer_norm` through autograd |
+| `rms_norm_bwd_cute` | The five FP32 inputs of TritonBench's rms_norm-bwd that the benchmark runs, `M=2048, N` from 1024 to 32768 (B200 CuTe only) | backward of `F.rms_norm` through autograd |
 | `cross_entropy` | TritonBench/Liger token-vocab sweep + realistic LLM vocabulary shapes | `F.cross_entropy` |
 | `rope` | TritonBench RoPE `(H, T)` defaults with exact shape buckets and `H8192_T2048` fallback | eager RoPE reference |
 | `scaled_mm` | vLLM Qwen3 FP8 `(K, N)` weight shapes at small token counts `M in {16, 64}` | `torch._scaled_mm` |
@@ -141,6 +145,24 @@ PyTorch baseline (a speedup-comparison baseline only -- correctness is checked
 against the eager reference). The grouped-GEMM entries instead use the named
 CUDA references in the table. The headline speedup is Helion vs the *fastest*
 available baseline, and the per-kernel dropdown reports every baseline.
+
+`layer_norm_bwd_cute` and `rms_norm_bwd_cute` do not define a kernel. Each
+compiles the backward kernel of its example (`examples/layer_norm.py`,
+`examples/rms_norm.py`), which TritonBench runs, for the CuTe backend, so the
+repository has one definition of it (`_example_kernel.py` builds such an
+entry). Their heuristic files hold the config that a cold search selected for
+each of the benchmark's inputs (contiguous FP32 tensors); any other input
+searches as the example's kernel does, and so does a call whose tensors the
+backend declines the table's config for. Their benchmark times what TritonBench
+times, a backward call through autograd without CUDA graphs that clears the
+leaves' gradients first, where the host's time in the call counts. (One
+difference: for layer norm the benchmark's timer drops the gradient of `x`
+before its clock starts, and the entry's call drops it with the others.)
+The calls at the small inputs are host-bound and read up to twice their time
+for seconds at a stretch, so every call reports the median of seven readings
+(`run_sweep(rounds=...)`). At the two smallest RMS norm inputs the backward of
+`F.rms_norm`, which runs no Python, is faster than a call of the Helion
+kernel through a Python autograd function.
 
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both

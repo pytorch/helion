@@ -57,6 +57,9 @@ KERNELS = [
     "projection_rotary",
     "interleaved_swiglu",
     "cross_entropy",
+    # B200 CuTe: the norm backward kernels of examples/, at TritonBench's inputs.
+    "layer_norm_bwd_cute",
+    "rms_norm_bwd_cute",
     # Ported from vLLM (vllm/kernels/helion/ops); torch-native baselines.
     "silu_mul_fp8",
     "dynamic_per_token_scaled_fp8_quant",

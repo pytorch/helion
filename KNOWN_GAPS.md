@@ -49,6 +49,47 @@ these labelled lines.
   for existing models beyond the compiler/export path being integrated.
 - Pinned by: none.
 
+## aot-heuristic-discovery-reads-the-first-gpu
+
+- Area: heuristic discovery for AOT kernels (`helion.aot_kernel`, every
+  backend) on a machine whose GPUs differ in kind. The entries that
+  `pretuned_kernels/_example_kernel.py` builds look their file up for the
+  device of the kernel's tensors and are not affected.
+- What is wrong: Put `k`, an `aot_kernel` of one `hl.tile` loop, in `k.py`
+  beside `_helion_aot_k_cuda_sm90.py`, whose `autotune_k` returns
+  `block_sizes=[16]`, and `_helion_aot_k_cuda_sm100.py`, whose returns
+  `[32]` (`key_k` returns 0 in both), on a machine with an SM90 H100 at
+  ordinal 0 and an SM100 B200 at ordinal 1:
+
+  ```python
+  x = torch.ones(64, device="cuda:1")
+  bound = k.bind((x,))
+  config = bound.settings.autotuner_fn(bound, (x,)).autotune()
+  print(config.config["block_sizes"])
+  ```
+
+  This prints `[16]`, the H100's config, for a kernel on the B200. With
+  the two devices exchanged it prints `[32]`, the B200's config, for a
+  kernel on the H100. `find_heuristic_file`, the lookup behind the
+  kernel's binding key and its config, takes no device and reads
+  `get_hardware_info()`, the first GPU; the tuned-config cache names its
+  hardware in the same way. One device's kind was simulated through its
+  device properties (name and capability) on a machine of B200s: these
+  are reproduced selections, not measured kernel failures on mixed
+  hardware.
+- Since: reproduced on main at `a3a16f6c4`.
+- Why deferred: An AOT kernel loads one key function per process, before
+  a kernel is bound and without a device (`HeuristicKeyFunction`), and
+  the config lookup (`AOTAutotuneCache`) has to read the file that the
+  key came from: changing only the config lookup would pair one file's
+  key with another file's configs. A fix selects the model from the
+  device of a call's arguments in the key function, which runs before
+  binding for every AOT kernel, and gives the discovery cache a hardware
+  identity: without a structural policy its key names the kernel and the
+  data directory, not the hardware. End-to-end validation needs GPUs of two
+  kinds in one machine.
+- Pinned by: none.
+
 ## indirect-memory-effects-in-inline-assembly
 
 - Area: compiler memory dependencies for `hl.inline_asm_elementwise`.
