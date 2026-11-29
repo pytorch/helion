@@ -3906,6 +3906,7 @@ class _BlockLayout:
     axis: int | None
     lane: str | None = None
     lanes: int = 1
+    #: The threads on ``axis`` that hold the block.
     threads: int = 1
     strided: bool = False
 
@@ -3939,10 +3940,12 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
     if planned is not None:
         from .free_arange import lane_name
 
-        axis, _threads, lanes = planned
+        axis, threads, lanes = planned
         if lanes == 1:
-            return _BlockLayout(f"tid[{axis}]", axis)
-        return _BlockLayout(f"tid[{axis}]", axis, lane_name(block), lanes=lanes)
+            return _BlockLayout(f"tid[{axis}]", axis, threads=threads)
+        return _BlockLayout(
+            f"tid[{axis}]", axis, lane_name(block), lanes=lanes, threads=threads
+        )
     if env.block_sizes[block].reduction:
         strategy = cg.device_function.tile_strategy.block_id_to_strategy[(block,)]
         # The planner's block checks reject a padded twin (its fake size is
@@ -3989,11 +3992,13 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
             "shares one with another block"
         )
     lane, extent = lanes[0] if lanes else (None, 1)
+    axis = state.block_thread_axes.get(block)
     return _BlockLayout(
         f"({cg.index_var(block)} - {cg.offset_var(block)})",
-        state.block_thread_axes.get(block),
+        axis,
         lane,
         lanes=extent,
+        threads=1 if axis is None else state.thread_axis_sizes.get(axis, 1),
     )
 
 
@@ -4365,16 +4370,25 @@ def _in_tile(
     cg: GenerateAST, blocks: Sequence[int]
 ) -> tuple[list[_BlockLayout], list[str]]:
     """Each block's layout, and the checks that this thread's index within
-    the tile lies inside it on the blocks where it may not: on every block
-    when a wider sibling can launch surplus threads (``force_tile_mask()``),
-    else only on ``:`` slices.  Under a uniform launch a tile loop's threads
-    times lanes are exactly its block, so its index is always inside."""
-    force = CompileEnvironment.current().backend.force_tile_mask()
+    the tile lies inside it on the blocks where it may not: on ``:`` slices,
+    and on a tile loop's block unless its threads times lanes are exactly
+    the block on a launch that runs no surplus threads on its axis
+    (``MetalBackend.tile_index_inside``): a wider sibling's would index past
+    the tile."""
+    from .backend import MetalBackend
+
+    backend = CompileEnvironment.current().backend
+    assert isinstance(backend, MetalBackend)
     layouts = [_block_layout(cg, b) for b in blocks]
     checks = [
         f"({layout.local}) < {n}"
-        for layout, n in zip(layouts, static_tile(cg, blocks), strict=True)
-        if force or layout.strided
+        for block, layout, n in zip(
+            blocks, layouts, static_tile(cg, blocks), strict=True
+        )
+        if layout.strided
+        or not backend.tile_index_inside(
+            block, layout.axis, layout.threads, layout.lanes, n
+        )
     ]
     return layouts, checks
 

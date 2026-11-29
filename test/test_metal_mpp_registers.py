@@ -350,8 +350,8 @@ class TestRegisterCodegen(TestCase):
                 self.assertIn(
                     "_mst_tile_float[_mst0_r * _mst0_ld + _mst0_k + 0] = ", loop
                 )
-                self.assertIn("auto mask_1 = true;", loop)
-                self.assertIn("auto mask_2 = true;", loop)
+                # Every tile is whole: no staged element's mask tests anything.
+                self.assertNotRegex(loop, r"auto mask_\d+ = (?!true;)")
                 self.assertRegex(
                     loop, r"_mr_b0\[0\] = _mst_tile_float\[\(_mst0_n0 \+ 0 \+ _mrl\d+\)"
                 )
@@ -825,7 +825,8 @@ class TestRegisterSplit(TestCase):
                 f"acc[{e}] += _frag_split[(_s * 8 + {e}) * 32 + _mpp_lane];", tail
             )
         self.assertIn("for (uint _s = 0; _s < 7; _s++) {", tail)
-        self.assertIn("if (_frag_sg == 0 && ((mask_0 & mask_1))) {", tail)
+        # SIMD group 0 stores the sums; whole tiles need no mask.
+        self.assertRegex(tail, r"if \(_frag_sg == 0\) \{\n\s*out\[")
         # x read as a device view at 8 rows: each SIMD group's tile offset.
         args = affine_args(6, 128, 8, 64, 4096)
         msl = render_msl(affine_mm, args, register_config([16, 16, 128], num_warps=16))
