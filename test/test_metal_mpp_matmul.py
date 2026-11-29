@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import functools
+from itertools import starmap
 import math
 import os
 from pathlib import Path
@@ -204,6 +205,30 @@ def dynamic_mm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         for tk in hl.tile(k):
             acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
         out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def dynamic_int4(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """int4_gemm (examples/int4_gemm.py) with K dynamic and A's strides
+    fixed: A's widened slice over a K of run-time size."""
+    m, k = a.size()
+    n = hl.specialize(b.size(1))
+    hl.specialize(a.stride())
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=a.device)
+    bk = hl.register_block_size(k // 2)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k // 2, block_size=bk):
+            s = tk.begin * 2
+            a_tile = a[tm, s : s + bk * 2]
+            b_tile = b[tk, tn]
+            lo = (b_tile & 0xF).to(torch.int32)
+            lo = torch.where(lo >= 8, lo - 16, lo)
+            hi = (b_tile >> 4).to(torch.int32)
+            w = torch.stack([lo.to(a.dtype), hi.to(a.dtype)], dim=1)
+            acc = hl.dot(a_tile, w.reshape(tk.block_size * 2, tn.block_size), acc=acc)
+        out[tm, tn] = acc.to(torch.bfloat16)
     return out
 
 
@@ -4771,6 +4796,20 @@ def _pack_int4(w: torch.Tensor) -> torch.Tensor:
     return ((pairs[:, 0] & 0xF) | (pairs[:, 1] << 4)).to(torch.int8)
 
 
+def _int4_case(
+    m: int, k: int, n: int, column_major: bool = False
+) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
+    """int4_gemm's arguments, A a slice of a NaN buffer (or column-major),
+    and its result in double."""
+    w = torch.randint(-8, 8, (k, n))
+    a = torch.randn(m, k).to(torch.bfloat16)
+    lhs = (
+        a.to(DEVICE).t().contiguous().t() if column_major else _nan_padded(a.to(DEVICE))
+    )
+    expected = (a.double() @ w.double()).to(torch.bfloat16).double()
+    return (lhs, _pack_int4(w).to(DEVICE)), expected
+
+
 def _rows_ref(a: torch.Tensor, b: torch.Tensor, src: list[int]) -> torch.Tensor:
     """``a'' @ b`` where row ``r`` of ``a'`` is ``a[src[r]]``, or zeros for a
     ``src[r]`` past ``a``."""
@@ -4819,8 +4858,6 @@ class TestMppStaging(_MppCase):
         staged as parts.  A is a slice of a NaN buffer, so a read past M or
         K shows; M = 1 rounds the descriptor up; K // 2 = 37 leaves a K tail;
         a column-major A uses the transpose flag."""
-        bf16 = torch.bfloat16
-
         cases = [
             ((m, k, n), None, False)
             for m, k, n in (
@@ -4841,19 +4878,52 @@ class TestMppStaging(_MppCase):
             )
         ]
         for (m, k, n), config, column_major in cases:
-            w = torch.randint(-8, 8, (k, n))
-            a = torch.randn(m, k).to(bf16)
-            if column_major:
-                lhs = a.to(DEVICE).t().contiguous().t()
-            else:
-                lhs = _nan_padded(a.to(DEVICE))
+            inputs, expected = _int4_case(m, k, n, column_major)
             with self.subTest(m=m, k=k, n=n, config=config, column_major=column_major):
-                out, code, msl = _run(
-                    int4_gemm, (lhs, _pack_int4(w).to(DEVICE)), config
-                )
-                _close(out, (a.double() @ w.double()).to(bf16).double())
+                out, code, msl = _run(int4_gemm, inputs, config)
+                _close(out, expected)
                 self._assert_staged(msl, "bfloat")
                 _assert_one_writer(self, code, msl)
+
+    def test_int4_gemm_dynamic_shapes(self) -> None:
+        """int4_gemm with dynamic shapes: A's widened slice covers K only
+        when K is 2 x (K // 2), which one binding keys on, serving K = 128
+        and 256 (and tails of 33 rows and 40 columns).  With A's strides
+        fixed (``dynamic_int4``), A is staged: a view's widened extent is a
+        literal (``view_args``)."""
+        example = helion.kernel(
+            matmul_bf16_int4.fn, backend="metal", static_shapes=False
+        )
+        for kernel, shapes in (
+            (example, ((16, 128, 64), (33, 256, 40))),
+            (dynamic_int4, ((16, 128, 64), (33, 256, 64))),
+        ):
+            cases = list(starmap(_int4_case, shapes))
+            if kernel is dynamic_int4:
+                # One row stride for both K, which dynamic_int4 fixes.
+                for i, ((lhs, rhs), expected) in enumerate(cases):
+                    buf = torch.full(
+                        (lhs.size(0), 512), float("nan"), dtype=lhs.dtype, device=DEVICE
+                    )
+                    buf[:, : lhs.size(1)] = lhs
+                    cases[i] = ((buf[:, : lhs.size(1)], rhs), expected)
+            bound = kernel.bind(cases[0][0])
+            self.assertIs(kernel.bind(cases[1][0]), bound)
+            for config in (
+                bound.config_spec.default_config(),
+                helion.Config(block_sizes=[32, 16, 16], metal_matmul="mpp"),
+            ):
+                compiled = bound.compile_config(config)
+                for inputs, expected in cases:
+                    with self.subTest(
+                        kernel=kernel.name, config=config, k=inputs[0].size(1)
+                    ):
+                        _close(compiled(*inputs), expected)
+            if kernel is dynamic_int4:
+                code = bound.to_code(
+                    helion.Config(block_sizes=[32, 16, 16], metal_matmul="mpp")
+                )
+                self.assertIn("spaces=[1, 1]", code)
 
     def test_factored_k(self) -> None:
         """A K held as parts beyond int4_gemm: a stacked lhs, c = 3, two
