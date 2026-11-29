@@ -220,6 +220,68 @@ def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
     return 16 // size if size in (2, 4) else None
 
 
+# The registers of an SM's file and the most one thread addresses, and those
+# a thread of a resident row uses beside its features' values (indices,
+# pointers, the row's scalars), as the rendered kernels show them.
+_REGISTER_FILE = 65536
+_THREAD_REGISTERS = 255
+_THREAD_REGISTER_OVERHEAD = 20
+
+
+def _feature_values(device_ir: DeviceIR, features: int) -> int | None:
+    """An estimate of the values a thread keeps in registers for each of its
+    features while the row's values stay in registers
+    (``cute_reduction_reloads`` other than ``"gmem"``): one for every tensor
+    of ``features`` the kernel loads, whose values the row's second pass
+    reads, and one for every such tensor it stores but the rows' own output,
+    an accumulator.  ``None`` when its loads and stores are unknown.
+
+    layer_norm_bwd holds five (two accumulators, the weight and two values
+    of the row), rms_norm_bwd three, of an estimated four.  The estimate
+    places seeds only (``_spills``): the lowering takes any config.
+    """
+    accesses = host_tensor_accesses(device_ir)
+    if accesses is None:
+        return None
+
+    def wide(name: str) -> bool:
+        tensor = accesses.tensors[name]
+        return (
+            tensor.ndim >= 1
+            and isinstance(tensor.shape[-1], int)
+            and tensor.shape[-1] == features
+        )
+
+    loaded = sum(wide(name) for name in accesses.loaded)
+    stored = sum(wide(name) for name in {name for _, name, _ in accesses.stores})
+    return loaded + max(0, stored - 1) if loaded else None
+
+
+def _spills(features: int, threads: int, values: int) -> bool:
+    """Whether ``values`` registers for each feature of a thread exceed what
+    one of ``threads`` threads has: its share of the SM's register file, at
+    most the 255 a thread addresses.  The rest goes to the thread's local
+    memory, and the row's passes run several times slower (rms_norm_bwd,
+    32768 fp32 features over 256 threads in coarse tiles of 32 rows: 2267 us
+    against 365 us reloading them)."""
+    return (features // threads) * values + _THREAD_REGISTER_OVERHEAD > min(
+        _THREAD_REGISTERS, _REGISTER_FILE // threads
+    )
+
+
+def _widest_threads(features: int, vector: int) -> int | None:
+    """The most whole warps that tile ``features`` in ``vector``-wide
+    vectors, ``None`` when no count does."""
+    return max(
+        (
+            threads
+            for threads in range(32, min(features, MAX_THREADS_PER_BLOCK) + 1, 32)
+            if features % (threads * vector) == 0
+        ),
+        default=None,
+    )
+
+
 def _occupancy_coarse(rows: int, coarse: int) -> int | None:
     """The power-of-two coarse tile that gives about one CTA per SM, when the
     lattice's ``coarse`` would leave SMs idle.
@@ -611,13 +673,48 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 packet = (coarse, threads, 4, rows, schedule)
                 if packet not in scheduled:
                     scheduled.append(packet)
-        for coarse, threads, vector, rows, schedule in scheduled:
+        # The same layouts with the row's second pass reading the row again
+        # instead of holding its values in registers
+        # (``cute_reduction_reloads`` "gmem"), where an estimate says that
+        # the registers cannot hold them, after the existing seeds.  A staged
+        # row keeps its layout: its second pass reads the stage (12800 fp32
+        # features of layer_norm_bwd over 256 threads: 105.7 us against
+        # 152.2 us).  An unstaged row reads global memory twice, which is
+        # faster the more warps load at once (32768 fp32 features of
+        # rms_norm_bwd in coarse tiles of 16 rows: 292 us over 256 threads,
+        # 190 us over 1024): the most whole warps that tile the row in
+        # 16-byte vectors.
+        reloaded: list[tuple[int, int, int, int, str]] = []
+        values = _feature_values(device_ir, plan.features) if with_vector_rows else None
+        if values is not None:
+            staged_rows = _staged_rows(env, device_ir, plan.features)
+            packet = _packet_vector(device_ir, plan.features) or 4
+            for coarse, threads, vector, rows, schedule in scheduled:
+                if not _spills(plan.features, threads, values):
+                    continue
+                if schedule == "pipelined":
+                    # Two slots of ``rows``: no twin of a stage that the
+                    # shared memory cannot hold.
+                    if staged_rows is not None and 2 * rows > staged_rows:
+                        continue
+                    twin = (coarse, threads, vector, rows, schedule)
+                else:
+                    widest = _widest_threads(plan.features, packet)
+                    if widest is None:
+                        continue
+                    twin = (coarse, widest, packet, rows, schedule)
+                if twin not in reloaded:
+                    reloaded.append(twin)
+        for index, (coarse, threads, vector, rows, schedule) in enumerate(
+            [*scheduled, *reloaded]
+        ):
             block_sizes = {plan.coarse_block: coarse, plan.row_block: 1}
             if any(
                 not item.min_size <= block_sizes[item.block_id] <= item.max_size
                 for item in spec.block_sizes
             ):
                 continue
+            reload = index >= len(scheduled)
             seeds.append(
                 Config(
                     block_sizes=cast(
@@ -633,7 +730,10 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     ],
                     cute_lane_layouts=["strided" for item in spec.cute_lane_layouts],
                     cute_reduction_reloads=[
-                        "register" for item in spec.cute_reduction_reloads
+                        "gmem"
+                        if reload and item.block_id == plan.reduction_block
+                        else "register"
+                        for item in spec.cute_reduction_reloads
                     ],
                     cute_reduction_schedule=schedule,
                     cute_reduction_group_rows=rows,

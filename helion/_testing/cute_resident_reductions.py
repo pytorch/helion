@@ -5,7 +5,8 @@ rewrites (``helion._compiler.cute.resident_reductions``): a carry per feature,
 two row sums and a masked store. ``_rewrite`` runs the lowering on such a
 loop, ``_namespace`` gives the names the rewritten loop runs with on the CPU
 (``_Tensor`` counts its loads, the async copies publish at their waits), and
-``_run_pipeline`` runs a staged rewrite against the loop's closed form.
+``_run_pipeline`` runs a rewrite, staged or not, against the loop's closed
+form.
 """
 
 from __future__ import annotations
@@ -96,6 +97,7 @@ def _rewrite(
     tensor_size_names: frozenset[str] = frozenset(),
     features: int = _FEATURES,
     tensor_strides: dict[tuple[str, int], int] | None = None,
+    reload: bool = False,
 ) -> str:
     counter = itertools.count()
     result = materialize_resident_reductions(
@@ -124,6 +126,7 @@ def _rewrite(
             pack_output=pack_output,
             local_tree=local_tree,
             shared_memory_budget=shared_memory_budget,
+            reload_blocks=frozenset({_LAYOUT.block_id} if reload else ()),
         ),
     )
     return ast.unparse(ast.Module(body=cast("list[ast.stmt]", result), type_ignores=[]))
@@ -231,7 +234,13 @@ def _namespace() -> dict[str, object]:
     }
 
 
-def _run_pipeline(source: str, rows: int, depth: int, group_rows: int) -> None:
+def _run_pipeline(
+    source: str, rows: int, depth: int, group_rows: int, *, row_loads: int = 1
+) -> None:
+    """Run rewritten ``source`` on random rows and compare it with the loop's
+    closed form: a staged rewrite of ``depth`` slots, or with ``depth`` 0 an
+    unstaged one. ``row_loads`` is how often it loads a row from the tensors
+    ``x`` and ``dy`` (a staged row's second pass reads the stage)."""
     rng = np.random.default_rng(9061)
     x = rng.normal(size=(rows, _FEATURES)).astype(np.float32)
     dy = rng.normal(size=x.shape).astype(np.float32)
@@ -280,10 +289,10 @@ def _run_pipeline(source: str, rows: int, depth: int, group_rows: int) -> None:
     np.testing.assert_allclose(out, expected, rtol=2e-6, atol=2e-6)
     np.testing.assert_array_equal(partial, expected_partial)
     np.testing.assert_array_equal(np.signbit(partial), np.signbit(expected_partial))
-    assert tensors["x"].reads == tensors["dy"].reads == rows * _FEATURES
+    assert tensors["x"].reads == tensors["dy"].reads == row_loads * rows * _FEATURES
     assert tensors["mean"].reads == tensors["scale"].reads == rows
     assert tensors["weight"].reads == _FEATURES
-    assert len(ages) == len(waits) == math.ceil(rows / group_rows)
+    assert len(ages) == len(waits) == (math.ceil(rows / group_rows) if depth else 0)
     assert max(ages, default=0) <= depth
     assert set(waits).issubset({depth - 1, 0})
     assert not namespace["pending_copies"]

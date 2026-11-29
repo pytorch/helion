@@ -1,4 +1,5 @@
-"""Resident feature rows whose length is no power of two.
+"""Resident feature rows whose length is no power of two, and rows too wide
+for a thread's registers.
 
 The normalization backward kernels keep one accumulator of a row's length per
 CTA (``weight.new_zeros(n)``).  A factory tensor of static dims pads them to
@@ -6,26 +7,37 @@ powers of two, and at a row length that is none the padded accumulators split
 the feature axis into two reduction dims, which no resident schedule owns.
 For the loop nest the resident family schedules (``serial_row_nest``), device
 IR types the accumulators on the row's own dim, and threads that tile the row
-run it unpadded: whole warps, of any count.  The IR, the layouts, the
-refusals and the seeds are checked on CPU; the ``cuda`` tests run the kernels
-against eager autograd.
+run it unpadded: whole warps, of any count.
+
+A resident row's second pass reads values of each feature that its first pass
+computed, from registers.  Past the registers a thread has, they spill; with
+``cute_reduction_reloads`` ``"gmem"`` the second pass computes them again
+from the row, which it reads in the stage or loads once more.
+
+The IR, the layouts, the refusals and the seeds are checked on CPU; the
+``cuda`` tests run the kernels against eager autograd.
 """
 
 from __future__ import annotations
 
 import ast
+from collections import Counter
 import functools
 import math
+import re
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.cute.autotune.heuristics import cute_resident_reductions
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import _spills
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     _staged_rows,
 )
@@ -47,6 +59,7 @@ from helion._testing import import_example
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import kernel_body
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -899,6 +912,235 @@ def test_a_row_past_the_stage_leads_with_an_unstaged_seed() -> None:
         assert "_cute_resident_copy_async" in bound.to_code(staged)
 
 
+def _reloads(bound: BoundKernel, mode: str) -> list[str]:
+    """``cute_reduction_reloads`` with ``mode`` for the row's reduction."""
+    assert bound.host_function is not None
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None
+    return [
+        mode if item.block_id == plan.reduction_block else "register"
+        for item in bound.config_spec.cute_reduction_reloads
+    ]
+
+
+def _feature_registers(code: str) -> list[int]:
+    """The lengths of the register fragments that hold, for each feature of a
+    thread, a value of the row's first pass for its second."""
+    return [
+        int(length)
+        for length in re.findall(
+            r"resident_value(?:_\d+)? = cute\.make_rmem_tensor\((\d+),",
+            kernel_body(code),
+        )
+    ]
+
+
+def _vector_loads(code: str) -> Counter[str]:
+    """How many of the kernel's statements load a vector of each tensor."""
+    return Counter(re.findall(r"_cute_resident_load_vector\((\w+),", kernel_body(code)))
+
+
+@pytest.mark.parametrize(
+    ("kind", "columns", "threads", "vec", "schedule", "held", "reloading"),
+    [
+        # A staged row: the second pass reads the row's two tensors in the
+        # stage again.  Nothing more is copied or loaded from global memory.
+        (
+            "layer",
+            12800,
+            256,
+            2,
+            "pipelined",
+            {"weight": 1, "resident_shared": 1, "resident_shared_1": 1},
+            {"weight": 1, "resident_shared": 2, "resident_shared_1": 2},
+        ),
+        # An unstaged row: the second pass loads the row once more.
+        (
+            "rms",
+            32768,
+            1024,
+            4,
+            "resident",
+            {"x": 1, "grad_out": 1, "weight": 1},
+            {"x": 2, "grad_out": 2, "weight": 2},
+        ),
+    ],
+)
+def test_a_reloading_row_holds_no_feature_values_in_registers(
+    kind: str,
+    columns: int,
+    threads: int,
+    vec: int,
+    schedule: str,
+    held: dict[str, int],
+    reloading: dict[str, int],
+) -> None:
+    bound = _bind(kind, columns, rows=2048)
+    register, gmem = (
+        _render(
+            bound,
+            _layout(
+                bound,
+                threads=threads,
+                vec=vec,
+                cute_reduction_schedule=schedule,
+                cute_reduction_reloads=_reloads(bound, mode),
+            ),
+        )
+        for mode in ("register", "gmem")
+    )
+    # Two values for each of a thread's features wait for the row's sums.
+    assert _feature_registers(register) == [columns // threads] * 2
+    assert _feature_registers(gmem) == []
+    assert _vector_loads(register) == held
+    assert _vector_loads(gmem) == reloading
+    copies = "_cute_resident_copy_async("
+    assert register.count(copies) == gmem.count(copies)
+
+
+def test_a_deferred_row_keeps_its_registers() -> None:
+    # The deferred row schedule retires a slot without a barrier after the
+    # second pass, so the pass may not read the stage: "gmem" changes nothing.
+    # The serial schedule keeps the barrier, and its rows reload.
+    bound = _bind("layer", 2560)
+
+    def render(row_schedule: str, mode: str) -> str:
+        return _render(
+            bound,
+            _layout(
+                bound,
+                threads=160,
+                vec=4,
+                cute_reduction_row_schedule=row_schedule,
+                cute_reduction_reloads=_reloads(bound, mode),
+            ),
+        )
+
+    assert render("serial_deferred", "gmem") == render("serial_deferred", "register")
+    assert _feature_registers(render("serial", "register")) == [16, 16]
+    assert _feature_registers(render("serial", "gmem")) == []
+
+
+def test_registers_spill_past_a_thread_s_share_of_the_file() -> None:
+    # A thread addresses 255 registers: five values for each of its 50
+    # features, beside the 20 of its own, do not fit.
+    assert not _spills(10752, 256, 5)
+    assert _spills(12800, 256, 5)
+    # 1024 threads share the 65536 of an SM's file, 64 each: three values
+    # for each of 16 features fit 256 threads and not 1024.
+    assert not _spills(16384, 256, 3)
+    assert _spills(16384, 1024, 3)
+
+
+def _family_seeds(bound: BoundKernel, *, reloads: bool = True) -> list[helion.Config]:
+    """The seeds of the resident family's own list; without ``reloads``, as
+    a kernel whose loads and stores are unknown is seeded."""
+    assert bound.host_function is not None
+    feature_values = (
+        cute_resident_reductions._feature_values
+        if reloads
+        else lambda device_ir, features: None
+    )
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES),
+        bound.env,
+        patch.object(cute_resident_reductions, "_feature_values", feature_values),
+    ):
+        seeds = CuteResidentReductionHeuristic._seed_configs(
+            bound.env, bound.host_function.device_ir, with_vector_rows=True
+        )
+    assert seeds is not None
+    return seeds
+
+
+def _reloading(bound: BoundKernel) -> list[tuple[int, int, int, int, str]]:
+    """(coarse tile, feature threads, feature vector, row group, schedule) of
+    each seed of the family's list whose row reloads."""
+    assert bound.host_function is not None
+    spec = bound.config_spec
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None
+
+    def entry(seed: helion.Config, key: str, block: int) -> object:
+        (value,) = (
+            value
+            for item, value in zip(getattr(spec, key), seed.config[key], strict=True)
+            if item.block_id == block
+        )
+        return value
+
+    return [
+        (
+            int(entry(seed, "block_sizes", plan.coarse_block)),
+            int(entry(seed, "num_threads", plan.reduction_block)),
+            int(entry(seed, "cute_vector_widths", plan.reduction_block)),
+            int(seed.config["cute_reduction_group_rows"]),
+            str(seed.config["cute_reduction_schedule"]),
+        )
+        for seed in _family_seeds(bound)
+        if entry(seed, "cute_reduction_reloads", plan.reduction_block) == "gmem"
+    ]
+
+
+def test_rows_past_the_registers_seed_a_reloading_twin() -> None:
+    staged, unstaged = "pipelined", "resident"
+    # 12800 fp32 features of layer_norm_bwd: 50, 25 and 100 a thread, five
+    # values each.  The staged seeds reload in their layout, and the unstaged
+    # ones over the most warps that tile the row in 16-byte vectors.
+    assert _reloading(_bind("layer", 12800, rows=4096)) == [
+        (32, 256, 2, 1, staged),
+        (32, 800, 4, 1, unstaged),
+        (32, 512, 1, 1, staged),
+        (32, 128, 4, 1, staged),
+    ]
+    # 32768 features of rms_norm_bwd pass the stage: unstaged only, at the
+    # lattice's coarse tile and at the one that fills the SMs.
+    assert _reloading(_bind("rms", 32768, rows=2048)) == [
+        (32, 1024, 4, 1, unstaged),
+        (16, 1024, 4, 1, unstaged),
+    ]
+    # The rule is a twin for each seed whose row passes its threads'
+    # registers, so the widths above are no thresholds.  The lattice's
+    # 128-thread staged entry passes them from 60 features a thread of
+    # rms_norm_bwd (an estimated four values each) and from 48 of
+    # layer_norm_bwd (five),
+    # and a row that only 32 threads tile (3104 = 32 x 97) does in both of
+    # its staged entries, with no unstaged twin: no more warps tile it.
+    assert _reloading(_bind("rms", 7680, rows=2048)) == [
+        (32, 128, 4, 1, staged),
+        (16, 128, 4, 1, staged),
+    ]
+    assert _reloading(_bind("layer", 10752, rows=4096)) == [(32, 128, 4, 1, staged)]
+    assert _reloading(_bind("layer", 6144, rows=4096)) == [(32, 128, 4, 1, staged)]
+    assert _reloading(_bind("layer", 3104, rows=4096)) == [
+        (32, 32, 1, 4, staged),
+        (32, 32, 1, 1, staged),
+    ]
+    # A row that its threads' registers hold seeds none.
+    assert _reloading(_bind("layer", 2560)) == []
+    assert _reloading(_bind("layer", 5120, rows=4096)) == []
+    assert _reloading(_bind("rms", 4096, rows=2048)) == []
+    assert _reloading(_bind("rms", 6144, rows=2048)) == []
+
+
+@pytest.mark.parametrize(("kind", "columns"), [("layer", 12800), ("rms", 32768)])
+def test_the_reloading_twins_follow_the_other_seeds(kind: str, columns: int) -> None:
+    bound = _bind(kind, columns, rows=4096)
+    old, new = _family_seeds(bound, reloads=False), _family_seeds(bound)
+    # The seeds of before keep their rank, and none of them reloads.
+    assert new[: len(old)] == old
+    reloads = [seed.config["cute_reduction_reloads"] for seed in new]
+    assert all("gmem" not in modes for modes in reloads[: len(old)])
+    assert reloads[len(old) :]
+    assert all("gmem" in modes for modes in reloads[len(old) :])
+
+
 def _reference(kind: str, args: tuple[object, ...]) -> tuple[torch.Tensor, ...]:
     """The gradients by eager autograd, in fp32 like the kernels' arithmetic."""
     layer = kind in ("layer", "layer_no_bias")
@@ -1026,6 +1268,53 @@ def test_cuda_gradients_match_eager_autograd(
     config = _layout(bound, threads=threads, vec=vec, coarse=8, **overrides)
     assert f"block=({threads}, 1, 1)" in bound.to_code(config)
     _assert_gradients(kind, dtype, bound, config, args)
+
+
+# Reloading rows on the device: the stage read twice, of a row whose slots
+# fit the smallest static shared memory as the cases above do; the row
+# loaded twice, by 25 warps and by 32.
+_CUDA_RELOAD_CASES = [
+    ("layer", 2048, 256, 4, "pipelined"),
+    ("layer", 12800, 800, 4, "resident"),
+    ("rms", 32768, 1024, 4, "resident"),
+]
+_CUDA_RELOAD_CASE_NAMES = ("kind", "columns", "threads", "vec", "schedule")
+
+
+def _reloading_layout(
+    bound: BoundKernel, threads: int, vec: int, schedule: str
+) -> helion.Config:
+    return _layout(
+        bound,
+        threads=threads,
+        vec=vec,
+        coarse=8,
+        cute_reduction_schedule=schedule,
+        cute_reduction_reloads=_reloads(bound, "gmem"),
+    )
+
+
+@pytest.mark.parametrize(_CUDA_RELOAD_CASE_NAMES, _CUDA_RELOAD_CASES)
+def test_a_reloading_device_case_fits_the_smallest_static_shared_memory(
+    kind: str, columns: int, threads: int, vec: int, schedule: str
+) -> None:
+    bound = _bind(kind, columns, rows=37)
+    config = _reloading_layout(bound, threads, vec, schedule)
+    allocated = _static_smem_bytes(_render(bound, config))
+    assert (allocated > 0) is (schedule == "pipelined")
+    assert allocated <= SM8X_STATIC_SMEM_LIMIT_BYTES
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize(_CUDA_RELOAD_CASE_NAMES, _CUDA_RELOAD_CASES)
+def test_cuda_reloading_rows_match_eager_autograd(
+    kind: str, columns: int, threads: int, vec: int, schedule: str
+) -> None:
+    args, bound = _cuda_case(kind, columns, torch.float32)
+    config = _reloading_layout(bound, threads, vec, schedule)
+    assert _feature_registers(bound.to_code(config)) == []
+    _assert_gradients(kind, torch.float32, bound, config, args)
 
 
 @pytest.mark.cuda

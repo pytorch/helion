@@ -4889,6 +4889,22 @@ class CuteReductionReloadSpec(_BlockIdItem):
     ``"register_prefetch"`` mode carries what ``"register"`` does and also
     prefetches one proven read-only consumer packet across a one-trip
     reduction.
+
+    The resident reduction schedules (``cute_reduction_schedule``
+    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
+    fragment whatever the mode, but for ``"gmem"``: the row's second pass
+    then computes the first pass's values of each feature again, on the
+    row's loads, which come from the stage under ``"pipelined"`` and from
+    global memory otherwise.  Three rows keep their registers under
+    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
+    second pass reads a value computed from a carry, and a row whose
+    reloading pass fails a proof that the holding pass passes (a row group
+    runs a row's own statements again for each of its rows, which it proves
+    for statements that load nothing and compute an integer or a boolean or
+    assign a floating-point literal: a group that would run an FP16 value of
+    the row again keeps its registers).  A row that the holding pass refuses
+    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
+    reloading one computes a boolean of the feature again.
     """
 
     def __init__(self, *, block_id: int) -> None:

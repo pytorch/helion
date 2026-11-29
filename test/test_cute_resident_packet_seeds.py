@@ -67,17 +67,26 @@ def _seeds(
 ) -> list[tuple[tuple[int, int, int, int, str], helion.Config]]:
     """The seeds of the resident family's own list, each with its (coarse
     tile, feature threads, feature vector, row group, schedule); without
-    ``packets``, as a kernel whose rows' element size is unknown is seeded."""
+    ``packets``, as a kernel whose rows' element size is unknown is seeded.
+    The reloading seeds, which follow these, are left out
+    (test_cute_resident_row_widths.py has them)."""
     assert bound.host_function is not None
     device_ir = bound.host_function.device_ir
     spec = bound.config_spec
     with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES), bound.env:
         plan = CuteResidentReductionHeuristic._plan(bound.env, device_ir)
         assert plan is not None
-        with patch.object(
-            cute_resident_reductions,
-            "_packet_vector",
-            _packet_vector if packets else lambda device_ir, features: None,
+        with (
+            patch.object(
+                cute_resident_reductions,
+                "_packet_vector",
+                _packet_vector if packets else lambda device_ir, features: None,
+            ),
+            patch.object(
+                cute_resident_reductions,
+                "_feature_values",
+                lambda device_ir, features: None,
+            ),
         ):
             seeds = CuteResidentReductionHeuristic._seed_configs(
                 bound.env, device_ir, with_vector_rows=True
