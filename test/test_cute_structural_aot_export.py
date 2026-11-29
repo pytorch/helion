@@ -2192,3 +2192,118 @@ def test_an_aot_cache_times_a_masked_kernel_as_it_exports_it(
     assert not measured.has_compiled_config(config)
     assert len(timed) == 1
     assert anchored not in timed[0]
+
+
+def _byte_gemv(w: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """``w @ x`` for one-byte weights, converted in the kernel."""
+    M, K = w.size()
+    x2 = x.view(K, 1)
+    out = torch.empty([M, 1], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(M):
+        acc = hl.zeros([tile_m, 1], dtype=torch.float32)
+        for tile_k in hl.tile(K):
+            acc = hl.dot(w[tile_m, tile_k].to(x.dtype), x2[tile_k, :], acc=acc)
+        out[tile_m, :] = acc
+    return out.view(M)
+
+
+@pytest.mark.parametrize("owner", ["factory", "direct", "structural"])
+def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
+    tmp_path: Path, owner: str
+) -> None:
+    """An unversioned AOT bundle launches a binding's code for inputs at any
+    base residue, whatever built its cache: the kernel's default cache, a
+    ``Cache[Search]`` factory or a cache constructed for the binding.  Once
+    such a cache has taken the binding, a lane of 16 bytes loads a byte at a
+    time, as it did before the word packet; code that the binding compiled
+    before is dropped.  A structural policy's bundle keeps a variant for
+    each residue class and takes the packet."""
+    policy = CuteStructuralPolicy() if owner == "structural" else None
+    kernel = helion.kernel(
+        _relocate(_byte_gemv, tmp_path),
+        backend="cute",
+        static_shapes=True,
+        cute_structural_policy=policy,
+        autotuner_fn=AOTAutotuneCache[LFBOTreeSearch],
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    words = helion.Config(
+        block_sizes=[2, 1024],
+        num_threads=[2, 64],
+        cute_vector_widths=[1, 16],
+        cute_lane_layouts=["blocked", "strided"],
+    )
+    bound = kernel._bind_isolated(args)
+    spec = bound.config_spec
+    assert not spec.unversioned_aot_code
+    assert "_cute_load_v16b_if(w.iterator" in bound.to_code(words)
+    # Code that the binding compiled with the word packet.
+    bound._compile_cache[bound._normalized_config_copy(words)] = Mock()
+    assert bound.has_compiled_config(words)
+    if owner == "factory":
+        cache = AOTAutotuneCache[LFBOTreeSearch](bound, args)
+    else:
+        cache = AOTAutotuneCache(LFBOTreeSearch(bound, args))
+    assert isinstance(cache, AOTAutotuneCache)
+    assert not spec.unversioned_aot_bundle
+    assert spec.unversioned_aot_code is (policy is None)
+    assert bound.has_compiled_config(words) is (policy is not None)
+    code = bound.to_code(words)
+    assert ("_cute_load_v16b_if(w.iterator" in code) is (policy is not None)
+    assert ("cutlass.Uint32.mlir_type" in code) is (policy is not None)
+
+
+def test_an_unversioned_aot_cache_measures_other_inputs_as_it_exports(
+    tmp_path: Path,
+) -> None:
+    """The measure workflow of an AOT cache binds each measured input and
+    times the stored configs on that binding.  A kernel whose cache comes
+    from a ``Cache[Search]`` factory builds no cache for such a binding, so
+    the workflow holds it to the bundle's code itself, before it compiles:
+    a config is timed as the bundle exports it."""
+    kernel = helion.kernel(
+        _relocate(_byte_gemv, tmp_path),
+        backend="cute",
+        static_shapes=True,
+        autotuner_fn=AOTAutotuneCache[LFBOTreeSearch],
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    other = (
+        torch.empty(500, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    words = helion.Config(
+        block_sizes=[2, 1024],
+        num_threads=[2, 64],
+        cute_vector_widths=[1, 16],
+        cute_lane_layouts=["blocked", "strided"],
+    )
+    cache = AOTAutotuneCache[LFBOTreeSearch](kernel.bind(args), args)
+    assert isinstance(cache, AOTAutotuneCache)
+    measured = kernel.bind(other)
+    assert not measured.config_spec.unversioned_aot_code
+    assert "_cute_load_v16b_if(w.iterator" in measured.to_code(words)
+    timed: list[str] = []
+
+    def compile_config(self: Any, config: Any, **kwargs: Any) -> Any:
+        timed.append(self.to_code(config))
+        raise RuntimeError("no device to time on")
+
+    cache._measure_fn = lambda: [other]
+    with (
+        patch.object(cache, "_get_all_configs_for_kernel", return_value=[words]),
+        patch.object(type(measured), "compile_config", compile_config),
+    ):
+        cache._run_measure_fn_workflow()
+    assert measured.config_spec.unversioned_aot_code
+    assert len(timed) == 1
+    assert "_cute_load_v16b_if(w.iterator" not in timed[0]
+    assert "cutlass.Uint32.mlir_type" not in timed[0]

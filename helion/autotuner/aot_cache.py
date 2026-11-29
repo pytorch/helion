@@ -839,6 +839,11 @@ class AOTAutotuneCache(AutotuneCacheBase):
         for the cache's own binding and for those that it binds to measure
         other inputs.
 
+        Without a structural policy the bundle is unversioned: it launches a
+        binding's code for inputs at any base residue, so from here on the
+        binding generates no code that rests on a residue where the configs
+        loaded at any address before (``ConfigSpec.unversioned_aot_code``).
+
         The dispatcher of a dynamic-shape export keys no guard fact of the
         binding, so a dynamic-shape binding generates its code without them
         from here on (``CompileEnvironment.guard_facts_enforced``).
@@ -851,15 +856,24 @@ class AOTAutotuneCache(AutotuneCacheBase):
         of code that it does not run.
 
         What the binding compiled before is not what the export holds.  It
-        is dropped where the backend's code generation reads the switch
+        is dropped where the backend's code generation reads either switch
         (``Backend.reads_aot_export_facts``), so that a config is compiled
         again as it is exported.  A callable that the binding already runs
         (``set_config`` before the cache was made) stays installed.
         """
+        spec = bound.config_spec
+        changed = False
+        if (
+            bound_structural_policy(self.kernel) is None
+            and not spec.unversioned_aot_code
+        ):
+            spec.unversioned_aot_owner = True
+            changed = True
         if not bound.settings.static_shapes and bound.env.guard_facts_enforced:
             bound.env.guard_facts_enforced = False
-            if bound.env.backend.reads_aot_export_facts:
-                bound._forget_compiled_configs()
+            changed = True
+        if changed and bound.env.backend.reads_aot_export_facts:
+            bound._forget_compiled_configs()
 
     def _can_reuse(self, config: Config) -> bool:
         return (

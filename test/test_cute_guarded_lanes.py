@@ -859,6 +859,43 @@ def test_byte_packets_keep_the_anchored_form() -> None:
     assert code.count(" else cutlass.Int8(0)") == 2
 
 
+def test_sixteen_byte_packets_of_bytes_load_predicated_words() -> None:
+    """Sixteen int8 lanes are the bytes of four 32-bit words, which a
+    predicated load returns: the padded packets load predicated with the
+    knob and without it, and their lanes take no select.  The packet whose
+    fill no store observes stays anchored.  A sort takes its load's masked
+    value as the lowering records it, so its packet has no predicated form,
+    and anchored it would read the tensor's first element where the
+    ``extra_mask`` fails: its bytes load one at a time behind the mask, as
+    they did before the word packet."""
+    for guarded in (False, True):
+        code = _code(
+            padded_sum,
+            torch.zeros([9, 7, 32], dtype=torch.int8),
+            guarded=guarded,
+            block_sizes=[4, 4, 32],
+            num_threads=[4, 4, 2],
+            cute_vector_widths=[1, 1, 16],
+        )
+        assert _calls(code, "_cute_load_v16b_if") == 2
+        assert _calls(code, "cute.arch.load") == 1
+        assert code.count(" else x.iterator") == 1
+        assert code.count("ir.VectorType.get([4], cutlass.Uint32.mlir_type)") == 3
+        assert " else cutlass.Int8(0)" not in code
+    code = _code(
+        sorted_kept_rows,
+        (torch.zeros([9, 32], dtype=torch.int8), torch.zeros([9], dtype=torch.bool)),
+        guarded=False,
+        block_sizes=[4, 32],
+        num_threads=[4, 2],
+        cute_vector_widths=[1, 16],
+    )
+    assert "_cute_load_v16b_if" not in code
+    assert " else x.iterator" not in code
+    assert "cutlass.Uint32.mlir_type" not in code
+    assert ".load() if load and mask_0 else cutlass.Int8(0)" in code
+
+
 def test_dead_fill_packet_stays_anchored_where_the_pass_declines() -> None:
     """A packet whose fill no store observes needs neither a predicate nor a
     select: it is the anchored load it was, next to the predicated packets

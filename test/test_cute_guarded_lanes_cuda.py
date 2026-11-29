@@ -2,9 +2,9 @@
 under their stores' guard, predicated packets and single-instruction fp32
 extrema store what the knob-off kernels and eager PyTorch do, on partial
 tiles, row lengths that take no packet, packets of 8, 16 and 32 bytes of
-every element type that loads in packets, padded windows, views that are
-offset, strided or permuted, an output that is its own masked input, NaNs
-and signed zeros."""
+every element type that loads in packets, 16-byte packets of int8 and bool
+(four 32-bit words), padded windows, views that are offset, strided or
+permuted, an output that is its own masked input, NaNs and signed zeros."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ from helion._testing.guarded_lane_kernels import padded_sum
 from helion._testing.guarded_lane_kernels import padded_sum_reference
 from helion._testing.guarded_lane_kernels import pooled_max
 from helion._testing.guarded_lane_kernels import pooled_max_reference
+from helion._testing.guarded_lane_kernels import sorted_kept_rows
 from helion._testing.guarded_lane_kernels import window_max
 from helion._testing.guarded_lane_kernels import window_max_into
 from helion._testing.guarded_lane_kernels import window_max_reference
@@ -366,6 +367,85 @@ def test_padded_sums_match_eager(dtype: torch.dtype, channels: int, width: int) 
         # Sums of three fp32 values in one order: no contraction, so the
         # stored bits are eager's.
         _assert_same_values(actual, expected, knobs)
+
+
+# Sixteen lanes of a one-byte dtype: one packet of four 32-bit words.
+_BYTE_WORDS = {
+    "block_sizes": [4, 32],
+    "num_threads": [4, 2],
+    "cute_vector_widths": [1, 16],
+}
+
+
+def _bytes(
+    shape: tuple[int, ...], seed: int, low: int = -128, high: int = 128
+) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    values = torch.randint(low, high, shape, generator=generator, dtype=torch.int8)
+    return values.to(DEVICE)
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bool], ids=str)
+def test_padded_sums_of_16_byte_packets_of_bytes_match_eager(
+    dtype: torch.dtype,
+) -> None:
+    """Sixteen bytes load as four 32-bit words: the padded packets
+    predicated, with the knob and without it and each with its cache hint,
+    and the packet of the element itself anchored (partial tiles on H and
+    W, two packets per tile of the channels)."""
+    config = {
+        "block_sizes": [4, 4, 32],
+        "num_threads": [4, 4, 2],
+        "cute_vector_widths": [1, 1, 16],
+        "load_eviction_policies": ["l1_l2_last", "last", ""],
+    }
+    # Sums of three values that an int8 holds; any of three flags for bool.
+    x = _bytes((9, 7, 32), 3, -40, 41)
+    if dtype is torch.bool:
+        x = x > 20
+    expected = padded_sum_reference(x)
+    for knobs in ("off", "guarded"):
+        actual = _kernel(padded_sum, config, knobs)(x)  # type: ignore[operator]
+        assert torch.equal(actual, expected), knobs
+
+
+def test_int8_rows_in_16_byte_packets_match_eager() -> None:
+    """The other forms of a 16-byte packet of bytes: window maxima under the
+    stores' guard, a masked load of the tensor its store writes and a padded
+    row stored as packets and per lane.  Kept rows that a sort takes hold no
+    packet at this width: under their ``extra_mask`` the bytes load one at a
+    time behind the mask."""
+    x = _bytes((18, 14, 48), 4)
+    config = {
+        "block_sizes": [4, 4, 32],
+        "num_threads": [4, 4, 2],
+        "cute_vector_widths": [1, 1, 16],
+    }
+    actual = _kernel(window_max, config, "guarded")(x)  # type: ignore[operator]
+    assert torch.equal(actual, window_max_reference(x))
+
+    start = _bytes((9, 32), 5, -40, 41)
+    y = _bytes((9, 32), 6, -40, 41)
+    keep = (torch.arange(9, device=DEVICE) % 3) != 1
+    x = start.clone()
+    _kernel(masked_accumulate, _BYTE_WORDS, "off")(x, keep, y)  # type: ignore[operator]
+    assert torch.equal(x, torch.where(keep[:, None], start, 0) + y)
+
+    x = _bytes((9, 32), 7)
+    actual = _kernel(sorted_kept_rows, _BYTE_WORDS, "off")(x, keep)  # type: ignore[operator]
+    kept = torch.where(keep[:, None], x, torch.zeros_like(x))
+    assert torch.equal(actual, torch.sort(kept, dim=-1).values)
+
+    # 48 columns padded to 64 in tiles of 32: the last tile holds one packet
+    # of the row and one past it.
+    x = _bytes((9, 48), 8)
+    expected = torch.nn.functional.pad(x, (0, 16))
+    out = torch.full_like(expected, 5)
+    out_t = torch.full_like(expected.t(), 5).contiguous()
+    config = {**_BYTE_WORDS, "block_sizes": [1, 32], "num_threads": [0, 2]}
+    _kernel(padded_and_transposed, config, "off")(x, out, out_t)  # type: ignore[operator]
+    assert torch.equal(out, expected)
+    assert torch.equal(out_t, expected.t())
 
 
 def test_lane_values_reach_a_packet_store_and_a_per_lane_store() -> None:

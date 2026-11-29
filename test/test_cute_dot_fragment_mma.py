@@ -67,6 +67,37 @@ def gather_gemv(w: Tensor, idx: Tensor, x: Tensor) -> Tensor:
     return out.view(N, S)
 
 
+def gemv_bytes(w: Tensor, x: Tensor) -> Tensor:
+    """``w @ x`` for one-byte weights, converted in the kernel."""
+    M, K = w.size()
+    x2 = x.view(K, 1)
+    out = torch.empty([M, 1], dtype=x.dtype, device=x.device)
+    for tile_m in hl.tile(M):
+        acc = hl.zeros([tile_m, 1], dtype=torch.float32)
+        for tile_k in hl.tile(K):
+            acc = hl.dot(w[tile_m, tile_k].to(x.dtype), x2[tile_k, :], acc=acc)
+        out[tile_m, :] = acc
+    return out.view(M)
+
+
+def gather_gemv_bytes(w: Tensor, idx: Tensor, x: Tensor) -> Tensor:
+    """examples/gather_gemv.py on one-byte weights: the gathered tile is
+    converted in the kernel."""
+    B, S, _ = w.size()
+    N = idx.size(0)
+    w_view = w.view(B * S, S)
+    x2 = x.view(S, 1)
+    out = torch.empty([N * S, 1], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(N * S):
+        acc = hl.zeros([tile, 1], dtype=torch.float32)
+        idx_gather = idx[tile.index // S]
+        for tile_k in hl.tile(S):
+            gathered = w_view[idx_gather * S + tile.index % S, tile_k].to(x.dtype)
+            acc += hl.dot(gathered, x2[tile_k, :])
+        out[tile, :] = acc
+    return out.view(N, S)
+
+
 def _fragment_config(**extra: Any) -> helion.Config:
     return helion.Config(
         block_sizes=[16, 1024],
@@ -319,6 +350,211 @@ def _fragment_case(rows: int, k: int, chunk: int, width: int, unroll: int) -> ob
     packets of ``width`` half-precision elements need."""
     marks = [_needs_32_byte_packets] if width > 8 else []
     return pytest.param(rows, k, chunk, width, unroll, marks=marks)
+
+
+def _byte_rows_config(width: int) -> helion.Config:
+    """Two rows per CTA and 64 threads per row, ``width`` bytes per packet."""
+    return helion.Config(
+        block_sizes=[2, 1024],
+        num_threads=[2, 64],
+        cute_vector_widths=[1, width],
+        cute_lane_layouts=["blocked", "strided"],
+    )
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bool], ids=str)
+def test_sixteen_byte_rows_load_predicated_words(dtype: torch.dtype) -> None:
+    """A 16-byte packet of one-byte weights is four 32-bit words, loaded
+    under the packet's guard (here the row tile's mask and the bound of the
+    K tail): where the guard fails the bytes read as zero, so the lanes take
+    no select.  An 8-byte packet keeps its packed integer, the load from an
+    anchor and one select per byte."""
+    args = (
+        torch.empty(250, 4000, dtype=dtype),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    code = _cpu_code(gemv_bytes, args, _byte_rows_config(16))
+    assert code.count("_cute_load_v16b_if(w.iterator") == 1
+    assert (
+        "mask_0 and lane_base_1 < 4000, "
+        "ir.VectorType.get([4], cutlass.Uint32.mlir_type))" in code
+    )
+    byte = "cutlass.Uint8(cutlass.Uint32(_tile_unroll_vec_1_0[vec_lane_1 // 4]) >> 8 * (vec_lane_1 % 4) & 255)"
+    lane = {
+        torch.int8: f"load = {byte}.bitcast(cutlass.Int8)\n",
+        torch.bool: f"load = {byte} != cutlass.Uint8(0)\n",
+    }[dtype]
+    assert lane in code
+    packed = _cpu_code(gemv_bytes, args, _byte_rows_config(8))
+    assert "_cute_load_v8b_if(" not in packed
+    assert "lane_base_1 < 4000 else w.iterator" in packed
+    assert ", cutlass.Uint64)" in packed
+    zero = {torch.int8: "cutlass.Int8(0)", torch.bool: "cutlass.Boolean(0)"}[dtype]
+    assert f"if mask_0 and mask_1 else {zero}" in packed
+
+
+def test_an_unversioned_aot_bundle_loads_byte_rows_one_by_one() -> None:
+    """An unversioned AOT bundle launches a binding's code for inputs at any
+    base residue, and the word packet needs its address aligned: there a
+    config of 16 bytes on a one-byte lane loads a byte at a time, as it did
+    before the word packet."""
+    args = (
+        torch.empty(250, 4000, dtype=torch.int8),
+        torch.empty(4000, dtype=torch.bfloat16),
+    )
+    code = _cpu_code(
+        gemv_bytes, args, _byte_rows_config(16), autotune_cache="AOTAutotuneCache"
+    )
+    assert "_cute_load_v16b_if(" not in code
+    assert "cute.arch.load(w.iterator" not in code
+    assert "cutlass.Uint32.mlir_type" not in code
+    assert "(w.iterator + " in code and ".load() if " in code
+
+
+def gemv_of_listed_bytes(w: Tensor, idx: Tensor, x: Tensor) -> Tensor:
+    """``w[idx] @ x`` for one-byte weights and an index list padded with the
+    table's row count: the row load masks the padding off itself.  K is
+    specialized, so its packets are proved with dynamic shapes too."""
+    M = w.size(0)
+    K = hl.specialize(w.size(1))
+    N = idx.size(0)
+    x2 = x.view(K, 1)
+    out = torch.empty([N, 1], dtype=x.dtype, device=x.device)
+    for tile_n in hl.tile(N):
+        acc = hl.zeros([tile_n, 1], dtype=torch.float32)
+        rows = idx[tile_n]
+        listed = (rows < M)[:, None]
+        for tile_k in hl.tile(K):
+            gathered = hl.load(w, [rows, tile_k], extra_mask=listed)
+            acc = hl.dot(gathered.to(x.dtype), x2[tile_k, :], acc=acc)
+        out[tile_n, :] = acc
+    return out.view(N)
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize("rows", [300, 0])
+def test_word_packets_under_an_extra_mask_read_no_empty_table(
+    rows: int, static_shapes: bool
+) -> None:
+    """Under an ``extra_mask`` a word packet loads predicated: where its mask
+    fails it reads nothing, so it needs no element of the table to read in
+    their place, with static shapes or dynamic ones.  A table without rows
+    takes no packet at all (with dynamic shapes it binds apart): its bytes
+    load one by one, each behind its predicate."""
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(
+            gemv_of_listed_bytes,
+            backend="cute",
+            static_shapes=static_shapes,
+            ignore_warnings=[helion.exc.TensorOperationInWrapper],
+        )
+        bound = cpu_bind(
+            kernel,
+            (
+                torch.empty(rows, 4096, dtype=torch.int8),
+                torch.zeros(256, dtype=torch.int32),
+                torch.empty(4096, dtype=torch.bfloat16),
+            ),
+        )
+        code = bound.to_code(
+            helion.Config(
+                block_sizes=[2, 1024], num_threads=[1, 64], cute_vector_widths=[1, 16]
+            )
+        )
+    assert "cute.arch.load(w.iterator" not in code
+    assert code.count("_cute_load_v16b_if(w.iterator") == int(rows > 0)
+    byte_loads = [
+        line
+        for line in code.splitlines()
+        if "(w.iterator" in line and ".load()" in line
+    ]
+    assert len(byte_loads) == int(rows == 0)
+
+
+def test_gathered_byte_rows_load_predicated_words() -> None:
+    """The bound of a gathered row predicates the 16-byte packet: no select
+    of the address against an anchor, and none per byte."""
+    S = 4096
+    code = _cpu_code(
+        gather_gemv_bytes,
+        (
+            torch.empty(8, S, S, dtype=torch.int8),
+            torch.empty(2, dtype=torch.int64),
+            torch.empty(S, dtype=torch.bfloat16),
+        ),
+        helion.Config(
+            block_sizes=[16, S],
+            num_threads=[1, 128],
+            cute_vector_widths=[1, 16],
+            cute_lane_layouts=["blocked", "strided"],
+        ),
+    )
+    assert code.count("_cute_load_v16b_if(w_view.iterator") == 1
+    assert (
+        f"cutlass.Int32(v_7) < {8 * S}, "
+        "ir.VectorType.get([4], cutlass.Uint32.mlir_type))" in code
+    )
+    assert "else cutlass.Int8(0)" not in code
+    assert "else w_view.iterator" not in code
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernels")
+@pytest.mark.parametrize("vector", [torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("dtype", [torch.int8, torch.bool], ids=str)
+def test_gemv_of_bytes_matches_torch(dtype: torch.dtype, vector: torch.dtype) -> None:
+    """Rows of 4000 bytes in chunks of 1024: the K tail's packets past the
+    row load nothing and add nothing, and the row tail stores nothing.  The
+    bytes convert to the vector's dtype on lanes that take no select; with an
+    fp16 vector too, whose own packets keep their selects (ptxas widens a
+    select-free fp16 lane from the wrong half of the loaded word)."""
+    torch.manual_seed(0)
+    if dtype is torch.bool:
+        w = torch.rand(250, 4000, device=DEVICE) < 0.5
+    else:
+        w = torch.randint(-128, 128, (250, 4000), device=DEVICE, dtype=dtype)
+    x = torch.randn(4000, device=DEVICE, dtype=vector)
+    kernel = helion.kernel(
+        gemv_bytes, backend="cute", static_shapes=True, config=_byte_rows_config(16)
+    )
+    assert "_cute_load_v16b_if(" in kernel.bind((w, x)).to_triton_code(
+        kernel.configs[0]
+    )
+    out = kernel(w, x)
+    expected = w.float() @ x.float()
+    torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1.0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernels")
+@pytest.mark.parametrize("width", [8, 16])
+def test_gather_gemv_of_bytes_matches_torch(width: int) -> None:
+    """One row per CTA, as TritonBench's ``gather_gemv`` input runs fastest:
+    every byte of a 16-byte packet reaches its own element of the vector
+    (random weights: a byte in another lane changes the sum), as the bytes
+    of an 8-byte packed integer do."""
+    torch.manual_seed(0)
+    S = 2048
+    w = torch.randint(-128, 128, (8, S, S), device=DEVICE, dtype=torch.int8)
+    idx = torch.randint(0, 8, (2,), device=DEVICE, dtype=torch.int64)
+    x = torch.randn(S, device=DEVICE, dtype=torch.bfloat16)
+    kernel = helion.kernel(
+        gather_gemv_bytes,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config(
+            block_sizes=[1, S],
+            num_threads=[0, 128],
+            cute_vector_widths=[16, width],
+            cute_lane_layouts=["blocked", "strided"],
+        ),
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    code = kernel.bind((w, idx, x)).to_triton_code(kernel.configs[0])
+    assert ("_cute_load_v16b_if(" in code) is (width == 16)
+    out = kernel(w, idx, x)
+    expected = w[idx].float() @ x.float()
+    torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1.0)
 
 
 @pytest.mark.cuda

@@ -1935,7 +1935,8 @@ class CuteBackend(Backend):
     @property
     def reads_aot_export_facts(self) -> bool:
         # The packets of a load under an ``extra_mask`` read the guard facts
-        # (``cute_tensor_is_empty``).
+        # (``cute_tensor_is_empty``), and the lowerings of one-byte rows read
+        # the bundle's flag (``ConfigSpec.unversioned_aot_code``).
         return True
 
     @property

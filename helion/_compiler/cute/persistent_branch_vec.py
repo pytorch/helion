@@ -2051,7 +2051,9 @@ class _BranchLocalPersistentVectorizer:
                         extract = ast.parse(
                             # The byte the scalar load reads, which the
                             # marker's value compares against zero.
-                            _cute_unroll_vec_extract(packet, element_index, torch.bool)
+                            _cute_unroll_vec_extract(
+                                packet, element_index, torch.bool, marker_width
+                            )
                             if byte_pack is not None
                             else f"{carrier}({packet}[{element_index}]).bitcast({dtype})",
                             mode="eval",

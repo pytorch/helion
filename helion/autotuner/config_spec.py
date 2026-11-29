@@ -1518,6 +1518,14 @@ class ConfigSpec:
         self.multi_phase: bool = False
         # Only offer choices representable by the binding's AOT bundle format.
         self.unversioned_aot_bundle: bool = False
+        # An AOT cache without a structural policy took the binding after it
+        # was made, whatever the kernel's default cache says
+        # (``Cache[Search]``, a direct construction).  Searches that exist
+        # have laid the fields out, so nothing that decides which fields are
+        # offered may read this flag (``unversioned_aot_bundle`` is theirs):
+        # it acts on the code that is generated and on what a config
+        # normalizes to.
+        self.unversioned_aot_owner: bool = False
         # A private initialization may replace only a local cooperative join.
         self.cute_local_grid_init_available: bool = False
         # Set only for a single native paired-attention root. The selected
@@ -3891,6 +3899,18 @@ class ConfigSpec:
             for key, fragment in self.backend_tunable_fragments.items()
             if key in own_keys
         }
+
+    @property
+    def unversioned_aot_code(self) -> bool:
+        """Whether an unversioned AOT bundle may hold the binding's code: by
+        the kernel's default cache (``unversioned_aot_bundle``) or by a cache
+        that took the binding later (``unversioned_aot_owner``).  Such a
+        bundle launches the code for inputs at any base residue, so a
+        lowering that reads an input at an address the binding proved
+        aligned, where the configs loaded at any address before, stays out
+        of it.  For code generation only: the second flag can turn on under
+        a search (``unversioned_aot_owner``)."""
+        return self.unversioned_aot_bundle or self.unversioned_aot_owner
 
     def _flat_fields(
         self,
