@@ -138,6 +138,8 @@ class _Meta:
     ai: _AI | None = None  # integer and pointer values
     consumed: bool = False  # an auto value already has its one consumer
     writes: int | None = None  # a replayable value reading memory: _WRITES then
+    # a concrete load's (pointer, mask, other, flags): re-issued in a wider layout (``_reload_into``)
+    reload: tuple | None = None
 
     def consume(self) -> None:
         if _JOURNAL is not None:
@@ -217,6 +219,8 @@ _STATE: dict[int, _Meta] = {}
 # (semantic, argument values) of the calls whose callees are being traced.
 _CALLERS: list[tuple[Any, list[Any]]] = []
 _POPULARITY: collections.Counter[Any] = collections.Counter()
+# Layouts a global access was coalesced into (Triton's anchors).
+_ANCHORS: set[Any] = set()
 
 
 class HelionGluonSemantic(GluonSemantic):
@@ -229,6 +233,7 @@ class HelionGluonSemantic(GluonSemantic):
         # which ``_consume`` hands it back unchanged.
         self.operands: frozenset[int] = frozenset()
         self.popularity = _POPULARITY  # values produced per concrete layout
+        self.anchors = _ANCHORS
         self.workers: list[list[Any]] = []  # warp_specialize partitions' arguments
 
     # ---- metadata ------------------------------------------------------------
@@ -536,22 +541,35 @@ class HelionGluonSemantic(GluonSemantic):
         size: Callable[[Any], int] = _nbytes,
         memo: dict[int, int] | None = None,
         depth: int = 0,
+        target: Any = None,
     ) -> int:
         """What putting concrete ``x`` in another layout converts, by ``size``
         (register bytes; a pointer tensor's re-coalescing counts elements): ``x``
         itself, or, re-emitting its recipe (Triton's backward rematerialization),
         its operands' if less.  A creation or a shared-memory read converts
         nothing (it is re-created there); so a narrow load cast up converts
-        before the cast, and a broadcast converts its source."""
+        before the cast, and a broadcast converts its source.  Into ``target``, a
+        load that layout widens is re-issued there (``_reload_into``): its pointer,
+        mask and other convert instead."""
         if not _is_block(x) or _is_auto(x):
             return 0
         memo = {} if memo is None else memo
         key = x.handle.id()
         if key not in memo:
             # A concrete value's recipe is a rematerializable op's (``_note``).
-            recipe = self.meta.get(key, _Meta()).recipe
+            m = self.meta.get(key, _Meta())
+            recipe = m.recipe
             own = size(x)
-            if recipe is None or depth >= _REMAT_DEPTH:
+            if recipe is None and self._reload_into(x, target) and depth < _REMAT_DEPTH:
+                memo[key] = min(
+                    own,
+                    sum(
+                        self._convert_cost(a, size, memo, depth + 1, target)
+                        for a in m.reload[:3]  # pyrefly: ignore [unsupported-operation]
+                        if _is_block(a)
+                    ),
+                )
+            elif recipe is None or depth >= _REMAT_DEPTH:
                 memo[key] = own
             elif recipe[0] in _REBUILT:
                 memo[key] = 0
@@ -559,7 +577,7 @@ class HelionGluonSemantic(GluonSemantic):
                 memo[key] = min(
                     own,
                     sum(
-                        self._convert_cost(a, size, memo, depth + 1)
+                        self._convert_cost(a, size, memo, depth + 1, target)
                         for a in tree_leaves(recipe[1:3])
                     ),
                 )
@@ -610,9 +628,20 @@ class HelionGluonSemantic(GluonSemantic):
             return self._adopt(self._consume(x), layout)
         if x.type.layout == layout:
             return x
-        if self._convert_cost(x) >= _nbytes(x):
+        if self._convert_cost(x, target=layout) >= _nbytes(x):
             return super().convert_layout(x, layout)
-        name, args, kwargs, idx = self.meta[x.handle.id()].recipe  # pyrefly: ignore [not-iterable]
+        m = self.meta[x.handle.id()]
+        if m.recipe is None:  # a load ``layout`` widens (``_reload_into``)
+            ptr, mask, other, flags = m.reload  # pyrefly: ignore [not-iterable]
+            ptr, mask, other = (self.remat(a, layout) for a in (ptr, mask, other))
+            return self._loaded(
+                GluonSemantic.load(self, ptr, mask, other, *flags),
+                ptr,
+                mask,
+                other,
+                flags,
+            )
+        name, args, kwargs, idx = m.recipe  # pyrefly: ignore [not-iterable]
         if name in _REBUILT:
             # Its arguments but the layout, then ``layout``.
             keep = {"full": 3, "shared_load": 1}.get(name, 2)
@@ -631,21 +660,25 @@ class HelionGluonSemantic(GluonSemantic):
 
     def unify(self, args: Any) -> Any:
         """One layout for the concrete tensor operands of an elementwise op: the one
-        whose others convert the fewest bytes (``_convert_cost``), else the layout
-        more values have."""
+        whose others convert the fewest bytes (``_convert_cost``), else (as Triton,
+        whose layouts propagate from its coalesced memory accesses) a layout a global
+        access took, else the layout more values have."""
         blocks = [x for x in args if _is_block(x) and not _is_auto(x)]
         layouts = list(dict.fromkeys(x.type.layout for x in blocks))
         if len(layouts) <= 1:
             return args
-        memo: dict[int, int] = {}
+        memos: dict[Any, dict[int, int]] = {}
         lead = min(
             layouts,
             key=lambda layout: (
                 sum(
-                    self._convert_cost(x, memo=memo)
+                    self._convert_cost(
+                        x, memo=memos.setdefault(layout, {}), target=layout
+                    )
                     for x in blocks
                     if x.type.layout != layout
                 ),
+                layout not in self.anchors,
                 -self.popularity[layout],
             ),
         )
@@ -906,6 +939,8 @@ class HelionGluonSemantic(GluonSemantic):
 
     def load(self, ptr: Any, mask: Any, other: Any, *args: Any) -> Any:  # pyrefly: ignore [bad-override]
         # Big loads anchor; small ones adopt their consumer's layout unless they cannot be replayed (volatile).
+        # The operands as given (an auto pointer's recipe, not its adopted copy) re-issue it (``_loaded``).
+        given = (ptr, mask, other)
         if _is_auto(ptr) and all(
             x is None or not _is_block(x) or _is_auto(x) for x in (mask, other)
         ):
@@ -914,7 +949,37 @@ class HelionGluonSemantic(GluonSemantic):
         elif (new := self._recoalesce(ptr)) is not ptr:
             ptr = new
             mask, other = (self.remat(x, ptr.type.layout) for x in (mask, other))
-        return super().load(ptr, mask, other, *args)
+        out = super().load(ptr, mask, other, *args)
+        if _is_block(out) and not _is_auto(out):
+            self.anchors.add(out.type.layout)
+        return self._loaded(out, *given, args)
+
+    def _loaded(self, out: Any, ptr: Any, mask: Any, other: Any, flags: tuple) -> Any:
+        """Note a concrete, non-volatile load's operands, so a consumer's wider layout can re-issue it."""
+        if _is_block(out) and not _is_auto(out) and not flags[-1] and _is_block(ptr):
+            m = self._m(out)
+            if m.recipe is None and m.reload is None:
+                self.popularity[out.type.layout] += 1
+                m.reload, m.writes = (ptr, mask, other, flags), _WRITES
+        return out
+
+    def _reload_into(self, x: Any, layout: Any) -> bool:
+        """Whether load ``x`` is re-issued in ``layout`` rather than converted: as Triton's coalesce,
+        which gives an access the widest vector of the same-shape accesses around it, ``layout``
+        holds at least as many of its contiguous elements per thread (it never narrows a load),
+        and no write intervened since (the reload reads what the load read)."""
+        m = self.meta.get(x.handle.id())
+        if m is None or m.reload is None or m.writes != _WRITES:
+            return False
+        lay = x.type.layout
+        if not (
+            isinstance(layout, gl.BlockedLayout) and isinstance(lay, gl.BlockedLayout)
+        ):
+            return False
+        fast = next(iter(lay.order))
+        return (
+            layout.size_per_thread[fast] >= lay.size_per_thread[fast] and layout != lay
+        )
 
     def _store_like(
         self, ptr: Any, val: Any, mask: Any, max_bits: int = 128
@@ -1281,6 +1346,7 @@ def install(enabled: Any) -> None:
             if self.caller_context is None and kwargs.get("is_kernel"):
                 _STATE.clear()
                 _POPULARITY.clear()
+                _ANCHORS.clear()
                 _note_arguments(self.prototype)
             elif _CALLERS:
                 _note_arguments(self.prototype, _CALLERS[-1])
