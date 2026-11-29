@@ -550,8 +550,7 @@ def _grid_layout(
         or group.batch_block is not None
         or group.k_factor != 1
         # A staged seed, a materialization or a staged vector reads the
-        # accumulator over the whole tile (``_coop_elements``), not one
-        # SIMD group's sub-tile.
+        # accumulator over the whole tile, not one SIMD group's sub-tile.
         or staged_seed(group)
         or group.mats
         or group.stage_uses

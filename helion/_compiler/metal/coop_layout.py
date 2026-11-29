@@ -278,6 +278,97 @@ def probe(atom: Atom) -> Layout:
     return Layout(*operands)
 
 
+@dataclasses.dataclass(frozen=True)
+class DestinationOp:
+    """A ``matmul2d`` op on device or threadgroup tensors at the scope of a
+    threadgroup's SIMD groups (``mpp_matmul``'s cooperative op): its M x N
+    x K, transpose flags, the MSL types of its left and right tensors, as
+    its destination's type names them, and its accumulator's element
+    type."""
+
+    m: int
+    n: int
+    k: int
+    transpose_left: bool
+    transpose_right: bool
+    left: str
+    right: str
+    acc: str
+
+
+_DEST_PROBE = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+kernel void _helion_dest_layout(
+    device int* out [[buffer(0)]],
+    uint t [[thread_index_in_threadgroup]]
+) {{
+    constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr}, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
+    auto a = op.get_destination_cooperative_tensor<{left}, {right}, {acc}>();
+    auto b = op.get_destination_cooperative_tensor<{left}, {right}, {dest}>();
+    int same = a.get_capacity() == b.get_capacity();
+    for (ushort i = 0; same && i < a.get_capacity(); i++) {{
+        bool va = a.is_valid_element(i);
+        same = va == b.is_valid_element(i);
+        if (same && va) {{
+            auto x = a.get_multidimensional_index(i);
+            auto y = b.get_multidimensional_index(i);
+            same = x[0] == y[0] && x[1] == y[1];
+        }}
+    }}
+    out[t] = same;
+}}
+"""
+
+
+def same_destination_layout(
+    op: DestinationOp, dest: str, simdgroups: int, on_gpu: bool
+) -> bool:
+    """Whether ``op``'s destination cooperative tensor of element type
+    ``dest`` holds every element at the slot its accumulator does, on every
+    thread, so that converting slot by slot gives the result in ``dest``
+    (``msl_ast_walker._coop_tile_store``).  MPP leaves the layout to the
+    implementation ("depends on operation, data type, number of threads in
+    opscope", MPPTensorOpsMatMul2d.h), so it is read on the GPU that runs the
+    kernel (:func:`_probe_destination`); where none runs it (codegen bound on
+    CPU tensors), the slots are taken to agree, as the M5 Max's do for half,
+    bfloat and float destinations, so the generated code is deterministic
+    there."""
+    if dest == op.acc or not on_gpu:
+        return True
+    return _probe_destination(op, dest, simdgroups)
+
+
+@functools.cache
+def _probe_destination(op: DestinationOp, dest: str, simdgroups: int) -> bool:
+    """:func:`same_destination_layout` on this process's Metal GPU, read by a
+    kernel that compares the two tensors' slots on each thread."""
+    source = _DEST_PROBE.format(
+        m=op.m,
+        n=op.n,
+        k=op.k,
+        tl=str(op.transpose_left).lower(),
+        tr=str(op.transpose_right).lower(),
+        simdgroups=simdgroups,
+        left=op.left,
+        right=op.right,
+        acc=op.acc,
+        dest=dest,
+    )
+    threads = simdgroups * SIMD_WIDTH
+    # Codegen may ask under its fake tensor mode; the probe runs for real.
+    with unset_fake_temporarily():
+        lib = torch.mps.compile_shader(source)  # type: ignore[attr-defined]
+        out = torch.zeros(threads, dtype=torch.int32, device="mps")
+        lib._helion_dest_layout(out, threads=threads, group_size=threads)
+        return bool(out.all().item())
+
+
 #: Whether an Apple GPU family's matrix units run ``matmul2d`` on half
 #: inputs over twice as fast as on float, the affine split's break-even
 #: (``mpp_registers.affine_split_enabled``: two half ops replace one
