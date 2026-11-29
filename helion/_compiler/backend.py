@@ -1121,8 +1121,11 @@ class Backend(abc.ABC):
         notwithstanding.  A backend with it may still refuse a lane walk it
         cannot lower (BackendUnsupported); a config it refuses so renders
         with the reduction rolled as before
-        (``BoundKernel.render_override_fallback``).  A backend without a
-        thread budget covers any persistent extent and never asks."""
+        (``BoundKernel.render_rolled_fallback``, which rolls a refused row
+        the backend holds wide in registers too,
+        ``BackendSearchSurface.keeps_wide_persistent_reduction``).  A
+        backend without a thread budget covers any persistent extent and
+        never asks."""
         return False
 
     def grid_barrier_stmt(self, sem_arg: str) -> str | None:

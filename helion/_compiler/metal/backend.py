@@ -1031,7 +1031,7 @@ class MetalBackend(Backend):
         # which a reduction folds; a fold it cannot show correct, or a row of
         # runtime extent, is refused with BackendUnsupported
         # (``create_reduction_strategy``), and that config renders with the
-        # row rolled as before (``BoundKernel.render_override_fallback``).
+        # row rolled as before (``BoundKernel.render_rolled_fallback``).
         return True
 
     def autotune_grid_policy(self, config_spec: ConfigSpec) -> AutotuneGridPolicy:

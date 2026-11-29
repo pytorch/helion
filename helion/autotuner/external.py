@@ -62,6 +62,7 @@ class UserConfigSpec(ConfigSpec):
         _fix_invalid: bool = False,
         _cute_register_tiles: bool = True,
         _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> None:
         pass
 

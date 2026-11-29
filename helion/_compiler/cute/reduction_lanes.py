@@ -162,6 +162,42 @@ def requested_lane_unroll(config: Mapping[str, object]) -> int:
     return cast("int", config.get("cute_lane_unroll", 1))
 
 
+def unrolled_masked_row_lanes(size: int, threads: int, vector_width: int) -> int | None:
+    """The lanes each of ``threads`` threads holds of a masked persistent row
+    of static ``size`` elements that unrolls them, or None when the row does
+    not take that layout.
+
+    The row is padded (``size`` is no power of two) and its threads are
+    whole warps that leave lanes to walk: vectors of ``vector_width``
+    elements on one warp or more, or one element per lane (``vector_width``
+    1) on more than one warp.  Each thread holds ``chunks`` vectors
+    ``threads * vector_width`` elements apart (the cyclic scalar lanes at a
+    width of 1), as few chunks as cover the row: 3136 elements on 256
+    threads at a width of 8 take two 16-byte bf16 packets per thread, the
+    second live in the first 136 threads, and 192 elements on 32 threads
+    take one packet, live in 24 of them.  The width divides the row, so each
+    vector lies wholly inside the row or wholly past it, and the lanes are
+    at most ``MAX_VECTOR_ROW_LANES``, a register budget: one constexpr loop
+    unrolls every lane, whose values stay in registers across the row's
+    sweeps (``CutePersistentReductionEmitter._plan_unrolled_masked_row``).
+    A one-warp row of scalar lanes keeps its runtime lane loop."""
+    if (
+        threads < WARP_THREADS
+        or threads % WARP_THREADS
+        or threads > MAX_THREADS_PER_BLOCK
+        or (threads == WARP_THREADS and vector_width <= 1)
+        or size <= 0
+        or size & (size - 1) == 0
+        or vector_width < 1
+        or size % vector_width
+    ):
+        return None
+    lanes = -(-size // (threads * vector_width)) * vector_width
+    if lanes <= 1 or lanes > MAX_VECTOR_ROW_LANES:
+        return None
+    return lanes
+
+
 def walks_live_lanes(
     size: int, threads: int, *, proven_bounds: bool, unroll: int
 ) -> bool:
