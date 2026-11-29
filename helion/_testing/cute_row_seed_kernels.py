@@ -417,3 +417,14 @@ def batch_norm_training_flat_runs(
         rstd[tile_x] = r
         running_var[tile_x] = var * 1.0019569471624266 * 0.1 + old_var * 0.9
         running_mean[tile_x] = m * 0.1 + old_mean * 0.9
+
+
+def argmax_rows(x: torch.Tensor) -> torch.Tensor:
+    """Each row's argmax, whose combine stays within a warp: normalization
+    rolls its row past the reduction thread cap whatever the threads
+    (``cute_config_forms_wide_vector_row`` and
+    ``cute_config_forms_unrolled_masked_row`` decline it)."""
+    out = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.argmax(x[tile, :], dim=-1)
+    return out

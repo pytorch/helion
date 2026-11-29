@@ -96,7 +96,7 @@ def test_a_storage_fragment_write_keeps_the_addresses_beside_it() -> None:
         "alias[2] = value\n"
         "pass\n"
     ).body
-    snapshots = _definition_snapshots(body, storage={"cache"})
+    snapshots = _definition_snapshots(body, admit=lambda name, _value: name != "cache")
     assert snapshots is not None
     assert all("cache" not in definitions for definitions in snapshots)
     assert {"pid", "address", "first"} <= snapshots[4].keys()
@@ -105,7 +105,9 @@ def test_a_storage_fragment_write_keeps_the_addresses_beside_it() -> None:
     assert ast.unparse(snapshots[7]["second"]) == "cache[0]"
     assert {"pid", "address"} <= snapshots[8].keys()
     assert "second" not in snapshots[8] and "alias" not in snapshots[8]
-    selected = _memory_definition_snapshots(body, storage={"cache"})
+    selected = _memory_definition_snapshots(
+        body, admit=lambda name, _value: name != "cache"
+    )
     assert selected is not None and "cache" not in selected[2]
     conservative = _definition_snapshots(body)
     assert conservative is not None

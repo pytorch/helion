@@ -24,10 +24,13 @@ from typing import cast
 
 import torch
 
+from ..ast_extension import clone_ast
 from ..ast_read_writes import ReadWrites
+from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_written
+from ._ast_pass_utils import rename_names
 from ._ast_pass_utils import reparse_expr as _clone_expr
 from ._ast_pass_utils import replace_call
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
@@ -50,7 +53,6 @@ from .packet_access import render_packet_load
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-    from collections.abc import Collection
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -234,7 +236,7 @@ def _definition_snapshots(
     statements: list[ast.stmt],
     *,
     required_names: set[str] | None = None,
-    storage: Collection[str] = (),
+    admit: Callable[[str, ast.expr], bool] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Return the definitions dominating each top-level statement.
 
@@ -242,13 +244,9 @@ def _definition_snapshots(
     Keep every write invalidation, including mutations through aliases, so the
     selected definitions match the corresponding full snapshots. An oversized
     definition in the selected dependency closure still declines the proof.
-
-    ``storage`` names register fragments the caller proved private (bound
-    once, read and written through subscripts alone): their definitions are
-    storage, never frozen, so a write to their slots invalidates what reads
-    them by name and nothing else.  Frozen, the allocation would make the
-    write a mutation through an alias of what the call reads, the ``cute``
-    and ``cutlass`` modules every address reads.
+    ``admit`` (name, value) decides which assignments are recorded at all; a
+    rejected one still ends the name's earlier definition, and the name stays
+    opaque in the definitions frozen after it.
     """
     if required_names is not None:
         required_names = _needed_definition_names(statements, required_names)
@@ -288,7 +286,7 @@ def _definition_snapshots(
         for name, value in exact_definitions.items():
             if required_names is not None and name not in required_names:
                 continue
-            if name in storage:
+            if admit is not None and not admit(name, value):
                 continue
             frozen = _freeze_definition(value, definitions)
             if frozen is None:
@@ -296,6 +294,95 @@ def _definition_snapshots(
             definitions[name] = frozen
             definition_reads[name] = set(ReadWrites.from_ast(frozen).reads)
     return result
+
+
+# Calls whose value is pure integer or Boolean arithmetic of their operands.
+_PLAIN_CALLS = {
+    "cutlass.Int32": 1,
+    "cutlass.Int64": 1,
+    _PYTHON_MOD: 2,
+    **dict.fromkeys(COMPARISON_CALLS, 2),
+    "operator.and_": 2,
+    "operator.or_": 2,
+    "operator.not_": 1,
+}
+_PLAIN_NODES = (
+    ast.Name,
+    ast.Constant,
+    ast.BinOp,
+    ast.UnaryOp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.IfExp,
+    ast.expr_context,
+    ast.operator,
+    ast.unaryop,
+    ast.boolop,
+    ast.cmpop,
+)
+
+
+def _plain_arithmetic(node: ast.expr) -> bool:
+    """Whether ``node`` computes on names and constants alone: arithmetic,
+    comparisons and the calls of ``_PLAIN_CALLS``, with no subscript,
+    attribute read or other call, so evaluating it again elsewhere gives its
+    value from the same names."""
+    funcs: set[int] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Call):
+            name = ast.unparse(child.func)
+            if _PLAIN_CALLS.get(name) != len(child.args) or child.keywords:
+                return False
+            funcs.update(id(sub) for sub in ast.walk(child.func))
+    return all(
+        isinstance(child, (*_PLAIN_NODES, ast.Call)) or id(child) in funcs
+        for child in ast.walk(node)
+    )
+
+
+def _dominating_definitions(
+    preceding: list[ast.stmt], loop: ast.For, rename_groups: Mapping[str, str]
+) -> dict[str, ast.expr]:
+    """The definitions of the names ``loop`` reads that the split emitted in
+    the tail before it: the statements of ``preceding``, the earlier ones of
+    its list, after the last lane loop among them (none for a list's first
+    lane loop), frozen at their assignment (``_definition_snapshots``); empty
+    when one is too large to freeze.  A split persistent reduction's consume
+    loop reads the loop-invariant parts of an address from the tail (``v_13
+    = 196``), which its accumulate loop computes inside itself; the names
+    both read from before the first loop (``indices_0``) stay as they are,
+    so an address the consume loop shares with the accumulate loop takes the
+    packet that loop hoisted.  A packet hoisted before the loop evaluates
+    the definitions again there, so they are in the final rename's names
+    (``rename_groups``: a write of any name of a phi group ends a definition
+    reading another), and only plain arithmetic (``_plain_arithmetic``) that
+    does not read the name it assigns is recorded (``n = n * 8`` leaves
+    ``n``'s value unspelled)."""
+    tail: list[ast.stmt] = []
+    for index in range(len(preceding) - 1, -1, -1):
+        if any(
+            isinstance(node, ast.For)
+            and isinstance(node.target, ast.Name)
+            and _SYNTHETIC_LANE_RE.fullmatch(node.target.id)
+            for node in ast.walk(preceding[index])
+        ):
+            tail = preceding[index + 1 :]
+            break
+    else:
+        return {}
+    statements = [
+        rename_names(cast("ast.stmt", clone_ast(statement)), rename_groups)
+        for statement in [*tail, loop]
+    ]
+    read = names_read(statements[-1])
+    snapshots = _definition_snapshots(
+        statements,
+        required_names=read,
+        admit=lambda name, value: (
+            name not in ReadWrites.from_ast(value).reads and _plain_arithmetic(value)
+        ),
+    )
+    return {} if snapshots is None else snapshots[-1]
 
 
 def _unstable_address_names(
@@ -512,12 +599,14 @@ def _memory_definition_names(statements: list[ast.stmt]) -> set[str]:
 
 
 def _memory_definition_snapshots(
-    statements: list[ast.stmt], *, storage: Collection[str] = ()
+    statements: list[ast.stmt],
+    *,
+    admit: Callable[[str, ast.expr], bool] | None = None,
 ) -> list[dict[str, ast.expr]] | None:
     """Freeze only the definitions needed by scalar addresses and their guards
-    (``storage``: ``_definition_snapshots``'s)."""
+    (``admit``: ``_definition_snapshots``'s)."""
     return _definition_snapshots(
-        statements, required_names=_memory_definition_names(statements), storage=storage
+        statements, required_names=_memory_definition_names(statements), admit=admit
     )
 
 
@@ -1975,8 +2064,19 @@ class _BranchLocalPersistentVectorizer:
         return False
 
     def _vectorize_loop(
-        self, loop: ast.For, block_id: int, width: int
+        self,
+        loop: ast.For,
+        block_id: int,
+        width: int,
+        dominating: Callable[[], Mapping[str, ast.expr]],
     ) -> tuple[list[ast.stmt], ast.For, list[ast.stmt]]:
+        """``loop`` with its marked fragments vectorized, and the statements
+        it hoists before and flushes after it.  ``dominating`` gives the
+        definitions before the loop (``_dominating_definitions``), which an
+        unrolled masked row's marker reads for its chunk guards and bases
+        only where the loop's own leave one unresolved: a consume loop's load
+        of a tensor no earlier sweep read (a residual) proves its chunks
+        through the tail's constants."""
         assert isinstance(loop.target, ast.Name)
         lane_var = loop.target.id
         # ``names_written`` adds the targets of the loops nested in the lane
@@ -2012,6 +2112,55 @@ class _BranchLocalPersistentVectorizer:
                 if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
             }
         definitions: dict[str, ast.expr] = {}
+
+        @cache
+        def outer_definitions() -> dict[str, ast.expr]:
+            # The definitions before the loop, in the final rename's names, of
+            # the names it reads, by the name the loop spells, where the loop
+            # writes neither the name nor a name its definition reads.
+            outer = dominating()
+            found: dict[str, ast.expr] = {}
+            for node in ast.walk(loop):
+                if not isinstance(node, ast.Name) or not isinstance(node.ctx, ast.Load):
+                    continue
+                canonical = self._canonical(node.id)
+                value = outer.get(canonical)
+                if value is None or canonical in all_local_writes:
+                    continue
+                reads = {
+                    self._canonical(read) for read in ReadWrites.from_ast(value).reads
+                }
+                if not reads & all_local_writes:
+                    found[node.id] = value
+            return found
+
+        def guards_and_bases(
+            mask: object, pointer: object, *, chunks: int, width: int, guarded: bool
+        ) -> tuple[list[ast.expr | None], list[ast.expr | None]]:
+            # The loop's own definitions first: a marker they decide keeps
+            # its text; only an unrolled masked row's marker they leave
+            # unresolved reads the loop's dominating definitions too.
+            decide = partial(
+                _chunk_guards_and_bases,
+                mask,
+                pointer,
+                chunks=chunks,
+                width=width,
+                lane_var=lane_var,
+                local_writes=all_local_writes,
+                canonical=self._canonical,
+                guarded_bases=guarded,
+                chunk_index=self.predicated_lanes.get(lane_var),
+            )
+            result = decide(definitions=definitions)
+            if (
+                all(base is not None for base in result[1])
+                or lane_var not in self.predicated_lanes
+                or not outer_definitions()
+            ):
+                return result
+            return decide(definitions={**outer_definitions(), **definitions})
+
         before: list[ast.stmt] = []
         after: list[ast.stmt] = []
         rewritten_body: list[ast.stmt] = []
@@ -2091,17 +2240,12 @@ class _BranchLocalPersistentVectorizer:
                         and dtype in _PREDICATED_LANE_DTYPES
                         and marker_width * itemsize in MASKED_PACKET_LOAD_HELPERS
                     )
-                    guards, bases = _chunk_guards_and_bases(
+                    guards, bases = guards_and_bases(
                         mask,
                         marker.args[4],
                         chunks=chunks,
                         width=marker_width,
-                        definitions=definitions,
-                        lane_var=lane_var,
-                        local_writes=all_local_writes,
-                        canonical=self._canonical,
-                        guarded_bases=not predicated,
-                        chunk_index=self.predicated_lanes.get(lane_var),
+                        guarded=not predicated,
                     )
                     if all(base is not None for base in bases):
                         assert isinstance(dtype, str)
@@ -2232,17 +2376,12 @@ class _BranchLocalPersistentVectorizer:
                 )
                 chunks = self._packet_chunks(lane_var, width, marker_width)
                 # Each chunk's flush decides its own lanes.
-                guards, bases = _chunk_guards_and_bases(
+                guards, bases = guards_and_bases(
                     mask,
                     store_marker.args[3],
                     chunks=chunks,
                     width=cast("int", marker_width),
-                    definitions=definitions,
-                    lane_var=lane_var,
-                    local_writes=all_local_writes,
-                    canonical=self._canonical,
-                    guarded_bases=False,
-                    chunk_index=self.predicated_lanes.get(lane_var),
+                    guarded=False,
                 )
                 if (
                     marker_block == block_id
@@ -2478,13 +2617,21 @@ class _BranchLocalPersistentVectorizer:
         # Packets are reused only between sibling loops of one statement list.
         outer, self.hoisted = self.hoisted, {}
         result: list[ast.stmt] = []
-        for stmt in body:
+        for position, stmt in enumerate(body):
             if isinstance(stmt, ast.For) and isinstance(stmt.target, ast.Name):
                 match = _SYNTHETIC_LANE_RE.fullmatch(stmt.target.id)
                 extent = _range_extent(stmt)
                 if match is not None and extent is not None:
                     before, loop, after = self._vectorize_loop(
-                        stmt, int(match.group(1)), extent
+                        stmt,
+                        int(match.group(1)),
+                        extent,
+                        partial(
+                            _dominating_definitions,
+                            body[:position],
+                            stmt,
+                            self.rename_groups,
+                        ),
                     )
                     result.extend(before)
                     result.append(loop)

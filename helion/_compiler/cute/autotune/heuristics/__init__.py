@@ -221,6 +221,8 @@ from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
+from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
+from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
 
 if TYPE_CHECKING:
@@ -725,6 +727,12 @@ def postprocess_seed_configs(
             Config.from_dict(deepcopy(grid_carrier.config) | {GRID_INIT_KEY: True})
         )
         env.config_spec.autotuner_heuristics.append("in_kernel_grid_init")
+    # A padded persistent row unrolled on whole warps, after every older
+    # family.
+    unrolled_rows = unrolled_masked_row_seed_configs(env, device_ir, configs)
+    if unrolled_rows:
+        configs.extend(unrolled_rows)
+        env.config_spec.autotuner_heuristics.append(CuteUnrolledMaskedRowHeuristic.name)
     return configs
 
 

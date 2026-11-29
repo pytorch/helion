@@ -17,6 +17,7 @@ from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
@@ -167,6 +168,9 @@ def barrier_count(code: str) -> int:
 
 
 @pytest.mark.parametrize(("rows", "size", "dtype"), CASES)
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_full_chunk_seeds_keep_legacy_prefix_default_and_packets(
     rows: int, size: int, dtype: torch.dtype
 ) -> None:
@@ -526,6 +530,9 @@ def test_disabled_heuristics_and_other_backend_remain_empty() -> None:
         (4096, torch.bfloat16, True, "offset"),
     ],
 )
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_replication_carrier_keeps_shape_structure_and_reference_geometry(
     size: int, dtype: torch.dtype, static: bool, layout: str
 ) -> None:

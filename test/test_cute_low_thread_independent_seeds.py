@@ -21,6 +21,7 @@ from helion._compiler.cute.autotune.heuristics.cute_full_chunk_row import (
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 
@@ -54,6 +55,9 @@ def low_seeds(bound: BoundKernel) -> list[helion.Config]:
 
 
 @pytest.mark.parametrize(("rows", "size", "dtype"), CASES)
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_all_added_profiles_preserve_full_prefix_and_generate(
     rows: int, size: int, dtype: torch.dtype
 ) -> None:

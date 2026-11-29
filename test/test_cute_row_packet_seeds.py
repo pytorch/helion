@@ -639,13 +639,21 @@ def test_non_power_of_two_row_below_the_occupancy_floor_gets_seeds() -> None:
             "strided"
         )
         assert config["cute_reduction_reloads"] == ["register_prefetch"]
-    assert spec.compiler_seed_configs == seeds
-    assert spec.autotuner_heuristics == [CuteSubwarpRowHeuristic.name]
+    # The unrolled masked row's seed follows: a warp per row holding one
+    # 16-byte packet per thread, four rows per CTA.
+    (unrolled,) = spec.compiler_seed_configs[len(seeds) :]
+    assert spec.compiler_seed_configs == [*seeds, unrolled]
+    assert unrolled.config["num_threads"] == [4, 32]
+    assert spec.autotuner_heuristics == [
+        CuteSubwarpRowHeuristic.name,
+        "cute_unrolled_masked_rows",
+    ]
     # The search takes the seeds as they are.
     pairs = spec.create_config_generation().seed_flat_config_pairs()
     assert [normalized.config["num_threads"] for _, normalized in pairs] == [
         [8, 8],
         [8, 4],
+        [4, 32],
     ]
     code = _render(bound, seeds[1])
     assert "block=(4, 8, 1)" in code

@@ -9,8 +9,9 @@ its threads (``CutePersistentReductionEmitter._plan_unrolled_masked_row``):
 each thread holds chunks of V elements ``threads * V`` apart in one constexpr
 loop, loaded and stored as packets predicated on the chunk's first index,
 its values kept in registers across the sweeps, and the threads combine with
-the cross-warp two-stage shared reduce.  A one-warp row takes the layout at
-V > 1.  Unmasked rows keep their layouts.
+the cross-warp two-stage shared reduce; a tensor the normalize sweep alone
+reads (a residual) loads as packets there.  A one-warp row takes the layout
+at V > 1.  Unmasked rows keep their layouts.
 """
 
 from __future__ import annotations
@@ -24,6 +25,13 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.ast_extension import statement_from_string
+from helion._compiler.cute.autotune.heuristics.cute_unrolled_masked_rows import (
+    CuteUnrolledMaskedRowHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_unrolled_masked_rows import (
+    unrolled_masked_row_seed_configs,
+)
 from helion._compiler.cute.autotune.search_surface import (
     cute_config_forms_unrolled_masked_row,
 )
@@ -32,9 +40,13 @@ from helion._compiler.cute.chunk_lanes import chunk_constant
 from helion._compiler.cute.chunk_lanes import chunk_lane_form
 from helion._compiler.cute.chunk_lanes import chunk_uniform_compare
 from helion._compiler.cute.chunk_lanes import reads_name
+from helion._compiler.cute.persistent_branch_vec import (
+    vectorize_branch_local_persistent_fragments,
+)
 from helion._testing import DEVICE
 from helion._testing import import_example
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_row_seed_kernels import argmax_rows
 import helion.language as hl
 
 pytestmark = [
@@ -109,6 +121,135 @@ def _cat_bn(
         y[56 * c + 224 * (r // 56) + r % 56] = (d * rstd.reshape([tile_c, 1])).to(
             y.dtype
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_residual(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    running_mean: torch.Tensor,
+    mean_out: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    # A BatchNorm whose output adds a residual laid out as its input (a
+    # ResNet block's), its running mean updated in place: the normalize
+    # sweep alone reads the residual.  Each access spells its index, as the
+    # inductor lowering emits them.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 672]).size(1)
+        c = tile_c.index.reshape([tile_c, 1])
+        v = x[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56]
+        res = residual[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56]
+        v = v.to(torch.float32)
+        mean = torch.sum(v, -1) / 672.0
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / 672.0
+        rstd = torch.rsqrt(var + 1e-5)
+        mean_out[tile_c] = mean
+        rm = running_mean[tile_c]
+        running_mean[tile_c] = rm * 0.9 + mean * 0.1
+        out = d * rstd.reshape([tile_c, 1]) + res.to(torch.float32)
+        y[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56] = out.to(
+            y.dtype
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_cat_residual(
+    x: torch.Tensor,
+    ra: torch.Tensor,
+    rb: torch.Tensor,
+    mean_out: torch.Tensor,
+    y: torch.Tensor,
+) -> None:
+    # The residual is a cat of two channel ranges, read in the normalize
+    # sweep alone: each part under its channel range.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 672]).size(1)
+        c = tile_c.index.reshape([tile_c, 1])
+        v = x[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56]
+        in_a = c < 2
+        resa = hl.load(
+            ra,
+            [56 * c + 112 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56],
+            extra_mask=in_a,
+        )
+        resb = hl.load(
+            rb,
+            [56 * (c - 2) + 112 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56],
+            extra_mask=c >= 2,
+        )
+        res = torch.where(in_a, resa.to(torch.float32), resb.to(torch.float32))
+        v = v.to(torch.float32)
+        mean = torch.sum(v, -1) / 672.0
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / 672.0
+        mean_out[tile_c] = mean
+        out = d * torch.rsqrt(var + 1e-5).reshape([tile_c, 1]) + res
+        y[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56] = out.to(
+            y.dtype
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_strided_residual(
+    x: torch.Tensor, residual: torch.Tensor, mean_out: torch.Tensor, y: torch.Tensor
+) -> None:
+    # A channels-last residual: its row steps by the channel count, so no
+    # packet holds its chunk.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 672]).size(1)
+        c = tile_c.index.reshape([tile_c, 1])
+        v = x[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56]
+        res = residual[c + 4 * hl.arange(rdim)]
+        v = v.to(torch.float32)
+        mean = torch.sum(v, -1) / 672.0
+        d = v - mean.reshape([tile_c, 1])
+        var = torch.sum(d * d, -1) / 672.0
+        mean_out[tile_c] = mean
+        out = d * torch.rsqrt(var + 1e-5).reshape([tile_c, 1]) + res.to(torch.float32)
+        y[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56] = out.to(
+            y.dtype
+        )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _bn_gated_residual(
+    x: torch.Tensor, residual: torch.Tensor, mean_out: torch.Tensor, y: torch.Tensor
+) -> None:
+    # The residual loads under a mask on the reduction's result: its guard
+    # term reads the reduced value, which a hoisted packet may not compute
+    # again.
+    for tile_c in hl.tile(4):
+        rdim = hl.zeros([tile_c, 672]).size(1)
+        c = tile_c.index.reshape([tile_c, 1])
+        v = x[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56]
+        v = v.to(torch.float32)
+        mean = torch.sum(v, -1) / 672.0
+        mean_out[tile_c] = mean
+        res = hl.load(
+            residual,
+            [56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56],
+            extra_mask=(mean > 0).reshape([tile_c, 1]),
+        )
+        out = v - mean.reshape([tile_c, 1]) + res.to(torch.float32)
+        y[56 * c + 224 * (hl.arange(rdim) // 56) + hl.arange(rdim) % 56] = out.to(
+            y.dtype
+        )
+
+
+def _residual_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
+    x, residual = (
+        torch.randn(_N * _C * _HW, device=device).to(torch.bfloat16) for _ in range(2)
+    )
+    running_mean = torch.randn(_C, device=device)
+    return (
+        x,
+        residual,
+        running_mean,
+        torch.empty(_C, device=device),
+        torch.empty_like(x),
+    )
 
 
 def _bn_args(device: torch.device | str = "cpu") -> tuple[torch.Tensor, ...]:
@@ -506,6 +647,321 @@ def test_a_resident_schedule_keeps_the_resident_layout() -> None:
         spec.cute_resident_reduction_blocks.discard(row)
 
 
+_FALLBACK = "helion._compiler.cute.persistent_branch_vec._dominating_definitions"
+
+
+def test_a_residual_read_after_the_reductions_loads_as_packets() -> None:
+    # The normalize sweep alone reads the residual, so the split leaves the
+    # loop-invariant parts of its address (``v = 56``) to the tail before
+    # that sweep, where the packets' chunk proof reads them: two predicated
+    # packets per thread, loaded after the reductions, as the input's are
+    # before them.
+    code = _code(_bn_residual, _residual_args(), _config(64, 8))
+    packets = _lines(code, "_cute_load_v16b_if(residual.iterator")
+    assert len(packets) == 2
+    assert _lines(code, "residual.iterator") == packets
+    assert len(_lines(code, "_cute_load_v16b_if(x.iterator")) == 2
+    first = code.index("_cute_load_v16b_if(residual.iterator")
+    assert code.rindex(TWO_STAGE) < first < code.rindex("for synthetic_lane_1 in")
+    with patch(_FALLBACK, return_value={}):
+        scalar = _code(_bn_residual, _residual_args(), _config(64, 8))
+    assert "_cute_load_v16b_if(residual" not in scalar
+    # The output's store takes its packets from the loop's own definitions.
+    for render in (code, scalar):
+        assert render.count("_cute_store_u16_vec(y.iterator") == 2
+
+
+def test_a_residual_cat_loads_each_part_under_its_channel_range() -> None:
+    code = _code(
+        _bn_cat_residual,
+        (
+            torch.randn(_N * _C * _HW).to(torch.bfloat16),
+            *(torch.randn(_N * 2 * _HW).to(torch.bfloat16) for _ in range(2)),
+            torch.empty(_C),
+            torch.empty(_N * _C * _HW, dtype=torch.bfloat16),
+        ),
+        _config(64, 8),
+    )
+    # Each part's packets load under its channel range (no load for the
+    # channels the other part holds), the row mask and the tensor's bound.
+    for part, channels in (
+        ("ra", "operator.lt(indices_0, 2) and"),
+        ("rb", "operator.ge(indices_0, 2) and"),
+    ):
+        packets = _lines(code, f"_cute_load_v16b_if({part}.iterator")
+        assert len(packets) == 2
+        assert _lines(code, f"{part}.iterator") == packets
+        assert all(channels in packet for packet in packets)
+
+
+def test_a_residual_no_packet_holds_keeps_scalar_loads() -> None:
+    # A channels-last residual steps by four along the row: its loads stay
+    # scalar beside the input's packets.
+    x = torch.randn(_N * _C * _HW).to(torch.bfloat16)
+    args = (x, torch.randn_like(x), torch.empty(_C), torch.empty_like(x))
+    code = _code(_bn_strided_residual, args, _config(64, 8))
+    assert len(_lines(code, "_cute_load_v16b_if(x.iterator")) == 2
+    loads = _lines(code, "residual.iterator")
+    assert loads and not any("_cute_load_v" in load for load in loads)
+
+
+@pytest.mark.parametrize(("threads", "vec"), [(256, 4), (64, 8)])
+def test_unmasked_rows_keep_their_consume_sweep_loads(threads: int, vec: int) -> None:
+    # rms_norm's weight is read in the normalize sweep alone: an unmasked
+    # row's markers never read the definitions before their loop.
+    bound, _args = _rms_bound(1024)
+    config = _rms_config(bound, threads, vec)
+    with (
+        patch(
+            "helion._compiler.cute.thread_budget.shared_memory_budget_bytes",
+            return_value=232448,
+        ),
+        patch(_FALLBACK) as dominating,
+    ):
+        bound.to_code(config)
+    dominating.assert_not_called()
+
+
+def test_a_gated_residual_keeps_the_reduction_out_of_its_guard() -> None:
+    # The residual's mask reads the reduced mean: its packets' guards read
+    # the reduced value by name and the division by the extent, so the
+    # combine runs once, before them.
+    x = torch.randn(_N * _C * _HW).to(torch.bfloat16)
+    args = (x, torch.randn_like(x), torch.empty(_C), torch.empty_like(x))
+    code = _code(_bn_gated_residual, args, _config(64, 8))
+    packets = _lines(code, "_cute_load_v16b_if(residual.iterator")
+    assert len(packets) == 2
+    assert not any(TWO_STAGE in packet for packet in packets)
+
+
+_SWEEP = "for synthetic_lane_1 in cutlass.range_constexpr(16):\n    pass"
+_CONSUME = (
+    "for synthetic_lane_1 in cutlass.range_constexpr(16):\n"
+    "    idx = base + synthetic_lane_1 // 8 * 512 + synthetic_lane_1 % 8\n"
+    "    value = _helion_persistent_branch_vec_load(1, 8, 'cutlass.BFloat16', '', "
+    "x.iterator + {address}, (x.iterator + {address}).load() if {mask} else "
+    "cutlass.BFloat16(0))"
+)
+
+
+def _vectorized(
+    tail: list[str], address: str, mask: str, renames: dict[str, str] | None = None
+) -> str:
+    """An unrolled masked row's consume loop, two 8-element chunks per
+    thread, after an earlier sweep and the ``tail``, as the branch-local
+    vectorizer leaves it."""
+    body = [
+        statement_from_string(_SWEEP),
+        *map(statement_from_string, tail),
+        statement_from_string(_CONSUME.format(address=address, mask=mask)),
+    ]
+    out = vectorize_branch_local_persistent_fragments(
+        body,
+        chunked_lanes={"synthetic_lane_1": 8},
+        predicated_lanes={"synthetic_lane_1": "idx"},
+        rename_groups=renames or {},
+    )
+    return "\n".join(map(ast.unparse, out))
+
+
+def test_a_tail_reassignment_reading_its_own_name_spells_no_bound() -> None:
+    # ``n = 16`` bounds the chunks at 16; ``n = 2; n = n * 8`` leaves ``n``
+    # without a definition (its value is not ``n * 8`` at the loop), so the
+    # load keeps its scalar mask.
+    assert "base + 0 + 0 < 16" in _vectorized(["n = 16"], "idx", "idx < n")
+    reassigned = _vectorized(["n = 2", "n = n * 8"], "idx", "idx < n")
+    assert "_cute_load_v16b_if" not in reassigned
+    assert "(x.iterator + idx).load() if idx < n" in reassigned
+
+
+def test_a_phi_write_in_the_tail_ends_the_definitions_reading_it() -> None:
+    # ``addr = k * 56`` proves the chunks; a branch reassigning ``k`` (as
+    # ``k_1``, one variable with ``k`` after the final rename) ends it, so
+    # the packets do not read ``k`` after the branch.
+    address, mask = "(idx + addr)", "idx + addr < 4096"
+    assert "k * 56 < 4096" in _vectorized(["addr = k * 56"], address, mask)
+    branch = ["addr = k * 56", "if c:\n    k_1 = k + 1"]
+    assert "_cute_load_v16b_if" not in _vectorized(branch, address, mask, {"k_1": "k"})
+
+
+def _family_seeds(bound: Any) -> list[helion.Config]:
+    """The unrolled masked row family's seeds among the compiler seeds."""
+    spec = bound.config_spec
+    if CuteUnrolledMaskedRowHeuristic.name not in spec.autotuner_heuristics:
+        return []
+    with bound.env:
+        return unrolled_masked_row_seed_configs(
+            bound.env, bound.host_function.device_ir, []
+        )
+
+
+def _layout_of(bound: Any, seed: helion.Config) -> tuple[object, ...]:
+    spec = bound.config_spec
+    (row,) = [b.block_id for b in bound.env.block_sizes if b.reduction]
+    config = seed.config
+    return (
+        config["block_sizes"],
+        spec.num_threads.config_get(config["num_threads"], row, 0),
+        spec.cute_vector_widths.config_get(config["cute_vector_widths"], row, 1),
+        spec.cute_reduction_reloads.config_get(
+            config["cute_reduction_reloads"], row, "auto"
+        ),
+    )
+
+
+def test_a_wide_padded_row_gets_the_unrolled_seeds_after_the_others() -> None:
+    # 256 threads at a packet, half a packet and scalar lanes, persistent,
+    # with register reloads (the running mean is written back in place);
+    # appended after every older seed, so the default and the first seeds
+    # stay as they were.
+    x = torch.randn(4 * 2 * 784).to(torch.bfloat16)
+    args = (x, torch.randn(2), torch.empty(2), torch.empty_like(x))
+    bound = cpu_bind(_bn_train_wide, args)
+    seeds = _family_seeds(bound)
+    assert [_layout_of(bound, seed) for seed in seeds] == [
+        ([1], 256, 8, "register"),
+        ([1], 256, 4, "register"),
+        ([1], 256, 1, "register"),
+    ]
+    spec = bound.config_spec
+    assert spec.compiler_seed_configs[-len(seeds) :] == seeds
+    generation = spec.create_config_generation()
+    for seed in seeds:
+        normalized = spec.normalized_config(seed)
+        assert normalized.config["reduction_loops"] == [None]
+        assert spec.normalized_config(normalized) == normalized
+        # The seed transfers to the flat search space with its layout.
+        _flat, canonical = generation.canonicalize_flat(generation.flatten(seed))
+        assert _layout_of(bound, canonical) == _layout_of(bound, seed)
+        assert canonical.config["reduction_loops"] == [None]
+
+
+@pytest.mark.parametrize(
+    ("width", "vec"),
+    [
+        (192, 8),
+        # 48 elements at 8 or 4 would leave most of the warp without a chunk.
+        (48, 2),
+    ],
+)
+def test_a_short_padded_row_gets_one_warp_rows(width: int, vec: int) -> None:
+    # One chunk per thread on a warp, four rows per CTA on four warps.
+    bound, _args = _rms_bound(width)
+    (seed,) = _family_seeds(bound)
+    assert _layout_of(bound, seed) == ([4], 32, vec, "register")
+    code = bound.to_code(bound.config_spec.normalized_config(seed))
+    assert "block=(32, 4, 1)" in code
+    assert set(_lane_loops(code)) == {f"cutlass.range_constexpr({vec})"}
+
+
+def test_a_row_past_256_threads_takes_the_fewest_whole_warps_that_fit() -> None:
+    # 12544 elements hold 56, 52 and 49 lanes per thread on 256 threads at
+    # V = 8, 4 and 1; 512 threads hold 32, 28 and 25.
+    bound, _args = _rms_bound(12544)
+    seeds = _family_seeds(bound)
+    assert [_layout_of(bound, seed) for seed in seeds] == [
+        ([1], 512, 8, "register"),
+        ([1], 512, 4, "register"),
+        ([1], 512, 1, "register"),
+    ]
+    for seed in seeds:
+        assert bound.config_spec.normalized_config(seed).config["reduction_loops"] == [
+            None
+        ]
+
+
+@pytest.mark.parametrize(
+    ("width", "reason"),
+    [
+        (1024, "an unmasked row keeps its layouts"),
+        (40000, "more than 32 lanes per thread at every seeded layout: it rolls"),
+        # 32 lanes on 1024 threads would spill out of 64 registers per thread.
+        (32128, "more than 32 lanes per thread on 512 threads"),
+        (24, "fewer chunks than half a warp at every seeded width"),
+    ],
+)
+def test_rows_outside_the_layout_get_no_seed(width: int, reason: str) -> None:
+    bound, _args = _rms_bound(width)
+    assert not _family_seeds(bound), reason
+    assert (
+        CuteUnrolledMaskedRowHeuristic.name
+        not in bound.config_spec.autotuner_heuristics
+    )
+
+
+@pytest.mark.parametrize(
+    ("width", "layouts"),
+    [
+        # The unpadded seeds hold this row persistent, 96 threads of 8 or 192
+        # of 4, and are preferred: the masked seeds of a 768-wide LayerNorm
+        # ran 51.9 to 54.8 us against 38.6 unpadded (7b097b88, GB300).
+        (768, []),
+        # 320 threads of a packet cover this row too, but no seed holds it
+        # unpadded (its unpadded config rolls at the reduction thread cap):
+        # the masked seeds are its only persistent ones.
+        (
+            2560,
+            [
+                ([1], 256, 8, "register"),
+                ([1], 256, 4, "register"),
+                ([1], 256, 1, "register"),
+            ],
+        ),
+    ],
+)
+def test_the_unpadded_seeds_are_preferred_to_the_masked_ones(
+    width: int, layouts: list[tuple[object, ...]]
+) -> None:
+    bound, _args = _rms_bound(width)
+    spec = bound.config_spec
+    (row,) = [b.block_id for b in bound.env.block_sizes if b.reduction]
+    unpadded = [
+        spec.num_threads.config_get(seed.config["num_threads"], row, 0)
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_unpadded_rows") is True
+        and seed.config.get("reduction_loops") == [None]
+    ]
+    assert (96 in unpadded) == (not layouts)
+    assert (CuteUnrolledMaskedRowHeuristic.name in spec.autotuner_heuristics) == (
+        bool(layouts)
+    )
+    if layouts:
+        seeds = _family_seeds(bound)
+        assert [_layout_of(bound, seed) for seed in seeds] == layouts
+        assert spec.compiler_seed_configs[-len(seeds) :] == seeds
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _rows_of_two_tile_axes(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_b, tile_s in hl.tile([x.size(0), x.size(1)]):
+        row = x[tile_b, tile_s, :].to(torch.float32)
+        rms = torch.rsqrt(torch.mean(row * row, -1, keepdim=True) + 1e-6)
+        out[tile_b, tile_s, :] = (row * rms * w[None, None, :].to(torch.float32)).to(
+            x.dtype
+        )
+    return out
+
+
+def test_a_row_no_seed_holds_unpadded_keeps_its_masked_seeds() -> None:
+    # 96 threads of 8 would cover these 768-wide rows unpadded, but beside
+    # two tile axes the unpadded family seeds none (it seeds a lone tile
+    # axis), so the masked seeds stay, after the others.
+    x = torch.empty(4, 8, 768, dtype=torch.bfloat16)
+    bound = cpu_bind(_rows_of_two_tile_axes, (x, torch.empty(768, dtype=x.dtype)))
+    spec = bound.config_spec
+    assert not any(
+        seed.config.get("cute_unpadded_rows") for seed in spec.compiler_seed_configs
+    )
+    seeds = _family_seeds(bound)
+    assert [_layout_of(bound, seed) for seed in seeds] == [
+        ([1, 1], 256, 4, "register"),
+        ([1, 1], 256, 1, "register"),
+        ([1, 4], 32, 8, "register"),
+    ]
+    assert spec.compiler_seed_configs[-len(seeds) :] == seeds
+
+
 def test_unmasked_rows_keep_their_layouts() -> None:
     # A power-of-two row is unmasked: several vectors per thread past one
     # warp still fold to a warp, and one vector per thread keeps its warps.
@@ -563,6 +1019,44 @@ def test_unrolled_rows_match_eager_and_repeat_bitwise(config: dict) -> None:
     ):
         torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(y.float(), expected[4].float(), rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="runs the kernel")
+def test_a_residual_row_matches_eager() -> None:
+    torch.manual_seed(0)
+    args = _residual_args(DEVICE)
+    x, residual, running_mean = args[:3]
+    rows = x.float().view(_N, _C, _HW).permute(1, 0, 2).reshape(_C, _NHW)
+    res = residual.float().view(_N, _C, _HW).permute(1, 0, 2).reshape(_C, _NHW)
+    mean = rows.mean(-1)
+    rstd = torch.rsqrt(rows.var(-1, unbiased=False) + 1e-5)
+    y = ((rows - mean[:, None]) * rstd[:, None] + res).to(torch.bfloat16)
+    bound = _bn_residual.bind(args)
+    compiled = bound.compile_config(_normalized(bound, _config(64, 8)))
+    trial = [a.clone() for a in args]
+    compiled(*trial)
+    torch.testing.assert_close(trial[2], running_mean * 0.9 + mean * 0.1)
+    torch.testing.assert_close(trial[3], mean, rtol=1e-5, atol=1e-5)
+    got = trial[4].float().view(_N, _C, _HW).permute(1, 0, 2).reshape(_C, _NHW)
+    torch.testing.assert_close(got, y.float(), rtol=1e-2, atol=1e-2)
+
+
+def test_a_padded_row_that_normalization_rolls_gets_no_seed() -> None:
+    # An argmax keeps its combine within a warp, so normalization rolls its
+    # 3136-wide row on any threads (cute_config_forms_unrolled_masked_row
+    # declines it).  Without the family's check of the normalized config it
+    # would add three seeds (256 threads at V = 8, 4 and 1), each normalizing
+    # to the row's loop of 32.
+    kernel = helion.kernel(backend="cute", static_shapes=True)(argmax_rows)
+    bound = cpu_bind(kernel, (torch.empty(64, 3136, dtype=torch.bfloat16),))
+    spec = bound.config_spec
+    assert not any(
+        seed.config.get("reduction_loops") == [None]
+        and spec.normalized_config(seed).config["reduction_loops"] != [None]
+        for seed in spec.compiler_seed_configs
+    )
+    assert CuteUnrolledMaskedRowHeuristic.name not in spec.autotuner_heuristics
 
 
 def _expr(source: str) -> ast.expr:
