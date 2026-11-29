@@ -119,7 +119,7 @@ settings between configurations.
 
 .. autoattribute:: Config.reduction_fusion
 
-   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. Trades global-memory bandwidth for register pressure, so it is autotuned.
+   Fold multiple independent looped reductions that read the same operand into one loop with a single shared load. On Metal it also folds a max and the sum of ``exp(x - max)`` into one loop (online softmax), which Metal does for rows longer than 64 KiB whatever this setting. Trades global-memory bandwidth for register pressure and arithmetic, so it is autotuned.
 ```
 
 ### Execution and Indexing

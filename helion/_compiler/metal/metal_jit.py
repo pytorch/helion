@@ -80,6 +80,8 @@ from .msl_ast_walker import select_masked_loads
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
+from .online_softmax import ONLINE_SOFTMAX_GLOBAL
+from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
 from .operand_elements import SPLIT_BUFFER
 from .operand_elements import kernel_constants
@@ -445,7 +447,22 @@ def _generate_msl_kernel(
         if dtype not in DTYPE_TO_METAL:
             raise ValueError(f"Unsupported Metal dtype: {dtype}")
     hints = _DropTritonHints()
-    body_stmts = defer_group_sums([hints.visit(s) for s in body_stmts], param_names)
+    body_stmts = [hints.visit(s) for s in body_stmts]
+    # The non-tensor arguments are baked in (``scalar_preamble``): a
+    # reduction loop's step among them.
+    baked = {
+        name: arg
+        for name, arg in zip(param_names, args, strict=True)
+        if type(arg) is int and name not in by_value
+    }
+    body_stmts = fuse_online_softmax(
+        body_stmts,
+        param_names,
+        baked,
+        requested=bool(fn_globals.get(ONLINE_SOFTMAX_GLOBAL)),
+        element_bytes={name: d.itemsize for name, d in tensor_dtypes.items()},
+    )
+    body_stmts = defer_group_sums(body_stmts, param_names)
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
     # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
