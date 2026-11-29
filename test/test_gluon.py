@@ -408,6 +408,22 @@ def column_softmax_stats(
     return peak, total, whole
 
 
+@helion.kernel(static_shapes=True, backend="gluon")
+def scaled_by_group_sums(x: torch.Tensor, coef: torch.Tensor) -> torch.Tensor:
+    """x times per-16-column coefficients summed over 4 row blocks: gathers with no
+    contiguity (each address repeats over 16 columns) beside the tile's own load."""
+    out = torch.empty_like(x)
+    flat = coef.view(-1)
+    for t, c in hl.tile(x.size(), block_size=[8, 512]):
+        acc = hl.zeros([t, c], dtype=torch.float32)
+        for k in hl.static_range(4):
+            rows = (k * x.size(0) + t.index)[:, None] * coef.size(1)
+            acc = acc + hl.load(flat, [rows + (c.index // 16)[None, :]])
+        xv = x[t, c].to(torch.float32)
+        out[t, c] = (xv * acc).to(torch.bfloat16)
+    return out
+
+
 def _asm(
     kernel: object, args: tuple[torch.Tensor, ...], **config: object
 ) -> tuple[dict[str, str], torch.Tensor]:
@@ -780,6 +796,19 @@ class TestGluon(TestCase):
         # sm_103, so a Triton that starts emitting one fails here.
         if torch.cuda.get_device_capability() == (10, 3):
             self.assertNotRegex(asm["ptx"], r"redux\.sync\.max[.a-zA-Z]*\.f32")
+
+    def test_gather_takes_its_neighbours_width(self) -> None:
+        # As Triton's coalesce, the gathers (one element per thread on their own)
+        # load in the vector layout of the tile's load and store beside them:
+        # re-issued there, not converted; no layout conversion is left.
+        x = torch.randn(8, 512, device=DEVICE, dtype=torch.bfloat16)
+        coef = torch.randn(32, 2048, device=DEVICE)
+        asm, out = _asm(scaled_by_group_sums, (x, coef), num_warps=8)
+        self.assertNotIn("ttg.convert_layout", asm["ttgir"])
+        self.assertEqual(asm["ttgir"].count("tt.load"), 5)
+        cols = torch.arange(512, device=DEVICE) // 16
+        acc = sum(coef[k * 8 : (k + 1) * 8, cols] for k in range(4))
+        torch.testing.assert_close(out, (x.float() * acc).to(torch.bfloat16))
 
     def test_pipelined_pointer_loads(self) -> None:
         # Pointer loads feeding a dot stream num_stages - 1 steps ahead (cp.async):
