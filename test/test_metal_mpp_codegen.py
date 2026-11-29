@@ -117,6 +117,141 @@ def one_seed_group_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def mm_store(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator, plus a bias read in the epilogue, stored into
+    ``out`` (whatever its dtype and strides)."""
+    m, k = x.size()
+    n = y.size(1)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + 0.5).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mm_store_masked(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored under a mask of its own."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.zeros([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        keep = (tile_n.index < 40)[None, :]
+        hl.store(out, [tile_m, tile_n], acc.to(x.dtype), extra_mask=keep)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def mm_store_last(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored into the last of ``z.size(0)``
+    matrices: a negative literal index into a dim of symbolic size, beside
+    tile dims of static strides."""
+    m = hl.specialize(x.size(0))
+    k = hl.specialize(x.size(1))
+    n = hl.specialize(y.size(1))
+    hl.specialize(x.stride(0))
+    hl.specialize(x.stride(1))
+    hl.specialize(y.stride(0))
+    hl.specialize(y.stride(1))
+    out = torch.zeros([z.size(0), m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[-1, tile_m, tile_n] = acc
+    return out
+
+
+_STORE_CONFIG = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
+
+
+class TestMppTileStore(unittest.TestCase):
+    """A store of an MPP group's whole tile into a tensor whose N dim has
+    unit stride writes the element loop's values into a cooperative tensor
+    of the tensor's dtype, then stores it to a view of the tile with one
+    ``cooperative_tensor::store``; any other store keeps its element-wise
+    form."""
+
+    def _msl(
+        self, dtype: torch.dtype, out: torch.Tensor | None, kernel=mm_store
+    ) -> str:
+        x, y = torch.randn(80, 96).to(dtype), torch.randn(96, 72).to(dtype)
+        args = (x, y) if kernel is mm_store_masked else (x, y, out)
+        return render_msl(kernel, args, _STORE_CONFIG)
+
+    def test_tile_store(self) -> None:
+        """fp16, bf16 and fp32 inputs store into their own dtype; the view
+        clips the edge tiles (80 x 72 over 32 x 64)."""
+        for dtype, msl_type in (
+            (torch.float16, "half"),
+            (torch.bfloat16, "bfloat"),
+            (F32, "float"),
+        ):
+            with self.subTest(dtype=dtype):
+                msl = self._msl(dtype, torch.empty(80, 72, dtype=dtype))
+                self.assertRegex(
+                    msl,
+                    r"auto _mpp_store0 = _mpp_op_0\.get_destination_cooperative_"
+                    rf"tensor<[^;]*, {msl_type}>\(\);",
+                )
+                self.assertIn(f"_mpp_store0[_ei] = static_cast<{msl_type}>(", msl)
+                self.assertRegex(
+                    msl,
+                    rf"auto _mpp_store0_view = tensor<device {msl_type}, "
+                    r"dextents<int32_t, 2>, tensor_inline>\(out \+ [^;]*"
+                    r"\(int\)metal::min\(\(long\)\(72\) - \(long\)\(offset_1\), "
+                    r"\(long\)64\), \(int\)metal::min\(\(long\)\(80\) - "
+                    r"\(long\)\(offset_0\), \(long\)32\)\), "
+                    r"metal::array<int32_t, 2>\(\{1, 72\}\)\);",
+                )
+                self.assertIn("_mpp_store0.store(_mpp_store0_view);", msl)
+                self.assertNotIn("out[", msl)
+
+    def test_element_stores(self) -> None:
+        """A column-major output (MPP's destination handle lists N first and
+        has no transpose flag), a dtype the op's destination can't take
+        (half inputs, bfloat output), a store with a mask of its own, a
+        stride past int32 (MPP tensor handles hold int32 strides) and a
+        negative literal index into a dim of symbolic size, which no view
+        names, keep the element-wise store."""
+        h = torch.float16
+        wide = torch.empty_strided((1, 32), (2**31, 1))
+        last = (torch.randn(64, 32), torch.randn(32, 64), torch.randn(3, 1, 1))
+        for name, msl in (
+            ("column-major", self._msl(h, torch.empty(72, 80, dtype=h).T)),
+            (
+                "bfloat from half",
+                self._msl(h, torch.empty(80, 72, dtype=torch.bfloat16)),
+            ),
+            ("masked", self._msl(h, None, mm_store_masked)),
+            (
+                "stride past int32",
+                render_msl(
+                    mm_store,
+                    (torch.randn(1, 32), torch.randn(32, 32), wide),
+                    helion.Config(block_sizes=[16, 32, 32], metal_matmul="mpp"),
+                ),
+            ),
+            (
+                "last of a symbolic dim",
+                render_msl(
+                    mm_store_last,
+                    last,
+                    helion.Config(block_sizes=[32, 32, 32], metal_matmul="mpp"),
+                ),
+            ),
+        ):
+            with self.subTest(store=name):
+                self.assertIn("matmul2d_descriptor", msl)
+                self.assertNotIn("_mpp_store", msl)
+                self.assertIn("out[", msl)
+
+
 class TestMppCodegen(unittest.TestCase):
     def test_dot_the_planner_skips_keeps_every_dot_scalar(self) -> None:
         """An hl.dot without an acc argument outside its K loop's body is no

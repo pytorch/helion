@@ -34,6 +34,8 @@ from typing import Iterator
 
 from ... import exc
 from ._constants import SIMD_WIDTH
+from .coop_layout import DestinationOp
+from .coop_layout import same_destination_layout
 from .fragment_lines import element_reads
 from .fragment_lines import emit_hold_loop
 from .fragment_lines import emit_line_loop
@@ -172,6 +174,14 @@ class EmitState:
     #: Whether the kernel runs on the GPU here, which the register operands'
     #: layouts are then probed on (``coop_layout``).
     on_gpu: bool = False
+    #: The launch's threads per threadgroup, when it fixes them.
+    threads: int | None = None
+    #: Each cooperative root of an op on device or threadgroup tensors at
+    #: the threadgroup's scope (not a register op's) to the op
+    #: (:func:`_coop_tile_store`).
+    coop_ops: dict[str, DestinationOp] = dataclasses.field(default_factory=dict)
+    #: How many cooperative tile stores the kernel has named.
+    tile_stores: int = 0
     #: Each tensor argument's MSL element type, which a register run's
     #: packed codes are read as (``bit_windows``).
     tensor_types: dict[str, str] = dataclasses.field(default_factory=dict)
@@ -505,6 +515,9 @@ def _emit_coop_acc(
             ]
         )
     else:
+        state.coop_ops[name] = DestinationOp(
+            tm, tn, tk, bool(lhs_t), bool(rhs_t), lhs, rhs, acc_dtype
+        )
         parts.extend(
             [
                 (
@@ -525,56 +538,39 @@ def _emit_coop_acc(
             # SIMD groups split its K loop (``mpp_registers.register_split``):
             # the others add their tiles to 0.
             value = f"({SIMDGROUP} == 0 ? {value} : 0.0f)"
-        if atom is not None:
-            # A register op's accumulator, indexed by constants only (as its
-            # element loops are, :func:`_unrolled_elements`): one loop over
-            # its iterator keeps it out of registers for the whole kernel.
-            parts += [
-                f"{pad}#pragma clang loop unroll(full)",
-                (
-                    f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
-                    f"{name}[_e] = {value};"
-                ),
-            ]
-        else:
-            parts.append(
-                f"{pad}for (auto _it = {name}.begin(); _it != {name}.end(); _it++) "
-                f"*_it = {value};"
-            )
+        # Indexed by constants only, as its element loops are
+        # (:func:`_unrolled_elements`): one loop over its iterator keeps the
+        # accumulator out of registers for the whole kernel.
+        parts += [
+            f"{pad}#pragma clang loop unroll(full)",
+            (
+                f"{pad}for (ushort _e = 0; _e < {name}.get_capacity(); _e++) "
+                f"{name}[_e] = {value};"
+            ),
+        ]
     else:
         # The staged seed (``mpp_matmul``'s ``_mpp_coop``): every thread's
         # writes are visible before any element reads them, and every element
         # has read the tile before any thread writes it again, as the next
         # tile of an enclosing loop does.  Elements past a rounded block are
         # never read, so they keep no value.
+        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
         parts.extend(
-            [
-                f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);",
-                *_coop_elements(name, pad, block_m, block_n),
-                f"{pad}    *_it = {seed}[_e_m * {block_n} + _e_n];",
-                f"{pad}}}",
-                f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);",
-            ]
+            _unrolled_elements(
+                name,
+                name,
+                pad,
+                state,
+                lambda ind: [f"{' ' * ind}*_it = {seed}[_e_m * {block_n} + _e_n];"],
+                clip=True,
+            )
         )
+        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
     state.declare(name)
     state.coop[name] = name
     state.coop_group[name] = (gid, dtypes)
     if any(k.arg == "fold" for k in call.keywords):
         state.coop_fold.add(name)
-
-
-def _coop_elements(coop: str, pad: str, block_m: int, block_n: int) -> list[str]:
-    """The head of a loop over the elements of ``coop`` that lie inside its
-    ``block_m`` x ``block_n`` block, with each element's row and column in
-    ``_e_m`` and ``_e_n``; the caller closes it."""
-    return [
-        f"{pad}for (auto _it = {coop}.begin(); _it != {coop}.end(); _it++) {{",
-        f"{pad}    if (!{coop}.is_valid_element(_it)) continue;",
-        f"{pad}    auto _md = {coop}.get_multidimensional_index(_it);",
-        f"{pad}    int _e_n = (int)_md[0];",
-        f"{pad}    int _e_m = (int)_md[1];",
-        f"{pad}    if (_e_m >= {block_m} || _e_n >= {block_n}) continue;",
-    ]
 
 
 def _emit_coop_materialize(
@@ -587,17 +583,19 @@ def _emit_coop_materialize(
     coop, buf = (_ast_expr_to_msl(a) for a in call.args[:2])
     cols = ast.literal_eval(call.args[2])
     root = state.coop[coop]
-    block_m, block_n = state.coop_tile[root]
-    assert block_n == cols
+    assert state.coop_tile[root][1] == cols
+    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
     parts.extend(
-        [
-            f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);",
-            *_coop_elements(coop, pad, block_m, block_n),
-            f"{pad}    {buf}[_e_m * {cols} + _e_n] = *_it;",
-            f"{pad}}}",
-            f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);",
-        ]
+        _unrolled_elements(
+            coop,
+            root,
+            pad,
+            state,
+            lambda ind: [f"{' ' * ind}{buf}[_e_m * {cols} + _e_n] = *_it;"],
+            clip=True,
+        )
     )
+    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
 
 
 def _coop_view(
@@ -816,10 +814,13 @@ def _emit_for(
 
     - ``range(...)`` / ``tl.range(...)`` → C-style ``for (int v = ..; ...)``
     - ``_helion_mpp_elements(coop, ...)``
-      → MPP cooperative_tensor iteration ``for (auto _it = coop.begin();
-      _it != coop.end(); _it++)`` with the tensor's names substituted by
-      ``(*_it)`` in the body, or a fragment group's unrolled loop over the
-      elements each lane holds (``fragment_mma.fragment_elements``)
+      → a loop over a cooperative tensor's elements unrolled over the
+      thread's slots (:func:`_unrolled_elements`), with the tensor's names
+      substituted by ``(*_it)`` in the body, or a fragment group's unrolled
+      loop over the elements each lane holds
+      (``fragment_mma.fragment_elements``).  A loop that ends in a tile
+      store puts its values into a cooperative tensor, then stores that
+      after the loop (:func:`_coop_tile_store`)
     - ``_helion_mpp_fragments(acc, steps, facts, tables, k_step, split)`` → a
       fragment group's op over one K tile (``fragment_mma.emit_fragment_run``)
 
@@ -908,11 +909,6 @@ def _emit_for(
         }
         if root in state.fragments:
             element_subs |= element_reads(state, root, stmt)
-        # A register op's accumulator is one SIMD group's: unrolled, its
-        # element loop indexes it by constants, which keeps it in registers.
-        unroll = (
-            any(k.arg == "unroll" for k in it.keywords) or root in state.register_atoms
-        )
         # Partners' tensors (``mpp_matmul._classify_partner_uses``) hold the
         # same element at each slot as this one: read at the loop's.
         partners = {
@@ -922,17 +918,16 @@ def _emit_for(
             for r in ast.literal_eval(k.value)
         }
         if partners:
-            assert unroll and root not in state.fragments, root
+            assert root not in state.fragments, root
             element_subs |= {
                 name: f"{r}[_ei]" for name, r in state.coop.items() if r in partners
             }
         if root in state.coop_fold:
             # A fold's update reads its product's element at its own slot: the
             # two tensors hold the same element at each index
-            # (``mpp_matmul._plan_fold``).  Only an unrolled loop has a slot
-            # index: an MPP update loop is unrolled (``elementize``), and a
-            # fragment element loop always is (``fragment_elements``), its
-            # slot ``_fi``.
+            # (``mpp_matmul._plan_fold``), the slot ``_ei`` of an MPP element
+            # loop (:func:`_unrolled_elements`) or ``_fi`` of a fragment one
+            # (``fragment_elements``).
             gid = state.coop_group[root][0]
             products = {
                 r
@@ -940,19 +935,7 @@ def _emit_for(
                 if g == gid and r not in state.coop_fold
             }
             product_names = {name for name, r in state.coop.items() if r in products}
-            if root in state.fragments:
-                slot = state_atom(state).element("")
-            else:
-                reads = {
-                    n.id
-                    for s in stmt.body
-                    for n in ast.walk(s)
-                    if isinstance(n, ast.Name)
-                }
-                assert unroll or not reads & product_names, (
-                    "a fold's element loop that reads its product is not unrolled"
-                )
-                slot = "[_ei]"
+            slot = state_atom(state).element("") if root in state.fragments else "[_ei]"
             element_subs |= {
                 name: f"{state.coop[name]}{slot}" for name in product_names
             }
@@ -961,27 +944,25 @@ def _emit_for(
             # The loop reads a staged vector's tile: after its staging writes.
             parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
 
+        tile_store = _coop_tile_store(stmt, root, state)
+        stmts = stmt.body if tile_store is None else stmt.body[:-1]
+
         def body(ind: int) -> list[str]:
             lines: list[str] = []
             with state.isolated_scope():
-                _emit_stmts(
-                    stmt.body, lines, indent=ind, state=state, subs=element_subs
-                )
+                _emit_stmts(stmts, lines, indent=ind, state=state, subs=element_subs)
+                if tile_store is not None:
+                    lines.append(tile_store.put(" " * ind, element_subs))
             return lines
 
         if root in state.fragments:
             parts.extend(fragment_elements(coop, root, pad, state, body))
-        elif unroll:
-            parts.extend(_unrolled_elements(coop, root, pad, state, body))
         else:
-            parts.append(
-                f"{pad}for (auto _it = {coop}.begin(); _it != {coop}.end(); _it++) {{"
-            )
-            parts.extend(
-                _element_head(coop, root, pad, state, f"!{coop}.is_valid_element(_it)")
-            )
-            parts.extend(body(indent + 4))
-            parts.append(f"{pad}}}")
+            if tile_store is not None:
+                parts.append(f"{pad}{tile_store.declaration()}")
+            parts.extend(_unrolled_elements(coop, root, pad, state, body))
+            if tile_store is not None:
+                parts.extend(tile_store.store(pad))
         if fenced:
             # Every element has read the tile before its next writes.
             parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
@@ -1069,13 +1050,113 @@ def _emit_for(
         emit_register_combine(register_runs, parts, pad, state)
 
 
+@dataclasses.dataclass
+class _TileStore:
+    """A store of an MPP group's tile (``mpp_matmul.tile_store_keyword``)
+    written as a cooperative tensor of the stored tensor's type: the element
+    loop puts each value at its slot (:meth:`put`), then one
+    ``cooperative_tensor::store`` writes the tensor to a view of the tile
+    (:meth:`store`)."""
+
+    name: str
+    gid: int
+    op: DestinationOp
+    dtype: str
+    #: The view's ``tensor, (origin, extent, size, stride) per dim``.
+    args: list[ast.expr]
+    outer: list[ast.expr]
+    blocks: tuple[int, int]
+    value: ast.expr
+
+    def declaration(self) -> str:
+        return (
+            f"auto {self.name} = _mpp_op_{self.gid}.get_destination_cooperative_"
+            f"tensor<{self.op.left}, {self.op.right}, {self.dtype}>();"
+        )
+
+    def put(self, pad: str, subs: dict[str, str]) -> str:
+        value = _ast_expr_to_msl(self.value, subs=subs)
+        return f"{pad}{self.name}[_ei] = static_cast<{self.dtype}>({value});"
+
+    def store(self, pad: str) -> list[str]:
+        """The view and the store, in a block of their own; a store whose
+        outer index lies outside its dim stores nothing (the element-wise
+        form doesn't check such an index, which no valid program has).  The
+        view's tile dims run from their loops' offsets to the tensor's end
+        (``tile_store_keyword``), so they are live."""
+        view = f"{self.name}_view"
+        decls, live, handle = _coop_view(
+            self.args,
+            self.dtype,
+            view,
+            (True, True),
+            self.blocks,
+            self.outer,
+            views=set(),
+        )
+        inner = pad + "    "
+        body = [handle, f"{self.name}.store({view});"]
+        lines = [f"{pad}{{", *(inner + d for d in decls)]
+        if live:
+            lines.append(f"{inner}if ({' && '.join(live)}) {{")
+            lines.extend(f"{inner}    {line}" for line in body)
+            lines.append(f"{inner}}}")
+        else:
+            lines.extend(inner + line for line in body)
+        lines.append(f"{pad}}}")
+        return lines
+
+
+def _coop_tile_store(stmt: ast.For, root: str, state: EmitState) -> _TileStore | None:
+    """The cooperative form of the store that ends element loop ``stmt``
+    over ``root``, if it has one: a tile store
+    (``mpp_matmul.tile_store_keyword``) of an op at the threadgroup's scope
+    on device or threadgroup tensors whose destination of the stored type
+    keeps its accumulator's slots (``coop_layout.same_destination_layout``),
+    with no SIMD groups splitting a K loop.  A store into a staging tile,
+    and a fragment group's or a register op's, keeps its element-wise
+    form."""
+    last = stmt.body[-1] if stmt.body else None
+    call = tl_store(last.value) if isinstance(last, ast.Expr) else None
+    if call is None:
+        return None
+    tile = next((k.value for k in call.keywords if k.arg == "tile"), None)
+    op = state.coop_ops.get(root)
+    if tile is None or op is None or state.split > 1 or state.threads is None:
+        return None
+    assert isinstance(tile, ast.Tuple)
+    *dims, outer, dtype, block_m, block_n = tile.elts
+    dtype_name = ast.literal_eval(dtype)
+    if not same_destination_layout(
+        op, dtype_name, state.threads // SIMD_WIDTH, state.on_gpu
+    ):
+        return None
+    base = call.args[0]
+    while isinstance(base, ast.BinOp):
+        base = base.left
+    assert isinstance(base, ast.Name) and isinstance(outer, ast.List)
+    name = f"_mpp_store{state.tile_stores}"
+    state.tile_stores += 1
+    return _TileStore(
+        name,
+        state.coop_group[root][0],
+        op,
+        dtype_name,
+        [ast.Name(base.id, ast.Load()), *dims],
+        list(outer.elts),
+        (ast.literal_eval(block_m), ast.literal_eval(block_n)),
+        call.args[1],
+    )
+
+
 def _element_head(
-    coop: str, root: str, pad: str, state: EmitState, skip: str
+    coop: str, root: str, pad: str, state: EmitState, skip: str, clip: bool = False
 ) -> list[str]:
     """The head of an element loop's body: skip the element when ``skip``
-    holds or it lies past a rounded block, else bind its row and column to
-    ``_e_m`` and ``_e_n``.  A cooperative tensor's multidimensional index is
-    (column, row)."""
+    holds or it lies past a rounded block (past the block whatever the
+    descriptor with ``clip``), else bind its row and column to ``_e_m`` and
+    ``_e_n``.  A cooperative tensor's multidimensional index is (column,
+    row)."""
     m0 = n0 = ""
     if root in state.coop_grid:
         # A grid run's accumulator covers its SIMD group's sub-tile.
@@ -1086,7 +1167,7 @@ def _element_head(
         f"{pad}    int _e_n = (int)_md[0]{n0};",
         f"{pad}    int _e_m = (int)_md[1]{m0};",
     ]
-    if root in state.coop_rounded:
+    if clip or root in state.coop_rounded:
         block_m, block_n = state.coop_tile[root]
         lines.append(f"{pad}    if (_e_m >= {block_m} || _e_n >= {block_n}) continue;")
     return lines
@@ -1104,21 +1185,24 @@ def _unrolled_elements(
     pad: str,
     state: EmitState,
     body: Callable[[int], list[str]],
+    clip: bool = False,
 ) -> list[str]:
-    """An element loop that runs once per iteration of an enclosing loop (an
-    accumulator's update), any of a register op's accumulator, whose tensor
-    a loop over its iterator keeps out of registers for the whole kernel, or
-    one that reads its partners at its slot
-    (``mpp_matmul._classify_partner_uses``), unrolled over a compile-time
-    bound on the thread's element slots: the op's tile over the threadgroup's threads,
-    at least ``_MIN_UNROLLED_ELEMENTS``.  Unrolled, every slot index is a
+    """A loop over the elements of a cooperative tensor (every element loop
+    but a fragment group's), unrolled over a compile-time bound on the
+    thread's element slots: the op's tile over the threadgroup's threads, at
+    least ``_MIN_UNROLLED_ELEMENTS``.  Unrolled, every slot index is a
     constant, so each element stays in its register and the compiler hoists
-    the slot's validity and position out of the enclosing loop; a loop over
-    the tensor's iterator does neither, which costs as much again as the op
-    on a 64x64x32 int8 tile (measured on an M4).  A remainder loop covers
-    the slots past the bound, if a layout has more, so the bound only
-    affects speed.  Each slot is the index ``_ei`` (``mpp_matmul._plan_fold``
-    reads a fold's product at it)."""
+    the slot's validity and position out of any enclosing loop.  A loop over
+    the tensor's iterator does neither: it keeps the whole tensor out of
+    registers for the whole kernel, which costs as much again as the op on a
+    64x64x32 int8 tile (measured on an M4), and up to 7% of a 1024 x 12288 x
+    1024 fp16 GEMM whose store loop ran over it (M5 Max).  A remainder loop
+    covers the slots past the bound, if a layout has more, so the bound only
+    affects speed.  Each slot is the index ``_ei``, at which partners
+    (``mpp_matmul._classify_partner_uses``) and a fold's product
+    (``mpp_matmul._plan_fold``) are read.  ``clip`` skips the elements past
+    the block (:func:`_element_head`), as a copy to or from a block-sized
+    threadgroup tile does."""
     tm, tn = state.coop_dims[root]
     threads = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z)"
     if root in state.register_atoms:
@@ -1147,7 +1231,7 @@ def _unrolled_elements(
     ):
         lines.extend(head)
         lines.append(f"{pad}    auto _it = {coop}.begin() + _ei;")
-        lines.extend(_element_head(coop, root, pad, state, skip))
+        lines.extend(_element_head(coop, root, pad, state, skip, clip))
         lines.extend(body(len(pad) + 4))
         lines.append(f"{pad}}}")
     lines.append(f"{pad}}}")
