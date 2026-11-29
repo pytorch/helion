@@ -173,28 +173,51 @@ def _staged_rows(
     lowering holds a stage to.  ``None`` when the target or the kernel's
     loads are unknown.
 
-    It shapes the seeds only (``_tiled_entries``).  The lowering charges the
-    stage of each config exactly and refuses the one that exceeds the shared
-    memory (``resident_reductions._plan``).
+    It shapes the seeds only (``_tiled_entries``, and the staged twins that
+    ``_seed_configs`` plants).  The lowering charges the stage of each config
+    exactly and refuses the one that exceeds the shared memory
+    (``resident_reductions._plan``).
     """
     capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
     limit = target_facts.static_smem_limit(env.config_spec.target_device_capability)
     if limit is not None:
         capacity = min(capacity, limit)
-    accesses = host_tensor_accesses(device_ir)
-    if capacity <= 0 or accesses is None:
+    tensors = _row_tensors(device_ir, features)
+    if capacity <= 0 or not tensors:
         return None
-    row = sum(
-        features * tensor.dtype.itemsize
+    row = sum(features * tensor.dtype.itemsize for tensor in tensors)
+    return max(0, capacity - _STAGE_SLACK_BYTES) // row
+
+
+def _row_tensors(device_ir: DeviceIR, features: int) -> list[torch.Tensor] | None:
+    """The tensors the kernel loads rows of ``features`` from, which are
+    taken to be those it loads whose last dim is ``features``; ``None`` when
+    its loads are unknown."""
+    accesses = host_tensor_accesses(device_ir)
+    if accesses is None:
+        return None
+    return [
+        tensor
         for name, tensor in accesses.tensors.items()
         if name in accesses.loaded
         and tensor.ndim >= 2
         and isinstance(tensor.shape[-1], int)
         and tensor.shape[-1] == features
-    )
-    if row == 0:
+    ]
+
+
+def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
+    """The features in 16 bytes of the rows the kernel loads, one async copy
+    or vector load: 4 of a 32-bit row, 8 of a 16-bit one.  ``None`` for rows
+    of any other element size, and when the rows' element sizes differ or
+    are unknown."""
+    sizes = {
+        tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()
+    }
+    if len(sizes) != 1:
         return None
-    return max(0, capacity - _STAGE_SLACK_BYTES) // row
+    (size,) = sizes
+    return 16 // size if size in (2, 4) else None
 
 
 def _occupancy_coarse(rows: int, coarse: int) -> int | None:
@@ -495,7 +518,13 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
     ) -> list[Config] | None:
         """The lattice's seeds and their occupancy twins, with those of the
         entries derived from the row's length (``_vector_row_entries``,
-        ``_tiled_entries``) when ``with_vector_rows``."""
+        ``_tiled_entries``) when ``with_vector_rows``, and then the 4-wide
+        twins of the 8-wide entries for a kernel of 32-bit rows.
+
+        The twins wait for ``with_vector_rows`` as the derived entries do.
+        Without it the list is the lattice's own, whose one-row staged seeds
+        ``pipeline_depth_seed_configs`` deepens, and none of those is
+        8-wide."""
         plan = cls._plan(env, device_ir)
         if plan is None:
             return None
@@ -560,6 +589,28 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             entry = (_coarse_tile(spec, plan, coarse), threads, vector, group, schedule)
             if entry not in scheduled:
                 scheduled.append(entry)
+        if with_vector_rows and _packet_vector(device_ir, plan.features) == 4:
+            # The lattice's and the vector rows' 8-wide vectors are 16 bytes
+            # of a 16-bit row.  A 32-bit row's are 4-wide, which ran it a
+            # third faster (4096 fp32 features over 256 threads: 34.3 us
+            # against 45.5 us): the same entries with them, after the
+            # existing ones, which keep their rank.  A 32-bit row is twice
+            # the bytes, so a staged twin takes the largest row group, of
+            # its entry's halved down to one, whose two slots the shared
+            # memory holds (8192 fp32 features: one row), and none when not
+            # even one row's do.
+            staged_rows = _staged_rows(env, device_ir, plan.features)
+            for coarse, threads, vector, rows, schedule in tuple(scheduled):
+                if vector != 8:
+                    continue
+                if schedule == "pipelined" and staged_rows is not None:
+                    while rows > 1 and 2 * rows > staged_rows:
+                        rows //= 2
+                    if 2 * rows > staged_rows:
+                        continue
+                packet = (coarse, threads, 4, rows, schedule)
+                if packet not in scheduled:
+                    scheduled.append(packet)
         for coarse, threads, vector, rows, schedule in scheduled:
             block_sizes = {plan.coarse_block: coarse, plan.row_block: 1}
             if any(
