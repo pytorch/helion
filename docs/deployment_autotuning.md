@@ -914,11 +914,14 @@ times with different `HELION_AOT_MODE` settings:
    heuristic generator pick a small config subset that performs well
    *across all shapes*, not just on the shape it was originally tuned
    for.
-3. **`evaluate`** — fit a decision tree over the measurement matrix
-   and emit the heuristic file (see *Generated artifacts* below for
-   the layout).  Each tree leaf names a config index, and the
-   companion list of configs is the output of subset selection from
-   the measure phase.
+3. **`evaluate`** — first the runner's `build` step, which runs no
+   benchmark, fits a decision tree over the measurement matrix and
+   emits the heuristic file (see *Generated artifacts* below for the
+   layout).  Each tree leaf names a config index, and the companion
+   list of configs is the output of subset selection from the measure
+   phase.  The runner then scores the heuristic against the
+   measurements and runs the benchmark once more, with
+   `HELION_AOT_MODE=evaluate`.
 
 Useful runner flags (run `python -m helion.autotuner.aot_runner --help`
 for the full list):
@@ -954,7 +957,8 @@ AOT cache can find it at runtime.
     │   └── measure_<hardware_id>.log        # stdout/stderr of the measure phase
     ├── tuned_configs_<hardware_id>.json     # collect output: best config per shape
     ├── measurements_<hardware_id>.csv       # measure output: timing matrix
-    └── heuristic_summary_<hardware_id>.json # evaluate output: subset-selection report
+    ├── heuristic_<kernel>.py                # build output: per-kernel copy, the lookup's last resort
+    └── heuristic_summary_<hardware_id>.json # build output: subset-selection report
 
 <your kernel source dir>/
 ├── my_kernel.py                             # kernel source
@@ -968,7 +972,12 @@ compute capability used for runtime lookup (e.g. `cuda_sm100`,
 
 Only the heuristic file is meant to be checked in — it is the entire
 runtime artifact.  Everything under the data directory is disposable
-per-run state used to build the heuristic.
+per-run state used to build the heuristic.  That includes the per-kernel
+copy `heuristic_<kernel>.py`: it is what the runner's evaluate phase
+scores against the measurements, and what a benchmark run with
+`HELION_AOT_DATA_DIR` naming the run directory falls back to when no
+heuristic is found in `$HELION_HEURISTIC_DIR` or next to the kernel's
+source (see *Runtime lookup* below).
 
 ### Heuristic file format
 
@@ -1001,8 +1010,9 @@ they do not need to follow the project's lint rules.
 
 ### Runtime lookup and compute-capability fallback
 
-At kernel-call time, `AOTAutotuneCache` looks for a heuristic file in
-this order:
+At kernel-call time, `AOTAutotuneCache` and, in evaluate mode, the key
+function of an `aot_kernel` look for a heuristic file in this order, so
+a kernel's cache key and its config come from one file:
 
 1. `$HELION_HEURISTIC_DIR` if set (useful for A/B-comparing heuristics
    generated under different conditions).
@@ -1012,6 +1022,22 @@ this order:
    within the same device family — e.g. on `sm120`, Helion tries
    `sm120`, `sm100`, `sm90`, ... in order.  A single tuned heuristic
    can therefore serve multiple GPU generations with the same ISA.
+4. `heuristic_<kernel>.py` in the AOT data directory:
+   `$HELION_AOT_DATA_DIR`, by default `.helion_aot` under the working
+   directory.  The runner writes this file into its run directory, a
+   subdirectory of `--output-dir`, so a deployment finds it only when
+   `HELION_AOT_DATA_DIR` names that directory.  Like every heuristic
+   file it is Python that Helion executes, and by default it is found
+   under the working directory of the process.  Its name carries no
+   device or compute capability, so keep it to the hardware it was
+   tuned on.
+
+An `aot_kernel` reads its key function once, at its first call, and
+keeps the file it read it from: the bindings it makes later select their
+configs from that file, also when `HELION_AOT_DATA_DIR` or the working
+directory has changed since.  A kernel with a CuTe structural policy
+keeps its key function in the same way, but looks its model file up for
+each binding.
 
 If no file is found, the cache falls back to the kernel's default
 config and prints a one-time warning naming the AOT runner.
