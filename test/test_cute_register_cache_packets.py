@@ -143,10 +143,13 @@ def test_only_register_caches_are_private_memory() -> None:
     assert _accesses(_CACHE.replace("_fuse_cache_0", "fragment")) == frozenset()
 
 
-# The row reloaded from memory in every sweep, then held in registers.
+# The row reloaded from memory in every sweep, then held in registers, and
+# held in registers with the bounds the launch proves dropped, as its seed
+# spells it (``CuteLaneSplitCtaRowHeuristic``).
 _FORMS: list[dict[str, object]] = [
     {"cute_reduction_reloads": ["gmem"]},
     {"cute_reduction_reloads": ["register"]},
+    {"cute_reduction_reloads": ["register_prefetch"], "cute_proven_bounds": True},
 ]
 
 

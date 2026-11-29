@@ -754,10 +754,9 @@ def test_reduction_tile_heuristic_seeds_multiwarp_vector_row(
     _assert_reduces_once_per_reduction(code, reductions=1, group_span=threads)
 
 
-@pytest.mark.parametrize("width", [1000, 128, 2048])
+@pytest.mark.parametrize("width", [1000, 128])
 def test_reduction_tile_heuristic_skips_rows_without_the_layout(width: int) -> None:
-    # 1000: masked (non power-of-two) row; 128: 16 threads is below one warp;
-    # 2048: wider than the persistent thread budget (rolled instead).
+    # 1000: masked (non power-of-two) row; 128: 16 threads is below one warp.
     bound, _arguments = _bind_rms_norm(256, width, torch.bfloat16)
     host = bound.host_function
     assert host is not None
@@ -769,30 +768,58 @@ def test_reduction_tile_heuristic_skips_rows_without_the_layout(width: int) -> N
     )
     seeds = CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir)
     expected = [CuteReductionTileHeuristic.get_seed_config(bound.env, host.device_ir)]
-    rolled = CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
-        bound.env, host.device_ir
-    )
-    if width == 2048:
-        # Two whole 1024-wide chunks: 64 threads x two V8 packets per trip.
-        assert rolled is not None
-        reduction = _reduction_block_id(bound)
-        threads_index = bound.config_spec.num_threads.valid_block_ids().index(reduction)
-        assert rolled.reduction_loops == [1024]
-        assert rolled.num_threads[threads_index] == 64
-        expected.append(rolled)
-        one_packet = CuteReductionTileHeuristic.one_packet_rolled_row_seed_config(
-            bound.env, rolled
+    # 1000 is not a whole number of 16-element thread slices; 128 gives 8
+    # threads.
+    assert (
+        CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
+            bound.env, host.device_ir
         )
-        assert one_packet is not None
-        expected.append(one_packet)
-    else:
-        # 1000 is not a whole number of 16-element thread slices; 128 gives
-        # 8 threads.
-        assert rolled is None
+        is None
+    )
     expected.extend(
         CuteReductionTileHeuristic.warp_rows_seed_configs(bound.env, host.device_ir)
     )
     assert seeds == expected
+
+
+def test_a_row_past_the_thread_budget_seeds_its_vector_rows_then_rolls() -> None:
+    # 2048 elements pass the persistent thread budget, but 256 threads of one
+    # 16-byte packet (128 of a 32-byte one) cover them, a row the
+    # normalization keeps persistent; the rolled rows follow: two whole
+    # 1024-wide chunks, 64 threads x two V8 packets per trip.
+    bound, _arguments = _bind_rms_norm(256, 2048, torch.bfloat16)
+    host = bound.host_function
+    assert host is not None
+    spec = bound.config_spec
+    threads_index = spec.num_threads.valid_block_ids().index(_reduction_block_id(bound))
+    vector, wide = (
+        CuteReductionTileHeuristic.multiwarp_vector_row_seed_config(
+            bound.env, host.device_ir, packet_bytes=packet_bytes
+        )
+        for packet_bytes in (16, 32)
+    )
+    assert vector is not None and wide is not None
+    for seed, threads in ((vector, 256), (wide, 128)):
+        assert seed.num_threads[threads_index] == threads
+        assert spec.normalized_config(seed).reduction_loops == [None]
+    rolled = CuteReductionTileHeuristic.two_packet_rolled_row_seed_config(
+        bound.env, host.device_ir
+    )
+    assert rolled is not None
+    assert rolled.reduction_loops == [1024]
+    assert rolled.num_threads[threads_index] == 64
+    one_packet = CuteReductionTileHeuristic.one_packet_rolled_row_seed_config(
+        bound.env, rolled
+    )
+    assert one_packet is not None
+    assert CuteReductionTileHeuristic.get_seed_configs(bound.env, host.device_ir) == [
+        CuteReductionTileHeuristic.get_seed_config(bound.env, host.device_ir),
+        vector,
+        wide,
+        rolled,
+        one_packet,
+        *CuteReductionTileHeuristic.warp_rows_seed_configs(bound.env, host.device_ir),
+    ]
 
 
 def test_reduction_tile_heuristic_seeds_the_rolled_row_as_one_packet() -> None:

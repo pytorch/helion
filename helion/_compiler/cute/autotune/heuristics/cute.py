@@ -41,6 +41,7 @@ from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
 from .....autotuner.config_spec import _CUTE_VECTOR_WIDTH_CHOICES
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from .....autotuner.config_spec import get_valid_eviction_policies
+from .....exc import InvalidConfig
 from .....language._gelu_tanh_approx import _gelu_erf
 from .....language._gelu_tanh_approx import _gelu_tanh_approx
 from .....language._tracing_ops import _host_tensor
@@ -1059,6 +1060,7 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         device_ir: DeviceIR,
         *,
         packet_bytes: int = 16,
+        block_id: int | None = None,
     ) -> Config | None:
         """One ``packet_bytes`` vector per thread across a warp-aligned CTA.
 
@@ -1066,22 +1068,36 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         V exactly covers each thread's slice, so the layout needs
         ``num_threads = N / V`` on the reduction block.  Requires a persistent
         (unrolled) static power-of-two extent -- a dynamic extent is masked and
-        never vectorized, whatever its size hint -- and at least one full warp
-        of threads.  ``packet_bytes=32`` seeds the SM100 32-byte packet (half
-        the threads, one LDG.256 per thread: batch_softmax's 1024-wide fp16
-        rows run at quack's speed with 64 threads x V16 where 128 x V8 is 5%
-        and the rolled forms 10-25% slower).
+        never vectorized, whatever its size hint -- and whole warps of threads,
+        at least one and at most the reduction thread cap: the threads, not
+        the extent, meet the cap.  ``packet_bytes=32`` seeds the SM100 32-byte
+        packet (half the threads, one LDG.256 per thread: batch_softmax's
+        1024-wide fp16 rows run at quack's speed with 64 threads x V16 where
+        128 x V8 is 5% and the rolled forms 10-25% slower).
+
+        ``block_id`` is the reduced row, by default the block of the kernel's
+        reduction loop.  A row with a loop is left persistent (``None`` in
+        its ``reduction_loops`` slot); past the cap it takes the layout where
+        the normalized seed stays persistent and gets no seed where it rolls
+        (``two_packet_rolled_row_seed_config`` seeds the rolled form).  It
+        stays persistent where ``cute_config_forms_wide_vector_row`` keeps it
+        so (2048 bf16 elements on 256 threads of one 16-byte packet), and
+        where the row's ``reduction_loops`` slot is pinned
+        (``persistent_reason``), which normalization never rolls.  A row
+        without one (``CuteLooplessVectorRowHeuristic``) is persistent at any
+        width, so only its ``N / V`` threads must fit the budget, and the
+        seed names no loop.
         """
         spec = env.config_spec
-        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         max_threads = spec.max_reduction_threads or 1024
-        block_id = rl_spec.block_id
+        if block_id is None:
+            block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        looped = block_id in spec.reduction_loops.valid_block_ids()
         extent = _cute_static_block_extent(env, block_id)
         if extent is None:
             return None
         if (
-            extent > max_threads
-            or extent & (extent - 1)
+            extent & (extent - 1)
             or block_id not in spec.num_threads.valid_block_ids()
             or block_id not in spec.cute_vector_widths.valid_block_ids()
         ):
@@ -1097,18 +1113,78 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if vec not in choices or extent % vec:
             return None
         threads = extent // vec
-        if threads < 32 or threads % 32:
+        if threads < 32 or threads % 32 or threads > max_threads:
             return None
         seed: dict[str, Any] = {
             "block_sizes": [1] * len(spec.block_sizes),
             "num_threads": _seq_config_list(spec.num_threads, {block_id: threads}),
-            "reduction_loops": [None],
-            "cute_vector_widths": _seq_config_list(
-                spec.cute_vector_widths, {block_id: vec}
-            ),
-            **cls._row_reload_entries(spec, block_id),
         }
-        return Config(**seed)
+        if looped:
+            seed["reduction_loops"] = _seq_config_list(
+                spec.reduction_loops, {block_id: None}
+            )
+        seed["cute_vector_widths"] = _seq_config_list(
+            spec.cute_vector_widths, {block_id: vec}
+        )
+        seed.update(cls._row_reload_entries(spec, block_id))
+        config = Config(**seed)
+        if looped and extent > max_threads:
+            # Past the cap, normalization rolls a row that
+            # ``cute_config_forms_wide_vector_row`` declines (an argmax's, a
+            # kernel of several roots'): without this check 64 x 2048 bf16
+            # argmax rows get two more seeds that normalize to its loop of 32,
+            # and two root loops of 2048-wide sums two that normalize to a
+            # loop of 1024.  No train or carried kernel has one;
+            # test_a_row_past_the_cap_that_rolls_takes_no_one_vector_seed
+            # pins the argmax rows.
+            try:
+                normalized = spec.normalized_config(config)
+            except InvalidConfig:
+                return None
+            if (
+                spec.reduction_loops.config_get(normalized.reduction_loops, block_id, 0)
+                is not None
+                or spec.num_threads.config_get(normalized.num_threads, block_id, 0)
+                != threads
+            ):
+                return None
+        return config
+
+    @classmethod
+    def past_cap_vector_row_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """The one-vector rows ``get_seed_configs`` plants for a row whose
+        reduction loop slot is past the reduction thread cap
+        (``multiwarp_vector_row_seed_config``: the 16-byte packet and, on
+        SM100, the 32-byte one), none for a row within the cap.
+        ``postprocess_seed_configs`` drops them where the seeds before them
+        take row-stream retention twins."""
+        spec = env.config_spec
+        if not spec.reduction_loops:
+            return []
+        block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        extent = _cute_static_block_extent(env, block_id)
+        if extent is None or extent <= (spec.max_reduction_threads or 1024):
+            return []
+        return cls.vector_row_seed_configs(env, device_ir)
+
+    @classmethod
+    def vector_row_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, block_id: int | None = None
+    ) -> list[Config]:
+        """The one-vector rows of ``multiwarp_vector_row_seed_config`` over
+        ``block_id``, in the order ``get_seed_configs`` plants them: the
+        16-byte packet, then, where the target loads them, the 32-byte one
+        (twice the vector width, so never the same seed)."""
+        seeds = [
+            cls.multiwarp_vector_row_seed_config(
+                env, device_ir, packet_bytes=packet_bytes, block_id=block_id
+            )
+            for packet_bytes in (16, 32)
+            if packet_bytes == 16 or _loads_32_byte_packets(env.config_spec)
+        ]
+        return [seed for seed in seeds if seed is not None]
 
     ROLLED_ROW_PACKETS_PER_THREAD = 2
 
@@ -1369,13 +1445,8 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if primary is None:
             return None
         seeds = [primary]
-        for packet_bytes in (16, 32):
-            if packet_bytes == 32 and not _loads_32_byte_packets(env.config_spec):
-                continue
-            alternate = cls.multiwarp_vector_row_seed_config(
-                env, device_ir, packet_bytes=packet_bytes
-            )
-            if alternate is not None and alternate not in seeds:
+        for alternate in cls.vector_row_seed_configs(env, device_ir):
+            if alternate not in seeds:
                 seeds.append(alternate)
         rolled = cls.two_packet_rolled_row_seed_config(env, device_ir)
         if rolled is not None and rolled not in seeds:

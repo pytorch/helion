@@ -105,6 +105,9 @@ from helion._compiler.cute.autotune.heuristics.cute_launch_bounds import (
 from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import (
     CuteRolledClusterPacketHeuristic,
 )
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteLaneSplitCtaRowHeuristic,
+)
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_KV_ORDER_KEY
 from helion._compiler.cute.cute_flash import FLASH_CAUSAL_LOOP_SPLIT_KEY
@@ -4457,9 +4460,14 @@ class TestHeuristicRegistry(TestCase):
         self.assertNotIn(CuteFullChunkRowHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CuteRolledClusterPacketHeuristic, CUTE_HEURISTICS)
         self.assertNotIn(CutePointwiseMinBlocksHeuristic, CUTE_HEURISTICS)
+        self.assertNotIn(CuteLaneSplitCtaRowHeuristic, CUTE_HEURISTICS)
         self.assertEqual(
             CUTE_SEED_FACT_HEURISTICS,
-            (CuteRolledClusterPacketHeuristic, CutePointwiseMinBlocksHeuristic),
+            (
+                CuteRolledClusterPacketHeuristic,
+                CutePointwiseMinBlocksHeuristic,
+                CuteLaneSplitCtaRowHeuristic,
+            ),
         )
         self.assertEqual(
             CuteBackend().seed_fact_heuristics(), CUTE_SEED_FACT_HEURISTICS
