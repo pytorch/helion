@@ -37,6 +37,10 @@ carry do (a packed weight's low and high codes)::
     acc_1 = static_cast(float, acc_copy + sum_lo)
     acc = static_cast(float, acc_1 + sum_hi)
 
+A K tile of one element per thread sums inside its add,
+``acc = static_cast(float, acc_copy + helion_red.group_sum(...))``; the
+rewrite first gives such a sum its own statement, as above.
+
 The accumulator is then a chain of plain copies and these adds, in the
 loop body's order, from a read of the name the loop carries to the
 statement that assigns it, each link reading the name the link before it
@@ -66,6 +70,8 @@ import copy
 import dataclasses
 from typing import Iterable
 from typing import Iterator
+from typing import TypeGuard
+from typing import cast
 
 GROUP_SUM = "group_sum"
 _NS = "helion_red"
@@ -116,6 +122,18 @@ def _is_float_cast(node: ast.expr) -> bool:
     )
 
 
+def _is_group_sum(node: ast.expr) -> TypeGuard[ast.Call]:
+    """Whether ``node`` is a ``helion_red.group_sum(...)`` call."""
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == GROUP_SUM
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == _NS
+        and len(node.args) >= 3
+    )
+
+
 def _group_sum(stmt: ast.stmt) -> tuple[str, ast.Call] | None:
     """(target, call) of ``target = helion_red.group_sum(...)``."""
     target = _target(stmt)
@@ -123,16 +141,45 @@ def _group_sum(stmt: ast.stmt) -> tuple[str, ast.Call] | None:
         return None
     assert isinstance(stmt, ast.Assign)
     call = stmt.value
-    if (
-        isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Attribute)
-        and call.func.attr == GROUP_SUM
-        and isinstance(call.func.value, ast.Name)
-        and call.func.value.id == _NS
-        and len(call.args) >= 3
-    ):
-        return target, call
-    return None
+    return (target, call) if _is_group_sum(call) else None
+
+
+def _name_inline_sums(body: list[ast.stmt], taken: set[str]) -> None:
+    """Give a sum that is an operand of an add, ``target = [cast] (other +
+    [cast] sum)`` or the reverse, its own statement before the add,
+    ``target_sum = sum``, which the add then reads: the form
+    :func:`_group_sum` matches.  An add of two sums names the first, which
+    the rewrite then leaves in the loop, as an add of no name it does.  The
+    statement runs where the add did, so the kernel computes the same
+    whether or not the sum moves."""
+    at = 0
+    while at < len(body):
+        stmt = body[at]
+        target = _target(stmt)
+        add = None if target is None else _uncast(cast("ast.Assign", stmt).value)
+        if isinstance(add, ast.BinOp) and isinstance(add.op, ast.Add):
+            for side in ("left", "right"):
+                # The innermost float cast around the operand, or the add.
+                holder: ast.expr = add
+                operand = getattr(add, side)
+                while _is_float_cast(operand):
+                    holder = operand
+                    operand = cast("ast.Call", operand).args[1]
+                if not _is_group_sum(operand):
+                    continue
+                name = f"{target}_sum"
+                while name in taken:
+                    name += "_"
+                taken.add(name)
+                ref = ast.Name(name, ast.Load())
+                if holder is add:
+                    setattr(add, side, ref)
+                else:
+                    cast("ast.Call", holder).args[1] = ref
+                body.insert(at, _assign(name, operand))
+                at += 1
+                break
+        at += 1
 
 
 def _target(stmt: ast.stmt) -> str | None:
@@ -198,6 +245,7 @@ def _defer(
     if not _ascending_range(loop):
         return [], []
     body = loop.body
+    _name_inline_sums(body, taken)
     assigned = _assigned(body) | {
         n.id for n in ast.walk(loop.target) if isinstance(n, ast.Name)
     }
