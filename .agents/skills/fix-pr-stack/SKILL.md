@@ -164,7 +164,11 @@ commits again (one `scripts/autoreview.py <first changed>~..HEAD` run covers
 them; answer its defects and continue it with `--resume <id>`, AGENTS.md,
 Continuing a review) and refresh their `autoreview passed: ...` lines, keeping each line above
 its `stack-info:` trailer; a commit without a current line is not ready to
-submit. Then, only if something changed since the last submit:
+submit. A rebase in step 3 is no such change by itself: a commit whose own
+lines are the same after it (the same `git patch-id` of its `-U0` patch)
+keeps its line without a review, and one that the rebase changed is reviewed
+again (AGENTS.md, Recording the review). Then, only if something changed
+since the last submit:
 
 Before submitting, run `stack-pr view -H <submit head sha>`: every commit must
 show its pull request number. A commit without one lost its `stack-info:` line

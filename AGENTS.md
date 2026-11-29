@@ -358,7 +358,13 @@ the pull request description.
   `Testing:` paragraph naming the lanes or commands run, the GPUs, the pass and
   fail counts, and anything you could not run. Flag compatibility-relevant
   changes explicitly (Compatibility guardrails). Write for the reviewer, not as
-  a log of your session.
+  a log of your session. Describe the commit itself and leave out its place
+  in the stack: no position or count ("the ninth of 19 commits", "this stack
+  has 16 commits"), and of another commit no more than this one needs to be
+  understood. Such statements go stale whenever the stack is reshaped, and
+  the review of this commit does not see the others. Where the message has
+  to refer to another commit, as a `Review notes:` item does for the later
+  commit that uses what a finding calls unused, name it by its title.
 - Last line: the review record, `autoreview passed: claude, codex`, naming the
   reviewers that ran in the passing review (Code Review). It sits above the
   `stack-info:` trailer once stack-pr has added one. A commit without it is not
@@ -397,7 +403,8 @@ a duplicate pull request on the next submit). Aim for a stack where
   about 15 commits;
 - no `fixup!` or `WIP` commits remain and every message follows the conventions;
 - every commit ends with its `autoreview passed:` line from a review of its
-  current content, or of each of the commits squashed into it.
+  current code, or of each of the commits squashed into it (Recording the
+  review says which changes keep the line).
 
 ### After the stack is submitted
 
@@ -406,10 +413,13 @@ changes into the commit of the pull request they belong to (`--fixup` and
 `--autosquash`), keep the `stack-info:` trailer as the last line of every
 message, and do not squash pull requests together or reorder them. A commit
 changed beyond folding in fixes for its own review needs a new passing review,
-and its `autoreview passed:` line refreshed, before it is submitted again. Work that
-belongs to no existing pull request becomes a new commit at the bottom of the
-stack. Run `stack-pr submit` again only inside the fix-pr-stack skill or when
-the user asks; add `--update-body` when you changed commit messages.
+and its `autoreview passed:` line refreshed, before it is submitted again; a
+change to its message or to comments alone needs none, and neither does a
+rebase that leaves the commit's own lines as they were (Recording the
+review). Work that belongs to no existing pull request becomes a new commit
+at the bottom of the stack. Run `stack-pr submit` again only inside the
+fix-pr-stack skill or when the user asks; add `--update-body` when you
+changed commit messages.
 
 ### Rebasing onto origin/main
 
@@ -426,8 +436,10 @@ git rebase origin/main
 Drop or shrink local commits that duplicate work that landed, and say so in
 the commit message. Resolve conflicts keeping both intents; never `--skip` one
 of your commits. After a rebase that overlapped your files, rerun the affected
-lanes. Submitted stacks are rebased inside fix-pr-stack only, because every
-rebase re-runs CI for the whole stack.
+lanes. A rebased commit keeps its review line when its own lines are the same
+after the rebase, and needs a new review when they are not (Recording the
+review gives the check). Submitted stacks are rebased inside fix-pr-stack
+only, because every rebase re-runs CI for the whole stack.
 
 ## Fix What You Find
 
@@ -563,7 +575,7 @@ that holds it and what you checked on `origin/main`.
 ```
 Review notes:
 - Not valid: "make division_dtype private". The CuTe backend imports it
-  in the division commit of this stack.
+  in "[cutedsl] Lower integer division by its dtype".
 - Not valid: "require the Metal checks for printer changes". A new rule
   for contributors; raised with the user instead.
 - Deferred: "an int32 torch.fmax chain of negated values is wrong".
@@ -632,19 +644,40 @@ set of findings about code that did not change.
 - A round that passes prints the `autoreview passed:` line as a first run
   does (Recording the review). Its review ends with `LGTM` and may hold
   suggestions and the reviewers' replies to your message above that line.
+- Any worktree of the repository continues a session: `--resume <id>`
+  finds it in the worktree that ran its last round, moves it to the one the
+  round runs in, and tells the reviewers that the files are read there from
+  now on. So the next round of a commit that was reviewed in a scratch
+  worktree can run wherever the commit is `HEAD` after it was integrated,
+  rebased or amended (`--resume <id> --head`): in that scratch worktree
+  again, in a new one, or in the stack's own worktree when the commit is
+  its tip. For a commit below the tip, a scratch worktree leaves the
+  stack's worktree on its branch and free to edit (Worktrees). The
+  session's file is in the logs of the worktree that ran its last round,
+  so removing that worktree removes the session; run a round elsewhere
+  first when the review is not over.
 - Start a new review, without `--resume`, for another change (the next
   commit, the whole stack before handing back), for a change you rewrote
   rather than fixed, and when the session cannot be continued: the run said
   that its review cannot be resumed (a target other than the uncommitted
   work, `--head`, or revisions and ranges has no code that two rounds could
-  compare), the session belongs to another checkout (a worktree continues
-  its own sessions), or the round fails because a reviewer's own session no
-  longer exists (`No conversation found`, `no rollout found`; the sessions
-  and the refs are kept for about 30 days). Starting over in that last case
-  is not working around a broken tool. Any other failure of a resumed round
-  is one, as for a first run; it leaves the saved session as it was, or with
-  the round half done (Code Review), so the same command runs the round
-  again or completes it.
+  compare), the session belongs to another clone of the repository, or the
+  round fails because a reviewer's own session no longer exists (`No
+  conversation found`, `no rollout found`; the sessions and the refs are
+  kept for about 30 days). Starting over in that last case is not working
+  around a broken tool. Any other failure of a resumed round is one, as for
+  a first run; it leaves the saved session as it was, or with the round
+  half done (Code Review), so the same command runs the round again or
+  completes it.
+- Starting over is also yours to choose when what the reviewers remember
+  would no longer help: so much has changed since the session's last round
+  that little of what they read still stands (a rebase that reworked the
+  commit, a redesign), or the dependencies changed in a major way (a new
+  version of a package that the change builds on, such as the CuTe DSL).
+  A later round reads only what changed in the repository, so a conclusion
+  that the reviewers drew from the old version of an installed package
+  would stand. A new review reads everything again, the installed packages
+  included, at the cost of a first read.
 
 ### Recording the review
 
@@ -669,10 +702,49 @@ autoreview passed: claude, codex
   deferred to `KNOWN_GAPS.md`, with another round behind every claimed defect
   classified as invalid and every deferral that needs one (that section
   says which). Use the reviewers that ran in it.
-- The line goes stale when its commit changes after the review other than by
-  folding in fixes for that review or by a squash that keeps it (next item):
-  new work, a split, a conflict resolution in a rebase, a fix for a CI
-  failure. Remove it and review again.
+- The line goes stale when the code of its commit changes after the review
+  other than by folding in fixes for that review or by a squash that keeps
+  it (last item): new work, a split, a rebase that changed the commit's own
+  lines (next item), a fix for a defect that something other than the
+  review found (your own tests, a CI failure). Remove it and review again;
+  the session's next round reviews only the change (Continuing a review).
+- A rebase keeps the line when the commit's own change is the same after
+  it: the lines the commit adds and removes, whatever happened to the lines
+  around them. That covers a pick without a conflict, and a conflict that
+  was about the surrounding lines alone (`origin/main` added an import
+  beside the commit's import, or another entry to the list the commit
+  extends) and was resolved by keeping both sides. Do not judge by eye
+  whether the lines are the same. Compare the commit before and after the
+  rebase:
+
+  ```
+  git show -U0 <sha before> | git patch-id --verbatim
+  git show -U0 <sha after> | git patch-id --verbatim
+  ```
+
+  The first word of each output is the id of the commit's added and removed
+  lines, whitespace included, without their context and line numbers.
+  (`--stable` ignores whitespace, and would pass a line whose indentation
+  changed.) The commit from before the rebase is in `git reflog`, and it is
+  the head of its pull request's branch until the next submit. With the
+  same id the line stays, and no review is needed. With another id the
+  rebase changed the commit: the resolution dropped, added or adapted a
+  line of its own, or the commit was reconciled with work that landed. Then
+  the line is stale, as for any other change of its code.
+
+  The id says what the lines are, not where they sit. In a conflict you
+  resolved, see that the commit's lines stand where they stood, in the same
+  block and at the same place among the lines they depend on: a resolution
+  that moved them changed the commit, and its line is stale. Nor does the
+  id compare the commit with the code it now sits on, which a rebase can
+  change under a commit that picked cleanly. So the lanes rerun after the
+  rebase (Rebasing onto origin/main) are part of the rule: a failure that
+  takes a fix in the commit makes its line stale like any other fix.
+- The line stays when only the commit message or comments change: a
+  reworded or corrected message, a `Testing:` paragraph brought up to date,
+  a comment made right. Such a change needs no new review. The message and
+  the comments still have to be true: the next review that reads the commit
+  checks them against the code.
 - A squash of commits that each carry the line keeps it, naming only the
   reviewers named in every one of them. When no reviewer is named in all of
   them, or the squash takes in a commit without the line (unless that commit
@@ -684,7 +756,8 @@ autoreview passed: claude, codex
 Do not run it when `HELION_AUTOREVIEW_SESSION` is set: you are then the
 reviewer or fixer it launched. Review only the checkout you work in (`--head`,
 no arguments, or a range); for an older commit, check it out in a worktree and
-run that worktree's own `scripts/autoreview.py --head`.
+run that worktree's own `scripts/autoreview.py --head`. Any worktree continues
+that review later (Continuing a review).
 
 ## Worktrees
 
