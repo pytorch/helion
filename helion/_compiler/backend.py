@@ -758,6 +758,22 @@ class Backend(abc.ABC):
         """
         return True
 
+    def joins_factory_extents(self, host_function: HostFunction) -> bool:
+        """Whether device IR types this kernel's factory tensors of static
+        dims on the dims of the full slices their padded extents pinned
+        (``CompileEnvironment.renew_factory_pinned_extents``).
+
+        A backend that pads factory tensors types ``weight.new_zeros(n)``
+        with the next power of two of ``n``.  An op between that tensor and a
+        full slice of ``n`` elements then pins the slice's dim to the power
+        of two, and the reductions over the pinned values take a second dim
+        of that size: the one axis has two block ids.  A backend whose lanes
+        need no power-of-two extent may give such a kernel one dim for the
+        axis instead, as a power-of-two ``n`` has.  The default keeps the
+        padded literal.
+        """
+        return False
+
     @property
     def requires_shape_specialized_module(self) -> bool:
         """Whether distinct ``static_shapes`` specializations must compile to

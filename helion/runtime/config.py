@@ -380,8 +380,9 @@ class Config(Mapping[str, object]):
                 an ``hl.reduce`` reduces keeps its padded slots, which fold
                 the reduce's ``other``. A kept row that the code generator
                 then runs on another row's threads (a full slice beside
-                another) or as a resident reduction refuses the config. Off
-                by default.
+                another) refuses the config. A resident reduction does not
+                read the knob: it runs its row unpadded whenever the config's
+                threads tile it in whole lanes. Off by default.
                 The sums run in another order (a fold of each thread's vector,
                 then across lanes and warps, rather than across 32 scalar lanes
                 and one warp), and without the masked loads' branches LLVM may

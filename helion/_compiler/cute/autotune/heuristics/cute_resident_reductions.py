@@ -24,6 +24,8 @@ from .cute_nest_storage import proven_apart
 from .cute_nest_storage import reduces
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .....autotuner.config_spec import ConfigSpec
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
@@ -83,7 +85,7 @@ def _vector_row_entries(features: int) -> list[tuple[int, int, int, int, str]]:
     ):
         return []
     threads = features // 8
-    if threads % 32 or not 32 <= threads <= MAX_THREADS_PER_BLOCK:
+    if features % 8 or threads % 32 or not 32 <= threads <= MAX_THREADS_PER_BLOCK:
         return []
     return [(32, threads, 8, rows, "pipelined") for rows in (4, 2)]
 
@@ -188,7 +190,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         ):
             return None
         features = int(reduction.numel)
-        if features <= 0 or features & (features - 1):
+        if features <= 0:
             return None
         for info in device_ir.graphs:
             for node in info.graph.nodes:
@@ -218,8 +220,14 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     isinstance(value, torch.Tensor)
                     and value.ndim >= 1
                     and value.dtype == torch.float32
-                    and isinstance(value.shape[-1], int)
-                    and value.shape[-1] == features
+                    and (
+                        value.shape[-1] == features
+                        if isinstance(value.shape[-1], int)
+                        # A row length that is no power of two is typed by
+                        # the reduction dim's symbol instead of an integer.
+                        else features & (features - 1) != 0
+                        and value.shape[-1]._sympy_() == reduction.symbol()
+                    )
                     and isinstance(output, torch.Tensor)
                     and output.dtype == torch.float32
                 ):
@@ -458,6 +466,52 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds or None
+
+    @classmethod
+    def local_tree_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, seeds: Sequence[Config]
+    ) -> list[Config]:
+        """The resident seeds of ``seeds`` whose feature threads the local
+        summation tree fits, in order: the tree pairs complete subtrees of a
+        thread's lanes (``resident_reductions._local_tree_update``), a power
+        of two of them.  A row whose length is no power of two also has
+        thread counts that tile it otherwise (2560 features: 128 threads of
+        20 lanes), which the lowering refuses with the tree.  A seed whose
+        threads do not tile the row is none of this family's: it keeps the
+        tree it was offered before.
+        """
+        plan = cls._plan(env, device_ir)
+        result = []
+        for seed in seeds:
+            if seed.config.get("cute_reduction_schedule") not in (
+                "resident",
+                "pipelined",
+            ):
+                continue
+            counts = seed.config.get("num_threads")
+            threads = (
+                [
+                    count
+                    for item, count in zip(
+                        env.config_spec.num_threads, counts, strict=False
+                    )
+                    if item.block_id == plan.reduction_block
+                ]
+                if plan is not None and isinstance(counts, list)
+                else []
+            )
+            if (
+                plan is not None
+                and len(threads) == 1
+                and isinstance(threads[0], int)
+                and threads[0] > 0
+                and plan.features % threads[0] == 0
+            ):
+                lanes = plan.features // threads[0]
+                if lanes & (lanes - 1):
+                    continue
+            result.append(seed)
+        return result
 
     @classmethod
     def pipeline_depth_seed_configs(

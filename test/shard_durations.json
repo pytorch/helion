@@ -327,6 +327,7 @@
  "test/test_cute_register_tile_reductions.py": 10.1,
  "test/test_cute_register_tile_schedule.py": 5.4,
  "test/test_cute_reshape_store_reread.py": 2.0,
+ "test/test_cute_resident_row_widths.py": 13.8,
  "test/test_cute_resident_sequence.py": 49.3,
  "test/test_cute_resolved_load_mask.py": 11.3,
  "test/test_cute_role_warp_width.py": 11.9,

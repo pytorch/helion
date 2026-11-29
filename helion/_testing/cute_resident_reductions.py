@@ -34,24 +34,30 @@ _TENSORS = ("x", "dy", "weight", "mean", "scale", "out", "partial")
 _LAYOUT = ResidentReductionLayout(0, _FEATURES, 1, _FEATURES, 1, "column")
 
 
-def _source(*, rows: int = 3, width: int = 1, bounded: bool = False) -> str:
-    index = feature_index_expression(
-        dataclasses.replace(_LAYOUT, vector_width=width), "lane"
+def _layout(features: int, width: int) -> ResidentReductionLayout:
+    return dataclasses.replace(
+        _LAYOUT, feature_extent=features, lane_extent=features, vector_width=width
     )
+
+
+def _source(
+    *, rows: int = 3, width: int = 1, bounded: bool = False, features: int = _FEATURES
+) -> str:
+    index = feature_index_expression(_layout(features, width), "lane")
     end = (
         "cutlass.Int32(cutlass.Int32(8) if cutlass.Int32(8) < cutlass.Int32(row_limit) else cutlass.Int32(row_limit))"
         if bounded
         else f"cutlass.Int32({rows})"
     )
     return f"""
-for lane in range({_FEATURES}):
+for lane in range({features}):
     column = {index}
     carry = cutlass.Float32(initial)
     w = (weight.iterator + cutlass.Int32(column)).load()
     for row in range(cutlass.Int32(0), {end}):
         old_carry = carry
-        x_value = (x.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).load()
-        gradient = (dy.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).load()
+        x_value = (x.iterator + cutlass.Int32(row) * {features} + cutlass.Int32(column)).load()
+        gradient = (dy.iterator + cutlass.Int32(row) * {features} + cutlass.Int32(column)).load()
         mean_value = (mean.iterator + cutlass.Int32(row)).load()
         scale_value = (scale.iterator + cutlass.Int32(row)).load()
         centered = x_value - mean_value
@@ -62,14 +68,14 @@ for lane in range({_FEATURES}):
         product = weighted * normalized
         reduced_product = cutlass.Float32(_helion_lane_reduce(product, 'sum', cutlass.Float32(0), threads_in_group=1))
         reduced_gradient = cutlass.Float32(_helion_lane_reduce(weighted, 'sum', cutlass.Float32(0), threads_in_group=1))
-        coefficient = reduced_product / {_FEATURES}
-        average = reduced_gradient / {_FEATURES}
+        coefficient = reduced_product / {features}
+        average = reduced_gradient / {features}
         first = normalized * coefficient
         both = first + average
         centered_gradient = weighted - both
         result = centered_gradient * scale_value
         if column < limit:
-            (out.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).store(result)
+            (out.iterator + cutlass.Int32(row) * {features} + cutlass.Int32(column)).store(result)
     (partial.iterator + cutlass.Int32(column)).store(carry)
 """
 
@@ -88,11 +94,13 @@ def _rewrite(
     pack_output: bool = False,
     shared_memory_budget: int = 232448,
     tensor_size_names: frozenset[str] = frozenset(),
+    features: int = _FEATURES,
+    tensor_strides: dict[tuple[str, int], int] | None = None,
 ) -> str:
     counter = itertools.count()
     result = materialize_resident_reductions(
         cast("list[ast.AST]", ast.parse(source).body),
-        layouts={"lane": dataclasses.replace(_LAYOUT, vector_width=width)},
+        layouts={"lane": _layout(features, width)},
         context=ResidentPassContext(
             tensor_dtypes=dict.fromkeys(_TENSORS, "cutlass.Float32"),
             rename_groups={},
@@ -103,7 +111,7 @@ def _rewrite(
             else set(),
             uniform_names={*_TENSORS, "initial", "limit", "row_limit"},
             new_var=lambda hint: f"{hint}_{next(counter)}",
-            tensor_strides={},
+            tensor_strides=tensor_strides or {},
             tensor_alignments=dict.fromkeys(_TENSORS, alignment),
             constexpr_values={},
             tensor_size_names=tensor_size_names,
