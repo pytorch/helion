@@ -219,7 +219,13 @@ def try_paired_sum_cast(
     an unsupported runtime binding. Both successful outputs are fresh, in the
     original left/right order; all producer and partial allocations stay in the
     generated caller. The supplied launcher samples the current stream per call.
+
+    The library build is asked first: it is one cached answer, and on an
+    unaudited build no call is admitted, so the proofs below would only cost
+    the caller their host time on every call.
     """
+    if not _compatible_aten_sum():
+        return None
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -242,7 +248,7 @@ def try_paired_sum_cast(
             return None
         dtype = dtype_argument
     plan = plan_for_pair(left, right, dtype, layout)
-    if plan is None or not _compatible_aten_sum():
+    if plan is None:
         return None
     # Import CuTe only after the metadata and arithmetic compatibility proof.
     from ..._compiler.cute.paired_sum_runtime import paired_sum_cast_kernel

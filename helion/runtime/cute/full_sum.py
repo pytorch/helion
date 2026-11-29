@@ -87,13 +87,12 @@ def try_full_sum(
     ``divisor`` is the host number of a ``torch.sum(x) / divisor`` site: the
     result is ``sum * (1 / divisor)`` in FP32 exactly as ATen computes that
     quotient. Unsupported dispatch, gradients, dtypes, layouts, alignments,
-    lengths, divisors and library builds keep the exact original call.
+    lengths, divisors and library builds keep the exact original call. The
+    library build is asked first, as in ``try_paired_sum_cast``: on an
+    unaudited build the proofs below would only cost host time on every call.
     """
-    factor: float | None = None
-    if divisor is not None:
-        factor = _reciprocal_factor(divisor)
-        if mean or factor is None:
-            return None
+    if not _compatible_aten_sum():
+        return None
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -104,6 +103,13 @@ def try_full_sum(
         or torch.Tensor.new_empty is not torch._C.TensorBase.new_empty
     ):
         return None
+    # After the dispatch state: the reciprocal is computed with tensors, which
+    # a mode of the caller would see (and a device mode would move or refuse).
+    factor: float | None = None
+    if divisor is not None:
+        factor = _reciprocal_factor(divisor)
+        if mean or factor is None:
+            return None
     if (
         not _ordinary_tensor(tensor)
         or tensor.device.type != "cuda"
@@ -115,7 +121,7 @@ def try_full_sum(
     ):
         return None
     plan = full_sum_plan(tensor.size(0))
-    if plan is None or not _compatible_aten_sum():
+    if plan is None:
         return None
     from ..._compiler.cute.full_sum_runtime import full_sum_kernel
 

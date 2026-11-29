@@ -25,8 +25,9 @@ import helion
 from helion._compiler.cute.single_sum_runtime import single_sum_cast_kernel
 from helion._testing import cpu_render_target
 from helion.runtime.cute import launcher
-from helion.runtime.cute import paired_sum
 from helion.runtime.cute import single_sum
+from helion.runtime.cute.compile_cache import FULL_RANGE_DIVISION_COMPILE_OPTION
+from helion.runtime.cute.compile_cache import TVM_FFI_COMPILE_OPTION
 
 CUDA_0_DEVICE = "cuda:0"
 
@@ -35,10 +36,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-_requires_pinned_aten_build = pytest.mark.skipif(
-    torch.version.git_version != paired_sum._ATEN_SUM_GIT,
-    reason="host sum ATen reuse requires the pinned PyTorch build",
-)
+pytestmark = pytest.mark.cpu_only
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -68,7 +66,6 @@ def original_config(layout: str) -> helion.Config:
     )
 
 
-@_requires_pinned_aten_build
 @pytest.mark.parametrize("layout", ("off", "mapped", "narrow"))
 def test_actual_bound_factory_stream_pointer_and_output_ownership(
     layout: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -127,7 +124,11 @@ def test_actual_bound_factory_stream_pointer_and_output_ownership(
         return result
 
     def compiled_call(compiled: object, *args: object) -> None:
-        assert compiled._compile_options == "--enable-tvm-ffi"
+        # The launcher's own options: the FFI entry and the division that
+        # is within 2 ulp over the full range.
+        assert compiled._compile_options == (
+            f"{TVM_FFI_COMPILE_OPTION} {FULL_RANGE_DIVISION_COMPILE_OPTION}"
+        )
         assert compiled._cache_key is not None
         launches.append({"object": id(compiled), "stream": str(args[-1])})
 
@@ -139,15 +140,33 @@ def test_actual_bound_factory_stream_pointer_and_output_ownership(
 
     # Only this schema test substitutes FakeTensor admission. Runtime tests
     # separately assert ordinary dispatch/mode/subclass/gradient fallbacks.
+    # The helper's answers on the installed ATen build (its sum and, for the
+    # FP16 outputs here, its half cast) are overridden with them: the calls
+    # and their arguments are the same on every build, and what the helper
+    # computes is the business of the device tests of its kernel.
     with (
         FakeTensorMode(),
         patch.object(torch.Tensor, "data_ptr", pointer),
+        patch.object(single_sum, "_compatible_aten_sum", return_value=True),
+        patch.object(single_sum, "_compatible_aten_half_cast", return_value=True),
         patch.object(
             single_sum, "_ordinary_tensor", lambda value: isinstance(value, FakeTensor)
         ),
         patch.object(single_sum, "_get_current_dispatch_mode_stack", return_value=[]),
+        # The launcher keeps the SM count of each device for the process: an
+        # earlier launch must not answer for the stand-in count, nor the
+        # stand-in count for a later launch.
+        patch.dict(launcher._CUTE_NUM_SM_CACHE, clear=True),
         patch.object(launcher, "get_num_sm", return_value=148),
         patch.object(launcher, "_ensure_cute_dsl_arch_env", return_value=None),
+        # The stand-in launches make no CUDA call.  In a process whose CUDA
+        # is initialized the launcher would make its context current first,
+        # which the module forbids as it does every use of the device.
+        patch.object(launcher, "_ensure_cuda_context", return_value=None),
+        # Nor does it ask the CUDA runtime whether the stand-in stream is
+        # being captured, which fails in a process that sees no device: the
+        # launches are eager ones.
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
         patch.object(launcher, "_create_cute_wrapper", factory),
         patch.object(launcher._CompiledCuteLauncher, "__call__", compiled_call),
         patch.object(launcher, "_cute_current_stream", side_effect=lambda: stream[0]),
