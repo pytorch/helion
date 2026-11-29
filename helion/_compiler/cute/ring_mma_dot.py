@@ -48,7 +48,37 @@ stores carry it: the row is never stored) or the load's bound on its row
 index (a gathered index outside its table is no valid program: eager
 PyTorch raises, and the row stores what row 0 gives); a row that any other
 mask takes out (an ``extra_mask``) is stored, and takes the value of a row
-of zeros there.
+of zeros there.  The matcher reads the index arithmetic in its 32-bit or its
+64-bit casts (``index_dtype``, a tensor of 2**31 elements).  The ring's own
+address arithmetic is 64-bit where an extent needs it: the row index and
+the row stride where the row operand has 2**31 rows or a row stride of
+2**31 elements or more, and a chunk's byte offset where an operand has
+2**31 bytes or more along K.
+
+Rows of signed bytes that the kernel converts to the vector's dtype
+(``w[m, k].to(x.dtype)``, the int8 weights of TritonBench's gather_gemv)
+stream as bytes: the row tile takes half the shared memory and half the
+cp.async packets of a 16-bit tile, and no ``ldmatrix`` reads it.  A lane
+loads the word of its four bytes of rows ``g`` and ``g + 8`` of an atom, and
+the exact packed conversion of ``fragment_mma_dot``
+(``_BYTE_ROW_CONVERSIONS``) makes its two fragment words of each.  A K
+step's fragments then hold its 16 K positions in another order than a
+16-bit tile's, and the lane reads the vector's words in that order.  The K
+lane packet of the lowering it replaces is a packed integer of 2, 4 or 8
+bytes or the four words of 16, and a byte's own select under a row or K
+tail repeats its packet's guard.  A ring reads where the code without it
+does not: a 16-bit row that fails its predicate streams row 0 of the row
+operand, and a masked gather reads its tensor's first element.  Rows of
+bytes had no ring before this one, and theirs adds no such read to a
+launch, whatever the extents of the trace stand for in the call at hand.  A
+byte row that fails its predicate streams bytes of the vector, which every
+row of the code without the ring reads.  A masked gather is taken only
+where the first row of the launch -- block 0, lane 0 -- makes that load by
+its position (``_made_by_the_first_row``): the first element then lies at
+or before one that the launch reads anyway.  (gather_gemv on a power-capped B200,
+rested interleaved readings at S = 2048 / 4096 / 8192 / 16384: 2.7 / 6.4 /
+18.4 / 78.7 us, helion-triton 4.3 / 8.3 / 22.8 / 80.0, the scalar fallback
+3.9 / 9.6 / 33.2 / 126.7.)
 
 The kernel's dependents (``cute_pdl``) are released after the ring's last
 MMA whatever ``cute_pdl_release`` says (the normalizer pins the key to its
@@ -64,6 +94,7 @@ reports whether it did so the caller can regenerate with the knob off
 from __future__ import annotations
 
 import ast
+import collections
 import dataclasses
 import logging
 import textwrap
@@ -73,25 +104,37 @@ import torch
 
 from ... import exc
 from ...runtime.config import Config
+from ..ast_extension import expr_from_string
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from . import target_facts
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import flatten_addition
+from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import resolve_alias
 from .cute_warp_mma_gemm import _swizzled_chunk
+from .emitters.lane_packets import _CUTE_BYTE_PACK_TYPE
+from .emitters.lane_packets import _cute_unroll_vec_extract
+from .fragment_mma_dot import _BYTE_ELEMENT
+from .fragment_mma_dot import _BYTE_PACKET_ELEMENTS
+from .fragment_mma_dot import _BYTE_ROW_CONVERSIONS
 from .fragment_mma_dot import _CROSS_LANE_MARKERS
 from .fragment_mma_dot import _MMA_HELPERS
+from .fragment_mma_dot import _PREDICATED_BYTE_PACKET_LOAD
 from .fragment_mma_dot import _constexpr_extent
+from .fragment_mma_dot import _converted_byte
+from .fragment_mma_dot import _Extraction
 from .fragment_mma_dot import _extraction
 from .fragment_mma_dot import _fold_operands
 from .fragment_mma_dot import _is_lane_loop
 from .fragment_mma_dot import _is_load_call
 from .fragment_mma_dot import _is_pure_assignment
+from .fragment_mma_dot import _packet_predicate
 from .fragment_mma_dot import _plain_range_extent
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
     from collections.abc import Sequence
 
 
@@ -118,6 +161,12 @@ RING_MAX_ROWS_PER_THREAD = 32
 _PACKET_BYTES = 16
 _ATOM_ROWS = 16
 _K_STEP = 16
+_INT32_MAX = 2**31 - 1
+# Bytes of an element of the vector operand (fp16 or bf16) and of the row
+# operands the ring streams: the vector's dtype, or signed bytes that the
+# kernel converts to it (``fragment_mma_dot._BYTE_ROW_CONVERSIONS``).
+_VECTOR_ELEM_BYTES = 2
+RING_ROW_ELEM_BYTES = (1, 2)
 log = logging.getLogger(__name__)
 
 
@@ -159,9 +208,10 @@ def ring_mma_smem_budget(
 def ring_mma_smem_bytes(
     *, rows: int, chunk: int, stages: int, threads: int, split: str, elem_bytes: int
 ) -> int:
-    """Shared memory of the ring: ``stages`` row tiles and vector chunks plus
-    the warps' partial sums of a K split."""
-    stage = (rows + 1) * chunk * elem_bytes
+    """Shared memory of the ring: ``stages`` row tiles (``elem_bytes`` per
+    row element) and 16-bit vector chunks plus the warps' partial sums of a
+    K split."""
+    stage = rows * chunk * elem_bytes + chunk * _VECTOR_ELEM_BYTES
     reduce = threads // 32 * rows * 4 if split == "k" else 0
     return stages * stage + reduce
 
@@ -183,9 +233,10 @@ def ring_mma_geometry_reason(
     ``k_width`` is the K vector width of the config (None when the caller does
     not know it): the K lane loop must be one packet per thread per chunk
     (``chunk == threads * k_width``), the layout whose lane base is the plain
-    K position the matcher streams."""
-    if elem_bytes != 2:
-        return "needs fp16 or bf16 operands"
+    K position the matcher streams.  ``elem_bytes`` is the size of a row
+    element in memory: 2, or 1 for signed bytes converted in the kernel."""
+    if elem_bytes not in RING_ROW_ELEM_BYTES:
+        return "needs fp16, bf16 or signed byte rows"
     if k_width is not None and k_width < RING_MIN_K_WIDTH:
         return f"needs K packets of at least {RING_MIN_K_WIDTH} elements"
     if k_width is not None and chunk != threads * k_width:
@@ -292,11 +343,16 @@ def _is_zero_float(expr: ast.AST) -> bool:
     return ast.unparse(expr) in ("cutlass.Float32(0)", "cutlass.Float32(0.0)")
 
 
+# The casts of the kernel's index arithmetic: 32-bit, or 64-bit for a tensor
+# of 2**31 elements or more (and under ``index_dtype=torch.int64``).
+_INDEX_CASTS = ("cutlass.Int32", "cutlass.Int64")
+
+
 def _int32_const(expr: ast.AST) -> int | None:
-    """``cutlass.Int32(N)`` or ``N`` -> N."""
+    """``<index cast>(N)`` or ``N`` -> N."""
     if (
         isinstance(expr, ast.Call)
-        and ast.unparse(expr.func) == "cutlass.Int32"
+        and ast.unparse(expr.func) in _INDEX_CASTS
         and len(expr.args) == 1
         and not expr.keywords
     ):
@@ -307,9 +363,10 @@ def _int32_const(expr: ast.AST) -> int | None:
 
 
 def _strip_int32(expr: ast.expr) -> ast.expr:
+    """``expr`` without the index casts around it."""
     while (
         isinstance(expr, ast.Call)
-        and ast.unparse(expr.func) == "cutlass.Int32"
+        and ast.unparse(expr.func) in _INDEX_CASTS
         and len(expr.args) == 1
         and not expr.keywords
     ):
@@ -359,41 +416,104 @@ class _Packet:
     width: int
     address: ast.expr
     predicate: ast.expr | None
+    # One-byte elements: a packed integer of 2, 4 or 8 bytes, or the four
+    # 32-bit words of 16.
+    byte_words: bool = False
+
+
+# Packed-integer carrier of a byte packet -> its elements (``cutlass.Uint32``
+# -> 4): ``emitters/lane_packets.py``.
+_BYTE_PACK_WIDTHS = {
+    carrier: width for width, carrier in _CUTE_BYTE_PACK_TYPE.items() if width > 1
+}
 
 
 def _packet_load(stmt: ast.AST) -> _Packet | None:
-    """``NAME = <load>(ADDR [if PRED else ADDR0], ir.VectorType.get([V], cutlass.Uint16.mlir_type))``."""
+    """``NAME = <load>(ADDR [if PRED else ADDR0], ir.VectorType.get([V],
+    cutlass.Uint16.mlir_type))``, or a packet of one-byte elements: the same
+    load of a packed integer (``cutlass.Uint32`` for four bytes), or of the
+    ``[4]`` ``cutlass.Uint32`` words of 16 bytes, plain or predicated
+    (``_cute_load_v16b_if(ADDR, PRED, <type>[, hint])``)."""
     name = assigned_name(stmt)
     if name is None:
         return None
     assert isinstance(stmt, ast.Assign)
     call = stmt.value
-    if not (
-        isinstance(call, ast.Call)
-        and _is_load_call(call)
-        and len(call.args) == 2
-        and not call.keywords
-    ):
+    if not (isinstance(call, ast.Call) and not call.keywords):
         return None
-    vector_type = call.args[1]
+    predicate: ast.expr | None = None
+    if ast.unparse(call.func) == _PREDICATED_BYTE_PACKET_LOAD and len(call.args) in (
+        3,
+        4,
+    ):
+        predicate = call.args[1]
+        vector_type = call.args[2]
+    elif _is_load_call(call) and len(call.args) == 2:
+        vector_type = call.args[1]
+    else:
+        return None
+    packed = _BYTE_PACK_WIDTHS.get(ast.unparse(vector_type))
+    if packed is not None and predicate is None:
+        address = call.args[0]
+        if isinstance(address, ast.IfExp):
+            predicate = address.test
+            address = address.body
+        return _Packet(stmt, name, packed, address, predicate, True)
     if not (
         isinstance(vector_type, ast.Call)
         and ast.unparse(vector_type.func) == "ir.VectorType.get"
         and len(vector_type.args) == 2
-        and ast.unparse(vector_type.args[1]) == "cutlass.Uint16.mlir_type"
         and isinstance(vector_type.args[0], ast.List)
         and len(vector_type.args[0].elts) == 1
         and isinstance(vector_type.args[0].elts[0], ast.Constant)
         and isinstance(vector_type.args[0].elts[0].value, int)
     ):
         return None
-    width = vector_type.args[0].elts[0].value
+    count = vector_type.args[0].elts[0].value
+    carrier = ast.unparse(vector_type.args[1])
     address = call.args[0]
-    predicate: ast.expr | None = None
-    if isinstance(address, ast.IfExp):
+    byte_words = (
+        carrier == "cutlass.Uint32.mlir_type" and count == _BYTE_PACKET_ELEMENTS // 4
+    )
+    if not byte_words and (
+        predicate is not None or carrier != "cutlass.Uint16.mlir_type"
+    ):
+        return None
+    if predicate is None and isinstance(address, ast.IfExp):
         predicate = address.test
         address = address.body
-    return _Packet(stmt, name, width, address, predicate)
+    width = _BYTE_PACKET_ELEMENTS if byte_words else count
+    return _Packet(stmt, name, width, address, predicate, byte_words)
+
+
+def _packed_byte_extraction(
+    stmt: ast.AST, vec_var: str, width: int
+) -> _Extraction | None:
+    """``NAME = <signed byte VEC of the packed integer PKT> [if PRED else
+    cutlass.Int8(0)]``, the byte spelled as the lane emitter spells it."""
+    name = assigned_name(stmt)
+    if name is None:
+        return None
+    assert isinstance(stmt, ast.Assign)
+    value = stmt.value
+    predicate: ast.expr | None = None
+    if isinstance(value, ast.IfExp):
+        if ast.unparse(value.orelse) != f"{_BYTE_ELEMENT}(0)":
+            return None
+        predicate = value.test
+        value = value.body
+    packets = {
+        node.id
+        for node in ast.walk(value)
+        if isinstance(node, ast.Name) and node.id not in (vec_var, "cutlass")
+    }
+    if len(packets) != 1:
+        return None
+    (packet,) = packets
+    spelled = _cute_unroll_vec_extract(packet, vec_var, torch.int8, width)
+    if ast.unparse(value) != ast.unparse(expr_from_string(spelled)):
+        return None
+    return _Extraction(name, packet, _BYTE_ELEMENT, predicate)
 
 
 @dataclasses.dataclass
@@ -521,6 +641,212 @@ def _is_row_bound(conjunct: ast.expr, row_index: ast.expr, rows: object) -> bool
     )
 
 
+# The calls that the generic lowering spells integer arithmetic and
+# comparisons with.
+_FIRST_ROW_CALLS: dict[str, type[ast.operator | ast.cmpop]] = {
+    "_cute_python_mod": ast.Mod,
+    "operator.add": ast.Add,
+    "operator.sub": ast.Sub,
+    "operator.mul": ast.Mult,
+    "operator.floordiv": ast.FloorDiv,
+    "operator.mod": ast.Mod,
+    "operator.lt": ast.Lt,
+    "operator.le": ast.LtE,
+    "operator.gt": ast.Gt,
+    "operator.ge": ast.GtE,
+    "operator.eq": ast.Eq,
+    "operator.ne": ast.NotEq,
+}
+
+# The deepest walk of the first-row evaluation: a level for each operation
+# and cast of an expression, and for each name that leads to its definition.
+# The walk recurses once a level, and the row prologues that the lowering
+# emits are far shallower.
+_FIRST_ROW_DEPTH = 100
+
+
+def _first_row_value(
+    expr: ast.expr,
+    definitions: dict[str, ast.expr],
+    pending: frozenset[str] = frozenset(),
+    known: dict[str, int | None] | None = None,
+    depth: int = 0,
+) -> int | None:
+    """The value of ``expr`` at the first row of the launch: block 0, lane 0
+    of the row loop.  ``definitions`` holds the lane variable and the row
+    tile's block size as constants, beside the ``NAME = value`` of the names
+    that the kernel assigns once.
+
+    The value is an integer (an ``int``) or a truth value (a ``bool``), and
+    the two are kept apart.  Arithmetic and comparisons read integers and
+    give an integer and a truth value; ``not``, ``and`` and ``or`` read
+    truth values and give one; an index cast is read through for an integer.
+    What the DSL makes of a truth value in arithmetic, in a comparison or in
+    a cast, and of an integer under ``and`` or ``or``, follows its own rules
+    of promotion and selection (``_binary_op_type_promote``,
+    ``__dsl_and__``), which this evaluation does not model: None there.
+    Every constant and every result has to fit in 32 bits, since a cast
+    narrows a wider value to another one.
+
+    None as well for whatever is no such expression of those names (a loaded
+    value, an argument, a thread index, a K position) and for an expression
+    that nests names and operations deeper than ``_FIRST_ROW_DEPTH`` (the
+    level of this call is ``depth``).  ``known`` holds the names that were
+    evaluated, each of which is evaluated once."""
+    if known is None:
+        known = {}
+    if depth > _FIRST_ROW_DEPTH:
+        return None
+    below = depth + 1
+    uncast = _strip_int32(expr)
+    if uncast is not expr:
+        value = _first_row_value(uncast, definitions, pending, known, below)
+        return value if type(value) is int else None
+    if isinstance(expr, ast.Constant):
+        constant = expr.value
+        if type(constant) is bool:
+            return constant
+        if type(constant) is int and -(2**31) <= constant < 2**31:
+            return constant
+        return None
+    if isinstance(expr, ast.Name):
+        if expr.id in known:
+            return known[expr.id]
+        definition = definitions.get(expr.id)
+        if definition is None or expr.id in pending:
+            return None
+        known[expr.id] = _first_row_value(
+            definition, definitions, pending | {expr.id}, known, below
+        )
+        return known[expr.id]
+    if isinstance(expr, ast.Subscript):
+        return 0 if ast.unparse(expr.value) == "cute.arch.block_idx()" else None
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+        operand = _first_row_value(expr.operand, definitions, pending, known, below)
+        return (not operand) if type(operand) is bool else None
+    if isinstance(expr, ast.BoolOp):
+        values = [
+            _first_row_value(v, definitions, pending, known, below) for v in expr.values
+        ]
+        if any(type(value) is not bool for value in values):
+            return None
+        return all(values) if isinstance(expr.op, ast.And) else any(values)
+    operation: ast.AST
+    if isinstance(expr, ast.BinOp):
+        operation, operands = expr.op, [expr.left, expr.right]
+    elif isinstance(expr, ast.Compare) and len(expr.ops) == 1:
+        operation, operands = expr.ops[0], [expr.left, expr.comparators[0]]
+    elif (
+        isinstance(expr, ast.Call)
+        and ast.unparse(expr.func) in _FIRST_ROW_CALLS
+        and len(expr.args) == 2
+        and not expr.keywords
+    ):
+        operation = _FIRST_ROW_CALLS[ast.unparse(expr.func)]()
+        operands = list(expr.args)
+    else:
+        return None
+    left = _first_row_value(operands[0], definitions, pending, known, below)
+    right = _first_row_value(operands[1], definitions, pending, known, below)
+    if left is None or right is None or type(left) is bool or type(right) is bool:
+        return None
+    if isinstance(operation, ast.Lt):
+        return left < right
+    if isinstance(operation, ast.LtE):
+        return left <= right
+    if isinstance(operation, ast.Gt):
+        return left > right
+    if isinstance(operation, ast.GtE):
+        return left >= right
+    if isinstance(operation, ast.Eq):
+        return left == right
+    if isinstance(operation, ast.NotEq):
+        return left != right
+    value = None
+    if isinstance(operation, ast.Add):
+        value = left + right
+    elif isinstance(operation, ast.Sub):
+        value = left - right
+    elif isinstance(operation, ast.Mult):
+        value = left * right
+    elif isinstance(operation, (ast.FloorDiv, ast.Mod)):
+        # Only where the rounding of a negative quotient cannot matter.
+        if left >= 0 and right > 0:
+            value = (
+                left // right if isinstance(operation, ast.FloorDiv) else left % right
+            )
+    if value is None or not -(2**31) <= value < 2**31:
+        return None
+    return value
+
+
+def _made_by_the_first_row(
+    predicate: list[ast.expr], definitions: dict[str, ast.expr]
+) -> bool:
+    """Whether the first row of the launch makes a load under the conjuncts
+    of ``predicate``: each of them holds there by the row's position alone
+    (``_first_row_value``), whatever the row's data, the call's arguments
+    and the extents that the trace has for the load's tensor."""
+    known: dict[str, int | None] = {}
+    return all(
+        _first_row_value(part, definitions, known=known) is True for part in predicate
+    )
+
+
+def _gathers_with_guards(
+    stmts: Sequence[ast.stmt], under: tuple[ast.expr, ...] = ()
+) -> Iterator[tuple[tuple[ast.expr, ...] | None, ast.IfExp, _Address]]:
+    """Each masked gather of ``stmts`` (``_masked_gather``, without the
+    address expression) after the conjuncts of the ``if`` tests that it runs
+    under, or after None where it runs under anything else: an ``else``, a
+    loop."""
+    for stmt in stmts:
+        gather = _masked_gather(stmt)
+        if gather is not None:
+            yield under, gather[0], gather[2]
+        elif isinstance(stmt, ast.If):
+            yield from _gathers_with_guards(stmt.body, (*under, *_conjuncts(stmt.test)))
+            for _, value, address in _gathers_with_guards(stmt.orelse):
+                yield None, value, address
+        else:
+            for node in ast.walk(stmt):
+                gather = _masked_gather(node)
+                if gather is not None:
+                    yield None, gather[0], gather[2]
+
+
+def _once_assigned(
+    body: list[ast.stmt],
+    position: int,
+    candidate: ast.stmt,
+    rename: dict[str, str],
+) -> dict[str, ast.expr]:
+    """``NAME = value`` of the names that the kernel ``body`` assigns once,
+    as they will print (``rename``): those of the statements before the row
+    loop, which is statement ``position`` of the body, and those of
+    ``candidate``, the renamed copy of that loop.  Such a name stands for
+    its value wherever the loop reads it."""
+    # A plain copy, whose names carry their contexts whatever built the
+    # kernel's nodes.
+    printed = ast.parse("\n".join(ast.unparse(stmt) for stmt in body)).body
+    assert len(printed) == len(body)
+    renamer = _Renamer(rename)
+    for stmt in printed:
+        renamer.visit(stmt)
+    stores = collections.Counter(
+        node.id
+        for stmt in printed
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+    )
+    found: dict[str, ast.expr] = {}
+    for node in (*printed[:position], *ast.walk(candidate)):
+        assignment = name_assignment(node)
+        if assignment is not None:
+            found[assignment[0]] = assignment[1]
+    return {name: value for name, value in found.items() if stores[name] == 1}
+
+
 def _only_reads(stmt: ast.stmt) -> bool:
     """An assignment of a name whose value computes and reads, no more: its
     calls are ``cutlass`` and ``operator`` functions (casts, arithmetic)
@@ -594,6 +920,12 @@ class _Match:
     x_k_dim: int
     element: str
     k_width: int
+    # Bytes of a row element in memory: 2, or 1 for signed bytes that the
+    # element loop converts to ``element``.
+    row_bytes: int = _VECTOR_ELEM_BYTES
+    # The row operand has 2**31 rows or a row stride of 2**31 elements or
+    # more (or an extent that is not known): 32 bits do not hold them.
+    wide_rows: bool = False
 
 
 def _closure(
@@ -624,7 +956,9 @@ def _match_row_loop(
     tensors: dict[str, torch.Tensor],
     aligned: set[str],
     nonempty: set[str],
+    first_row: dict[str, ast.expr] | None,
     thread_axis: int,
+    capability: tuple[int, int] | None = None,
 ) -> _Match | None:
     if not (_is_lane_loop(stmt) and isinstance(stmt, ast.For)):
         return _no("not a lane loop")
@@ -710,7 +1044,9 @@ def _match_row_loop(
     fold_acc = None
     definitions: dict[str, ast.expr] = {}
     for vec_stmt in vec_loop.body:
-        extraction = _extraction(vec_stmt, vec_var)
+        extraction = _extraction(vec_stmt, vec_var) or _packed_byte_extraction(
+            vec_stmt, vec_var, width
+        )
         if extraction is not None:
             if extraction.name in extractions:
                 return _no("an element is extracted twice")
@@ -736,12 +1072,31 @@ def _match_row_loop(
         for s in pre
     ):
         return _no("the fold accumulator is not zeroed before the K loop")
-    lhs_name, rhs_name = fold
+    # A row of signed bytes reaches the fold through its conversion to the
+    # vector's element type (``w[m, k].to(x.dtype)``).
+    converted_to: dict[str, str] = {}
+    operand_names: list[str] = []
+    for operand in fold:
+        converted = _converted_byte(operand, definitions, extractions)
+        if converted is not None:
+            byte, byte_element = converted
+            converted_to[byte.name] = byte_element
+            operand = byte.name
+        operand_names.append(operand)
+    lhs_name, rhs_name = operand_names
     if lhs_name not in extractions or rhs_name not in extractions:
         return _no("the fold operands are not the extracted elements")
     lhs, rhs = extractions[lhs_name], extractions[rhs_name]
-    if lhs.element != rhs.element or lhs.element not in _MMA_HELPERS:
+    element = converted_to.get(lhs.name, lhs.element)
+    if element != converted_to.get(rhs.name, rhs.element) or (
+        element not in _MMA_HELPERS
+    ):
         return _no("the operands are not one fp16/bf16 dtype")
+    if len(converted_to) > 1 or any(
+        operand.element == _BYTE_ELEMENT and operand.name not in converted_to
+        for operand in (lhs, rhs)
+    ):
+        return _no("a byte operand is not one row converted to the vector's dtype")
     by_name = {p.name: p for p in packets}
     if (
         lhs.packet not in by_name
@@ -796,6 +1151,29 @@ def _match_row_loop(
         row_packet, vec_packet = rhs_packet, lhs_packet
     else:
         return _no("exactly one packet must depend on the row")
+    row_operand = lhs if row_packet is lhs_packet else rhs
+    row_is_bytes = row_operand.name in converted_to
+    if (
+        row_packet.byte_words != row_is_bytes
+        or vec_packet.byte_words
+        or (converted_to and not row_is_bytes)
+    ):
+        return _no("only the row operand may be signed bytes, in a word packet")
+    if row_is_bytes:
+        minimum = _BYTE_ROW_CONVERSIONS[element][1]
+        if capability is None or capability < minimum:
+            return _no("the device lacks the packed byte conversion")
+        # A byte's own select is its packet's guard, per element: the row's
+        # predicate, and the element's K bound, which a K of whole packets
+        # decides at packet level.  The checks below resolve the guard.
+        select, lifted = _packet_predicate(
+            row_operand.predicate, definitions, vec_var, width
+        )
+        guard = {ast.unparse(part) for part in _conjuncts(row_packet.predicate)}
+        if not lifted or any(
+            ast.unparse(part) not in guard for part in _conjuncts(select)
+        ):
+            return _no("a byte's select is not its packet's guard")
     w_address = _parse_address(row_packet.address)
     x_address = _parse_address(vec_packet.address)
     if w_address is None or x_address is None or len(w_address.terms) != 2:
@@ -828,8 +1206,10 @@ def _match_row_loop(
     x_fake = tensors.get(x_address.tensor)
     if w_fake is None or x_fake is None:
         return _no("the packet tensors are not kernel arguments")
-    if w_fake.dtype.itemsize != 2 or x_fake.dtype != w_fake.dtype:
-        return _no("the operand tensors are not one 16-bit dtype")
+    if x_fake.dtype.itemsize != _VECTOR_ELEM_BYTES or (
+        w_fake.dtype != torch.int8 if row_is_bytes else x_fake.dtype != w_fake.dtype
+    ):
+        return _no("the operand tensors are not one 16-bit dtype (or int8 rows)")
     if w_fake.stride(w_k_term[1]) != 1 or x_fake.stride(x_k_dim) != 1:
         return _no("the operands are not K-contiguous")
     # 16-byte packets: the row stride and both bases must be 16-byte aligned.
@@ -837,15 +1217,20 @@ def _match_row_loop(
         return _no("the row stride is not 16-byte aligned")
     if w_address.tensor not in aligned or x_address.tensor not in aligned:
         return _no("an operand base is not provably 16-byte aligned")
-    if (k_loop.start * w_fake.dtype.itemsize) % _PACKET_BYTES:
+    if any(
+        (k_loop.start * fake.dtype.itemsize) % _PACKET_BYTES
+        for fake in (w_fake, x_fake)
+    ):
         return _no("the K loop does not start at a 16-byte boundary")
     # The K bounds masks: every K-dependent conjunct of the row packet and
     # every conjunct of the vector packet must be ``LANE_BASE < K_stop``,
     # the K loop's own extent, which the ring's zero-filled tail reproduces;
     # an operand without a mask must hold the whole K range.  So must a row
     # operand whose rows a predicate can take out, with or without a K mask:
-    # the ring streams the K range of row 0 in the place of such a row, and
-    # a valid program can mask every row of a table narrower than that.
+    # the ring streams the K range of row 0 in the place of such a 16-bit
+    # row, and a valid program can mask every row of a table narrower than
+    # that.  (Byte rows stream the vector's bytes there and are held to the
+    # same extents.)
     row_predicate_parts: list[ast.expr] = []
     k_bounds: dict[str, list[int]] = {"row": [], "vector": []}
     for part in _conjuncts(row_packet.predicate):
@@ -872,8 +1257,9 @@ def _match_row_loop(
             if not isinstance(size, int) or size < k_loop.stop:
                 return _no(f"the {role} operand does not hold the K range")
     row_predicate = _conjunction(row_predicate_parts)
-    # A row that fails its predicate streams row 0 in its place.  Two kinds
-    # of conjunct need no more than that: one that every store carries (the
+    # A row that fails its predicate streams other bytes in its place (row
+    # 0, or the vector's for byte rows).  Two kinds of conjunct need no more
+    # than that: one that every store carries (the
     # row tile's own mask: the row is never stored), and the load's bound on
     # the row index, which only an index outside the operand fails (not a
     # valid program: eager PyTorch raises).  A row that fails any other (an
@@ -895,14 +1281,15 @@ def _match_row_loop(
     if needed & k_dependent:
         return _no("the row index depends on K")
     row_index_slice = [s for s in lane_stmts if assigned_name(s) in needed]
-    # A masked load reads without its branch: a row that fails its predicate
-    # streams row 0 of the row operand, and a masked gather of the row's
-    # statements reads its tensor's first element (``_AddressSelect``).  A
-    # valid program can mask every element of an empty tensor, so each of
+    # A masked load reads without its branch: a 16-bit row that fails its
+    # predicate streams row 0 of the row operand, and a masked gather of the
+    # row's statements reads its tensor's first element (``_AddressSelect``).
+    # A valid program can mask every element of an empty tensor, so each of
     # these tensors must hold one: by its static extents, and in every call
     # that the code serves (``nonempty``: code that runs without the
     # binding's dispatch guards can meet a static extent that came from a
-    # size only the binding fixes).
+    # size only the binding fixes).  The row operand of byte rows is held to
+    # the same, though their failing rows read the vector.
     unmasked = {w_address.tensor} if row_predicate is not None else set()
     for row_stmt in (*pre, *row_index_slice, *post):
         for node in ast.walk(row_stmt):
@@ -919,6 +1306,40 @@ def _match_row_loop(
             return _no(
                 f"a masked load reads the first element of {name}, which may be empty"
             )
+    if row_is_bytes:
+        # Rows of bytes had no ring before this one, and with it they read
+        # nothing that the code without the ring does not reach.  A row that
+        # fails its predicate streams bytes of the vector in its place
+        # (``_emit_ring``).  A masked gather of the row's statements still
+        # reads its tensor's first element where its mask fails, so the
+        # first row of the launch -- block 0, lane 0 -- has to make that
+        # load by its position: the first element then lies at or before
+        # one that the launch reads anyway, whatever the extents of the
+        # trace stand for in the call at hand.  A mask that the first row
+        # can fail (on data, on an argument, the bound of a loaded index)
+        # shows no such load, and neither does a row loop that is not a
+        # statement of the kernel itself, which block 0 need not run
+        # (``first_row`` is None): there the rows keep the code without the
+        # ring.
+        gathers: list[tuple[list[ast.expr], _Address]] = []
+        for under, value, address in _gathers_with_guards(
+            (*pre, *row_index_slice, *post)
+        ):
+            if under is None:
+                return _no(
+                    f"a masked gather of {address.tensor} in a ring over byte "
+                    "rows runs under an else or a loop"
+                )
+            gathers.append(([*under, *_conjuncts(value.test)], address))
+        if gathers and first_row is None:
+            return _no("a masked gather of a ring over byte rows is in a nested loop")
+        at_first_row = {**(first_row or {}), row_var: ast.Constant(value=0)}
+        for predicate, address in gathers:
+            if not _made_by_the_first_row(predicate, at_first_row):
+                return _no(
+                    f"a masked gather of {address.tensor} in a ring over byte "
+                    "rows is not one that the launch's first row makes"
+                )
     # ---- the reduce of the fold and ``ACC = ACC + DOT``: the statements
     # after the element loop (in the lane body and after the lane loop).
     tail = [*lane_tail, *trailing]
@@ -1002,8 +1423,16 @@ def _match_row_loop(
         w_k_dim=w_k_term[1],
         x_name=x_address.tensor,
         x_k_dim=x_k_dim,
-        element=lhs.element,
+        element=element,
         k_width=width,
+        row_bytes=w_fake.dtype.itemsize,
+        wide_rows=not all(
+            isinstance(extent, int) and abs(extent) <= _INT32_MAX
+            for extent in (
+                w_fake.size(w_row_term[1]),
+                w_fake.stride(w_row_term[1]),
+            )
+        ),
     )
 
 
@@ -1197,22 +1626,36 @@ def _emit_ring(
     and the statements that replace the row lane loop (``pdl``: the kernel
     is a programmatic dependent and releases its own dependents after the
     ring's last MMA)."""
-    es = 2
+    # The row index and the row stride are read in 32 bits where the row
+    # operand's extents fit them (their product is 64-bit either way), and
+    # in 64 bits where it has 2**31 rows or a row stride of 2**31 elements
+    # or more.
+    ix = "cutlass.Int64" if match.wide_rows else "cutlass.Int32"
+    # Bytes of an element, of a chunk and 16-byte packets of a chunk: of a
+    # row (``es``, ``bkb``, ``cpr``) and of the 16-bit vector (``xes``,
+    # ``xkb``, ``xcpr``).  Byte rows (``es == 1``) convert on the way from
+    # the ring to the fragments.
+    es = match.row_bytes
+    xes = _VECTOR_ELEM_BYTES
+    byte_rows = es == 1
     warps = threads // 32
     bkb = chunk * es
+    xkb = chunk * xes
     cpr = bkb // _PACKET_BYTES
+    xcpr = xkb // _PACKET_BYTES
     pk = rows * cpr
     pt = pk // threads
     ks = chunk // _K_STEP
     am = rows // _ATOM_ROWS
     a_stage = rows * bkb
-    x_stage = bkb
+    x_stage = xkb
     x_off = stages * a_stage
     red_off = x_off + stages * x_stage
     k0, k1 = match.k_loop.start, match.k_loop.stop
     k_extent = k1 - k0
     nchunk = -(-k_extent // chunk)
     k_bytes = k_extent * es
+    xk_bytes = k_extent * xes
     if split == "k":
         ksw = ks // warps
         atoms = list(range(am))
@@ -1252,7 +1695,7 @@ def _emit_ring(
     emit(f"{wg} = {match.w_name}.iterator.toint()")
     emit(f"{xg} = {match.x_name}.iterator.toint()")
     emit(
-        f"{wrb} = cutlass.Int64(cutlass.Int32({match.w_name}.layout.stride[{match.w_row_dim}])) * {es}"
+        f"{wrb} = cutlass.Int64({ix}({match.w_name}.layout.stride[{match.w_row_dim}])) * {es}"
     )
     sync = "cute.arch.barrier()" if warps > 1 else "cute.arch.sync_warp()"
     # ---- the thread's packets: packet ``p = tidx + j * threads`` is row
@@ -1277,7 +1720,17 @@ def _emit_ring(
     # instantiated once per distinct packet row of the thread.  A row that
     # its load masks off streams row 0's bytes, which the matcher saw the
     # operand holds; where such a row is stored, the epilogue gives it the
-    # value of the zeros the load reads (``row_mask``).
+    # value of the zeros the load reads (``row_mask``).  A byte row streams
+    # bytes of the vector there instead: as many as the row's K range has,
+    # from the start of the vector's own K range, whose 16-bit elements
+    # every row lane of the code without the ring reads under no mask but
+    # the K bound.  The launch reads those bytes in either code.  The
+    # trace's extents of the row operand vouch for nothing in a call that
+    # the binding's key does not tell apart (KNOWN_GAPS.md,
+    # dispatch-does-not-key-guarded-values), and rows of bytes had no ring,
+    # and no read of row 0, before this one.  The base alone is selected:
+    # the index of such a row is 0, and the vector's base carries what its
+    # K range starts later than the row's, in bytes.
     slice_names = _assigned_names([*match.pre, *match.row_index_slice])
     rowptr_of: dict[str, str] = {}
     for jr, row in enumerate(dict.fromkeys(row_exprs)):
@@ -1287,16 +1740,20 @@ def _emit_ring(
         L.extend(_instantiate([*match.pre, *match.row_index_slice], mapping, "", v))
         rowidx = v(f"_ring_rowidx{jr}")
         index_text = _rename_expr(match.row_index, mapping)
+        base = wg
         if match.row_predicate is not None:
             pred_text = _rename_expr(match.row_predicate, mapping)
-            emit(
-                f"{rowidx} = cutlass.Int32({index_text}) if {pred_text} else cutlass.Int32(0)"
-            )
+            emit(f"{rowidx} = {ix}({index_text}) if {pred_text} else {ix}(0)")
+            if byte_rows:
+                x_base_of_rows = xg
+                if k0:
+                    x_base_of_rows = f"{xg} + cutlass.Int64({k0 * (xes - es)})"
+                base = f"({wg} if {pred_text} else {x_base_of_rows})"
         else:
-            emit(f"{rowidx} = cutlass.Int32({index_text})")
+            emit(f"{rowidx} = {ix}({index_text})")
         rowptr = v(f"_ring_rowptr{jr}")
         emit(
-            f"{rowptr} = {wg} + cutlass.Int64({rowidx}) * {wrb} + cutlass.Int64({k0 * es})"
+            f"{rowptr} = {base} + cutlass.Int64({rowidx}) * {wrb} + cutlass.Int64({k0 * es})"
         )
         rowptr_of[row] = rowptr
     soffs: list[str] = []
@@ -1305,29 +1762,44 @@ def _emit_ring(
         swz = _swizzled_chunk(row_exprs[j], col_exprs[j], cpr)
         emit(f"{soff} = {row_exprs[j]} * {bkb} + {swz} * {_PACKET_BYTES}")
         soffs.append(soff)
-    xpt = -(-cpr // threads)
+    xpt = -(-xcpr // threads)
     xidx: list[tuple[str, bool]] = []
     for jx in range(xpt):
         name = v(f"_ring_xi{jx}")
         emit(f"{name} = {tidx} + {jx * threads}" if jx else f"{name} = {tidx}")
-        xidx.append((name, jx * threads + threads > cpr))
+        xidx.append((name, jx * threads + threads > xcpr))
     x_base = v("_ring_xbase")
-    emit(f"{x_base} = {xg} + cutlass.Int64({k0 * es})")
+    emit(f"{x_base} = {xg} + cutlass.Int64({k0 * xes})")
+
+    def k_offset(
+        chunk_text: str, chunk_bytes: int, extent_bytes: int, packet: str
+    ) -> str:
+        """The byte offset along K of ``packet`` of a chunk, as an Int64.
+        Where the operand has 2**31 bytes or more along K (``extent_bytes``)
+        the product of the chunk index and its bytes does not fit in 32
+        bits: the index is widened before the multiplication."""
+        if extent_bytes > _INT32_MAX:
+            return (
+                f"(cutlass.Int64({chunk_text}) * {chunk_bytes} "
+                f"+ cutlass.Int64({packet} * {_PACKET_BYTES}))"
+            )
+        return f"cutlass.Int64(({chunk_text}) * {chunk_bytes} + {packet} * {_PACKET_BYTES})"
 
     def issue(
         chunk_text: str, slot: int, indent: str, static_chunk: int | None
     ) -> None:
-        # Bytes of the chunk inside K (the last chunk may be partial).
-        remaining = None
+        # Bytes of the chunk inside K (the last chunk may be partial), of a
+        # row and of the vector.
+        remaining = x_remaining = None
         if static_chunk is not None:
             remaining = min(bkb, k_bytes - static_chunk * bkb)
+            x_remaining = min(xkb, xk_bytes - static_chunk * xkb)
         partial = remaining is not None and remaining < bkb
         for j in range(pt):
             col = col_exprs[j]
             dst = f"{sb} + {slot * a_stage} + {soffs[j]}"
             src = (
-                f"{rowptr_of[row_exprs[j]]} "
-                f"+ cutlass.Int64(({chunk_text}) * {bkb} + {col} * {_PACKET_BYTES})"
+                f"{rowptr_of[row_exprs[j]]} + {k_offset(chunk_text, bkb, k_bytes, col)}"
             )
             if partial:
                 assert remaining is not None
@@ -1342,16 +1814,16 @@ def _emit_ring(
         for name, guard in xidx:
             inner = indent
             if guard:
-                emit(f"{indent}if {name} < {cpr}:")
+                emit(f"{indent}if {name} < {xcpr}:")
                 inner = indent + "    "
             dst = f"{sb} + {x_off + slot * x_stage} + {name} * {_PACKET_BYTES}"
-            src = f"{x_base} + cutlass.Int64(({chunk_text}) * {bkb} + {name} * {_PACKET_BYTES})"
+            src = f"{x_base} + {k_offset(chunk_text, xkb, xk_bytes, name)}"
             if partial:
-                assert remaining is not None
+                assert x_remaining is not None
                 nbytes = (
-                    f"(cutlass.Int32({_PACKET_BYTES}) if {name} * {_PACKET_BYTES} + {_PACKET_BYTES} <= {remaining} "
-                    f"else (cutlass.Int32({remaining}) - {name} * {_PACKET_BYTES} "
-                    f"if {name} * {_PACKET_BYTES} < {remaining} else cutlass.Int32(0)))"
+                    f"(cutlass.Int32({_PACKET_BYTES}) if {name} * {_PACKET_BYTES} + {_PACKET_BYTES} <= {x_remaining} "
+                    f"else (cutlass.Int32({x_remaining}) - {name} * {_PACKET_BYTES} "
+                    f"if {name} * {_PACKET_BYTES} < {x_remaining} else cutlass.Int32(0)))"
                 )
                 emit(f"{inner}_cute_ring_cp_async_16_zfill({dst}, {src}, {nbytes})")
             else:
@@ -1362,9 +1834,15 @@ def _emit_ring(
     accs = {a: [v(f"_ring_acc{a}_{i}") for i in range(4)] for a in atoms}
     for a in atoms:
         emit("; ".join(f"{name} = cutlass.Float32(0.0)" for name in accs[a]))
+    # The lane's row of an atom: the ldmatrix row of a 16-bit tile, or the
+    # fragment's own row group for byte rows, which a lane reads as the
+    # words of its rows ``g`` and ``g + 8``.
     arow, achunk = v("_ring_arow"), v("_ring_achunk")
-    emit(f"{arow} = {l8} + 8 * ({lq} % 2)")
-    emit(f"{achunk} = {lq} // 2")
+    if byte_rows:
+        emit(f"{arow} = {g}")
+    else:
+        emit(f"{arow} = {l8} + 8 * ({lq} % 2)")
+        emit(f"{achunk} = {lq} // 2")
     aoffs: dict[int, str] = {}
     kst0 = wam0 = ""
     if split == "k":
@@ -1379,36 +1857,57 @@ def _emit_ring(
         for a in atoms:
             aoffs[a] = v(f"_ring_aoff{a}")
             emit(f"{aoffs[a]} = (({wam0} + {a}) * {_ATOM_ROWS} + {arow}) * {bkb}")
-    # The ldmatrix column swizzle depends on the lane row only (atom rows are
-    # multiples of 16): one term per K step of the warp.
+    # The column swizzle depends on the lane row only (atom rows are
+    # multiples of 16, and rows ``g`` and ``g + 8`` swizzle alike): one term
+    # per K step of the warp.  A K step is two packets of a 16-bit row, the
+    # ldmatrix chunk choosing between them, and one packet of a byte row.
     swzs: list[str] = []
     for st in range(ksw):
         st_expr = f"({kst0} + {st})" if split == "k" else str(st)
         name = v(f"_ring_swz{st}")
-        emit(
-            f"{name} = {_swizzled_chunk(arow, f'(2 * {st_expr} + {achunk})', cpr)} * {_PACKET_BYTES}"
-        )
+        column = st_expr if byte_rows else f"(2 * {st_expr} + {achunk})"
+        emit(f"{name} = {_swizzled_chunk(arow, column, cpr)} * {_PACKET_BYTES}")
         swzs.append(name)
+    # The lane's share of a K step: columns ``2c, 2c + 1`` and ``2c + 8,
+    # 2c + 9`` of the fragments.  A 16-bit tile holds them where ldmatrix
+    # reads them, and the vector's words sit at ``4c`` and ``16 + 4c``.  A
+    # byte row gives the lane the word of its bytes ``4c .. 4c + 3``, so the
+    # vector's words are those of elements ``4c .. 4c + 3``, at ``8c`` and
+    # ``8c + 4``: one permutation of the step's K for both operands.
     boff = v("_ring_boff")
     emit(f"{boff} = {c} * 4")
+    xoff, x_second = boff, 16
+    if byte_rows:
+        xoff = v("_ring_xoff")
+        emit(f"{xoff} = {c} * 8")
+        x_second = 4
     a_regs = [v(f"_ring_a{i}") for i in range(4)]
     b0, b1 = v("_ring_b0"), v("_ring_b1")
+    w_lo, w_hi = v("_ring_wlo"), v("_ring_whi")
+    convert = _BYTE_ROW_CONVERSIONS[match.element][0] if byte_rows else ""
 
     def compute(slot: int, indent: str) -> None:
         a_slot = f"{sb} + {slot * a_stage}"
         x_slot = f"{sb} + {x_off + slot * x_stage}"
         for st in range(ksw):
             if split == "k":
-                b_base = f"{x_slot} + ({kst0} + {st}) * 32 + {boff}"
+                b_base = f"{x_slot} + ({kst0} + {st}) * 32 + {xoff}"
             else:
-                b_base = f"{x_slot} + {st * 32} + {boff}"
+                b_base = f"{x_slot} + {st * 32} + {xoff}"
             emit(f"{indent}{b0} = _cute_ring_lds_b32({b_base})")
-            emit(f"{indent}{b1} = _cute_ring_lds_b32({b_base} + 16)")
+            emit(f"{indent}{b1} = _cute_ring_lds_b32({b_base} + {x_second})")
             for a in atoms:
-                emit(
-                    f"{indent}{', '.join(a_regs)} = _cute_ring_ldmatrix_x4("
-                    f"{a_slot} + {aoffs[a]} + {swzs[st]})"
-                )
+                if byte_rows:
+                    word = f"{a_slot} + {aoffs[a]} + {swzs[st]} + {boff}"
+                    emit(f"{indent}{w_lo} = _cute_ring_lds_b32({word})")
+                    emit(f"{indent}{w_hi} = _cute_ring_lds_b32({word} + {8 * bkb})")
+                    emit(f"{indent}{a_regs[0]}, {a_regs[2]} = {convert}({w_lo})")
+                    emit(f"{indent}{a_regs[1]}, {a_regs[3]} = {convert}({w_hi})")
+                else:
+                    emit(
+                        f"{indent}{', '.join(a_regs)} = _cute_ring_ldmatrix_x4("
+                        f"{a_slot} + {aoffs[a]} + {swzs[st]})"
+                    )
                 acc = ", ".join(accs[a])
                 emit(
                     f"{indent}{acc} = {helper}({', '.join(a_regs)}, {b0}, {b1}, {acc})"
@@ -1616,8 +2115,10 @@ def ring_mma_dot(
     aligned: set[str],
     nonempty: set[str],
     new_var: Callable[[str], str],
+    rows_block_var: str | None = None,
     rename_groups: dict[str, str] | None = None,
     smem_budget: int = RING_SMEM_BUDGET,
+    target_device_capability: tuple[int, int] | None = None,
 ) -> tuple[list[ast.stmt], bool]:
     """Rewrite the matching GEMV row loop of ``body`` onto the cp.async ring;
     ``(body, fired)``.  Declines (``fired`` False, ``body`` untouched) when
@@ -1626,9 +2127,10 @@ def ring_mma_dot(
     that loop does not match.  ``tensors`` maps the kernel's tensor argument
     names to their fake tensors, ``aligned`` names those whose base is
     provably 16-byte aligned, ``nonempty`` those that hold an element in
-    every call the code serves, ``rename_groups`` maps variable names to the
-    canonical names the final print gives them, and ``smem_budget`` is the
-    device's per-CTA shared memory."""
+    every call the code serves, ``rows_block_var`` is the variable of the row
+    tile's block size, ``rename_groups`` maps variable names to the canonical
+    names the final print gives them and ``smem_budget`` is the device's
+    per-CTA shared memory."""
     if thread_block_dims is None or rows is None or chunk is None:
         return body, False
     # The K threads are the one non-unit thread axis (the generic lowering
@@ -1639,20 +2141,6 @@ def ring_mma_dot(
         return body, False
     thread_axis = axes[0] if axes else 0
     threads = thread_block_dims[thread_axis]
-    if (
-        ring_mma_geometry_reason(
-            rows=rows,
-            chunk=chunk,
-            threads=threads,
-            stages=stages,
-            split=split,
-            elem_bytes=2,
-            k_width=None,
-            smem_budget=smem_budget,
-        )
-        is not None
-    ):
-        return body, False
     candidates = _candidate_row_loops(
         body, rows=rows, chunk=chunk, k_block_var=k_block_var
     )
@@ -1667,6 +2155,14 @@ def ring_mma_dot(
         # The final print maps every variable to its rename group's canonical
         # name; the match reads the names as they will print.
         _Renamer(rename_groups).visit(candidate)
+    # What the kernel's names stand for at block 0, lane 0 of the row loop,
+    # where that is a row which every launch runs: the loop is a statement of
+    # the kernel itself.
+    first_row: dict[str, ast.expr] | None = None
+    if parent is body:
+        first_row = _once_assigned(body, index, candidate, rename_groups or {})
+        if rows_block_var is not None:
+            first_row[rows_block_var] = ast.Constant(value=rows)
     match = _match_row_loop(
         candidate,
         rows=rows,
@@ -1675,9 +2171,25 @@ def ring_mma_dot(
         tensors=tensors,
         aligned=aligned,
         nonempty=nonempty,
+        first_row=first_row,
         thread_axis=thread_axis,
+        capability=target_device_capability,
     )
     if match is None:
+        return body, False
+    # The geometry of the row elements the match found (16-bit, or bytes).
+    reason = ring_mma_geometry_reason(
+        rows=rows,
+        chunk=chunk,
+        threads=threads,
+        stages=stages,
+        split=split,
+        elem_bytes=match.row_bytes,
+        k_width=match.k_width,
+        smem_budget=smem_budget,
+    )
+    if reason is not None:
+        _no(reason)
         return body, False
     pdl = _uses_pdl(body)
     smem_stmts, replacement = _emit_ring(

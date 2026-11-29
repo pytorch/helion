@@ -580,9 +580,11 @@ def _converted_byte(
     definitions: dict[str, ast.expr],
     extractions: dict[str, _Extraction],
 ) -> tuple[_Extraction, str] | None:
-    """``NAME = ELEM(BYTE)`` in the element loop, ``BYTE`` the signed byte of
-    a byte word packet and ``ELEM`` a 16-bit element type the conversion is
-    exact in -> ``(BYTE's extraction, ELEM)``."""
+    """``NAME = ELEM(BYTE)`` in the element loop, ``BYTE`` a signed byte that
+    the loop extracts from its packet (the four words of 16 bytes; the ring
+    also reads the packed integers of 2, 4 and 8) and ``ELEM`` a 16-bit
+    element type the conversion is exact in -> ``(BYTE's extraction,
+    ELEM)``."""
     value = definitions.get(name)
     if not (
         isinstance(value, ast.Call)

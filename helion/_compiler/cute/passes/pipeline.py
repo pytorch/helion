@@ -928,6 +928,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     ring_rows: object = None
     ring_chunk: object = None
     ring_k_var: str | None = None
+    ring_rows_var: str | None = None
     if (
         ring_fact is not None
         and ring_fact.m_block_id is not None
@@ -938,6 +939,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
         # A cache read only: ``block_size_var`` would lift a new constexpr
         # argument after the host call was emitted.
         ring_k_var = fn.block_size_var_cache.get((ring_fact.k_block_id,))
+        ring_rows_var = fn.block_size_var_cache.get((ring_fact.m_block_id,))
     s.kernel_body, ring_fired = ring_mma_dot(
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
@@ -964,8 +966,10 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
             and cute_tensor_is_empty(env, arg.fake_value) is False
         },
         new_var=s.ctx.new_var,
+        rows_block_var=ring_rows_var,
         rename_groups=s.ctx.rename_groups,
         smem_budget=ring_mma_smem_budget(env.device, s.ctx.target_device_capability),
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not ring_fired:
         raise RingMmaNotApplied
