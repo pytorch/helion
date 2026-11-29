@@ -52,6 +52,7 @@ from .lane_reduction import lane_split_for
 from .mpp_matmul import Graphs
 from .mpp_matmul import check_uniform
 from .msl_reduction import SUPPORTED_REDUCTIONS
+from .online_softmax import request_online_softmax
 from .padded_twin import cone_violation
 from .padded_twin import padded_twins
 from .reduction import exited_block_thread_axis
@@ -533,6 +534,9 @@ class MetalLoopedReductionStrategy(LoopedReductionStrategy):
                 "(reduction_loops=None)",
             )
         check_collective_reached(state, self.block_index)
+        if state.config.reduction_fusion:
+            # The config asks to fold a max and its exp-sum (``online_softmax``).
+            request_online_softmax(state.device_function)
         return super().codegen_reduction(
             state, input_name, reduction_type, dim, fake_input, fake_output
         )

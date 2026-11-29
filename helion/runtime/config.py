@@ -797,7 +797,10 @@ class Config(Mapping[str, object]):
             reduction_fusion: When multiple independent reductions in a looped
                 (rolled) reduction read the same operand, fold them into one loop
                 with a single shared load instead of re-reading the operand per
-                reduction. Trades global-memory bandwidth for register pressure,
+                reduction. On Metal it also folds a max and the sum of
+                ``exp(x - max)`` into one loop (online softmax), which Metal
+                does for rows longer than 64 KiB whatever this setting. Trades
+                global-memory bandwidth for register pressure and arithmetic,
                 so it is autotuned. Defaults to False.
             **kwargs: Additional user-defined configuration parameters.
         """
