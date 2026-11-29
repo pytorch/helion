@@ -93,8 +93,8 @@ class TargetFacts:
     matmul_num_sm: int | None = None
     smem_capacity_bytes: int | None = None
     smem_budget_bytes: int | None = None
-    # ``thread_budget.shared_memory_budget_bytes`` (the current
-    # device's opt-in SMEM, read by the strided/grouped reductions).
+    # ``thread_budget.shared_memory_budget_bytes`` (the device's
+    # opt-in SMEM, read by the strided/grouped reductions).
     reduction_smem_budget_bytes: int | None = None
     hardware_name: str | None = None
     runtime_version: str = "13.0"
@@ -142,7 +142,7 @@ class TargetFacts:
             smem_capacity_bytes=per_cta_smem_capacity_bytes(device),
             smem_budget_bytes=per_cta_smem_budget_bytes(device),
             reduction_smem_budget_bytes=(
-                thread_budget.shared_memory_budget_bytes()
+                thread_budget.shared_memory_budget_bytes(device)
                 if device.type == "cuda"
                 else None
             ),
