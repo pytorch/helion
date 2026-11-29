@@ -504,6 +504,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
         if not isinstance(self.args, _MultiShapeAutotuneArgs):
             self.args = self.kernel.kernel.normalize_args(*self.args)
         self.mode = get_aot_mode()
+        self._hold_to_exported_code(self.kernel)
         self.hardware_id = get_hardware_info().hardware_id
         self.data_dir = get_aot_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -832,6 +833,33 @@ class AOTAutotuneCache(AutotuneCacheBase):
         except exc.InvalidConfig:
             return False
         return True
+
+    def _hold_to_exported_code(self, bound: BoundKernel) -> None:
+        """Hold ``bound`` to the code that an export of this cache launches:
+        for the cache's own binding and for those that it binds to measure
+        other inputs.
+
+        The dispatcher of a dynamic-shape export keys no guard fact of the
+        binding, so a dynamic-shape binding generates its code without them
+        from here on (``CompileEnvironment.guard_facts_enforced``).
+
+        The hold does not depend on the mode.  One set of timings ranks the
+        configs for every use of the heuristic: the collect and measure
+        modes time the code, the compile mode exports it, and the evaluate
+        mode runs in process what the heuristic selects.  A binding that
+        generated other code in one of them would be ranked by the timings
+        of code that it does not run.
+
+        What the binding compiled before is not what the export holds.  It
+        is dropped where the backend's code generation reads the switch
+        (``Backend.reads_aot_export_facts``), so that a config is compiled
+        again as it is exported.  A callable that the binding already runs
+        (``set_config`` before the cache was made) stays installed.
+        """
+        if not bound.settings.static_shapes and bound.env.guard_facts_enforced:
+            bound.env.guard_facts_enforced = False
+            if bound.env.backend.reads_aot_export_facts:
+                bound._forget_compiled_configs()
 
     def _can_reuse(self, config: Config) -> bool:
         return (
@@ -2061,6 +2089,7 @@ class AOTAutotuneCache(AutotuneCacheBase):
             for config in all_configs:
                 try:
                     bound = self.kernel.kernel.bind(input_args)
+                    self._hold_to_exported_code(bound)
                     # Timed as this binding compiles it, and saved under the
                     # stored config (``measure_all_configs``).
                     compiled = bound._unsearched_config(config)

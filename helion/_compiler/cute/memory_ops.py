@@ -28,6 +28,8 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.source import TensorProperty
+from torch._dynamo.source import TensorPropertySource
 from torch._subclasses import FakeTensor
 from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.fx.node import map_arg
@@ -47,6 +49,7 @@ from ..ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
 from ..ast_read_writes import ReadWrites
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import RuntimeInputSpecialization
+from ..compile_environment import _is_supported_tensor_input_source
 from ..compile_environment import _symint_expr
 from ..compile_environment import _to_sympy
 from ..indexing_strategy import _get_tile_with_offset_info
@@ -326,6 +329,65 @@ def register_persistent_vec_alignment_specializations(
     )
 
 
+def _is_keyed_input_size(env: CompileEnvironment, symbol: sympy.Symbol) -> bool:
+    """Whether a guard fact on ``symbol`` reads the size of an input's dim.
+
+    The bound kernel evaluates a guard fact on a symbol through the first
+    tensor property of an input that the symbol names
+    (``BoundKernel._guarded_input_facts``); a symbol that names none has no
+    such fact (the extent of a tensor that the wrapper sizes by an argument).
+    """
+    for source in env.shape_env.var_to_sources.get(symbol, ()):
+        if isinstance(
+            source, TensorPropertySource
+        ) and _is_supported_tensor_input_source(source.base):
+            return source.prop == TensorProperty.SIZE
+    return False
+
+
+def key_masked_load_zero_extents(env: CompileEnvironment, device_ir: DeviceIR) -> None:
+    """Key the binding on which extents of the tensors that it loads under
+    an ``extra_mask`` are zero.
+
+    Such a load can name a tensor without elements, and where their mask
+    fails its packets read an element of the tensor
+    (``cute_tensor_holds_first_packet``).  The size residues of the packet
+    specialization do not tell an extent of zero from a whole multiple of
+    the vector.  With dynamic shapes each input size that such a tensor's
+    extents are made of therefore becomes a guard fact of the binding
+    (``CompileEnvironment.keyed_size_equalities``, the fact that the size is
+    zero): a call that differs from the binding's in one of them binds
+    apart, as it does for the other guards on input sizes that code
+    generation relies on.  A static or specialized extent is in the key
+    already, and a kernel without such a load reads no tensor that a valid
+    program leaves empty: it keys nothing here.
+
+    The facts are recorded while the kernel is bound, before any call is
+    dispatched to the binding, so every call that reaches its code has
+    passed them (``_bound_extent_is_zero``).
+    """
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            if node.target is not load:
+                continue
+            extra_mask = (
+                node.args[2] if len(node.args) >= 3 else node.kwargs.get("extra_mask")
+            )
+            tensor = node.args[0]
+            if extra_mask is None or not isinstance(tensor, torch.fx.Node):
+                continue
+            value = tensor.meta.get("val")
+            if not isinstance(value, torch.Tensor):
+                continue
+            for size in value.size():
+                extent = env.specialize_expr(env.shape_env.replace(_to_sympy(size)))
+                for symbol in extent.free_symbols:
+                    if _is_keyed_input_size(env, cast("sympy.Symbol", symbol)):
+                        env.keyed_size_equalities.add(
+                            (cast("sympy.Symbol", symbol), sympy.Integer(0))
+                        )
+
+
 def runtime_tensor_has_specialized_alignment(
     env: CompileEnvironment,
     tensor: torch.Tensor,
@@ -518,6 +580,121 @@ def tensor_has_specialized_dim_multiple(
         and dim < len(signature[1])
         and signature[1][dim] % multiple == 0
     )
+
+
+def _bound_extent_is_zero(env: CompileEnvironment, extent: sympy.Symbol) -> bool | None:
+    """Whether the input extent ``extent`` is zero in every call the binding
+    serves (True), at least 1 in every one (False), or the cache key does not
+    say (None).
+
+    A kernel keys the extents of zero of the tensors that it loads under an
+    ``extra_mask`` (``key_masked_load_zero_extents``): a call that differs
+    from the binding's in one of them binds apart, so whether such an extent
+    is zero is the same in every call of this binding and the trace's own
+    value says which (``CompileEnvironment.keyed_hint``: while the binding's
+    dispatch guards are enforced, and not for inputs bound from an outer
+    trace).  The fact reads the input and the dim that the symbol is the
+    size of, whatever the wrapper has done to the traced tensor's metadata
+    since.  Code that is launched without the binding's guard facts is the
+    caller's to answer for (``cute_tensor_is_empty``).
+    """
+    if (extent, sympy.Integer(0)) not in env.keyed_size_equalities:
+        return None
+    size = env.keyed_hint(extent)
+    return None if size is None else size == 0
+
+
+def _extent_is_zero(env: CompileEnvironment, extent: sympy.Basic) -> bool | None:
+    """Whether the extent ``extent`` is zero in every call the binding
+    serves (True), at least 1 in every one (False), or neither is known
+    (None): an integer, an input extent the cache key fixes as one or the
+    other (``_bound_extent_is_zero``), or a product, power or sum of those
+    (the extent of a view that reshapes its input, of a concatenation)."""
+    if isinstance(extent, sympy.Integer):
+        return None if extent < 0 else bool(extent == 0)
+    if isinstance(extent, sympy.Symbol):
+        return _bound_extent_is_zero(env, extent)
+    if isinstance(extent, sympy.Pow):
+        if isinstance(extent.exp, sympy.Integer) and extent.exp > 0:
+            return _extent_is_zero(env, extent.base)
+        return None
+    if isinstance(extent, sympy.Mul):
+        factors = [_extent_is_zero(env, factor) for factor in extent.args]
+        if any(factor is True for factor in factors):
+            return True
+        return None if any(factor is None for factor in factors) else False
+    if isinstance(extent, sympy.Add):
+        # No term is negative where each one is known, so the sum is zero
+        # when every term is and at least 1 when one of them is.
+        terms = [_extent_is_zero(env, term) for term in extent.args]
+        return None if any(term is None for term in terms) else all(terms)
+    return None
+
+
+def cute_tensor_is_empty(env: CompileEnvironment, tensor: torch.Tensor) -> bool | None:
+    """Whether ``tensor`` has no element in the calls this binding serves:
+    True when an extent of it is zero in every one, False when every extent
+    is at least 1 in every one, None when the cache key does not say.
+
+    The key says for static and specialized extents, for the input sizes
+    whose being zero the binding keys (``_bound_extent_is_zero``), and for
+    products and sums of those.  It
+    does not for any other size the binding leaves symbolic (a slice of a
+    dynamic extent can be empty where its input is not, and so can a tensor
+    that the wrapper sizes by an argument).  A literal extent counts as
+    static here whatever it comes from, a value that a guard of the trace
+    only bounds included (a size of a dynamic-shape binding, a number
+    argument), which the key does not hold (KNOWN_GAPS.md,
+    dispatch-does-not-key-guarded-values).
+
+    Code that is called without the binding's dispatch guards (Inductor's
+    render of a graph with symbolic sizes or strides) or without its guard
+    facts (a dynamic-shape binding that an AOT cache holds to its export's
+    code) serves calls that the key does not describe, and nothing is known
+    there.  A dynamic size is any size.  A literal one is no better: it can
+    come from a size that the trace fixed (an ``hl.specialize``d size, one
+    that a guard of the trace equates with a constant or bounds by one),
+    since every size computed from such a size (a concatenation's, a
+    view's) is a literal that no symbol stands behind, and such a call can
+    bring the fixed size at another value.  That holds for a kernel input
+    whose dims the graph keeps static as well: the wrapper can resize it in
+    place to a size of that kind, and a resize to the size that the input
+    has in the trace leaves no mark.
+    """
+    if not (env.dispatch_guards_enforced and env.guard_facts_enforced):
+        return None
+    extents = [
+        _extent_is_zero(
+            env, env.specialize_expr(env.shape_env.replace(_to_sympy(size)))
+        )
+        for size in tensor.size()
+    ]
+    if any(extent is True for extent in extents):
+        return True
+    return None if any(extent is None for extent in extents) else False
+
+
+def cute_tensor_holds_first_packet(
+    env: CompileEnvironment, tensor: torch.Tensor, lane_dim: int, vec_width: int
+) -> bool:
+    """Whether ``tensor`` holds ``vec_width`` elements along ``lane_dim``
+    from its first element on, in every call this binding serves.
+
+    That is what a packet reads where a mask of its load sends it to its
+    anchor (``PacketGuard``, the tensor's first element under a row mask).
+    A valid program can mask every element of a tensor with an
+    ``extra_mask``, so nothing but the binding says that the tensor has that
+    many: it holds elements (``cute_tensor_is_empty``, which also says
+    where no extent is known at all), and its extent along the lane is a
+    static or specialized one of ``vec_width`` or more, or a whole multiple
+    of ``vec_width`` by the size residues the cache key fixes.
+    """
+    if cute_tensor_is_empty(env, tensor) is not False:
+        return False
+    extent = _specialized_int(env, tensor.size(lane_dim))
+    if extent is not None:
+        return extent >= vec_width
+    return tensor_has_specialized_dim_multiple(env, tensor, lane_dim, vec_width)
 
 
 def tensor_has_specialized_stride_multiple(
@@ -4016,6 +4193,32 @@ def _(state: CodegenState) -> ast.AST:
     )
 
 
+def _cute_tile_packet_loads_predicated(
+    state: CodegenState, tensor: torch.Tensor
+) -> bool:
+    """Whether a masked tile packet of ``tensor`` loads predicated, reading
+    nothing where its mask fails, rather than from its anchor.
+
+    Under ``cute_guarded_lanes`` a packet whose fill is observed (a padding
+    ``extra_mask``, a gathered coordinate) does: its lanes then take no
+    select, which is what lets the arithmetic that consumes them fuse its
+    half-precision widening.  The byte dtypes load packed integers and keep
+    the anchored form, and so does fp16, whose select-free lanes ptxas
+    widens from the wrong half of the loaded word
+    (``PREDICATED_LANE_DTYPES``).  So does a load that feeds a sort or a
+    top-k, whose lowering takes the load's masked value as the load lowering
+    records it (``CuteSortableLoad``), which a whole-value return would skip,
+    and a load whose fill no store observes (``load_fill_is_dead``), which
+    goes without the select.
+    """
+    return (
+        state.config.config.get("cute_guarded_lanes") is True
+        and not load_fill_is_dead(state.fx_node)
+        and tensor.dtype in PREDICATED_LANE_DTYPES
+        and not _cute_load_feeds_sort_or_scan(state.fx_node)
+    )
+
+
 def _cute_load_feeds_sort_or_scan(load_node: object) -> bool:
     """Return True if ``load_node`` feeds a sort/topk/_associative_scan.
 
@@ -6426,6 +6629,20 @@ def _cute_vector_load_ctx(
         return None
     if state.fx_node is None:
         return None
+    # A packet whose mask fails reads the tensor from its anchor instead (its
+    # first element under a row mask: ``PacketGuard``), and a tensor without
+    # elements has no anchor.  A valid program still loads from it, with
+    # every element behind an ``extra_mask``: those loads stay scalar, each
+    # behind its predicate.  So do the masked loads of a tensor that the
+    # binding does not show to hold a packet (below).
+    if cute_tensor_is_empty(env, tensor):
+        return None
+    # An ``extra_mask`` is the one mask a valid program can fail for every
+    # element of a tensor: a tile's own mask and the bound of a gathered
+    # coordinate leave the elements the program reads.
+    user_masked = extra_mask is not None and not (
+        isinstance(extra_mask, ast.Constant) and extra_mask.value is True
+    )
     # The lane/vec axis must be a tensor dim that is stride-1 so that
     # consecutive lane iters fetch consecutive bytes.  For a row-major lhs
     # the reduction axis is the LAST subscript position; for a column-major
@@ -6710,6 +6927,17 @@ def _cute_vector_load_ctx(
             or reduction_context.lane_body is None
         ):
             return None
+        if (
+            user_masked
+            and not packet_store
+            and not cute_tensor_holds_first_packet(
+                env, tensor, stride1_tensor_dim, vec_width
+            )
+        ):
+            # The rolled hoist sends a masked-off thread to the tensor's
+            # first element (``_cute_register_unroll_vec_hoist``); a packet
+            # store runs under its guard.
+            return None
         return CuteVectorAccess(vec_width, inner_block_id, "unroll")
     # CuTe N-D tile strategy with lane loops: vec is set up per-block in
     # ``PerThreadNDTileStrategy.__init__`` when the autotuner picks
@@ -6859,6 +7087,17 @@ def _cute_vector_load_ctx(
         ):
             # The pairing check walks the kernel's graphs, so it runs last,
             # for a row packet every other check admits.
+            return None
+        if (
+            user_masked
+            and not _cute_tile_packet_loads_predicated(state, tensor)
+            and not cute_tensor_holds_first_packet(
+                env, tensor, stride1_tensor_dim, vec_width
+            )
+        ):
+            # Where its mask fails, the packet reads the tensor's first
+            # element (``TilePacketGuard``), unless it loads predicated and
+            # reads nothing there.
             return None
         # Record the index_exprs position of the stride-1 lane axis so the
         # hoist substitutes the per-lane base there.  Row-major lhs loads
@@ -8044,28 +8283,17 @@ def _(state: CodegenState) -> object:
             fill_is_dead = site.mask_expr is not None and load_fill_is_dead(
                 state.fx_node
             )
-            # Under ``cute_guarded_lanes`` a packet whose fill is observed (a
-            # padding ``extra_mask``, a gathered coordinate) loads
-            # predicated: its mask is uniform across the lanes of the packet
-            # (the tile's extent, its start and the per-thread span are
-            # multiples of V, ``_cute_vector_load_ctx``; every other term was
-            # proven uniform above), so the packet guard is each lane's mask
-            # and the zeros the predicated load leaves are the lanes' fill
-            # (+0.0 and integer 0 are all-zero bits).  The lanes then take no
-            # select, which is what lets the arithmetic that consumes them
-            # fuse its half-precision widening.  The byte dtypes load packed
-            # integers and keep the anchored form, and so does fp16, whose
-            # select-free lanes ptxas widens from the wrong half of the
-            # loaded word (``PREDICATED_LANE_DTYPES``).  So does a load that
-            # feeds a sort or a top-k, whose lowering takes the load's
-            # masked value as recorded below (``CuteSortableLoad``), which
-            # the whole-value return would skip.
+            # A packet whose fill is observed loads predicated where
+            # ``_cute_tile_packet_loads_predicated`` says so: its mask is
+            # uniform across the lanes of the packet (the tile's extent, its
+            # start and the per-thread span are multiples of V,
+            # ``_cute_vector_load_ctx``; every other term was proven uniform
+            # above), so the packet guard is each lane's mask and the zeros
+            # the predicated load leaves are the lanes' fill (+0.0 and
+            # integer 0 are all-zero bits).
             predicated = (
-                state.config.config.get("cute_guarded_lanes") is True
-                and site.mask_expr is not None
-                and not fill_is_dead
-                and tensor.dtype in PREDICATED_LANE_DTYPES
-                and not _cute_load_feeds_sort_or_scan(state.fx_node)
+                site.mask_expr is not None
+                and _cute_tile_packet_loads_predicated(state, tensor)
             )
             # The packet lane replaces the whole masked value.
             whole_value = fill_is_dead or predicated

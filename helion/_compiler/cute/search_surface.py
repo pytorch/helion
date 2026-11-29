@@ -745,11 +745,16 @@ def register_reduction_specializations(
     rdims = [bs for bs in env.block_sizes if bs.reduction]
     from ..runtime_tensor_guards import register_tensor_alias_specializations
     from .flat_gather_lane import register_flat_gather_factor_specializations
+    from .memory_ops import key_masked_load_zero_extents
     from .memory_ops import register_persistent_vec_alignment_specializations
 
     # Explicit tile loops can also use vector memory transactions,
     # even when no persistent reduction block or contraction exists.
     register_persistent_vec_alignment_specializations(env)
+    # A packet of a load under an ``extra_mask`` reads an element of its
+    # tensor where the mask fails, so the binding has to say which of
+    # those tensors are empty.
+    key_masked_load_zero_extents(env, device_ir)
     # A flat gather scaled by an ``int`` argument packs its lanes
     # only when the argument is a multiple of the packet width.
     register_flat_gather_factor_specializations(env, device_ir)

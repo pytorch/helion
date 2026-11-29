@@ -2066,3 +2066,129 @@ def test_export_classifier_identity_and_input_projection_match_bound_kernel(
     )
     with pytest.raises(StructuralPolicyError, match="declared global"):
         export_runtime_guards(bound, args)
+
+
+def _listed_rows(w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``w[idx]`` for an index list padded with the table's row count: the
+    load masks the padding off itself."""
+    M = w.size(0)
+    N = idx.size(0)
+    out = torch.empty([N, 2048], dtype=w.dtype, device=w.device)
+    for tile_n, tile_k in hl.tile([N, 2048]):
+        rows = idx[tile_n]
+        out[tile_n, tile_k] = hl.load(w, [rows, tile_k], extra_mask=(rows < M)[:, None])
+    return out
+
+
+@pytest.mark.parametrize("first", [320, 0])
+def test_a_masked_kernel_exports_tables_with_and_without_rows(
+    tmp_path: Path, first: int
+) -> None:
+    """A table with rows and one without are two bindings of a kernel that
+    loads the table under an ``extra_mask``: a guard fact tells them apart,
+    and a packet whose mask fails reads the first element of the table with
+    rows.  A dynamic export keys no guard fact, so its code takes neither
+    side for granted: both bindings export the same variant, in either
+    order and with an empty index list as well, its loads stay behind their
+    mask, and the file launches it for every table.  A binding that has
+    exported generates what it exported from then on."""
+    policy = CuteStructuralPolicy()
+    kernel = helion.aot_kernel(
+        _relocate(_listed_rows, tmp_path),
+        backend="cute",
+        static_shapes=False,
+        cute_structural_policy=policy,
+    )
+    config = helion.Config(
+        block_sizes=[1, 2048], num_threads=[0, 512], cute_vector_widths=[1, 4]
+    )
+    model = tmp_path / "model.py"
+    model.write_text(_one_config_model(kernel.name, config, policy))
+    path = policy_path(tmp_path / f"original_{kernel.name}_standalone.py", policy)
+    calls = [
+        (torch.empty((rows, 2048)), torch.zeros(listed, dtype=torch.int32))
+        for rows, listed in ((first, 64), (320 - first, 64), (0, 0))
+    ]
+    bounds = []
+    for args in calls:
+        bound = kernel.bind(args)
+        bounds.append(bound)
+        cache = AOTAutotuneCache(BaseSearch(bound, args))
+        with patch.object(cache, "_find_heuristic_file", return_value=model):
+            cache._maybe_run_compile()
+    assert bounds[0] is not bounds[1]
+    # A binding that no AOT cache holds keeps the packet of the table with
+    # rows, anchored at the table's first element.  The exported code has
+    # none, and neither has the code of the binding that exported it.
+    with_rows = 0 if first else 1
+    in_process = kernel._bind_isolated(calls[with_rows])
+    assert " else w.iterator + " in in_process.to_code(config)
+    assert not bounds[with_rows].env.guard_facts_enforced
+    assert " else w.iterator + " not in bounds[with_rows].to_code(config)
+    exported = _module(path)
+    assert len(exported._helion_aot_sources) == 1
+    assert " else w.iterator + " not in exported._helion_aot_sources[0]
+    assert " else cutlass.Float32(0)" in exported._helion_aot_sources[0]
+    for args in calls:
+        _, launches = _call(getattr(exported, kernel.name), args)
+        assert len(launches) == 1
+
+
+@pytest.mark.parametrize("mode", ["collect", "measure", "compile", "evaluate"])
+def test_an_aot_cache_times_a_masked_kernel_as_it_exports_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """The dispatcher of a dynamic export keys no guard fact, so the code
+    that it launches has no packet that reads the first element of a table
+    under an ``extra_mask``.  A cache holds its binding to that code in
+    every mode, and each binding that its measure workflow makes for
+    another input, and drops what they compiled with the packet: the modes
+    that time a config (collect, measure), the one that exports it (compile)
+    and the one that runs in process what the timings select (evaluate)
+    generate one code."""
+    monkeypatch.setenv("HELION_AOT_MODE", mode)
+    kernel = helion.aot_kernel(
+        _relocate(_listed_rows, tmp_path),
+        backend="cute",
+        static_shapes=False,
+        cute_structural_policy=CuteStructuralPolicy(),
+    )
+    config = helion.Config(
+        block_sizes=[1, 2048], num_threads=[0, 512], cute_vector_widths=[1, 4]
+    )
+    index = torch.zeros(64, dtype=torch.int32)
+    args = (torch.empty((320, 2048)), index)
+    other = (torch.empty((320, 2048), dtype=torch.float16), index)
+    anchored = " else w.iterator + "
+
+    bound = kernel.bind(args)
+    assert anchored in bound.to_code(config)
+    # Code that the binding compiled with the packet.
+    bound._compile_cache[bound._normalized_config_copy(config)] = Mock()
+    cache = AOTAutotuneCache(BaseSearch(bound, args))
+    assert not bound.env.guard_facts_enforced
+    assert not bound.has_compiled_config(config)
+    assert anchored not in bound.to_code(config)
+    if mode not in ("collect", "measure"):
+        return
+
+    measured = kernel.bind(other)
+    assert measured is not bound
+    assert anchored in measured.to_code(config)
+    measured._compile_cache[measured._normalized_config_copy(config)] = Mock()
+    timed: list[str] = []
+
+    def compile_config(self: Any, config: Any, **kwargs: Any) -> Any:
+        timed.append(self.to_code(config))
+        raise RuntimeError("no device to time on")
+
+    cache._measure_fn = lambda: [other]
+    with (
+        patch.object(cache, "_get_all_configs_for_kernel", return_value=[config]),
+        patch.object(type(measured), "compile_config", compile_config),
+    ):
+        cache._run_measure_fn_workflow()
+    assert not measured.env.guard_facts_enforced
+    assert not measured.has_compiled_config(config)
+    assert len(timed) == 1
+    assert anchored not in timed[0]

@@ -40,6 +40,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.autotuner_heuristics.common import matches_hardware
+from helion._compiler.backend_registry import get_backend
 from helion._hardware import HardwareInfo
 from helion._hardware import get_hardware_info
 from helion._testing import cpu_render_target
@@ -1069,7 +1070,9 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
     )
     bound_kernel = SimpleNamespace(
         kernel=kernel_api,
-        settings=Settings(),
+        # Static shapes, whatever HELION_STATIC_SHAPES says: the cache then
+        # reads no compile environment, and this stub has none.
+        settings=Settings(static_shapes=True),
         config_spec=SimpleNamespace(cute_flash_search_enabled=False),
         is_cacheable=lambda: True,
     )
@@ -1114,6 +1117,31 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
     assert cache.get() is config
     assert compiled == [True]
     assert selected_args == [(tensor, (1, 2))]
+
+
+@pytest.mark.parametrize("reads", [False, True])
+def test_an_aot_hold_drops_compiled_code_only_where_the_backend_reads_it(
+    reads: bool,
+) -> None:
+    """An AOT cache holds a binding to the code that an export launches.
+    What the binding compiled before is dropped where the backend's code
+    generation reads the hold, and stays where it does not: there the same
+    code would only be compiled again."""
+    bound = SimpleNamespace(
+        settings=SimpleNamespace(static_shapes=False),
+        env=SimpleNamespace(
+            guard_facts_enforced=True,
+            backend=SimpleNamespace(reads_aot_export_facts=reads),
+        ),
+        _forget_compiled_configs=Mock(),
+    )
+    cache = object.__new__(AOTAutotuneCache)
+    cache.kernel = bound
+    cache._hold_to_exported_code(bound)
+    assert not bound.env.guard_facts_enforced
+    assert bound._forget_compiled_configs.call_count == int(reads)
+    # The Triton backend generates the same code either way.
+    assert not get_backend("triton").reads_aot_export_facts
 
 
 def test_standalone_helper_name_in_literal_is_not_a_dependency(tmp_path: Path) -> None:

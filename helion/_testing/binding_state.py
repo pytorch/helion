@@ -31,7 +31,8 @@ _READERS = (
 
 def with_binding_state(env: _Env) -> _Env:
     """Give ``env`` the state of a bound kernel's own launches, which a test
-    changes afterwards where it needs to: dispatch guards enforced, no input
+    changes afterwards where it needs to: dispatch guards and guard facts
+    enforced, no input
     bound from an outer trace's FakeTensor, the inputs' bound base residues
     held to the signature's modulus, and no input at symbolic strides.
 
@@ -39,6 +40,7 @@ def with_binding_state(env: _Env) -> _Env:
     gets the private fields its properties read; any other stand-in gets
     plain attributes and the real readers, bound to it."""
     stub = cast("Any", env)
+    stub.guard_facts_enforced = True
     if isinstance(env, CompileEnvironment):
         stub._dispatch_guards_enforced = contextvars.ContextVar(
             f"stub_dispatch_guards_enforced_{id(env)}", default=True
