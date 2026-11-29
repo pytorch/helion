@@ -8224,6 +8224,18 @@ def _(state: CodegenState) -> object:
         if explicit_policy is None and state.codegen.on_device
         else None
     )
+    if state.fx_node is not None and not state.fx_node.users:
+        # A load nothing reads: the full slice that names a reduction dim
+        # (``rdim = x[:].size(0)``), whose size the device IR takes.  A
+        # rolled row's loop graph leaves it out, but a persistent row runs
+        # the graph as traced, where the load's value would stand as a bare
+        # call, which the lane split cannot tell from a write
+        # (``_validated_owner_store``).  It reads memory only, so nothing
+        # more is emitted; its slot above keeps the later loads' slots, and
+        # its barrier above stays: the barrier walk
+        # (``_IntraLoopRawBarrierMarker``) gave it the pending stores, and
+        # the accesses after it take none of their own.
+        return None
 
     state = resolve_scalar_index_args(state)
     tensor = state.proxy_arg(0)

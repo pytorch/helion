@@ -1063,6 +1063,65 @@ def _tile_axes_walk_lanes(
     return False
 
 
+def _row_keeps_requested_threads(
+    config_spec: ConfigSpec,
+    config: Mapping[str, object],
+    block_id: int,
+    requested: int,
+    available: int | None,
+) -> bool:
+    """The gates the persistent rows past one warp share
+    (``cute_config_forms_unrolled_masked_row``,
+    ``cute_config_forms_wide_vector_row``): whether the row over
+    ``block_id`` may keep the ``requested`` threads of ``config``.  An
+    argmin/argmax, a row an ``hl.reduce`` reduces and a scanned row keep
+    their layouts, as in the emitter, and so does a resident row: the block
+    of a coarse root loop over a serial row loop that the resident family
+    plans (``cute_resident_reduction_blocks``) under a config that names a
+    resident ``cute_reduction_schedule``, whose row the emitter lays out in
+    the resident layout when it runs (``supports_resident_threads``); the
+    config keeps the form it had before these rules.  So does a row whose
+    threads do not fit those the tile axes leave (``available``; computed
+    when None), a row of a kernel of several root loops, whose launch the
+    roots share (``shared_launch_reduction_threads``), and a row whose
+    config names ``cute_lane_unroll``: the lane-unrolled row it meant
+    (``_cute_config_forms_lane_unrolled_row``).  So does a row of a kernel
+    whose accesses may need an order across threads
+    (``ConfigSpec.cute_register_lane_rows``: a BatchNorm's running
+    statistics, read by every thread and written back in place) beside a
+    tile axis that walks lanes: the CTA barrier that orders them has its
+    place in the kernel body only when every tile element has its own
+    thread (``insert_deferred_barriers``), and the rolled row such a config
+    meant before these rules compiles."""
+    if (
+        block_id in config_spec.cute_indexed_reduction_block_ids
+        or block_id in config_spec.cute_user_reduce_block_ids
+        or block_id in config_spec.cute_scanned_block_ids
+        or (
+            block_id in config_spec.cute_resident_reduction_blocks
+            and config.get("cute_reduction_schedule", "scalar") != "scalar"
+        )
+    ):
+        return False
+    if available is None:
+        others = _thread_count(
+            _tile_axis_threads(
+                config_spec, config, _reduction_axis_block_ids(config_spec)
+            )
+        )
+        available = cast("int", config_spec.max_reduction_threads) // others
+    if requested > available:
+        return False
+    if not config_spec.cute_register_lane_rows and _tile_axes_walk_lanes(
+        config_spec, config
+    ):
+        return False
+    grid = config_spec.kernel_grid_fact
+    return (
+        grid is not None and len(grid.roots) == 1 and requested_lane_unroll(config) <= 1
+    )
+
+
 def cute_config_forms_unrolled_masked_row(
     config_spec: ConfigSpec,
     config: Mapping[str, object],
@@ -1077,57 +1136,23 @@ def cute_config_forms_unrolled_masked_row(
     holds a few vectors in registers, the lanes at most
     ``MAX_VECTOR_ROW_LANES``.  The emitter plans the row so
     (``CutePersistentReductionEmitter._plan_unrolled_masked_row``), and
-    such a row stays persistent past the reduction thread cap, where
-    normalization and the strategy dispatch roll any other
-    (``keeps_wide_persistent_reduction``): 3136 elements on 256 threads hold
-    16 per thread, where the rolled form re-reads the row in every sweep.
-    A config whose row the backend then refuses renders rolled, as before
-    this layout (``BoundKernel.render_rolled_fallback``, which normalizes
-    it with ``_wide_persistent_rows`` False).
-    An argmin/argmax, a row an ``hl.reduce`` reduces, a scanned row and an
-    unpadded one (``cute_unpadded_rows``) keep their layouts, as in the
-    emitter, and so does a resident row: the block of a coarse root loop
-    over a serial row loop that the resident family plans
-    (``cute_resident_reduction_blocks``) under a config that names a
-    resident ``cute_reduction_schedule``, whose row the emitter lays out in
-    the resident layout when it runs (``supports_resident_threads``) and
-    never unrolled; the config keeps the form it had before this rule.  So
-    does a row of a kernel of several root loops, whose
-    launch the roots share (``shared_launch_reduction_threads``), and a row
-    whose config names ``cute_lane_unroll``: the lane-unrolled row it meant
-    (``_cute_config_forms_lane_unrolled_row``).  So does a row of a kernel
-    whose accesses may need an order
-    across threads (``ConfigSpec.cute_register_lane_rows``: a BatchNorm's
-    running statistics, read by every thread and written back in place)
-    beside a tile axis that walks lanes: the CTA barrier that orders them
-    has its place in the kernel body only when every tile element has its
-    own thread (``insert_deferred_barriers``), and the rolled row such a
-    config meant before this rule compiles."""
+    such a row stays persistent past the reduction thread cap
+    (``keeps_wide_persistent_reduction``), where normalization and the
+    strategy dispatch roll a row that neither this rule nor
+    ``cute_config_forms_wide_vector_row`` admits: 3136 elements on 256
+    threads hold 16 per thread, where the rolled form re-reads the row in
+    every sweep.  A config whose row the backend then refuses renders
+    rolled, as before this layout (``BoundKernel.render_rolled_fallback``,
+    which normalizes it with ``_wide_persistent_rows`` False).  An unpadded
+    row (``cute_unpadded_rows``) keeps its layout, as in the emitter, and so
+    do the rows ``_row_keeps_requested_threads`` declines."""
     nt_list = cast("list[int]", config.get("num_threads", []) or [])
     vw_list = cast("list[int]", config.get("cute_vector_widths", []) or [])
-    if (
-        block_id not in config_spec.num_threads.valid_block_ids()
-        or block_id in config_spec.cute_indexed_reduction_block_ids
-        or block_id in config_spec.cute_user_reduce_block_ids
-        or block_id in config_spec.cute_scanned_block_ids
-        or (
-            block_id in config_spec.cute_resident_reduction_blocks
-            and config.get("cute_reduction_schedule", "scalar") != "scalar"
-        )
-    ):
+    if block_id not in config_spec.num_threads.valid_block_ids():
         return False
     requested = config_spec.num_threads.config_get(nt_list, block_id, 0)
     extent = config_spec.cute_static_reduction_extents.get(block_id)
     if extent is None or type(requested) is not int:
-        return False
-    if available is None:
-        others = _thread_count(
-            _tile_axis_threads(
-                config_spec, config, _reduction_axis_block_ids(config_spec)
-            )
-        )
-        available = cast("int", config_spec.max_reduction_threads) // others
-    if requested > available:
         return False
     vec = (
         config_spec.cute_vector_widths.config_get(vw_list, block_id, 1)
@@ -1140,12 +1165,9 @@ def cute_config_forms_unrolled_masked_row(
         requested, vec, extent
     ):
         return False
-    if not config_spec.cute_register_lane_rows and _tile_axes_walk_lanes(
-        config_spec, config
+    if not _row_keeps_requested_threads(
+        config_spec, config, block_id, requested, available
     ):
-        return False
-    grid = config_spec.kernel_grid_fact
-    if grid is None or len(grid.roots) != 1 or requested_lane_unroll(config) > 1:
         return False
     return unrolled_masked_row_lanes(extent, requested, vec) is not None and (
         vec == 1
@@ -1154,6 +1176,54 @@ def cute_config_forms_unrolled_masked_row(
             vec,
             config_spec.target_device_capability,
         )
+    )
+
+
+def cute_config_forms_wide_vector_row(
+    config_spec: ConfigSpec, config: Mapping[str, object], block_id: int
+) -> bool:
+    """Whether ``config`` keeps the persistent reduction over ``block_id`` as
+    one vector per thread past the reduction thread cap: a power-of-two row
+    of static extent whose explicit ``num_threads`` entry, whole warps that
+    fit the threads the tile axes leave, times its ``cute_vector_widths``
+    entry is the extent (``unpadded_row_layout``), each vector one packet
+    (``fits_row_packets``).  The emitter keeps such a row on its requested
+    threads (``plan_synthetic_lanes``' multi-warp vector row): each thread
+    holds its vector in registers across the row's sweeps and the threads
+    combine with the cross-warp two-stage shared reduce, the layout a
+    factory-sized row (``hl.zeros([tile, 2048]).size(1)``, which has no
+    ``reduction_loops`` slot) takes at any width.  Normalization and the
+    strategy dispatch rolled every power-of-two row past the cap
+    (``keeps_wide_persistent_reduction`` admitted only the padded rows of
+    ``cute_config_forms_unrolled_masked_row``), so a row an operand sizes
+    (``x[:].size(0)``) could not take it: 2048 bf16 elements on 256 threads
+    of one 16-byte packet each, where the rolled form re-reads the row in
+    every sweep.  The rows ``_row_keeps_requested_threads`` declines keep
+    rolling: the emitter lays them out otherwise, and a config naming
+    ``cute_lane_unroll`` meant the rolled row, whose lane loop takes it (no
+    lane loop of this layout does)."""
+    if (
+        block_id not in config_spec.num_threads.valid_block_ids()
+        or block_id not in config_spec.cute_vector_widths.valid_block_ids()
+    ):
+        return False
+    extent = config_spec.cute_static_reduction_extents.get(block_id)
+    if extent is None or extent & (extent - 1):
+        return False
+    nt_list = cast("list[int]", config.get("num_threads", []) or [])
+    vw_list = cast("list[int]", config.get("cute_vector_widths", []) or [])
+    requested = config_spec.num_threads.config_get(nt_list, block_id, 0)
+    vec = config_spec.cute_vector_widths.config_get(vw_list, block_id, 1)
+    if not unpadded_row_layout(requested, vec, extent):
+        return False
+    if not _row_keeps_requested_threads(
+        config_spec, config, block_id, cast("int", requested), None
+    ):
+        return False
+    return fits_row_packets(
+        config_spec.cute_row_itemsizes.get(block_id),
+        cast("int", vec),
+        config_spec.target_device_capability,
     )
 
 
@@ -5806,11 +5876,11 @@ def normalize_reduction_threads(
             # loop below rejects when the tile leaves them under two threads.
             # The reduction-loop cap in ``ConfigSpec.normalize`` already
             # rolled the ones past their thread threshold, but those the
-            # override keeps persistent (``override_persistent``) and the
-            # unrolled masked rows (``keeps_wide_persistent_reduction``),
-            # and a rolled reduction is never rejected: its threads scale
-            # down to what the tile leaves.  Nor is a pinned one, which
-            # stays persistent.
+            # override keeps persistent (``override_persistent``), the
+            # unrolled masked rows and the wide vector rows
+            # (``keeps_wide_persistent_reduction``), and a rolled reduction
+            # is never rejected: its threads scale down to what the tile
+            # leaves.  Nor is a pinned one, which stays persistent.
             persistent = [
                 spec.size_hint
                 for spec, loop in zip(
@@ -7990,11 +8060,13 @@ class CuteSearchSurface(BackendSearchSurface):
     def keeps_wide_persistent_reduction(
         self, config_spec: ConfigSpec, config: Mapping[str, object], block_id: int
     ) -> bool:
-        # The unrolled masked row walks its lanes on its requested threads:
-        # a backend that withholds the lane walk of a row wider than its
-        # threads (``Backend.walks_wide_persistent_reductions``) keeps none.
+        # The unrolled masked row walks its lanes on its requested threads,
+        # and the wide vector row holds a vector of lanes on each thread: a
+        # backend that withholds the lane walk of a row wider than its
+        # threads (``Backend.walks_wide_persistent_reductions``) keeps neither.
         return config_spec.backend.walks_wide_persistent_reductions and (
             cute_config_forms_unrolled_masked_row(config_spec, config, block_id)
+            or cute_config_forms_wide_vector_row(config_spec, config, block_id)
         )
 
     def normalize_reduction_threads(
