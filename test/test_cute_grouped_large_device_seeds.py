@@ -14,7 +14,7 @@ from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_sme
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
-from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
+from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -22,16 +22,7 @@ SOURCE = "tcgen05_grouped_worklist_source_m_tile"
 IMMUTABLE = "tcgen05_grouped_full_allocation_a"
 PHYSICAL_K = "tcgen05_grouped_ab_tile_k"
 SHIFTED = "tcgen05_grouped_d_shift"
-
-
-def _kernel():
-    # A fresh bind is needed when comparing seed-generation policies.
-    return helion.kernel(
-        _grouped_offsets_k64.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
-    )
+ORIENTATION = "tcgen05_grouped_worklist_orientation"
 
 
 def _matching(seeds, source=256):
@@ -46,6 +37,7 @@ def _matching(seeds, source=256):
         and seed.get("tcgen05_consumer_regs") == 256
         and seed.get(IMMUTABLE) is True
         and seed.get(SHIFTED) is not True
+        and seed.get(ORIENTATION, "nm") == "nm"
     ]
 
 
@@ -73,16 +65,18 @@ def test_actual_k1_metadata_adds_deep_immutable_seed_without_changing_the_prefix
             old_seeds = [
                 seed
                 for seed in before.config_spec.compiler_seed_configs
-                if seed.get(SHIFTED) is not True
+                if seed.get(ORIENTATION) != "mn"
             ]
             old_default = before.config_spec.compiler_default_config
         bound = cpu_bind(_kernel(), args)
         spec = bound.config_spec
         seeds = spec.compiler_seed_configs
-        unshifted = [seed for seed in seeds if seed.get(SHIFTED) is not True]
-        shifted = [seed for seed in seeds if seed.get(SHIFTED) is True]
-        assert unshifted[: len(old_seeds)] == old_seeds
-        assert seeds == [*unshifted, *shifted]
+        # The M,N tiles follow every N,M seed, so the additions extend the
+        # N,M seeds ahead of them.
+        nm = [seed for seed in seeds if seed.get(ORIENTATION) != "mn"]
+        mn = [seed for seed in seeds if seed.get(ORIENTATION) == "mn"]
+        assert mn and seeds == [*nm, *mn]
+        assert nm[: len(old_seeds)] == old_seeds
         assert spec.compiler_default_config == old_default
         assert spec.block_sizes[2].max_size == 64
         expected = _matching(seeds)

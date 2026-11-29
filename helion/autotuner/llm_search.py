@@ -397,17 +397,53 @@ class LLMGuidedSearch(PopulationBasedSearch):
         return prefix + suffix
 
     def _parse_configs(self, response: str) -> list[Config]:
-        """Parse and validate candidate configs from a raw LLM response, each
-        under this search's overrides (``_under_overrides``): the one way a
-        round takes a reply in."""
+        """Parse and validate candidate configs from a raw LLM response,
+        each held to what this search proposes (``_admit_proposals``) and
+        then put under its overrides (``_under_overrides``), in the order a
+        candidate comes by them: decoded from the search's flat fields
+        first, the overrides layered over it last. The one way a round
+        takes a reply in."""
         return self._under_overrides(
-            parse_response_configs(
-                response,
-                config_spec=self.config_spec,
-                default_config_dict=self._default_config_dict,
-                log=self.log,
+            self._admit_proposals(
+                parse_response_configs(
+                    response,
+                    config_spec=self.config_spec,
+                    default_config_dict=self._default_config_dict,
+                    log=self.log,
+                )
             )
         )
+
+    def _admit_proposals(self, configs: list[Config]) -> list[Config]:
+        """The configs of an LLM's reply as this search admits them, ahead of
+        its overrides (``_under_overrides``).
+
+        A reply's keys are merged over the reference config and normalized
+        like any caller's config, so a reply can name an option the search
+        space described to the LLM does not hold. The backend holds each
+        proposal to what a search of this kernel under this search's
+        overrides proposes on its own (``ConfigSpec.search_proposal``): a
+        proposal it changes is benchmarked as changed, and one that is not
+        legal that way is dropped. Both are logged."""
+        admitted: list[Config] = []
+        for config in configs:
+            try:
+                proposal, returned = self.config_spec.search_proposal(
+                    config, self.settings.autotune_config_overrides
+                )
+            except exc.InvalidConfig as e:
+                self.log(
+                    "Dropped an LLM proposal that is not legal without options "
+                    f"this search does not propose: {e}"
+                )
+                continue
+            if returned:
+                self.log(
+                    "An LLM proposal names options this search does not "
+                    f"propose ({', '.join(returned)}); benchmarking it without them"
+                )
+            admitted.append(proposal)
+        return admitted
 
     def _under_overrides(self, configs: list[Config]) -> list[Config]:
         """``configs``, which this search built outside its flat fields, as

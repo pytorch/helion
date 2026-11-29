@@ -17,8 +17,9 @@ from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_sme
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
-from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
+from helion._testing.cute_d_shift_gate import d_shift_proposals
 from helion._testing.cute_grouped_gemm import _unsupported_k_loop
+from helion._testing.cute_grouped_gemm import fresh_grouped_offsets_k64 as _kernel
 from helion._testing.cute_population_contracts import _target
 from helion._testing.cute_population_contracts import checked_initial_population
 from helion.autotuner.effort_profile import get_effort_profile
@@ -34,13 +35,15 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.cpu_only
 
 
-def _kernel():
-    return helion.kernel(
-        _grouped_offsets_k64.fn,
-        backend="cute",
-        static_shapes=True,
-        autotune_effort="none",
-    )
+@pytest.fixture(scope="module", autouse=True)
+def _d_shift_proposed() -> Iterator[None]:
+    # The M,N worklist tiles as these tests pin them, on the fixed
+    # descriptors of the bounded D shift, which a search proposes only
+    # behind its gate (test_cute_grouped_d_shift_gate.py has the tiles a
+    # search gets meanwhile, without the shift). Module scope:
+    # ``mn_seed_case`` binds under it as well.
+    with d_shift_proposals():
+        yield
 
 
 def _args(m: int, groups: int, n: int, k: int):
