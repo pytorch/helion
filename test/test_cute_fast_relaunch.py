@@ -102,6 +102,40 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
                 FASTPATH_MISS,
             )
 
+    def test_a_parameter_argument_is_guarded_in_cxx(self) -> None:
+        """A module's weight reaches a kernel as an ``nn.Parameter``. The
+        relaunch guards it in the one C++ check, as it does a plain tensor;
+        a plain tensor in its place misses that check and the Python guards
+        keep the relaunch."""
+        add_pair = _make_add_pair()
+        x = torch.randn(256, device=DEVICE)
+        weight = torch.nn.Parameter(torch.randn_like(x))
+        with torch.no_grad():
+            torch.testing.assert_close(add_pair(x, weight), x + weight)
+            fastpath = _cute_kernel(add_pair.bind((x, weight)))._helion_cute_fastpath  # type: ignore[attr-defined]
+            self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
+            cxx_check = fastpath.cxx_check
+            self.assertIsNotNone(cxx_check)
+            hits: list[bool] = []
+
+            def spying_check(*tensors: object) -> bool:
+                hit = cxx_check(*tensors)
+                hits.append(hit)
+                return hit
+
+            fastpath.cxx_check = spying_check
+            with patch.object(
+                cute_launcher,
+                "_launch_cute_marshalled",
+                side_effect=AssertionError("the relaunch fell back"),
+            ):
+                other = torch.nn.Parameter(torch.randn_like(x))
+                torch.testing.assert_close(add_pair(x, other), x + other)
+                self.assertEqual(hits, [True])
+                plain = torch.randn_like(x).requires_grad_()
+                torch.testing.assert_close(add_pair(x, plain), x + plain)
+                self.assertEqual(hits, [True, False])
+
     def test_host_code_runs_with_a_cuda_context_on_a_new_thread(self) -> None:
         """Launches that set function attributes need a current context; the
         first launch on a new thread, here of a module reloaded from the disk

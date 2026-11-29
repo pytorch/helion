@@ -143,8 +143,8 @@ class CuteFastRelaunch:
     ) -> None:
         self.executor = executor
         self.alias_guard = alias_guard
-        # One C++ check of every tensor's dtype / device / shape / stride
-        # (``cxx_tensor_guards``); the Python guards decide when it
+        # One C++ check of every tensor's type / dtype / device / shape /
+        # stride (``cxx_tensor_guards``); the Python guards decide when it
         # misses (it also pins requires_grad and the dispatch keys).
         self.cxx_guards = cxx_guards
         self.cxx_check: Callable[..., bool] | None = (
@@ -347,6 +347,10 @@ def tuple_picker(
     return lambda items: ()
 
 
+# The exact tensor types ``cxx_tensor_guards`` takes.
+CXX_GUARDED_TYPES = (torch.Tensor, torch.nn.Parameter)
+
+
 def cxx_tensor_guards(
     args: tuple[object, ...],
     tensor_guards: Sequence[tuple[Any, ...]],
@@ -355,13 +359,19 @@ def cxx_tensor_guards(
     call checks every tensor's type, dtype, device, requires_grad, dispatch
     keys, sizes and strides against this launch's.  None when the guard is
     unavailable or does not accept these tensors (the Python guards then
-    decide alone)."""
+    decide alone).
+
+    The guard pins each argument's exact Python type, so a ``Parameter``
+    (a module's weight passed to a kernel) is guarded as one: it reads its
+    metadata as a plain tensor does.  Any other subclass may answer for its
+    metadata itself and stays with the Python guards, which ask it.
+    """
     try:
         from torch._C._dynamo.guards import TensorGuards
     except ImportError:  # pragma: no cover - older torch
         return None
     tensors = [args[guard[0]] for guard in tensor_guards]
-    if not tensors or not all(type(t) is torch.Tensor for t in tensors):
+    if not tensors or not all(type(t) in CXX_GUARDED_TYPES for t in tensors):
         return None
     try:
         # (The stub types the per-tensor lists as flat; the binding takes
