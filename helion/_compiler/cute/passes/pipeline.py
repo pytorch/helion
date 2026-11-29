@@ -958,7 +958,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
         },
         new_var=s.ctx.new_var,
         rename_groups=s.ctx.rename_groups,
-        smem_budget=ring_mma_smem_budget(env.device),
+        smem_budget=ring_mma_smem_budget(env.device, s.ctx.target_device_capability),
     )
     if not ring_fired:
         raise RingMmaNotApplied

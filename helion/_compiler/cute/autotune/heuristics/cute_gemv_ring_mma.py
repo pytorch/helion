@@ -119,7 +119,9 @@ class CuteGemvRingMmaHeuristic(AutotunerHeuristic):
                     split=split,
                     elem_bytes=fact.lhs_dtype.itemsize,
                     k_width=width,
-                    smem_budget=ring_mma_smem_budget(spec.device),
+                    smem_budget=ring_mma_smem_budget(
+                        spec.device, spec.target_device_capability
+                    ),
                 )
                 is not None
             ):

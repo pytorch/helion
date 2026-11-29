@@ -10,6 +10,10 @@ import torch
 from torch import Tensor
 
 import helion
+from helion._compiler.cute.ring_mma_dot import ring_mma_smem_budget
+from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
+from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
+from helion._compiler.cute.target_facts import max_smem_per_block
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -360,6 +364,75 @@ def test_stage_and_split_knobs_are_repaired() -> None:
         spec.normalized_config(_ring_config(stages=5))
 
 
+def test_ring_stays_within_the_static_shared_memory_of_the_target() -> None:
+    """The ring's stages are static ``cute.arch.alloc_smem`` allocations, of
+    which libNVVM compiles 48 KiB below sm_90 whatever a block opts in to
+    (``target_facts.static_smem_limit``).  There a geometry past the limit is
+    repaired as one past the block's capacity is, to fewer stages where
+    those fit and to no ring where none does, and the seeds are the
+    geometries within it."""
+    half = torch.float16
+    args = (torch.empty(256, 4096, dtype=half), torch.empty(4096, dtype=half))
+    # 64 x 256 in three stages with a K split's partial sums: 100,864 bytes,
+    # and 67,584 in two; 32 x 256: 51,200 and 34,304; 32 x 128 in four
+    # stages: 34,048.
+    past = _ring_config()
+    fewer = _ring_config(rows=32, chunk=256, threads=128, stages=3)
+    within = _ring_config(rows=32, chunk=128, threads=64, stages=4)
+    limit = SM8X_STATIC_SMEM_LIMIT_BYTES
+    assert ring_mma_smem_budget(None, (8, 6)) == limit
+    assert ring_mma_smem_budget(None, (9, 0)) == ring_mma_smem_budget(None, None)
+    assert ring_mma_smem_budget(None, None) > limit
+    key, stages = "cute_dot_ring_mma", "cute_dot_ring_stages"
+    for capability, compiles in (((8, 6), False), ((9, 0), True)):
+        with mock_cuda_unavailable():
+            kernel = helion.kernel(gemv, backend="cute", static_shapes=True)
+            bound = cpu_bind(kernel, args, capability=capability)
+            spec = bound.config_spec
+            assert spec.normalized_config(past).config[key] is compiles
+            repaired = spec.normalized_config(fewer).config
+            assert repaired[key] is True
+            assert repaired[stages] == (3 if compiles else 2)
+            assert spec.normalized_config(within).config[key] is True
+            seeds = [
+                seed
+                for seed in spec.compiler_seed_configs
+                if seed.config.get(key) is True
+            ]
+            assert seeds
+            for seed in seeds:
+                assert spec.normalized_config(seed).config[key] is True
+            if not compiles:
+                assert [seed.config["block_sizes"] for seed in seeds] == [[32, 128]]
+                assert "_cute_ring_cp_async_16(" not in bound.to_code(past)
+                assert "_cute_ring_cp_async_16(" in bound.to_code(fewer)
+                assert "_cute_ring_cp_async_16(" in bound.to_code(within)
+
+
+def test_ring_budget_is_the_per_block_maximum_of_the_final_check() -> None:
+    """The search admits a ring by the shared memory the kernel's final check
+    allows (``target_facts.max_smem_per_block``), so a ring it admits is one
+    the kernel compiles: on an sm_120 target whose device cannot be queried
+    that is 99 KiB, not the sm_100 parts' 227."""
+    assert ring_mma_smem_budget(None, (12, 0)) == SM12X_MAX_SMEM_PER_BLOCK
+    for capability in ((8, 6), (9, 0), (10, 0), (12, 0), None):
+        assert ring_mma_smem_budget(None, capability) == max_smem_per_block(
+            torch.device("cpu"), capability
+        )
+    half = torch.float16
+    args = (torch.empty(256, 4096, dtype=half), torch.empty(4096, dtype=half))
+    # 128 x 256 with an M split: 198,144 bytes in three stages and 132,096
+    # in two, which an sm_100 part holds and an sm_120 part does not.
+    config = _ring_config(rows=128, chunk=256, threads=128, stages=3, split="m")
+    key = "cute_dot_ring_mma"
+    for capability, fits in (((10, 0), True), ((12, 0), False)):
+        with mock_cuda_unavailable():
+            kernel = helion.kernel(gemv, backend="cute", static_shapes=True)
+            bound = cpu_bind(kernel, args, capability=capability)
+            assert bound.config_spec.normalized_config(config).config[key] is fits
+            assert ("_cute_ring_cp_async_16(" in bound.to_code(config)) is fits
+
+
 def test_fp32_dot_has_no_ring_knob() -> None:
     spec = _cpu_spec(
         gemv,
@@ -518,6 +591,14 @@ _needs_mma = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
     reason="mma.sync m16n8k16 and cp.async need compute capability 8.0",
 )
+# A ring that no stage count brings under 48 KiB is more static shared
+# memory than a target below sm_90 compiles: there the kernel is generated
+# without the knob, which a test that looks for the ring in the code cannot
+# take.
+_needs_static_smem_past_48k = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0),
+    reason="more than 48 KiB of static shared memory needs compute capability 9.0",
+)
 
 
 @pytest.mark.cuda
@@ -525,7 +606,11 @@ _needs_mma = pytest.mark.skipif(
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("rows", "chunk", "threads", "stages", "split"),
-    [(64, 256, 128, 3, "k"), (32, 128, 64, 4, "k"), (64, 256, 64, 3, "m")],
+    [
+        pytest.param(64, 256, 128, 3, "k", marks=_needs_static_smem_past_48k),
+        (32, 128, 64, 4, "k"),
+        pytest.param(64, 256, 64, 3, "m", marks=_needs_static_smem_past_48k),
+    ],
 )
 def test_gemv_ring_matches_torch(
     dtype: torch.dtype, rows: int, chunk: int, threads: int, stages: int, split: str
@@ -576,6 +661,7 @@ def test_gemv_ring_ragged_extents_match_torch(m: int, k: int) -> None:
 
 @pytest.mark.cuda
 @_needs_mma
+@_needs_static_smem_past_48k
 def test_masked_gather_gemv_ring_matches_torch() -> None:
     torch.manual_seed(0)
     w = torch.randn(8, 2048, 2048, device=DEVICE, dtype=torch.float16)
