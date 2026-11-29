@@ -312,6 +312,7 @@ def test_helper_submodule_import(
     (
         ("helion.runtime.cute.paired_sum", "try_paired_sum_cast"),
         ("helion.runtime.cute.single_sum", "try_single_sum_cast"),
+        ("helion.runtime.cute.partial_sums", "partial_sum_state"),
     ),
 )
 def test_runtime_dependent_launch_helper_is_rejected(

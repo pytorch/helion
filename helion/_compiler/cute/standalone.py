@@ -191,6 +191,9 @@ class _Helpers:
         if module_name in (
             "helion.runtime.cute.paired_sum",
             "helion.runtime.cute.single_sum",
+            # The per-stream counters and workspaces of a kernel that sums
+            # its partial rows (``cute_host_paired_sum="epilogue"``).
+            "helion.runtime.cute.partial_sums",
         ):
             raise NotImplementedError(
                 f"Standalone CuTe export cannot capture the runtime-dependent launch plan in {module_name}"

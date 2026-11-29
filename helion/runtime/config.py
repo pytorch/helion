@@ -126,7 +126,7 @@ CuteAffineScanScheduleLiteral = Literal[
     "direct_m16n8_v1",
     "direct_m16n16_v1",
 ]
-CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow"]
+CuteHostPairedSumLiteral = Literal["off", "mapped", "narrow", "epilogue"]
 CutePdlReleaseLiteral = Literal[
     "auto", "entry", "none", "exit", "last_wave", "loader_tail"
 ]
@@ -747,6 +747,15 @@ class Config(Mapping[str, object]):
                 Torch implementations or unsupported bindings use the original
                 operations. Available only for typed, independent host pairs
                 or a terminal sum/cast with an effect-free return prefix.
+                ``"epilogue"`` has the kernel itself compute a proved
+                ``partial.sum(0)`` of a tensor it stores: the last CTAs to
+                finish sum the rows, in another order of the adds than
+                Torch's, and no second kernel is launched. It applies on
+                every Torch build, to a fresh FP32 tensor of static row
+                length and at most 4096 rows that the host only sums, in a
+                launch whose grid is a constant. Under a Torch function or
+                dispatch mode, a replaced ``Tensor.sum``, or for a tensor
+                of a subclass, the host sums the rows as written.
             num_warps: Number of warps per block.
             num_stages: Number of stages for software pipelining.
             pid_type: Program ID type strategy ("flat", "xyz", "persistent_blocked", "persistent_interleaved").

@@ -1207,21 +1207,46 @@ def _normalize_cute_materialized_schedule(
 def _normalize_cute_host_paired_sum(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    # (Imported here: the module is part of an import cycle with this one.)
+    from ..host_sum_site import PAIRED_SUM_CHOICES
+
     key = "cute_host_paired_sum"
     value = config.get(key, "off")
-    if not config_spec.cute_host_paired_sum_available:
-        if value != "off" and not fix_invalid:
-            raise InvalidConfig(
-                "host sums require a typed independent pair, terminal sum/cast "
-                "or a 1-D sum/mean after the launch"
-            )
-        config.pop(key, None)
-        return
-    if value not in ("off", "mapped", "narrow"):
+    choices = host_sum_choices(config_spec)
+    if value != "off" and value not in choices:
         if not fix_invalid:
+            if value == "epilogue":
+                raise InvalidConfig(
+                    "the epilogue sum requires a sum(0) of a fresh FP32 tensor "
+                    "of static row length that the kernel stores and the host "
+                    "only sums"
+                )
+            if value in PAIRED_SUM_CHOICES or not choices:
+                raise InvalidConfig(
+                    "host sums require a typed independent pair, terminal "
+                    "sum/cast or a 1-D sum/mean after the launch"
+                )
             raise InvalidConfig(f"unsupported paired host sum layout: {value!r}")
         value = "off"
+    if not choices:
+        config.pop(key, None)
+        return
     config[key] = value
+
+
+def host_sum_choices(config_spec: ConfigSpec) -> tuple[str, ...]:
+    """The choices of ``cute_host_paired_sum`` for this kernel: the helper
+    layouts where a helper tail is proved, ``"epilogue"`` where the kernel can
+    compute a ``sum(0)`` itself; empty when the knob does not apply."""
+    # (Imported here: the module is part of an import cycle with this one.)
+    from ..host_sum_site import PAIRED_SUM_CHOICES
+
+    choices: tuple[str, ...] = ()
+    if config_spec.cute_host_paired_sum_available:
+        choices += PAIRED_SUM_CHOICES[1:]
+    if config_spec.cute_host_partial_sum_available:
+        choices += ("epilogue",)
+    return (PAIRED_SUM_CHOICES[0], *choices) if choices else ()
 
 
 def _normalize_cute_reduction_sequence(
@@ -5942,10 +5967,8 @@ def cute_flat_fields(
         fields[GRID_INIT_KEY] = BooleanFragment()
     if config_spec.cute_signed_bitfield_bf16_available:
         fields["cute_signed_bitfield_bf16"] = BooleanFragment()
-    if config_spec.cute_host_paired_sum_available:
-        fields["cute_host_paired_sum"] = EnumFragment(
-            choices=("off", "mapped", "narrow")
-        )
+    if choices := host_sum_choices(config_spec):
+        fields["cute_host_paired_sum"] = EnumFragment(choices=choices)
     if config_spec.cute_materialized_schedule_search_enabled:
         fields["cute_materialized_schedule"] = EnumFragment(
             choices=config_spec.cute_materialized_schedule_choices,
@@ -7539,10 +7562,14 @@ class CuteSearchSurface(BackendSearchSurface):
     # Retirement and V lookbehind change the lifetime seen by the compiler
     # pipeline. Their joint choices can win when individual changes lose;
     # strict decoding keeps these coordinates active only on paired schedules.
+    # A kernel's host tail (``cute_host_paired_sum``) does not depend on its
+    # structure, and the search visits few structures under every tail: the
+    # structures it ends with are tried under each.
     compiler_refinement_keys = (
         CUTE_COMPILER_PIPELINE_KEY,
         MMA_DAG_EARLY_TMEM_RETIREMENT_KEY,
         MMA_DAG_V_LAG_KEY,
+        "cute_host_paired_sum",
     )
 
     def explain_unavailable_key(self, key: str, config_spec: ConfigSpec) -> str | None:

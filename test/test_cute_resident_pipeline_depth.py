@@ -22,6 +22,7 @@ from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
+from helion._compiler.cute.autotune.search_surface import host_sum_choices
 from helion._testing.cute_resident_reductions import _FEATURES
 from helion._testing.cute_resident_reductions import _rewrite
 from helion._testing.cute_resident_reductions import _run_pipeline
@@ -170,14 +171,15 @@ def test_old_seed_prefix_default_and_owned_lists_are_preserved() -> None:
     assert bound.host_function is not None
     spec = bound.config_spec
     family = _family(bound)
-    # One three-tail triple per coarse tile: the lattice's sixteen rows and,
-    # for 64 rows on a 128-SM device, the occupancy seed's four.
-    assert len(family) % 3 == 0
-    assert [seed["cute_host_paired_sum"] for seed in family] == [
-        "off",
-        "mapped",
-        "narrow",
-    ] * (len(family) // 3)
+    # One seed per tail choice and coarse tile (the host's sums, the two
+    # helper layouts and the kernel's own sum): the lattice's sixteen rows
+    # and, for 64 rows on a 128-SM device, the occupancy seed's four.
+    tails = list(host_sum_choices(spec))
+    assert tails == ["off", "mapped", "narrow", "epilogue"]
+    assert len(family) % len(tails) == 0
+    assert [seed["cute_host_paired_sum"] for seed in family] == tails * (
+        len(family) // len(tails)
+    )
     current = deepcopy(spec.compiler_seed_configs)
     promoted = deepcopy(spec.compiler_default_config)
     with bound.env:
@@ -280,7 +282,13 @@ def test_ordinary_codegen_preserves_host_abi_and_compute(
     bound, _args = _bind(rows, columns, kind=kind, static=static, dtype=dtype)
     family = _family(bound)
     assert family
-    seed = family[-1]
+    # The last seed whose sums stay on the host: a kernel that sums its own
+    # partial rows allocates a flag that no depth doubles.
+    seed = [
+        seed
+        for seed in family
+        if seed.config.get("cute_host_paired_sum", "off") != "epilogue"
+    ][-1]
     codes = [
         bound.to_code(helion.Config.from_dict(seed.config | {KEY: depth}))
         for depth in (2, 4)

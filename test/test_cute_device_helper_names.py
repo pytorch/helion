@@ -764,6 +764,7 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
         "tma_store_3d",
         "tma_store_commit_group",
     ),
+    "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
     # Rows generated kernels import from ``device.ptx`` itself
     # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them).
     "device.ptx": ("exact_div_fast_f32x2", "exp_f32x2_parts"),

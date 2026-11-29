@@ -18,6 +18,7 @@ from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ... import target_facts
 from ...loop_nesting import tile_loop_paths
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
@@ -300,6 +301,19 @@ def _occupancy_coarse(rows: int, coarse: int) -> int | None:
     per_cta = max(1, -(-rows // units))
     occupancy = 1 << (per_cta - 1).bit_length()
     return occupancy if occupancy < coarse else None
+
+
+def _with_host_sums(spec: ConfigSpec, values: dict[str, object]) -> list[Config]:
+    """The seed ``values`` under each choice the kernel has for its host
+    sums (``cute_host_paired_sum``), or as it is where it has none: which
+    tail is fastest depends on the kernel the seed renders."""
+    choices = host_sum_choices(spec)
+    if not choices:
+        return [Config.from_dict(values)]
+    return [
+        Config.from_dict(deepcopy(values) | {"cute_host_paired_sum": choice})
+        for choice in choices
+    ]
 
 
 def _plan_blocks(spec: ConfigSpec, plan: _ResidentPlan) -> bool:
@@ -858,15 +872,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 # group: also hold the whole tile resident at once.
                 variants.append(values | {"cute_reduction_group_rows": 4})
             for variant in variants:
-                if spec.cute_host_paired_sum_available:
-                    result.extend(
-                        Config.from_dict(
-                            deepcopy(variant) | {"cute_host_paired_sum": mode}
-                        )
-                        for mode in ("off", "mapped", "narrow")
-                    )
-                else:
-                    result.append(Config.from_dict(variant))
+                result.extend(_with_host_sums(spec, variant))
         return result
 
     @classmethod
@@ -921,7 +927,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             )
         ):
             return []
-        values = {
+        values: dict[str, object] = {
             "block_sizes": _seq_config_list(spec.block_sizes, blocks),
             "num_threads": _seq_config_list(spec.num_threads, threads),
             "cute_vector_widths": _seq_config_list(
@@ -938,12 +944,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             "cute_cluster_n": 1,
             "cute_min_blocks_per_mp": 0,
         }
-        if spec.cute_host_paired_sum_available:
-            return [
-                Config.from_dict(deepcopy(values) | {"cute_host_paired_sum": mode})
-                for mode in ("off", "mapped", "narrow")
-            ]
-        return [Config.from_dict(values)]
+        return _with_host_sums(spec, values)
 
     @classmethod
     def serial_output_carrier(
