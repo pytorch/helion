@@ -810,6 +810,9 @@ class HelionGluonSemantic(GluonSemantic):
             lay = default_layout(_shape(inputs[0]), self._warps())
             inputs = [self._adopt(x, lay) for x in inputs]
         if inputs and (lay := self._reduce_layout(inputs, axis, region_builder_fn)):
+            # The results stay in the slice of ``lay``: their consumers' ``unify``
+            # places any conversion (operands rebuilt in ``lay``, as loads are,
+            # follow them there).
             inputs = [self.remat(x, lay) for x in inputs]
         return super().reduction(inputs, axis, region_builder_fn)
 
@@ -825,10 +828,11 @@ class HelionGluonSemantic(GluonSemantic):
             self.to_linear_layout(inputs[0].type.layout, shape)
         )
         regs, lanes = ll.reg_bases, ll.lane_bases  # pyrefly: ignore [missing-attribute]
-        bases = _reduce_bases(regs, lanes, axis, False)
+        crossing = any(b[axis] for b in ll.warp_bases)  # pyrefly: ignore [missing-attribute]
+        bases = _reduce_bases(regs, lanes, axis, False, crossing)
         if bases and all(b[axis] for b in lanes):
             redux = self._redux(inputs, axis, region_builder_fn)
-            bases = _reduce_bases(regs, lanes, axis, redux)
+            bases = _reduce_bases(regs, lanes, axis, redux, crossing)
         if bases is None:
             return None
         return gl.DistributedLinearLayout(
@@ -840,21 +844,31 @@ class HelionGluonSemantic(GluonSemantic):
 
     def _redux(self, inputs: list[Any], axis: int, region_builder_fn: Any) -> bool:
         """Whether Triton reduces a whole warp of ``inputs`` with one
-        ``redux.sync`` a register (NVIDIA's ``warpReduce``: one operand whose
-        combine is a lone 32-bit integer add, min, max, and, or or xor, or from
-        on sm_100 alone an f32 min or max), read off a scratch reduce of the
-        combine (dead: the canonicalizer drops it)."""
-        if len(inputs) != 1:
+        ``redux.sync`` a register (NVIDIA's ``warpReduce``: one operand, an
+        integer of at most 32 bits whose combine is a lone add, min, max, and,
+        or or xor, or, on sm_100 alone, an f32 min or max), read off a scratch
+        reduce of the combine (dead: the canonicalizer drops it)."""
+        dtype = inputs[0].dtype
+        if len(inputs) != 1 or dtype.primitive_bitwidth > 32:
+            return False
+        if dtype.is_int():
+            kinds = _REDUX_INT
+        elif dtype.is_fp32() and int(self.builder.options.arch[2:5]) == 100:
+            kinds = _REDUX_F32
+        else:
             return False
         probe = self.builder.create_reduce([inputs[0].handle], axis)
         region_builder_fn(probe)
         text = probe.str_nodebug()
-        if callee := re.search(r"tt\.call @([\w$.]+)", text):
-            text = self.generator.module.get_function(callee[1]).str_nodebug()
-        ops = re.findall(r"= (\w+\.\w+)", text)
-        arch = int(re.sub(r"\D", "", self.builder.options.arch) or 0)
-        f32 = _REDUX_F32 if arch == 100 else ()
-        return len(ops) == 1 and ops[0] in (*_REDUX_INT, *f32)
+        text = text[text.index("^bb") :]
+        # The combine's calls (to ``tt.func``s the inliner folds in later).
+        while (ops := _region_ops(text)) == ["tt.call"]:
+            callee = re.search(r'(?:callee = |tt\.call )@(?:"([^"]+)"|([\w$.]+))', text)
+            name = callee and (callee[1] or callee[2])
+            if not name or not self.generator.module.has_function(name):
+                return False
+            text = self.generator.module.get_function(name).str_nodebug()
+        return len(ops) == 1 and ops[0] in kinds
 
     def associative_scan(
         self, inputs: Any, axis: int, region_builder_fn: Any, reverse: bool
@@ -1104,8 +1118,8 @@ def _operand_smem(
     return gl.SwizzledSharedLayout(vec, per_phase, max(phases // per_phase, 1), order)
 
 
-# The combines NVIDIA's ``warpReduce`` lowers to ``redux.sync`` (on 32-bit
-# integers; the f32 ones on sm_100 only).
+# The combines NVIDIA's ``warpReduce`` lowers to ``redux.sync`` (on integers of
+# at most 32 bits; the f32 ones on sm_100 only).
 _REDUX_INT = (
     "arith.addi", "arith.maxsi", "arith.maxui", "arith.minsi", "arith.minui",
     "arith.andi", "arith.ori", "arith.xori",
@@ -1113,15 +1127,28 @@ _REDUX_INT = (
 _REDUX_F32 = ("arith.maxnumf", "arith.minnumf", "arith.maximumf", "arith.minimumf")
 
 
+def _region_ops(text: str) -> list[str]:
+    """The ops a printed region computes values with (the code generator's
+    placeholder ``ub.poison`` returns aside)."""
+    ops = re.findall(r'%\w+(?::\d+)? = "?(\w+\.[\w.]+)', text)
+    return [op for op in ops if op != "ub.poison"]
+
+
 def _reduce_bases(
-    regs: list[list[int]], lanes: list[list[int]], axis: int, redux: bool
+    regs: list[list[int]],
+    lanes: list[list[int]],
+    axis: int,
+    redux: bool,
+    crossing: bool,
 ) -> tuple[list[list[int]], list[list[int]]] | None:
     """Register and lane bases a reduction over ``axis`` moves less data in, or
     None.
 
     Triton reduces a thread's registers first, then shuffles once per lane basis
     along ``axis`` for each register left (one per element of the kept axes it
-    holds; a whole warp's ``redux`` reduction once).  Swapping those lane bases
+    holds; a whole warp's ``redux`` reduction once), and with warps along
+    ``axis`` (``crossing``) stores each register left for the warps' partial
+    sums.  Swapping those lane bases
     with registers of the kept axes (warps as they are: the conversion stays in
     the warp) pays when the shuffles saved exceed the conversion's store and
     load of every register (the combines are as many in any layout): a
@@ -1130,8 +1157,8 @@ def _reduce_bases(
     kept = [i for i, b in enumerate(regs) if b[axis] == 0 and any(b)]
     along = [i for i, b in enumerate(lanes) if b[axis] != 0]
     swaps = min(len(kept), len(along))
-    before = (1 if redux else len(along)) << len(kept)
-    after = (len(along) - swaps) << (len(kept) - swaps)
+    before = ((1 if redux else len(along)) + crossing) << len(kept)
+    after = (len(along) - swaps + crossing) << (len(kept) - swaps)
     if before - after <= 2 << len(regs):
         return None
     for r, lane in zip(kept[:swaps], along[:swaps], strict=True):
