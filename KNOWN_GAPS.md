@@ -1058,3 +1058,55 @@ these labelled lines.
 - Pinned by: `test/test_cute_flash_start_values.py`,
   `test_a_running_max_from_minus_infinity_or_a_sentinel_is_fused[sentinel-max]`,
   holds that the sentinel start is fused. None holds the three results.
+
+## cute-full-sum-evaluates-its-divisor-early
+
+- Area: the CuTe host tail's full sum with a divisor
+  (`helion/_compiler/cute/host_full_sum.py`,
+  `helion.runtime.cute.full_sum.try_full_sum`), with `cute_host_paired_sum`
+  "mapped" or "narrow", on the audited ATen build only: on every other
+  build the helper returns before it evaluates the divisor.
+- What is wrong: for `total = torch.sum(out) / x.size(0)` Python evaluates
+  the sum and then the divisor, each once. On the audited build the helper
+  evaluates the divisor first (`divisor_fn`), then runs its proofs, then
+  launches the sum. `_host_scalar` admits any name, attribute and subscript
+  typed as a number and the metadata calls of any tensor, so evaluating
+  the divisor can run code of the caller (the `__torch_function__` of a
+  tensor subclass `x`, a property such as `cfg.n`). Two forms:
+  1. A call that the helper answers has evaluated the divisor before the
+     sum. Code that changes `out` while the divisor is evaluated changes
+     the result: with an ordinary CUDA `out` of 128 ones and an `x.size(0)`
+     that calls `out.zero_()` and returns 2, the statement gives 64 and the
+     helper's kernel reads zeros.
+  2. A call that the helper declines after that (a tensor it does not
+     take, a divisor whose value is a tensor or a `bool`, a mode that the
+     divisor's own code installs) has evaluated the divisor, and the
+     original statement evaluates it again: code that runs in it runs
+     twice. A mode that is active when the helper is called is no such
+     case: the helper declines before the divisor.
+
+  Both forms run on the audited build (torch 2.16.0.dev20261026+cu130):
+  with a divisor function that zeroes `out` and returns 2 the helper
+  returns 0 where the statement gives 64, and called on a CPU, a strided or
+  an fp16 tensor it reads a counting divisor once and returns `None`.
+- Since: on `main` since the divisor support of the full host sum
+  (`d32e9cade`), where the divisor was an argument of the helper's call:
+  the second form held on every build and under a mode, the first on the
+  audited build, the only one where the helper answers. "[cutedsl] Fix the
+  full host sum's fallback and its divisor's reciprocal" keeps the helper
+  from evaluating the divisor on an unaudited build and under a mode of
+  the caller, which leaves the audited build without one.
+- Why deferred: evaluating the divisor after the proofs lets its code
+  invalidate them before the launch, so the proofs would have to run a
+  second time, on the one build where the helper is meant to save host
+  time; and the order of sum and divisor can only be kept by proving at run
+  time that the divisor runs no code of the caller (its tensor operands
+  ordinary, its number operands of exact type, the admission narrowed to
+  tensor metadata and typed names) or by splitting the launch, which gives
+  back the elementwise launch that the divisor support removed. Either is
+  a new hand-over of the divisor: the first narrows the divisors that the
+  helper takes today, and both change the host time of the calls it
+  answers, on the audited build, which no CI job runs.
+- Pinned by: `test_runtime_helper_reads_the_divisor_before_its_proofs` in
+  `test/test_cute_host_full_sum.py` (the divisor is read once by a call
+  that the proofs then decline).
