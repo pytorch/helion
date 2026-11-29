@@ -1,215 +1,26 @@
 from __future__ import annotations
 
 import ast
-import dataclasses
-import itertools
-from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from typing import cast
 
 import numpy as np
 import pytest
 
-from helion._compiler.cute.resident_reductions import ResidentPassContext
 from helion._compiler.cute.resident_reductions import ResidentReductionLayout
-from helion._compiler.cute.resident_reductions import ResidentReductionOptions
 from helion._compiler.cute.resident_reductions import feature_index_expression
-from helion._compiler.cute.resident_reductions import materialize_resident_reductions
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_resident_reductions import _FEATURES
+from helion._testing.cute_resident_reductions import _TENSORS
+from helion._testing.cute_resident_reductions import _namespace
+from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _source
+from helion._testing.cute_resident_reductions import _Tensor
+
+if TYPE_CHECKING:
+    from types import SimpleNamespace
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
-
-_FEATURES = 16
-_TENSORS = ("x", "dy", "weight", "mean", "scale", "out", "partial")
-_LAYOUT = ResidentReductionLayout(0, _FEATURES, 1, _FEATURES, 1, "column")
-
-
-def _source(*, rows: int = 3, width: int = 1, bounded: bool = False) -> str:
-    index = feature_index_expression(
-        dataclasses.replace(_LAYOUT, vector_width=width), "lane"
-    )
-    end = (
-        "cutlass.Int32(cutlass.Int32(8) if cutlass.Int32(8) < cutlass.Int32(row_limit) else cutlass.Int32(row_limit))"
-        if bounded
-        else f"cutlass.Int32({rows})"
-    )
-    return f"""
-for lane in range({_FEATURES}):
-    column = {index}
-    carry = cutlass.Float32(initial)
-    w = (weight.iterator + cutlass.Int32(column)).load()
-    for row in range(cutlass.Int32(0), {end}):
-        old_carry = carry
-        x_value = (x.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).load()
-        gradient = (dy.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).load()
-        mean_value = (mean.iterator + cutlass.Int32(row)).load()
-        scale_value = (scale.iterator + cutlass.Int32(row)).load()
-        centered = x_value - mean_value
-        normalized = centered * scale_value
-        increment = gradient * normalized
-        carry = old_carry + increment
-        weighted = gradient * w
-        product = weighted * normalized
-        reduced_product = cutlass.Float32(_helion_lane_reduce(product, 'sum', cutlass.Float32(0), threads_in_group=1))
-        reduced_gradient = cutlass.Float32(_helion_lane_reduce(weighted, 'sum', cutlass.Float32(0), threads_in_group=1))
-        coefficient = reduced_product / {_FEATURES}
-        average = reduced_gradient / {_FEATURES}
-        first = normalized * coefficient
-        both = first + average
-        centered_gradient = weighted - both
-        result = centered_gradient * scale_value
-        if column < limit:
-            (out.iterator + cutlass.Int32(row) * {_FEATURES} + cutlass.Int32(column)).store(result)
-    (partial.iterator + cutlass.Int32(column)).store(carry)
-"""
-
-
-def _rewrite(
-    source: str,
-    *,
-    width: int = 1,
-    disjoint: bool = True,
-    alignment: int = 16,
-    group_rows: int = 1,
-    pipelined: bool = False,
-    pipeline_depth: int = 2,
-    local_tree: bool = False,
-    row_schedule: str = "batched",
-    pack_output: bool = False,
-    shared_memory_budget: int = 232448,
-    tensor_size_names: frozenset[str] = frozenset(),
-) -> str:
-    counter = itertools.count()
-    result = materialize_resident_reductions(
-        ast.parse(source).body,
-        layouts={"lane": dataclasses.replace(_LAYOUT, vector_width=width)},
-        context=ResidentPassContext(
-            tensor_dtypes=dict.fromkeys(_TENSORS, "cutlass.Float32"),
-            rename_groups={},
-            disjoint_pairs={
-                frozenset(pair) for pair in itertools.combinations(_TENSORS, 2)
-            }
-            if disjoint
-            else set(),
-            uniform_names={*_TENSORS, "initial", "limit", "row_limit"},
-            new_var=lambda hint: f"{hint}_{next(counter)}",
-            tensor_strides={},
-            tensor_alignments=dict.fromkeys(_TENSORS, alignment),
-            constexpr_values={},
-            tensor_size_names=tensor_size_names,
-        ),
-        options=ResidentReductionOptions(
-            group_rows=group_rows,
-            pipelined=pipelined,
-            pipeline_depth=pipeline_depth,
-            row_schedule=row_schedule,
-            pack_output=pack_output,
-            local_tree=local_tree,
-            shared_memory_budget=shared_memory_budget,
-        ),
-    )
-    return ast.unparse(ast.Module(body=result, type_ignores=[]))
-
-
-class _Pointer:
-    def __init__(self, tensor: _Tensor, offset: int = 0) -> None:
-        self.tensor = tensor
-        self.offset = offset
-
-    def __add__(self, offset: int) -> _Pointer:
-        return _Pointer(self.tensor, self.offset + int(offset))
-
-    def load(self) -> np.float32:
-        assert 0 <= self.offset < self.tensor.values.size
-        self.tensor.reads += 1
-        return self.tensor.values.flat[self.offset]
-
-    def store(self, value: np.float32) -> None:
-        assert 0 <= self.offset < self.tensor.values.size
-        self.tensor.values.flat[self.offset] = value
-
-
-class _Tensor:
-    def __init__(self, values: np.ndarray) -> None:
-        self.values = values
-        self.reads = 0
-
-    @property
-    def iterator(self) -> _Pointer:
-        return _Pointer(self)
-
-
-def _namespace() -> dict[str, object]:
-    pending: list[list[tuple[_Tensor, _Tensor, int, int, int]]] = []
-    current: list[tuple[_Tensor, _Tensor, int, int, int]] = []
-
-    def copy_async(
-        source: _Tensor,
-        destination: _Tensor,
-        source_offset: int,
-        destination_offset: int,
-        width: int,
-    ) -> None:
-        current.append((source, destination, source_offset, destination_offset, width))
-
-    def commit_group() -> None:
-        pending.append(current.copy())
-        current.clear()
-
-    def wait_group(remaining: int) -> None:
-        while len(pending) > remaining:
-            for (
-                source,
-                destination,
-                source_offset,
-                destination_offset,
-                width,
-            ) in pending.pop(0):
-                for lane in range(width):
-                    (destination.iterator + destination_offset + lane).store(
-                        (source.iterator + source_offset + lane).load()
-                    )
-
-    def load_vector(tensor: _Tensor, offset: int, width: int) -> np.ndarray:
-        return np.array(
-            [(tensor.iterator + offset + lane).load() for lane in range(width)],
-            dtype=tensor.values.dtype,
-        )
-
-    def store_vector(
-        tensor: _Tensor, offset: int, fragment: np.ndarray, width: int
-    ) -> None:
-        for lane in range(width):
-            (tensor.iterator + offset + lane).store(fragment[lane])
-
-    return {
-        "_cute_resident_sums": lambda values, threads: values.copy(),
-        "_cute_resident_copy_async": copy_async,
-        "_cute_resident_load_vector": load_vector,
-        "_cute_resident_store_vector": store_vector,
-        "cutlass": SimpleNamespace(
-            Int32=np.int32,
-            Int64=np.int64,
-            Float32=np.float32,
-            range_constexpr=range,
-            const_expr=lambda value: value,
-        ),
-        "cute": SimpleNamespace(
-            arch=SimpleNamespace(
-                thread_idx=lambda: (0, 0, 0),
-                alloc_smem=lambda dtype, size, alignment: (
-                    _Tensor(np.empty(size, dtype=dtype)).iterator
-                ),
-                cp_async_commit_group=commit_group,
-                cp_async_wait_group=wait_group,
-                sync_threads=lambda: None,
-            ),
-            make_rmem_tensor=lambda extent, dtype: np.empty(extent, dtype=dtype),
-            make_tensor=lambda pointer, layout: pointer.tensor,
-            make_layout=lambda size: size,
-        ),
-        "pending_copies": pending,
-        "uncommitted_copies": current,
-    }
 
 
 @pytest.mark.parametrize(

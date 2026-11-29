@@ -7,13 +7,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from test.test_cute_resident_pipeline_depth import _run_pipeline
-from test.test_cute_resident_reductions import _rewrite
-from test.test_cute_resident_reductions import _source
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
 
 from helion._compiler.cute.resident_reductions import _local_tree_update
+from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _run_pipeline
+from helion._testing.cute_resident_reductions import _source
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import InvalidConfig
 
