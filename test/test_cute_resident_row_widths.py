@@ -6,9 +6,9 @@ powers of two, and at a row length that is none the padded accumulators split
 the feature axis into two reduction dims, which no resident schedule owns.
 For the loop nest the resident family schedules (``serial_row_nest``), device
 IR types the accumulators on the row's own dim, and threads that tile the row
-run it unpadded: whole warps, of any count.  The IR, the layouts and the
-refusals are checked on CPU; the ``cuda`` tests run the kernels against
-eager autograd.
+run it unpadded: whole warps, of any count.  The IR, the layouts, the
+refusals and the seeds are checked on CPU; the ``cuda`` tests run the kernels
+against eager autograd.
 """
 
 from __future__ import annotations
@@ -25,6 +25,15 @@ import helion
 from helion import exc
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
+)
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    _staged_rows,
+)
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    _tiled_entries,
+)
+from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
+    _tiled_threads,
 )
 from helion._compiler.cute.serial_row_nest import _nest_function
 from helion._compiler.cute.serial_row_nest import _nest_method
@@ -689,6 +698,205 @@ def test_a_staged_row_is_whole_copies() -> None:
         bound, _layout(bound, threads=4, vec=1, cute_reduction_schedule="resident")
     )
     assert "_cute_resident_sums(resident_partials, 4)" in code, code
+
+
+def test_tiled_threads_are_the_whole_warps_nearest_256_and_512() -> None:
+    assert _tiled_threads(7680) == [256, 512]
+    assert _tiled_threads(15872) == [256, 512]
+    # 384 = 12 warps: 192 and 384 threads tile it, 256 and 512 do not.
+    assert _tiled_threads(384) == [192, 384]
+    # 3360 = 105 warps, whose divisors give 224 and 480 threads.
+    assert _tiled_threads(3360) == [224, 480]
+    # One count is the nearest to both; no whole warps tile 1000 features.
+    assert _tiled_threads(96) == [96]
+    assert _tiled_threads(1000) == []
+
+
+def test_tiled_entries_follow_the_rows_the_stage_holds() -> None:
+    staged, unstaged = "pipelined", "resident"
+    # Eleven rows of 2560 fp32 features in two tensors fit the shared
+    # memory: a group of four and the four fetched ahead lead.  The widest
+    # of 4-, 2- and 1-wide vectors tiles a thread's 10 and 5 features.
+    assert _tiled_entries(2560, 11) == [
+        (32, 256, 2, 4, staged),
+        (32, 256, 2, 1, staged),
+        (32, 256, 2, 1, unstaged),
+        (32, 512, 1, 1, staged),
+        (32, 512, 1, 1, unstaged),
+    ]
+    # Four rows: a group of two.  Three: single rows.
+    assert _tiled_entries(6144, 4)[:2] == [
+        (32, 256, 4, 2, staged),
+        (32, 256, 4, 1, staged),
+    ]
+    assert _tiled_entries(7680, 3) == [
+        (32, 256, 2, 1, staged),
+        (32, 256, 2, 1, unstaged),
+        (32, 512, 1, 1, staged),
+        (32, 512, 1, 1, unstaged),
+    ]
+    # One row: nothing is fetched ahead, and no count is seeded staged.
+    assert _tiled_entries(15872, 1) == [
+        (32, 256, 2, 1, unstaged),
+        (32, 512, 1, 1, unstaged),
+    ]
+    # An unknown stage keeps both schedules and no group.
+    assert _tiled_entries(7680, None) == _tiled_entries(7680, 3)
+    # The lattice's power-of-two thread counts tile a power of two.
+    assert _tiled_entries(4096, 7) == []
+    assert _tiled_entries(1000, None) == []
+
+
+@pytest.mark.parametrize(
+    ("columns", "dtype", "rows"),
+    [
+        (2560, torch.float32, 11),
+        (14336, torch.float32, 2),
+        (15872, torch.float32, 1),
+        (15872, torch.bfloat16, 3),
+    ],
+)
+def test_staged_rows_count_the_tensors_loaded_by_row(
+    columns: int, dtype: torch.dtype, rows: int
+) -> None:
+    # The gradient and the input are loaded by row; the weight and the
+    # per-row statistics hold no row of features.
+    bound = _bind("layer", columns, dtype)
+    assert bound.host_function is not None
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM_BYTES), bound.env:
+        assert _staged_rows(bound.env, bound.host_function.device_ir, columns) == rows
+
+
+def test_a_target_below_sm90_seeds_the_stage_its_static_shared_memory_holds() -> None:
+    # Below sm_90 the per-block check holds a stage to the 48 KiB of static
+    # shared memory that libNVVM compiles, whatever a block opts in to
+    # (166912 bytes on an A100): two rows of 2560 fp32 features, where an
+    # sm100 CTA stages eleven.  The primary seed is then the one-row stage,
+    # and it renders.
+    capability = (8, 0)
+    with cpu_render_target(
+        capability=capability,
+        smem_capacity_bytes=166912,
+        reduction_smem_budget_bytes=166912,
+    ):
+        bound = cpu_bind(
+            _kernel("layer"),
+            _args("layer", 4096, 2560, torch.float32),
+            capability=capability,
+        )
+        assert bound.host_function is not None
+        with bound.env:
+            assert _staged_rows(bound.env, bound.host_function.device_ir, 2560) == 2
+        assert _seeds(bound)[0] == (256, "pipelined", 1, False)
+        primary = next(
+            seed
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_reduction_schedule") == "pipelined"
+        )
+        assert "_cute_resident_copy_async" in bound.to_code(primary)
+
+
+def _seeds(bound: BoundKernel) -> list[tuple[int, str, int, bool]]:
+    """(feature threads, schedule, row group, local tree) of each resident
+    seed."""
+    assert bound.host_function is not None
+    spec = bound.config_spec
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None
+    result = []
+    for seed in spec.compiler_seed_configs:
+        values = seed.config
+        if values.get("cute_reduction_schedule") not in ("pipelined", "resident"):
+            continue
+        (threads,) = (
+            count
+            for item, count in zip(spec.num_threads, values["num_threads"], strict=True)
+            if item.block_id == plan.reduction_block
+        )
+        result.append(
+            (
+                threads,
+                str(values["cute_reduction_schedule"]),
+                int(values["cute_reduction_group_rows"]),
+                bool(values.get("cute_reduction_local_tree", False)),
+            )
+        )
+    return result
+
+
+def test_a_row_no_power_of_two_seeds_the_thread_counts_that_tile_it() -> None:
+    seeds = _seeds(_bind("layer", 2560))
+    # The primary seed: 256 threads, the four-row group its stage holds.
+    assert seeds[0] == (256, "pipelined", 4, False)
+    for threads in (256, 512):
+        for schedule in ("pipelined", "resident"):
+            assert (threads, schedule, 1, False) in seeds
+    # The lattice's 128 threads stay.  They carry 20 features each, the
+    # seeded counts 10 and 5: no local tree pairs them.  The 8-wide entries'
+    # 320 threads carry one vector each, a complete tree.
+    assert (128, "pipelined", 1, False) in seeds
+    assert not any(
+        tree for threads, *_rest, tree in seeds if threads in (128, 256, 512)
+    )
+    assert (320, "pipelined", 4, True) in seeds
+
+
+def test_an_occupancy_twin_stages_the_rows_its_cta_runs() -> None:
+    # 256 rows on 148 SMs: the coarse tile that fills them is two rows a
+    # CTA, so the twin of the primary seed's four-row group stages two.
+    bound = _bind("layer", 2560, rows=256)
+    assert bound.host_function is not None
+    spec = bound.config_spec
+    with bound.env:
+        plan = CuteResidentReductionHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+    assert plan is not None
+    staged = set()
+    for seed in spec.compiler_seed_configs:
+        values = seed.config
+        if values.get("cute_reduction_schedule") != "pipelined":
+            continue
+        (coarse,) = (
+            size
+            for item, size in zip(spec.block_sizes, values["block_sizes"], strict=True)
+            if item.block_id == plan.coarse_block
+        )
+        (threads,) = (
+            count
+            for item, count in zip(spec.num_threads, values["num_threads"], strict=True)
+            if item.block_id == plan.reduction_block
+        )
+        staged.add((coarse, threads, int(values["cute_reduction_group_rows"])))
+    assert (32, 256, 4) in staged
+    assert (2, 256, 2) in staged
+    assert not any(group > coarse for coarse, _threads, group in staged)
+
+
+def test_a_row_past_the_stage_leads_with_an_unstaged_seed() -> None:
+    # Two staged rows of 15872 fp32 features exceed the shared memory: the
+    # primary seed is unstaged, and its staged twin is the config the
+    # lowering refuses.
+    bound = _bind("layer", 15872, rows=4096)
+    assert _seeds(bound)[0] == (256, "resident", 1, False)
+    primary = bound.config_spec.compiler_seed_configs[0]
+    code = _render(bound, primary)
+    assert "_cute_resident_sums(resident_partials, 256)" in code, code
+    staged = helion.Config.from_dict(
+        dict(primary.config) | {"cute_reduction_schedule": "pipelined"}
+    )
+    with pytest.raises(exc.BackendUnsupported, match="resident reduction"):
+        _render(bound, staged)
+    # With the shared memory doubled (the plan's budget and the per-block
+    # maximum) the staged twin renders: the stage is what refuses it.
+    with cpu_render_target(
+        smem_capacity_bytes=2 * _SMEM_BYTES,
+        reduction_smem_budget_bytes=2 * _SMEM_BYTES,
+    ):
+        assert "_cute_resident_copy_async" in bound.to_code(staged)
 
 
 def _reference(kind: str, args: tuple[object, ...]) -> tuple[torch.Tensor, ...]:
