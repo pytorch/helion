@@ -32,7 +32,8 @@ pretuned_kernels/
 ├── vector_add/
 │   ├── vector_add.py                          # the kernel + main()
 │   ├── _helion_aot_vector_add_cuda_sm100.py   # B200 heuristic
-│   └── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   ├── _helion_aot_vector_add_cuda_sm90.py    # H100 heuristic
+│   └── vector_add.launches.b200.json          # what main() compiles on a B200
 ├── softmax/
 ├── layer_norm/
 ├── rms_norm/
@@ -278,3 +279,54 @@ See the [Ahead-of-Time (AOT) Heuristic Tuning](../docs/deployment_autotuning.md#
 section of `docs/deployment_autotuning.md` for the end-to-end workflow,
 runner CLI, generated artifacts, and runtime fallback rules — including
 a worked "Pretuning a kernel for new hardware" walkthrough.
+
+## Launch records
+
+`<kernel>.launches.<hardware>.json` beside a kernel's module lists what the
+kernel's `main()` compiled on that hardware: each kernel function with the
+shape, dtype and layout of its arguments (which arguments are one tensor or
+share a storage, and the values of an integer table that is small or has few
+runs of equal values), whether it was bound in inference mode, and the config
+it ran. There is one launch for each bound kernel and config: the later
+shapes of a sweep that run a bound kernel again compile nothing new and are
+not listed.
+
+`scripts/pretuned_codegen.py compare` renders these launches on CPU in the
+commit of `origin/main` that the working tree is based on and in the working
+tree, and reports the launches that are not the same in both: their generated
+source differs, the `helion` code behind the same source does (what the source
+imports, the implementation of a launcher it imports and, for a CuTe launch,
+what the runtime keys a compiled kernel on), or they do not render alike (in
+one checkout only, or failing in each in its own way). That is how a compiler
+or autotuner change is checked against the pretuned kernels without a GPU; only
+the kernels it reports need a before/after measurement. A kernel that the base
+does not have yet is named as new; its launches have to render, apart from
+those that its record says do not render on CPU.
+Renders run on a CPU model of the device, which exists for the B200: kernels
+pretuned only for other hardware are not compared, and the report names them.
+The script's docstring describes the comparison and what it does not see.
+
+Record a kernel's launches on the hardware it is tuned for, when adding the
+kernel and after changing its module, its benchmark or its heuristic file:
+
+```bash
+scripts/gpu_board.py run -n 1 --purpose "record softmax" -- \
+    python scripts/pretuned_codegen.py record --kernels softmax
+```
+
+`record` runs `main()`, so it needs what the benchmark needs (the baselines'
+packages included), and it keeps the launches made before a benchmark stops. It
+refuses to run with `HELION_HEURISTIC_DIR` set: a record is of the configs that
+the heuristic files beside the kernels select. It also refuses to run with
+`HELION_BACKEND` set: a record is of what the nightly benchmark launches, which
+runs the kernels without it, and a kernel whose decorator names no backend
+would follow the variable to another one (in a shell that exports it, start the
+command with `env -u HELION_BACKEND`).
+It also renders the new record on CPU and notes for each launch whether that
+render is the source the device compiled (`cpu_matches_device`), and of a
+launch that does not render on CPU that it does not (`cpu_renders`). The record
+holds hashes of the files the benchmark ran (the project's modules that it
+imported, and for every kernel it launched the heuristic files that the
+runtime may select); `compare` says when one of them has changed since or
+another such heuristic file has appeared, and which registered kernels have
+no record.
