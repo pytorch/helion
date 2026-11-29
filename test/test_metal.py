@@ -93,10 +93,11 @@ def _get_msl(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
 
 
 def _element_loops(msl: str) -> list[str]:
-    """The text of each MPP element loop: ``for (auto _it = c.begin(); ...) {``
-    through its closing brace."""
+    """The text of each MPP element loop: its unrolled loop over the element
+    slots, ``for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {``, through its
+    closing brace."""
     loops = []
-    header = r"for \(auto _it = (\w+)\.begin\(\); _it != \1\.end\(\); _it\+\+\) \{"
+    header = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
     for match in re.finditer(header, msl):
         depth, end = 1, match.end()
         while depth:
@@ -104,6 +105,21 @@ def _element_loops(msl: str) -> list[str]:
             end += 1
         loops.append(msl[match.start() : end])
     return loops
+
+
+def _stores_from_elements(msl: str, tensor: str) -> bool:
+    """Whether an MPP element loop stores ``tensor``: element by element, or
+    into the cooperative tensor of a tile store (``_mpp_store<n>``), which
+    a store to a view of ``tensor`` writes after the loop."""
+    loops = _element_loops(msl)
+    if any(f"{tensor}[" in loop for loop in loops):
+        return True
+    stores = re.findall(
+        rf"auto (_mpp_store\d+)_view = tensor<device \w+, dextents<int32_t, 2>, "
+        rf"tensor_inline>\({tensor} \+",
+        msl,
+    )
+    return any(f"{s}[_ei] = " in loop for s in stores for loop in loops)
 
 
 def _group_reductions(msl: str) -> list[tuple[str, str, str, int, int]]:
@@ -1687,7 +1703,7 @@ class TestMetalMatmul(unittest.TestCase):
                         result, epilogue(mm), atol=1e-4, rtol=1e-4
                     )
             msl = _get_msl(dot_epilogue, (x, y, epilogue))
-            self.assertTrue(any("out[" in loop for loop in _element_loops(msl)))
+            self.assertTrue(_stores_from_elements(msl, "out"))
 
     @unittest.skip(
         "Flaky numerical mismatch on the metal-m2 CI runner (fixed-config "
@@ -1822,7 +1838,7 @@ class TestMetalMatmul(unittest.TestCase):
         msl = _get_msl(dot_then_scalar, (x, y, z))
         self.assertIn("matmul2d", msl)
         loops = _element_loops(msl)
-        self.assertTrue(any("out[" in loop for loop in loops))
+        self.assertTrue(_stores_from_elements(msl, "out"))
         self.assertFalse(any("side[" in loop for loop in loops))
         self.assertIn("side[", msl)
 

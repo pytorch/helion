@@ -38,6 +38,7 @@ from collections import Counter
 import dataclasses
 import functools
 import inspect
+import math
 import textwrap
 import types
 from typing import TYPE_CHECKING
@@ -666,6 +667,11 @@ def _generate_msl_kernel(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
         ),
         tensor_types=tensor_types,
+        threads=(
+            None
+            if required_threads_per_threadgroup is None
+            else math.prod(required_threads_per_threadgroup)
+        ),
     )
 
     body: list[str] = []
