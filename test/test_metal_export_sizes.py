@@ -481,6 +481,19 @@ class TestGuards(unittest.TestCase):
             with self.subTest(x=x, y=y), self.assertRaisesRegex(ValueError, "'le'"):
                 sizes.at({"x": x, "y": y})
 
+    def test_grid_limit(self) -> None:
+        """The threadgroups along x stay below 2**31, as metal_jit's launch
+        requires: a flat launch's program ids are int sums of them."""
+        guards = self._guards(
+            add_rows, _pair(100, 70), helion.Config(block_sizes=[16, 32])
+        )
+        groups = (
+            "mul",
+            ("floordiv", ("add", 15, ("size", "x", 0)), 16),
+            ("floordiv", ("add", 31, ("size", "x", 1)), 32),
+        )
+        self.assertIn(("le", groups, 2**31 - 1), guards)
+
     def test_long_arithmetic_fits(self) -> None:
         """Every partial product the source computes on the way to an
         integer fits a ``long``: at n = 2**21, n * n * n is 2**63, where

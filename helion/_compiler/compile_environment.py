@@ -1139,7 +1139,7 @@ class CompileEnvironment:
         symm-mem-only constraint, so a barrier-only kernel keeps its full
         ``max_num_sm_multiplier`` range.
         """
-        if not dist.is_initialized():
+        if not dist.is_initialized() or not self.backend.kernels_sync_across_ranks:
             return
 
         # Two independent signals: a barrier forces persistent pid_types, while a
