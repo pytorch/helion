@@ -158,9 +158,15 @@ class _TunedOrSearched(BaseAutotuner):
         return config
 
 
-def pretuned_cute_kernel(kernel: Kernel, entry: str | Path) -> Kernel:
+def pretuned_cute_kernel(
+    kernel: Kernel,
+    entry: str | Path,
+    *,
+    ignore_warnings: Sequence[type[helion.exc.BaseWarning]] = (),
+) -> Kernel:
     """The pretuned CuTe entry of ``kernel``, an example's kernel, for the
-    entry module ``entry`` (its ``__file__``)."""
+    entry module ``entry`` (its ``__file__``).  ``ignore_warnings`` names
+    warnings of the example's kernel that the entry does not repeat."""
     entry = Path(entry).resolve()
 
     def autotuner_fn(
@@ -184,5 +190,6 @@ def pretuned_cute_kernel(kernel: Kernel, entry: str | Path) -> Kernel:
             *kernel.settings.ignore_warnings,
             helion.exc.TensorOperationInWrapper,
             helion.exc.FastMathUnused,
+            *ignore_warnings,
         ],
     )
