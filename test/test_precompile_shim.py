@@ -30,6 +30,7 @@ import pytest
 import torch
 from torch._inductor.runtime.triton_compat import PTXASError
 
+import helion
 from helion._argument_device import _find_argument_device
 from helion._testing import onlyBackends
 from helion._testing.search_harness import mock_search
@@ -281,7 +282,7 @@ def _benchmark_past_a_budget_cut(
     gather past the cut returns this rank's flags (each keyed by its config's
     index in the batch) and ``peer`` of them, the gather of the configs whose
     code generation failed returns the peer's ``peer_codegen_failures`` (batch
-    indices), and every other gather agrees."""
+    indices) with a first error, and every other gather agrees."""
     search = mock_search(
         Settings(
             autotune_precompile="fork",
@@ -309,8 +310,10 @@ def _benchmark_past_a_budget_cut(
         return 1.0
 
     def all_gather_object(obj: object, process_group_name: object) -> list[object]:
-        if isinstance(obj, list):
-            return [obj, list(peer_codegen_failures)]
+        if isinstance(obj, tuple) and isinstance(obj[0], list):
+            # The configs whose code generation failed, and the first error.
+            peer_error = "RuntimeError: peer" if peer_codegen_failures else None
+            return [obj, (list(peer_codegen_failures), peer_error)]
         if isinstance(obj, dict) and peer is not None:
             return [obj, peer(obj)]
         return [obj, obj]
@@ -343,6 +346,74 @@ def _benchmark_past_a_budget_cut(
             ]
         )
     return search, results, timed
+
+
+def _benchmark_as_one_of_two_ranks(
+    sizes: Sequence[int],
+    *,
+    fails_here: bool,
+    fails_on_peer: bool,
+    budget_exceeded: bool = False,
+    raise_if_no_viable_config: bool = True,
+) -> tuple[Any, list[BenchmarkResult] | BaseException, list[object], RuntimeError]:
+    """Benchmark one config per block size without a precompile pool, as one
+    of two ranks. Code generation fails for every config here
+    (``fails_here``, with the error returned last), on the peer
+    (``fails_on_peer``, with "RuntimeError: peer"), or on both. Returns the
+    search, the results or the error ``benchmark`` raised, what the rank
+    handed to the gather of failed configs, and this rank's error."""
+    error = RuntimeError("here")
+    # The batch indices of the configs attempted since the last gather: the
+    # peer attempted the same ones.
+    attempted: list[int] = []
+
+    def compile_config(config: Config, allow_print: bool = False) -> object:
+        attempted.append(list(sizes).index(config.config["block_sizes"][0]))
+        if fails_here:
+            raise error
+        return Mock()
+
+    search = mock_search(
+        Settings(
+            autotune_precompile=None,
+            autotune_accuracy_check=False,
+            autotune_log_level=logging.CRITICAL,
+        ),
+        device=torch.device("cpu"),
+        compile_config=compile_config,
+    )
+    provider = search.benchmark_provider
+    gathered: list[object] = []
+    peer_errors: list[str] = []
+
+    def all_gather_object(obj: object, process_group_name: object) -> list[object]:
+        if isinstance(obj, tuple) and isinstance(obj[0], list):
+            gathered.append(obj)
+            peer_failed = list(attempted) if fails_on_peer else []
+            attempted.clear()
+            # The peer's first error stays its first error for the batch.
+            peer_errors.extend(["RuntimeError: peer"] * bool(peer_failed))
+            return [obj, (peer_failed, peer_errors[0] if peer_errors else None)]
+        return [obj, obj]
+
+    provider.set_budget_exceeded_fn(lambda: budget_exceeded)
+    outcome: list[BenchmarkResult] | BaseException
+    with (
+        patch.object(provider, "_benchmark_function", return_value=1.0),
+        patch.object(
+            benchmark_provider_module,
+            "all_gather_object",
+            side_effect=all_gather_object,
+        ),
+    ):
+        try:
+            outcome = provider.benchmark(
+                [Config(block_sizes=[size]) for size in sizes],
+                raise_if_no_viable_config=raise_if_no_viable_config,
+            )
+        except Exception as e:
+            outcome = e
+    return search, outcome, gathered, error
 
 
 @onlyBackends(["triton"])
@@ -803,6 +874,102 @@ class TestPrecompileFailures(unittest.TestCase):
             ["ok", "error", "peer_compilation_fail", "skipped"],
         )
         self.assertEqual(search._autotune_metrics.num_compile_failures, 1)
+
+    def test_the_rank_whose_only_config_failed_joins_the_gather_before_it_raises(
+        self,
+    ) -> None:
+        # The peer compiled the config and waits in the gather of the failed
+        # configs: this rank hands its failure over, then raises its error.
+        _, outcome, gathered, error = _benchmark_as_one_of_two_ranks(
+            [16], fails_here=True, fails_on_peer=False
+        )
+        self.assertIs(outcome, error)
+        self.assertEqual(gathered, [([0], "RuntimeError: here")])
+
+    def test_the_rank_that_compiled_raises_for_the_rank_that_did_not(self) -> None:
+        # No config is viable on any rank once it failed on one. This rank
+        # has no error of its own and raises one that names the peer's; going
+        # on alone, it met no peer at its next collective.
+        _, outcome, gathered, _ = _benchmark_as_one_of_two_ranks(
+            [16], fails_here=False, fails_on_peer=True
+        )
+        self.assertIsInstance(outcome, helion.exc.AutotuneError)
+        self.assertIn("another rank: RuntimeError: peer", str(outcome))
+        self.assertEqual(gathered, [([], None)])
+
+    def test_both_ranks_keep_the_error_for_a_caller_with_a_fallback(self) -> None:
+        # raise_if_no_viable_config=False: each rank returns its rows and
+        # keeps an error, so the ranks' callers fall back together.
+        for fails_here, status, kept in (
+            (True, "error", RuntimeError),
+            (False, "peer_compilation_fail", helion.exc.AutotuneError),
+        ):
+            with self.subTest(fails_here=fails_here):
+                search, outcome, _, _ = _benchmark_as_one_of_two_ranks(
+                    [16],
+                    fails_here=fails_here,
+                    fails_on_peer=not fails_here,
+                    raise_if_no_viable_config=False,
+                )
+                assert isinstance(outcome, list)
+                self.assertEqual([r.status for r in outcome], [status])
+                self.assertIsInstance(
+                    search.benchmark_provider.take_no_viable_config_error(), kept
+                )
+
+    def test_a_budget_cut_before_the_last_config_raises_on_both_ranks(self) -> None:
+        # The budget stops the batch before its last config, so the verdict
+        # falls to the check after the batch, which goes by the first error:
+        # the rank that compiled raises there as well, with the peer's.
+        outcomes = [
+            _benchmark_as_one_of_two_ranks(
+                [1, 2, 4, 8, 16],
+                fails_here=fails_here,
+                fails_on_peer=not fails_here,
+                budget_exceeded=True,
+            )
+            for fails_here in (True, False)
+        ]
+        (_, here, gathered, error), (_, there, peer_gathered, _) = outcomes
+        self.assertIs(here, error)
+        self.assertIsInstance(there, helion.exc.AutotuneError)
+        # Neither rank reached the last config.
+        for rank_gathered in (gathered, peer_gathered):
+            attempted = [i for failed, _ in rank_gathered for i in failed]
+            self.assertNotIn(4, attempted)
+        self.assertEqual([failed for failed, _ in gathered], [[0], [1], [2], []])
+
+    def test_the_ranks_agree_on_a_budget_step(self) -> None:
+        # A step is protected when it is on any rank, and with a pool only
+        # while no config is compiled on every rank. A rank that decided by
+        # its own compiles stopped alone, and met the other's next budget
+        # step in its gather of failed configs; and two ranks that each
+        # compiled a config the other failed stopped with nothing to time.
+        provider = mock_search(
+            Settings(autotune_log_level=logging.CRITICAL), device=torch.device("cpu")
+        ).benchmark_provider
+        for here, peer, expected in (
+            # (protected, compiled) here; (exceeded, protected, compiled).
+            ((False, None), (False, True, None), (False, False)),
+            ((False, None), (True, True, None), (True, False)),
+            ((False, None), (True, False, None), (True, True)),
+            ((True, None), (True, False, None), (True, False)),
+            ((True, [0]), (True, True, [1]), (True, False)),
+            ((True, [0]), (True, True, []), (True, False)),
+            ((True, [0, 1]), (True, True, [1]), (True, True)),
+        ):
+            with (
+                self.subTest(here=here, peer=peer),
+                patch.object(
+                    benchmark_provider_module,
+                    "all_gather_object",
+                    side_effect=lambda obj, process_group_name, peer=peer: [obj, peer],
+                ),
+            ):
+                self.assertEqual(
+                    provider._budget_step_synced(protected=here[0], compiled=here[1]),
+                    expected,
+                )
 
     def test_a_preparation_error_keeps_no_launch_arguments_alive(self) -> None:
         # A bind error raised while handling the launch extraction chains the

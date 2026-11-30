@@ -1583,3 +1583,35 @@ these labelled lines.
   no call reaches at another size (an `hl.specialize`d size, a `narrow`
   that raises for a shorter input).
 - Pinned by: none.
+
+## baseline-compile-error-without-pool-is-not-shared
+
+- Area: the autotuner's baseline run in a distributed search (a kernel
+  with a process group) with `autotune_precompile` off, for a kernel
+  that takes a symmetric-memory tensor.
+- What is wrong: without a precompile pool,
+  `LocalBenchmarkProvider._compile_baseline_config` returns a compile
+  error of the baseline config before `_shared_baseline_failure`, so a
+  rank where code generation fails (an `InvalidConfig`, say) does not
+  tell the others. In `_run_baseline_config` that rank skips
+  `_clone_args` and raises, or tries smaller block sizes. A rank that
+  compiled the config calls `_clone_args`, whose copy of a
+  symmetric-memory tensor enters `symm_mem.rendezvous`
+  (`helion/_dist_utils.py`, `_clone_symm_mem_tensor`), which the failing
+  rank never joins: the search hangs. Found by reading the code; not run.
+  To confirm it: two ranks, a kernel with a contiguous symmetric-memory
+  argument, `autotune_precompile=None`, and `compile_config` patched to
+  raise `InvalidConfig` on one rank for the baseline attempt; under a
+  timeout, the rank that compiled should be found waiting in the
+  rendezvous of the clone.
+- Since: on `main` when the entry was added.
+- Why deferred: the return without a collective is right for an
+  unrecoverable runtime error, which may have left the device in a bad
+  state, and an ordinary compile error takes the same return. Sharing
+  the outcome for the ordinary case adds a collective to every baseline
+  attempt of every distributed search without a pool, and has to settle
+  what the ranks do where one of them has the unrecoverable kind. That
+  is a change to the baseline's protocol between ranks, and judging it
+  takes two ranks with symmetric memory, which the host this was found
+  on does not have.
+- Pinned by: none.
