@@ -291,6 +291,11 @@ class LoopedReductionEmitter(ReductionEmitter["LoopedReductionStrategy"]):
         """The roll body: ``inner_body`` wrapped in its lane / vector loops."""
 
     @abc.abstractmethod
+    def finish_lane_loop_body(self) -> None:
+        """Run once the roll body is complete: settle what its lowering left
+        for the statements that follow in the body to decide."""
+
+    @abc.abstractmethod
     def rolled_range(
         self,
         state: CodegenState,
@@ -1350,7 +1355,7 @@ class LoopedReductionStrategy(ReductionStrategy):
         tracker = ThreadAxisTracker()
         if self._claims_thread_axis():
             tracker.record(block_index, self._get_thread_axis(), self._thread_count)
-        return DeviceLoopState(
+        device_loop = DeviceLoopState(
             self,
             for_node=for_node,
             inner_statements=inner_body,
@@ -1358,6 +1363,9 @@ class LoopedReductionStrategy(ReductionStrategy):
             thread_axis_sizes=tracker.sizes,
             block_thread_axes=tracker.block_axes,
         )
+        if emitter is not None:
+            device_loop.body_finalizers.append(emitter.finish_lane_loop_body)
+        return device_loop
 
     def codegen_reduction(
         self,

@@ -947,7 +947,7 @@ def _refusal(
     if other_store is not None:
         context.vec_stores.append(
             CuteTileVecStoreSite(
-                "others", "y", statements[other_store], None, None, placeholder
+                "others", "y", statements[other_store], placeholder, None, placeholder
             )
         )
     for name in packets:
@@ -970,11 +970,27 @@ c = b + 1
 """
 
 
+# A pointer that is no tensor argument's, offset by an element of ``x``.
+_POINTER_OFFSET_BY_X = "(pointer + int((x.iterator + i).load()))"
+
+
 def test_group_refusal_accepts_a_whole_group() -> None:
     # Register work and loads of a disjoint tensor around and between the
     # siblings, and a packet of that tensor above the V-loop.
     assert _refusal(_WHOLE_GROUP) is None
     assert _refusal(_WHOLE_GROUP, packets=("x",)) is None
+    # A load ahead of the last sibling through a pointer whose offset names
+    # ``x``, before the siblings or between them: a scalar store would run
+    # ahead of it in the lane's next elements, so the group stays as it
+    # was, whatever follows the siblings.
+    behind = ("c = b + 1", f"c = {_POINTER_OFFSET_BY_X}.load()")
+    for old, new in (
+        ("a = (x.iterator + i).load()", f"a = {_POINTER_OFFSET_BY_X}.load()"),
+        ("b = a * 2", f"b = {_POINTER_OFFSET_BY_X}.load()"),
+    ):
+        ahead = _WHOLE_GROUP.replace(old, new)
+        assert _refusal(ahead) is None
+        assert _refusal(ahead.replace(*behind)) is None
 
 
 # One mutation of the whole group per condition of the proof.
@@ -1030,6 +1046,18 @@ def test_group_refusal_accepts_a_whole_group() -> None:
             _WHOLE_GROUP.replace("c = b + 1", "c = (pointer + i).load()"),
             {},
             "a load in its lane loop names no tensor",
+        ),
+        # Behind the siblings, through an address that is not built on a
+        # tensor argument, whatever tensor its offset loads from.
+        (
+            _WHOLE_GROUP.replace("c = b + 1", f"c = {_POINTER_OFFSET_BY_X}.load()"),
+            {},
+            "an address that is no tensor argument's accessed behind its sibling",
+        ),
+        (
+            _WHOLE_GROUP.replace("c = b + 1", f"{_POINTER_OFFSET_BY_X}.store(b)"),
+            {},
+            "an address that is no tensor argument's accessed behind its sibling",
         ),
         (
             _WHOLE_GROUP.replace("c = b + 1", "c = helper(pointer)"),

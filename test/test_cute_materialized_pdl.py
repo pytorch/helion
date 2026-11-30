@@ -419,6 +419,125 @@ def test_partial_native_tile_does_not_inherit_the_full_tile_pdl_schedule() -> No
         bound.config_spec.normalize(config)
 
 
+def test_two_by_two_cluster_seeds_do_not_ask_for_pdl() -> None:
+    bound = _bind(matmul_bf16_int4, _args(packed=True))
+    spec = bound.config_spec
+    with bound.env:
+        configs = CuteMaterializedOperandHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+    clustered = [c for c in configs if c.config.get("tcgen05_cluster_n", 1) == 2]
+    # Codegen accepts the paired family's dependent launch at ``cluster_n`` 1
+    # only: the 2x2 cluster's seeds launch serially, beside the pair seeds of
+    # the same tiles that ask for the dependent launch.
+    assert clustered
+    assert all(KEY not in c.config for c in clustered)
+    assert any(
+        c.config.get(KEY) is True
+        and c.block_sizes == clustered[0].block_sizes
+        and c.config.get("tcgen05_cluster_n", 1) == 1
+        for c in configs
+    )
+    requested = helion.Config.from_dict(clustered[0].config | {KEY: True})
+    assert not facts.materialized_operand_pdl_supported(
+        spec._cute_tcgen05_config, requested.config
+    )
+    with bound.env:
+        # Validation refuses the request before anything is generated, and
+        # the search's repair turns it back into the serial seed.
+        with pytest.raises(InvalidConfig, match="dependency-wait schedule"):
+            spec.normalized_config(requested)
+        spec.normalize(requested, _fix_invalid=True)
+        assert requested == spec.normalized_config(clustered[0])
+    assert requested.config["tcgen05_cluster_n"] == 2
+    assert KEY not in requested.config
+    producer, consumer = _stage_sources(bound.to_code(clustered[0]))
+    assert "cute.arch.griddepcontrol_launch_dependents()" not in producer
+    assert "'use_pdl': True" not in consumer
+    # The serial consumer keeps the role's wait, inert without the dependency.
+    assert WAIT in consumer
+
+
+def test_four_by_one_cluster_does_not_inherit_pdl() -> None:
+    bound = _bind(matmul_bf16_int4, _args(packed=True))
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    with bound.env:
+        configs = CuteMaterializedOperandHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+
+    def m_tile(config: helion.Config) -> object:
+        view = facts._matmul_config_view(state, config.config)
+        assert view is not None
+        blocks, m_index, _n_index, _k_index = view
+        return blocks[m_index]
+
+    # A pair seed of 256-row tiles that asks for the dependent launch, moved
+    # to the 4x1 cluster of CTA pairs, as an explicit config can be. The
+    # paired family takes that cluster, and codegen accepts the pair's
+    # dependent launch at ``cluster_m`` 2 only.
+    pair = next(c for c in configs if c.config.get(KEY) is True and m_tile(c) == 256)
+    assert pair.config["tcgen05_cluster_m"] == 2
+    four = helion.Config.from_dict(
+        {key: value for key, value in pair.config.items() if key != KEY}
+        | {"tcgen05_cluster_m": 4}
+    )
+    requested = helion.Config.from_dict(four.config | {KEY: True})
+    assert seeds._paired_pipeline_parameters(state, requested.config) is not None
+    assert facts.materialized_operand_pdl_supported(state, pair.config)
+    assert not facts.materialized_operand_pdl_supported(state, requested.config)
+    with bound.env:
+        # Validation refuses the request before anything is generated, and
+        # admits the cluster without it.
+        with pytest.raises(InvalidConfig, match="dependency-wait schedule"):
+            spec.normalized_config(requested)
+        serial = spec.normalized_config(four)
+        # The search's repair leaves a config the emitter takes. (Here it
+        # puts the cluster back on the pair, the widest ``tcgen05_cluster_m``
+        # this kernel's field offers, where the request stands.)
+        spec.normalize(requested, _fix_invalid=True)
+    assert serial.config["tcgen05_cluster_m"] == 4
+    assert KEY not in serial.config
+    producer, consumer = _stage_sources(bound.to_code(serial))
+    assert "cute.arch.griddepcontrol_launch_dependents()" not in producer
+    assert "'use_pdl': True" not in consumer
+    assert not (
+        requested.config.get(KEY) is True and requested.config["tcgen05_cluster_m"] == 4
+    )
+    bound.to_code(requested)
+
+
+def test_two_load_warps_do_not_inherit_pdl() -> None:
+    bound = _bind(matmul_bf16_int4, _args(packed=True))
+    spec = bound.config_spec
+    state = spec._cute_tcgen05_config
+    serial = _serial(bound)
+    two_warps = helion.Config.from_dict(
+        serial.config | {"tcgen05_warp_spec_ab_load_warps": 2}
+    )
+    requested = helion.Config.from_dict(two_warps.config | {KEY: True})
+    # ``cute_mma`` admits the shared-ring producer of two A/B-load warps
+    # without ``tcgen05_materialized_pdl`` only, and the load-warp knob is a
+    # search field here: a move of it on a config that carries the request
+    # has to be refused in validation, where the search's repair keeps the
+    # second warp and drops the request.
+    assert "tcgen05_warp_spec_ab_load_warps" in spec._flat_fields()
+    assert facts.materialized_operand_pdl_supported(state, serial.config | {KEY: True})
+    assert not facts.materialized_operand_pdl_supported(state, requested.config)
+    with bound.env:
+        with pytest.raises(InvalidConfig, match="dependency-wait schedule"):
+            spec.normalized_config(requested)
+        spec.normalize(requested, _fix_invalid=True)
+        assert requested == spec.normalized_config(two_warps)
+    assert requested.config["tcgen05_warp_spec_ab_load_warps"] == 2
+    assert KEY not in requested.config
+    # The repaired config is one the emitter takes, on two serial launches.
+    producer, consumer = _stage_sources(bound.to_code(requested))
+    assert "cute.arch.griddepcontrol_launch_dependents()" not in producer
+    assert "'use_pdl': True" not in consumer
+
+
 @pytest.mark.parametrize("disabled", [False, True])
 def test_full_search_declares_coverage_without_automatic_heuristics(
     disabled: bool,

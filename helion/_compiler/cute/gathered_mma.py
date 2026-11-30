@@ -699,6 +699,57 @@ def _linear(value: ast.expr) -> dict[str, int] | None:
     return None
 
 
+def gathered_operands_admitted(
+    dtype: str,
+    lhs: GatherTensorFacts,
+    rhs: GatherTensorFacts,
+    out: GatherTensorFacts | None,
+) -> bool:
+    """Whether the pipeline can address its tensors: A of rows x K, B of
+    groups x K x N and the rows x N output, each of ``dtype`` on a 16-byte
+    aligned base with a unit inner stride, A's rows and B's rows and groups
+    a multiple of 8 elements apart, every span within signed 32-bit element
+    addressing.
+
+    No config changes these facts, so the same question is asked of a
+    binding before the pipeline's seeds are kept
+    (``gathered_operands_seedable``); ``out`` is None there where the one
+    output cannot be named, and the operands then decide alone.
+    """
+    if (len(lhs.shape), len(rhs.shape)) != (2, 3):
+        return False
+    _groups, k_size, n_size = rhs.shape
+    tensors = (lhs, rhs) if out is None else (lhs, rhs, out)
+    return not (
+        any(facts.dtype != dtype or facts.alignment < 16 for facts in tensors)
+        or min(*lhs.shape, *rhs.shape) <= 0
+        or lhs.shape[1] != k_size
+        or lhs.strides[1] != 1
+        or rhs.strides[2] != 1
+        or lhs.strides[0] < k_size
+        or rhs.strides[1] < n_size
+        or rhs.strides[0] < k_size * rhs.strides[1]
+        or lhs.strides[0] % 8
+        or rhs.strides[0] % 8
+        or rhs.strides[1] % 8
+        or out is not None
+        and (
+            out.shape != (lhs.shape[0], n_size)
+            or out.strides[1] != 1
+            or out.strides[0] < n_size
+        )
+        or any(
+            any(stride <= 0 for stride in facts.strides)
+            or sum(
+                (size - 1) * stride
+                for size, stride in zip(facts.shape, facts.strides, strict=True)
+            )
+            >= 1 << 31
+            for facts in tensors
+        )
+    )
+
+
 def analyze_gathered_mma_region(
     body: list[ast.stmt],
     site: CollectiveMmaSite,
@@ -915,37 +966,9 @@ def analyze_gathered_mma_region(
     if output_name not in tensors:
         return None
     out_facts = tensors[output_name]
-    e_size, k_size, n_size = b_facts.shape
-    if (
-        a_facts.dtype != site.dtype
-        or b_facts.dtype != site.dtype
-        or out_facts.dtype != site.dtype
-        or min(*a_facts.shape, *b_facts.shape) <= 0
-        or a_facts.shape[1] != k_size
-        or out_facts.shape != (a_facts.shape[0], n_size)
-        or a_facts.strides[1] != 1
-        or b_facts.strides[2] != 1
-        or a_facts.strides[0] < k_size
-        or b_facts.strides[1] < n_size
-        or b_facts.strides[0] < k_size * b_facts.strides[1]
-        or out_facts.strides[1] != 1
-        or out_facts.strides[0] < n_size
-        or min(a_facts.alignment, b_facts.alignment, out_facts.alignment) < 16
-        or a_facts.strides[0] % 8
-        or b_facts.strides[0] % 8
-        or b_facts.strides[1] % 8
-    ):
+    if not gathered_operands_admitted(site.dtype, a_facts, b_facts, out_facts):
         return None
-    for facts in (a_facts, b_facts, out_facts):
-        if (
-            any(stride <= 0 for stride in facts.strides)
-            or sum(
-                (size - 1) * stride
-                for size, stride in zip(facts.shape, facts.strides, strict=True)
-            )
-            >= 1 << 31
-        ):
-            return None
+    e_size, k_size, n_size = b_facts.shape
 
     def normal(value: ast.expr) -> ast.expr:
         return _normalize(value, constants, thread_dims)

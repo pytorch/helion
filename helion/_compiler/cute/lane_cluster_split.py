@@ -11,7 +11,9 @@ strategy's alone: the loops of another strategy over the same block were not
 checked for it, and every CTA of the cluster runs them whole, which is what
 ``cluster_split_races`` takes them to do.  ``cluster_split_races`` is
 the memory check this decision shares with the rolled-reduction split
-(``CuteLoopedReductionEmitter._maybe_apply_cute_rolled_cluster``).
+(``CuteLoopedReductionEmitter._maybe_apply_cute_rolled_cluster``), and
+``rolled_cluster_split_races`` asks it of a config at binding, for the seed
+heuristics that emit a rolled split only where the backend takes it.
 """
 
 from __future__ import annotations
@@ -42,6 +44,12 @@ from ..tile_strategy import PerThreadNDTileStrategy
 from .loop_nesting import constexpr_live_graph_ids
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Sequence
+
+    from ...runtime.config import Config
+    from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import TileStrategy
 
@@ -217,11 +225,19 @@ _Access = tuple[torch.Tensor, bool, object]
 _PACKED_LOADS = (load_bfloat16_x16_to_float16, load_float4_e2m1fn_x16_to_float16)
 
 
-def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | None:
-    """The loads and stores of the kernel's live graphs (CuTe emits only the
-    taken side of a branch whose test is a constant for the config:
-    ``loop_nesting.constexpr_live_graph_ids``), or None when the check cannot
-    tell which memory each CTA reaches: an access of memory no tensor names
+def _cluster_accesses(
+    graphs: Sequence[GraphInfo],
+    live: frozenset[int] | None,
+    splits: Callable[[ForLoopGraphInfo], bool],
+    block_id: int,
+) -> list[_Access] | None:
+    """The loads and stores of ``graphs``, the kernel's codegen graphs, in
+    its ``live`` ones (CuTe emits only the taken side of a branch whose test
+    is a constant for the config: ``loop_nesting.constexpr_live_graph_ids``,
+    None for all of them), or None when the check cannot tell which memory
+    each CTA reaches.  ``splits`` holds for the device loops of the split:
+    the ones its ``strategy`` emits, as the rest of this text calls them.
+    The check cannot tell for an access of memory no tensor names
     (a stack tensor's buffers may be any tensor's storage), a store to a
     tensor whose static sizes and strides let two indices name one element
     (``_overlaps_itself``: no element mapping of it is one-to-one), a call that
@@ -267,9 +283,6 @@ def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | 
     """
     env = CompileEnvironment.current()
     host = HostFunction.current()
-    fn = strategy.fn
-    graphs = fn.codegen.codegen_graphs
-    live = constexpr_live_graph_ids(host.device_ir, graphs, fn)
     accesses: list[_Access] = []
     parents: dict[int, torch.fx.Node] = {}
     # The bounds of the split loop around each graph nested in it.
@@ -289,11 +302,7 @@ def _cluster_accesses(strategy: TileStrategy, block_id: int) -> list[_Access] | 
         if info.graph_id in seen:
             continue
         seen.add(info.graph_id)
-        if (
-            isinstance(info, ForLoopGraphInfo)
-            and fn.tile_strategy.block_id_to_strategy.get(tuple(info.block_ids))
-            is strategy
-        ):
+        if isinstance(info, ForLoopGraphInfo) and splits(info):
             bounds = device_loop_bounds(info, parents, block_id)
             # Rolled reductions and ``hl.tile`` loops carry their bounds.
             assert bounds is not None
@@ -456,7 +465,63 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
     """
     if HostFunction.current().device_ir.has_atomic_ops():
         return True
-    accesses = _cluster_accesses(strategy, block_id)
+    fn = strategy.fn
+    graphs = fn.codegen.codegen_graphs
+    strategies = fn.tile_strategy.block_id_to_strategy
+    return _split_races(
+        graphs,
+        constexpr_live_graph_ids(HostFunction.current().device_ir, graphs, fn),
+        lambda info: strategies.get(tuple(info.block_ids)) is strategy,
+        block_id,
+    )
+
+
+def rolled_cluster_split_races(
+    device_ir: DeviceIR, config: Config, block_id: int
+) -> bool:
+    """``cluster_split_races`` for the reduction over ``block_id`` that
+    ``config`` rolls, asked at binding: a seed heuristic emits the split
+    only where this is False, and no tile strategy exists yet.
+
+    The answer is the one code generation gets for ``config``.  The graphs
+    are the config's codegen graphs.  The split's loops are the rolled loops
+    over ``block_id`` alone, which are the loops its reduction strategy
+    emits.  Two inputs are disjoint by the storage-span fact read off the
+    arguments the bound kernel's key is built from, the fact code generation
+    finds recorded (``allow_unbound``).  Which side of a branch the config
+    makes dead is the device function's to say, so a kernel with a branch
+    counts as racing.
+    """
+    host = device_ir.host_function
+    assert host is not None
+    assert block_id in device_ir._rolled_reduction_block_ids(config)
+    graphs = device_ir.config_codegen_graphs(config)
+    if device_ir.has_atomic_ops() or any(
+        info.graph.find_nodes(op="call_function", target=_tracing_ops._if)
+        for info in graphs
+    ):
+        return True
+    with host:
+        return _split_races(
+            graphs,
+            None,
+            lambda info: info.block_ids == [block_id],
+            block_id,
+            allow_unbound=True,
+        )
+
+
+def _split_races(
+    graphs: Sequence[GraphInfo],
+    live: frozenset[int] | None,
+    splits: Callable[[ForLoopGraphInfo], bool],
+    block_id: int,
+    *,
+    allow_unbound: bool = False,
+) -> bool:
+    """The rule of ``cluster_split_races`` on the accesses of ``graphs``
+    (``_cluster_accesses``), for a kernel without atomics."""
+    accesses = _cluster_accesses(graphs, live, splits, block_id)
     if accesses is None:
         return True
     env = CompileEnvironment.current()
@@ -469,7 +534,9 @@ def cluster_split_races(strategy: TileStrategy, block_id: int) -> bool:
         return storage
 
     for left, right in itertools.combinations(tensors, 2):
-        if not tensors_have_proven_disjoint_storage(env, tensors[left], tensors[right]):
+        if not tensors_have_proven_disjoint_storage(
+            env, tensors[left], tensors[right], allow_unbound=allow_unbound
+        ):
             parent[group(left)] = group(right)
     groups: dict[int, list[tuple[bool, object]]] = {}
     for tensor, is_store, key in accesses:

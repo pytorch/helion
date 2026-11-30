@@ -112,13 +112,16 @@ class _UnaryOp:
     local directly without a second alias. ``transcendental`` marks an op a
     math library call (or a polynomial) renders: per element it costs tens of
     instructions, where an add or a cast costs one
-    (``Tcgen05UnaryEpilogueChain.transcendental_op_count``).
+    (``Tcgen05UnaryEpilogueChain.transcendental_op_count``). ``erf`` marks
+    the ones that evaluate the error function
+    (``Tcgen05UnaryEpilogueChain.applies_erf``: of the carrier).
     """
 
     op_name: str
     template: str
     transcendental: bool = False
     scalar_safe: bool = True
+    erf: bool = False
 
 
 _FLOAT_CAST_TYPES = {
@@ -855,7 +858,7 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
         op_name="rsqrt", template=_RSQRT_TEMPLATE, transcendental=True
     ),
     torch.ops.aten.erf.default: _UnaryOp(
-        op_name="erf", template=_ERF_TEMPLATE, transcendental=True
+        op_name="erf", template=_ERF_TEMPLATE, transcendental=True, erf=True
     ),
     # ``aten.sigmoid.default`` is accepted as a standalone unary step so
     # ``out[tile] = sigmoid(acc).to(...)`` fuses end-to-end. Its FP32
@@ -870,6 +873,7 @@ _ZERO_ARG_TARGETS: dict[object, _UnaryOp] = {
         op_name="gelu_erf",
         template=gelu_erf_epilogue_unary_step_template(),
         transcendental=True,
+        erf=True,
     ),
     # ``F.gelu(x, approximate="tanh")`` (mapped to ``_gelu_tanh_approx``
     # by the device_ir decomp) — single FX node routed through the packed
@@ -2123,6 +2127,19 @@ class Tcgen05UnaryEpilogueChain:
             leaf
             for step in self.steps
             for leaf in _tensor_expr_leaves(step.expr, _DeviceColvecExpr)
+        )
+
+    @property
+    def applies_erf(self) -> bool:
+        """Whether the chain applies the error function to its carrier (a
+        GELU's, or a bare ``erf``; ``_UnaryOp.erf``): an ``erf`` whose
+        operand reads the accumulator. The ``erf`` of an operand alone does
+        not count (``acc * torch.erf(scale[()])``, a tile-uniform scalar's)."""
+        return any(
+            isinstance(node, _UnaryTensorExpr)
+            and node.step.erf
+            and node.contains_current
+            for node in _distinct_tensor_expr_nodes([step.expr for step in self.steps])
         )
 
     @property

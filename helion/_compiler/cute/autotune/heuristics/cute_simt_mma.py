@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 
 import sympy
 import torch
+from torch.fx import Node
 
+from .....language.matmul_ops import MATMUL_FACT_ID_META
+from .....language.memory_ops import load as language_load
+from .....language.memory_ops import store as language_store
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ....utils import is_full_slice
+from ...cute_fx_walk import build_inner_outputs_index_from_graphs
+from ...cute_fx_walk import walk_carrier_to_tcgen05_matmul
 from ...matmul_utils import cute_matmul_root_placements
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...simt_gemm import MAX_REGISTER_BLOCK
@@ -47,6 +55,14 @@ _K_STEPS: tuple[int, ...] = (8, 16)
 # wave with a little slack, and a second seed with enough CTAs for two
 # resident CTAs per SM.
 _WAVE_TARGETS: tuple[float, ...] = (0.75, 1.5)
+# The size the seeds give every tile that is not the GEMM's.
+_OTHER_TILE = 16
+# The lead's CTA takes the ladder's layout of the fewest threads that are at
+# least these four warps.  A tie-break between layouts that read the same as
+# seeds, not a property of the device: what it rests on (where one kernel's
+# 100-config search ends, and the thread moves a search makes from the lead of
+# another) is under "Four warps" in the class docstring.
+_LEAD_THREADS = 128
 
 
 def _grid_scaling_tunable(
@@ -132,6 +148,134 @@ def _grid_scaling_values(
     return chosen
 
 
+def _wave_tiles(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    gemm_root: tuple[int, ...],
+    sizes: dict[int, int],
+    lows: dict[int, int],
+) -> dict[int, int]:
+    """``sizes`` (the tiles that are not the GEMM's) with the tiles of every
+    other root grid halved, the widest first, until that grid's CTAs reach
+    the first wave target.
+
+    Only grids of static extents whose tiles are all in ``sizes`` are sized:
+    their CTA count is then the product of the tiles along each axis.
+    """
+    sized = dict(sizes)
+    wave = _WAVE_TARGETS[0] * max(env.config_spec.num_sm, 1)
+    for root in device_ir.grid_block_ids:
+        extents = {
+            block_id: size
+            for block_id in root
+            if type(size := env.block_sizes[block_id].size) is int
+        }
+        if (
+            tuple(root) == gemm_root
+            or len(extents) != len(root)
+            or any(block_id not in sized for block_id in root)
+        ):
+            continue
+        while (
+            math.prod(-(-extents[block_id] // sized[block_id]) for block_id in root)
+            < wave
+        ):
+            halvable = [
+                block_id
+                for block_id in root
+                if sized[block_id] // 2 >= max(lows[block_id], 1)
+            ]
+            if not halvable:
+                break
+            sized[max(halvable, key=sized.__getitem__)] //= 2
+    return sized
+
+
+def _sized_by(env: CompileEnvironment, size: object, tunable: str) -> bool:
+    """Whether ``size`` is an extent that the user tunable ``tunable`` alone
+    sets."""
+    if not isinstance(size, torch.SymInt):
+        return False
+    names: set[str] = set()
+    for symbol in size._sympy_().free_symbols:
+        assert isinstance(symbol, sympy.Symbol)
+        expression = env.config_value_expressions.get(symbol)
+        if expression is None:
+            return False
+        names.update(expression.config_keys())
+    return names == {tunable}
+
+
+def _reduces_split_workspace(
+    env: CompileEnvironment, device_ir: DeviceIR, tunable: str
+) -> bool:
+    """Whether the GEMM's partial tiles go to a workspace that a later phase
+    reduces over the split: a store of the contraction's accumulator, and,
+    in a root grid after that store's, a load that takes a whole axis of the
+    stored tensor (a bare ``:``) and feeds a reduction over an extent
+    ``tunable`` alone sizes.
+
+    A reading of the kernel's graphs and memory facts, not a proof: it does
+    not show that the axis the load takes whole is the one the reduction
+    runs over, nor that the store gives each split's tile a place of its
+    own."""
+    # (not at module level: the heuristics register while helion is still
+    # importing, and device_ir imports from it)
+    from ....device_ir import MEMORY_OP_FACT_META
+
+    grid = env.config_spec.kernel_grid_fact
+    if grid is None:
+        return False
+    # The root grids in source order, by their graphs: two of them can have
+    # one tuple of block ids.
+    roots = [fact.root_graph_id for fact in grid.roots]
+
+    def phase(graph_id: int) -> int | None:
+        root_id = grid.root_id_for_graph(graph_id)
+        return None if root_id is None else roots.index(root_id)
+
+    graphs = device_ir.graphs
+    calls = [
+        (position, node)
+        for info in graphs
+        for position in (phase(info.graph_id),)
+        for node in info.graph.nodes
+        if node.op == "call_function"
+    ]
+    contractions = {node for _phase, node in calls if MATMUL_FACT_ID_META in node.meta}
+    outputs = build_inner_outputs_index_from_graphs(graphs)
+    # The first phase that stores the accumulator into each tensor.
+    stored: dict[str, int] = {}
+    for position, node in calls:
+        if (
+            position is not None
+            and node.target is language_store
+            and isinstance(node.args[2], Node)
+            and walk_carrier_to_tcgen05_matmul(node.args[2], contractions, outputs)
+            is not None
+        ):
+            for fact in node.meta[MEMORY_OP_FACT_META]:
+                if fact.tensor_name is not None:
+                    stored[fact.tensor_name] = min(
+                        position, stored.get(fact.tensor_name, position)
+                    )
+    return any(
+        position is not None
+        and node.target is language_load
+        and any(is_full_slice(index) for index in node.args[1])
+        and any(
+            fact.tensor_name in stored
+            and position > stored[fact.tensor_name]
+            and any(
+                _sized_by(env, env.block_sizes[block_id].size, tunable)
+                for block_id, _count in fact.reductions_fed
+            )
+            for fact in node.meta[MEMORY_OP_FACT_META]
+        )
+        for position, node in calls
+    )
+
+
 class CuteSimtMmaHeuristic(AutotunerHeuristic):
     """Seed the staged, register-blocked SIMT GEMM for exact fp32 matmuls.
 
@@ -141,11 +285,106 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
     ordered per-phase launch (``pid_type="flat"``): the single persistent
     launch shares one thread block across phases and cannot host the GEMM's
     thread layout.
+
+    **The lead seed of a split-K GEMM behind a barrier** (``lead_seed_config``;
+    the kernel's own tunable sets the K split, each split's partial tile goes
+    to a workspace, and a later phase reduces the workspace).  The list has
+    no ranking, and the seed it starts with (the widest tile on the tunable's
+    default) leaves half the SMs idle.  The lead is the ladder tile that is
+    half the output along M and along N, on the ladder's layout of the fewest
+    threads that are at least four warps (on the tile's most threads where
+    every layout has fewer), at the deeper K step with blocked reads, with
+    the split that fills one wave, and with the other phases' tiles sized for
+    a wave too.  A kernel gets it only where its graphs show that structure
+    (``_reduces_split_workspace``: the contraction's accumulator is stored,
+    and a later root grid loads a whole axis of the tensor it is stored in
+    into a reduction over an extent the tunable sizes; partials added into
+    one tile get none, whatever the phase behind the barrier reduces),
+    where M and N are static, where the ladder has a tile of half the
+    output a side, and where the tunable has a split that fills one wave on
+    that tile (its smallest split can be past a wave already: it then
+    reaches the second wave target).  The readings are of two tiles a side
+    on a one-wave split of such a kernel, and of nothing else.
+
+    On B200, fp32 128x16384x128 and 64x8192x64, on two scales that are not
+    one.  *As a full search read them*: every seed in that search's own
+    trace, as multiples of the trace's fastest config.  *Read again*: the
+    lead's geometry, its neighbours and the config the full search chose,
+    in one later process a shape, as multiples of that config.  The lead's
+    geometry with the other tiles as the seeds have them reads 1.15 and 1.68
+    on the first scale and 1.20 and 1.52 on the second.
+
+    * *Two tiles along each output axis* (as a full search read them).  The
+      workspace holds ``M x N x split`` partials, each stored alone and read
+      again by the reducer, so CTAs that come from output tiles are cheaper
+      than CTAs that come from K splits, while a narrower tile reads the
+      operands once more per halving.  At the split nearest one wave, the
+      deeper K step and blocked reads, the first shape's half tile (64x64,
+      4 x 32 CTAs) reads 1.15 to 1.16, the tile halved along one axis 1.18
+      to 1.22, the whole tile (128 splits) 1.55 and the quarter tile 1.50;
+      the second shape's half tile 1.68 and its whole tile 2.14.
+    * *One wave, the deeper K step, blocked reads* (as a full search read
+      them).  The lead tile on 16x16 threads reads 3% and 9% slower on the
+      tunable's default (two CTAs an SM), 12% and 20% slower at the 8-wide
+      K step and 35% and 11% slower with strided reads.
+    * *Four warps, or the fewest threads above them.*  A tie-break: as
+      seeds, the first shape's lead tile reads the same on 8x16 and on 16x16
+      threads (1.15 and 1.16 as a full search read them; 1.17 and 1.17 read
+      again, with the reducer sized).  It rests on two things.  The launch
+      orders a longer search tries from the two layouts do not read the same
+      (below): a 100-config search of the first shape that starts on 8x16
+      threads ends at 0.95 of the full search's config, one that starts on
+      16x16 at 1.16 (one search each, their choices read again).  And the
+      ladder has the second shape's lead tile on 16x16 threads and on 8x8
+      only (1.68, and 1.73 to 1.86, as a full search read them); from the
+      lead, a search's first moves to 8x16 and to 16x8 threads read 2% to
+      5% faster (10.8 to 10.9 us and 10.6 to 10.7 us against 11.1 us, in
+      each of three searches).  More threads than the lead's do not read
+      faster: on the widest tile, at the one-wave split, 16x32 threads
+      against 16x16 read 1.54 against 1.55 on the first shape and 2.35
+      against 2.14 on the second (as a full search read them).
+    * *The other phases' tiles sized for a wave* (read again).  The seeds
+      give every other tile ``_OTHER_TILE`` elements a side, which launches
+      the reducer of a 64x64 output as 16 CTAs of 1024 threads and that of
+      a 128x128 output as 64.  With the reducer's tiles halved until it
+      launches a wave (128 CTAs on both shapes) the lead's geometry reads
+      1.17 and 1.38 where it read 1.20 and 1.52 (3% and 9% less time), and
+      its neighbours take 3% to 17% less.  Those tiles are sized in the
+      lead alone, a seed appended to the list: the other seeds are as they
+      were.  The lead is ranked on the seeds as the list has them.  With
+      the reducer sized as the lead's, one neighbour a shape reads faster
+      than it, and no one structure is both: the first shape's 128x64 tile
+      on 16x16 threads and 64 splits (1.12 against 1.17), and the second
+      shape's lead tile on 8x8 threads and 64 splits (1.29 to 1.30 against
+      1.38).
+    * *Unmeasured.*  Three more outputs have a ladder tile of half their
+      size and take the rule as it stands: 256x256 (16x16 threads: its tile
+      has no layout of four warps), 256x128 and 128x256.  So do SM counts
+      other than 148, where the split and the other phases' tiles follow
+      the count.
+
+    The lead leaves 1.17 and 1.38 of the full search's config (read again)
+    to the search.
+    What that config has and no seed does is the launch order ``[2, 1, 0]``
+    of the GEMM's root.  It is not seeded: it is two effects, and neither is
+    a rule.  The thread axis x along N reads 1% to 7% faster on the eight
+    geometries timed, for a reason not found.  The K split decoded ahead of
+    the slowest launch axis reads up to 22% faster (9.3 against 11.8 us, a
+    16x32 tile of the second shape over 4x16 threads; up to 13% on the
+    seeds' own geometries) and, on the first shape's lead tile over 16x16
+    threads, 9% to 10% slower: the flat launch decodes its slowest
+    coordinate without a modulus, and the device compiler generates other
+    code for a K tile whose coordinate has one (with a modulus on the
+    slowest coordinate the two orders read the same).
     """
 
     name = SIMT_MMA_KEY
     backend = "cute"
     priority = 16
+    # The splits that fill a wave, and with them whether a kernel has a lead,
+    # which split it takes and how the other phases' tiles are sized, follow
+    # ``ConfigSpec.num_sm``.
+    CACHE_SPECIALIZATION_FACTS = frozenset({"config_num_sm"})
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -162,6 +401,24 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        return cls._seeds(env, device_ir)[0]
+
+    @classmethod
+    def lead_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        """The seed a search that times few seeds takes first (class
+        docstring), one of ``get_seed_configs``; None for a kernel that is
+        not a split-K GEMM whose partials a phase behind a barrier reduces,
+        whose M or N is not static, whose output is not two ladder tiles a
+        side or whose tunable has no split that fills one wave."""
+        return cls._seeds(env, device_ir)[1]
+
+    @classmethod
+    def _seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[list[Config], Config | None]:
+        """The seeds and, among them, the lead seed."""
         spec = env.config_spec
         if (
             spec.tcgen05.search_enabled
@@ -169,10 +426,10 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
             or not spec.cute_simt_mma_enabled
             or cute_fp32_dot_uses_tf32()
         ):
-            return []
+            return [], None
         placements = cute_matmul_root_placements(env, device_ir)
         if len(placements) != 1:
-            return []
+            return [], None
         fact, root = placements[0]
         m, n, k = fact.m_block_id, fact.n_block_id, fact.k_block_id
         if (
@@ -188,17 +445,17 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
             or n not in root
             or k in root
         ):
-            return []
+            return [], None
         blocks = {
             item.block_id: item for item in spec.block_sizes if len(item.block_ids) == 1
         }
         if any(block_id not in blocks for block_id in (m, n, k)):
-            return []
+            return [], None
         fragments = {item.block_id: item._fragment(spec) for item in spec.block_sizes}
         # Every other tile (another phase's output tile, say) gets a modest
         # fixed size; the search owns it from there.
         other_values = {
-            block_id: max(fragment.low, min(fragment.high, 16))
+            block_id: max(fragment.low, min(fragment.high, _OTHER_TILE))
             for block_id, fragment in fragments.items()
             if block_id not in (m, n, k)
         }
@@ -226,7 +483,54 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
         base[SIMT_MMA_KEY] = True
         if env.has_barrier and "flat" in spec.allowed_pid_types:
             base["pid_type"] = "flat"
+
+        def seed(
+            values: dict[int, int],
+            threads: dict[int, int],
+            layout: str,
+            override: dict[str, object],
+        ) -> Config:
+            return Config.from_dict(
+                {
+                    **base,
+                    **override,
+                    SIMT_MMA_LAYOUT_KEY: layout,
+                    "block_sizes": _seq_config_list(spec.block_sizes, values),
+                    "num_threads": _seq_config_list(spec.num_threads, threads),
+                    "cute_vector_widths": _seq_config_list(
+                        spec.cute_vector_widths, dict.fromkeys(lane_axes, 1)
+                    ),
+                    "cute_lane_layouts": _seq_config_list(
+                        spec.cute_lane_layouts, dict.fromkeys(lane_axes, "blocked")
+                    ),
+                    **(
+                        {
+                            "reduction_loops": _seq_config_list(
+                                spec.reduction_loops, reduction_loops
+                            )
+                        }
+                        if reduction_loops
+                        else {}
+                    ),
+                }
+            )
+
+        def wave_splits(bm: int, bn: int) -> list[dict[str, object]]:
+            """The grid-scaling tunable (split_k) at the values whose CTAs
+            fill the wave targets with this tile, of an output as the matmul
+            fact has it (a dynamic extent at its hint): none for a kernel
+            without the tunable."""
+            if scaling is None or not fact.static_m or not fact.static_n:
+                return []
+            tiles = -(-fact.static_m // bm) * -(-fact.static_n // bn)
+            return [
+                {scaling[0]: value}
+                for value in _grid_scaling_values(env, scaling, tiles)
+            ]
+
+        k_steps = [bk for bk in _K_STEPS if fragments[k].low <= bk <= fragments[k].high]
         result = []
+        rungs = []
         for bm, bn, threads_m, threads_n in _TILE_LADDER:
             bm = min(bm, fragments[m].high)
             bn = min(bn, fragments[n].high)
@@ -240,54 +544,77 @@ class CuteSimtMmaHeuristic(AutotunerHeuristic):
                 or (bm // threads_m) * (bn // threads_n) > MAX_REGISTER_BLOCK
             ):
                 continue
-            for bk in _K_STEPS:
-                if not fragments[k].low <= bk <= fragments[k].high:
-                    continue
+            rungs.append((bm, bn, threads_m, threads_n))
+            for bk in k_steps:
                 values = {**other_values, m: bm, n: bn, k: bk}
                 threads = {**other_threads, m: threads_m, n: threads_n, k: 0}
-                # Both register-block layouts: 128-bit blocked reads win for
-                # 16x16-thread tiles, strided scalar reads for 8x16 (bank pattern).
+                # Both register-block layouts, strided scalar reads first for
+                # unequal thread counts.  The order is the list's identity,
+                # not a ranking: on B200 the 128-bit blocked reads are the
+                # faster of every such pair of 64x8192x64 and 128x16384x128
+                # (strided 2% to 45% slower), as of all but one pair on
+                # equal thread counts.
                 layouts = (
                     SIMT_MMA_LAYOUTS
                     if threads_m == threads_n
                     else SIMT_MMA_LAYOUTS[::-1]
                 )
-                # The grid-scaling tunable (split_k) sized so this tile's
-                # CTAs fill the SMs, beside its declared default.
-                scaled: list[dict[str, object]] = [{}]
-                if scaling is not None and fact.static_m and fact.static_n:
-                    tiles = -(-fact.static_m // bm) * -(-fact.static_n // bn)
-                    scaled.extend(
-                        {scaling[0]: value}
-                        for value in _grid_scaling_values(env, scaling, tiles)
-                    )
+                # The grid-scaling tunable sized so this tile's CTAs fill
+                # the SMs, beside its declared default.
+                scaled: list[dict[str, object]] = [{}, *wave_splits(bm, bn)]
                 result.extend(
-                    Config.from_dict(
-                        {
-                            **base,
-                            **override,
-                            SIMT_MMA_LAYOUT_KEY: layout,
-                            "block_sizes": _seq_config_list(spec.block_sizes, values),
-                            "num_threads": _seq_config_list(spec.num_threads, threads),
-                            "cute_vector_widths": _seq_config_list(
-                                spec.cute_vector_widths, dict.fromkeys(lane_axes, 1)
-                            ),
-                            "cute_lane_layouts": _seq_config_list(
-                                spec.cute_lane_layouts,
-                                dict.fromkeys(lane_axes, "blocked"),
-                            ),
-                            **(
-                                {
-                                    "reduction_loops": _seq_config_list(
-                                        spec.reduction_loops, reduction_loops
-                                    )
-                                }
-                                if reduction_loops
-                                else {}
-                            ),
-                        }
-                    )
+                    seed(values, threads, layout, override)
                     for layout in layouts
                     for override in scaled
                 )
-        return dedupe_configs(result)
+        # The lead (class docstring), appended where the other phases' tiles
+        # make it a new seed: the list before it is unchanged.
+        lead = None
+        # The ladder's layouts of the tile that is half the output a side, of
+        # an output whose extents are static (the fact also holds the hint
+        # of a dynamic one).
+        halves = [
+            rung
+            for rung in rungs
+            if type(env.block_sizes[m].size) is int
+            and type(env.block_sizes[n].size) is int
+            and 2 * rung[0] == fact.static_m
+            and 2 * rung[1] == fact.static_n
+        ]
+        if (
+            # (the phases behind a barrier, launched in order)
+            base.get("pid_type") == "flat"
+            and scaling is not None
+            and _reduces_split_workspace(env, device_ir, scaling[0])
+            and halves
+            and k_steps
+        ):
+
+            def four_warps_then_fewest(
+                rung: tuple[int, int, int, int],
+            ) -> tuple[bool, int]:
+                threads = rung[2] * rung[3]
+                enough = threads >= _LEAD_THREADS
+                return (enough, -threads if enough else threads)
+
+            bm, bn, threads_m, threads_n = max(halves, key=four_warps_then_fewest)
+            # One wave: the value for the first wave target (a split that
+            # reaches no target leaves the list empty), unless it is the
+            # value for the second target too.  The tunable's smallest
+            # split is then past a wave on this tile.
+            splits = wave_splits(bm, bn)
+            if splits and splits[0] not in splits[1:]:
+                lows = {block_id: fragments[block_id].low for block_id in other_values}
+                lead = seed(
+                    {
+                        **_wave_tiles(env, device_ir, root, other_values, lows),
+                        m: bm,
+                        n: bn,
+                        k: k_steps[-1],
+                    },
+                    {**other_threads, m: threads_m, n: threads_n, k: 0},
+                    SIMT_MMA_LAYOUTS[0],
+                    splits[0],
+                )
+                result.append(lead)
+        return dedupe_configs(result), lead

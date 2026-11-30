@@ -2543,7 +2543,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         it as masked: the mask
         of a load that reads nothing of the tile on the load's contiguous
         dim (the padded columns of a transposed table, masked along the
-        other tile).  The same for a subscript
+        other tile).  (The seed
+        for rows masked along their contiguous axis proves its masks uniform
+        over a packet itself,
+        ``cute_masked_row_packets._masks_whole_packets``, and asks here for
+        the packet of the load without one.)  The same for a subscript
         that adds a scalar to a tile's index (``tile_c.index + 3``): N-D stores
         with one on any dim keep their lanes scalar (1-D flat-row shifted
         stores carry ``shifted=False`` and check ``flat_row_shift_gcd``
