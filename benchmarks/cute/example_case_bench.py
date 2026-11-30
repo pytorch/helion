@@ -13,22 +13,32 @@ per process so configs can be pinned independently per implementation.
   python benchmarks/cute/example_case_bench.py --module rope --shape 2 \
       --case 00_forward --provider baselines --impl torch.compile
 
-``--pin KERNEL=JSON`` pins one Helion kernel (``examples.<module>.<fn>`` or the
-bare function name) to a config; ``--pin-from`` reads the ``bound_kernels``
-of a saved comparison record and pins every kernel it lists. HELION_BACKEND is
-set from ``--provider`` before the example is imported.
+``--pin KERNEL=JSON`` pins one Helion kernel (``examples.<module>.<fn>``,
+``examples.linear.linear_attention_engine.<fn>`` for a kernel of the
+linear-attention examples, or the bare function name) to a config;
+``--pin-from`` reads the ``bound_kernels`` of a saved comparison record and
+pins every kernel it lists. Pins apply under ``--provider cute`` and
+``triton``, where one that reached no kernel the case ran stops the run.
+HELION_BACKEND is set from ``--provider`` before the example is imported.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 from pathlib import Path
 import statistics
 import sys
 import time
+from typing import TYPE_CHECKING
 from typing import Any
+from unittest.mock import patch
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterator
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if __name__ == "__main__":
@@ -55,8 +65,10 @@ def parse_args() -> argparse.Namespace:
         "--mode",
         default="default",
         choices=["default", "autotune", "pinned"],
-        help="default: config_spec default; autotune: fresh search; "
-        "pinned: use --pin/--pin-from (implied when either is given)",
+        help="default: autotune_effort='none', so a kernel runs the config "
+        "or configs the example gives it and, without one, the config_spec "
+        "default; autotune: fresh search; pinned: use --pin/--pin-from "
+        "(implied when either is given)",
     )
     parser.add_argument("--effort", default="full", help="Autotune effort")
     parser.add_argument("--seed", type=int, default=None, help="Autotune seed")
@@ -121,7 +133,11 @@ def example_kernels(module: str) -> dict[str, Any]:
     return found
 
 
-def pin_configs(args: argparse.Namespace, kernels: dict[str, Any]) -> None:
+def pin_configs(
+    args: argparse.Namespace, kernels: dict[str, Any]
+) -> dict[str, list[str]]:
+    """Pin the kernels that ``--pin``/``--pin-from`` name; returns, per pin,
+    the kernels it reached (for ``pinned_kernels_run``)."""
     import helion
 
     # A record lists one config per bound kernel (specialization); a backward
@@ -138,7 +154,10 @@ def pin_configs(args: argparse.Namespace, kernels: dict[str, Any]) -> None:
     for item in args.pin:
         name, _, text = item.partition("=")
         pins.setdefault(name, []).append(json.loads(text))
-    pinned = 0
+    applied: dict[str, list[str]] = {}
+    # Several pins can reach one kernel (its bare and its full name, ``name``
+    # and ``name@2`` of one record): it takes the distinct configs of all.
+    reached: dict[str, list[dict]] = {}
     for name, configs in pins.items():
         # ``name@2`` marks a second kernel built from the same function; every
         # kernel of that function takes the pin, and a pin read from a record
@@ -152,16 +171,72 @@ def pin_configs(args: argparse.Namespace, kernels: dict[str, Any]) -> None:
         ]
         if not matches:
             raise ValueError(f"Pin {name!r} matches nothing among {list(kernels)}")
+        applied[name] = matches
         for match in matches:
-            kernels[match].configs = [helion.Config(**c) for c in configs]
-            pinned += 1
+            distinct = reached.setdefault(match, [])
             for config in configs:
-                print(f"pinned {match}: {json.dumps(config)}", file=sys.stderr)
-    if not pinned:
+                if config not in distinct:
+                    distinct.append(config)
+    for match, configs in reached.items():
+        kernels[match].configs = [helion.Config(**c) for c in configs]
+        for config in configs:
+            print(f"pinned {match}: {json.dumps(config)}", file=sys.stderr)
+    if not applied:
         raise SystemExit(
             "--mode pinned pinned no kernel: the record has no bound_kernels "
             "configs and no --pin was given (a full autotune would run instead)"
         )
+    return applied
+
+
+@contextlib.contextmanager
+def pinned_kernels_run(
+    applied: dict[str, list[str]], kernels: dict[str, Any]
+) -> Iterator[None]:
+    """Stop when a pin reached none of the kernels used in the block: the
+    candidate's preparation and first call.
+
+    A pin can only name a kernel that exists, so ``live_example_kernels``
+    builds every cached factory of the example before the first call, the
+    ones the example does not use under this backend included
+    (examples/nvfp4_gemv.py launches its Triton bodies under Triton and its
+    CuTe bodies under CuTe). A pin for such a kernel is accepted and changes
+    nothing: the case launches another kernel, with that kernel's own config.
+
+    The kernels used are the ones entered in the block, by a call or by
+    ``bind`` (autodiff binds). A kernel's ``_bound_kernels`` do not tell: a
+    binding that is made afresh for every call is not kept there, and one of
+    the reference's call is. The answer comes after the first call, so a
+    launched kernel without a pin or a config of its own has run its autotune
+    search by then.
+    """
+    if not applied:
+        yield
+        return
+    import helion
+
+    used: dict[int, object] = {}
+
+    def recording(enter: Callable) -> Callable:
+        def record(kernel: object, /, *args: object, **kwargs: object) -> object:
+            used[id(kernel)] = kernel
+            return enter(kernel, *args, **kwargs)
+
+        return record
+
+    with (
+        patch.object(helion.Kernel, "__call__", recording(helion.Kernel.__call__)),
+        patch.object(helion.Kernel, "bind", recording(helion.Kernel.bind)),
+    ):
+        yield
+    ran = sorted(name for name, kernel in kernels.items() if id(kernel) in used)
+    for name, matches in applied.items():
+        if not set(ran).intersection(matches):
+            raise SystemExit(
+                f"Pin {name!r} was applied to {matches}, which the case did "
+                f"not run (it ran {ran}): the timing would not be of the "
+                "pinned config"
+            )
 
 
 def main() -> None:
@@ -181,11 +256,13 @@ def main() -> None:
     torch.cuda.set_device(0)
     cases = collect(args.module, args.shape)
     case = next(c for c in cases if c.name == args.case)
+    case = case.for_impl(args.provider, args.impl)
     torch.set_grad_enabled(case.mode == "backward")
     kernels = example_kernels(args.module)
+    applied: dict[str, list[str]] = {}
     if args.provider in {"cute", "triton"}:
         if args.mode == "pinned":
-            pin_configs(args, kernels)
+            applied = pin_configs(args, kernels)
         elif args.mode == "default":
             for kernel in kernels.values():
                 kernel.settings.autotune_effort = "none"
@@ -199,11 +276,12 @@ def main() -> None:
             candidate = candidate.fn
     else:
         candidate = case.kernels[args.impl]
-    call = baseline.make_callable(candidate, case)
-    started = time.monotonic()
-    actual = call()
-    torch.cuda.synchronize()
-    first_call_s = time.monotonic() - started
+    with pinned_kernels_run(applied, kernels):
+        call = baseline.make_callable(candidate, case)
+        started = time.monotonic()
+        actual = call()
+        torch.cuda.synchronize()
+        first_call_s = time.monotonic() - started
     baseline.assert_correct(actual, expected, case, output_dtype=output_dtype)
     result: dict[str, Any] = {
         "module": args.module,

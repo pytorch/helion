@@ -14,7 +14,6 @@ import time
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
-import weakref
 
 if TYPE_CHECKING:
     import torch
@@ -140,8 +139,16 @@ def capture_invalidated(error: BaseException) -> bool:
     return any(message in cause for message in CAPTURE_INVALIDATED)
 
 
+# The module the linear-attention examples (``examples/linear/*.py``) take
+# their kernels from, and the path-like name those kernels are identified
+# under: the example file that defined them before they moved there.
+LINEAR_ENGINE_MODULE = "helion.experimental.linear_attention"
+LINEAR_ENGINE_IDENTITY = "examples.linear.linear_attention_engine"
+
+
 def live_example_kernels() -> dict[str, Any]:
-    """Every live Helion kernel whose function is defined in an example module.
+    """Every live Helion kernel of the examples: one whose function is defined
+    in an example module, or in the engine the linear-attention examples wrap.
 
     Kernels are found through the garbage collector, not module globals: some
     examples build theirs inside cached factory functions (nvfp4_gemv) and
@@ -150,40 +157,61 @@ def live_example_kernels() -> dict[str, Any]:
     import gc
 
     import helion
+    from helion._testing import EXAMPLES_PACKAGE
 
-    # Some examples build their kernels in zero-argument cached factories
-    # (``@functools.cache def _foo_kernel() -> helion.Kernel``); construct
-    # those first so they can be pinned before the first call.
+    # ``import_example`` imports ``examples/<name>.py`` as a module of this
+    # package; the identities below keep the path-like ``examples.<name>``.
+    package = f"{EXAMPLES_PACKAGE}."
+
+    # Some examples build their kernels in cached factories
+    # (``@functools.cache def _foo_kernel() -> helion.Kernel``), without
+    # parameters or with the backend as the only one; construct those first,
+    # for the backend the process runs, so they can be pinned before the
+    # first call. That builds kernels the example never launches under this
+    # backend as well (nvfp4_gemv's Triton bodies under CuTe and its CuTe
+    # bodies under Triton), so example_case_bench checks that a pin reached a
+    # kernel that ran.
+    backend = helion.Settings().backend
     for name, module in list(sys.modules.items()):
-        if not name.startswith("examples.") or module is None:
+        if not name.startswith(package) or module is None:
             continue
         for obj in list(vars(module).values()):
-            wrapped = getattr(obj, "__wrapped__", None)
-            if (
-                isinstance(obj, functools._lru_cache_wrapper)
-                and callable(wrapped)
-                and "Kernel" in str(inspect.signature(wrapped).return_annotation)
-                and not inspect.signature(wrapped).parameters
-            ):
+            # (by its type, as the kernels below: a global can be a dead proxy)
+            if not issubclass(type(obj), functools._lru_cache_wrapper):
+                continue
+            signature = inspect.signature(obj.__wrapped__)
+            if "Kernel" not in str(signature.return_annotation):
+                continue
+            parameters = list(signature.parameters)
+            if not parameters:
                 obj()
+            elif parameters == ["backend"]:
+                obj(backend)
     # Keyed by the function's qualified name; a second kernel built from the
     # same function (examples/attention.py builds attention_dynamic from
     # attention.fn) is kept under ``name@2`` instead of silently replacing
     # the first in whatever order the collector lists them.
     found: dict[str, Any] = {}
     for obj in gc.get_objects():
-        # isinstance() on a dead weakref.proxy (anywhere in the process)
-        # dereferences it for the __class__ lookup and raises ReferenceError.
-        if isinstance(obj, weakref.ProxyTypes):
+        # By its type: isinstance() reads ``__class__`` when the type does
+        # not match, which a dead weakref.proxy (anywhere in the process)
+        # answers with a ReferenceError.
+        if not issubclass(type(obj), helion.Kernel):
             continue
-        if isinstance(obj, helion.Kernel) and obj.fn.__module__.startswith("examples."):
-            base = f"{obj.fn.__module__}.{obj.fn.__name__}"
-            key = base
-            index = 1
-            while key in found and found[key] is not obj:
-                index += 1
-                key = f"{base}@{index}"
-            found[key] = obj
+        # (a function made at run time can have no module: no example's)
+        module_name = obj.fn.__module__ or ""
+        if module_name.startswith(package):
+            base = f"examples.{module_name[len(package) :]}.{obj.fn.__name__}"
+        elif module_name == LINEAR_ENGINE_MODULE:
+            base = f"{LINEAR_ENGINE_IDENTITY}.{obj.fn.__name__}"
+        else:
+            continue
+        key = base
+        index = 1
+        while key in found and found[key] is not obj:
+            index += 1
+            key = f"{base}@{index}"
+        found[key] = obj
     return found
 
 
