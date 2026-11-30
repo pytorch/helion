@@ -2393,6 +2393,14 @@ def _split_dependent_lane_reductions(
 
     # Every stage indexes a prefix of the marker-free body below.
     accumulated: set[int] = set()
+    # The statements run once between two levels (``_between_levels``), by
+    # identity: no later pass runs them again.
+    between: set[int] = set()
+    marker_free_varying = _lane_varying_names(
+        [stmt for idx, stmt in enumerate(body) if idx not in marker_indices],
+        lane_var,
+        rename_groups,
+    )
     for marker_index, marker in markers:
         available_body: list[ast.AST] = [
             stmt
@@ -2402,13 +2410,28 @@ def _split_dependent_lane_reductions(
         stage_indices, _ = _backward_slice(
             available_body, {marker.input_name}, rename_groups
         )
+        stage_indices = [
+            idx for idx in stage_indices if id(available_body[idx]) not in between
+        ]
         stage = [available_body[idx] for idx in stage_indices]
-        accumulated.update(stage_indices)
         stage_reads = {
             name for stmt in stage for name in ReadWrites.from_ast(stmt).reads
         }
         if stage_reads & (marker_results - finalized):
             return None
+        once = _between_levels(stage, lane_var, marker_free_varying, rename_groups)
+        if once is None:
+            return None
+        if once:
+            # The level's lane-invariant statements, a collective among them,
+            # run once ahead of its accumulate pass.
+            between.update(id(stmt) for stmt in once)
+            result.extend(_rerun_copy(stmt) for stmt in once)
+            stage_indices = [
+                idx for idx in stage_indices if id(available_body[idx]) not in between
+            ]
+            stage = [available_body[idx] for idx in stage_indices]
+        accumulated.update(stage_indices)
         if any(_contains_unduplicatable_op(stmt) for stmt in stage):
             return None
         if any(_has_side_effect(stmt) for stmt in stage):
@@ -2442,9 +2465,12 @@ def _split_dependent_lane_reductions(
     varying_indices = {
         idx for idx, stmt in enumerate(consume_candidates) if is_lane_varying(stmt)
     }
+    once_indices = {
+        idx for idx, stmt in enumerate(consume_candidates) if id(stmt) in between
+    }
     after_consume = _lane_invariant_tail_after_consume(
         consume_candidates,
-        invariant=set(range(len(consume_candidates))) - varying_indices,
+        invariant=set(range(len(consume_candidates))) - varying_indices - once_indices,
         accumulated=accumulated,
         consumed=varying_indices & keep_indices,
         rename_groups=rename_groups,
@@ -2454,7 +2480,7 @@ def _split_dependent_lane_reductions(
     varying: list[ast.AST] = []
     for idx, stmt in enumerate(consume_candidates):
         lane_varying_stmt = idx in varying_indices
-        if lane_varying_stmt and idx not in keep_indices:
+        if (lane_varying_stmt and idx not in keep_indices) or idx in once_indices:
             continue
         owner_exprs = _lane_reduction_owner_exprs_for_statement(
             stmt,
@@ -2475,6 +2501,47 @@ def _split_dependent_lane_reductions(
         result.append(_clone_lane_loop_with_body(loop, varying))
     result.extend(invariant_after_consume)
     return result
+
+
+def _between_levels(
+    stage: list[ast.AST],
+    lane_var: str,
+    lane_varying: set[str],
+    rename_groups: Mapping[str, str],
+) -> list[ast.AST] | None:
+    """The statements of a dependent level's slice that run once, between
+    the levels, ahead of its accumulate pass; ``None`` when the level has no
+    such schedule.
+
+    A level's slice reruns in every lane of its accumulate pass, which a
+    collective cannot (``_contains_unduplicatable_op``).  The combine of a
+    reduction over a tile axis on threads is one: a BatchNorm over the runs
+    of a tile, ``mean = sum(sum(x, -1), -1) / n`` over ``x[tile_x, tile_q,
+    :]``, combines the sums over the runs' threads after the lane reduction
+    over the row and before the centered sum's level reads the mean.  It
+    reads no lane, so it runs once with the levels before it finalized, and
+    so does every other lane-invariant statement of the slice (the lanes read
+    their values): a slice whose collectives are lane-invariant and whose
+    other lane-invariant statements have no side effect is scheduled so,
+    with its lane-varying statements left to the pass.  A slice without a
+    collective keeps its statements in the pass (empty list), as before.
+    """
+    if not any(_contains_unduplicatable_op(stmt) for stmt in stage):
+        return []
+    once: list[ast.AST] = []
+    for stmt in stage:
+        if _is_lane_varying_statement(stmt, lane_var, lane_varying, rename_groups):
+            # ``m = cute.arch.warp_reduction_sum(v)`` over the lane's own
+            # values: a collective per lane, which no schedule runs once.
+            if _contains_unduplicatable_op(stmt):
+                return None
+            continue
+        # ``(out0.iterator + 0).store(m)`` beside the combine would run once
+        # where the pass ran it per lane.
+        if not _contains_unduplicatable_op(stmt) and _has_side_effect(stmt):
+            return None
+        once.append(stmt)
+    return once
 
 
 _LANE_STASH_COUNTER = itertools.count()

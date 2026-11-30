@@ -22,7 +22,7 @@ grep for it.
 | `kernel_generators.py` | `KERNEL_GENERATORS` (whole-kernel generators) and `CuteRegeneration` (the retry policy) |
 | `ir_passes.py`, `search_surface.py` | the device-IR stage passes and the knob registration that runs with them |
 | `passes/` | `pipeline.py` (the device-body pass tables and `PassContext`), `pdl.py`, `launch_attributes.py`, `hoist_chunk_recurrence.py` |
-| `lane_loops/` | the per-thread element loops: markers, placement, split, barriers, owner guards, `nest_check.py` (the nest check and barrier pass of the per-thread strategies), `root_passes.py` |
+| `lane_loops/` | the per-thread element loops: markers, placement, split, barriers, owner guards, `nest_check.py` (the nest check and barrier pass of the per-thread strategies), `root_passes.py`, `run_lanes.py` (a tile axis's runs held in registers, unrolled into the root body) |
 | `lane_cluster_split.py`, `tile_packing.py` | the `cute_cluster_n` split of a lane-looped axis and the packed grid block, answered to the per-thread strategies through hooks |
 | `analysis/` | `match_*` / `prove_*` readers of the device IR returning frozen facts |
 | `state.py`, `device_state.py` | the typed objects behind the core `backend_state` slots |
@@ -148,7 +148,7 @@ reads the config; the caller that owns the site passes what it decided.
 | `atomic_ops.py`, `scan_ops.py` (`_CuteScanEmitter`), `cute_reshape.py`, `view_ops.py`, `tile_ops.py`, `aten_lowering.py`, `matmul_ops.py` / `matmul_fallback.py` | the `@_decorators.codegen(op, "cute")` handlers of the language ops (registered by `_codegen_modules.py`) |
 | `cute_epilogue.py`, `fragment_epilogue.py`, `scalar_epilogue.py` | pointwise epilogue chains over fragments and scalars |
 | `indexing.py`, `packet_access.py`, `pipeline_smem.py` (`SmemArena`), `scalar_recipe.py` | index algebra, the memory-access call grammar, SMEM pricing, scalar staging recipes |
-| `lane_loops/` | the lane loops and their passes (`markers`, `placement`, `split`, `barriers`, `owner_guards`, `statements`, `nest_check`) |
+| `lane_loops/` | the lane loops and their passes (`markers`, `placement`, `split`, `barriers`, `owner_guards`, `statements`, `nest_check`, `run_lanes`) |
 | `device/ptx.py` (`ptx_op` rows), `device/sync.py`, the `*_runtime` / `*_helpers` modules | device helpers traced into kernels; the PTX wrappers are one table row each |
 
 ### 3.2 Special-purpose emitters

@@ -200,6 +200,8 @@ from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
 from .cute_register_chain import CuteRegisterChainHeuristic
+from .cute_register_runs import CuteRegisterRunsHeuristic
+from .cute_register_runs import register_run_seed_configs
 from .cute_register_subblocks import CuteRegisterSubblocksHeuristic
 from .cute_resident_reductions import CuteResidentReductionHeuristic
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
@@ -733,6 +735,12 @@ def postprocess_seed_configs(
     if unrolled_rows:
         configs.extend(unrolled_rows)
         env.config_spec.autotuner_heuristics.append(CuteUnrolledMaskedRowHeuristic.name)
+    # A tile axis's runs held in registers over a persistent row, after every
+    # older family.
+    runs = register_run_seed_configs(env, device_ir, configs)
+    if runs:
+        configs.extend(runs)
+        env.config_spec.autotuner_heuristics.append(CuteRegisterRunsHeuristic.name)
     return configs
 
 

@@ -1004,6 +1004,7 @@ class DeviceGridState(DeviceLoopOrGridState):
 
     def wrap_body(self, body: list[ast.AST]) -> list[ast.AST]:
 
+        body = CompileEnvironment.current().backend.unroll_grid_lane_loops(self, body)
         needed, kept_setup, spliced_wrappers = self._live_lane_setup(body)
         if self.deferred_vector_ops:
             has_barrier = any(

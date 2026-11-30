@@ -3942,6 +3942,7 @@ def _normalize_cute_lane_knobs(
             plan.unpadded for plan in plans
         ):
             config["cute_unpadded_rows"] = False
+    _normalize_cute_register_runs(config_spec, config)
     _normalize_cute_carry_row_tile_vector(config_spec, config)
     unroll = config.get("cute_lane_unroll", 1)
     if unroll != 1 and not config.get("cute_vloop_sink"):
@@ -3971,6 +3972,26 @@ def _normalize_cute_lane_knobs(
         config_spec, _as_sequence(config.get("cute_vector_widths"))
     ):
         config["cute_store_policy"] = "default"
+
+
+def _normalize_cute_register_runs(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """A tile axis of ``ConfigSpec.cute_register_run_blocks`` on one thread
+    (its ``num_threads`` slot 1) holds its runs in registers: the lane loops
+    unroll the runs into the body (``lane_loops/run_lanes.py``), which takes
+    no vector lane of the axis, so the axis's vector width is dropped."""
+    num_threads = config.get("num_threads")
+    if not isinstance(num_threads, list):
+        return
+    widths = _as_sequence(config.get("cute_vector_widths"))
+    for block_id in config_spec.cute_register_run_blocks:
+        if (
+            config_spec.num_threads.config_get(num_threads, block_id) == 1
+            and config_spec.cute_vector_widths.config_get(widths, block_id, 1) != 1
+        ):
+            widths[config_spec.cute_vector_widths.block_id_to_index(block_id)] = 1
+            config["cute_vector_widths"] = widths
 
 
 def _normalize_cute_carry_row_tile_vector(

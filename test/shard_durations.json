@@ -331,6 +331,7 @@
  "test/test_cute_reduction_lane_unroll.py": 0.6,
  "test/test_cute_register_cache_packets.py": 16.1,
  "test/test_cute_register_region.py": 17.0,
+ "test/test_cute_register_runs.py": 10.2,
  "test/test_cute_register_subblocks.py": 55.0,
  "test/test_cute_register_tensor.py": 5.1,
  "test/test_cute_register_tile_reductions.py": 10.1,

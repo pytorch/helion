@@ -1291,6 +1291,14 @@ class ConfigSpec:
         # persistent beside several rows per block or carry row seeds that
         # do.
         self.cute_register_lane_rows = False
+        # Set by DeviceIR analysis: block id -> size of each fixed-size tile
+        # axis of a root loop beginning at 0 whose block is the whole axis,
+        # 2 to 16 elements, and which the kernel reduces over.  Its
+        # ``num_threads`` slot (auto or one thread) may hold the axis in
+        # registers, each thread with every run of its elements.  Every other
+        # fixed-size root tile axis the kernel reduces over has the slot too,
+        # on which one thread normalizes to auto (``RegisterRunThreadsSpec``).
+        self.cute_register_run_blocks: dict[int, int] = {}
         self.cute_async_load_pipeline_enabled = False
         self.cute_bf16x2_recurrence_enabled = False
         # Set by DeviceIR analysis: a reduction over a strided full slice
