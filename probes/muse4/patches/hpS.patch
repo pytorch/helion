@@ -1,0 +1,227 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/layer.py hpS/pretuned_kernels/megakernels/muse_spark/layer.py
+--- opf2/pretuned_kernels/megakernels/muse_spark/layer.py	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/layer.py	2026-11-29 20:37:01.764499821 +0000
+@@ -212,7 +212,7 @@
+     # 64-row tiles, 72 blocks x 2 K splits (the reference's shape).
+     q_tile=(64, 256),
+     stacked_router=False,
+-    expert_prefetch=False,
++    expert_prefetch=True,  # PROBE hp1
+     # 8-column block-scaled MMAs: faster in the global image, slower in the sliding-window one.
+     global_moe_rows=8,
+ )
+@@ -477,7 +477,8 @@
+             "pf_w2": pf_w2,
+             "pf_sf": pf_sf,
+             "pf_list": torch.full(
+-                (PF_LIST_SLOTS,), -1, dtype=torch.int32, device=device
++                (PF_LIST_SLOTS if family.kernel.endswith("tp8_t8") else TOKENS * TOPK,), -1, dtype=torch.int32,
++                device=device
+             ),
+         }
+     return LayerMkWeights(
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json	2026-11-29 21:29:52.706067240 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -69,6 +70,7 @@
+   "pointer",
+   "pointer",
+   "pointer",
++  "pointer",
+   "tensor_descriptor",
+   "tensor_descriptor",
+   "pointer",
+@@ -167,6 +169,8 @@
+   "pointer",
+   "pointer",
+   "pointer",
++  "pointer",
++  "pointer",
+   "tensor_descriptor",
+   "tensor_descriptor",
+   "pointer",
+@@ -246,6 +250,7 @@
+   false,
+   false,
+   false,
++  false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py	2026-11-30 18:58:01.710503721 +0000
+@@ -53,7 +53,7 @@
+     return sel_scores * scale, sel_ids
+ 
+ 
+-def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, cache_loc: torch.Tensor, block_tables: torch.Tensor, seq_lens: torch.Tensor, att_ws: torch.Tensor, lse_ws: torch.Tensor, out: torch.Tensor, wo: torch.Tensor, o_loc: torch.Tensor, opart: torch.Tensor, stream: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor, pre_w: torch.Tensor, branch: torch.Tensor, moments: torch.Tensor, rstd: torch.Tensor, new_stream: torch.Tensor, act: torch.Tensor, wp: torch.Tensor, wr_hi: torch.Tensor, wr_lo: torch.Tensor, q_pre_w: torch.Tensor, router_bias: torch.Tensor, part_p: torch.Tensor, part_r: torch.Tensor, pooled: torch.Tensor, logit_q: torch.Tensor, x_q: torch.Tensor, x_sf: torch.Tensor, x_ts: torch.Tensor, packed: torch.Tensor, topk_ids: torch.Tensor, weights_g: torch.Tensor, weights2: torch.Tensor, scales: torch.Tensor, up_alpha: torch.Tensor, gate_alpha: torch.Tensor, out_alpha: torch.Tensor, z: torch.Tensor, z_scale: torch.Tensor, gemm2_ws: torch.Tensor, sumsq_ws: torch.Tensor, norm_weight: torch.Tensor, y16: torch.Tensor, wu4: torch.Tensor, u_part: torch.Tensor, talpha: torch.Tensor, tbeta: torch.Tensor, tpost_w: torch.Tensor, tpre_w: torch.Tensor, scaled_rows: torch.Tensor, tmoments: torch.Tensor, trstd: torch.Tensor, qact: torch.Tensor, wq4: torch.Tensor, q_part: torch.Tensor, qkv_g: torch.Tensor, new_stream_g: torch.Tensor, page_size: hl.constexpr, k_page_stride: hl.constexpr, v_page_stride: hl.constexpr, scaled_log2: hl.constexpr, eps: hl.constexpr, use_rope: hl.constexpr, window_left: hl.constexpr, key_tile: hl.constexpr, group_name: hl.ProcessGroupName, rank: hl.constexpr, world: hl.constexpr, post_eps: hl.constexpr, pre_eps: hl.constexpr, quant_eps: hl.constexpr, global_scale_inv: hl.constexpr, router_multiplier: hl.constexpr, route_scale: hl.constexpr, route_eps: hl.constexpr, norm_eps: hl.constexpr, expert_bf16: hl.constexpr, final_norm: hl.constexpr, entry: hl.constexpr):
++def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, cache_loc: torch.Tensor, block_tables: torch.Tensor, seq_lens: torch.Tensor, att_ws: torch.Tensor, lse_ws: torch.Tensor, out: torch.Tensor, wo: torch.Tensor, o_loc: torch.Tensor, opart: torch.Tensor, stream: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor, pre_w: torch.Tensor, branch: torch.Tensor, moments: torch.Tensor, rstd: torch.Tensor, new_stream: torch.Tensor, act: torch.Tensor, wp: torch.Tensor, wr_hi: torch.Tensor, wr_lo: torch.Tensor, q_pre_w: torch.Tensor, router_bias: torch.Tensor, part_p: torch.Tensor, part_r: torch.Tensor, pooled: torch.Tensor, logit_q: torch.Tensor, x_q: torch.Tensor, x_sf: torch.Tensor, x_ts: torch.Tensor, packed: torch.Tensor, topk_ids: torch.Tensor, weights_g: torch.Tensor, weights2: torch.Tensor, scales: torch.Tensor, up_alpha: torch.Tensor, gate_alpha: torch.Tensor, out_alpha: torch.Tensor, z: torch.Tensor, z_scale: torch.Tensor, gemm2_ws: torch.Tensor, sumsq_ws: torch.Tensor, norm_weight: torch.Tensor, y16: torch.Tensor, wu4: torch.Tensor, u_part: torch.Tensor, talpha: torch.Tensor, tbeta: torch.Tensor, tpost_w: torch.Tensor, tpre_w: torch.Tensor, scaled_rows: torch.Tensor, tmoments: torch.Tensor, trstd: torch.Tensor, qact: torch.Tensor, wq4: torch.Tensor, q_part: torch.Tensor, qkv_g: torch.Tensor, new_stream_g: torch.Tensor, page_size: hl.constexpr, k_page_stride: hl.constexpr, v_page_stride: hl.constexpr, scaled_log2: hl.constexpr, eps: hl.constexpr, use_rope: hl.constexpr, window_left: hl.constexpr, key_tile: hl.constexpr, group_name: hl.ProcessGroupName, rank: hl.constexpr, world: hl.constexpr, post_eps: hl.constexpr, pre_eps: hl.constexpr, quant_eps: hl.constexpr, global_scale_inv: hl.constexpr, router_multiplier: hl.constexpr, route_scale: hl.constexpr, route_eps: hl.constexpr, norm_eps: hl.constexpr, pf_w13: torch.Tensor, pf_w2: torch.Tensor, pf_sf: torch.Tensor, pf_list: torch.Tensor, expert_bf16: hl.constexpr, final_norm: hl.constexpr, entry: hl.constexpr):
+     hl.specialize(qkv.size())
+     hl.specialize(qkv.stride())
+     hl.specialize(positions.size())
+@@ -266,6 +266,19 @@
+     nblk = 256 // c_block
+     stream_f = stream.view(stream.size(0), stream.size(1) * stream.size(2))  # entry: this rank's masked embedding rows
+     branch_e = branch.view(branch.size(0), world, n_blocks, c_block)  # entry: the all-reduced embedding rows
++    hl.specialize(pf_list.size())
++    hl.specialize(pf_w13.size())
++    hl.specialize(pf_w13.stride())
++    hl.specialize(pf_w2.size())
++    hl.specialize(pf_w2.stride())
++    hl.specialize(pf_sf.size())
++    hl.specialize(pf_sf.stride())
++    pf_bw13 = pf_w13.size(1)
++    pf_bw2 = pf_w2.size(1)
++    pf_bs13 = pf_bw13 // 8
++    pf_bs2 = pf_bw2 // 8
++    pf_s2_base = pf_w13.size(0) * pf_bs13
++    pf_nb = pf_bw13 + pf_bs13 + pf_bw2 + pf_bs2
+     hl.prefetch_code()
+     hl.pdl_wait()
+     for a_g, a_s in hl.tile([num_kv_heads, num_splits], block_size=[1, 1]):
+@@ -348,6 +361,28 @@
+             seen = run_sum > 0.0
+             att_ws[a_g, a_s, :, :, :] = (acc / torch.where(seen, run_sum, 1.0)[:, None]).reshape(1, 1, tokens, heads_per_kv, head_dim)
+             lse_ws[a_g, a_s, :, :] = torch.where(seen, run_max + torch.log2(run_sum), float('-inf')).reshape(1, 1, tokens, heads_per_kv)
++    # PROBE hp1 (the reference's expert prefetch, SWA NVFP4 images): every worker after its attention task sends to
++    # L2 its share of the previous step's 4 most-routed experts of this layer (pf_list: FIN's routes; ties to the lower
++    # id), all four regions (W13, W13 block scales, W2, W2 block scales) as 32 KiB boxes.
++    for hp_t in hl.tile(144, block_size=1):
++        if not entry:
++            if use_rope:
++                if not expert_bf16:
++                    hp_ids = pf_list[:]
++                    hp_m = torch.max(hp_ids)  # PROBE hpS: no count/top-4 compute (one max); the prefetch blocks kept
++                    for hp_i in hl.static_range(4):
++                        hp_e = hp_m + hp_i - 1000
++                        if hp_e >= 0:  # never true (ids < 256)
++                            for hp_j in hl.static_range(2):
++                                hp_c = hp_t.begin + hp_j * 144
++                                if hp_c < pf_bw13:
++                                    hl.prefetch(pf_w13, [hp_e, hp_c, slice(None), slice(None)])
++                                elif hp_c < pf_bw13 + pf_bs13:
++                                    hl.prefetch(pf_sf, [hp_e * pf_bs13 + (hp_c - pf_bw13), slice(None), slice(None)])
++                                elif hp_c < pf_bw13 + pf_bs13 + pf_bw2:
++                                    hl.prefetch(pf_w2, [hp_e, hp_c - pf_bw13 - pf_bs13, slice(None), slice(None)])
++                                elif hp_c < pf_nb:
++                                    hl.prefetch(pf_sf, [pf_s2_base + hp_e * pf_bs2 + (hp_c - pf_bw13 - pf_bs13 - pf_bw2), slice(None), slice(None)])
+     for m_g, m_t, m_h in hl.tile([num_kv_heads, tokens, heads_per_kv], block_size=[1, 1, 2]):
+         if not entry:
+             mg = m_g.begin
+@@ -574,6 +609,10 @@
+                 hl.store(sumsq_ws, [route_row, w2_tile_h.begin], torch.sum(gm * gm, dim=-1), extra_mask=routed)
+     for fin_tile_s, fin_tile_c in hl.tile([slots, local], block_size=[topk_g, 128]):
+         if not entry:
++            if use_rope:
++                if not expert_bf16:
++                    if fin_tile_c.begin == 0:  # PROBE hp1: this step's routes, the layer's next launch's history
++                        pf_list[fin_tile_s.index] = routes[fin_tile_s] >> 16
+             bits_g = (routes[fin_tile_s] & 65535).to(torch.int16)
+             weight_g = bits_g.view(torch.bfloat16).to(torch.float32)
+             nws = [norm_weight[r * local + fin_tile_c.index] for r in hl.static_range(world)]
+@@ -682,3 +721,22 @@
+ 
+ 
+ KERNEL = _layer_megakernel
++
++
++def _dense_rows(t, rows):
++    """t's storage span as [rows, -1, 2048] (t: a permuted view of a dense region)."""
++    span = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
++    assert span == t.numel(), (t.shape, t.stride())
++    return torch.as_strided(t, (t.numel(),), (1,)).view(rows, -1, 2048)
++
++
++def prefetch_views(weights_g, weights2, scales, experts, world):
++    """PROBE hp1 (pf_w13, pf_w2, pf_sf): the bank's W13 / W2 regions as 32 KiB boxes per [expert, box] and its block
++    scales (W13 then W2, expert-major) as boxes."""
++    w13 = _dense_rows(weights_g, experts).view(experts, -1, 128, 256)
++    w2 = _dense_rows(weights2, experts).view(experts, -1, 128, 256)
++    sf = _dense_rows(scales, 1)[0].reshape(-1, 128, 256)
++    b13, b2 = w13.size(1), w2.size(1)
++    assert sf.size(0) == experts * (b13 + b2) // 8, "scales: W13 then W2 block scales, expert-major"
++    assert b13 + b13 // 8 + b2 + b2 // 8 <= 2 * 144, (b13, b2)
++    return w13, w2, sf
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json	2026-11-29 21:29:52.709311676 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -236,4 +237,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json	2026-11-29 21:29:52.710254529 +0000
+@@ -27,6 +27,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null
+@@ -67,4 +68,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json	2026-11-29 21:29:52.715801829 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -242,4 +243,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json	2026-11-27 17:15:12.000000000 +0000
++++ hpS/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json	2026-11-29 21:29:52.719643738 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -209,4 +210,4 @@
+   false,
+   false
+  ]
+-}
++}
+\ No newline at end of file

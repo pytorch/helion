@@ -1,0 +1,355 @@
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/helion/_compiler/triton/gluon_layout.py hpCr/helion/_compiler/triton/gluon_layout.py
+--- opf2/helion/_compiler/triton/gluon_layout.py	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/helion/_compiler/triton/gluon_layout.py	2026-11-30 20:52:18.032697669 +0000
+@@ -21,6 +21,7 @@
+ import functools
+ import itertools
+ import math
++import re
+ from typing import TYPE_CHECKING
+ from typing import Any
+ 
+@@ -808,8 +809,67 @@
+             # Gluon infers a reduce operand only from a matching slice layout: seed it here (Triton's default).
+             lay = default_layout(_shape(inputs[0]), self._warps())
+             inputs = [self._adopt(x, lay) for x in inputs]
++        if inputs and (lay := self._reduce_layout(inputs, axis, region_builder_fn)):
++            # The results stay in the slice of ``lay``: their consumers' ``unify``
++            # places any conversion (operands rebuilt in ``lay``, as loads are,
++            # follow them there).
++            inputs = [self.remat(x, lay) for x in inputs]
+         return super().reduction(inputs, axis, region_builder_fn)
+ 
++    def _reduce_layout(
++        self, inputs: list[Any], axis: int | None, region_builder_fn: Any
++    ) -> Any:
++        """The layout ``inputs`` reduce over ``axis`` in (``_reduce_bases``), or
++        None for their own."""
++        if axis is None:
++            return None
++        shape = _shape(inputs[0])
++        ll = gl._unwrap_if_constexpr(
++            self.to_linear_layout(inputs[0].type.layout, shape)
++        )
++        regs, lanes = ll.reg_bases, ll.lane_bases  # pyrefly: ignore [missing-attribute]
++        crossing = any(b[axis] for b in ll.warp_bases)  # pyrefly: ignore [missing-attribute]
++        bases = _reduce_bases(regs, lanes, axis, False, crossing)
++        if bases and all(b[axis] for b in lanes):
++            redux = self._redux(inputs, axis, region_builder_fn)
++            bases = _reduce_bases(regs, lanes, axis, redux, crossing)
++        if bases is None:
++            return None
++        return gl.DistributedLinearLayout(
++            *bases,
++            [list(b) for b in ll.warp_bases],  # pyrefly: ignore [missing-attribute]
++            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
++            shape,
++        )
++
++    def _redux(self, inputs: list[Any], axis: int, region_builder_fn: Any) -> bool:
++        """Whether Triton reduces a whole warp of ``inputs`` with one
++        ``redux.sync`` a register (NVIDIA's ``warpReduce``: one operand, an
++        integer of at most 32 bits whose combine is a lone add, min, max, and,
++        or or xor, or, on sm_100 alone, an f32 min or max), read off a scratch
++        reduce of the combine (dead: the canonicalizer drops it)."""
++        dtype = inputs[0].dtype
++        if len(inputs) != 1 or dtype.primitive_bitwidth > 32:
++            return False
++        if dtype.is_int():
++            kinds = _REDUX_INT
++        elif dtype.is_fp32() and int(self.builder.options.arch[2:5]) == 100:
++            kinds = _REDUX_F32
++        else:
++            return False
++        probe = self.builder.create_reduce([inputs[0].handle], axis)
++        region_builder_fn(probe)
++        text = probe.str_nodebug()
++        text = text[text.index("^bb") :]
++        # The combine's calls (to ``tt.func``s the inliner folds in later).
++        while (ops := _region_ops(text)) == ["tt.call"]:
++            callee = re.search(r'(?:callee = |tt\.call )@(?:"([^"]+)"|([\w$.]+))', text)
++            name = callee and (callee[1] or callee[2])
++            if not name or not self.generator.module.has_function(name):
++                return False
++            text = self.generator.module.get_function(name).str_nodebug()
++        return len(ops) == 1 and ops[0] in kinds
++
+     def associative_scan(
+         self, inputs: Any, axis: int, region_builder_fn: Any, reverse: bool
+     ) -> Any:
+@@ -1058,6 +1118,54 @@
+     return gl.SwizzledSharedLayout(vec, per_phase, max(phases // per_phase, 1), order)
+ 
+ 
++# The combines NVIDIA's ``warpReduce`` lowers to ``redux.sync`` (on integers of
++# at most 32 bits; the f32 ones on sm_100 only).
++_REDUX_INT = (
++    "arith.addi", "arith.maxsi", "arith.maxui", "arith.minsi", "arith.minui",
++    "arith.andi", "arith.ori", "arith.xori",
++)  # fmt: skip
++_REDUX_F32 = ("arith.maxnumf", "arith.minnumf", "arith.maximumf", "arith.minimumf")
++
++
++def _region_ops(text: str) -> list[str]:
++    """The ops a printed region computes values with (the code generator's
++    placeholder ``ub.poison`` returns aside)."""
++    ops = re.findall(r'%\w+(?::\d+)? = "?(\w+\.[\w.]+)', text)
++    return [op for op in ops if op != "ub.poison"]
++
++
++def _reduce_bases(
++    regs: list[list[int]],
++    lanes: list[list[int]],
++    axis: int,
++    redux: bool,
++    crossing: bool,
++) -> tuple[list[list[int]], list[list[int]]] | None:
++    """Register and lane bases a reduction over ``axis`` moves less data in, or
++    None.
++
++    Triton reduces a thread's registers first, then shuffles once per lane basis
++    along ``axis`` for each register left (one per element of the kept axes it
++    holds; a whole warp's ``redux`` reduction once), and with warps along
++    ``axis`` (``crossing``) stores each register left for the warps' partial
++    sums.  Swapping those lane bases
++    with registers of the kept axes (warps as they are: the conversion stays in
++    the warp) pays when the shuffles saved exceed the conversion's store and
++    load of every register (the combines are as many in any layout): a
++    tensor-memory tile with a row per thread, summed over its rows."""
++    regs, lanes = [list(b) for b in regs], [list(b) for b in lanes]
++    kept = [i for i, b in enumerate(regs) if b[axis] == 0 and any(b)]
++    along = [i for i, b in enumerate(lanes) if b[axis] != 0]
++    swaps = min(len(kept), len(along))
++    before = ((1 if redux else len(along)) + crossing) << len(kept)
++    after = (len(along) - swaps + crossing) << (len(kept) - swaps)
++    if before - after <= 2 << len(regs):
++        return None
++    for r, lane in zip(kept[:swaps], along[:swaps], strict=True):
++        regs[r], lanes[lane] = lanes[lane], regs[r]
++    return regs, lanes
++
++
+ def _broadcast_shape(*shapes: list[int]) -> list[int]:
+     n = max(map(len, shapes))
+     return [max(([1] * (n - len(s)) + s)[i] for s in shapes) for i in range(n)]
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/layer.py hpCr/pretuned_kernels/megakernels/muse_spark/layer.py
+--- opf2/pretuned_kernels/megakernels/muse_spark/layer.py	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/layer.py	2026-11-29 20:37:01.764499821 +0000
+@@ -212,7 +212,7 @@
+     # 64-row tiles, 72 blocks x 2 K splits (the reference's shape).
+     q_tile=(64, 256),
+     stacked_router=False,
+-    expert_prefetch=False,
++    expert_prefetch=True,  # PROBE hp1
+     # 8-column block-scaled MMAs: faster in the global image, slower in the sliding-window one.
+     global_moe_rows=8,
+ )
+@@ -477,7 +477,8 @@
+             "pf_w2": pf_w2,
+             "pf_sf": pf_sf,
+             "pf_list": torch.full(
+-                (PF_LIST_SLOTS,), -1, dtype=torch.int32, device=device
++                (PF_LIST_SLOTS if family.kernel.endswith("tp8_t8") else TOKENS * TOPK,), -1, dtype=torch.int32,
++                device=device
+             ),
+         }
+     return LayerMkWeights(
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.json	2026-11-29 21:29:52.706067240 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -69,6 +70,7 @@
+   "pointer",
+   "pointer",
+   "pointer",
++  "pointer",
+   "tensor_descriptor",
+   "tensor_descriptor",
+   "pointer",
+@@ -167,6 +169,8 @@
+   "pointer",
+   "pointer",
+   "pointer",
++  "pointer",
++  "pointer",
+   "tensor_descriptor",
+   "tensor_descriptor",
+   "pointer",
+@@ -246,6 +250,7 @@
+   false,
+   false,
+   false,
++  false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8.py	2026-11-30 18:58:01.700641547 +0000
+@@ -53,7 +53,7 @@
+     return sel_scores * scale, sel_ids
+ 
+ 
+-def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, cache_loc: torch.Tensor, block_tables: torch.Tensor, seq_lens: torch.Tensor, att_ws: torch.Tensor, lse_ws: torch.Tensor, out: torch.Tensor, wo: torch.Tensor, o_loc: torch.Tensor, opart: torch.Tensor, stream: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor, pre_w: torch.Tensor, branch: torch.Tensor, moments: torch.Tensor, rstd: torch.Tensor, new_stream: torch.Tensor, act: torch.Tensor, wp: torch.Tensor, wr_hi: torch.Tensor, wr_lo: torch.Tensor, q_pre_w: torch.Tensor, router_bias: torch.Tensor, part_p: torch.Tensor, part_r: torch.Tensor, pooled: torch.Tensor, logit_q: torch.Tensor, x_q: torch.Tensor, x_sf: torch.Tensor, x_ts: torch.Tensor, packed: torch.Tensor, topk_ids: torch.Tensor, weights_g: torch.Tensor, weights2: torch.Tensor, scales: torch.Tensor, up_alpha: torch.Tensor, gate_alpha: torch.Tensor, out_alpha: torch.Tensor, z: torch.Tensor, z_scale: torch.Tensor, gemm2_ws: torch.Tensor, sumsq_ws: torch.Tensor, norm_weight: torch.Tensor, y16: torch.Tensor, wu4: torch.Tensor, u_part: torch.Tensor, talpha: torch.Tensor, tbeta: torch.Tensor, tpost_w: torch.Tensor, tpre_w: torch.Tensor, scaled_rows: torch.Tensor, tmoments: torch.Tensor, trstd: torch.Tensor, qact: torch.Tensor, wq4: torch.Tensor, q_part: torch.Tensor, qkv_g: torch.Tensor, new_stream_g: torch.Tensor, page_size: hl.constexpr, k_page_stride: hl.constexpr, v_page_stride: hl.constexpr, scaled_log2: hl.constexpr, eps: hl.constexpr, use_rope: hl.constexpr, window_left: hl.constexpr, key_tile: hl.constexpr, group_name: hl.ProcessGroupName, rank: hl.constexpr, world: hl.constexpr, post_eps: hl.constexpr, pre_eps: hl.constexpr, quant_eps: hl.constexpr, global_scale_inv: hl.constexpr, router_multiplier: hl.constexpr, route_scale: hl.constexpr, route_eps: hl.constexpr, norm_eps: hl.constexpr, expert_bf16: hl.constexpr, final_norm: hl.constexpr, entry: hl.constexpr):
++def _layer_megakernel(qkv: torch.Tensor, positions: torch.Tensor, cos_sin_cache: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, cache_loc: torch.Tensor, block_tables: torch.Tensor, seq_lens: torch.Tensor, att_ws: torch.Tensor, lse_ws: torch.Tensor, out: torch.Tensor, wo: torch.Tensor, o_loc: torch.Tensor, opart: torch.Tensor, stream: torch.Tensor, alpha: torch.Tensor, beta: torch.Tensor, pre_w: torch.Tensor, branch: torch.Tensor, moments: torch.Tensor, rstd: torch.Tensor, new_stream: torch.Tensor, act: torch.Tensor, wp: torch.Tensor, wr_hi: torch.Tensor, wr_lo: torch.Tensor, q_pre_w: torch.Tensor, router_bias: torch.Tensor, part_p: torch.Tensor, part_r: torch.Tensor, pooled: torch.Tensor, logit_q: torch.Tensor, x_q: torch.Tensor, x_sf: torch.Tensor, x_ts: torch.Tensor, packed: torch.Tensor, topk_ids: torch.Tensor, weights_g: torch.Tensor, weights2: torch.Tensor, scales: torch.Tensor, up_alpha: torch.Tensor, gate_alpha: torch.Tensor, out_alpha: torch.Tensor, z: torch.Tensor, z_scale: torch.Tensor, gemm2_ws: torch.Tensor, sumsq_ws: torch.Tensor, norm_weight: torch.Tensor, y16: torch.Tensor, wu4: torch.Tensor, u_part: torch.Tensor, talpha: torch.Tensor, tbeta: torch.Tensor, tpost_w: torch.Tensor, tpre_w: torch.Tensor, scaled_rows: torch.Tensor, tmoments: torch.Tensor, trstd: torch.Tensor, qact: torch.Tensor, wq4: torch.Tensor, q_part: torch.Tensor, qkv_g: torch.Tensor, new_stream_g: torch.Tensor, page_size: hl.constexpr, k_page_stride: hl.constexpr, v_page_stride: hl.constexpr, scaled_log2: hl.constexpr, eps: hl.constexpr, use_rope: hl.constexpr, window_left: hl.constexpr, key_tile: hl.constexpr, group_name: hl.ProcessGroupName, rank: hl.constexpr, world: hl.constexpr, post_eps: hl.constexpr, pre_eps: hl.constexpr, quant_eps: hl.constexpr, global_scale_inv: hl.constexpr, router_multiplier: hl.constexpr, route_scale: hl.constexpr, route_eps: hl.constexpr, norm_eps: hl.constexpr, pf_w13: torch.Tensor, pf_w2: torch.Tensor, pf_sf: torch.Tensor, pf_list: torch.Tensor, expert_bf16: hl.constexpr, final_norm: hl.constexpr, entry: hl.constexpr):
+     hl.specialize(qkv.size())
+     hl.specialize(qkv.stride())
+     hl.specialize(positions.size())
+@@ -266,6 +266,19 @@
+     nblk = 256 // c_block
+     stream_f = stream.view(stream.size(0), stream.size(1) * stream.size(2))  # entry: this rank's masked embedding rows
+     branch_e = branch.view(branch.size(0), world, n_blocks, c_block)  # entry: the all-reduced embedding rows
++    hl.specialize(pf_list.size())
++    hl.specialize(pf_w13.size())
++    hl.specialize(pf_w13.stride())
++    hl.specialize(pf_w2.size())
++    hl.specialize(pf_w2.stride())
++    hl.specialize(pf_sf.size())
++    hl.specialize(pf_sf.stride())
++    pf_bw13 = pf_w13.size(1)
++    pf_bw2 = pf_w2.size(1)
++    pf_bs13 = pf_bw13 // 8
++    pf_bs2 = pf_bw2 // 8
++    pf_s2_base = pf_w13.size(0) * pf_bs13
++    pf_nb = pf_bw13 + pf_bs13 + pf_bw2 + pf_bs2
+     hl.prefetch_code()
+     hl.pdl_wait()
+     for a_g, a_s in hl.tile([num_kv_heads, num_splits], block_size=[1, 1]):
+@@ -348,6 +361,22 @@
+             seen = run_sum > 0.0
+             att_ws[a_g, a_s, :, :, :] = (acc / torch.where(seen, run_sum, 1.0)[:, None]).reshape(1, 1, tokens, heads_per_kv, head_dim)
+             lse_ws[a_g, a_s, :, :] = torch.where(seen, run_max + torch.log2(run_sum), float('-inf')).reshape(1, 1, tokens, heads_per_kv)
++    # PROBE hp1 (the reference's expert prefetch, SWA NVFP4 images): every worker after its attention task sends to
++    # L2 its share of the previous step's 4 most-routed experts of this layer (pf_list: FIN's routes; ties to the lower
++    # id), all four regions (W13, W13 block scales, W2, W2 block scales) as 32 KiB boxes.
++    for hp_t in hl.tile(144, block_size=1):
++        if not entry:
++            if use_rope:
++                if not expert_bf16:
++                    hp_ids = pf_list[:]
++                    hp_cnt = torch.sum((hp_ids[:, None] == hp_ids[None, :]).to(torch.int32), dim=1)
++                    hp_key = torch.where(hp_ids >= 0, hp_cnt * 512 + (511 - hp_ids), -1)
++                    for hp_i in hl.static_range(4):
++                        hp_top = torch.max(hp_key)
++                        hp_e = torch.where(hp_top >= 0, 511 - hp_top % 512, -1)
++                        hp_key = torch.where(511 - hp_key % 512 == hp_e, -1, hp_key)
++                        if hp_e >= 512:  # PROBE hpC: the count/top-4 compute; one never-true prefetch keeps it live
++                            hl.prefetch(pf_w13, [hp_e, hp_t.begin, slice(None), slice(None)])
+     for m_g, m_t, m_h in hl.tile([num_kv_heads, tokens, heads_per_kv], block_size=[1, 1, 2]):
+         if not entry:
+             mg = m_g.begin
+@@ -574,6 +603,10 @@
+                 hl.store(sumsq_ws, [route_row, w2_tile_h.begin], torch.sum(gm * gm, dim=-1), extra_mask=routed)
+     for fin_tile_s, fin_tile_c in hl.tile([slots, local], block_size=[topk_g, 128]):
+         if not entry:
++            if use_rope:
++                if not expert_bf16:
++                    if fin_tile_c.begin == 0:  # PROBE hp1: this step's routes, the layer's next launch's history
++                        pf_list[fin_tile_s.index] = routes[fin_tile_s] >> 16
+             bits_g = (routes[fin_tile_s] & 65535).to(torch.int16)
+             weight_g = bits_g.view(torch.bfloat16).to(torch.float32)
+             nws = [norm_weight[r * local + fin_tile_c.index] for r in hl.static_range(world)]
+@@ -682,3 +715,22 @@
+ 
+ 
+ KERNEL = _layer_megakernel
++
++
++def _dense_rows(t, rows):
++    """t's storage span as [rows, -1, 2048] (t: a permuted view of a dense region)."""
++    span = 1 + sum((n - 1) * st for n, st in zip(t.shape, t.stride()))
++    assert span == t.numel(), (t.shape, t.stride())
++    return torch.as_strided(t, (t.numel(),), (1,)).view(rows, -1, 2048)
++
++
++def prefetch_views(weights_g, weights2, scales, experts, world):
++    """PROBE hp1 (pf_w13, pf_w2, pf_sf): the bank's W13 / W2 regions as 32 KiB boxes per [expert, box] and its block
++    scales (W13 then W2, expert-major) as boxes."""
++    w13 = _dense_rows(weights_g, experts).view(experts, -1, 128, 256)
++    w2 = _dense_rows(weights2, experts).view(experts, -1, 128, 256)
++    sf = _dense_rows(scales, 1)[0].reshape(-1, 128, 256)
++    b13, b2 = w13.size(1), w2.size(1)
++    assert sf.size(0) == experts * (b13 + b2) // 8, "scales: W13 then W2 block scales, expert-major"
++    assert b13 + b13 // 8 + b2 + b2 // 8 <= 2 * 144, (b13, b2)
++    return w13, w2, sf
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_bf16.json	2026-11-29 21:29:52.709311676 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -236,4 +237,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_entry.json	2026-11-29 21:29:52.710254529 +0000
+@@ -27,6 +27,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null
+@@ -67,4 +68,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global.json	2026-11-29 21:29:52.715801829 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -242,4 +243,4 @@
+   false,
+   true
+  ]
+-}
++}
+\ No newline at end of file
+diff -ruN -x __pycache__ -x '*.pyc' -x SNAPSHOT_SHA opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json
+--- opf2/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json	2026-11-27 17:15:12.000000000 +0000
++++ hpCr/pretuned_kernels/megakernels/muse_spark/muse_decode_layer_tp4_t8_global_bf16_tail.json	2026-11-29 21:29:52.719643738 +0000
+@@ -8,6 +8,7 @@
+   null,
+   null,
+   null,
++  null,
+   true,
+   null,
+   null,
+@@ -209,4 +210,4 @@
+   false,
+   false
+  ]
+-}
++}
+\ No newline at end of file
