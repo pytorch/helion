@@ -44,6 +44,7 @@ from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
+from helion._testing.metal import scores_softmax
 from helion._testing.metal_multi_root import scale_beside_update_then_read
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
@@ -7530,6 +7531,20 @@ def grid_online_attention(
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def lane_kept_copy(x: torch.Tensor) -> torch.Tensor:
+    """x, stored under a mask from a count over its row: the store runs in
+    the pass after the count's, from x's lane array."""
+    m, n = x.size()
+    out = torch.zeros_like(x)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            v = x[tile_m, tile_n]
+            count = (v == v).to(torch.int32).sum(-1)
+            hl.store(out, [tile_m, tile_n], v, extra_mask=(count > 0)[:, None])
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def lane_counts(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
     out = torch.empty([3, m], dtype=torch.int64, device=x.device)
@@ -7612,7 +7627,9 @@ _WELFORD_THREADS_AND_LANES = helion.Config(
 class TestMetalLaneArrays(unittest.TestCase):
     """A load narrower than 32 bits that several passes of a lane split
     recompute is loaded once, into a per-thread array the later passes read,
-    while the split's arrays fit in 64 bytes per thread."""
+    while the split's arrays fit in 64 bytes per thread.  A bfloat array
+    counts its loads' bytes but holds them in float, which Metal compiles
+    right where it miscompiles bfloat arrays."""
 
     def _arrays(self, code: str) -> list[str]:
         return re.findall(r"_metal_lane_array\(('\w+', \d+)\)", code)
@@ -7707,15 +7724,19 @@ class TestMetalLaneArrays(unittest.TestCase):
         slice lanes, and each key tile's bfloat keys go in an array indexed
         by the key lane.  The jam over the slice lanes gives each its own
         array: one shared array kept the last slice's keys for every slice.
-        With 512 threads the head dim needs no slice lanes."""
+        On one SIMD group, 32 slice lanes by 8 keys are 512 bytes of keys
+        per thread, which Metal reads back wrong from bfloat arrays (NaN);
+        the arrays hold float.  With 512 threads the head dim needs no
+        slice lanes."""
         q = torch.randn(4, 128, device=DEVICE, dtype=torch.bfloat16)
         k, v = (torch.randn(64, 128, device=DEVICE, dtype=torch.bfloat16) for _ in "kv")
         scale = 128**-0.5
         qd, kd, vd = (t.cpu().double() for t in (q, k, v))
         expected = torch.softmax(qd @ kd.T * scale, -1) @ vd
         for config, slices in (
-            (helion.Config(block_sizes=[32], num_warps=4), True),
-            (helion.Config(block_sizes=[4], num_warps=16), False),
+            (helion.Config(block_sizes=[32], num_warps=4), 8),
+            (helion.Config(block_sizes=[64], num_warps=1), 32),
+            (helion.Config(block_sizes=[4], num_warps=16), 0),
         ):
             with self.subTest(config=config):
                 out, code, msl = run_with_msl(
@@ -7724,10 +7745,45 @@ class TestMetalLaneArrays(unittest.TestCase):
                 torch.testing.assert_close(
                     out.cpu().double(), expected, atol=1e-2, rtol=1e-2
                 )
-                self.assertEqual("slice_lane_" in code, slices)
+                self.assertEqual("slice_lane_" in code, slices > 0)
                 if slices:
                     self.assertIn("_metal_lane_put(", code)
-                    self.assertRegex(msl, r"bfloat \w+_lanes__lane7\[")
+                    self.assertRegex(msl, rf"float \w+_lanes__lane{slices - 1}\[")
+                    self.assertNotRegex(msl, r"bfloat \w+_lanes")
+
+    def test_scalar_contraction_keys(self) -> None:
+        """The scalar contraction walks the 32-wide head dim in slice lanes,
+        and the jam over them copies the key tile's array once per lane: 32
+        arrays of 8 keys, 512 bytes per thread, which Metal reads back wrong
+        from bfloat arrays (NaN); the arrays hold float."""
+        q = torch.randn(8, 32, device=DEVICE, dtype=torch.bfloat16)
+        k = torch.randn(16, 32, device=DEVICE, dtype=torch.bfloat16)
+        config = helion.Config(block_sizes=[8, 16], num_warps=1, metal_matmul="scalar")
+        out, _, msl = run_with_msl(scores_softmax, (q, k), config)
+        torch.testing.assert_close(
+            out.cpu().double(),
+            torch.softmax(q.cpu().double() @ k.cpu().double().T, -1),
+            atol=1e-5,
+            rtol=1e-5,
+        )
+        self.assertEqual(
+            re.findall(r"(\w+) \w+_lanes__lane\d+\[(\d+)\];", msl),
+            [("float", "8")] * 32,
+        )
+
+    def test_bfloat_values_kept_bit_for_bit(self) -> None:
+        """Subnormals, signed zeros, infinities and NaN payloads, quiet and
+        signaling, come back from a bfloat lane array's float elements as
+        they were loaded."""
+        bits = [0x0001, 0x8001, 0x007F, 0x8000, 0x0000, 0x7FC1, 0xFFC5, 0x7F81]
+        bits += [0x7F80, 0xFF80, 0x7F7F] + [0x3F80] * 245
+        row = torch.tensor(bits, dtype=torch.int32).to(torch.int16)
+        x = row.repeat(4, 1).view(torch.bfloat16).to(DEVICE)
+        config = helion.Config(block_sizes=[1, 256], num_threads=[1, 32])
+        out, code, msl = run_with_msl(lane_kept_copy, (x,), config)
+        self.assertEqual(self._arrays(code), ["'bfloat', 8"])
+        self.assertIn("float v_lanes[8];", msl)
+        self.assertTrue(torch.equal(out.view(torch.int16).cpu(), row.repeat(4, 1)))
 
 
 @_requires_darwin

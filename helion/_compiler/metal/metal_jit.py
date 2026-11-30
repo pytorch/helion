@@ -60,12 +60,15 @@ from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
 from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
+from .lane_fold import BF16_TRUNC
+from .lane_fold import BF16_TRUNC_PREAMBLE
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
+from .lane_fold import widen_bfloat_lane_arrays
 from .masked_branch import branch_masked_steps
 from .mpp_matmul import ACC
 from .mpp_matmul import MARKER_PREFIX
@@ -538,7 +541,9 @@ def _generate_msl_kernel(
         FRAGMENT_LOWERING,
         REGISTER_LOWERING,
     )
-    body_stmts = jam_lanes_into_loops(unroll_lane_folds(body_stmts, names_read))
+    body_stmts = widen_bfloat_lane_arrays(
+        jam_lanes_into_loops(unroll_lane_folds(body_stmts, names_read))
+    )
     body_stmts = round_bf16_scalar_casts(
         body_stmts,
         frozenset(by_value),
@@ -641,6 +646,8 @@ def _generate_msl_kernel(
         msl_parts.append(ROUND_PREAMBLE)
     if BF16_CAST in referenced or uses_registers:
         msl_parts.append(BF16_CAST_PREAMBLE)
+    if BF16_TRUNC in referenced:
+        msl_parts.append(BF16_TRUNC_PREAMBLE)
     if any(
         isinstance(node, ast.Name) and node.id == MASKED_LOAD
         for stmt in body_stmts
