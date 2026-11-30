@@ -512,30 +512,100 @@ def _register_dot(
 
 
 @gluon.constexpr_function
-def _e4m3(scale) -> bool:
-    return scale is not None and scale.dtype == gl.float8e4nv
+def _float_view(dtype, fmt):
+    """The float dtype whose bits an integer-stored operand of format ``fmt``
+    holds (``uint8`` e4m3 / e5m2, ``uint16`` bf16 / fp16), as Triton's
+    ``semantic.dot_scaled`` bitcasts it; None for float storage and e2m1.  (No
+    module-level table: Gluon rejects a constexpr function that calls a dict's
+    methods.)"""
+    if not dtype.is_int() or fmt == "e2m1":
+        return None
+    return {
+        "e4m3": gl.float8e4nv,
+        "e5m2": gl.float8e5,
+        "bf16": gl.bfloat16,
+        "fp16": gl.float16,
+    }[fmt]
+
+
+@gluon.constexpr_function
+def _compute_format(lhs_scale, lhs_format, rhs_scale, rhs_format):
+    """The format the translator computes the unscaled dot in: fp16 when either
+    operand is fp16, else bf16, an E4M3-scaled operand counting as bf16
+    (``_decoded_format``)."""
+    # (Gluon's constexpr functions call no Python helpers: the E4M3 test is inline.)
+    lhs_e4m3 = lhs_scale is not None and lhs_scale.dtype == gl.float8e4nv
+    rhs_e4m3 = rhs_scale is not None and rhs_scale.dtype == gl.float8e4nv
+    formats = ("bf16" if lhs_e4m3 else lhs_format, "bf16" if rhs_e4m3 else rhs_format)
+    return "fp16" if "fp16" in formats else "bf16"
+
+
+@gluon.constexpr_function
+def _decoded_format(scale, fmt, compute):
+    """The format ``_decoded_operand`` leaves an operand in: its own unscaled; bf16
+    scaled by E4M3 scales; ``compute`` (``_compute_format``) scaled by E8M0
+    scales."""
+    if scale is None:
+        return fmt
+    return "bf16" if scale.dtype == gl.float8e4nv else compute
+
+
+@gluon.constexpr_function
+def _decoded_dtype(scale, compute):
+    """The dtype ``_decoded_operand`` scales an operand in (``_decoded_format``)."""
+    e4m3 = scale is not None and scale.dtype == gl.float8e4nv
+    return gl.bfloat16 if e4m3 or compute == "bf16" else gl.float16
 
 
 @gluon.jit
-def _e4m3_scaled(v, scale, FORMAT: gl.constexpr, OPERAND: gl.constexpr):
-    """An operand times its e4m3 block scales, in bf16 (the translator's
-    decomposition reads e8m0 exponents only; Triton's casts e4m3)."""
+def _e8m0_values(scale):
+    """E8M0 scale bytes (``uint8`` / ``int8``) as their fp32 factors: ``2 ** (byte
+    - 127)``, byte 0 the subnormal ``2 ** -127`` and byte 255 NaN, as
+    ``hl.dot_scaled`` documents them (the translator's fast-math decode shifts the
+    byte into the exponent: 255 is inf and 0 is 0)."""
+    byte = scale.to(gl.uint8, bitcast=True).to(gl.int32)
+    bits = gl.where(byte == 0, 0x00400000, byte << 23)
+    return gl.where(byte == 255, float("nan"), bits.to(gl.float32, bitcast=True))
+
+
+@gluon.jit
+def _decoded_operand(
+    v, scale, FORMAT: gl.constexpr, OPERAND: gl.constexpr, COMPUTE: gl.constexpr
+):
+    """An operand of ``tl.dot_scaled`` as the translator's decomposition takes it
+    unscaled: integer storage viewed as its float format (``_float_view``), and a
+    scaled operand times its block scales, in bf16 for E4M3 scales and in the
+    ``COMPUTE`` format (``_compute_format``) for E8M0 scales, the dtypes the
+    decomposition used before Helion decoded the scales (``_decoded_dtype``).
+    E4M3 scales are unsigned (UE4M3, as ``hl.dot_scaled`` documents them and the
+    block-scaled MMAs read them): a scale counts as its magnitude; E8M0 scales
+    decode through ``_e8m0_values``."""
     RANK: gl.constexpr = len(v.type.shape)  # pyrefly: ignore [bad-assignment]
     K: gl.constexpr = RANK - 1 - OPERAND
-    if FORMAT == "e2m1":
-        v = gl.fp4_to_fp(v, gl.bfloat16, K)
-    else:
-        v = v.to(gl.bfloat16)
-    if OPERAND == 1:
-        # pyrefly: ignore [bad-assignment]
-        order: gl.constexpr = common_helpers.tl_dot_decomposed_get_transposed_order(
-            RANK
+    DTYPE: gl.constexpr = _decoded_dtype(scale, COMPUTE)  # pyrefly: ignore [bad-assignment]
+    VIEW: gl.constexpr = _float_view(v.dtype, FORMAT)  # pyrefly: ignore [bad-assignment]
+    if VIEW is not None:
+        v = v.to(VIEW, bitcast=True)
+    if scale is not None:
+        if FORMAT == "e2m1":
+            v = gl.fp4_to_fp(v, DTYPE, K)
+        else:
+            v = v.to(DTYPE)
+        if OPERAND == 1:
+            # pyrefly: ignore [bad-assignment]
+            order: gl.constexpr = common_helpers.tl_dot_decomposed_get_transposed_order(
+                RANK
+            )
+            scale = gl.permute(scale, order)
+        if scale.dtype == gl.float8e4nv:
+            factor = gl.abs(scale.to(DTYPE))
+        else:
+            factor = _e8m0_values(scale).to(DTYPE)
+        factor = common_helpers.tl_dot_decomposed_broadcast_scale(
+            factor, K, v.shape[K] // scale.shape[K]
         )
-        scale = gl.permute(scale, order)
-    scale = common_helpers.tl_dot_decomposed_broadcast_scale(
-        scale.to(gl.bfloat16), K, v.shape[K] // scale.shape[K]
-    )
-    return v * gl.convert_layout(scale, v.type.layout)
+        v = v * gl.convert_layout(factor, v.type.layout)
+    return v
 
 
 @gluon.jit
@@ -552,18 +622,19 @@ def _decomposed_dot_scaled(
     rhs_k_pack=True,
     out_dtype=gl.float32,
 ):
-    """``tl.dot_scaled`` of a dot ``codegen_tmem_dot`` does not take: Triton's
-    decomposition (the translator's; fast math only: NaN scales are not masked)."""
-    A_E4M3: gl.constexpr = _e4m3(lhs_scale)  # pyrefly: ignore [bad-assignment]
-    B_E4M3: gl.constexpr = _e4m3(rhs_scale)  # pyrefly: ignore [bad-assignment]
-    if A_E4M3:
-        lhs = _e4m3_scaled(lhs, lhs_scale, lhs_format, 0)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
-    if B_E4M3:
-        rhs = _e4m3_scaled(rhs, rhs_scale, rhs_format, 1)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
+    """``tl.dot_scaled`` of a dot ``codegen_tmem_dot`` does not take: the operands
+    decoded and scaled here (``_decoded_operand``), then the translator's
+    decomposition of the unscaled dot."""
+    # pyrefly: ignore [bad-assignment]
+    COMPUTE: gl.constexpr = _compute_format(
+        lhs_scale, lhs_format, rhs_scale, rhs_format
+    )
+    lhs = _decoded_operand(lhs, lhs_scale, lhs_format, 0, COMPUTE)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
+    rhs = _decoded_operand(rhs, rhs_scale, rhs_format, 1, COMPUTE)  # pyrefly: ignore [bad-argument-count, bad-argument-type]
     return common_helpers.tl_dot_decomposed_block_scales_impl(
         _decomposed_dot_scaled, _register_dot,  # pyrefly: ignore [bad-argument-type]
-        lhs, None if A_E4M3 else lhs_scale, "bf16" if A_E4M3 else lhs_format,
-        rhs, None if B_E4M3 else rhs_scale, "bf16" if B_E4M3 else rhs_format,
+        lhs, None, _decoded_format(lhs_scale, lhs_format, COMPUTE),
+        rhs, None, _decoded_format(rhs_scale, rhs_format, COMPUTE),
         acc, True, lhs_k_pack, rhs_k_pack, out_dtype,
     )  # fmt: skip
 

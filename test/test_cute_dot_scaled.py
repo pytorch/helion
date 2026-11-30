@@ -1,7 +1,7 @@
 """The CuTe ``hl.dot_scaled`` fallback: dequantize each operand element, then dot.
 
-Every element is multiplied by the e8m0 scale of its own 32-wide K group, read
-from the scale tensor at the thread's row and K coordinates
+Every element is multiplied by the e8m0 scale (NaN for byte 255) of its own
+32-wide K group, read from the scale tensor at the thread's row and K coordinates
 (``cute/matmul_ops.py``); the scale tile's own load is dropped
 (``cute/dot_scaled_scales.py``) together with its K-group axis.
 """
@@ -10,14 +10,13 @@ from __future__ import annotations
 
 import torch
 
-from test.test_dot_scaled import _reference_dot_scaled
-
 import helion
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing.dot_scaled import reference_dot_scaled
 import helion.language as hl
 
 
@@ -110,7 +109,7 @@ class TestCuteDotScaled(TestCase):
             cute_vector_widths=[2, 1, 1, 8],
         )
         torch.testing.assert_close(
-            out, _reference_dot_scaled(*args), atol=1e-2, rtol=1e-3
+            out, reference_dot_scaled(*args), atol=1e-2, rtol=1e-3
         )
         # Only the per-element reads at K // 32 remain.
         self.assertEqual(code.count("cute.arch.load(x_scale.iterator"), 1)
@@ -144,9 +143,28 @@ class TestCuteDotScaled(TestCase):
             with self.subTest(groups=groups):
                 code, out = code_and_output(_scaled_e4m3, args, block_sizes=[16, 16])
                 torch.testing.assert_close(
-                    out, _reference_dot_scaled(*args), atol=1e-2, rtol=1e-3
+                    out, reference_dot_scaled(*args), atol=1e-2, rtol=1e-3
                 )
                 self.assertIn(f"// {k // groups})", code)
+
+    def test_scale_byte_255_is_nan(self) -> None:
+        # E8M0 byte 255 is NaN (``hl.dot_scaled``'s documented decode): the rows and
+        # columns that read it are NaN, every other element matches the reference.
+        x, x_scale, y, y_scale = _inputs(64, 64, 128)
+        x_scale[3, 1] = 255
+        y_scale[5, 2] = 255
+        code, out = code_and_output(
+            _scaled_e4m3, (x, x_scale, y, y_scale), block_sizes=[16, 16]
+        )
+        self.assertIn("== cutlass.Uint8(255)", code)
+        nan = torch.zeros_like(out, dtype=torch.bool)
+        nan[3, :] = True
+        nan[:, 5] = True
+        self.assertTrue(torch.equal(out.isnan(), nan))
+        finite_x, finite_y = x_scale.clone(), y_scale.clone()
+        finite_x[3, 1] = finite_y[5, 2] = 127
+        expected = reference_dot_scaled(x, finite_x, y, finite_y)
+        torch.testing.assert_close(out[~nan], expected[~nan], atol=1e-2, rtol=1e-3)
 
     def test_one_scale_tile_for_both_operands_is_refused(self) -> None:
         # The scale tile is rewired to its tensor for x; y keeps the tile load

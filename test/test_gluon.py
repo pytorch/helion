@@ -18,6 +18,8 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessGluon
+from helion._testing.dot_scaled import decode_e2m1
+from helion._testing.dot_scaled import with_sign_bits
 from helion._testing.gluon_kernels import dot_mm
 from helion._testing.gluon_kernels import nvfp4_mm
 from helion._testing.gluon_kernels import split_k_mm
@@ -339,15 +341,6 @@ def bf16_fp4_mm(
     return out
 
 
-def _e2m1(packed: torch.Tensor) -> torch.Tensor:
-    """fp4 bytes packed along dim 0 (low nibble first) as float32 values."""
-    values = torch.tensor(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6], device=packed.device, dtype=torch.float32
-    )
-    codes = torch.stack([packed & 15, packed >> 4], 1).flatten(0, 1).long()
-    return torch.where(codes >= 8, -values[codes % 8], values[codes % 8])
-
-
 def _last_max(
     a: tuple[torch.Tensor, torch.Tensor], b: tuple[torch.Tensor, torch.Tensor]
 ):
@@ -564,7 +557,7 @@ class TestGluon(TestCase):
             torch.exp2(s.float() - 127).repeat_interleave(32, 1)
             for s in (x_scale, y_scale)
         )
-        w = _e2m1(y) * factor_y.T
+        w = decode_e2m1(y, 0) * factor_y.T
         for block_sizes in ([128, 128], [32, 32]):
             with self.subTest(block_sizes=block_sizes):
                 config = {"block_sizes": block_sizes, "num_stages": 2}
@@ -588,7 +581,7 @@ class TestGluon(TestCase):
         factor_x, factor_y = (
             s.float().repeat_interleave(16, 1) for s in (x_scale, y_scale)
         )
-        expected = (_e2m1(x.T).T * factor_x) @ (_e2m1(y) * factor_y.T)
+        expected = (decode_e2m1(x, 1) * factor_x) @ (decode_e2m1(y, 0) * factor_y.T)
         for config in (
             {
                 "block_sizes": [128, 64],
@@ -610,6 +603,116 @@ class TestGluon(TestCase):
             with self.subTest(**config):
                 _, out = code_and_output(nvfp4_mm, (x, x_scale, y, y_scale), **config)
                 torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+        # The scales are UE4M3 (``hl.dot_scaled``): the native tcgen05 MMA (128x64
+        # tiles), which reads the scales unchanged, and Triton's decomposition
+        # (32x32) both ignore a set sign bit.
+        signed = with_sign_bits(x_scale)
+        for config in (
+            {
+                "block_sizes": [128, 64],
+                "indexing": "tensor_descriptor",
+                "num_stages": 3,
+            },
+            {"block_sizes": [32, 32], "num_stages": 1},
+        ):
+            with self.subTest(signed=True, **config):
+                _, out = code_and_output(nvfp4_mm, (x, signed, y, y_scale), **config)
+                torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+
+    def test_dot_scaled_decomposition_decodes(self) -> None:
+        # Triton's decomposition (32x32 tiles) with hl.dot_scaled's decodes: E8M0
+        # byte 255 is NaN and byte 0 is 2 ** -127, and uint8-stored e4m3 codes
+        # are their float8_e4m3fn bits. Row 9's scales are all byte 0, with
+        # operands large enough to keep its products normal.
+        torch.manual_seed(0)
+        x = (torch.randn(128, 256, device=DEVICE) * 0.5).to(torch.float8_e4m3fn)
+        x[9] = (torch.rand(256, device=DEVICE) * 192 + 64).to(torch.float8_e4m3fn)
+        y = torch.randint(0, 256, [128, 64], dtype=torch.uint8, device=DEVICE)
+        x_scale = torch.randint(124, 130, [128, 8], dtype=torch.uint8, device=DEVICE)
+        y_scale = torch.randint(124, 130, [64, 8], dtype=torch.uint8, device=DEVICE)
+        x_scale[3, 1] = 255
+        x_scale[5, 2] = 0
+        x_scale[9] = 0
+        factor_x = torch.exp2(x_scale.double() - 127)
+        factor_x[x_scale == 255] = float("nan")
+        factor_y = torch.exp2(y_scale.double() - 127).repeat_interleave(32, 1)
+        w = decode_e2m1(y, 0).double() * factor_y.T
+        expected = (x.double() * factor_x.repeat_interleave(32, 1)) @ w
+        nan = expected.isnan()
+        self.assertTrue(nan[3].all() and not nan[torch.arange(128) != 3].any())
+        for codes in (x, x.view(torch.uint8)):
+            with self.subTest(dtype=codes.dtype):
+                _, out = code_and_output(
+                    fp8_fp4_mm,
+                    (codes, x_scale, y, y_scale),
+                    block_sizes=[32, 32],
+                    num_stages=1,
+                )
+                self.assertTrue(torch.equal(out.isnan(), nan))
+                torch.testing.assert_close(
+                    out.double()[~nan], expected[~nan], rtol=1e-3, atol=1e-3
+                )
+                # Row 9 is 2 ** -127 times its unit-scale value (0 if byte 0 read
+                # as 0.0).
+                torch.testing.assert_close(
+                    out.double()[9] * 2.0**127,
+                    expected[9] * 2.0**127,
+                    rtol=1e-3,
+                    atol=1.0,
+                )
+
+    def test_dot_scaled_decomposition_e4m3_scales_in_bf16(self) -> None:
+        # An fp16 operand with E4M3 scales is scaled in bf16 (its range) before the
+        # contraction: 512 x 256 = 131072 overflows fp16. K = 64 ones on the other
+        # side give 2 ** 23.
+        @helion.kernel(backend="gluon", static_shapes=True)
+        def fp16_e4m3(
+            x: torch.Tensor, xs: torch.Tensor, y: torch.Tensor, ys: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty(
+                [x.size(0), y.size(1)], dtype=torch.float32, device=x.device
+            )
+            for tile_m, tile_n in hl.tile([x.size(0), y.size(1)]):
+                out[tile_m, tile_n] = hl.dot_scaled(
+                    x[tile_m, :], xs[tile_m, :], "fp16",
+                    y[:, tile_n], ys[tile_n, :], "fp16",
+                )  # fmt: skip
+            return out
+
+        x = torch.full((32, 64), 512.0, dtype=torch.float16, device=DEVICE)
+        y = torch.ones(64, 32, dtype=torch.float16, device=DEVICE)
+        xs = torch.full((32, 4), 256.0, device=DEVICE).to(torch.float8_e4m3fn)
+        ys = torch.ones(32, 4, device=DEVICE).to(torch.float8_e4m3fn)
+        _, out = code_and_output(
+            fp16_e4m3, (x, xs, y, ys), block_sizes=[32, 32], num_stages=1
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 2.0**23), rtol=0, atol=0)
+
+    def test_dot_scaled_decomposition_keeps_fp16(self) -> None:
+        # An "fp16" operand with E8M0 scales is scaled and contracted in fp16, as the
+        # translator computed it before Helion decoded E8M0 scales: 1 + 2 ** -10
+        # survives (bf16 rounds it to 1, giving 64.0 over K = 64).
+        @helion.kernel(backend="gluon", static_shapes=True)
+        def fp16_scaled(
+            x: torch.Tensor, xs: torch.Tensor, y: torch.Tensor, ys: torch.Tensor
+        ) -> torch.Tensor:
+            out = torch.empty(
+                [x.size(0), y.size(1)], dtype=torch.float32, device=x.device
+            )
+            for tile_m, tile_n in hl.tile([x.size(0), y.size(1)]):
+                out[tile_m, tile_n] = hl.dot_scaled(
+                    x[tile_m, :], xs[tile_m, :], "fp16",
+                    y[:, tile_n], ys[tile_n, :], "e4m3",
+                )  # fmt: skip
+            return out
+
+        x = torch.full((32, 64), 1.0009765625, dtype=torch.float16, device=DEVICE)
+        y = torch.ones(64, 32, device=DEVICE).to(torch.float8_e4m3fn)
+        unit = torch.full((32, 2), 127, dtype=torch.uint8, device=DEVICE)
+        _, out = code_and_output(
+            fp16_scaled, (x, unit, y, unit), block_sizes=[32, 32], num_stages=1
+        )
+        torch.testing.assert_close(out, torch.full_like(out, 64.0625), rtol=0, atol=0)
 
     def test_narrow_operand_converts_before_its_cast(self) -> None:
         # A bias gathered with no contiguity takes Triton's default layout; where
