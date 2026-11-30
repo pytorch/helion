@@ -10,7 +10,8 @@ kernel cites its generator as ``path:line`` at the pin.
 ``NIGHTLY_KERNELS`` is the nightly's set; ``LLM_KERNELS`` adds operators of
 LLM inference (quantized matmuls, fused norms, RoPE, decode attention) at
 Llama 3 8B's sizes, whose Helion kernels live in ``ops/_llm_kernels.py``
-(qmm_affine4's in ``ops/_affine_qmm_rounded.py``).
+(qmm_affine4's in ``ops/_affine_qmm_rounded.py``, decode_attention_onelaunch's
+in ``ops/_onelaunch_attention.py``).
 
 Loading this module needs neither Triton nor TritonBench.  Changing anything
 here is a new ``VERSION``; results from different versions are never mixed.
@@ -29,7 +30,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4+mlx-compile+llm-1"
+VERSION = "nightly-17-v4+mlx-compile+llm-2"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
 PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
@@ -401,6 +402,20 @@ LLM_KERNELS: tuple[Kernel, ...] = (
         name="decode_attention",
         module="decode_attention",
         source="GQA attention of the newest T query rows against an L-key cache",
+        available=9,
+        num_inputs=20,
+        rows=tuple(
+            {"HQ": 32, "HKV": 8, "T": t, "L": keys, "D": 128}
+            for t in (1, 4, 16)
+            for keys in (1024, 8192, 32768)
+        ),
+        dtype="float16",
+        tolerance={"float16": (1e-2, 1e-3)},
+    ),
+    Kernel(
+        name="decode_attention_onelaunch",
+        module="decode_attention_onelaunch",
+        source="decode_attention's flash decoding as one launch (hl.barrier)",
         available=9,
         num_inputs=20,
         rows=tuple(

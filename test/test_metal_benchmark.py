@@ -814,6 +814,14 @@ _TINY_ROWS = {
         # 3 key chunks of 257, 257 and 256 keys, merged by the combine kernel.
         {"HQ": 4, "HKV": 2, "T": 2, "L": 770, "D": 32},
     ],
+    # The same rows: one chunk, and 3 uneven chunks of one launch; and a D
+    # that the combine's tile pads to a power of two.
+    "decode_attention_onelaunch": [
+        {"HQ": 4, "HKV": 2, "T": 1, "L": 64, "D": 32},
+        {"HQ": 4, "HKV": 2, "T": 2, "L": 64, "D": 32},
+        {"HQ": 4, "HKV": 2, "T": 2, "L": 770, "D": 32},
+        {"HQ": 4, "HKV": 2, "T": 2, "L": 770, "D": 48},
+    ],
 }
 
 
