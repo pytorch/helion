@@ -25,19 +25,24 @@ from unittest.mock import patch
 import zlib
 
 import pytest
+import sympy
 import torch
 from torch._dynamo.convert_frame import compile_lock
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion._compiler import inductor_lowering_extra
 from helion._compiler.backend import autotune_precompile_mode
+from helion._compiler.triton.backend import TritonBackend
 from helion._testing import DEVICE
 from helion._testing import TestCase
+from helion._testing import is_cuda
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing.released_process import assert_released
+from helion._testing.render_workers import render_all
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider as benchmark_provider_module
@@ -47,7 +52,6 @@ from helion.autotuner import render_pool
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.config_fragment import EnumFragment
-from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.process_utils import isolate_forked_worker
 from helion.autotuner.process_utils import release_exited_process
@@ -92,6 +96,9 @@ def _kernel_settings(**settings: object) -> dict[str, object]:
         "autotune_precompile": "fork",
         "autotune_compile_timeout": 60,
         "autotune_budget_seconds": None,
+        # A worker for every config of a test's batch (8 at most), whatever
+        # the host's CPU count: with one worker a batch renders in the parent.
+        "autotune_precompile_jobs": 8,
         **settings,
     }
 
@@ -215,7 +222,7 @@ def _render_statuses_while_held(
     ``lock``; every future's status."""
     statuses: list[str] = []
     with _held_by_another_thread(lock):
-        _render_all(
+        render_all(
             bound,
             configs,
             timeout=30,
@@ -246,6 +253,7 @@ def _fail_in_child(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a render that fails in the worker only."""
     render_pool._write_result_file(
@@ -264,6 +272,7 @@ def _sleep_in_child(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker that does not finish."""
     time.sleep(600)
@@ -275,6 +284,7 @@ def _leave_a_deaf_sleeper(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker whose code generation started a
     process that ignores SIGTERM."""
@@ -346,6 +356,7 @@ def _leave_malformed_result(
     config: helion.Config,
     facts: object,
     result_path: str,
+    shape_state: object = None,
 ) -> None:
     """Fork target standing in for a worker whose result loads and is not
     what a render leaves: a source without its record and time."""
@@ -405,37 +416,6 @@ def _precompile_once(result_path: str) -> mp.process.BaseProcess:
     ).start()
     _join(process, 60)
     return process
-
-
-def _render_all(
-    bound: object,
-    configs: list[helion.Config],
-    timeout: float,
-    each: Callable[[int, RenderFuture], None],
-) -> list[str]:
-    """Render ``configs`` in a pool of three workers, calling ``each`` with
-    every config's index and future in turn (between the pool's ``take``
-    calls, as the provider's streaming loop does); the files left in the
-    pool's result directory."""
-    facts = CudaDeviceFacts.capture(bound.env.device)  # pyrefly: ignore[missing-attribute]
-    assert facts is not None
-    with tempfile.TemporaryDirectory() as tmp:
-        counter = iter(range(10**6))
-        pool = RenderAhead(
-            bound,  # pyrefly: ignore[bad-argument-type]
-            configs,
-            jobs=3,
-            timeout=timeout,
-            facts=facts,
-            result_path=lambda: os.path.join(tmp, f"render_{next(counter)}.pkl"),
-            log=AutotuningLogger(bound.settings),  # pyrefly: ignore[missing-attribute]
-        )
-        try:
-            for index in range(len(configs)):
-                each(index, pool.take(index))
-        finally:
-            pool.close()
-        return os.listdir(tmp)
 
 
 class _RecordedPools:
@@ -911,6 +891,43 @@ class TestRenderAheadBookkeeping(TestCase):
         self.assertEqual((status, warnings), ("ok", 0))
         self.assertLess(seconds, 15)
 
+    def test_shape_state_counts_deferred_runtime_asserts(self) -> None:
+        # Such an assert adds axioms that later renders prove with, and no
+        # guard: a worker whose render deferred one is not used.
+        shape_env = ShapeEnv()
+        kernel = SimpleNamespace(
+            env=SimpleNamespace(
+                shape_env=shape_env, keyed_size_equalities=set(), block_sizes=[]
+            ),
+            host_function=SimpleNamespace(global_imports={}),
+            _rolled_fallbacks={},
+        )
+        state = render_pool.shape_env_state(kernel)  # pyrefly: ignore[bad-argument-type]
+        guards = len(shape_env.guards)
+        size = shape_env.create_unbacked_symint()
+        shape_env.guard_or_defer_runtime_assert(
+            sympy.Eq(sympy.Mod(size.node.expr, 2), 0), "even"
+        )
+        self.assertEqual(len(shape_env.guards), guards)
+        self.assertNotEqual(render_pool.shape_env_state(kernel), state)  # pyrefly: ignore[bad-argument-type]
+
+    def test_shape_state_counts_configs_rendered_rolled(self) -> None:
+        # A render the backend refused records the rolled config it rendered
+        # instead, on the binding, and warns: in a worker both are lost, so
+        # its source is not used and the parent renders the config.
+        kernel = SimpleNamespace(
+            env=SimpleNamespace(
+                shape_env=ShapeEnv(), keyed_size_equalities=set(), block_sizes=[]
+            ),
+            host_function=SimpleNamespace(global_imports={}),
+            _rolled_fallbacks={},
+        )
+        state = render_pool.shape_env_state(kernel)  # pyrefly: ignore[bad-argument-type]
+        kernel._rolled_fallbacks[helion.Config(reduction_loops=[None])] = helion.Config(
+            reduction_loops=[64]
+        )
+        self.assertNotEqual(render_pool.shape_env_state(kernel), state)  # pyrefly: ignore[bad-argument-type]
+
     def test_malformed_result_is_a_failed_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(render_pool, "_render_in_child", _leave_malformed_result):
@@ -951,9 +968,18 @@ class TestRenderAheadBookkeeping(TestCase):
             bound, "_normalized_config_copy", side_effect=ZeroDivisionError
         ):
             self.assertFalse(needs_worker(bound, config))
-        # A config that leaves out a user-defined tunable gets a worker too.
+        # A config that leaves out a user-defined tunable gets a worker on a
+        # backend that renders the selected config again (CuTe).
         varying, _args = _make_bound_with_varying_default()
-        self.assertTrue(needs_worker(varying, helion.Config(block_sizes=[16])))  # pyrefly: ignore[bad-argument-type]
+        partial = helion.Config(block_sizes=[16])
+        with patch.object(_VaryingDefault, "default", return_value=7) as default:
+            worker = needs_worker(varying, partial)  # pyrefly: ignore[bad-argument-type]
+        if varying.env.backend.render_registers_specializations():  # pyrefly: ignore[missing-attribute]
+            self.assertTrue(worker)
+        else:
+            # Left to the parent's compile, which renders it (Triton).
+            default.assert_not_called()
+            self.assertFalse(worker)
         # A compiled config needs no worker either.
         bound.compile_config(config)
         self.assertFalse(needs_worker(bound, config))
@@ -979,7 +1005,7 @@ class TestRenderWorkers(TestCase):
             )
             self.assertGreater(future.elapsed, 0.0)
 
-        self.assertFalse(_render_all(bound, configs, timeout=120, each=check))
+        self.assertFalse(render_all(bound, configs, timeout=120, each=check))
 
     @skipIfNotCUDA()
     @skipIfTileIR("TileIR renders in the parent")
@@ -1151,11 +1177,15 @@ class TestRenderPool(TestCase):
         real_render = render_pool._render_in_child
 
         def stalling_render(
-            kernel: object, config: helion.Config, facts: object, result_path: str
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
         ) -> None:
             if config == slow:
                 time.sleep(3600)
-            real_render(kernel, config, facts, result_path)  # pyrefly: ignore[bad-argument-type]
+            real_render(kernel, config, facts, result_path, shape_state)  # pyrefly: ignore[bad-argument-type]
 
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
         log = Mock(wraps=provider.log)
@@ -1174,6 +1204,9 @@ class TestRenderPool(TestCase):
         self.assertEqual([r.status for r in results], ["ok", "ok", "ok"])
         self.assertEqual(provider._autotune_metrics.num_compile_failures, 0)
         (pool,) = pools.created
+        # CuTe renders the selected config again after the search: its pool
+        # takes every worker's source, so the parent's state stays put.
+        self.assertIsNone(pool.shape_state)
         self.assertEqual(pool.futures[0].status, "timeout")
         self.assertIn(slow, [call.args[0] for call in parent_renders.call_args_list])
         messages = [str(call.args[0]) for call in log.call_args_list]
@@ -1234,7 +1267,11 @@ class TestRenderPool(TestCase):
         configs = _configs(bound, 2)
 
         def unreadable_render(
-            kernel: object, config: helion.Config, facts: object, result_path: str
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
         ) -> None:
             # A result with a record of the backend that the searching
             # process cannot unpickle: its class is not importable there.
@@ -1494,6 +1531,15 @@ class TestRenderPool(TestCase):
         provider.settings.autotune_precompile_jobs = 5
         with patch.dict(os.environ, {"LOCAL_WORLD_SIZE": "8"}):
             self.assertEqual(provider._render_jobs(), 5)
+        # CuTe keeps a single worker: the sources it times must not depend
+        # on the number of workers (the parent's renders would move its
+        # state, which a worker's leave alone).
+        configs = _configs(bound, 3)
+        provider.settings.autotune_precompile_jobs = 1
+        pool = provider._render_ahead(configs)
+        assert pool is not None
+        self.assertEqual(pool.jobs, 1)
+        pool.close()
 
     def test_adaptive_timeout_and_cache_key_ignore_the_workers(self) -> None:
         bound, args = _make_bound(
@@ -1616,20 +1662,294 @@ class TestRenderPool(TestCase):
 @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
 @onlyBackends(["triton"])
 class TestRenderPoolTriton(TestCase):
-    def test_triton_keeps_its_precompile_pool_and_no_render_workers(self) -> None:
+    """Triton renders a batch in forked workers ahead of its precompile pool."""
+
+    def test_triton_keeps_its_precompile_pool_and_cache_policy(self) -> None:
         # The default baseline (the kernel itself) keeps the cache policy
         # defined; a Python baseline callable makes the search uncacheable.
         bound, args = _make_bound(autotune_baseline_fn=None)
         backend = bound.config_spec.backend  # pyrefly: ignore[missing-attribute]
-        self.assertFalse(backend.supports_parallel_render())
+        # onlyBackends(["triton"]) also runs under TileIR, whose code
+        # generation (like Gluon's) was not measured and renders in the parent.
+        workers = backend.name == "triton"
+        self.assertEqual(backend.supports_parallel_render(), workers)
+        # A backend derived from Triton's (helion.backend_api) may keep state
+        # in its code generation hooks: it has to opt in itself.
+        plugin = type("PluginBackend", (TritonBackend,), {})()
+        self.assertFalse(plugin.supports_parallel_render())
         self.assertEqual(autotune_precompile_mode(backend, "spawn"), "spawn")
         search = PatternSearch(bound, args, initial_population=2)
         self.assertEqual(bound.settings.autotune_precompile, "fork")  # pyrefly: ignore[missing-attribute]
         search._prepare()
         provider = search.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
-        self.assertFalse(provider._render_pool_enabled())
+        # Workers for kernels on NVIDIA GPUs only (not ROCm, XPU, CPU).
+        self.assertEqual(provider._render_pool_enabled(), workers and is_cuda())
         self.assertTrue(provider.compiles_ahead)
+        # The workers change no result: the cache key is the pool's, as before.
         policy = search.cache_policy()
         assert policy is not None
         self.assertEqual(policy["settings"]["autotune_precompile"], "fork")  # pyrefly: ignore[index-error]
+
+    def test_spawn_mode_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound(autotune_precompile="spawn")
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        self.assertEqual(bound.settings.autotune_precompile, "spawn")  # pyrefly: ignore[missing-attribute]
+        self.assertFalse(provider._render_pool_enabled())
+        self.assertTrue(provider.compiles_ahead)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_single_worker_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound(autotune_precompile_jobs=1)
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        # One worker renders nothing concurrently, and with the state check
+        # its sources would be the parent's renders in turn anyway.
+        self.assertTrue(provider._render_pool_enabled())
+        self.assertIsNone(provider._render_ahead(_configs(bound, 3)))
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_no_workers_for_a_device_a_child_cannot_answer_for(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=2)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        self.assertTrue(provider._render_pool_enabled())
+        for device in ("xpu", "cpu"):
+            with patch.object(bound.env, "device", torch.device(device)):  # pyrefly: ignore[missing-attribute]
+                self.assertFalse(provider._render_pool_enabled())
+        with patch.object(benchmark_provider_module, "is_hip", return_value=True):
+            self.assertFalse(provider._render_pool_enabled())
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_pool_batch_renders_in_workers_and_runs_the_kernels_it_timed(
+        self,
+    ) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 6)
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        primes = Mock(wraps=bound.prime_rendered_code)  # pyrefly: ignore[missing-attribute]
+        publishes = Mock(wraps=bound._publish_guarded_input_facts)  # pyrefly: ignore[missing-attribute]
+        with (
+            _record_pools() as pools,
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(bound, "prime_rendered_code", primes),
+            patch.object(bound, "_publish_guarded_input_facts", publishes),
+        ):
+            with patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ):
+                results = provider.benchmark(configs)
+            self.assertEqual([r.status for r in results], ["ok"] * 6)
+            # One pool for the batch; every render happened in a worker.
+            self.assertEqual(len(pools.created), 1)
+            # Triton keeps the kernels it loads from the workers' sources, so
+            # the pool takes only the source the parent would render now.
+            self.assertIs(pools.created[0].shape_state, render_pool.shape_env_state)
+            self.assertEqual(
+                [future.status for future in pools.created[0].futures], ["ok"] * 6
+            )
+            parent_renders.assert_not_called()
+            normalized = [_normalized(bound, config) for config in configs]
+            # A worker is handed its config as the batch has it, and its
+            # source is cached under that very config.
+            futures = pools.created[0].futures
+            for future, config in zip(futures, configs, strict=True):
+                self.assertIs(future.config, config)
+            self.assertEqual(primes.call_count, 6)
+            # The kernel holds each source now; the batch's futures do not.
+            self.assertEqual([future.code for future in futures], [None] * 6)
+            for call, future in zip(primes.call_args_list, futures, strict=True):
+                self.assertIs(call.args[0], future.config)
+            # A worker's source is taken only when its render left the
+            # checked state (shape_env_state) as it was; the load publishes
+            # the guard facts, and nothing is left to render again.
+            self.assertEqual(publishes.call_count, 6)
+            timed = {}
+            for config in normalized:
+                timed[config] = bound._compile_cache[config]  # pyrefly: ignore[missing-attribute]
+                self.assertNotIn(config, bound._render_only_configs)  # pyrefly: ignore[missing-attribute]
+            # Outside the search the config that runs is the kernel that was
+            # timed, as it is for a config rendered in this process.
+            self.assertIs(bound.compile_config(configs[0]), timed[normalized[0]])  # pyrefly: ignore[missing-attribute]
+            parent_renders.assert_not_called()
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_config_leaving_out_a_user_tunable_renders_in_the_parent(self) -> None:
+        bound, args = _make_bound_with_varying_default()
+        search = PatternSearch(bound, args, initial_population=4, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        complete = _configs(bound, 4)
+        configs = (
+            [
+                helion.Config(
+                    **{k: v for k, v in config.config.items() if k != "scale"}  # pyrefly: ignore[bad-argument-type]
+                )
+                for config in complete[:2]
+            ]
+            + complete[2:]
+        )
+        # Normalized twice, a config without the tunable is two configs: its
+        # default differs from call to call.
+        self.assertNotEqual(
+            _normalized(bound, configs[0]), _normalized(bound, configs[0])
+        )
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        resolved: list[object] = []
+        default = _VaryingDefault.default
+
+        def counted_default(fragment: _VaryingDefault) -> object:
+            resolved.append(default(fragment))
+            return resolved[-1]
+
+        with (
+            _record_pools() as pools,
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(_VaryingDefault, "default", counted_default),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 4)
+        # No worker for the two configs that leave the tunable out: planning
+        # one would resolve its default ahead of the compile, and for the
+        # configs a budget cut skips. The parent renders them, resolving the
+        # default once each in the compile, as a batch without workers.
+        self.assertEqual(
+            [future.status for future in pools.created[0].futures],
+            ["cached", "cached", "ok", "ok"],
+        )
+        self.assertIs(pools.created[0].futures[0].config, configs[0])
+        self.assertEqual(parent_renders.call_count, 2)
+        self.assertEqual(len(resolved), 2)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_budget_cut_stops_the_workers_before_the_precompiles(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=8, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 8)
+        # The budget runs out once two configs of the batch are compiled.
+        compiled_before = len(bound._compile_cache)  # pyrefly: ignore[missing-attribute]
+        provider.set_budget_exceeded_fn(
+            lambda: len(bound._compile_cache) >= compiled_before + 2  # pyrefly: ignore[missing-attribute]
+        )
+        pools = _record_pools()
+        create_future = provider._create_precompile_future
+        stopped_at_precompile: list[bool] = []
+
+        def record(config: helion.Config, fn: object) -> PrecompileFuture:
+            (pool,) = pools.created
+            stopped_at_precompile.append(
+                pool.closed and not any(f.running() for f in pool.futures)
+            )
+            return create_future(config, fn)  # pyrefly: ignore[bad-argument-type]
+
+        with (
+            pools,
+            patch.object(provider, "_create_precompile_future", side_effect=record),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        # Two configs compiled before the cut; past it, the first one that
+        # times ends the batch.
+        self.assertEqual([r.status for r in results], ["ok"] + ["skipped"] * 7)
+        # The renders the cut left over were stopped before the first
+        # precompile started, not when the batch was done.
+        self.assertEqual(stopped_at_precompile, [True, True])
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_stale_render_ends_a_run_of_worker_failures(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        # Told apart in the worker, which gets its config as written.
+        configs = [helion.Config(block_sizes=[size]) for size in (8, 16, 32, 64, 128)]
+        failing = [repr(config) for config in configs[::2]]
+        render = render_pool._render_in_child
+
+        def fail_or_go_stale(
+            kernel: object,
+            config: helion.Config,
+            facts: object,
+            result_path: str,
+            shape_state: object = None,
+        ) -> None:
+            """Fork target: every other config fails in the worker; the ones
+            between render there to a state the parent does not have."""
+            if repr(config) in failing:
+                _fail_in_child(kernel, config, facts, result_path)
+            else:
+                render(kernel, config, facts, result_path, lambda kernel: "changed")  # pyrefly: ignore[bad-argument-type]
+
+        pools = _record_pools()
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        with (
+            patch.object(render_pool, "_render_in_child", fail_or_go_stale),
+            patch.object(bound, "to_triton_code", parent_renders),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 5)
+        (pool,) = pools.created
+        # Three workers failed, but never three in a row: a stale worker did
+        # render, so the workers stay on.
+        self.assertEqual(
+            [f.status for f in pool.futures],
+            ["error", "stale", "error", "stale", "error"],
+        )
+        self.assertTrue(provider._render_pool_enabled())
+        # The parent rendered all five itself: no stale source is loaded.
+        self.assertEqual(parent_renders.call_count, 5)
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_worker_failure_falls_back_to_the_parent(self) -> None:
+        bound, args = _make_bound()
+        search = PatternSearch(bound, args, initial_population=3, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 3)
+        # Every worker fails where the parent renders fine: the parent renders
+        # each config itself, and gives the workers up after the streak.
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        with (
+            patch.object(render_pool, "_render_in_child", _fail_in_child),
+            patch.object(bound, "to_triton_code", parent_renders),
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        self.assertEqual([r.status for r in results], ["ok"] * 3)
+        self.assertEqual(parent_renders.call_count, 3)
+        self.assertTrue(provider._render_pool_unavailable)

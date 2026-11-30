@@ -413,7 +413,8 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_compile_timeout
 
-   Timeout in seconds for one precompile subprocess during autotuning, and the benchmark worker's deadline for a
+   Timeout in seconds for one precompile subprocess during autotuning (and how long after a render worker's start the
+   autotuner waits for it before generating that config's code itself), and the benchmark worker's deadline for a
    candidate's compile and first call (never below ``autotune_benchmark_timeout``; a candidate past it is recorded as
    failed to compile and the search goes on). The worker's deadline is armed once the worker is ready, so a fresh
    worker's start is not the candidate's, and ``autotune_adaptive_timeout`` lowers it along with the setting. With a
@@ -437,7 +438,9 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    not include the error check run, ``"spawn"`` runs kernel warm-up in a
    fresh process including running to check for errors, or None to
    disables precompile checks altogether. Controlled by
-   ``HELION_AUTOTUNE_PRECOMPILE``.
+   ``HELION_AUTOTUNE_PRECOMPILE``. In ``"fork"`` mode the CuTe and Triton
+   backends also generate candidate code in forked render workers (Triton
+   for kernels on NVIDIA GPUs), ahead of the compiles.
 
 .. autoattribute:: Settings.autotune_random_seed
 
@@ -446,6 +449,10 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 .. autoattribute:: Settings.autotune_precompile_jobs
 
    Cap the number of concurrent Triton precompile subprocesses. ``None`` (default) uses the machine CPU count.
+   Also the number of render workers (CuTe, Triton) alive at once; unset, they default to the CPUs the process
+   may run on, divided by the autotuning processes on the node, capped at 32. With ``1`` Triton has no render
+   workers and generates candidate code serially. A render worker that does not exit within a bounded wait after
+   it was killed is given up with a warning and no longer counts.
    Controlled by ``HELION_AUTOTUNE_PRECOMPILE_JOBS``.
    When using ``"spawn"`` precompile mode, Helion may automatically lower this cap if free GPU memory is limited.
 
@@ -688,7 +695,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_AUTOTUNE_LOG_SEARCH_SPACE_VERBOSE`` | ``autotune_log_search_space_verbose`` | Also log each search-space restriction live at ``INFO`` as it is applied (default ``0``). Implies ``HELION_AUTOTUNE_LOG_SEARCH_SPACE``. |
 | ``HELION_AUTOTUNE_LOG_SEARCH_SPACE_PATH`` | ``autotune_log_search_space_path`` | Optional path to save search space analysis JSON files. |
 | ``HELION_AUTOTUNE_PRECOMPILE`` | ``autotune_precompile`` | Select the autotuner precompile mode (``"fork"`` (default), ``"spawn"``, or disable when empty). |
-| ``HELION_AUTOTUNE_PRECOMPILE_JOBS`` | ``autotune_precompile_jobs`` | Cap the number of concurrent Triton precompile subprocesses. |
+| ``HELION_AUTOTUNE_PRECOMPILE_JOBS`` | ``autotune_precompile_jobs`` | Cap the number of concurrent Triton precompile subprocesses and of render workers (CuTe, Triton); with ``1`` Triton generates candidate code serially. |
 | ``HELION_CUTE_RNG_STREAM`` | ``cute_rng_stream`` | CuTe RNG policy: ``auto``, ``word0`` or ``philox4``. |
 | ``HELION_CUTE_GRAPH_CSE`` | ``cute_graph_cse`` | Set to ``0`` to keep duplicate reductions (and the pure chains between them) of the traced device IR as traced on CuTe, for bisecting structural-matcher regressions. Default ``1``; results are bitwise identical either way. |
 | ``HELION_CUTE_EXACT_DIVISION`` | ``cute_exact_division`` | Set to ``1`` for IEEE round-to-nearest fp32 division on CuTe (eager's quotient bit for bit; a division by a loop-invariant scalar goes through the hoisted Markstein sequence). Default ``0``: ``div.full.f32``, within 2 ulp, bit for bit the Triton backend's division. |
