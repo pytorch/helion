@@ -167,14 +167,15 @@ through).  Emitters that return a body return it through `EmittedBody`.
 
 The `pre_codegen` cascade stops at the first planner that claims the kernel:
 radix selection -> top-k -> register region -> direct affine scan (when
-`cute_affine_scan_schedule` asks for it) -> register sub-blocks -> block scaled
+`cute_affine_scan_schedule` asks for it) -> register sub-blocks -> SM120 NVFP4-KV
+attention -> block scaled
 -> chunk prepare -> chunk recurrence -> gdn recurrence -> mma_dag -> single-token
 rank-1 -> split rank-1 -> fixed-token rank-1; a kernel nobody claims gets
 `annotate_view_subtiles`, `annotate_literal_dims` and `execution_plans.plan_execution`
 (the thread-axis plans).  `ROOT_EMITTERS` is tried in this order:
 `required_computed_fragment` (a full uint8 chain with no scalar fallback),
 `register_subblocks`, `radix_selection`, the gated `computed_fragment` (when the
-root asks for fragments), `block_scaled`, `topk`, `register_region`,
+root asks for fragments), `nvfp4_attention_sm120`, `block_scaled`, `topk`, `register_region`,
 `chunk_prepare`, `chunk_recurrence`, `gdn_recurrence`, `mma_dag`,
 `single_token_rank1`, `split_single_token_rank1`, `fixed_token_rank1`,
 `warp_mma_gemm`, `attention_flash`, `computed_fragment`.  The order is pinned by
@@ -193,6 +194,7 @@ root asks for fragments), `block_scaled`, `topk`, `register_region`,
 | selection | `selection/topk.py`, `row_topk.py`, `radix_selection.py`, `ordered_selection.py` | `selection/topk_codegen.py`, `row_topk_codegen.py`, `radix_selection_codegen.py`, `selection_lowering.py` (the `RegisterProgramEmitter` bridge) | -- |
 | computed fragments, register sub-blocks / region / program, block scaled | `computed_fragment.prefer_computed_fragment_root`, `cute_register_subblocks.py`, `register_region.py`, `block_scaled_mma.py` | `computed_fragment.codegen_computed_fragment_root` + `fragment_*.py`; `register_program.py`; `block_scaled_*.py`, `mxfp8_*.py` | `host_wrappers/block_scaled.py` |
 | SM120 block scaled (warp `mma.sync ... block_scale`; the `block_scaled` root, kind `block_scaled_warp_mma_sm120`) | `sm120_block_scaled_plan.py` (what every format shares) and the formats' planners: `mxfp8_sm120.py`, `nvfp4_sm120.py`, `w4a8_sm120.py` | `sm120_block_scaled_entry.py` (the host entry per format: scale preparation, then the GEMM), `sm120_block_scaled_runtime.py` (the warp-MMA GEMM and its epilogue modes) | `host_wrappers/block_scaled_sm120.py` |
+| SM120 NVFP4-KV prefill attention (root `nvfp4_attention_sm120`) | `nvfp4_attention_sm120.py` (a structural FX matcher of the source, with `fx_matcher`'s helpers) | `sm120_nvfp4_attention_runtime.py` | `host_wrappers/nvfp4_attention_sm120.py` |
 | host-sum tails | `host_sums.py` | `host_single_sum.py`, `host_paired_sum.py`, `host_full_sum.py`, `host_remainder_fills.py` | `runtime/cute/single_sum.py`, `paired_sum.py`, `full_sum.py` |
 
 A kernel with one CTA-local fragment root can check a scalar Boolean it computed,

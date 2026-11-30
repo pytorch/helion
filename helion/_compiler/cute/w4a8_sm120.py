@@ -52,7 +52,6 @@ from ..indexing_strategy import subscript_tile_info
 from ..mxfp8 import tile_load as _tile_load
 from ..mxfp8 import unmask_zero_operand
 from .analysis.match_common import MatchFailure
-from .analysis.match_common import match_args
 from .block_scaled_config import SM120_W4A8_CHOICES
 from .block_scaled_config import W4A8_GROUP_RATIO
 from .block_scaled_config import canonicalize_sm120_w4a8_config
@@ -70,6 +69,11 @@ from .block_scaled_match import strip_round
 from .block_scaled_mma import _metadata_resolver
 from .block_scaled_mma import _nonoverlapping_output
 from .fx_matcher import call_node
+from .fx_matcher import node_calling
+from .fx_matcher import operand
+from .fx_matcher import require_same
+from .fx_matcher import same_constant
+from .fx_matcher import through
 from .sm120_block_scaled_plan import Sm120BlockScaledPlan
 from .sm120_block_scaled_plan import Sm120Operand
 from .sm120_block_scaled_plan import bindable_tensors
@@ -94,56 +98,6 @@ _convert = torch.ops.prims.convert_element_type.default
 _E2M1X2_TO_F16X2 = "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }"
 
 
-def _through(value: object) -> object:
-    """``value`` past the no-op nodes a traced decode carries: aliases, and masking (``_mask_to``, whatever its fill).
-
-    Masking is transparent: it only sets the values of lanes past a tile's extent, and no such lane reaches a valid
-    one here.  The decode reduces over no tile axis (its one ``amax`` runs over the two scales of a group within a
-    weight row) and its loads are full-K, so the padded lanes are whole weight rows past N, which feed only output
-    columns past N; the plan, which replaces the root, decodes exactly the N weight rows and K columns.
-    """
-    while (
-        isinstance(value, torch.fx.Node)
-        and value.op == "call_function"
-        and value.target in (_tracing_ops._mask_to, _aten.alias.default)
-    ):
-        value = value.args[0]
-    return value
-
-
-def _node(value: object, target: object, nargs: int, what: str) -> torch.fx.Node:
-    """The node computing ``value``, past no-op nodes, when it calls ``target`` with ``nargs`` positional arguments
-    and no keywords (``match_common.match_args``); else ``MatchFailure`` naming ``what``, the value that differs."""
-    node = _through(value)
-    try:
-        match_args(node, target, nargs)
-    except MatchFailure:
-        raise MatchFailure(what) from None
-    return cast("torch.fx.Node", node)
-
-
-def _unary(value: object, target: object, what: str, *constants: object) -> object:
-    """``x`` of ``value = target(x, *constants)``, each constant of the same type and value as in the source (a
-    bind-time number: a symbolic one, from a module global or a scalar argument, never matches)."""
-    node = _node(value, target, 1 + len(constants), what)
-    if not all(starmap(_same_constant, zip(node.args[1:], constants, strict=True))):
-        raise MatchFailure(what)
-    return _through(node.args[0])
-
-
-def _same_constant(arg: object, constant: object) -> bool:
-    """``arg`` is ``constant``: a list (FX keeps an ``immutable_list``) of the same items, or a number / dtype of the
-    same type and value (so a ``bool`` is not an ``int`` and a symbolic number matches nothing)."""
-    if isinstance(constant, list):
-        return isinstance(arg, list) and list(arg) == constant
-    return type(arg) is type(constant) and arg == constant
-
-
-def _same(value: object, expected: object, what: str) -> None:
-    if _through(value) is not _through(expected):
-        raise MatchFailure(what)
-
-
 class _Rows:
     """The ``rows`` argument of ``decode_nvfp4_weight``: the one ``_get_symnode`` every reshape of the decode starts
     with (``_decode`` checks that it is the column tile's block size)."""
@@ -153,7 +107,7 @@ class _Rows:
 
     def reshape(self, value: object, tail: tuple[int, ...], what: str) -> object:
         """``x`` of ``x.reshape(rows, *tail)`` (traced as ``view``)."""
-        node = _node(value, _aten.view.default, 2, what)
+        node = node_calling(value, _aten.view.default, 2, what)
         shape = node.args[1]
         if not isinstance(shape, list) or shape[1:] != list(tail):
             raise MatchFailure(what)
@@ -166,22 +120,22 @@ class _Rows:
         ):
             raise MatchFailure(what)
         self.node = rows
-        return _through(node.args[0])
+        return through(node.args[0])
 
 
 def _ceil_log2(value: object) -> object:
     """``r`` of ``value = ceil_log2(r)`` (``helion.experimental._w4a8_decode``), as that function spells it:
     ``clamp(where(exponent == 0, -127, exponent - 127 + (mantissa != 0)), -127, 127)`` of ``r``'s FP32 bits."""
     what = "the shared exponent"
-    clamped = _unary(
-        _unary(value, _aten.clamp_max.default, what, 127),
+    clamped = operand(
+        operand(value, _aten.clamp_max.default, what, 127),
         _aten.clamp_min.default,
         what,
         -127,
     )
-    condition, fill, rounded = _node(clamped, _aten.where.self, 3, what).args
-    exponent = _unary(condition, _aten.eq.Scalar, what, 0)
-    fill = _through(fill)
+    condition, fill, rounded = node_calling(clamped, _aten.where.self, 3, what).args
+    exponent = operand(condition, _aten.eq.Scalar, what, 0)
+    fill = through(fill)
     if not (
         isinstance(fill, torch.fx.Node)
         and fill.target is _aten.scalar_tensor.default
@@ -189,33 +143,35 @@ def _ceil_log2(value: object) -> object:
         and fill.kwargs.get("dtype") is torch.int32
     ):
         raise MatchFailure(what)
-    for unbiased, round_up in both_orders(_node(rounded, _aten.add.Tensor, 2, what)):
+    for unbiased, round_up in both_orders(
+        node_calling(rounded, _aten.add.Tensor, 2, what)
+    ):
         try:
-            _same(_unary(unbiased, _aten.sub.Tensor, what, 127), exponent, what)
-            nonzero = _unary(
-                _unary(round_up, _convert, what, torch.int32), _aten.ne.Scalar, what, 0
+            require_same(operand(unbiased, _aten.sub.Tensor, what, 127), exponent, what)
+            nonzero = operand(
+                operand(round_up, _convert, what, torch.int32), _aten.ne.Scalar, what, 0
             )
         except MatchFailure:
             continue
-        bits = _unary(nonzero, _aten.bitwise_and.Scalar, what, 8388607)
-        shifted = _unary(exponent, _aten.bitwise_and.Scalar, what, 255)
-        _same(_unary(shifted, _aten.__rshift__.Scalar, what, 23), bits, what)
-        return _unary(bits, _aten.view.dtype, what, torch.int32)
+        bits = operand(nonzero, _aten.bitwise_and.Scalar, what, 8388607)
+        shifted = operand(exponent, _aten.bitwise_and.Scalar, what, 255)
+        require_same(operand(shifted, _aten.__rshift__.Scalar, what, 23), bits, what)
+        return operand(bits, _aten.view.dtype, what, torch.int32)
     raise MatchFailure(what)
 
 
 def _pow2(value: object) -> object:
     """``e`` of ``value = pow2(e)``: ``((clamp(e, -126, 127) + 127) << 23).view(torch.float32)``."""
     what = "the group scale's power of two"
-    biased = _unary(
-        _unary(value, _aten.view.dtype, what, torch.float32),
+    biased = operand(
+        operand(value, _aten.view.dtype, what, torch.float32),
         _aten.__lshift__.Scalar,
         what,
         23,
     )
-    clamped = _unary(biased, _aten.add.Tensor, what, 127)
-    return _unary(
-        _unary(clamped, _aten.clamp_max.default, what, 127),
+    clamped = operand(biased, _aten.add.Tensor, what, 127)
+    return operand(
+        operand(clamped, _aten.clamp_max.default, what, 127),
         _aten.clamp_min.default,
         what,
         -126,
@@ -224,10 +180,10 @@ def _pow2(value: object) -> object:
 
 def _scaled_half(value: object, rows: _Rows, what: str) -> tuple[object, object]:
     """``(half, mult)`` of ``value = (half.reshape(rows, -1, 2, 8) * mult).reshape(rows, -1)``."""
-    product = _node(rows.reshape(value, (-1,), what), _aten.mul.Tensor, 2, what)
+    product = node_calling(rows.reshape(value, (-1,), what), _aten.mul.Tensor, 2, what)
     for half, mult in both_orders(product):
         try:
-            return rows.reshape(half, (-1, 2, 8), what), _through(mult)
+            return rows.reshape(half, (-1, 2, 8), what), through(mult)
         except MatchFailure:
             continue
     raise MatchFailure(what)
@@ -236,13 +192,13 @@ def _scaled_half(value: object, rows: _Rows, what: str) -> tuple[object, object]
 def _f16_half(value: object, target: object, constant: int, what: str) -> object:
     """``f16x2`` of ``value = target(f16x2, constant).to(torch.int16).view(torch.float16)``: one fp16 of each pair the
     E2M1 conversion packs in an int32 (``& 0xFFFF`` the low one, ``>> 16`` the high one)."""
-    bits = _unary(
-        _unary(value, _aten.view.dtype, what, torch.float16),
+    bits = operand(
+        operand(value, _aten.view.dtype, what, torch.float16),
         _convert,
         what,
         torch.int16,
     )
-    return _unary(bits, target, what, constant)
+    return operand(bits, target, what, constant)
 
 
 def _decode_operands(
@@ -250,63 +206,64 @@ def _decode_operands(
 ) -> tuple[object, object]:
     """``(qdata, scale)`` when ``weight`` and ``weight_scale`` are ``decode_nvfp4_weight(qdata, scale, rows)``'s two
     results, computed op for op as it spells them, with its constants; else raises ``MatchFailure``.  It allows only
-    what changes no value: aliases and masking (``_through``) and the operand order of a product or a sum.
+    what changes no value: aliases and masking (``fx_matcher.through``) and the operand order of a product or a sum.
+    Masking is transparent here: the decode reduces over no tile axis (its one ``amax`` runs over the two scales of a
+    group within a weight row) and its loads are full-K, so the padded lanes are whole weight rows past N, which feed
+    only output columns past N; the plan, which replaces the root, decodes exactly the N weight rows and K columns.
 
     The plan replaces the decode by the preparation's CuTe decode, which must agree with it bit for bit, so every
     rounding and constant is checked; a change of ``decode_nvfp4_weight``'s arithmetic needs the CuTe decode forms
     changed with it, and ``block_scaled_config.W4A8_GROUP_RATIO`` / ``_E2M1X2_TO_F16X2``.
     """
     # (e + 127).to(torch.uint8): the UE8M0 group scales, from e = ceil_log2(amax(s16, dim=-1) * ratio)
-    e = _unary(
-        _unary(weight_scale, _convert, "the group scales", torch.uint8),
+    e = operand(
+        operand(weight_scale, _convert, "the group scales", torch.uint8),
         _aten.add.Tensor,
         "the group scales",
         127,
     )
-    group_max = _unary(
+    group_max = operand(
         _ceil_log2(e), _aten.mul.Tensor, "the group scale ratio", W4A8_GROUP_RATIO
     )
-    s16 = _unary(group_max, _aten.amax.default, "the group maximum", [-1])
+    s16 = operand(group_max, _aten.amax.default, "the group maximum", [-1])
     # s16 = scale.view(torch.float8_e4m3fn).to(torch.float32).reshape(rows, -1, 2)
     what = "the per-16 scales"
-    scale = _unary(
-        _unary(rows.reshape(s16, (-1, 2), what), _convert, what, torch.float32),
+    scale = operand(
+        operand(rows.reshape(s16, (-1, 2), what), _convert, what, torch.float32),
         _aten.view.dtype,
         what,
         torch.float8_e4m3fn,
     )
     # weight = hl.join(low, high).reshape(rows, -1).to(torch.float8_e4m3fn)
     what = "the decoded weight"
-    halves = _node(
-        rows.reshape(_unary(weight, _convert, what, torch.float8_e4m3fn), (-1,), what),
+    halves = node_calling(
+        rows.reshape(operand(weight, _convert, what, torch.float8_e4m3fn), (-1,), what),
         join,
         2,
         what,
     )
     low, mult = _scaled_half(halves.args[0], rows, "the low halves")
     high, high_mult = _scaled_half(halves.args[1], rows, "the high halves")
-    _same(high_mult, mult, "the high halves' multipliers")
+    require_same(high_mult, mult, "the high halves' multipliers")
     # low = (f16x2 & 0xFFFF).to(torch.int16).view(torch.float16); high = (f16x2 >> 16)...
     f16x2 = _f16_half(low, _aten.bitwise_and.Scalar, 0xFFFF, "the low halves")
-    _same(
+    require_same(
         _f16_half(high, _aten.__rshift__.Scalar, 16, "the high halves"),
         f16x2,
         "the high halves",
     )
     # f16x2 = hl.inline_asm_elementwise(cvt.rn.f16x2.e2m1x2, "=r,r", [packed], torch.int32, True, 1)
     what = "the E2M1 conversion"
-    asm, constraints, inputs, *options = _node(
+    asm, constraints, inputs, *options = node_calling(
         f16x2, inline_asm_elementwise, 6, what
     ).args
     expected = (_E2M1X2_TO_F16X2, "=r,r", torch.int32, True, 1)
     if not all(
-        starmap(
-            _same_constant, zip((asm, constraints, *options), expected, strict=True)
-        )
+        starmap(same_constant, zip((asm, constraints, *options), expected, strict=True))
     ) or not (isinstance(inputs, list) and len(inputs) == 1):
         raise MatchFailure(what)
     # packed = qdata.to(torch.int32).reshape(rows, -1, 16)
-    qdata = _unary(
+    qdata = operand(
         rows.reshape(inputs[0], (-1, 16), "the packed codes"),
         _convert,
         "the packed codes",
@@ -314,9 +271,9 @@ def _decode_operands(
     )
     # mult = (s16 * pow2(-e).unsqueeze(-1)).to(torch.float16).unsqueeze(-1)
     what = "the multipliers"
-    product = _node(
-        _unary(
-            _unary(mult, _aten.unsqueeze.default, what, -1),
+    product = node_calling(
+        operand(
+            operand(mult, _aten.unsqueeze.default, what, -1),
             _convert,
             what,
             torch.float16,
@@ -326,11 +283,11 @@ def _decode_operands(
         what,
     )
     for scales, power in both_orders(product):
-        if _through(scales) is not _through(s16):
+        if through(scales) is not through(s16):
             continue
-        _same(
-            _unary(
-                _pow2(_unary(power, _aten.unsqueeze.default, what, -1)),
+        require_same(
+            operand(
+                _pow2(operand(power, _aten.unsqueeze.default, what, -1)),
                 _aten.neg.default,
                 what,
             ),

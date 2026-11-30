@@ -31,6 +31,7 @@ ROOT_ORDER = (
     "register_subblocks",
     "radix_selection",
     "requested_computed_fragment",
+    "nvfp4_attention_sm120",
     "block_scaled",
     "topk",
     "register_region",
@@ -78,7 +79,7 @@ class TestRootEmitterRegistry(unittest.TestCase):
             for value in vars(emitters).values()
             if isinstance(value, PlannedRootEmitter)
         ]
-        self.assertEqual(len(planned), 13)
+        self.assertEqual(len(planned), 14)
         for emitter in planned:
             self.assertIsNone(getattr(state.root_plans, emitter.slot), emitter.name)
             self.assertTrue(callable(emitters._entry(emitter.module, emitter.entry)))

@@ -200,6 +200,7 @@ from .cute_materialized_operand import CuteMaterializedOperandHeuristic
 from .cute_materialized_pdl import register_materialized_pdl_coverage
 from .cute_mma_dag import CuteMmaDagHeuristic
 from .cute_mxfp8_epilogue_coverage import register_mxfp8_epilogue_coverage
+from .cute_nvfp4_attention import CuteNvfp4AttentionHeuristic
 from .cute_packed_operand import register_packed_operand_coverage
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
@@ -272,6 +273,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteSimtMmaHeuristic,
     CuteGroupedRnaHeuristic,
     CuteBlockScaledMmaHeuristic,
+    CuteNvfp4AttentionHeuristic,
     CuteMaterializedMmaHeuristic,
     CuteMaterializedOperandHeuristic,
     CuteTcgen05ClusterM2FfiHeuristic,

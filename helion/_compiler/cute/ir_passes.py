@@ -77,10 +77,11 @@ def canonicalize_traced_graphs_pass(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
     """Graph rewrites that must precede ``prepare_graph_lowerings``:
-    reduction canonicalization, the one-hot sum fold, scaled-contraction,
-    MXFP8 and (when no MXFP8 contraction matched) SM120 NVFP4 exposure, the
-    no-op store / accumulation / u32-multiply peepholes, the flat gather
-    lane's place in its index's add chain,
+    reduction canonicalization, the one-hot sum fold, scaled-contraction
+    exposure, the no-op store / accumulation / u32-multiply peepholes, the
+    flat gather lane's place in its index's add chain, the whole-root plan
+    exposures (the first that matches stops the rest, in this order: SM120
+    NVFP4-KV attention, MXFP8, SM120 NVFP4, SM120 W4A8),
     affine-reduction factoring under ``fast_math`` and the half-precision
     atomic output promotion (a host-AST rewrite as well as a graph one).
     The nested graphs' arguments follow the values the rewrites replace
@@ -94,6 +95,7 @@ def canonicalize_traced_graphs_pass(
     from .fuse_native_s2f6 import fuse_native_s2f6
     from .fuse_u32_multiply import fuse_u32_multiply
     from .mxfp8_mma import expose_mxfp8
+    from .nvfp4_attention_sm120 import expose_nvfp4_attention_sm120
     from .nvfp4_sm120 import expose_nvfp4_sm120
     from .scaled_contraction import expose_scaled_contractions
     from .w4a8_sm120 import expose_w4a8_sm120
@@ -113,7 +115,11 @@ def canonicalize_traced_graphs_pass(
             graph_info.graph,
             CompileEnvironment.current().config_spec.target_device_capability,
         )
-    if not expose_mxfp8(device_ir) and not expose_nvfp4_sm120(device_ir):
+    if (
+        not expose_nvfp4_attention_sm120(device_ir)
+        and not expose_mxfp8(device_ir)
+        and not expose_nvfp4_sm120(device_ir)
+    ):
         expose_w4a8_sm120(device_ir)
     # ``refresh_active_blocks_pass`` needs the count after the core's
     # ``prepare_graph_lowerings``; it crosses that step on the env.

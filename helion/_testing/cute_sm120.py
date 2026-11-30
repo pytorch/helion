@@ -1,5 +1,5 @@
 """Helpers shared by the SM120 native plan tests (``test_cute_mxfp8_sm120``, ``test_cute_nvfp4_sm120``,
-``test_cute_w4a8_sm120``)."""
+``test_cute_w4a8_sm120``, ``test_cute_nvfp4_attention_sm120``)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ if TYPE_CHECKING:
 __all__ = [
     "SM120_NUM_SM",
     "not_sm100",
+    "not_sm100_or_sm120",
     "not_sm120",
+    "sm100_as_sm120",
     "sm120_render_target",
 ]
 
@@ -60,6 +62,25 @@ def sm120_render_target(*, forbid_native: bool = True) -> Iterator[None]:
 def not_sm120() -> bool:
     """The skip condition of the SM120 GPU tests (``skipIfFn``)."""
     return not is_cuda() or torch.cuda.get_device_capability()[0] != 12
+
+
+def not_sm100_or_sm120() -> bool:
+    """The skip condition of the GPU tests of an SM120 plan whose runtime also runs on SM100 (``sm100_as_sm120``)."""
+    return not is_cuda() or torch.cuda.get_device_capability()[0] not in (10, 12)
+
+
+@contextmanager
+def sm100_as_sm120() -> Iterator[None]:
+    """On an SM100 GPU, kernels bind as for SM120 (capability 12.0, the SM120 plans' gate) and launch as for the
+    device: the launch compiles for the GPU it runs on (``CUTE_DSL_ARCH`` from ``torch.cuda.get_device_capability``).
+    For an SM120 plan whose runtime has no SM120-only instruction (the NVFP4-KV attention's f16 ``mma.sync`` and
+    ``cvt.rn.f16x2.e2m1x2`` assemble for sm_100a); the block-scaled ``mma.sync`` of the GEMM plans does not.  A no-op
+    on other GPUs."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        yield
+        return
+    with patch("helion._compat._target_device_capability", return_value=(12, 0)):
+        yield
 
 
 def not_sm100() -> bool:

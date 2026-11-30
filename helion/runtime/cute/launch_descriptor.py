@@ -214,6 +214,17 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # go through a preparation into the workspace; a plan whose preparation
     # reads 32-bit scale words lists them in its ``aligned_inputs``).
     "block_scaled_warp_mma_sm120": (("lhs_idx", "rhs_idx"), ("out_idx",)),
+    # 16-byte q / K-code loads and output stores, 8-byte V-code loads, u16 K-scale pairs (the V scales are
+    # single bytes; the fp32 row scales and the int32 positions are element-aligned)
+    "nvfp4_attention_sm120": (
+        (
+            "attn_q_idx",
+            "attn_kq_idx",
+            "attn_ks_idx",
+            "attn_vq_idx",
+        ),
+        ("attn_out_idx",),
+    ),
 }
 STAGED_OPERAND_ALIGNMENT = 16
 

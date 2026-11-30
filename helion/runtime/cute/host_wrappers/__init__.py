@@ -21,6 +21,7 @@ from . import block_scaled_sm120
 from . import flash
 from . import gathered
 from . import mma_dag
+from . import nvfp4_attention_sm120
 from . import recurrences
 from . import tcgen05
 from .context import HostWrapperContext as HostWrapperContext
@@ -33,6 +34,7 @@ HOST_WRAPPER_EMITTERS: dict[str, HostWrapperEmitter] = {}
 for _module in (
     block_scaled,
     block_scaled_sm120,
+    nvfp4_attention_sm120,
     flash,
     gathered,
     mma_dag,
