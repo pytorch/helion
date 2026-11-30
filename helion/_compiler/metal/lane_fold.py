@@ -458,6 +458,106 @@ def round_bf16_casts(stmts: list[ast.stmt]) -> list[ast.stmt]:
     return [_RoundBf16().visit(copy.deepcopy(stmt)) for stmt in stmts]
 
 
+def _converted_scalar(node: ast.Call, scalars: frozenset[str]) -> ast.expr | None:
+    """The value ``node`` converts to bfloat when it is one of ``scalars``,
+    as is or through float (``static_cast(bfloat, static_cast(float, s))``,
+    ``bfloat(s)``), otherwise None."""
+    if not isinstance(node.func, ast.Name):
+        return None
+    if (
+        node.func.id == "static_cast"
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == "bfloat"
+    ):
+        value = node.args[1]
+    elif node.func.id == "bfloat" and len(node.args) == 1:
+        value = node.args[0]
+    else:
+        return None
+    if (
+        isinstance(value, ast.Call)
+        and isinstance(value.func, ast.Name)
+        and value.func.id == "static_cast"
+        and isinstance(value.args[0], ast.Name)
+        and value.args[0].id == "float"
+    ):
+        value = value.args[1]
+    if isinstance(value, ast.Name) and value.id in scalars:
+        return value
+    return None
+
+
+class _RoundScalarBf16(ast.NodeTransformer):
+    def __init__(self, scalars: frozenset[str]) -> None:
+        self.scalars = scalars
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        value = _converted_scalar(node, self.scalars)
+        if value is None:
+            return node
+        return ast.copy_location(
+            ast.Call(
+                func=ast.Name(id=BF16_CAST, ctx=ast.Load()), args=[value], keywords=[]
+            ),
+            node,
+        )
+
+
+def round_bf16_scalar_casts(
+    stmts: list[ast.stmt],
+    scalars: frozenset[str],
+    zero_dim: frozenset[str] = frozenset(),
+) -> list[ast.stmt]:
+    """``stmts`` with each conversion to bfloat of a scalar bound by value
+    (``scalars``), or of a value loaded from a 0-dim tensor (``zero_dim``),
+    through :data:`BF16_CAST`.  Metal turns
+    ``static_cast<bfloat>(s)`` of such a float into 0 when the kernel also
+    reads ``s`` as a float (a compare ``x > s`` beside a product ``x * s``).
+    The integer rounding rounds to nearest even as Metal's cast does, keeps
+    the bfloat subnormals that cast flushes, as torch keeps them, and keeps
+    a NaN's sign.  A sum, difference, product or negation of such scalars
+    and literals binds as a scalar of its own (``-s`` as ``host_float``); a
+    quotient, a power or a mix with an int argument stays a device value
+    and keeps Metal's cast, which converts such a value right."""
+    scalars = scalars | _zero_dim_loads(stmts, zero_dim)
+    if not scalars:
+        return stmts
+    return [_RoundScalarBf16(scalars).visit(stmt) for stmt in stmts]
+
+
+def _zero_dim_loads(stmts: list[ast.stmt], zero_dim: frozenset[str]) -> set[str]:
+    """The names every assignment of which loads one of the 0-dim tensors
+    ``zero_dim`` (``load = tl.load(s + 0, None)``)."""
+
+    def zero_dim_pointer(node: ast.expr) -> bool:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            if isinstance(node.right, ast.Constant):
+                node = node.left
+        return isinstance(node, ast.Name) and node.id in zero_dim
+
+    loads: set[str] = set()
+    others: set[str] = set()
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if not (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                continue
+            value = node.value
+            loaded = (
+                isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "load"
+                and bool(value.args)
+                and zero_dim_pointer(value.args[0])
+            )
+            (loads if loaded else others).add(node.targets[0].id)
+    return loads - others
+
+
 class _RenameLane(ast.NodeTransformer):
     def __init__(self, dependent: set[str], lane: str, index: int) -> None:
         self.dependent = dependent

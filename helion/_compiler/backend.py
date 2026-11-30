@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import collections
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -26,7 +27,6 @@ from .utils import is_full_slice
 if TYPE_CHECKING:
     import ast
     from collections.abc import Mapping
-    import contextlib
 
     import sympy
     from torch._inductor.ops_handler import OpsHandler
@@ -2164,6 +2164,15 @@ class Backend(abc.ABC):
             # Route them before Inductor creates an unsupported ReinterpretView.
             return squeeze_lowering
         return None
+
+    def inductor_lowering_context(
+        self, node: torch.fx.Node
+    ) -> contextlib.AbstractContextManager[object]:
+        """A context ``prepare_node_lowering`` enters around Inductor's
+        lowering of ``node`` (``graph_lowering.call_function``), for host-side
+        work of a lowering that the backend's device cannot do.  A no-op by
+        default."""
+        return contextlib.nullcontext()
 
     def argreduce_uses_aten_lowering(self, node: torch.fx.Node) -> bool:
         """Whether this ``argmax``/``argmin`` node takes the registered ATen

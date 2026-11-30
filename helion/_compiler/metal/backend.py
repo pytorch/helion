@@ -3,6 +3,7 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -14,6 +15,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.utils._pytree import tree_leaves
 
 from ... import exc
 from ..ast_extension import convert
@@ -633,6 +635,34 @@ class MetalBackend(Backend):
         # emit it, so a smaller tile on that axis has surplus threads; see the
         # base docstring.
         return True
+
+    def inductor_lowering_context(
+        self, node: torch.fx.Node
+    ) -> contextlib.AbstractContextManager[object]:
+        """CPU as the default device while Inductor lowers an op of a float16
+        or bfloat16 MPS tensor that takes a Python number (bool, int or
+        float) among its arguments, dims and flags included.  Inductor rounds
+        an operand that is such a number to the tensor's dtype on the host
+        (``promote_constants``: ``torch.tensor(value, dtype=dtype).item()``),
+        on the default device, which ``KernelCompiler._compilation_context``
+        makes the kernel's (``torch.device(env.device)``).  Fake-tensor mode
+        keeps the value of a tensor off the CPU only where it may initialize
+        an accelerator, which MPS is not, so ``item()`` returned an unbacked
+        symbol (``zuf0``) that the shader never declares; on the CPU it is
+        the rounded number.  Only such host temporaries move: the IR's
+        buffers take their devices from the lowering's inputs, which
+        ``prepare_node_lowering`` builds before this context, on the
+        kernel's device."""
+        leaves = tree_leaves((node.args, node.kwargs))
+        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
+            isinstance(leaf, torch.fx.Node)
+            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
+            and val.device.type == "mps"
+            and val.dtype in (torch.float16, torch.bfloat16)
+            for leaf in leaves
+        ):
+            return torch.device("cpu")
+        return contextlib.nullcontext()
 
     def inductor_op_overrides(self) -> InductorOpOverrides:
         from .metal_overrides import MetalOverrides

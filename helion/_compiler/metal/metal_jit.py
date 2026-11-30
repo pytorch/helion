@@ -405,6 +405,7 @@ def _generate_msl_kernel(
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
     """
     from .lane_fold import BF16_CAST
+    from .lane_fold import round_bf16_scalar_casts
     from .mpp_matmul import BF16_CAST_PREAMBLE
     from .mpp_matmul import ROUND
     from .mpp_matmul import ROUND_PREAMBLE
@@ -443,6 +444,15 @@ def _generate_msl_kernel(
         REGISTER_LOWERING,
     )
     body_stmts = jam_lanes_into_loops(unroll_lane_folds(body_stmts, names_read))
+    body_stmts = round_bf16_scalar_casts(
+        body_stmts,
+        frozenset(by_value),
+        frozenset(
+            name
+            for name, arg in zip(param_names, args, strict=True)
+            if isinstance(arg, torch.Tensor) and arg.ndim == 0
+        ),
+    )
     msl_parts: list[str] = [
         "#include <metal_stdlib>",
         # The c10 helpers the kernel uses, once the rest is known
