@@ -36,6 +36,7 @@ from helion._testing import skipIfXPU
 from helion._testing.search_harness import mock_kernel
 from helion.autotuner import DESurrogateHybrid
 from helion.autotuner import DifferentialEvolutionSearch
+from helion.autotuner import HeuristicSearch
 from helion.autotuner import LFBOPatternSearch
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner import PatternSearch
@@ -1004,6 +1005,74 @@ class TestAutotunerSearch(AutotunerTestCase):
         ).autotune()
         fn = bound_kernel.compile_config(best)
         torch.testing.assert_close(fn(*args), sum(args), rtol=1e-2, atol=1e-1)
+
+    @pytest.mark.slow
+    def test_heuristic_search_modes_on_a_real_kernel(self):
+        """Real searches, with the benchmark worker: a fixed budget is kept,
+        and a search without one stops by itself."""
+        args = (
+            torch.randn([64, 64], device=DEVICE),
+            torch.randn([64, 64], device=DEVICE),
+        )
+        bound_kernel = basic_kernels.add.bind(args)
+        random.seed(123)
+        search = HeuristicSearch(bound_kernel, args, max_trials=12, seed_trials=4)
+        best = search.autotune()
+        self.assertLessEqual(search._timed, 12)
+        self.assertIn(search.stopped_because, ("budget", "stages done"))
+        fn = bound_kernel.compile_config(best)
+        torch.testing.assert_close(fn(*args), sum(args), rtol=1e-2, atol=1e-1)
+
+        search = HeuristicSearch(
+            bound_kernel, args, max_generations=25, convergence_window=8
+        )
+        best = search.autotune()
+        self.assertIn(search.stopped_because, ("converged", "budget"))
+        self.assertLess(search._timed, 25 * 8)
+        fn = bound_kernel.compile_config(best)
+        torch.testing.assert_close(fn(*args), sum(args), rtol=1e-2, atol=1e-1)
+
+    def test_heuristic_search_budget_from_the_settings(self):
+        """``HELION_AUTOTUNER=HeuristicSearch`` takes its budget from the
+        effort profile, or runs until it converges where
+        ``autotune_max_generations`` is set, at most that many generations;
+        explicit arguments win over both."""
+        args = (
+            torch.randn([8], device=DEVICE),
+            torch.randn([8], device=DEVICE),
+        )
+
+        def searched(**settings: object) -> HeuristicSearch:
+            @helion.kernel(**settings)
+            def add(a, b):
+                out = torch.empty_like(a)
+                for tile in hl.tile(out.size()):
+                    out[tile] = a[tile] + b[tile]
+                return out
+
+            bound = add.bind(args)
+            return bound.settings.autotuner_fn(bound, args).autotuner
+
+        with patch.dict(os.environ, {"HELION_AUTOTUNER": "HeuristicSearch"}):
+            quick = searched(autotune_effort="quick")
+            self.assertEqual((quick.max_trials, quick.max_generations), (10, None))
+            full = searched(autotune_effort="full")
+            self.assertEqual((full.max_trials, full.max_generations), (100, None))
+            self.assertEqual(searched(autotune_max_generations=5).max_generations, 5)
+
+            @helion.kernel(autotune_max_generations=5)
+            def add(a, b):
+                out = torch.empty_like(a)
+                for tile in hl.tile(out.size()):
+                    out[tile] = a[tile] + b[tile]
+                return out
+
+            bound = add.bind(args)
+            explicit = bound.settings.autotuner_fn(
+                bound, args, max_trials=7, max_generations=2
+            )
+            self.assertEqual(explicit.autotuner.max_trials, 7)
+            self.assertEqual(explicit.autotuner.max_generations, 2)
 
     def test_max_generations(self):
         """Autotuner max generation respects explicit kwargs then setting override."""

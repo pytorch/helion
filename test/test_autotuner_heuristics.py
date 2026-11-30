@@ -848,6 +848,7 @@ class TestAutotunerHeuristic(TestCase):
         env.backend = TritonBackend()
         env.config_spec = MagicMock()
         env.config_spec.autotuner_heuristics = ["stale"]
+        env.config_spec.autotuner_lead_seeds = [helion.Config(block_sizes=[64])]
         env.config_spec.compiler_seed_timeout_retry_repetitions = 3
         env.settings = Settings(disable_autotuner_heuristics=True)
 
@@ -859,6 +860,7 @@ class TestAutotunerHeuristic(TestCase):
 
         self.assertEqual(configs, [])
         self.assertEqual(env.config_spec.autotuner_heuristics, [])
+        self.assertEqual(env.config_spec.autotuner_lead_seeds, [])
         self.assertIsNone(env.config_spec.compiler_seed_timeout_retry_repetitions)
 
     def test_compiler_fact_hook_runs_once_before_disabled_return(self) -> None:
