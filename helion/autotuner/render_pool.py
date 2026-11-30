@@ -21,7 +21,8 @@ and of the bound kernel's state, so a worker's source is the source the
 parent would generate at the moment of the fork; the facts it records on
 the kernel stay in the child, but for what the backend sends with the
 source (``Backend.render_record``; see
-``BoundKernel.prime_rendered_code``).
+``BoundKernel.prime_rendered_code``), and it publishes no guard facts or
+specializations on its copy of the kernel (:func:`in_render_worker`).
 
 Where every input extent of the bound kernel is concrete (static shapes
 over real tensors) code generation has no input size to specialize, and
@@ -39,7 +40,9 @@ after the search and outside its budget, and that render can differ from
 the source the search timed. A selected config the parent rendered itself
 keeps the code it was timed with; a fresh process can still generate
 other code for it. See ``KNOWN_GAPS.md``,
-to-code-specializes-sizes-for-later-configs.
+to-code-specializes-sizes-for-later-configs; a render that compares a size
+with 1 leaves its answer there in the same way
+(render-history-changes-source).
 """
 
 from __future__ import annotations
@@ -57,10 +60,13 @@ from typing import Callable
 from typing import Literal
 
 import torch
+from torch._dynamo.convert_frame import compile_lock
 
 from .logger import capture_output
 from .precompile_future import _write_result_file
 from .process_utils import isolate_forked_worker
+from .process_utils import process_exited
+from .process_utils import release_exited_process
 from .process_utils import signal_process_tree
 from .process_utils import start_isolated_process_group
 from .process_utils import start_without_collection
@@ -76,6 +82,22 @@ if TYPE_CHECKING:
 # most: each forked child copies the parent pages it touches while rendering
 # (about 1 GB on a flash kernel), and a batch rarely benefits from more.
 DEFAULT_MAX_JOBS = 32
+
+# True in a render worker, for the rest of its life (it exits after rendering).
+_in_render_worker = False
+
+
+def in_render_worker() -> bool:
+    """Whether this process is a forked render worker.
+
+    Its kernel is a copy that dies with it, so code generation publishes
+    nothing on it there: the locks that guard publication may have been held
+    by another parent thread at the fork, and the worker's copies then never
+    open. The config that runs is rendered again in the parent, which
+    publishes (``BoundKernel.prime_rendered_code``).
+    """
+    return _in_render_worker
+
 
 _DeviceLike = int | str | torch.device | None
 RenderStatus = Literal[
@@ -147,8 +169,16 @@ def _render_in_child(
     result_path: str,
 ) -> None:
     """Fork target: render ``config`` and leave the source at ``result_path``."""
+    global _in_render_worker
+    _in_render_worker = True
     start_isolated_process_group()
     isolate_forked_worker()
+    # Code generation takes Dynamo's compile lock. Another parent thread may
+    # have held it at the fork (a torch.compile, another kernel's render),
+    # which leaves this copy locked for good. It is made new, in place for
+    # every module that imported it; the worker owes no release of a hold
+    # the forking thread had either, since it ends in os._exit.
+    compile_lock._at_fork_reinit()  # pyrefly: ignore[missing-attribute]
     status = 0
     captured: list[str] = [""]
     try:
@@ -212,65 +242,100 @@ class RenderFuture:
         return (
             self.process is not None
             and self.status == "pending"
-            and self.process.is_alive()
+            and not process_exited(self.process)
         )
 
     def wait(self) -> None:
-        """Block until the render finished or timed out and record the outcome."""
+        """Block until the render finished or timed out and record the outcome.
+
+        The timeout is a deadline on this wait, counted from the worker's
+        start: a worker that has exited by the time it is waited for is
+        accepted however long it ran.
+        """
         process = self.process
         if process is None or self.status != "pending":
             return
         process.join(max(0.0, self.seconds_left()))
-        if process.is_alive():
+        # (``is_alive`` stays true for a worker the system reaped itself,
+        # with SIGCHLD ignored: its result would be taken for a timeout)
+        if not process_exited(process):
             signal_process_tree(process, signal.SIGTERM)
             process.join(10)
             signal_process_tree(process, signal.SIGKILL)
             process.join()
             self.status = "timeout"
+            self._release_process()
             self._remove_result()
             return
-        message: dict[str, object]
+        self._release_process()
+        error: str | None = None
         try:
             with open(self.result_path, "rb") as f:
-                message = pickle.load(f)
+                message: dict[str, object] = pickle.load(f)
+            if message["status"] == "ok":
+                self.code = str(message["code"])
+                self.record = message["record"]
+                self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
+            else:
+                error = str(message.get("traceback") or message.get("error"))
         except FileNotFoundError:
-            message = {
-                "status": "error",
-                "error": "the render worker exited without writing a result",
-            }
-        except Exception as error:
-            # A result that this process cannot load, the backend's record in
-            # it (``Backend.render_record``): a failed render like any other,
-            # and the consumer renders the config itself.
-            message = {
-                "status": "error",
-                "error": "the render worker's result does not load: "
-                f"{type(error).__name__}: {error}",
-            }
+            error = "the render worker exited without writing a result"
+        except Exception as load_error:
+            # A result that cannot be read (no descriptor left, an I/O error,
+            # a damaged or incomplete file), that this process cannot load
+            # (the backend's record in it, ``Backend.render_record``) or that
+            # is not what a render leaves (no status, no record or time) is
+            # a failed render, like every worker problem: the parent renders
+            # the config itself.
+            error = (
+                "the render worker's result does not load: "
+                f"{type(load_error).__name__}: {load_error}\n"
+                f"{traceback.format_exc()}"
+            )
         finally:
             self._remove_result()
-        if message["status"] == "ok":
+        if error is None:
             self.status = "ok"
-            self.code = str(message["code"])
-            self.record = message["record"]
-            self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
         else:
             self.status = "error"
-            self.error = str(message.get("traceback") or message.get("error"))
+            self.code = None
+            self.record = None
+            self.error = error
 
     def cancel(self) -> None:
         """Kill a render still in flight (its source is no longer wanted)."""
         process = self.process
         if process is not None and self.status == "pending":
-            if process.is_alive():
+            # (not a worker the system reaped: its pid may be another's by now)
+            if not process_exited(process):
                 signal_process_tree(process, signal.SIGKILL)
             process.join()
             self.status = "cancelled"
+            self._release_process()
         self._remove_result()
 
+    def _release_process(self) -> None:
+        """Close the joined worker's process object.
+
+        It holds two pipe descriptors until it is closed or collected, and
+        the futures of a batch live until the batch is benchmarked: unclosed,
+        a few hundred configs reach the usual limit of 1024 open files.
+        """
+        process = self.process
+        assert process is not None
+        # Cleared first: a close that is interrupted (Ctrl-C) leaves an
+        # object that ``cancel`` could neither ask nor join, and its error
+        # would end the pool's cleanup of the other workers.
+        self.process = None
+        # (a worker without an exit status, which the system reaped itself
+        # with SIGCHLD ignored, is dropped there: ``close`` would refuse it)
+        release_exited_process(process)
+
     def _remove_result(self) -> None:
-        with contextlib.suppress(OSError):
-            os.remove(self.result_path)
+        # The result, and what a worker killed while writing it left.
+        for path in (self.result_path, f"{self.result_path}.tmp"):
+            with contextlib.suppress(OSError):
+                os.remove(path)
 
 
 class RenderAhead:
@@ -328,8 +393,18 @@ class RenderAhead:
 
     def close(self) -> None:
         self.closed = True
+        # The cancel of one future that raises (an interrupt inside a
+        # release) does not keep the others from theirs: the first error is
+        # raised afterwards.
+        error: BaseException | None = None
         for future in self.futures:
-            future.cancel()
+            try:
+                future.cancel()
+            except BaseException as e:
+                if error is None:
+                    error = e
+        if error is not None:
+            raise error
 
     def _start_ahead(self, index: int) -> None:
         limit = min(len(self.futures), index + self.jobs)
