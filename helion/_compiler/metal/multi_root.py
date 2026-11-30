@@ -3,7 +3,8 @@
 The root dispatch (``ForEachProgramID``) sends each threadgroup to one root,
 and every root runs in the same threadgroup: the per-axis maximum of the
 thread layouts the roots' tiles take (``MetalBackend.rewrite_lowered_root``
-records each).
+records each).  A phased launch can instead lay the threadgroup out anew in
+each root (``ticketed_phases.relayout_roots``).
 
 A root laid out in fewer threads than its threadgroup runs its body on the
 surplus threads too.  Along an axis its stores don't depend on, they
@@ -389,8 +390,9 @@ def guard_surplus_stores(
     renames: Mapping[str, str],
 ) -> GuardResult:
     """Keep the surplus threads of each root from writing, and return what
-    this leaves unsafe.  A root runs on the threads of its frame, the
-    launch's; ``context`` is the device function (:func:`store_reads`).
+    this leaves unsafe.  A root runs on the threads of its frame: the
+    launch's, or its own layout's when the phases lay the threadgroup out per
+    root; ``context`` is the device function (:func:`store_reads`).
 
     A root lays out its recorded threads along each axis some store of it
     depends on, else one, whatever was recorded: a reduction elsewhere in

@@ -161,6 +161,10 @@ ACC_SEED = 13
 #: Position of its constant fill.
 ACC_FILL = 7
 RUN = f"{MARKER_PREFIX}run"
+#: ``_helion_mpp_run``'s arguments per operand (:func:`run_operand`), after
+#: ``acc, gid``: a view's tensor and ``origin, extent, size, stride`` per dim,
+#: or a staged tile's.  Four tile-dim flags and four block sizes follow both.
+RUN_OPERAND_ARGS = 9
 ELEMENTS = f"{MARKER_PREFIX}elements"
 #: A fragment group's op over one K tile (``fragment_mma``): a loop over the
 #: tile's 8-deep MMA steps holding its two operand loops, ``FRAG_A`` over the
@@ -358,6 +362,20 @@ def _mpp_round(value: torch.Tensor) -> torch.Tensor:
 
 class _NotAView(Exception):
     """An operand that is not a device view; staging takes it."""
+
+
+def run_operand(call: ast.Call, side: int) -> list[ast.expr]:
+    """The arguments of operand ``side`` (0 the lhs, 1 the rhs) of a
+    ``_helion_mpp_run`` call, its tensor or staged tile first."""
+    start = 2 + RUN_OPERAND_ARGS * side
+    return call.args[start : start + RUN_OPERAND_ARGS]
+
+
+def run_spaces(call: ast.Call) -> list[int]:
+    """A ``_helion_mpp_run`` call's ``spaces``: per operand, 1 when it is
+    staged in a threadgroup tile, 0 when the op views it in device memory."""
+    (spaces,) = [ast.literal_eval(k.value) for k in call.keywords if k.arg == "spaces"]
+    return spaces
 
 
 def metal_unsupported(msg: str) -> exc.BackendUnsupported:

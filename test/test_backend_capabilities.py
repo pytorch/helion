@@ -59,9 +59,14 @@ class TestCapabilityHooks(unittest.TestCase):
             with self.subTest(backend=registered):
                 self.assertEqual(
                     backend.reserved_device_names(),
-                    frozenset({"_"}) if name == "cute" else frozenset(),
+                    {
+                        "cute": frozenset({"_"}),
+                        "metal": frozenset({"helion_phase"}),
+                    }.get(name, frozenset()),
                 )
                 self.assertEqual(backend.output_only_names(), [])
+                # An MPS kernel takes no part in a process group.
+                self.assertEqual(backend.kernels_sync_across_ranks, name != "metal")
                 self.assertEqual(
                     backend.lowers_integer_powers, codegen_name in ("triton", "cute")
                 )
@@ -92,8 +97,11 @@ class TestCapabilityHooks(unittest.TestCase):
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
                     self.assertEqual(
                         backend.barrier_allows_pid_type(pid_type),
-                        pid_type in ("flat", "persistent_interleaved")
-                        and name == "cute",
+                        (
+                            pid_type in ("flat", "persistent_interleaved")
+                            and name == "cute"
+                        )
+                        or (pid_type == "flat" and name == "metal"),
                     )
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
@@ -167,10 +175,11 @@ class TestCapabilityHooks(unittest.TestCase):
         documented no-op defaults on every other backend: ``None`` / ``False``
         answers, the input returned unchanged, and no mutation of the lists
         they are handed.  The defaults never look at their arguments.  Metal
-        overrides ``rewrite_lowered_root`` and ``after_device_codegen`` for
-        the guards on a root's stores, which ``test_metal_multi_root.py``
-        tests; its ``after_device_codegen`` does nothing before a root was
-        lowered."""
+        overrides ``validate_codegen_config``, ``rewrite_lowered_root`` and
+        ``after_device_codegen`` for ``hl.barrier()`` and kernels with several
+        roots, which ``test_metal_phase_codegen.py`` and
+        ``test_metal_multi_root.py`` test; its ``after_device_codegen`` does
+        nothing before a root was lowered."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -185,10 +194,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 if name != "metal":
                     self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
                     self.assertEqual(body, [arg])
+                    self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
                 # Metal's does nothing before a root was lowered.
                 self.assertIsNone(backend.after_device_codegen(arg, arg, arg))
                 self.assertIs(backend.explain_root_failure(arg, error), error)
-                self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
                 self.assertIsNone(backend.prepare_device_loop(arg, arg, arg))
                 outputs: list[object] = [arg]
                 self.assertIsNone(

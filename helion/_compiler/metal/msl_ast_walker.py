@@ -77,6 +77,7 @@ from .mpp_registers import register_split_runs
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import GLOBAL_SCOPE
 from .msl_expr import TEMPLATE_CALLS
+from .msl_phases import PHASE_NAMESPACE
 from .msl_reduction import REDUCTION_NAMESPACE
 from .operand_elements import SIMDGROUP
 from .operand_elements import split_range
@@ -1591,7 +1592,9 @@ _NON_FINITE_FLOATS = {
     "nan": "NAN",
 }
 
-_CPP_NAMESPACE_ROOTS = frozenset({"metal", "c10", REDUCTION_NAMESPACE, GLOBAL_SCOPE})
+_CPP_NAMESPACE_ROOTS = frozenset(
+    {"metal", "c10", REDUCTION_NAMESPACE, PHASE_NAMESPACE, GLOBAL_SCOPE}
+)
 
 
 def _is_cpp_namespace_root(node: ast.Attribute) -> bool:

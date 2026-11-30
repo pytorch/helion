@@ -58,12 +58,14 @@ from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import TILE_COPY
 from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
+from .lane_fold import pointer_base
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .masked_branch import branch_masked_steps
@@ -72,6 +74,9 @@ from .mpp_matmul import MARKER_PREFIX
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
 from .mpp_matmul import SLOT_TYPE_GLOBAL_PREFIX
+from .mpp_matmul import call_name
+from .mpp_matmul import run_operand
+from .mpp_matmul import run_spaces
 from .mpp_registers import GRID_TILE
 from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
@@ -80,7 +85,14 @@ from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
 from .msl_ast_walker import select_masked_loads
+from .msl_phases import PHASE_ACCESS_GLOBAL
+from .msl_phases import PHASE_PREAMBLE
+from .msl_phases import PHASE_STATE_GLOBAL
 from .msl_phases import REPEATED_READS_GLOBAL
+from .msl_phases import SITE_DIMS_GLOBAL
+from .msl_phases import coherent_buffers
+from .msl_phases import coherent_param_prologue
+from .msl_phases import uses_phases
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
@@ -136,6 +148,9 @@ class _MetalKernel:
         written, read = _buffer_access(self._fn_def().body, names)
         shared = {i for group in _shared_storage(args) for i in group}
         params = {p.name: p for p in msl.params}
+        # A phased launch's ticket counters are written, through atomics,
+        # and their contents read only as the zeros each call starts from.
+        counters = self._fn.__globals__.get(PHASE_STATE_GLOBAL)
         gx, gy, gz = (*grid, 1, 1)[:3]
         return MetalLaunch(
             name=self._name,
@@ -153,9 +168,10 @@ class _MetalKernel:
                         if params[name].by_value
                         else "buffer"
                     ),
-                    written=name in written,
-                    read=name in read,
+                    written=name in written or name == counters,
+                    read=name in read and name != counters,
                     shares_storage=i in shared,
+                    counters=name == counters,
                 )
                 for i, (name, arg) in enumerate(zip(names, args, strict=True))
             ),
@@ -311,8 +327,10 @@ def _buffer_access(
 ) -> tuple[set[str], set[str]]:
     """The parameters the body writes and the ones it reads.  A buffer is
     written through the base pointer of a ``tl.store(buf + offset, ...)``,
-    the one way the generated code writes one (``msl_ast_walker``); any
-    other use of its name reads it."""
+    the one way the generated code writes one (``msl_ast_walker``) but for
+    a phased launch's ticket counters, which its atomics update
+    (:meth:`_MetalKernel.capture` marks those); any other use of its name
+    reads it."""
     params = set(param_names)
     stores: Counter[str] = Counter()
     named: Counter[str] = Counter()
@@ -408,7 +426,8 @@ class MSLKernel:
 def _shared_storage(args: tuple[object, ...]) -> tuple[tuple[int, ...], ...]:
     """The groups of tensor argument positions that share a storage (an
     in-place call passing one tensor twice, or views of one tensor), each of
-    two or more, which :func:`_overlapping` compares within."""
+    two or more.  The grouping, not only who shares, is part of the plan key:
+    a phased kernel's coherent buffers depend on it."""
     seen: dict[int, list[int]] = {}
     for i, arg in enumerate(args):
         if isinstance(arg, torch.Tensor) and arg.numel() > 0:
@@ -605,6 +624,7 @@ def _generate_msl_kernel(
                 "using namespace mpp::tensor_ops;",
             ]
         )
+    phase_aliases: list[str] = []
     if REPEATED_READS_GLOBAL in fn_globals:
         _reject_aliased_updates(
             fn_globals[REPEATED_READS_GLOBAL],  # type: ignore[arg-type]
@@ -613,6 +633,24 @@ def _generate_msl_kernel(
                 for name, arg in zip(param_names, args, strict=True)
                 if isinstance(arg, torch.Tensor) and arg.numel() > 0
             },
+        )
+    if uses_phases(body_stmts):
+        msl_parts.append(PHASE_PREAMBLE)
+        storages = {
+            name: arg.untyped_storage().data_ptr()
+            for name, arg in zip(param_names, args, strict=True)
+            if isinstance(arg, torch.Tensor) and arg.numel() > 0
+        }
+        coherent = coherent_buffers(
+            fn_globals[PHASE_ACCESS_GLOBAL],  # type: ignore[arg-type]
+            storages,
+        )
+        _reject_coherent_views(body_stmts, coherent)
+        body_stmts, phase_aliases = coherent_param_prologue(
+            body_stmts,
+            coherent,
+            {name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()},
+            param_names,
         )
     # A register run writes its bfloat operands' elements through BF16_CAST
     # (``msl_ast_walker``'s put).
@@ -642,7 +680,8 @@ def _generate_msl_kernel(
             # one recompiles rather than reusing a stale shader.
             scalar_preamble.append(f"    {_constexpr_decl(name, arg)}")
             continue
-        # A 0-dim tensor too: its loads index element 0.
+        # A 0-dim tensor too: its loads index element 0, so a later phase
+        # reads what an earlier one wrote.
         params.append(
             MSLParam("device", DTYPE_TO_METAL[arg.dtype], name, by_value=False)
         )
@@ -659,6 +698,7 @@ def _generate_msl_kernel(
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
     prologue = list(scalar_preamble)
+    prologue.extend(f"    {line}" for line in phase_aliases)
 
     # Declare _BLOCK_SIZE_* constants from module globals
     block_sizes = {
@@ -801,6 +841,47 @@ def _float_literal(value: float) -> str:
     return repr(value)
 
 
+def _reject_coherent_views(body_stmts: list[ast.stmt], coherent: set[str]) -> None:
+    """Refuse a matmul's view in place of a buffer that phases hand on.
+    Codegen stages every MPP operand of a buffer it sees an earlier phase
+    write and keeps tile stores off a tensor anything else accesses
+    (``mpp_matmul._order_memory``), but it sees only how the arguments it was
+    bound with share storage: a call whose arguments share a storage that
+    codegen took as two buffers can make a viewed buffer coherent.  An MPP
+    tensor view can't read or write through a coherent pointer (a run's
+    unstaged operand, a register run's operand, a tile store), and a
+    fragment tile copy would cast the coherence away."""
+    for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
+        if not isinstance(node, ast.Call):
+            continue
+        name = call_name(node)
+        if name == RUN:
+            for i, staged in enumerate(run_spaces(node)):
+                viewed = names_in([ast.Expr(run_operand(node, i)[0])]) & coherent
+                if viewed and not staged:
+                    raise exc.BackendUnsupported(
+                        "metal",
+                        f"an MPP matmul operand viewed in place in {min(viewed)}, "
+                        "which shares its storage with a buffer an earlier "
+                        "hl.barrier() phase writes; pass a separate tensor",
+                    )
+            continue
+        if name in (REG_RUN, TILE_COPY):
+            viewed = names_in([ast.Expr(node)]) & coherent
+        elif tl_store(node) and any(k.arg == "tile" for k in node.keywords):
+            viewed = {pointer_base(node.args[0]) or ""} & coherent
+        else:
+            continue
+        if viewed:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"a matmul's view in place of {min(viewed)} (a register run's "
+                "operand, a fragment tile copy or a tile store), which shares "
+                "its storage with a buffer an earlier hl.barrier() phase "
+                "writes; pass a separate tensor",
+            )
+
+
 def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
     """The storage of a non-empty ``t`` and the byte range in it its
     elements lie in, first byte to one past the last."""
@@ -824,8 +905,8 @@ def _reject_aliased_updates(
     in-place update, which each of those threads would apply again.  Views
     whose ranges interleave without sharing an element (``buf[0::2]`` and
     ``buf[1::2]``) are refused too.  Codegen makes such an update through
-    one argument land once (``multi_root.write_updates_once``), but it tells
-    tensors apart by name, and two
+    one argument land once (``multi_root.write_updates_once``), or refuses
+    it in a phased launch, but it tells tensors apart by name, and two
     arguments can share memory only at the call.  The plan key holds the
     overlapping pairs (:func:`_overlapping`), so a call that overlaps where
     an earlier one didn't makes a new plan, and this check runs."""
@@ -939,6 +1020,17 @@ def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:
     return False
 
 
+def _site_dims(
+    fn_globals: dict[str, object], site: str, launch: tuple[int, int, int]
+) -> tuple[int, int, int]:
+    """The thread layout a reduction site's collective runs over: its root's
+    in a phased launch whose roots lay their threads out differently
+    (``ticketed_phases.relayout_roots``), else the launch's."""
+    per_site = fn_globals.get(SITE_DIMS_GLOBAL, {})
+    assert isinstance(per_site, dict)
+    return tuple(per_site.get(site, launch))  # type: ignore[return-value]
+
+
 def _reduction_sites(
     fn_globals: dict[str, object],
     referenced: set[str],
@@ -959,7 +1051,7 @@ def _reduction_sites(
         if site not in referenced:
             continue
         assert threads_per_threadgroup is not None
-        path = group_path(axis, threads_per_threadgroup)
+        path = group_path(axis, _site_dims(fn_globals, site, threads_per_threadgroup))
         sites[str(site)] = (path, int(axis))
     return sites
 
@@ -1001,7 +1093,8 @@ def _threadgroup_buffers(
             return buf_slots
         path, axis = reduction_sites[buf_slots]
         assert threads_per_threadgroup is not None
-        return max(1, group_scratch_slots(path, threads_per_threadgroup, axis))
+        dims = _site_dims(fn_globals, buf_slots, threads_per_threadgroup)
+        return max(1, group_scratch_slots(path, dims, axis))
 
     def site_bytes(site: str) -> int:
         return sum(
