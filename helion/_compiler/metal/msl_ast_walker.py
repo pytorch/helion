@@ -183,7 +183,8 @@ class EmitState:
     lane_decls: list[str] = dataclasses.field(default_factory=list)
     #: The buffers the body reads through a ``device`` pointer: MPP device
     #: tensors' views (``_coop_view``), grid runs' staging reads and packed
-    #: code windows (``mpp_registers``).
+    #: code windows (``mpp_registers``), and fragment runs' tile copies
+    #: (``fragment_mma._TileCopy``).
     device_views: set[str] = dataclasses.field(default_factory=set)
     lane_facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
     lanes: dict[tuple[Atom, str, bool], CoopLanes] = dataclasses.field(

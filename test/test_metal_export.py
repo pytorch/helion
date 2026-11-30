@@ -25,6 +25,7 @@ from helion._testing.metal_export import position_named
 from helion._testing.metal_export import row_sum
 from helion._testing.metal_export import scatter_even
 from helion._testing.metal_export import shift
+from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_preamble import erf_of
 import helion.language as hl
 from helion.runtime import capture_metal_launches
@@ -477,21 +478,23 @@ class TestToMLX(unittest.TestCase):
         with self.assertRaisesRegex(exc.BackendUnsupported, "strides"):
             launch.to_mlx(init_value=None)
 
-    def test_small_mpp_operand_is_refused(self) -> None:
+    def test_small_device_operand_is_refused(self) -> None:
         """MLX binds an input of fewer than 8 elements in constant memory,
-        which an MPP device view cannot read: a 2x2 matmul's operands are
-        refused, a 16x16 one's are not."""
+        which an MPP device view or a fragment run's threadgroup tile copy
+        cannot read: a 2x2 matmul's operands are refused, a 16x16 one's are
+        not."""
         for size, refused in ((2, True), (16, False)):
             args = (torch.randn(size, size), torch.randn(size, size))
-            config = mpp_only(addmm_k_loop, args, None)
-            (launch,) = capture_metal_launches(addmm_k_loop, args, config)
-            with self.subTest(size=size):
-                self.assertEqual(launch.msl.device_views, {"x", "y"})
-                if refused:
-                    with self.assertRaisesRegex(exc.BackendUnsupported, "constant"):
+            staged = fragment_config([16, 16, 16], metal_fragment_stage=True)
+            for config in (mpp_only(addmm_k_loop, args, None), staged):
+                (launch,) = capture_metal_launches(addmm_k_loop, args, config)
+                with self.subTest(size=size, config=config):
+                    self.assertEqual(launch.msl.device_views, {"x", "y"})
+                    if refused:
+                        with self.assertRaisesRegex(exc.BackendUnsupported, "constant"):
+                            launch.to_mlx(init_value=None)
+                    else:
                         launch.to_mlx(init_value=None)
-                else:
-                    launch.to_mlx(init_value=None)
 
 
 if __name__ == "__main__":
