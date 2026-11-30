@@ -4,7 +4,11 @@
 launcher that records each Metal launch instead of compiling and
 dispatching it, so another runtime can run the kernels Helion generates.
 :meth:`MetalLaunch.to_mlx` arranges one launch for MLX's
-``mx.fast.metal_kernel``.
+``mx.fast.metal_kernel``.  A launch of a kernel compiled with dynamic shapes
+is captured at any sizes too (``metal/runtime_sizes.py``): its MLX kernel
+reads its inputs' sizes at run time, and states its grid and its inputs'
+and outputs' shapes as expressions of the kernel's arguments' sizes
+(:data:`SizeExpr`), under guards (:class:`RuntimeSizes`).
 """
 
 from __future__ import annotations
@@ -13,26 +17,67 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+import operator
 from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import Literal
 from typing import cast
 
+import sympy
 import torch
 from torch.utils._cpp_embed_headers import _embed_headers
 
 from ... import exc
+from .lane_fold import MSL_SCALAR_BYTES
 from .metal_launcher import DEFAULT_BLOCK_DIMS
 from .metal_launcher import check_launcher_kwargs
+from .runtime_sizes import SIZE_HELPERS
+from .runtime_sizes import LaunchSizes
+from .runtime_sizes import evaluate
+from .runtime_sizes import launch_sizes
+from .runtime_sizes import msl_size
+from .runtime_sizes import size_expr
+from .runtime_sizes import size_guard
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from ...runtime.config import Config
     from ...runtime.kernel import Kernel
     from .metal_jit import MSLKernel
     from .metal_jit import _MetalKernel
+
+#: An integer of a launch as a function of the sizes of its kernel's
+#: arguments, in a form a runtime computes with integer operations:
+#:
+#: - an ``int``;
+#: - ``("size", name, d)``: the size of dimension ``d`` of the kernel's
+#:   tensor argument ``name`` (a parameter's name; a tensor inside a
+#:   container is named with its path, ``xs[0]``), in elements of its dtype
+#:   as the kernel takes it (a caller holding it as an array of another
+#:   dtype of the same bytes counts its last dimension in the kernel's);
+#: - ``("add", a, b, ...)``, ``("mul", a, b, ...)``, ``("max", a, b, ...)``
+#:   and ``("min", a, b, ...)``, of two or more expressions;
+#: - ``("floordiv", a, b)`` and ``("mod", a, b)``: Python's ``a // b`` and
+#:   ``a % b``, which round toward negative infinity.
+#:
+#: Nested tuples of strings and ints, which ``json.dumps`` writes as lists.
+SizeExpr = int | tuple[object, ...]
+
+#: A condition on the sizes of a kernel's arguments: ``(relation, a, b)``,
+#: ``a`` and ``b`` of :data:`SizeExpr`, ``relation`` one of ``"eq"``,
+#: ``"ne"``, ``"lt"`` and ``"le"``: ``a == b``, ``a != b``, ``a < b``,
+#: ``a <= b``.
+SizeGuard = tuple[str, SizeExpr, SizeExpr]
+
+_GUARD_RELATIONS = {
+    "eq": operator.eq,
+    "ne": operator.ne,
+    "lt": operator.lt,
+    "le": operator.le,
+}
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -54,6 +99,57 @@ class MetalArgument:
     written: bool = False
     read: bool = False
     shares_storage: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class RuntimeSizes:
+    """What an :class:`MLXKernel` that reads its sizes at run time takes at
+    any sizes of its kernel's arguments, as :data:`SizeExpr`: the threads
+    of its grid along each axis (``MLXKernel.grid`` at the sizes captured),
+    the shape each input is passed with (a view of an argument's, say;
+    ``MLXKernel.inputs``), which its source reads, and each output's shape
+    (``MLXKernel.output_shapes``).
+
+    ``guards`` (:data:`SizeGuard`) are the conditions under which the
+    kernel computes what Helion's launch at those sizes does: the facts
+    about the arguments' sizes that the kernel's code depends on
+    (``hl.specialize``, the size relations its code generation relied on,
+    the index width), which inputs are empty and which of them MLX binds
+    in ``constant`` memory, an integer the source declares ``int`` fitting
+    one, row-contiguous buffers of 32-bit dimensions, each divisor at
+    least 1, the long arithmetic fitting a ``long``, and the branches the
+    host code took.  A runtime checks them, over the sizes it may run at or
+    at each launch, and runs the kernel only at sizes that meet them all:
+    elsewhere Helion generates other code.  It evaluates them in order and
+    stops at the first that fails, and evaluates the grid and shapes only
+    once all hold: each divisor's guard comes before anything that divides
+    by it (:meth:`at` does so).
+    """
+
+    grid: tuple[SizeExpr, SizeExpr, SizeExpr]
+    input_shapes: tuple[tuple[SizeExpr, ...], ...]
+    output_shapes: tuple[tuple[SizeExpr, ...], ...]
+    guards: tuple[SizeGuard, ...]
+
+    def at(
+        self, sizes: Mapping[str, Sequence[int]]
+    ) -> tuple[
+        tuple[int, int, int], tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]
+    ]:
+        """The grid, input shapes and output shapes for kernel arguments of
+        ``sizes`` (their shapes by argument name, as in :data:`SizeExpr`),
+        as a runtime computes them; ``ValueError`` when the sizes break a
+        guard."""
+        for guard in self.guards:
+            relation, a, b = guard
+            if not _GUARD_RELATIONS[relation](evaluate(a, sizes), evaluate(b, sizes)):
+                raise ValueError(f"sizes {dict(sizes)} break the guard {guard}")
+        gx, gy, gz = (evaluate(e, sizes) for e in self.grid)
+        inputs, outputs = (
+            tuple(tuple(evaluate(e, sizes) for e in shape) for shape in shapes)
+            for shapes in (self.input_shapes, self.output_shapes)
+        )
+        return (gx, gy, gz), inputs, outputs
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -90,9 +186,16 @@ class MLXKernel:
     quantized weights for a kernel that reads ``int16``): the source
     reinterprets each buffer as the kernel's own element type.
     ``grid`` counts threads, as MLX does; runtime scalars are baked into the
-    header.  MLX compiles the kernel itself, with its own options: a math
-    function can round differently in the last bit (c10's erf does for some
-    inputs).  MLX writes the kernel's signature, so the launch's
+    header.  A launch that reads its sizes at run time (``runtime_sizes``:
+    a kernel compiled with dynamic shapes) computes the ones it would bake,
+    sizes and strides, in the source from MLX's ``<input>_shape``
+    arguments, so one kernel serves every size its guards allow, each input
+    passed with its shape in ``inputs`` (at other sizes, in
+    ``runtime_sizes``); ``grid`` and ``output_shapes`` are those of the
+    sizes captured, and ``runtime_sizes`` gives them at others.  MLX
+    compiles the kernel itself, with its own options: a math function can
+    round differently in the last bit (c10's erf does for some inputs).
+    MLX writes the kernel's signature, so the launch's
     ``[[required_threads_per_threadgroup]]`` is dropped: without it, Metal
     may compile a register-heavy kernel for fewer threads per threadgroup
     than the launch's ``threadgroup``, a launch MLX may then refuse.
@@ -109,13 +212,20 @@ class MLXKernel:
     grid: tuple[int, int, int]
     threadgroup: tuple[int, int, int]
     init_value: float | None
+    #: For a launch that reads its sizes at run time, what it computes from
+    #: them; None when the sizes captured are baked in.
+    runtime_sizes: RuntimeSizes | None = None
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
 class MetalLaunch:
     """One Metal kernel launch of a Helion kernel: the complete MSL source
     of the ``kernel void`` named ``name``, launched as ``grid`` threadgroups
-    of ``threadgroup`` threads on ``arguments``."""
+    of ``threadgroup`` threads on ``arguments``.  ``sizes``, for a kernel
+    compiled with dynamic shapes, is the launch at any sizes of the kernel's
+    arguments (``runtime_sizes.LaunchSizes``), from which :meth:`to_mlx`
+    reads its sizes at run time; without it the sizes captured are baked
+    in."""
 
     name: str
     source: str
@@ -123,6 +233,9 @@ class MetalLaunch:
     threadgroup: tuple[int, int, int]
     arguments: tuple[MetalArgument, ...]
     msl: MSLKernel = dataclasses.field(repr=False, compare=False)
+    sizes: LaunchSizes | None = dataclasses.field(
+        default=None, repr=False, compare=False
+    )
 
     def to_mlx(
         self,
@@ -156,9 +269,33 @@ class MetalLaunch:
         launch), and refuses outputs one float32 cannot reproduce: an output
         that holds several values, since a capture cannot tell data the
         kernel keeps from what ``torch.empty`` happened to hold; two outputs
-        that hold different values; or a value float32 does not hold.
+        that hold different values; or a value float32 does not hold.  A
+        launch that reads its sizes at run time refuses ``"captured"``: the
+        host code's fill can depend on sizes, which nothing guards.
+
+        A launch with ``sizes`` (a kernel compiled with dynamic shapes, as
+        :func:`capture_metal_launches` captures it) reads its sizes at run
+        time: each value the host code computed from sizes, which the
+        source would bake (a size, a stride), the source computes from
+        MLX's ``<input>_shape`` arguments instead, and passes to the body.
+        ``runtime_sizes`` holds the grid, the shape each input is passed
+        with (which the source reads) and each output's shape, at any sizes
+        of the kernel's arguments, and the guards those sizes must meet
+        (:class:`RuntimeSizes`).  So one kernel, under one name, serves
+        every size.  Refused as well: a launch whose sizes cannot be read
+        so (``LaunchSizes.refusal``), which ``dataclasses.replace(launch,
+        sizes=None)`` exports with the sizes captured baked in.
         """
         msl = self.msl
+        sizes = self.sizes
+        if sizes is not None and sizes.refusal is not None:
+            raise exc.BackendUnsupported("metal", sizes.refusal)
+        if sizes is not None and init_value == "captured":
+            raise exc.BackendUnsupported(
+                "metal",
+                'init_value="captured" for a launch that reads its sizes at run '
+                "time: the outputs' fill at the sizes captured can differ at others",
+            )
         fn = f"{self.name}_body"
         arguments = {a.name: a for a in self.arguments}
         bound = [(p, arguments[p.name]) for p in msl.params]
@@ -167,21 +304,42 @@ class MetalLaunch:
         inputs = [n for n, a in buffers.items() if not a.written]
         outputs = [n for n, a in buffers.items() if a.written]
         mlx_names = _mlx_names(list(buffers))
-        scalars = [f"    {p.baked(a.value)}" for p, a in bound if p.by_value]
         pointers = [p for p, _ in bound if not p.by_value]
+        # The values the source computes from MLX's shapes: (MSL type, name,
+        # expression of the inputs' dimensions), the runtime scalars, then
+        # the baked host values.
+        runtime: list[tuple[str, str, SizeExpr]] = []
+        if sizes is not None:
+            reads = {
+                symbol: ("size", mlx_names[name], d)
+                for symbol, (name, d) in sizes.reads.items()
+            }
+            for msl_type, arg in (
+                *((p.type, p.name) for p in msl.params if p.by_value),
+                *(("int", arg) for arg, _ in msl.constexprs),
+            ):
+                if (value := sizes.computed.get(arg)) is not None:
+                    runtime.append((msl_type, arg, size_expr(value, reads.__getitem__)))
+        computed = {name for _, name, _ in runtime}
+        scalars = [
+            f"    {p.baked(a.value)}"
+            for p, a in bound
+            if p.by_value and p.name not in computed
+        ]
         # MLX passes an input in the ``device`` or the ``constant`` address
         # space, so the body takes each buffer as a template parameter, of
         # the kernel's element type in the space MLX chose (_BUFFER_CAST).
         # The body keeps the buffers' own names; MLX's signature has
         # ``mlx_names``.
-        # Template parameters named as no buffer's name begins.
+        # Template parameters named as no parameter's name begins.
         tparam = "_helion_T"
-        while any(p.name.startswith(tparam) for p in pointers):
+        while any(n.startswith(tparam) for n in [*buffers, *computed]):
             tparam += "_"
         fn_params = [
             *(f"{tparam}{i} {p.name}" for i, p in enumerate(pointers)),
             *(f"{t} {n}" for t, n, _ in msl.attributes),
             *(f"threadgroup {t} (&{n})[{slots}]" for t, n, slots in msl.scratch),
+            *(f"const {t} {n}" for t, n, _ in runtime),
         ]
         typenames = ", ".join(f"typename {tparam}{i}" for i in range(len(pointers)))
         function = "\n".join(
@@ -189,16 +347,38 @@ class MetalLaunch:
                 *([f"template <{typenames}>"] if pointers else []),
                 f"inline void {fn}({', '.join(fn_params)}) {{",
                 *scalars,
+                *(line for name, line in msl.constexprs if name not in computed),
                 *msl.prologue,
                 *msl.body,
                 "}",
             ]
         )
+        helpers: set[str] = set()
+        types = {mlx_names[p.name]: p.type for p in pointers}
+        ranks = {
+            mlx_names[name]: cast("torch.Tensor", buffers[name].value).ndim
+            for name in inputs
+        }
+
+        def shape_of(mlx_name: str, d: int) -> str:
+            # MLX's shape counts the array's own elements; the last dim of
+            # an array of another dtype scales to the kernel's.
+            if d < ranks[mlx_name] - 1:
+                return f"long({mlx_name}_shape[{d}])"
+            return (
+                f"long({mlx_name}_shape[{d}] * sizeof({mlx_name}[0]) / "
+                f"{MSL_SCALAR_BYTES[types[mlx_name]]})"
+            )
+
         call_args = [
             *(f"_helion_buffer<{p.type}>({mlx_names[p.name]})" for p in pointers),
             *(a for _, _, a in msl.attributes),
             *(n for _, n, _ in msl.scratch),
         ]
+        for t, _, e in runtime:
+            # The shapes and the arithmetic are ``long``.
+            text = msl_size(e, shape_of, helpers)
+            call_args.append(text if t == "long" else f"{t}({text})")
         source = "\n".join(
             [
                 *(f"threadgroup {t} {n}[{slots}];" for t, n, slots in msl.scratch),
@@ -210,6 +390,7 @@ class MetalLaunch:
             [
                 _inline_c10("\n".join(msl.preamble)),
                 _BUFFER_CAST,
+                *(SIZE_HELPERS[op] for op in sorted(helpers)),
                 *msl.tables,
                 function,
             ]
@@ -236,7 +417,36 @@ class MetalLaunch:
                 if init_value == "captured"
                 else init_value
             ),
+            runtime_sizes=(
+                None
+                if sizes is None
+                else _runtime_sizes(sizes, self.threadgroup, inputs, outputs)
+            ),
         )
+
+
+def _runtime_sizes(
+    sizes: LaunchSizes,
+    threadgroup: tuple[int, int, int],
+    inputs: Sequence[str],
+    outputs: Sequence[str],
+) -> RuntimeSizes:
+    """A launch's :class:`RuntimeSizes`: its expressions of the kernel's
+    arguments' sizes, ``inputs`` and ``outputs`` named as in the launch."""
+    leaves = {symbol: ("size", name, d) for symbol, (name, d) in sizes.sizes.items()}
+    leaf = leaves.__getitem__
+    gx, gy, gz = (
+        size_expr(sympy.Mul(g, t), leaf)
+        for g, t in zip(sizes.grid, threadgroup, strict=True)
+    )
+    input_shapes, output_shapes = (
+        tuple(tuple(size_expr(e, leaf) for e in sizes.shapes[n]) for n in names)
+        for names in (inputs, outputs)
+    )
+    guards = dict.fromkeys(
+        guard for relation in sizes.guards for guard in size_guard(relation, leaf)
+    )
+    return RuntimeSizes((gx, gy, gz), input_shapes, output_shapes, tuple(guards))
 
 
 def capture_metal_launches(
@@ -264,6 +474,14 @@ def capture_metal_launches(
     that will run, capture on MPS tensors, with the ``num_sm`` of the GPU
     that will run it if that is another; CPU tensors suffice to read the
     code.
+
+    A kernel compiled with dynamic shapes runs one code at many sizes, so
+    each launch's ``sizes`` gives it at any sizes of its inputs: the host
+    code runs again on fake tensors of the same shapes with a symbol for
+    each dimension, which makes each value it computes from sizes an
+    expression of them, under the guards of the kernel's specialization
+    (``runtime_sizes``).  :meth:`MetalLaunch.to_mlx` reads such a launch's
+    sizes at run time.
     """
     args = kernel.normalize_args(*args)
     bound = kernel.bind(args)
@@ -271,7 +489,20 @@ def capture_metal_launches(
         raise exc.BackendUnsupported(
             bound.env.backend.name, "capture_metal_launches takes a Metal kernel"
         )
-    return record_launches(bound.compile_config(config), args, num_sm=num_sm)
+    entry = bound.compile_config(config)
+    launches = record_launches(entry, args, num_sm=num_sm)
+    if bound.settings.static_shapes:
+        return launches
+    sizes = launch_sizes(
+        bound,
+        args,
+        launches,
+        lambda symbolic, launcher: _run_host(entry, symbolic, launcher, num_sm),
+    )
+    return [
+        dataclasses.replace(launch, sizes=s)
+        for launch, s in zip(launches, sizes, strict=True)
+    ]
 
 
 def record_launches(
@@ -297,6 +528,19 @@ def record_launches(
         check_launcher_kwargs(kwargs)
         launches.append(metal_kernel.capture(grid, _block_dims, launch_args, _by_value))
 
+    _run_host(entry, args, record, num_sm)
+    return launches
+
+
+def _run_host(
+    entry: Callable[..., object],
+    args: Sequence[object],
+    launcher: Callable[..., None],
+    num_sm: int | None,
+) -> None:
+    """Run ``entry``, a Metal kernel's generated host function, on ``args``
+    with ``launcher``, its host code reading ``num_sm`` as the GPU's core
+    count (:func:`capture_metal_launches`)."""
     if num_sm is not None and num_sm < 1:
         raise ValueError(f"num_sm is a core count, at least 1: got {num_sm}")
 
@@ -305,12 +549,11 @@ def record_launches(
         from ... import runtime
 
         runtime._num_sm_override.set(functools.partial(_core_count, num_sm))
-        entry(*args, _launcher=record)
+        entry(*args, _launcher=launcher)
 
     # The override is set in a copy of the context, so it ends with the
     # capture and no other thread's host code reads it.
     contextvars.copy_context().run(run)
-    return launches
 
 
 def _core_count(
