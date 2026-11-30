@@ -20,6 +20,7 @@ import threading
 import time
 import traceback
 from types import TracebackType
+from typing import IO
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Callable
@@ -1127,76 +1128,169 @@ def _stable_hash(content: str) -> str:
     return hashlib.sha256(normalized.encode()).hexdigest()[:16]
 
 
+def _read_capture(tmp: IO[bytes]) -> str:
+    r"""The text captured in the file ``tmp``, read by position.
+
+    A process forked inside the capture inherited the descriptor and shares
+    its offset: a seek here would move the place its next write lands. Decoded
+    as a text-mode read does ("\r\n" and "\r" arrive as "\n").
+    """
+    if sys.platform == "win32":
+        # No ``os.pread`` there. A subprocess that inherited the handle
+        # shares its file pointer, as a forked child does the offset; no
+        # caller leaves one writing past its block.
+        tmp.seek(0)
+        data = tmp.read()
+    else:
+        data = bytearray()
+        while chunk := os.pread(tmp.fileno(), 1 << 20, len(data)):
+            data += chunk
+    text = data.decode("utf-8", errors="replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _flush_into_capture(
+    inheritable: dict[int, bool], block_error: BaseException | None = None
+) -> None:
+    """Flush ``sys.stdout`` and ``sys.stderr`` into the capture, on the
+    descriptors ``inheritable`` (each with whether it is inheritable);
+    ``block_error`` is what the captured block raised.
+
+    A flush that fails (the capture's filesystem is full) keeps its bytes,
+    and the next one writes them: after the descriptors were given back, to
+    the stream the text was captured from. They go to the null device
+    instead; where that cannot be opened (no descriptor left), they stay in
+    the buffer. The text of an interrupted flush goes there too, once the
+    other stream was flushed. Raises the first of the flushes' errors, an
+    interrupt among them ahead of any other; an interrupt while the text is
+    dropped is raised as it is. A flush's error is not raised over an
+    interrupt of the block (Ctrl-C), which a caller would take for a failed
+    compile: the block's interrupt goes on.
+    """
+    failed: list[tuple[IO[str], BaseException]] = []
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except BaseException as e:
+            failed.append((stream, e))
+    if not failed:
+        return
+    with contextlib.suppress(OSError), open(os.devnull, "wb") as null:
+        for fd, keep in inheritable.items():
+            os.dup2(null.fileno(), fd, keep)
+        for stream, _ in failed:
+            _flush_quietly(stream)
+    errors = [error for _, error in failed]
+    interrupts = [e for e in errors if not isinstance(e, Exception)]
+    if interrupts:
+        raise interrupts[0]
+    if block_error is None or isinstance(block_error, Exception):
+        raise errors[0]
+
+
+def _flush_quietly(stream: IO[str]) -> None:
+    # (an error here is the same failure again; an interrupt is not held)
+    with contextlib.suppress(Exception):
+        stream.flush()
+
+
+def _capture_descriptors(
+    stack: contextlib.ExitStack, fds: list[int], result: list[str]
+) -> None:
+    """Point ``fds`` (the descriptors of stdout and stderr) at a capture
+    file, which takes C/C++ output (Triton's LLVM and MLIR passes) as well
+    as Python's. ``stack`` undoes it, last step first, each step whatever
+    the others did: flush the streams, give each descriptor back and close
+    its saved copy, read the text into ``result``, close the file.
+
+    The file is one the system removes by itself (unnamed from the start
+    where the filesystem supports O_TMPFILE, otherwise unlinked as soon as
+    it is made on POSIX and deleted on close on Windows): an autotune
+    worker killed inside the block (a timeout, a cancelled render) never
+    reaches a cleanup. A file rather than a pipe, which would deadlock on
+    output larger than its buffer.
+    """
+    tmp = stack.enter_context(tempfile.TemporaryFile())
+
+    def read() -> None:
+        result[0] = _read_capture(tmp)
+
+    stack.callback(read)
+    # Whether each descriptor is inheritable: ``dup2`` makes its target
+    # inheritable unless told otherwise.
+    inheritable: dict[int, bool] = {}
+    saved: dict[int, int] = {}
+    # (stdout and stderr may share a descriptor)
+    for fd in dict.fromkeys(fds):
+        inheritable[fd] = os.get_inheritable(fd)
+        saved[fd] = os.dup(fd)
+        stack.callback(os.close, saved[fd])
+    # Every descriptor is saved before any is redirected. Each restore is
+    # registered just before its redirect: a descriptor is given back once
+    # its redirect was attempted, and not when an earlier step failed.
+    for fd, keep in inheritable.items():
+        stack.callback(os.dup2, saved[fd], fd, keep)
+        os.dup2(tmp.fileno(), fd, keep)
+
+    def flush(
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        _flush_into_capture(inheritable, exc)
+
+    stack.push(flush)
+
+
+def _capture_python_streams(stack: contextlib.ExitStack, result: list[str]) -> None:
+    """Capture what Python writes to ``sys.stdout`` and ``sys.stderr``, for
+    streams without a descriptor (under pytest, say); ``stack`` puts the
+    streams back and reads the text into ``result``."""
+    stdout, stderr = io.StringIO(), io.StringIO()
+    saved = sys.stdout, sys.stderr
+
+    def read() -> None:
+        result[0] = stdout.getvalue() + stderr.getvalue()
+
+    def restore() -> None:
+        sys.stdout, sys.stderr = saved
+
+    stack.callback(read)
+    # Both streams are saved, and their restore registered, before either
+    # is replaced: an interrupt between the two leaves neither on a capture.
+    stack.callback(restore)
+    sys.stdout = stdout
+    sys.stderr = stderr
+
+
 @contextlib.contextmanager
 def capture_output() -> Iterator[list[str]]:
     """
     Context manager that captures stdout and stderr written during its scope.
 
     Yields a single-element list; after the block exits ``result[0]`` contains
-    the captured text.  The original file descriptors are restored on exit even
-    if an exception is raised.
+    the captured text.  The original streams are restored on exit even if an
+    exception is raised.
 
-    Captures at the file-descriptor level (via a temporary file) so that C/C++
-    output from Triton's LLVM/MLIR compiler passes is captured in addition to
-    Python-level ``print()`` calls.  A temporary file is used instead of a pipe
-    to avoid deadlocks when the captured output exceeds the pipe buffer size.
+    Captures at the file-descriptor level (``_capture_descriptors``), and at
+    the Python level where sys.stdout/sys.stderr don't have file descriptors
+    (``_capture_python_streams``).
 
-    Falls back to Python-level capture when running in environments like pytest
-    where sys.stdout/sys.stderr don't have file descriptors.
+    The block must leave ``sys.stdout``, ``sys.stderr`` and their descriptors
+    open and in place.  The redirect is the whole process's: captures from
+    two threads at once are not supported.
     """
-    result: list[str] = [""]
+    result = [""]
     sys.stdout.flush()
     sys.stderr.flush()
-
-    # Check if we can use file descriptor level capture
-    stdout_fd: int | None = None
-    stderr_fd: int | None = None
-    try:
-        stdout_fd = sys.stdout.fileno()
-        stderr_fd = sys.stderr.fileno()
-        use_fd_capture = True
-    except (AttributeError, io.UnsupportedOperation):
-        # Fall back to Python-level capture (e.g., in pytest or other test frameworks)
-        use_fd_capture = False
-
-    if use_fd_capture:
-        # File descriptor level capture (captures C/C++ output from Triton)
-        assert stdout_fd is not None and stderr_fd is not None
-        saved_stdout_fd = os.dup(stdout_fd)
-        saved_stderr_fd = os.dup(stderr_fd)
-        tmp_fd, tmp_path = tempfile.mkstemp()
+    with contextlib.ExitStack() as stack:
         try:
-            os.dup2(tmp_fd, stdout_fd)
-            os.dup2(tmp_fd, stderr_fd)
-            os.close(tmp_fd)
-            yield result
-        finally:
-            sys.stdout.flush()
-            sys.stderr.flush()
-            os.dup2(saved_stdout_fd, stdout_fd)
-            os.dup2(saved_stderr_fd, stderr_fd)
-            os.close(saved_stdout_fd)
-            os.close(saved_stderr_fd)
-            try:
-                result[0] = Path(tmp_path).read_text(encoding="utf-8", errors="replace")
-            finally:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-    else:
-        # Python-level capture (fallback for pytest and similar environments)
-        captured_stdout = io.StringIO()
-        captured_stderr = io.StringIO()
-        old_stdout = sys.stdout
-        old_stderr = sys.stderr
-
-        try:
-            sys.stdout = captured_stdout
-            sys.stderr = captured_stderr
-            yield result
-        finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
-            result[0] = captured_stdout.getvalue() + captured_stderr.getvalue()
+            fds = [stream.fileno() for stream in (sys.stdout, sys.stderr)]
+        except (AttributeError, io.UnsupportedOperation):
+            _capture_python_streams(stack, result)
+        else:
+            _capture_descriptors(stack, fds, result)
+        yield result
 
 
 def dump_triton_failure(
