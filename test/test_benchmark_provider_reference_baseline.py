@@ -27,6 +27,9 @@ from torch.utils._pytree import _deregister_pytree_node
 from torch.utils._pytree import register_pytree_node
 
 import helion
+from helion._testing import skipUnlessBackends
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner.accuracy import _chunked_assert_close
@@ -34,14 +37,18 @@ from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
 from helion.autotuner.accuracy import same_values
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
+from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
+from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_DRAWS
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import _BaselineAttemptFailure
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.handoff_evaluation import _assert_exact
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.precompile_future import RemoteError
 from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
+import helion.language as hl
 from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
@@ -396,6 +403,209 @@ def test_an_unrecoverable_error_from_a_sampled_config_stops_the_search() -> None
         raise AssertionError("the unrecoverable error was swallowed")
 
 
+def test_samples_that_reach_the_compiler_still_count() -> None:
+    # A sample the compiler accepts counts whether or not it then runs, and
+    # one refused at compile time does not: the baseline gives up after
+    # _MAX_SAMPLED_BASELINE_ATTEMPTS accepted samples, however many refused
+    # ones come between them.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: False, compiles=lambda c: c.config.get("accepted") is True
+    )
+    provider._sampled_baseline_configs = lambda count, tried: (  # pyrefly: ignore[bad-assignment]
+        helion.Config(block_sizes=[16 + index], mode="simt", accepted=index % 2 == 1)
+        for index in range(count)
+    )
+    with pytest.raises(
+        helion.exc.InvalidConfig, match="Autotuning reference config failed"
+    ):
+        provider._compute_reference_baseline()
+    sampled = compiled[_MAX_REFERENCE_BASELINE_ATTEMPTS:]
+    assert len(sampled) == 2 * _MAX_SAMPLED_BASELINE_ATTEMPTS
+    accepted = [c.config["accepted"] for c in sampled]
+    assert accepted.count(True) == _MAX_SAMPLED_BASELINE_ATTEMPTS
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _add_one(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(out.size()):
+        out[tile] = x[tile] + 1
+    return out
+
+
+@functools.cache
+def _bound_add_one() -> Any:
+    """``_add_one`` bound on CPU (``cpu_bind``): a real cute config spec."""
+    with cpu_target():
+        return cpu_bind(_add_one, (torch.zeros(64),))
+
+
+def _refusing_provider(
+    refused: int,
+) -> tuple[LocalBenchmarkProvider, list[helion.Config]]:
+    """A provider of ``_add_one`` bound on CPU, with its real config spec --
+    the reference config, its shrinks, the random configs the baseline
+    samples, the cute backend's classification -- whose code generation
+    refuses the first ``refused`` configs it sees with
+    ``BackendUnsupported``, as the cute backend's does; a config it
+    accepts compiles to a stand-in of the kernel, which runs on CPU.
+    Returns the provider and the configs code generation saw."""
+    bound = _bound_add_one()
+    generated: list[helion.Config] = []
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        generated.append(config)
+        if len(generated) <= refused:
+            raise helion.exc.BackendUnsupported(
+                "cute", "a barrier its lane loop cannot place"
+            )
+        return lambda x: x + 1
+
+    provider = object.__new__(LocalBenchmarkProvider)
+    provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+        compile_config=compile_config,
+        env=bound.env,
+        format_kernel_decorator=bound.format_kernel_decorator,
+        maybe_log_repro=bound.maybe_log_repro,
+    )
+    provider.config_spec = bound.config_spec
+    provider.settings = bound.settings
+    provider.args = (torch.zeros(64),)
+    provider.log = _Log()  # pyrefly: ignore[bad-assignment]
+    return provider, generated
+
+
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize("refused_samples", [2, _MAX_SAMPLED_BASELINE_ATTEMPTS + 2])
+def test_samples_refused_in_code_generation_do_not_count(refused_samples: int) -> None:
+    # var_mean_3b8a231721ed_1918a7da's BatchNorm: the cute backend refuses
+    # its reference config, the shrinks and 87% of its random configs in
+    # code generation, so all eight samples were refused in 30% of cold
+    # compiles.  A refused sample reaches no compiler and does not count:
+    # here the reference, its three shrinks and the first samples are
+    # refused, and the next sample is the baseline.  The samples are the
+    # compiler's seeds first, then random configs drawn one at a time as
+    # they are tried (``_sampled_baseline_configs``): two refusals stay
+    # among the seeds, ten reach the random draws.
+    refused = _MAX_REFERENCE_BASELINE_ATTEMPTS + refused_samples
+    provider, generated = _refusing_provider(refused)
+    with cpu_target():
+        seeds = [
+            config
+            for _, config in ConfigGeneration(
+                provider.config_spec
+            ).seed_flat_config_pairs()
+        ]
+    with (
+        cpu_target(),
+        patch.object(
+            ConfigGeneration,
+            "random_config",
+            autospec=True,
+            side_effect=ConfigGeneration.random_config,
+        ) as draws,
+    ):
+        output, _args = provider._compute_reference_baseline()
+    assert len(generated) == refused + 1
+    assert [c.config["block_sizes"] for c in generated[:4]] == [[32], [16], [8], [4]]
+    sampled = generated[_MAX_REFERENCE_BASELINE_ATTEMPTS:]
+    assert sampled[: len(seeds)] == seeds[: len(sampled)]
+    assert draws.call_count == max(0, len(sampled) - len(seeds))
+    assert torch.equal(output, torch.ones(64))
+    assert provider.log.warnings[-1].startswith(  # pyrefly: ignore[missing-attribute]
+        f"Using the sampled config {generated[-1]}"
+    )
+
+
+@skipUnlessBackends(["cute"])
+def test_a_kernel_refused_at_every_sample_still_raises() -> None:
+    # The draws are bounded: a kernel the backend refuses everywhere reports
+    # the reference's refusal after _MAX_SAMPLED_BASELINE_DRAWS samples.
+    provider, generated = _refusing_provider(refused=1000)
+    with (
+        cpu_target(),
+        pytest.raises(
+            helion.exc.InvalidConfig,
+            match="Autotuning reference config failed while computing baseline",
+        ) as raised,
+    ):
+        provider._compute_reference_baseline()
+    assert len(generated) == (
+        _MAX_REFERENCE_BASELINE_ATTEMPTS + _MAX_SAMPLED_BASELINE_DRAWS
+    )
+    assert isinstance(raised.value.__cause__, helion.exc.BackendUnsupported)
+
+
+def test_a_sample_counts_unless_every_rank_refused_it() -> None:
+    # The ranks of a distributed search draw the same samples (each draw
+    # syncs a seed between them), so they count each alike, or one would
+    # draw on alone.  Here this rank's code generation refuses every sample
+    # and the peer's run fails them: every rank counts them, and gives up
+    # after eight.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: True, compiles=lambda c: False
+    )
+    provider._sampled_baseline_configs = lambda count, tried: (  # pyrefly: ignore[bad-assignment]
+        helion.Config(block_sizes=[16 + index], mode="simt") for index in range(count)
+    )
+    agreed: list[object] = []
+
+    def all_gather_object(
+        obj: object, process_group_name: str | None = None
+    ) -> list[object]:
+        agreed.append(obj)
+        return [obj, (False, False)]
+
+    with (
+        patch.object(benchmark_provider_module, "all_gather_object", all_gather_object),
+        pytest.raises(
+            helion.exc.InvalidConfig, match="Autotuning reference config failed"
+        ),
+    ):
+        provider._compute_reference_baseline()
+    assert agreed == [(False, True)] * _MAX_SAMPLED_BASELINE_ATTEMPTS
+    assert len(compiled) == (
+        _MAX_REFERENCE_BASELINE_ATTEMPTS + _MAX_SAMPLED_BASELINE_ATTEMPTS
+    )
+
+
+def test_a_sample_that_ran_on_one_rank_only_is_not_the_baseline() -> None:
+    # A sample is the baseline where it ran on every rank: the first runs
+    # here but fails on the peer, and every rank goes on to the second.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, warnings = _provider(
+        spec, lambda config: True, compiles=lambda c: c.config.get("sampled") is True
+    )
+    sampled = [
+        helion.Config(block_sizes=[16], mode="simt", sampled=True),
+        helion.Config(block_sizes=[32], mode="simt", sampled=True),
+    ]
+    provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
+    peer = iter([(False, False), (True, False)])
+
+    def all_gather_object(
+        obj: object, process_group_name: str | None = None
+    ) -> list[object]:
+        return [obj, next(peer)]
+
+    with patch.object(
+        benchmark_provider_module, "all_gather_object", all_gather_object
+    ):
+        output, _args = provider._compute_reference_baseline()
+    assert [c.config["block_sizes"][0] for c in compiled] == [8, 4, 2, 1, 16, 32]
+    assert torch.equal(output, torch.ones(4))
+    assert warnings[-2] == f"Sampled baseline config {sampled[0]} failed on a peer rank"
+    assert warnings[-1].startswith(f"Using the sampled config {sampled[1]}")
+
+
 def test_a_baseline_holding_only_nans_is_warned_about() -> None:
     # The accuracy check counts a NaN that matches a NaN as accurate: a
     # baseline config that produces only NaNs (an overflow, say) passes every
@@ -599,6 +809,7 @@ def _pool_provider(
     compiled: list[int] | None = None,
     args: tuple[torch.Tensor, ...] | None = None,
     classify: Callable[[Exception], str] = lambda error: "raise",
+    refused: int = 0,
     **settings: Any,
 ) -> tuple[LocalBenchmarkProvider, list[int], _Log]:
     """A provider of ``args`` (four zeros by default) built as a search
@@ -609,11 +820,17 @@ def _pool_provider(
     block size to the input; returns the block sizes that ran in-process,
     and adds those compiled to ``compiled``.  A compiled config is a plain
     callable, which reaches no Triton launch a fork precompile could
-    intercept."""
+    intercept.  Code generation refuses the first ``refused`` configs with
+    ``InvalidConfig``."""
     ran: list[int] = []
     log = _Log()
+    generated = 0
 
     def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        nonlocal generated
+        generated += 1
+        if generated <= refused:
+            raise helion.exc.InvalidConfig(f"{config.config} is refused here")
         size = max(config.config["block_sizes"])
         if compiled is not None:
             compiled.append(size)
@@ -1041,6 +1258,61 @@ def test_a_peer_ranks_failed_code_generation_keeps_this_rank_from_precompiling()
         provider.cleanup()
     (fallback,) = log.warnings
     assert "(on a peer rank, InvalidConfig: too many registers)" in fallback
+
+
+def test_samples_every_rank_refused_in_its_own_words_do_not_count() -> None:
+    # With a precompile pool the ranks share how code generation went: a
+    # rank whose refusal is worded otherwise than rank 0's fails the attempt
+    # with rank 0's (``on_a_peer``), and its own refusal still leaves the
+    # sample uncounted.  Both ranks refuse the reference, its three shrinks
+    # and ten samples; the eleventh sample is the baseline.
+    refused = _MAX_REFERENCE_BASELINE_ATTEMPTS + _MAX_SAMPLED_BASELINE_ATTEMPTS + 2
+    peer_refusal = _BaselineAttemptFailure(
+        "BackendUnsupported: Backend 'triton' does not support: rank 0's words",
+        back_off=True,
+    )
+    peer_refused = False
+    agreed: list[object] = []
+
+    def all_gather_object(
+        obj: object, process_group_name: str | None = None
+    ) -> list[object]:
+        nonlocal peer_refused
+        if obj is None or isinstance(obj, _BaselineAttemptFailure):
+            # Code generation (or the precompile) went on rank 0 as here, its
+            # refusals in other words; rank 0's failure, first, is shared.
+            peer_refused = obj is not None
+            return [peer_refusal if peer_refused else None, obj]
+        agreed.append(obj)
+        return [(not peer_refused, peer_refused), obj]
+
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    with (
+        patch.object(benchmark_provider_module, "all_gather_object", all_gather_object),
+        patch.object(PrecompileFuture, "create", side_effect=_skip_precompile),
+        patch.object(
+            LocalBenchmarkProvider,
+            "_sampled_baseline_configs",
+            lambda self, count, tried: (
+                helion.Config(block_sizes=[64 + index], mode="simt")
+                for index in range(count)
+            ),
+        ),
+    ):
+        provider, ran, _log = _pool_provider(
+            spec,
+            classify=lambda error: "warn",
+            refused=refused,
+            autotune_precompile="fork",
+        )
+    try:
+        samples = refused - _MAX_REFERENCE_BASELINE_ATTEMPTS
+        assert agreed == [(False, True)] * samples + [(True, False)]
+        assert ran == [64 + samples]
+    finally:
+        provider.cleanup()
 
 
 @pytest.mark.parametrize(
