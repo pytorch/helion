@@ -19,6 +19,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import LogLines
 from helion._testing.search_harness import llm_reply_configs
@@ -396,6 +397,7 @@ class TestLLMGuidedSearch(TestCase):
         )
 
     @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_autotune_runs_full_llm_guided_loop_with_mocked_provider(self):
         """LLM-guided search runs the public round loop with mocked LLM and benchmark backends."""
 
@@ -410,7 +412,6 @@ class TestLLMGuidedSearch(TestCase):
                 log,
                 autotune_metrics,
             ) -> None:
-                del kernel, settings, config_spec, args, log, autotune_metrics
                 self.mutated_arg_indices: list[int] = []
                 self.setup_called = False
                 self.cleanup_called = False
@@ -1898,7 +1899,6 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 log,
                 autotune_metrics,
             ) -> None:
-                del kernel, settings, config_spec, args, log, autotune_metrics
                 self.mutated_arg_indices: list[int] = []
                 self.setup_called = False
                 self.cleanup_called = False
@@ -2504,6 +2504,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
 @pytest.mark.cpu_only
 class TestLLMSearchUnderConfigOverrides(TestCase):
     """``autotune_config_overrides`` reach the configs an LLM-guided search
