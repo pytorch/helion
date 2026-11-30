@@ -5,12 +5,17 @@ The source, ``helion._testing.nvfp4_kv_attention.nvfp4_kv_prefill_attention``, r
 the int32 device tensor ``pos = [kv_len, q_offset]``.  The CPU tests bind it for a modelled RTX 5090 (capability
 12.0): both layer kinds over several cache, ring and window sizes take the plan with the constants of their shapes,
 and kernels that differ from the source in one captured scalar, the positions they read, the softmax base, the root
-grid or the head tile are not proved; the knobs of the lowering the plan displaces collapse to their defaults.  The
-CPU tests also compile the kernels the GPU tests run for sm_120a without a device.  The GPU tests (SM120, and SM100,
-where the kernels bind as for SM120 and the plan's runtime, which has no SM120-only instruction, compiles for the
-device) compare the plan with an fp32 reference over the decoded cache and with eager Helion, and run one compiled
-kernel at several positions; the cache rows that hold no key, and the memory past each cache tensor, decode to NaN,
-so a read outside the visible keys (the sweep's last block past the query) shows in the output.
+grid or the head tile are not proved; the knobs of the lowering the plan displaces collapse to their
+defaults.  ``nvfp4_kv_prefill_attention_gate_mxfp8`` (the output gate and MXFP8 quantization of the output
+projection's input) takes the plan's gated epilogue; other gates, exponents or roundings do not, and its attention
+is proved by the same matcher as the plain one.  The CPU tests also compile the kernels the GPU tests run for sm_120a
+without a device.  The GPU tests (SM120, and SM100, where the kernels bind as for SM120 and the plan's runtime, which
+has no SM120-only instruction, compiles for the device) compare the plan with an fp32 reference over the decoded
+cache and with eager Helion, and run one compiled kernel at several positions; the cache rows that hold no key, and
+the memory past each cache tensor, decode to NaN, so a read outside the visible keys (the sweep's last block past
+the query) shows in the output.  The gated epilogue's codes and scales must be bit-identical to the source's gate
+(Triton's ``tl.sigmoid``) and quantizer applied to the plan's bf16 output, NaN gates included, and agree with the
+gated source run eagerly.
 """
 
 from __future__ import annotations
@@ -21,9 +26,12 @@ import inspect
 import random
 import re
 from typing import TYPE_CHECKING
+from typing import cast
 
 import pytest
 import torch
+import triton
+import triton.language as tl
 
 import helion
 from helion._compiler.cute.nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
@@ -36,13 +44,17 @@ from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfFn
+from helion._testing import skipIfNotCUDA
 from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import not_sm100_or_sm120
 from helion._testing.cute_sm120 import sm100_as_sm120
+from helion._testing.nvfp4_kv_attention import gate_mxfp8_reference
 from helion._testing.nvfp4_kv_attention import nvfp4_kv_attention_args
 from helion._testing.nvfp4_kv_attention import nvfp4_kv_attention_reference
 from helion._testing.nvfp4_kv_attention import nvfp4_kv_prefill_attention
+from helion._testing.nvfp4_kv_attention import nvfp4_kv_prefill_attention_gate_mxfp8
+from helion._testing.nvfp4_kv_attention import output_gate_args
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -120,9 +132,13 @@ def test_source_kernel_takes_the_plan(shape: tuple[int, int, int, int]) -> None:
     assert "scale * 1.4426950408889634" in source
 
 
-def _variant(tmp_path: Path, *replacements: tuple[str, str]) -> Kernel[torch.Tensor]:
-    """``nvfp4_kv_prefill_attention`` with its source edited, as a cute kernel."""
-    source = inspect.getsource(nvfp4_kv_prefill_attention)
+def _variant(
+    tmp_path: Path,
+    *replacements: tuple[str, str],
+    fn: Callable[..., object] = nvfp4_kv_prefill_attention,
+) -> Kernel[torch.Tensor]:
+    """``fn`` (``nvfp4_kv_prefill_attention`` by default) with its source edited, as a cute kernel."""
+    source = inspect.getsource(fn)
     for old, new in replacements:
         assert old in source
         source = source.replace(old, new)
@@ -131,7 +147,7 @@ def _variant(tmp_path: Path, *replacements: tuple[str, str]) -> Kernel[torch.Ten
         "import torch\n\nimport helion.language as hl\n"
         "from helion._testing.nvfp4_kv_attention import _e2m1\n\n\n" + source
     )
-    return _kernel(load_generated_module(path).nvfp4_kv_prefill_attention)
+    return _kernel(getattr(load_generated_module(path), fn.__name__))
 
 
 _SIGNATURE = (
@@ -248,26 +264,134 @@ def test_output_sharing_an_input_storage_is_not_proved(tmp_path: Path) -> None:
             assert bound.config_spec.cute_nvfp4_attention_available is proved
 
 
-# Compiled kernels of the GPU tests, (lq, kv_len, window, lk, BN, newest keys first, warps, fast_math): every key
-# block, both sweep directions and warp counts, both layer kinds (a ring that wraps, a cache of eight rows) and
-# Settings.fast_math.
-_COMPILED = {
-    "global_bn64_forward": (256, 1000, 0, 1024, 64, False, 4, False),
-    "global_bn16_newest_first": (256, 256, 0, 1024, 16, True, 4, False),
-    "global_tiny": (8, 8, 0, 8, 64, False, 4, False),
-    "sliding_ring_wraps_bn48": (384, 900, 128, 511, 48, True, 4, False),
-    "sliding_bn32_warps8": (128, 128, 64, 191, 32, False, 8, False),
-    "sliding_fast_math": (256, 600, 256, 1024, 64, True, 4, True),
+def _gated_args(
+    lq: int, kv_len: int, window: int, lk: int, row_stride: int | None
+) -> tuple[object, ...]:
+    """The arguments of ``nvfp4_kv_prefill_attention_gate_mxfp8``."""
+    q, kq, ks, kg, vq, vs, vg, pos, window, scale = nvfp4_kv_attention_args(
+        lq, kv_len, window, lk
+    )
+    device = cast("torch.Tensor", q).device
+    gate = output_gate_args(lq, 32, row_stride=row_stride, device=device, seed=kv_len)
+    return q, kq, ks, kg, vq, vs, vg, pos, gate, window, scale
+
+
+# (lq, kv_len, window, lk, gate row stride): the gate dense, or the gate columns of the model's fused qkv
+# projection
+_GATED_VARIANTS = {
+    "global": (256, 1000, 0, 1024, None),
+    "global_qkv_gate": (256, 1000, 0, 1024, 8704),
+    "sliding_qkv_gate": (256, 600, 256, 1024, 8704),
+    "sliding_lq_gt_lk": (1024, 2000, 128, 511, None),
 }
+
+
+@pytest.mark.parametrize("shape", _GATED_VARIANTS.values(), ids=_GATED_VARIANTS.keys())
+def test_gated_epilogue_takes_the_plan(
+    shape: tuple[int, int, int, int, int | None],
+) -> None:
+    lq, kv_len, window, lk, row_stride = shape
+    with _sm120_target():
+        bound = _kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8, autotune_effort="none"
+        )._bind_isolated(_gated_args(lq, kv_len, window, lk, row_stride))
+        assert bound.config_spec.cute_nvfp4_attention_available
+        source = bound.to_code(bound.config_spec.default_config())
+    (plan,) = _plans(source)
+    assert (plan["window"], plan["lk"], plan["lq"]) == (window, lk, lq)
+    # the launch writes the MXFP8 codes and scales in place of the bf16 output
+    assert plan["gate_stride"] == (row_stride or 32 * 128)
+    assert {"attn_gate_idx", "attn_mx_codes_idx", "attn_mx_scales_idx"} <= set(plan)
+    assert "attn_out_idx" not in plan
+
+
+_GATED_NOT_PROVED = {
+    # sigmoid(gate) kept in fp32: the model rounds it to bf16 before the product
+    "unrounded_sigmoid": ("torch.sigmoid(g4[tile_m, kvh, :, :].to(torch.float32)).to(torch.bfloat16)",
+                          "torch.sigmoid(g4[tile_m, kvh, :, :].to(torch.float32))"),
+    # the OCP floor(log2(amax)) - 8 style exponent instead of the quantizer's rounded-up one
+    "floor_exponent": ("e = biased - 127 + ((bits & 8388607) != 0).to(torch.int32)", "e = biased - 127 - 8"),
+    # scales biased by 126
+    "scale_bias": ("s3[tile_m, kvh, :] = (e + 127)", "s3[tile_m, kvh, :] = (e + 126)"),
+    # the quantizer's ratio 1/447
+    "ratio": ("(1.0 / 448.0)", "(1.0 / 447.0)"),
+    # codes not saturated
+    "unsaturated_codes": ("q8 = (blocks * inv_scale[:, :, None]).clamp(-448.0, 448.0)",
+                          "q8 = blocks * inv_scale[:, :, None]"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "replacement", _GATED_NOT_PROVED.values(), ids=_GATED_NOT_PROVED.keys()
+)
+def test_other_gated_epilogues_are_not_proved(
+    tmp_path: Path, replacement: tuple[str, str]
+) -> None:
+    kernel = _variant(tmp_path, replacement, fn=nvfp4_kv_prefill_attention_gate_mxfp8)
+    with _sm120_target():
+        bound = kernel._bind_isolated(_gated_args(256, 1000, 0, 1024, 8704))
+        assert not bound.config_spec.cute_nvfp4_attention_available
+
+
+def test_gate_rows_must_be_16_byte_aligned() -> None:
+    # the epilogue reads every gate row with 16-byte loads: a row stride that is not a multiple of 8 is not proved
+    with _sm120_target():
+        bound = _kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8, autotune_effort="none"
+        )._bind_isolated(_gated_args(256, 1000, 0, 1024, 4100))
+        assert not bound.config_spec.cute_nvfp4_attention_available
+
+
+def test_gated_outputs_sharing_an_input_storage_are_not_proved(tmp_path: Path) -> None:
+    # The MXFP8 codes and scales are outputs: codes in the storage of the K codes (2 x 8192 x 64 bytes, the bytes of
+    # the 256 x 4096 codes) are not proved.  The source's fresh ``torch.empty`` codes are.
+    args = _gated_args(256, 1000, 0, 8192, None)
+    codes = "codes = torch.empty([lq, hq * d], dtype=torch.uint8, device=q.device)"
+    for kernel, proved in (
+        (_kernel(nvfp4_kv_prefill_attention_gate_mxfp8, autotune_effort="none"), True),
+        (
+            _variant(
+                tmp_path,
+                (codes, "codes = kq.view(lq, hq * d)"),
+                fn=nvfp4_kv_prefill_attention_gate_mxfp8,
+            ),
+            False,
+        ),
+    ):
+        with _sm120_target():
+            bound = kernel._bind_isolated(args)
+            assert bound.config_spec.cute_nvfp4_attention_available is proved
+
+
+# Compiled kernels of the GPU tests, (source, lq, kv_len, window, lk, gate row stride, BN, newest keys first, warps,
+# fast_math): every key block, both sweep directions and warp counts, both layer kinds (a ring that wraps, a cache of
+# eight rows), Settings.fast_math, and the gated epilogue over a dense gate and the gate columns of a fused
+# projection.
+_COMPILED = {
+    "global_bn64_forward": (nvfp4_kv_prefill_attention, 256, 1000, 0, 1024, None, 64, False, 4, False),
+    "global_bn16_newest_first": (nvfp4_kv_prefill_attention, 256, 256, 0, 1024, None, 16, True, 4, False),
+    "global_tiny": (nvfp4_kv_prefill_attention, 8, 8, 0, 8, None, 64, False, 4, False),
+    "sliding_ring_wraps_bn48": (nvfp4_kv_prefill_attention, 384, 900, 128, 511, None, 48, True, 4, False),
+    "sliding_bn32_warps8": (nvfp4_kv_prefill_attention, 128, 128, 64, 191, None, 32, False, 8, False),
+    "sliding_fast_math": (nvfp4_kv_prefill_attention, 256, 600, 256, 1024, None, 64, True, 4, True),
+    "gated_global_qkv_gate": (nvfp4_kv_prefill_attention_gate_mxfp8, 256, 1000, 0, 1024, 8704, 64, True, 4, False),
+    "gated_sliding_dense_gate": (nvfp4_kv_prefill_attention_gate_mxfp8, 256, 600, 256, 1024, None, 16, False, 4, False),
+}  # fmt: skip
 
 
 @pytest.mark.parametrize("compiled", _COMPILED.values(), ids=_COMPILED.keys())
 def test_plan_compiles_for_sm120a(compiled: tuple[object, ...]) -> None:
     # Each kernel the GPU tests run, compiled offline for sm_120a as its launch on an RTX 5090 compiles it: the
-    # runtime's f16 MMAs over the decoded cache, and exp2 flushing subnormals under fast_math only.
-    lq, kv_len, window, lk, bn, rev, warps, fast_math = compiled
-    args = nvfp4_kv_attention_args(lq, kv_len, window, lk)
-    kernel = _kernel(config=_config(bn, rev, warps), fast_math=fast_math)
+    # runtime's f16 MMAs over the decoded cache, exp2 flushing subnormals under fast_math only, and the gated
+    # epilogue's saturating E4M3 conversion.
+    fn, lq, kv_len, window, lk, row_stride, bn, rev, warps, fast_math = compiled
+    gated = fn is nvfp4_kv_prefill_attention_gate_mxfp8
+    args = (
+        _gated_args(lq, kv_len, window, lk, row_stride)
+        if gated
+        else nvfp4_kv_attention_args(lq, kv_len, window, lk)
+    )
+    kernel = _kernel(fn, config=_config(bn, rev, warps), fast_math=fast_math)
     module = compile_sm120_offline(kernel, args)
     (plan,) = _plans(module.source)
     assert (plan["bn"], plan["rev"], plan["warps"], plan["window"]) == (
@@ -281,6 +405,7 @@ def test_plan_compiles_for_sm120a(compiled: tuple[object, ...]) -> None:
         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"
     }
     assert ("ex2.approx.ftz.f32" in module.instructions("ex2")) == fast_math
+    assert ("cvt.rn.satfinite.e4m3x2.f32" in module.instructions("cvt")) == gated
 
 
 def test_config_normalization() -> None:
@@ -362,6 +487,84 @@ def _config(bn: int = 64, rev: bool = True, warps: int = 4) -> helion.Config:
         cute_nvfp4_attn_rev=rev,
         cute_nvfp4_attn_warps=warps,
     )
+
+
+# (source, BN, newest keys first, fast_math) -> kernel: a kernel binds and compiles each argument layout once,
+# so the gated comparisons that share a configuration and shapes compile it once per module
+_KERNELS: dict[tuple[object, ...], Kernel[torch.Tensor]] = {}
+
+
+def _cached_kernel(
+    fn: Callable[..., object], bn: int, rev: bool, fast_math: bool
+) -> Kernel[torch.Tensor]:
+    key = (fn, bn, rev, fast_math)
+    if key not in _KERNELS:
+        _KERNELS[key] = _kernel(fn, config=_config(bn, rev), fast_math=fast_math)  # pyrefly: ignore[bad-argument-type]
+    return _KERNELS[key]
+
+
+@triton.jit
+def _sigmoid_kernel(x_ptr, y_ptr, n, block: tl.constexpr):
+    i = tl.program_id(0) * block + tl.arange(0, block)
+    tl.store(y_ptr + i, tl.sigmoid(tl.load(x_ptr + i, i < n)), i < n)
+
+
+def _triton_sigmoid(x: torch.Tensor) -> torch.Tensor:
+    """fp32 ``tl.sigmoid``, the sigmoid of the model's fused output-gate kernel (an Inductor Triton kernel)."""
+    x = x.contiguous()
+    y = torch.empty_like(x)
+    _sigmoid_kernel[(triton.cdiv(x.numel(), 1024),)](x, y, x.numel(), block=1024)
+    return y
+
+
+def _dequantize(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
+    """The fp32 values of MXFP8 codes ``[M, K]`` with UE8M0 scales ``[M, K / 32]``."""
+    m, k = codes.shape
+    values = codes.view(torch.float8_e4m3fn).float().view(m, k // 32, 32)
+    return (values * torch.exp2(scales.float() - 127)[..., None]).view(m, k)
+
+
+# Gates of the MXFP8 exponent's edges, one per 32-element block (one scale each): a zero sigmoid (a zero block, a
+# zero ratio), a bf16-subnormal sigmoid (subnormal products and an fp32-subnormal ratio), sigmoids whose products are
+# normal but whose ratio amax / 448 is an fp32 subnormal or barely normal, NaN (scale byte 254), 1 and 1/2.
+_EDGE_GATES = (float("-inf"), -88.0, -80.0, -70.0, float("nan"), float("inf"), 0.0)
+
+
+def _exponent_edge_gate(lq: int, hq: int = 32) -> torch.Tensor:
+    """A bf16 output gate ``[lq, hq * 128]`` whose 32-element blocks hold ``_EDGE_GATES``, by row and block."""
+    blocks = hq * 128 // 32
+    kind = (torch.arange(lq)[:, None] * 5 + torch.arange(blocks)[None, :]) % len(
+        _EDGE_GATES
+    )
+    gate = torch.tensor(_EDGE_GATES)[kind].repeat_interleave(32, 1)
+    return gate.to(device=DEVICE, dtype=torch.bfloat16)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@onlyBackends(["cute"])
+class TestNvfp4AttentionSourceGpu(TestCase):
+    def test_gated_source_is_the_reference_at_the_exponent_edges(self) -> None:
+        # Eager Helion runs the gated source as written (any CUDA GPU): its codes and scales are
+        # ``gate_mxfp8_reference`` of the plain source's eager output, bit for bit, at the exponent's edges
+        # (``_exponent_edge_gate``), the reference the plan's gated tests compare it with.  Eager tiles must be full
+        # (the source reshapes by block size).
+        lq, kv_len, window, lk = 256, 512, 0, 1024
+        args = list(nvfp4_kv_attention_args(lq, kv_len, window, lk, device=DEVICE))
+        gate = _exponent_edge_gate(lq)
+        config = helion.Config(block_sizes=[128, 128])
+        out = _kernel(ref_mode=helion.RefMode.EAGER, config=config)(*args)
+        codes, scales = _kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8,
+            ref_mode=helion.RefMode.EAGER,
+            config=config,
+        )(*args[:8], gate, *args[8:])
+        ref_codes, ref_scales = gate_mxfp8_reference(out, gate)
+        self.assertTrue(torch.equal(codes, ref_codes))
+        self.assertTrue(torch.equal(scales, ref_scales))
+        # Every edge occurs: the NaN blocks' byte 254 and the floor exponent of the zero and subnormal ratios.
+        self.assertEqual(int(scales.max()), 254)
+        self.assertGreater(int((scales == scales.min()).sum()), 2 * lq)
 
 
 @pytest.mark.cuda
@@ -550,3 +753,118 @@ class TestNvfp4AttentionSm120(TestCase):
             ref_mode=helion.RefMode.EAGER, config=helion.Config(block_sizes=[128, 128])
         )
         self.assertLess(_relative_error(out, eager(*args).float()), 2e-3)
+
+    def _check_gated(
+        self,
+        shape: tuple[int, int, int, int],
+        gate: torch.Tensor,
+        *,
+        bn: int = 64,
+        rev: bool = True,
+        empty: int = 0,
+        fast_math: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The gated epilogue's codes and scales against the source's gate and quantizer (Triton's sigmoid)
+        applied to the plan's bf16 output, bit for bit; the first ``empty`` query rows see no key."""
+        lq, kv_len, window, lk = shape
+        args = list(
+            nvfp4_kv_attention_args(
+                lq, kv_len, window, lk, device=DEVICE, seed=lq + kv_len
+            )
+        )
+        _poisoned_cache(args, kv_len)
+        out = _cached_kernel(nvfp4_kv_prefill_attention, bn, rev, fast_math)(*args)
+        fused = _cached_kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8, bn, rev, fast_math
+        )
+        codes, scales = fused(*args[:8], gate, *args[8:])
+        ref_codes, ref_scales = gate_mxfp8_reference(out, gate, sigmoid=_triton_sigmoid)
+        self.assertTrue(torch.equal(codes, ref_codes), (shape, bn, rev))
+        self.assertTrue(torch.equal(scales, ref_scales), (shape, bn, rev))
+        # rows that see no key: zero codes, scale byte 0 (2**-127)
+        self.assertTrue((codes[:empty] == 0).all() and (scales[:empty] == 0).all())
+        return codes, scales
+
+    def test_gated_epilogue_matches_the_unfused_tail(self) -> None:
+        # the gate columns of the model's fused [T, 8704] qkv projection output, a dense gate, both sweep
+        # directions, and Settings.fast_math, under which a NaN still propagates through the block maximum
+        def gate(lq: int, row_stride: int, seed: int) -> torch.Tensor:
+            return output_gate_args(lq, row_stride=row_stride, device=DEVICE, seed=seed)
+
+        self._check_gated((256, 1000, 0, 1024), gate(256, 8704, 1))
+        self._check_gated((256, 600, 256, 1024), gate(256, 4096, 2), bn=16, rev=False)
+        nan_gate = gate(256, 8704, 4)
+        nan_gate[9, 70] = float("nan")
+        _, scales = self._check_gated((256, 1000, 0, 1024), nan_gate, fast_math=True)
+        self.assertEqual(int(scales[9, 2]), 254)
+
+    def test_gated_epilogue_rows_that_see_no_key(self) -> None:
+        # a sliding layer whose first 513 query rows are older than its ring, queries before position 0
+        def gate(lq: int, seed: int) -> torch.Tensor:
+            return output_gate_args(lq, row_stride=8704, device=DEVICE, seed=seed)
+
+        self._check_gated((1024, 2000, 128, 511), gate(1024, 3), empty=513)
+        self._check_gated((256, 100, 0, 1024), gate(256, 5), empty=156)
+
+    def test_gated_epilogue_exponent_edges(self) -> None:
+        # Gates at the MXFP8 exponent's edges (``_exponent_edge_gate``): zero blocks, fp32-subnormal ratios of
+        # subnormal and of normal products, barely normal ratios, NaN, 1 and 1/2, in both sweep directions.
+        self._check_gated((256, 1000, 0, 1024), _exponent_edge_gate(256))
+        self._check_gated(
+            (256, 600, 256, 1024), _exponent_edge_gate(256), bn=16, rev=False
+        )
+
+    def test_gated_epilogue_edges(self) -> None:
+        # gates far enough out that bf16(sigmoid) is exactly 0 or 1, a gate whose base (and every row) starts
+        # 8 bytes past a 16-byte boundary, which the launcher stages, and NaN gates
+        def gate(seed: int, *, scale: float = 4.0, offset: int = 0) -> torch.Tensor:
+            return output_gate_args(
+                256,
+                row_stride=8704,
+                offset=offset,
+                scale=scale,
+                device=DEVICE,
+                seed=seed,
+            )
+
+        self._check_gated((256, 1000, 0, 1024), gate(6, scale=64.0))
+        misaligned = gate(7, offset=4)
+        assert misaligned.data_ptr() % 16 == 8
+        self._check_gated((256, 600, 256, 1024), misaligned)
+        # A NaN in a block makes the source's block maximum NaN (ExecuTorch's Triton quantizer drops it): scale
+        # byte 254 (e = 127), NaN codes for the NaN elements and (signed) zeros for the others.
+        nan_gate = gate(8)
+        nan_gate[3, 37] = float("nan")
+        nan_gate[200, 1024:1056] = float("nan")
+        codes, scales = self._check_gated((256, 1000, 0, 1024), nan_gate)
+        self.assertEqual(int(scales[3, 1]), 254)
+        magnitudes = codes[3, 32:64] & 0x7F
+        self.assertEqual(int(magnitudes[5]), 0x7F)
+        self.assertEqual(int((magnitudes != 0).sum()), 1)
+
+    def test_gated_epilogue_matches_eager_helion(self) -> None:
+        # Eager Helion runs the gated source as written: torch.sigmoid differs from tl.sigmoid in the last place
+        # and the attention from the plan's within its tolerance, so the dequantized outputs agree to a few
+        # E4M3 roundings (tiles must be full: the source reshapes by block size).
+        lq, kv_len, window, lk = 256, 512, 0, 1024
+        args = list(nvfp4_kv_attention_args(lq, kv_len, window, lk, device=DEVICE))
+        call = (
+            *args[:8],
+            output_gate_args(lq, row_stride=8704, device=DEVICE),
+            *args[8:],
+        )
+        codes, scales = _kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8, config=_config(64, False)
+        )(*call)
+        eager = _kernel(
+            nvfp4_kv_prefill_attention_gate_mxfp8,
+            ref_mode=helion.RefMode.EAGER,
+            config=helion.Config(block_sizes=[128, 128]),
+        )
+        eager_codes, eager_scales = eager(*call)
+        self.assertLess(
+            _relative_error(
+                _dequantize(codes, scales), _dequantize(eager_codes, eager_scales)
+            ),
+            1e-2,
+        )

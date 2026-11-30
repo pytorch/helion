@@ -14,6 +14,14 @@ Semantics (those of the Helion source ``nvfp4_attention_sm120`` proves):
     every score so far is -inf, which a visible score can be when it overflows) and the epilogue its
     ``l > 0 ? 1/l : 0``, so a query position that sees no key (older than the oldest key a sliding layer's ring
     still holds, or before position 0) or only -inf scores gives zeros.
+  * The gated MXFP8 epilogue (``GATE_STRIDE``) writes the output projection's input instead: the bf16 output
+    times bf16(sigmoid(gate)), rounded to bf16, then per 32 elements the UE8M0 scale of the source's MXFP8
+    activation quantizer and the saturated E4M3 codes, with the instructions the model's Triton kernels use
+    (``tl.sigmoid`` is ``1 / (1 + ex2.approx(-x log2 e))`` with ``div.full``), so the codes and scales are
+    bit-identical to the unfused gate kernel and quantizer applied to this kernel's bf16 output.  One
+    difference is the source's: its block maximum (``torch.amax``) propagates NaN, as the CuTe lowering of
+    ``torch.amax`` does, while the Triton quantizer's ``tl.max`` drops it, so a block holding a NaN gets scale
+    byte 254 here (NaN codes for the NaN elements, zeros for the others); NaN-free blocks are bit-identical.
 
 Layout of the work (GQA packing): one warp owns ONE query position and the 16 q heads of one kv head
 (the m16 rows of every mma are the 16 heads), so every decoded K/V fragment feeds all 16 heads and the
@@ -31,6 +39,8 @@ Fragment maps (thread lane = 4*g + c):
 
 from __future__ import annotations
 
+import struct
+
 import cutlass
 from cutlass import Float32
 from cutlass import Int32
@@ -41,6 +51,7 @@ import cutlass.cute as cute
 from helion._compiler.cute._flash_row_mma_runtime import mma_f16
 from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2
 from helion._compiler.cute._flash_row_mma_runtime import pack_f16x2
+from helion._compiler.cute._flash_row_mma_runtime import unpack_bf16x2
 from helion._compiler.cute.device.ptx import mask_key_after
 from helion._compiler.cute.device.ptx import ptx_op
 from helion._compiler.cute.device.ptx import stg_v4_b32
@@ -231,6 +242,81 @@ vdec8 = ptx_op(
     doc="4 packed E2M1 pairs of key a and key b -> 8 (key a, key b) f16x2 B words x (s_a, s_b)",
 )
 
+# ---- the gated MXFP8 epilogue: bit for bit the model's fused output-gate kernel (Triton's tl.sigmoid; every
+# product rounded to bf16) and the source's MXFP8 activation quantizer ----
+gated = ptx_op(
+    "gated",
+    "{.reg .b16 h; .reg .f32 s, o;"
+    " cvt.rn.bf16.f32 h, $2; cvt.f32.bf16 o, h;"
+    " mul.f32 s, $1, 0fBFB8AA3B; ex2.approx.f32 s, s; add.f32 s, s, 0f3F800000; div.full.f32 s, 0f3F800000, s;"
+    " cvt.rn.bf16.f32 h, s; cvt.f32.bf16 s, h;"
+    " mul.rn.f32 s, s, o; cvt.rn.bf16.f32 h, s; cvt.f32.bf16 $0, h;}",
+    (Float32, Float32),
+    (Float32,),
+    side_effects=False,
+    memory=False,
+    doc="bf16(bf16(sigmoid($1)) * bf16($2)) as fp32; sigmoid as Triton's tl.sigmoid: 1 / (1 + ex2(-x log2 e))",
+)
+absmax = ptx_op(
+    "absmax",
+    "{.reg .f32 t; abs.f32 t, $2; max.NaN.f32 $0, $1, t;}",
+    (Float32, Float32),
+    (Float32,),
+    side_effects=False,
+    memory=False,
+    doc="max($1, |$2|), NaN if either is NaN (the source's torch.amax; the cost of max.f32)",
+)
+_INV_448 = struct.unpack("<I", struct.pack("<f", 1.0 / 448.0))[0]
+mx_exponent = ptx_op(
+    "mx_exponent",
+    "{.reg .f32 r; .reg .b32 b, x, e; .reg .pred p;"
+    f" mul.rn.f32 r, $1, 0f{_INV_448:08X}; mov.b32 b, r; bfe.u32 x, b, 23, 8;"
+    " and.b32 e, b, 0x7FFFFF; setp.ne.u32 p, e, 0; sub.s32 e, x, 127; @p add.s32 e, e, 1;"
+    " setp.eq.u32 p, x, 0; @p mov.s32 e, -127; max.s32 e, e, -127; min.s32 $0, e, 127;}",
+    (Float32,),
+    (Int32,),
+    side_effects=False,
+    memory=False,
+    doc="ceil(log2($1 * fp32(1/448))) from the fp32 bits (0 or subnormal -> -127), clamped to [-127, 127]",
+)
+mx_inv_scale = ptx_op(
+    "mx_inv_scale",
+    "{.reg .s32 t; neg.s32 t, $1; max.s32 t, t, -126; min.s32 t, t, 127; add.s32 t, t, 127; shl.b32 t, t, 23;"
+    " mov.b32 $0, t;}",
+    (Int32,),
+    (Float32,),
+    side_effects=False,
+    memory=False,
+    doc="2**-e as an exact fp32 (the exponent clamped to [-126, 127])",
+)
+e4m3x2 = ptx_op(
+    "e4m3x2",
+    "{.reg .b16 h; .reg .f32 a, b; mul.rn.f32 a, $1, $3; mul.rn.f32 b, $2, $3;"
+    " cvt.rn.satfinite.e4m3x2.f32 h, b, a; cvt.u32.u16 $0, h;}",
+    (Float32, Float32, Float32),
+    (U,),
+    side_effects=False,
+    memory=False,
+    doc="E4M3 codes of ($1 * $3, $2 * $3) rounded to nearest even, saturated ($1 in the low byte)",
+)
+pack16 = ptx_op(
+    "pack16",
+    "prmt.b32 $0, $1, $2, 0x5410;",
+    (U, U),
+    (U,),
+    side_effects=False,
+    memory=False,
+    doc="low 16 bits of $1 | low 16 bits of $2 << 16",
+)
+stg_scale = ptx_op(
+    "stg_scale",
+    "{.reg .b16 t; .reg .b32 v; add.s32 v, $1, 127; cvt.u16.u32 t, v; st.global.u8 [$0], t;}",
+    (Int64, Int32),
+    side_effects=True,
+    memory=True,
+    doc="store the UE8M0 byte e + 127",
+)
+
 
 def make_kernel(
     window: int,
@@ -241,6 +327,7 @@ def make_kernel(
     BN: int,
     REV: bool,
     FAST_MATH: bool,
+    GATE_STRIDE: int = 0,
 ):
     """The ``@cute.jit`` launch of one problem: ``lq`` query positions and a cache of ``lk`` rows per kv head; a
     ``window`` > 0 sliding layer keeps key ``pos`` in ring slot ``pos % lk``; ``P`` query positions (warps) per
@@ -248,12 +335,19 @@ def make_kernel(
     exp2 flush results below the normal fp32 range.  ``kv_len`` and the query offset are read at run time from the
     int32 device tensor ``pos = [kv_len, q_offset]``, so one compiled kernel serves every chunk of a prefill.  Byte
     offsets within a kv head's K/V rows are 32-bit (``lk * 64 < 2**31``, which the matcher checks); positions are
-    32-bit (below 2**30)."""
-    assert BN in NVFP4_ATTENTION_CHOICES["cute_nvfp4_attn_bn"] and lq % P == 0
+    32-bit (below 2**30).  ``GATE_STRIDE`` > 0 selects the gated MXFP8 epilogue: the gate
+    ``[lq, hkv * 16 * 128]`` bf16 has rows ``GATE_STRIDE`` elements apart, and the launch writes E4M3 codes
+    ``[lq, hkv * 2048]`` and UE8M0 scales ``[lq, hkv * 64]`` instead of the bf16 output."""
+    assert (
+        BN in NVFP4_ATTENTION_CHOICES["cute_nvfp4_attn_bn"]
+        and lq % P == 0
+        and GATE_STRIDE % 8 == 0
+    )
     NT = BN // 8
     KK = BN // 16
     nblk = lq // P
     RING = window > 0
+    GATED = GATE_STRIDE > 0
     exp2 = ex2_ftz if FAST_MATH else ex2
 
     def address_key(key, lo, hi):
@@ -278,6 +372,9 @@ def make_kernel(
         vg: Int64,
         out: Int64,
         pos: Int64,
+        gate: Int64,
+        codes: Int64,
+        scales: Int64,
         scale_log2: Float32,
     ):
         tidx, _, _ = cute.arch.thread_idx()
@@ -462,22 +559,57 @@ def make_kernel(
         inv = [Float32(1.0) / l0, Float32(1.0) / l1]
         # l = 0 (no visible key, or only -inf scores) leaves acc = 0: the output is 0, as in the source
         inv = [zero_unless_positive(inv[0], l0), zero_unless_positive(inv[1], l1)]
-        for r in cutlass.range_constexpr(2):
-            obase = out + ((Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(64 * c))
-            for half in cutlass.range_constexpr(
-                2
-            ):  # d 32c+j (c0 / c2) and 32c+16+j (c1 / c3)
-                e = 2 * r + half
-                wds = []
+        if cutlass.const_expr(GATED):
+            # Row qi of the o_proj input: thread (g, c) owns dims [32c, 32c + 32) of heads h0 and h0 + 8, i.e.
+            # exactly two 32-element MXFP8 blocks (block 4h + c of the row).
+            for r in cutlass.range_constexpr(2):
+                col = (h0 + 8 * r) * 128 + 32 * c
+                gaddr = gate + (Int64(qi) * GATE_STRIDE + Int64(col)) * 2
+                gv = []
+                for v in cutlass.range_constexpr(4):
+                    gw = ldg_v4(gaddr + 16 * v)
+                    for i in cutlass.range_constexpr(4):
+                        lo_hi = unpack_bf16x2(gw[i])
+                        gv.extend((lo_hi[0], lo_hi[1]))
+                y = []
+                amax = Float32(0.0)
+                for k in cutlass.range_constexpr(
+                    32
+                ):  # dim 32c + k: acc of n-tile k % 16, half k // 16
+                    yk = gated(gv[k], acc[4 * (k % 16) + 2 * r + k // 16] * inv[r])
+                    y.append(yk)
+                    amax = absmax(amax, yk)
+                e = mx_exponent(amax)
+                inv_scale = mx_inv_scale(e)
+                words = []
                 for m in cutlass.range_constexpr(8):
-                    wds.append(
-                        pack_bf16x2(
-                            acc[4 * (2 * m) + e] * inv[r],
-                            acc[4 * (2 * m + 1) + e] * inv[r],
+                    words.append(
+                        pack16(
+                            e4m3x2(y[4 * m], y[4 * m + 1], inv_scale),
+                            e4m3x2(y[4 * m + 2], y[4 * m + 3], inv_scale),
                         )
                     )
-                stg_v4_b32(obase + 32 * half, wds[0], wds[1], wds[2], wds[3])
-                stg_v4_b32(obase + 32 * half + 16, wds[4], wds[5], wds[6], wds[7])
+                caddr = codes + (Int64(qi) * (hkv * 2048) + Int64(col))
+                stg_v4_b32(caddr, words[0], words[1], words[2], words[3])
+                stg_v4_b32(caddr + 16, words[4], words[5], words[6], words[7])
+                stg_scale(scales + (Int64(qi) * (hkv * 64) + Int64(col // 32)), e)
+        else:
+            for r in cutlass.range_constexpr(2):
+                obase = out + ((Int64(h0 + 8 * r) * lq + qi) * 256 + Int64(64 * c))
+                for half in cutlass.range_constexpr(
+                    2
+                ):  # d 32c+j (c0 / c2) and 32c+16+j (c1 / c3)
+                    e = 2 * r + half
+                    wds = []
+                    for m in cutlass.range_constexpr(8):
+                        wds.append(
+                            pack_bf16x2(
+                                acc[4 * (2 * m) + e] * inv[r],
+                                acc[4 * (2 * m + 1) + e] * inv[r],
+                            )
+                        )
+                    stg_v4_b32(obase + 32 * half, wds[0], wds[1], wds[2], wds[3])
+                    stg_v4_b32(obase + 32 * half + 16, wds[4], wds[5], wds[6], wds[7])
 
     @cute.jit
     def launch(
@@ -493,8 +625,40 @@ def make_kernel(
         scale_log2: Float32,
         stream,
     ):
-        attn_kernel(q, kq, ks, kg, vq, vs, vg, out, pos, scale_log2).launch(
-            grid=[nblk, hkv, 1], block=[32 * P, 1, 1], stream=stream
-        )
+        attn_kernel(
+            q,
+            kq,
+            ks,
+            kg,
+            vq,
+            vs,
+            vg,
+            out,
+            pos,
+            Int64(0),
+            Int64(0),
+            Int64(0),
+            scale_log2,
+        ).launch(grid=[nblk, hkv, 1], block=[32 * P, 1, 1], stream=stream)
 
-    return launch
+    @cute.jit
+    def launch_gate_mxfp8(
+        q: Int64,
+        kq: Int64,
+        ks: Int64,
+        kg: Int64,
+        vq: Int64,
+        vs: Int64,
+        vg: Int64,
+        pos: Int64,
+        gate: Int64,
+        codes: Int64,
+        scales: Int64,
+        scale_log2: Float32,
+        stream,
+    ):
+        attn_kernel(
+            q, kq, ks, kg, vq, vs, vg, Int64(0), pos, gate, codes, scales, scale_log2
+        ).launch(grid=[nblk, hkv, 1], block=[32 * P, 1, 1], stream=stream)
+
+    return launch_gate_mxfp8 if GATED else launch

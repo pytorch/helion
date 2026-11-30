@@ -11,15 +11,21 @@ row, E2M1 codes packed two per byte (``*q``), one E4M3 scale per 16 values
 (``kv_len`` and the first query's position) are read at run time from a small
 int32 device tensor, so one compiled kernel serves every chunk of a chunked
 prefill; the window is a compile-time constant (one kernel per layer kind).
+``nvfp4_kv_prefill_attention_gate_mxfp8`` adds the model's attention tail: the
+output gate and the MXFP8 quantization of the output projection's input.
 """
 
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 import torch
 
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
@@ -137,6 +143,133 @@ def nvfp4_kv_prefill_attention(
     return out
 
 
+def nvfp4_kv_prefill_attention_gate_mxfp8(
+    q: torch.Tensor,
+    kq: torch.Tensor,
+    ks: torch.Tensor,
+    kg: torch.Tensor,
+    vq: torch.Tensor,
+    vs: torch.Tensor,
+    vg: torch.Tensor,
+    pos: torch.Tensor,
+    gate: torch.Tensor,
+    window: int,
+    scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``nvfp4_kv_prefill_attention`` followed by the attention output gate and
+    the MXFP8 quantization of the gated output, the input of the output
+    projection: ``y = bf16(bf16(sigmoid(gate)) * o)`` for the bf16 attention
+    output ``o``, transposed to ``[Lq, Hq * D]``, as (E4M3 codes uint8
+    ``[Lq, Hq * D]``, UE8M0 scales uint8 ``[Lq, Hq * D / 32]``): one scale
+    ``2**e`` per 32 elements with ``e = ceil(log2(amax * fp32(1/448)))``
+    clamped to ``[-127, 127]`` (biased by 127; -127 where that ratio is zero
+    or an fp32 subnormal, so the largest codes
+    of a block whose amax lies between ``448 * 2**-127`` and ``448 * 2**-126``
+    saturate), codes ``y / 2**e`` rounded to nearest even and saturated.
+    ``gate [Lq, Hq * D]`` bf16 may be a row-strided view (the gate columns of
+    a fused projection).  The attention is a copy of
+    ``nvfp4_kv_prefill_attention``, line for line: the plan's matcher proves the
+    attention of both kernels with the same code."""
+    hq, lq, d = q.size()
+    hkv, lk, _ = kq.size()
+    d = hl.specialize(d)
+    groups = hl.specialize(hq // hkv)
+    window = hl.specialize(window)
+    q4 = q.view(hkv, groups, lq, d)
+    g4 = gate.view(lq, hkv, groups, d)
+    codes = torch.empty([lq, hq * d], dtype=torch.uint8, device=q.device)
+    scales = torch.empty([lq, hq * d // 32], dtype=torch.uint8, device=q.device)
+    c3 = codes.view(lq, hkv, groups * d)
+    s3 = scales.view(lq, hkv, groups * d // 32)
+    block_n = hl.register_block_size(16, 128)
+    for tile_h, tile_m in hl.tile([hkv, lq], block_size=[1, None]):
+        kvh = tile_h.begin
+        bm = tile_m.block_size
+        q16 = q4[kvh, :, tile_m, :].to(torch.float16).reshape(groups * bm, d)
+        kv_len = pos[0]
+        q_offset = pos[1]
+        if window == 0:
+            kv_len = torch.clamp(kv_len, max=lk)  # the flat cache holds lk positions
+        qpos = q_offset + tile_m.index
+        m_i = hl.full([groups * bm], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([groups * bm], dtype=torch.float32)
+        acc = hl.zeros([groups * bm, d], dtype=torch.float32)
+        end = torch.minimum(q_offset + tile_m.begin + tile_m.block_size, kv_len)
+        if window > 0:
+            # the oldest key the first row sees that the ring of lk slots still holds
+            start = torch.clamp(
+                torch.maximum(q_offset + tile_m.begin - window + 1, kv_len - lk), min=0
+            )
+        else:
+            start = torch.zeros_like(end)
+        for tile_n in hl.tile(start, end, block_size=block_n):  # pyrefly: ignore[no-matching-overload]
+            key = tile_n.index
+            slot = key % lk if window > 0 else key
+            kc = kq[kvh, slot, :].to(torch.int32)
+            ksf = ks[kvh, slot, :].view(torch.float8_e4m3fn).to(torch.float32)
+            ksb = (
+                ksf[:, :, None]
+                .expand(tile_n.block_size, d // 16, 8)
+                .reshape(tile_n.block_size, d // 2)
+            )
+            k_lo = (_e2m1(kc & 15) * ksb).to(torch.float16)
+            k_hi = (_e2m1(kc >> 4) * ksb).to(torch.float16)
+            k16 = hl.join(k_lo, k_hi).reshape(tile_n.block_size, d)
+            qk = hl.dot(q16, k16.T, out_dtype=torch.float32)
+            gk = kg[kvh, slot]
+            # exp2 form: log2(e) folded into the per-key score scale
+            qk = qk * (gk * (scale * 1.4426950408889634))[None, :]
+            visible = (key[None, :] <= qpos[:, None]) & (key[None, :] < end)
+            if window > 0:
+                visible = visible & (key[None, :] > qpos[:, None] - window)
+            vis3 = (
+                visible[None, :, :]
+                .expand(groups, bm, tile_n.block_size)
+                .reshape(groups * bm, tile_n.block_size)
+            )
+            qk = torch.where(vis3, qk, float("-inf"))
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            safe_m = torch.where(m_ij > float("-inf"), m_ij, 0.0)
+            p = torch.exp2(qk - safe_m[:, None])
+            alpha = torch.exp2(m_i - safe_m)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            vc = vq[kvh, slot, :].to(torch.int32)
+            vsf = vs[kvh, slot, :].view(torch.float8_e4m3fn).to(torch.float32)
+            gv = vg[kvh, slot]
+            vs16 = (vsf * gv[:, None]).to(torch.float16).to(torch.float32)
+            vsb = (
+                vs16[:, :, None]
+                .expand(tile_n.block_size, d // 16, 8)
+                .reshape(tile_n.block_size, d // 2)
+            )
+            v_lo = (_e2m1(vc & 15) * vsb).to(torch.float16)
+            v_hi = (_e2m1(vc >> 4) * vsb).to(torch.float16)
+            v16 = hl.join(v_lo, v_hi).reshape(tile_n.block_size, d)
+            acc = hl.dot(p.to(torch.float16), v16, acc=acc * alpha[:, None])
+            m_i = m_ij
+        inv_l = torch.where(l_i > 0, 1.0 / l_i, 0.0)
+        o = (acc * inv_l[:, None]).to(torch.bfloat16).reshape(groups, bm, d)
+        # the output gate, each product rounded to bf16 as in the unfused model
+        sg = torch.sigmoid(g4[tile_m, kvh, :, :].to(torch.float32)).to(torch.bfloat16)
+        y = (sg.to(torch.float32) * o.permute(1, 0, 2).to(torch.float32)).to(
+            torch.bfloat16
+        )
+        # MXFP8: e = ceil(log2(amax * fp32(1/448))) from the fp32 bits, in [-127, 127]
+        # (a zero or subnormal ratio: -127)
+        blocks = y.to(torch.float32).reshape(bm, groups * d // 32, 32)
+        bits = (torch.amax(torch.abs(blocks), -1) * (1.0 / 448.0)).view(torch.int32)
+        biased = (bits >> 23) & 255
+        e = biased - 127 + ((bits & 8388607) != 0).to(torch.int32)
+        e = torch.clamp(torch.where(biased == 0, -127, e), -127, 127)
+        inv_scale = ((torch.clamp(-e, -126, 127) + 127) << 23).view(torch.float32)
+        q8 = (blocks * inv_scale[:, :, None]).clamp(-448.0, 448.0)
+        c3[tile_m, kvh, :] = (
+            q8.to(torch.float8_e4m3fn).view(torch.uint8).reshape(bm, groups * d)
+        )
+        s3[tile_m, kvh, :] = (e + 127).to(torch.uint8)
+    return codes, scales
+
+
 def nvfp4_kv_attention_args(
     lq: int,
     kv_len: int,
@@ -165,6 +298,50 @@ def nvfp4_kv_attention_args(
         window,
         1.0 / math.sqrt(128),
     )
+
+
+def output_gate_args(
+    lq: int,
+    hq: int = 32,
+    *,
+    row_stride: int | None = None,
+    offset: int = 0,
+    scale: float = 4.0,
+    device: torch.device | str = "cpu",
+    seed: int = 0,
+) -> torch.Tensor:
+    """A random bf16 output gate ``[lq, hq * 128]`` (normal, standard deviation
+    ``scale``) for ``nvfp4_kv_prefill_attention_gate_mxfp8``; with
+    ``row_stride``, the last columns of a wider fused projection output (rows
+    ``row_stride`` apart), which starts ``offset`` elements into its allocation."""
+    gen = torch.Generator(device=device).manual_seed(seed)
+    width = hq * 128
+    stride = width if row_stride is None else row_stride
+    flat = scale * torch.randn(offset + lq * stride, device=device, generator=gen)
+    rows = flat.to(torch.bfloat16)[offset:].view(lq, stride)
+    return rows[:, stride - width :]
+
+
+def gate_mxfp8_reference(
+    out: torch.Tensor,
+    gate: torch.Tensor,
+    sigmoid: Callable[[torch.Tensor], torch.Tensor] = torch.sigmoid,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The output gate and MXFP8 quantization of
+    ``nvfp4_kv_prefill_attention_gate_mxfp8`` applied to a bf16 attention output
+    ``out [Hq, Lq, D]``: (codes, scales).  ``sigmoid`` maps fp32 to fp32 (the
+    form Triton's ``tl.sigmoid`` computes)."""
+    hq, lq, d = out.shape
+    o = out.transpose(0, 1).reshape(lq, hq * d).float()
+    sg = sigmoid(gate.float()).to(torch.bfloat16).float()
+    blocks = (sg * o).to(torch.bfloat16).float().view(lq, hq * d // 32, 32)
+    bits = (blocks.abs().amax(-1) * (1.0 / 448.0)).view(torch.int32)
+    biased = (bits >> 23) & 255
+    e = biased - 127 + ((bits & 8388607) != 0).to(torch.int32)
+    e = torch.where(biased == 0, -127, e).clamp(-127, 127)
+    inv_scale = ((-e).clamp(-126, 127) + 127).bitwise_left_shift(23).view(torch.float32)
+    codes = (blocks * inv_scale[..., None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return codes.view(torch.uint8).view(lq, hq * d), (e + 127).to(torch.uint8)
 
 
 def quantize_nvfp4_rows(
