@@ -74,6 +74,7 @@ from .mpp_registers import emit_register_run
 from .mpp_registers import grid_origins
 from .mpp_registers import register_atom
 from .mpp_registers import register_split_runs
+from .msl_expr import DEVICE_BARRIER
 from .msl_expr import GLOBAL_SCOPE
 from .msl_expr import TEMPLATE_CALLS
 from .msl_reduction import REDUCTION_NAMESPACE
@@ -406,6 +407,8 @@ def _emit_stmts(
                 if mask:
                     folded = f"(({mask[0]}) ? {folded} : {acc})"
                 parts.append(f"{pad}{acc} = {folded};")
+            elif _is_call_to(call, DEVICE_BARRIER):
+                parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_device);")
             elif _is_call_to(call, "_helion_mpp_fence"):
                 parts.append(
                     f"{pad}threadgroup_barrier(mem_flags::mem_device | "
