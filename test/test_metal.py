@@ -38,11 +38,17 @@ from helion._compiler.metal.msl_reduction import GROUP_PATHS
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
 from helion._testing import import_example
+from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
+from helion._testing.metal_multi_root import scale_beside_update_then_read
+from helion._testing.metal_multi_root import update_beside_rowsum
+from helion._testing.metal_multi_root import update_then_read_in_tiles
+from helion._testing.metal_multi_root import update_then_scale
+from helion._testing.metal_multi_root import write_then_read_back
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -13818,6 +13824,16 @@ class TestMetalWarmCall(unittest.TestCase):
             key(dims, (x, 1024, 2.0), ()),
         ):
             self.assertNotEqual(base, changed)
+        # Overlapping views of one storage key apart from disjoint ones only
+        # where the shader depends on overlaps (``_overlaps_matter``): a
+        # kernel without repeated updates reuses its plan.
+        buf = torch.randn(32, device=DEVICE)
+        overlapping, disjoint = (buf[:16], buf[8:24]), (buf[:16], buf[16:])
+        self.assertNotEqual(key(dims, overlapping, ()), key(dims, disjoint, ()))
+        self.assertEqual(
+            key(dims, overlapping, (), overlaps=False),
+            key(dims, disjoint, (), overlaps=False),
+        )
 
     def test_changed_arguments_miss_prepared_call(self) -> None:
         guarded_axpb(_powers_of_two(100).to(DEVICE), 2.0, 1.0)
@@ -16305,6 +16321,176 @@ class TestMetalTorchCompile(unittest.TestCase):
         torch.testing.assert_close(result, torch.sin(x) * s[:, None] + 1)
         (bound,) = compiled_scale_rows._bound_kernels.values()
         self.assertIsNotNone(bound._config)
+
+
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def rowsum_plus(x: torch.Tensor, a: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row's sum plus an element of ``a``, into ``out``."""
+    for tm in hl.tile(x.size(0)):
+        out[tm] = x[tm, :].sum(-1) + a[tm]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def flagged_decrement_into(
+    flag: torch.Tensor, c: torch.Tensor, x: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``flagged_decrement`` writing a given ``out``, which a call can pass
+    as the memory ``flag`` reads."""
+    for tm, tn in hl.tile(x.size()):
+        out[tm, tn] = x[tm, tn]
+        if flag[0] > 0:
+            c[tm] = c[tm] - 1.0
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def flagged_decrement(
+    flag: torch.Tensor, c: torch.Tensor, x: torch.Tensor
+) -> torch.Tensor:
+    """Copies ``x`` and takes 1 off ``c``'s row while ``flag[0]`` is
+    positive, an update its column threads repeat under a test of ``flag``."""
+    out = torch.empty_like(x)
+    for tm, tn in hl.tile(x.size()):
+        out[tm, tn] = x[tm, tn]
+        if flag[0] > 0:
+            c[tm] = c[tm] - 1.0
+    return out
+
+
+@onlyBackends(["metal"])
+@_requires_darwin
+class TestMetalMultiRoot(unittest.TestCase):
+    """Kernels with several roots, which all run in the threadgroup of the
+    per-axis maximum of their thread layouts (``metal/multi_root.py``);
+    ``test_metal_multi_root.py`` reads the code generated."""
+
+    def test_surplus_threads(self) -> None:
+        """Block 1 beside block 1024 on 1024 threads (num_warps=32): the
+        first root's in-place update lands once, though the root runs on all
+        32 SIMD groups of the launch."""
+        x = torch.randn(1 << 12, device=DEVICE)
+        y = torch.randn(1 << 12, device=DEVICE)
+        expected_x = x * 2.0 + 1.0
+        out, code, msl = run_with_msl(
+            update_then_scale,
+            (x, y),
+            helion.Config(block_sizes=[1, 1024], num_warps=32),
+        )
+        self.assertIn("_block_dims=(1024, 1, 1)", code)
+        self.assertIn("tid[0] < 1", msl)
+        torch.testing.assert_close(x, expected_x, rtol=0, atol=0)
+        torch.testing.assert_close(out, y * 0.5, rtol=0, atol=0)
+
+    def test_update_its_own_threads_repeat(self) -> None:
+        """Each program updates its element of ``c`` in place, then the 1024
+        threads of its inner loop read it back: the update lands once and
+        every thread reads the updated value, in a kernel with one root and
+        beside another root.  Before, each thread applied it: about 74% of
+        4096 elements went wrong on an M4 Max, so one launch of each shows
+        it."""
+        y = torch.randn(4096, 1024, device=DEVICE)
+        for kernel, extra, config in (
+            (
+                update_then_read_in_tiles,
+                (),
+                helion.Config(block_sizes=[1, 1024], num_warps=32),
+            ),
+            (
+                scale_beside_update_then_read,
+                (torch.randn(4096, device=DEVICE),),
+                helion.Config(
+                    block_sizes=[1024, 1, 1024],
+                    num_threads=[1024, 1, 1024],
+                    num_warps=32,
+                ),
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                c = torch.zeros(4096, device=DEVICE)
+                out, _, _ = run_with_msl(kernel, (*extra, c, y), config)
+                torch.testing.assert_close(c, torch.ones_like(c), rtol=0, atol=0)
+                torch.testing.assert_close(out, y + 1.0, rtol=0, atol=0)
+
+    def test_tested_alias_refused_at_the_call(self) -> None:
+        """A guarded update's barriers sit under its test, which every thread
+        must take alike: a flag that shares memory with the updated tensor
+        (another threadgroup's store could change it between the threads'
+        loads) is refused at the call; separate tensors run."""
+        x = torch.randn(16, 64, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 16])
+        c = torch.full([16], 5.0, device=DEVICE)
+        bound = flagged_decrement.bind((c[:1], c, x))
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps"):
+            bound.compile_config(config)(c[:1], c, x)
+        flag = torch.ones(1, device=DEVICE)
+        out = bound.compile_config(config)(flag, c, x)
+        torch.testing.assert_close(out, x)
+        # So is a flag sharing memory with a tensor another store writes.
+        out = torch.empty_like(x)
+        flag = out.view(-1)[:1]
+        bound = flagged_decrement_into.bind((flag, c, x, out))
+        with self.assertRaisesRegex(exc.BackendUnsupported, "overlaps"):
+            bound.compile_config(config)(flag, c, x, out)
+
+    def test_aliased_update_refused_at_the_call(self) -> None:
+        """Each row's sum, stored by every thread of the row's reduction, plus
+        an element of ``a``: called with ``out`` and ``a`` one tensor, that is
+        an in-place update each of those threads would apply, refused at the
+        call, which alone shows the two overlap; views of one buffer whose
+        byte ranges don't meet run."""
+        x = torch.randn(64, 256, device=DEVICE)
+        a = torch.randn(64, device=DEVICE)
+        out = torch.empty(64, device=DEVICE)
+        rowsum_plus(x, a, out)
+        torch.testing.assert_close(out, x.sum(-1) + a, rtol=1e-4, atol=1e-4)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "out overlaps a in memory"):
+            rowsum_plus(x, a, a)
+        # Views of one buffer whose byte ranges don't meet are separate
+        # tensors; the plan their call makes isn't reused by a call whose
+        # views of the buffer overlap.
+        buf = torch.randn(128, device=DEVICE)
+        a, out = buf[:64], buf[64:]
+        expected = x.sum(-1) + a
+        rowsum_plus(x, a, out)
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "out overlaps a in memory"):
+            rowsum_plus(x, buf[:64], buf[32:96])
+
+    def test_reduction_beside(self) -> None:
+        """A row sum over all 1024 threads beside an update one thread walks
+        in lanes: the update lands once."""
+        y = torch.randn(1 << 12, device=DEVICE)
+        x = torch.randn(64, 1024, device=DEVICE)
+        expected_y = y * 2.0 + 1.0
+        s, code, _ = run_with_msl(
+            update_beside_rowsum,
+            (y, x),
+            helion.Config(block_sizes=[16, 1], num_warps=32),
+        )
+        self.assertIn("_block_dims=(1024, 1, 1)", code)
+        torch.testing.assert_close(y, expected_y, rtol=0, atol=0)
+        torch.testing.assert_close(s, x.sum(-1), rtol=1e-4, atol=1e-4)
+
+    def test_written_row_read_back(self) -> None:
+        """Each tile writes its rows of ``s``, then every thread of the tile
+        reads its row back, beside a root laid out in more threads along x
+        (64 x 16 launch, 8 x 16 tile): every thread reads the value it
+        wrote."""
+        x = torch.randn(256, 256, device=DEVICE)
+        s_src = torch.randn(256, device=DEVICE)
+        s = torch.zeros(256, device=DEVICE)
+        y = torch.randn(1 << 12, device=DEVICE)
+        result, _, _ = run_with_msl(
+            write_then_read_back,
+            (x, s_src, s, y),
+            helion.Config(block_sizes=[16, 16, 64]),
+        )
+        assert isinstance(result, tuple)
+        out, out_y = result
+        torch.testing.assert_close(s, s_src * 2.0, rtol=0, atol=0)
+        torch.testing.assert_close(out, x * (s_src * 2.0)[:, None], rtol=0, atol=0)
+        torch.testing.assert_close(out_y, y * 0.5, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
