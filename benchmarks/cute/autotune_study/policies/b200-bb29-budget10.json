@@ -1,0 +1,117 @@
+{
+ "budget": 10,
+ "seed_order": "diverse",
+ "moves": [
+  {
+   "key": "cute_pair_lane_math",
+   "to": true,
+   "mean_gain": 0.0292,
+   "gain_kernels": 10,
+   "kernels": 33
+  },
+  {
+   "key": "cute_warp_fp32_redux",
+   "to": true,
+   "mean_gain": 0.02589,
+   "gain_kernels": 5,
+   "kernels": 10
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "l1_l2_last",
+   "mean_gain": 0.02047,
+   "gain_kernels": 9,
+   "kernels": 45
+  },
+  {
+   "key": "num_threads",
+   "step": -1,
+   "mean_gain": 0.01162,
+   "gain_kernels": 8,
+   "kernels": 47
+  },
+  {
+   "key": "cute_uniform_lane_compares",
+   "to": true,
+   "mean_gain": 0.01066,
+   "gain_kernels": 2,
+   "kernels": 47
+  },
+  {
+   "key": "cute_min_blocks_per_mp",
+   "to": 1,
+   "mean_gain": 0.01038,
+   "gain_kernels": 5,
+   "kernels": 47
+  },
+  {
+   "key": "block_sizes",
+   "step": 1,
+   "mean_gain": 0.00998,
+   "gain_kernels": 6,
+   "kernels": 44
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "l1_l2_first",
+   "mean_gain": 0.00809,
+   "gain_kernels": 7,
+   "kernels": 45
+  },
+  {
+   "key": "block_sizes",
+   "step": -1,
+   "mean_gain": 0.0069,
+   "gain_kernels": 4,
+   "kernels": 44
+  },
+  {
+   "key": "cute_vector_widths",
+   "step": 1,
+   "mean_gain": 0.00597,
+   "gain_kernels": 5,
+   "kernels": 47
+  },
+  {
+   "key": "num_threads",
+   "to": 256,
+   "mean_gain": 0.00376,
+   "gain_kernels": 2,
+   "kernels": 47
+  },
+  {
+   "key": "reduction_loops",
+   "step": -1,
+   "mean_gain": 0.00262,
+   "gain_kernels": 2,
+   "kernels": 19
+  },
+  {
+   "key": "num_threads",
+   "step": 1,
+   "mean_gain": 0.00221,
+   "gain_kernels": 2,
+   "kernels": 47
+  },
+  {
+   "key": "load_eviction_policies",
+   "fill": "streaming",
+   "mean_gain": 0.00128,
+   "gain_kernels": 5,
+   "kernels": 45
+  },
+  {
+   "key": "cute_min_blocks_per_mp",
+   "to": 8,
+   "mean_gain": 0.00123,
+   "gain_kernels": 4,
+   "kernels": 47
+  }
+ ],
+ "derived_from_kernels": 47,
+ "seed_trials": 6,
+ "tiers": [],
+ "passes": 0,
+ "confirm_top": 2,
+ "derived_from_jobs": 29
+}
