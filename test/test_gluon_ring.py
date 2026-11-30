@@ -115,6 +115,73 @@ def live_barrier_chain(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def bracketed_live_mm_scale_mm(
+    x: torch.Tensor,
+    y: torch.Tensor,
+    w: torch.Tensor,
+    rows: torch.Tensor,
+    u: torch.Tensor,
+    v: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``live_mm_scale_mm`` (a claim group under claim groups) between two
+    light roots: one before it and one placed after its members' live tasks."""
+    m, k = x.size()
+    _, n = y.size()
+    _, o = w.size()
+    ou = torch.empty_like(u)
+    ov = torch.empty_like(v)
+    h = torch.zeros([m, n], dtype=torch.float32, device=x.device)
+    h_sum = torch.zeros([n // 128, m], dtype=torch.float32, device=x.device)
+    scaled = torch.zeros([m, n], dtype=torch.bfloat16, device=x.device)
+    out = torch.zeros([m, o], dtype=torch.float32, device=x.device)
+    for tile_u in hl.tile(u.size(0), block_size=32):
+        ou[tile_u] = u[tile_u] * 2
+    for tile_n, tile_m in hl.tile([n, m], block_size=[128, None]):
+        if tile_m.begin < rows[0]:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
+            h[tile_m, tile_n] = acc
+            h_sum[tile_n.id, tile_m] = torch.sum(acc, dim=1)
+    for tile_c, tile_r in hl.tile([n, m], block_size=[64, None]):
+        if tile_r.begin < rows[1]:
+            total = torch.sum(h_sum[:, tile_r], dim=0)
+            scaled[tile_r, tile_c] = (h[tile_r, tile_c] * total[:, None]).to(
+                torch.bfloat16
+            )
+    for tile_o, tile_q in hl.tile([o, m], block_size=[128, None]):
+        if tile_q.begin < rows[0]:
+            acc2 = hl.zeros([tile_q, tile_o], dtype=torch.float32)
+            for tile_j in hl.tile(n):
+                acc2 = hl.dot(scaled[tile_q, tile_j], w[tile_j, tile_o], acc=acc2)
+            out[tile_q, tile_o] = acc2
+    for tile_v in hl.tile(v.size(0), block_size=32):
+        ov[tile_v] = v[tile_v] * 3
+    return out, ou, ov
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
+def live_mm_then_two(
+    x: torch.Tensor, w: torch.Tensor, rows: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The first ``rows`` rows of ``w`` times ``x`` (a guarded extent of more
+    tasks than workers), then two roots placed after its live tasks."""
+    r, _ = w.size()
+    _, n = x.size()
+    out = torch.zeros([r, n], dtype=torch.float32, device=x.device)
+    oy = torch.empty_like(y)
+    total = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_r in hl.tile(r, block_size=16):
+        if tile_r.begin < rows[0]:
+            out[tile_r, :] = hl.dot(w[tile_r, :], x[:, :], out_dtype=torch.float32)
+    for tile_y in hl.tile(y.size(0), block_size=32):
+        oy[tile_y] = y[tile_y] * 2
+    for tile_t in hl.tile(n, block_size=32):
+        total[tile_t] = torch.sum(out[:, tile_t], dim=0)
+    return out, oy, total
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def scale_both_then_live_mm(
     x: torch.Tensor, w: torch.Tensor, rows: torch.Tensor
 ) -> torch.Tensor:
@@ -2666,7 +2733,8 @@ class TestGluonRing(TestCase):
             for node in ast.walk(body)
             if isinstance(node, ast.If)
             and any(
-                isinstance(s, ast.For) and "w_desc" in ast.unparse(s) for s in node.body
+                isinstance(s, ast.For) and "out_desc" in ast.unparse(s)
+                for s in node.body
             )
         )
         steps = {
@@ -2692,6 +2760,102 @@ class TestGluonRing(TestCase):
         ]
         self.assertEqual(len(first), 1)
         self.assertIn("root_barrier_wait", ast.unparse(first[0]))
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_roots_after_a_guarded_ring_root_place_on_its_live_tasks(self) -> None:
+        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+        r = 16 * (workers + 8)
+        x = torch.randn([64, 64], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([r, 64], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([640], device=DEVICE, dtype=torch.float32)
+        # (A negative bound: no live task, as none.)
+        for live in (0, 48, r, -128):
+            with self.subTest(live=live):
+                rows = torch.tensor([live], device=DEVICE, dtype=torch.int32)
+                code, (out, oy, total) = code_and_output(
+                    live_mm_then_two,
+                    (x, w, rows, y),
+                    **RING,
+                    cross_loop_pipeline="static",
+                )
+                expected = w.float() @ x.float()
+                expected[max(live, 0) :] = 0
+                torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-2)
+                torch.testing.assert_close(oy, y * 2)
+                torch.testing.assert_close(total, expected.sum(0), rtol=1e-3, atol=1e-1)
+        # The two roots start where the ring root's live tasks end.
+        self.assertIn("gl.warp_specialize(", code)
+        self.assertIn(
+            "tile_dependency_lanes_end = (0 + tl.minimum(tl.maximum("
+            f"tile_dependency_live_tasks, 0), {workers + 8})) % {workers}",
+            code,
+        )
+        self.assertIn("tile_dependency_lane_origin_1 = tl.where(", code)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_claim_group_is_placed_as_one_root(self) -> None:
+        """A claim group takes its tickets from its first root's lanes, after
+        the root before it; the root after it starts where the members' live
+        tasks end (their live counts summed)."""
+        x = torch.randn([128 * 64, 128], device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn([128, 512], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([512, 512], device=DEVICE, dtype=torch.bfloat16) / 64
+        u = torch.randn([640], device=DEVICE, dtype=torch.float32)
+        v = torch.randn([640], device=DEVICE, dtype=torch.float32)
+        for bounds in ((48, 48), (2, 2), (64, 64), (0, 0)):
+            with self.subTest(bounds=bounds):
+                rows = torch.tensor(bounds, device=DEVICE, dtype=torch.int32) * 128
+                code, (out, ou, ov) = code_and_output(
+                    bracketed_live_mm_scale_mm,
+                    (x, y, w, rows, u, v),
+                    **RING,
+                    block_sizes=[128, 64, 128, 128, 64],
+                    cross_loop_pipeline="dynamic",
+                    cross_loop_claim_groups=True,
+                )
+                expected = _live_mm_scale_mm_ref(x, y, w, rows)
+                scale = max(expected.abs().max().item(), 1e-6)
+                torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-2 * scale)
+                torch.testing.assert_close(ou, u * 2)
+                torch.testing.assert_close(ov, v * 3)
+        self.assertIn("helion_dist_utils._group_claim(", code)
+        match = re.search(r"_group_claim\([^,]+, (\d+),", code)
+        assert match is not None
+        workers = int(match[1])
+        # The group's lanes start after the 20 tasks of ``u``.
+        self.assertIn(f"(tl.program_id(0) + {workers - 20}) % {workers}", code)
+        # ``v`` starts where the members' live tasks end.
+        lanes_end = re.search(r"tile_dependency_lanes_end = \(20 \+ (.*)\) % ", code)
+        assert lanes_end is not None
+        self.assertEqual(lanes_end[1].count("tile_dependency_live_tasks"), 3)
+        self.assertIn(
+            f"tl.range((tl.program_id(0) + {workers} - tile_dependency_lane_origin) "
+            f"% {workers}",
+            code,
+        )
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_guarded_branch_load_streams_through_the_ring(self) -> None:
+        """A load into a name only the guarded branch binds is not an output
+        of the branch: it stays the dot's operand, streamed by the ring."""
+        x = torch.randn([64, 64], device=DEVICE, dtype=torch.float32)
+        w = torch.randn([64, 64], device=DEVICE, dtype=torch.bfloat16)
+        rows = torch.tensor([16], device=DEVICE, dtype=torch.int32)
+        code, (_, out, _) = code_and_output(
+            live_barrier_chain,
+            (x, w, rows),
+            **RING,
+            block_sizes=[32, 32, 32, 32],
+            cross_loop_pipeline="static",
+        )
+        expected = w.float() @ (x + 1).to(torch.bfloat16).float()
+        expected[16:] = 0
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-3)
+        self.assertIn("ring_descriptor(w,", code)
+        self.assertNotIn("load_tensor_descriptor(w_desc", code)
 
 
 if __name__ == "__main__":

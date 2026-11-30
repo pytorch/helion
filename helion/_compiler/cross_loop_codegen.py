@@ -5319,8 +5319,6 @@ def emit_cross_loop_schedule(
             )
         ]
 
-    # Live-task counts of guarded resident roots emitted at kernel scope.
-    resident_live_tasks: dict[int, tuple[str, int]] = {}
     # Guard statements every worker runs at kernel scope (``_reuse_guard_values``).
     guard_statements: set[int] = set()
 
@@ -5346,35 +5344,55 @@ def emit_cross_loop_schedule(
             orelse=[],
         )
 
-    # Where each resident root's lane 0 starts, in tasks: packed, a root starts
-    # where the earlier roots' tasks end when it fits on the workers they leave
-    # idle; a root that would wrap onto busy workers stays W-aligned instead (its
-    # tasks then run on the workers of the earlier root's tasks they most likely
-    # consume, not one rotation away).
-    root_lane_origins: dict[int, int] = {}
-    # The roots since the last W-aligned one: their live tasks shift a packed
-    # root's start.
-    packed_runs: dict[int, list[int]] = {}
-    lanes_end = 0
-    run: list[int] = []
-    for resident in static_pipeline_plan.resident_roots:
-        tasks = static_pipeline_plan.execution_orders[resident].task_count
-        first_idle = lanes_end % launch_worker_count
-        # A guarded extent's live tasks, and so where the roots behind it end,
-        # are known only to the lanes' shift.
-        if packed_placement and (
-            first_idle == 0
-            or first_idle + tasks <= launch_worker_count
-            or resident in guarded_extents
-            or any(earlier in guarded_extents for earlier in run)
-        ):
-            root_lane_origins[resident] = lanes_end
-            packed_runs[resident] = list(run)
-        else:
-            root_lane_origins[resident] = static_pipeline_plan.static_base(resident)
-            run = []
-        run.append(resident)
-        lanes_end = root_lane_origins[resident] + tasks
+    def lane_origin(
+        lanes_end: int | str, run: int | str, root: int
+    ) -> tuple[int | str, int | str]:
+        """Where ``root``'s lane 0 starts modulo W, and the lane its run of
+        packed roots then starts at, the earlier roots' tasks ending at
+        ``lanes_end`` and their run starting at ``run`` (modulo W; expressions
+        once a live count decides them): the tasks that will run go to the
+        lanes freed soonest. A guarded root starts at ``lanes_end`` and a run
+        of its own: its live tasks are its first ones, the latest work of the
+        roots so far. Another root packs there when its tasks fit on the lanes
+        the run leaves idle in its wave; otherwise it starts at its ownership
+        base (W-aligned unless trailing: ``static_base``), so a root that would
+        wrap onto busy workers runs on the workers of the earlier root's tasks
+        it most likely consumes, not one rotation away. A claim group is
+        placed by its first root (its tickets come from that root's lanes)."""
+        workers = launch_worker_count
+        tasks = static_pipeline_plan.execution_orders[root].task_count
+        base = static_pipeline_plan.static_base(root) % workers
+        if not packed_placement:
+            return base, run
+        if root in guarded_extents:
+            return lanes_end, lanes_end
+        if tasks >= workers:
+            # Every lane takes one of its tasks: none is freed sooner.
+            return base, run if base else 0
+        if isinstance(lanes_end, int) and isinstance(run, int):
+            used = (lanes_end - run) % workers
+            if used + tasks <= workers or not used:
+                return lanes_end, run
+            return base, run if base else 0
+        used = (
+            str(lanes_end)
+            if run == 0
+            else f"(({lanes_end}) - ({run}) + {workers}) % {workers}"
+        )
+        packs = [f"{used} == 0"] if base or run != 0 else []
+        packs.append(f"{used} <= {workers - tasks}")
+        fits = " | ".join(f"({p})" for p in packs)
+        return (
+            f"tl.where({fits}, {lanes_end}, {base})",
+            run if base or run == 0 else f"tl.where({fits}, {run}, 0)",
+        )
+
+    # Each resident root's lane origin (``lane_origin``, a constant or a name
+    # bound at kernel scope), set by the static dispatch below in root order
+    # before the root's block is emitted; the kernel-scope live counts it
+    # follows from.
+    root_lane_origins: dict[int, int | str] = {}
+    kernel_live: dict[int, str] = {}
 
     # Per root, the transport that gives its lanes: a cluster's over a local
     # slab's over a replicated slab's (whose consumer runs anywhere).
@@ -5450,26 +5468,14 @@ def emit_cross_loop_schedule(
         return rotated_lane(root, worker)
 
     def rotated_lane(root: int, worker: str) -> str:
-        # A root begins mid-wave, where the earlier roots' live tasks end
-        # (without packing, only trailing roots): rotate workers onto its
-        # lanes. Waves and slots stay the plan's; only a lane's worker moves.
-        plan = static_pipeline_plan
+        # A root begins mid-wave, where the earlier roots' tasks end: rotate
+        # workers onto its lanes. Waves and slots stay the plan's; only a
+        # lane's worker moves.
         start = root_lane_origins[root]
-        skipped = [
-            f"({count} - tl.minimum({live}, {count}))"
-            for earlier, (live, count) in resident_live_tasks.items()
-            if (
-                earlier in packed_runs[root]
-                if root in packed_runs
-                else plan.static_base(earlier) < start
-            )
-        ]
-        if skipped:
-            # Whole waves keep the dividend nonnegative.
-            waves = start // launch_worker_count + 1
+        if isinstance(start, str):
             return (
-                f"(({worker}) + {waves * launch_worker_count - start} + "
-                f"{' + '.join(skipped)}) % {launch_worker_count}"
+                f"(({worker}) + {launch_worker_count} - {start}) "
+                f"% {launch_worker_count}"
             )
         rotation = -start % launch_worker_count
         return (
@@ -5983,7 +5989,7 @@ def emit_cross_loop_schedule(
                 segment_begin=segment_begin,
                 lane=lane,
             )
-            resident_live_tasks[root] = (live, task_count_value)
+            kernel_live[root] = live
             group = claim_group_of[root]
             return claim_group_body(group) if root == group[-1] else []
         # Ahead of the hoisted statements reading what they order (every worker
@@ -6087,7 +6093,7 @@ def emit_cross_loop_schedule(
             and active_worker_count == launch_worker_count
         ):
             if live is not None:
-                resident_live_tasks[root] = (live, task_count_value)
+                kernel_live[root] = live
             return [*kernel_scope, *task_dispatch, *trailer]
 
         active_body = _batch_waits(device_function, barrier_waits)
@@ -6108,9 +6114,9 @@ def emit_cross_loop_schedule(
         active_body.extend(publications)
         if every_worker:
             # Every worker is a member: the block runs at kernel scope, and its
-            # live count reaches later roots' lanes.
+            # live count reaches later roots' placement.
             if live is not None:
-                resident_live_tasks[root] = (live, task_count_value)
+                kernel_live[root] = live
             return [*kernel_scope, *active_body, *trailer]
         return [
             *kernel_scope,
@@ -6146,7 +6152,31 @@ def emit_cross_loop_schedule(
             if peer is not None
             else None
         )
+        # Where the earlier roots' live tasks end modulo W (an expression once
+        # a kernel-scope live count decides it).
+        lanes_end: int | str = 0
+        run: int | str = 0
+        # A claim group takes its tickets from its first root's lanes: it is
+        # placed as one root of its members' tasks.
+        group_counts: list[int | str] = []
         for root in resident_roots:
+            tasks = static_pipeline_plan.execution_orders[root].task_count
+            group = claim_group_of.get(root, (root,))
+            placement: list[ast.stmt] = []
+            if root == group[0]:
+                origin, run = lane_origin(lanes_end, run, root)
+                if isinstance(run, str) and run != lanes_end:
+                    var = device_function.new_var("tile_dependency_lane_run", dce=False)
+                    placement.append(statement_from_string(f"{var} = {run}"))
+                    run = var
+                if isinstance(origin, str):
+                    var = device_function.new_var(
+                        "tile_dependency_lane_origin", dce=False
+                    )
+                    placement.append(statement_from_string(f"{var} = {origin}"))
+                    origin = var
+                group_counts = []
+            root_lane_origins[root] = origin
             body = static_root_body(root)
             # The gates precede the first task loop, after the loads hoisted
             # above it, at kernel scope (a root on fewer workers than the
@@ -6164,7 +6194,30 @@ def emit_cross_loop_schedule(
                 *(entry_announce if root == resident_roots[0] else ()),
                 *(entry_gate if root == gate_root else ()),
             ]
-            blocks[root] = [*body[:first], *gates, *body[first:]]
+            blocks[root] = [*placement, *body[:first], *gates, *body[first:]]
+            group_counts.append(
+                f"tl.minimum(tl.maximum({kernel_live[root]}, 0), {tasks})"
+                if root in kernel_live
+                else tasks
+            )
+            if root != group[-1]:
+                continue
+            count: int | str = (
+                sum(cast("list[int]", group_counts))
+                if all(isinstance(c, int) for c in group_counts)
+                else " + ".join(map(str, group_counts))
+            )
+            if isinstance(origin, int) and isinstance(count, int):
+                lanes_end = (origin + count) % launch_worker_count
+            elif root != resident_roots[-1]:
+                lanes_end = device_function.new_var(
+                    "tile_dependency_lanes_end", dce=False
+                )
+                blocks[root].append(
+                    statement_from_string(
+                        f"{lanes_end} = ({origin} + {count}) % {launch_worker_count}"
+                    )
+                )
         assert not entry_gate or gate_root in blocks, (
             "inband scatters need a resident root"
         )

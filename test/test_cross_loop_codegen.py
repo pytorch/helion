@@ -2436,6 +2436,87 @@ def guarded_row_pair(
     return out1, out2, total
 
 
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def guarded_rows_then_three(
+    x: torch.Tensor,
+    flags: torch.Tensor,
+    y: torch.Tensor,
+    v: torch.Tensor,
+    z: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, _ = x.size()
+    out = torch.zeros_like(x)
+    oy = torch.empty_like(y)
+    ov = torch.empty_like(v)
+    oz = torch.empty_like(z)
+    for tile_r in hl.tile(rows, block_size=1):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            out[tile_r, :] = x[tile_r, :] + 1
+    for tile_y in hl.tile(y.size(0), block_size=1):
+        oy[tile_y] = y[tile_y] * 2
+    for tile_v in hl.tile(v.size(0), block_size=1):
+        ov[tile_v] = v[tile_v] * 3
+    for tile_z in hl.tile(z.size(0), block_size=1):
+        oz[tile_z] = z[tile_z] + torch.sum(out[:, 0])
+    return out, oy, ov, oz
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def rows_then_three(
+    x: torch.Tensor, y: torch.Tensor, v: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, _ = x.size()
+    out = torch.zeros_like(x)
+    oy = torch.empty_like(y)
+    ov = torch.empty_like(v)
+    oz = torch.empty_like(z)
+    for tile_r in hl.tile(rows, block_size=1):
+        out[tile_r, :] = x[tile_r, :] + 1
+    for tile_y in hl.tile(y.size(0), block_size=1):
+        oy[tile_y] = y[tile_y] * 2
+    for tile_v in hl.tile(v.size(0), block_size=1):
+        ov[tile_v] = v[tile_v] * 3
+    for tile_z in hl.tile(z.size(0), block_size=1):
+        oz[tile_z] = z[tile_z] + torch.sum(out[:, 0])
+    return out, oy, ov, oz
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def scale_then_guarded_rows(
+    x: torch.Tensor, y: torch.Tensor, flags: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    rows, _ = x.size()
+    oy = torch.empty_like(y)
+    out = torch.zeros_like(x)
+    oz = torch.empty_like(z)
+    for tile_y in hl.tile(y.size(0), block_size=1):
+        oy[tile_y] = y[tile_y] * 2
+    for tile_r in hl.tile(rows, block_size=1):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            out[tile_r, :] = x[tile_r, :] + torch.sum(oy[:])
+    for tile_z in hl.tile(z.size(0), block_size=1):
+        oz[tile_z] = z[tile_z] * 3
+    return oy, out, oz
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def guarded_columns_then_splits(
+    x: torch.Tensor, flags: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, columns = x.size()
+    tmp = torch.zeros_like(x)
+    out = torch.empty((4, rows, columns), dtype=x.dtype, device=x.device)
+    for tile_c, tile_r in hl.tile([columns, rows], block_size=[32, 1]):
+        live = torch.sum((flags[:] > 0).to(torch.int32))
+        if tile_r.begin < live:
+            tmp[tile_r, tile_c] = x[tile_r, tile_c] + 1
+    for tile_s, tile_r in hl.tile([4, rows], block_size=[1, 1]):
+        out[tile_s.begin, tile_r, :] = tmp[tile_r, :] * 2 + tile_s.begin
+    return tmp, out
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfTileIR("implicit tile-dependency lowering is unavailable on TileIR")
 class TestCrossLoopBarrierPipeline(RefEagerTestBase, TestCase):
@@ -4193,7 +4274,7 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
-    def test_trailing_root_starts_after_the_live_tasks_before_it(self) -> None:
+    def test_guarded_root_packs_after_the_live_tasks_before_it(self) -> None:
         workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
         rows = 2 * workers
         x = torch.randn((rows, 64), device=DEVICE, dtype=torch.float32)
@@ -4221,10 +4302,169 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(
                     total, expected2.sum(0), rtol=1e-5, atol=1e-4
                 )
-        # The second root's lanes start past the first root's live tasks.
+        # The second guarded root starts where the first one's live tasks end
+        # (its own live tasks are its first ones), wrapping if need be.
         self.assertIn(
-            f"({rows} - tl.minimum(tile_dependency_live_tasks, {rows}))", code
+            "tile_dependency_lanes_end = (0 + tl.minimum(tl.maximum("
+            f"tile_dependency_live_tasks, 0), {rows})) % {workers}",
+            code,
         )
+        self.assertIn("tile_dependency_lane_origin = tile_dependency_lanes_end", code)
+        self.assertIn(
+            f"tl.range((tl.program_id(0) + {workers} - tile_dependency_lane_origin) "
+            f"% {workers} - 0 + {rows}, tl.minimum({rows} + "
+            f"tile_dependency_live_tasks_1, {2 * rows}), {workers})",
+            code,
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_roots_after_a_guarded_extent_pack_after_its_live_tasks(self) -> None:
+        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+        rows = 2 * workers - 10
+        x = torch.randn((rows, 64), device=DEVICE, dtype=torch.float32)
+        # y and then v fit on the workers the row tasks leave idle only when
+        # few of them are live; z (reading the rows) wraps unless it starts a
+        # wave.
+        y = torch.randn((20,), device=DEVICE, dtype=torch.float32)
+        v = torch.randn((15,), device=DEVICE, dtype=torch.float32)
+        z = torch.randn((workers - 5,), device=DEVICE, dtype=torch.float32)
+        config = {
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": "static",
+            "num_sm_multiplier": 1,
+            "num_warps": 1,
+        }
+        index = torch.arange(rows, device=DEVICE)
+        for live in (0, 2, 140, rows):
+            with self.subTest(live=live):
+                code, (out, oy, ov, oz) = code_and_output(
+                    guarded_rows_then_three,
+                    (x, (index < live).to(torch.int32), y, v, z),
+                    **config,
+                )
+                expected = torch.where(index[:, None] < live, x + 1, 0)
+                torch.testing.assert_close(out, expected)
+                torch.testing.assert_close(oy, y * 2)
+                torch.testing.assert_close(ov, v * 3)
+                torch.testing.assert_close(
+                    oz, z + expected[:, 0].sum(), rtol=1e-5, atol=1e-4
+                )
+        # The unguarded rule on the live count: each root starts where the
+        # earlier roots' live tasks end if it fits before the wave ends, else
+        # at its W-aligned base.
+        self.assertIn(
+            "tile_dependency_lanes_end = (0 + tl.minimum(tl.maximum("
+            f"tile_dependency_live_tasks, 0), {rows})) % {workers}",
+            code,
+        )
+        for origin, lanes_end, tasks in (
+            ("tile_dependency_lane_origin", "tile_dependency_lanes_end", 20),
+            ("tile_dependency_lane_origin_1", "tile_dependency_lanes_end_1", 15),
+            (
+                "tile_dependency_lane_origin_2",
+                "tile_dependency_lanes_end_2",
+                workers - 5,
+            ),
+        ):
+            self.assertIn(
+                f"{origin} = tl.where({lanes_end} <= {workers - tasks}, "
+                f"{lanes_end}, 0)",
+                code,
+            )
+        self.assertIn(
+            "tile_dependency_lanes_end_1 = (tile_dependency_lane_origin + 20) % "
+            f"{workers}",
+            code,
+        )
+        self.assertIn(
+            f"tl.range((tl.program_id(0) + {workers} - tile_dependency_lane_origin) "
+            f"% {workers} - 0 + {2 * workers}, {2 * workers + 20}, {workers})",
+            code,
+        )
+        # Without the guard, the same rule on the static counts.
+        unguarded, _ = code_and_output(rows_then_three, (x, y, v, z), **config)
+        self.assertNotIn("tile_dependency_lane_origin", unguarded)
+        self.assertIn(
+            f"tl.range(tl.program_id(0) - 0 + {2 * workers}, {2 * workers + 20}, "
+            f"{workers})",
+            unguarded,
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_guarded_root_packs_after_static_roots_even_wrapping(self) -> None:
+        workers = torch.cuda.get_device_properties(DEVICE).multi_processor_count
+        rows = workers + 8
+        scales = workers // 2
+        x = torch.randn((rows, 64), device=DEVICE, dtype=torch.float32)
+        y = torch.randn((scales,), device=DEVICE, dtype=torch.float32)
+        # More tasks than the scale root leaves idle, fewer than the rows'.
+        tail = scales + 10
+        z = torch.randn((tail,), device=DEVICE, dtype=torch.float32)
+        index = torch.arange(rows, device=DEVICE)
+        for live in (0, 3, rows):
+            with self.subTest(live=live):
+                code, (oy, out, oz) = code_and_output(
+                    scale_then_guarded_rows,
+                    (x, y, (index < live).to(torch.int32), z),
+                    pid_type="persistent_blocked",
+                    cross_loop_pipeline="static",
+                    num_sm_multiplier=1,
+                    num_warps=1,
+                )
+                torch.testing.assert_close(oy, y * 2)
+                torch.testing.assert_close(oz, z * 3)
+                torch.testing.assert_close(
+                    out,
+                    torch.where(index[:, None] < live, x + (y * 2).sum(), 0),
+                    rtol=1e-5,
+                    atol=1e-4,
+                )
+        # The row root wraps, yet starts on the workers the scale tasks leave
+        # idle: its live tasks are its first ones.
+        self.assertIn(
+            f"tl.range((tl.program_id(0) + {workers - scales}) % {workers} - 0 + "
+            f"{workers}, tl.minimum({workers} + tile_dependency_live_tasks, "
+            f"{workers + rows}), {workers})",
+            code,
+        )
+        # The rows start a run of their own: the tail packs where their live
+        # tasks end when it fits on the lanes they leave idle in that wave
+        # (the scale tasks before them long done), else at its base (behind
+        # the rows: a trailing root).
+        used = f"(tile_dependency_lanes_end - {scales} + {workers}) % {workers}"
+        self.assertIn(
+            f"tile_dependency_lane_origin = tl.where(({used} == 0) | ({used} <= "
+            f"{workers - tail}), tile_dependency_lanes_end, {rows % workers})",
+            code,
+        )
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_root_placed_on_a_live_count_waits_on_task_readiness(self) -> None:
+        # 160 guarded column tasks (every worker computes the live count), then
+        # 80 split tasks placed after the live ones, each waiting on its row's
+        # eight column tasks, live or skipped.
+        x = torch.randn((20, 256), device=DEVICE, dtype=torch.float32)
+        index = torch.arange(20, device=DEVICE)
+        splits = torch.arange(4, device=DEVICE, dtype=x.dtype)[:, None, None]
+        for live in (0, 3, 13, 20):
+            with self.subTest(live=live):
+                code, (tmp, out) = code_and_output(
+                    guarded_columns_then_splits,
+                    (x, (index < live).to(torch.int32)),
+                    pid_type="persistent_blocked",
+                    cross_loop_pipeline="static",
+                    num_sm_multiplier=1,
+                    num_warps=4,
+                )
+                expected = torch.where(index[:, None] < live, x + 1, 0)
+                torch.testing.assert_close(tmp, expected)
+                torch.testing.assert_close(out, expected[None] * 2 + splits)
+        self.assertIn("tile_dependency_lane_origin", code)
+        self.assertIn("tile_dependency_readiness_wait", code)
+        self.assertNotIn("tile_dependency_root_barrier", code)
 
     @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
