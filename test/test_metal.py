@@ -16045,15 +16045,14 @@ class TestMetalPersistentPid(unittest.TestCase):
         )
         self.assertNotIn("virtual_pid", bound.to_code(config))
 
-    def test_barrier_stays_rejected(self) -> None:
-        """``hl.barrier`` forces persistent_blocked, and Metal has no grid-wide
-        barrier to lower it to."""
+    def test_barrier_runs_flat(self) -> None:
+        """``hl.barrier`` keeps only the flat pid_type on Metal, whose launch
+        runs the phases in order (``metal/ticketed_phases.py``)."""
         x = torch.randn(100, device=DEVICE)
-        with self.assertRaisesRegex(
-            exc.BackendImplementationMissing, "codegen for API function barrier"
-        ):
-            bound = tile_after_barrier.bind((x,))
-            bound.to_code(bound.config_spec.default_config())
+        bound = tile_after_barrier.bind((x,))
+        self.assertEqual(bound.config_spec.allowed_pid_types, ("flat",))
+        config = bound.config_spec.default_config()
+        torch.testing.assert_close(bound.compile_config(config)(x), (x + 1) * 2)
 
     def test_extent_from_a_tensor_stays_rejected(self) -> None:
         """A root tile over a tensor's value takes a persistent pid_type, whose
