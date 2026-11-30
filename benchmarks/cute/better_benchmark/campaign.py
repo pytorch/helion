@@ -931,8 +931,8 @@ def main() -> None:
         parser.error(
             "--bench-impls names inductor_helion: a campaign job clears the "
             "HELION_* variables (job_env), HELION_BACKEND among them, so "
-            "helion.inductor would compile for Triton whatever --backends "
-            "says; time it with bench.py"
+            "helion.inductor would compile for its default, CuTe, whatever "
+            "--backends says; time it with bench.py"
         )
     # --configs-from: the names of the selected records, what to do about
     # them (config_copies), the copies among them that replace a copy, and

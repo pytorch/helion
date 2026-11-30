@@ -82,6 +82,12 @@ docs = [
 Homepage = "https://github.com/pytorch/helion"
 Issues = "https://github.com/pytorch/helion/issues"
 
+# torch.compile(backend="helion"): Dynamo looks a backend name it does not know
+# up in this group (torch._dynamo.backends.registry), which imports
+# helion.inductor for it, so torch.compile needs no import of helion.inductor.
+[project.entry-points."torch_dynamo_backends"]
+helion = "helion.inductor:dynamo_backend"
+
 [tool.ruff]
 target-version = "py310"
 line-length = 88
