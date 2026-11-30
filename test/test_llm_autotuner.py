@@ -19,6 +19,7 @@ from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.search_harness import LogLines
 from helion._testing.search_harness import llm_reply_configs
@@ -396,6 +397,7 @@ class TestLLMGuidedSearch(TestCase):
         )
 
     @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_autotune_runs_full_llm_guided_loop_with_mocked_provider(self):
         """LLM-guided search runs the public round loop with mocked LLM and benchmark backends."""
 
@@ -2573,6 +2575,7 @@ class TestLLMSearchUnderConfigOverrides(TestCase):
             return_value=error,
         )
 
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_overrides_reach_every_config_of_an_llm_stage_and_its_seed(self):
         """Under an override, the LLM stage of an LLM-seeded search benchmarks
         its default seed and the proposals of every round with the override's
@@ -2613,6 +2616,10 @@ class TestLLMSearchUnderConfigOverrides(TestCase):
             [value] * 4,
         )
 
+    @skipIfRefEager(
+        "Parses proposals over the block sizes of a compiled binding's config "
+        "space, which ref eager mode does not build"
+    )
     def test_overrides_change_a_proposal_in_the_overridden_option_alone(self):
         """A proposal that names the override's value is the config its reply
         parses to, and one that names another value differs from that config
@@ -2729,6 +2736,7 @@ class TestLLMSearchUnderConfigOverrides(TestCase):
                         )
                 self.assertEqual(run.batches, [])
 
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_a_search_goes_on_without_a_default_seed_its_overrides_drop(self):
         """Overrides that are not legal on the reference config drop the
         default seed and leave the search its other configs: it benchmarks
@@ -2798,6 +2806,7 @@ class TestLLMSearchUnderConfigOverrides(TestCase):
                     (best.block_sizes, best.config[key]), ([16, 16], value)
                 )
 
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_seeds_that_fail_to_compile_under_overrides_leave_the_proposals(self):
         """Under overrides every seed has the overridden values, the default
         too, so seeds that all fail to compile do not end round 0 in their
