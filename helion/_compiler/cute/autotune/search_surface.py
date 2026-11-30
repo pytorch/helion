@@ -10,6 +10,7 @@ to be bound to; the flash and mma_dag families live in ``flash_surface`` and
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import TYPE_CHECKING
 from typing import Any
@@ -298,6 +299,21 @@ if TYPE_CHECKING:
     from ....runtime.config import Config
     from ...device_ir import DeviceIR
     from ..loop_nesting import TileLoopPath
+
+
+log = logging.getLogger(__name__)
+
+
+def _search_produced() -> bool:
+    """Whether the config being normalized is the autotuner's: one it
+    compiles to measure (``benchmark_provider._SEARCHING_CANDIDATES``) or
+    the shared winner ``autotune_multi`` installs on every case
+    (``_INSTALLING_SHARED_WINNER``).  Bound at call time: the benchmark
+    provider imports the backends this module belongs to."""
+    from ....autotuner.benchmark_provider import _INSTALLING_SHARED_WINNER
+    from ....autotuner.benchmark_provider import _SEARCHING_CANDIDATES
+
+    return _SEARCHING_CANDIDATES.get() or _INSTALLING_SHARED_WINNER.get()
 
 
 # How an fp32 quotient by a loop-invariant divisor, an elementwise fp32
@@ -5095,6 +5111,46 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_share_invariant_operands",
+        enabled=config_spec.cute_share_invariant_operand_sites,
+        requirement=(
+            "a row reduction that loads an operand indexed by the reduction "
+            "dimension alone"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if (
+        config.get("cute_share_invariant_operands") is True
+        and config_spec.cute_share_invariant_operand_fires is not True
+    ):
+        # The knob is live only where ``record_share_invariant_operand_fires``
+        # found its seeded layout (``cute_shared_operand_rows``' docstring);
+        # anywhere else it is pinned off.  A searched config normalizes to
+        # its knob-off twin, which the search does not time again; a provided
+        # one (strict normalization) warns once per binding, with the reason,
+        # but not the search's candidates and installed winner of
+        # ``autotune_multi``, which normalize strictly too
+        # (``_search_produced``).
+        if (
+            not fix_invalid
+            and not config_spec.cute_share_invariant_operand_pin_warned
+            and not _search_produced()
+        ):
+            config_spec.cute_share_invariant_operand_pin_warned = True
+            log.warning(
+                "cute_share_invariant_operands=True in the provided config is "
+                "normalized off: the knob is live only at shapes that hold the "
+                "persistent row on 2 or 4 one-warp rows a CTA at the row's "
+                "16-byte packet, whose row-invariant operands carry at least the "
+                "bytes each row streams in and where the staging holds on that "
+                "layout, and at this shape %s",
+                config_spec.cute_share_invariant_operand_pin_reason
+                or "that layout has not been recorded",
+            )
+        config["cute_share_invariant_operands"] = False
+    _normalize_gated_boolean(
+        config,
         "cute_warp_aggregated_atomics",
         enabled=config_spec.cute_warp_aggregated_atomics_enabled,
         requirement="relaxed Int32 tickets",
@@ -6962,6 +7018,14 @@ def cute_flat_fields(
             # lanes; bitwise identical, fewer instructions against more
             # registers.
             fields["cute_pair_lane_math"] = BooleanFragment()
+        if config_spec.cute_share_invariant_operand_sites:
+            # An operand indexed by the reduction dimension alone, loaded
+            # once per CTA of several rows into shared memory; bitwise
+            # identical, the groups' loads against a barrier.  Offered at
+            # every extent (one structural fingerprint for every shape, which
+            # ``autotune_multi`` needs), live and seeded only where
+            # ``record_share_invariant_operand_fires`` finds its layout.
+            fields["cute_share_invariant_operands"] = BooleanFragment()
         if config_spec.cute_async_load_pipeline_enabled:
             fields["cute_async_load_stages"] = EnumFragment(choices=(0, 3, 4, 5))
             fields["cute_async_load_lookahead"] = EnumFragment(choices=(4, 2, 3))

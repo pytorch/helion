@@ -29,6 +29,7 @@ from helion.autotuner import benchmark_provider as benchmark_provider_module
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.autotuner.base_search import PopulationMember
+from helion.autotuner.benchmark_provider import _INSTALLING_SHARED_WINNER
 from helion.autotuner.benchmark_provider import BenchmarkResult
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import MultiShapeAggregation
@@ -885,6 +886,13 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
     )
     with _held_bindings_on_cpu(**passed) as (kernel, bounds, compiled, finalize):
         backend = type(bounds[0].env.backend)
+        # Whether each install runs as the search's shared winner, which
+        # silences the warnings of strict normalization: never for the
+        # application's own config.
+        shared: list[bool] = []
+        finalize.side_effect = lambda *args: shared.append(
+            _INSTALLING_SHARED_WINNER.get()
+        )
         with (
             hold_block_sizes(type(bounds[0].config_spec.search_surface)),
             # The fastest of ``configs=[...]``, without timing them.
@@ -902,8 +910,10 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
                 (bound, winner) for bound in bounds
             ]
             assert "autotune_config_overrides change" not in capsys.readouterr().err
+            assert shared == [False, False]
 
             compiled.clear()
+            shared.clear()
             with patch.object(
                 backend, "autotune", return_value=Config(block_sizes=[64])
             ):
@@ -913,6 +923,7 @@ def test_every_binding_installs_a_config_the_application_passed_as_written(
                 kernel.autotune_multi(_HELD_ARG_SETS, cache_tag="written", force=False)
             assert compiled == [(bound, [32]) for bound in bounds] * 4
             assert [bound._config.block_sizes for bound in bounds] == [[32], [32]]
+            assert shared == [True] * 4
             # Each call says once that the overrides change what was
             # selected, for the anchor: every binding installs that config.
             err = capsys.readouterr().err

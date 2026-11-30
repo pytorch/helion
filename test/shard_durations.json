@@ -361,6 +361,7 @@
  "test/test_cute_shared_block_loops.py": 7.3,
  "test/test_cute_shared_block_queries.py": 8.5,
  "test/test_cute_shared_rhs_grouped.py": 10.4,
+ "test/test_cute_shared_row_invariant_operands.py": 16.4,
  "test/test_cute_sibling_layout_cuda.py": 5.6,
  "test/test_cute_simt_gemm.py": 3.4,
  "test/test_cute_single_thread_reduction.py": 16.2,

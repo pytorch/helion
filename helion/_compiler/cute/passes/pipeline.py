@@ -1838,6 +1838,49 @@ def _stage_cta_stores(s: _KernelDefState) -> None:
     stage_cta_stores(s.definition.body, **_staged_pass_arguments(s))
 
 
+def _share_row_invariant_operands(s: _KernelDefState) -> None:
+    # A CTA of several row groups (``num_threads [R, T]``) reads an operand
+    # indexed by the reduction lanes alone (a LayerNorm's weight and bias)
+    # once per group; stage it through shared memory once per CTA.
+    from .. import target_facts
+    from ..share_row_invariant_operands import share_row_invariant_operands
+    from ..share_row_invariant_operands import stores_a_row_before_its_reductions
+    from ..smem_footprint import kernel_smem_footprint
+
+    # Only a kernel that stores a row before its reductions (a residual sum)
+    # stages: without one the staging measured slower.  The knob's gate reads
+    # the same predicate (``staging_declines``).
+    if not stores_a_row_before_its_reductions(HostFunction.current().device_ir):
+        return
+    ctx = s.ctx
+    env = ctx.env
+    arguments = _staged_pass_arguments(s)
+
+    def footprint(definition: ast.FunctionDef) -> tuple[int | None, int]:
+        bounds = kernel_smem_footprint(definition, ctx.constexpr_values, s.fn.pid)
+        return bounds.high, bounds.padding
+
+    share_row_invariant_operands(
+        s.definition,
+        thread_block_dims=ctx.exact_thread_block_dims,
+        constexpr_values=ctx.constexpr_values,
+        uniform_names=frozenset(
+            ctx.rename_groups.get(name, name) for name in ctx.param_uniform_names
+        ),
+        tensor_element_bytes={
+            name: tensor.element_size() for name, tensor in arguments["tensors"].items()
+        },
+        proven_tensor_stride_values=arguments["proven_tensor_stride_values"],
+        proven_disjoint_tensor_pairs=arguments["proven_disjoint_tensor_pairs"],
+        footprint=footprint,
+        # The limit of the backend's final check (``check_smem_budget``): the
+        # target's per-block maximum, static allocations capped below sm_90.
+        smem_budget=lambda: target_facts.max_smem_per_block(
+            env.device, env.config_spec.target_device_capability
+        ),
+    )
+
+
 def _validate_shared_arenas(s: _KernelDefState) -> None:
     for request in s.fn.cute_state.shared_arena_requests:
         request.validate(s.definition.body, s.ctx.rename_groups)
@@ -2349,6 +2392,18 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # the loads still plain here are the ones that take a hint.  A hint
         # changes no value and no store, and the staged image's loads name
         # no tensor parameter.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "share_row_invariant_operands",
+        # The pass declines a CTA of one row group itself.
+        _config_flag("cute_share_invariant_operands"),
+        _share_row_invariant_operands,
+        # After every pass that rewrites a load (the policy lowerings, the
+        # staged images, the element-load hints): it reads the final packet
+        # calls and copies them verbatim into the lead group's staging.
+        # Before ``insert_spread_pad`` and ``check_smem_budget`` (the
+        # backend's finalize step), which count its images.
         requires=(RENAMED,),
     ),
     KernelDefPass(

@@ -242,6 +242,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_exps_or_divisions
     from .predicated_element_loads import has_masked_gather_sites
+    from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
 
@@ -280,6 +281,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # mask at every config, so their predicated form is tunable (on
     # pointwise kernels, ``predicated_element_loads_offered``).
     config_spec.cute_masked_gather_sites = has_masked_gather_sites(env, device_ir)
+    # A row reduction that loads an operand indexed by the reduction dimension
+    # alone (a LayerNorm's weight and bias, ``w[:]``) beside the rows it
+    # tiles: staging it once per CTA of several row groups is tunable at
+    # every extent (the pass proves the rest per config).
+    config_spec.cute_share_invariant_operand_sites = bool(
+        config_spec.reduction_loops
+    ) and has_row_invariant_operands(device_ir)
     # Exps (sigmoids lower through one), exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;

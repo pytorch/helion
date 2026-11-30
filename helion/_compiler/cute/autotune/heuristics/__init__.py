@@ -211,6 +211,9 @@ from .cute_row_packets import row_packet_seed_configs
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
 from .cute_row_stream_retention import row_stream_retention_seed_configs
+from .cute_shared_operand_rows import CuteSharedOperandRowsHeuristic
+from .cute_shared_operand_rows import record_share_invariant_operand_fires
+from .cute_shared_operand_rows import shared_operand_row_seed_configs
 from .cute_signed_bitfield import add_signed_bitfield_seeds
 from .cute_simt_mma import CuteSimtMmaHeuristic
 from .cute_split_k_cluster import CuteSplitKClusterHeuristic
@@ -735,6 +738,14 @@ def postprocess_seed_configs(
     if unrolled_rows:
         configs.extend(unrolled_rows)
         env.config_spec.autotuner_heuristics.append(CuteUnrolledMaskedRowHeuristic.name)
+    # The persistent rows a row-invariant operand's staging changes, after
+    # every older family: where the knob is live, each with the knob on and
+    # then off (the search times the staging against its twin); elsewhere
+    # without it.
+    shared_rows = shared_operand_row_seed_configs(env, device_ir)
+    if shared_rows:
+        configs.extend(shared_rows)
+        env.config_spec.autotuner_heuristics.append(CuteSharedOperandRowsHeuristic.name)
     # A tile axis's runs held in registers over a persistent row, after every
     # older family.
     runs = register_run_seed_configs(env, device_ir, configs)
@@ -1107,6 +1118,11 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
     register_uniform_lane_compares_coverage(env)
+    if env.config_spec.cute_share_invariant_operand_fires is None:
+        # Automatic seeds are off: the shape's layout, its bytes and the
+        # pass's declines still decide whether the knob changes code
+        # (``ConfigSpec.cute_share_invariant_operand_fires``).
+        record_share_invariant_operand_fires(env, device_ir)
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
         env.config_spec.register_compiler_coverage_group(

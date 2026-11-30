@@ -97,6 +97,7 @@ from ..ast_extension import iter_statements
 from ..ast_extension import statement_from_string
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
+from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import is_name_assign
@@ -216,9 +217,16 @@ class _Write:
     roots: frozenset[str]
 
 
-def _writes(body: list[ast.stmt], tensors: set[str]) -> list[_Write] | None:
+def _writes(
+    body: list[ast.stmt],
+    tensors: set[str],
+    *,
+    register_calls: frozenset[str] = frozenset(),
+) -> list[_Write] | None:
     """The memory writes of ``body`` with the tensors each may write; None
-    when a call or a subscript store may write memory it does not name."""
+    when a call or a subscript store may write memory it does not name.
+    ``register_calls`` names calls the caller knows write registers only
+    (``call_write_roots`` treats an unlisted call as writing anything)."""
     found = []
     containers = _local_containers(body)
     for statement in iter_statements(body):
@@ -241,7 +249,9 @@ def _writes(body: list[ast.stmt], tensors: set[str]) -> list[_Write] | None:
                 # ``held[0][pid] = acc`` write y, and a packet of y loaded
                 # first would miss it.
                 return None
-            if not isinstance(node, ast.Call):
+            if not isinstance(node, ast.Call) or (
+                call_path_str(node.func) in register_calls
+            ):
                 continue
             roots = call_write_roots(node, lambda e: _tensor_arg_roots(e, tensors))
             if roots is None:

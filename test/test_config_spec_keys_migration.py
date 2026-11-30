@@ -156,7 +156,7 @@ _BASE_VALID_KEYS = """
     cute_scaled_mma cute_scaled_persistent cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scratch_forwarding
+    cute_scaled_tile_n cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_split_k_finalizer_warps
     cute_split_k_partitions cute_split_k_schedule cute_split_k_stages
@@ -346,7 +346,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_scaled_mma cute_scaled_persistent cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scratch_forwarding
+    cute_scaled_tile_n cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_split_k_finalizer_warps
     cute_split_k_partitions cute_split_k_schedule cute_split_k_stages
@@ -463,7 +463,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_scaled_mma cute_scaled_persistent cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scratch_forwarding
+    cute_scaled_tile_n cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_split_k_finalizer_warps
     cute_split_k_partitions cute_split_k_schedule cute_split_k_stages
@@ -598,7 +598,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_scaled_mma cute_scaled_persistent cute_scaled_prepare
     cute_scaled_prepare_rows cute_scaled_sf_inplace cute_scaled_sf_tma
     cute_scaled_stages cute_scaled_swap_ab cute_scaled_tile_k cute_scaled_tile_m
-    cute_scaled_tile_n cute_scratch_forwarding
+    cute_scaled_tile_n cute_scratch_forwarding cute_share_invariant_operands
     cute_selection_algorithm cute_signed_bitfield_bf16
     cute_simt_mma cute_simt_mma_layout cute_split_k_finalizer_warps
     cute_split_k_partitions cute_split_k_schedule cute_split_k_stages

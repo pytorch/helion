@@ -1272,6 +1272,23 @@ class ConfigSpec:
         # workspace a later sweep reads back, so ``cute_scratch_forwarding``
         # is tunable at every extent.
         self.cute_scratch_forwarding_sites = False
+        # Set by DeviceIR analysis: a row reduction that loads an operand
+        # indexed by the reduction dimension alone (``w[:]``), so the kernel's
+        # structure offers ``cute_share_invariant_operands`` at every extent.
+        self.cute_share_invariant_operand_sites = False
+        # Set with the compiler seeds (or the coverage groups when automatic
+        # seeds are off): whether ``cute_share_invariant_operands`` is live at
+        # this shape (its seeded layout exists, the row-invariant operands
+        # carry at least the bytes each row streams in, and none of the pass's
+        # known declines applies to that layout:
+        # ``share_row_invariant_operands.staging_declines``).
+        # Normalization pins the knob off unless it is True, an explicit True
+        # included.
+        self.cute_share_invariant_operand_fires: bool | None = None
+        # Why the knob is not live at this shape, for the warning a provided
+        # config's pinned True gives once per binding.
+        self.cute_share_invariant_operand_pin_reason = ""
+        self.cute_share_invariant_operand_pin_warned = False
         # Device-IR facts enable this only for plausible in-place 16-bit state
         # updates. Generated-AST matching is stricter and remains authoritative.
         self.cute_resident_reduction_blocks: set[int] = set()
