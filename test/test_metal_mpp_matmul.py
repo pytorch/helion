@@ -13661,14 +13661,18 @@ class TestMppLoadsFirst(unittest.TestCase):
 
     def _assert_loads_first(self, msl: str, arrays: list[tuple[str, str, int]]) -> None:
         """``arrays`` are declared, and each is filled in one lane loop and
-        read, under the load's mask, in a later one."""
+        read, under the load's mask, in a later one.  A bfloat load's array
+        holds float, read back through ``helion_bf16_trunc``
+        (``lane_fold.widen_bfloat_lane_arrays``)."""
         self.assertEqual(_lane_arrays(msl), arrays)
-        for _, name, _ in arrays:
+        for dtype, name, _ in arrays:
             put = re.search(rf"{name}\[(lane_\d+)\] = \w+;", msl)
             assert put is not None
+            read = rf"{name}\[{put[1]}\]"
+            if dtype == "float":
+                read = rf"helion_bf16_trunc\({read}\)"
             get = re.search(
-                rf"for \(int {put[1]} = 0;[^{{]*\{{[^}}]*= \([^;]+ \? "
-                rf"{name}\[{put[1]}\] : 0\);",
+                rf"for \(int {put[1]} = 0;[^{{]*\{{[^}}]*= \([^;]+ \? {read} : 0\);",
                 msl[put.end() :],
             )
             self.assertIsNotNone(get, name)
@@ -13704,7 +13708,8 @@ class TestMppLoadsFirst(unittest.TestCase):
 
     def test_two_arrays(self) -> None:
         """Two int16 loads, and an int16 index with the bf16 rows it gathers,
-        whose pointer reads the index load, fill the 64 bytes at 16 lanes."""
+        whose pointer reads the index load, fill the 64 bytes at 16 lanes;
+        the rows' array holds float."""
         a = torch.randn(5, 200).to(torch.bfloat16)
         w = torch.randint(-100, 100, (200, 24), dtype=torch.int16)
         z = torch.randint(-100, 100, (200, 24), dtype=torch.int16)
@@ -13723,7 +13728,7 @@ class TestMppLoadsFirst(unittest.TestCase):
                     gathered_rhs,
                     (table, rows[:k]),
                     table[rows[:k].long()].double(),
-                    [("short", "_mpp_lanes_0", 16), ("bfloat", "_mpp_lanes_1", 16)],
+                    [("short", "_mpp_lanes_0", 16), ("float", "_mpp_lanes_1", 16)],
                 ),
             ):
                 with self.subTest(kernel=kernel.name, k=k):

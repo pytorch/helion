@@ -71,6 +71,8 @@ MAX_LANE_COPIES = 64
 #: GPUs: arrays of 16-bit loads up to 64 bytes were neutral or faster than
 #: reloading, 128 bytes mixed and 256 bytes up to 2.3x slower; 32-bit arrays
 #: were neutral to 5% slower at any size, so only narrower loads are kept.
+#: A bfloat array counts the bytes of its loads, though it holds them in
+#: float (:func:`widen_bfloat_lane_arrays`).
 MAX_LANE_ARRAY_BYTES = 64
 
 
@@ -437,6 +439,77 @@ def _array_writes(tree: ast.AST, lane: str) -> set[str]:
         and isinstance(node.args[0], ast.Name)
         and lane not in _reads(node.args[1])
     }
+
+
+#: The bfloat in the high half of a float, which a float widened from a
+#: bfloat holds exactly: the read of a bfloat lane array's element
+#: (:func:`widen_bfloat_lane_arrays`; ``metal_jit`` emits its definition
+#: when it is referenced).
+BF16_TRUNC = "helion_bf16_trunc"
+BF16_TRUNC_PREAMBLE = f"""inline bfloat {BF16_TRUNC}(float v) {{
+    return as_type<bfloat>(ushort(as_type<uint>(v) >> 16));
+}}"""
+
+
+def _is_call(node: ast.AST, name: str) -> TypeGuard[ast.Call]:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == name
+    )
+
+
+class _NarrowBf16LaneReads(ast.NodeTransformer):
+    def __init__(self, arrays: set[str]) -> None:
+        self.arrays = arrays
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if not (
+            _is_call(node, "_metal_lane_get")
+            and isinstance(array := node.args[0], ast.Name)
+            and array.id in self.arrays
+        ):
+            return node
+        return ast.copy_location(
+            ast.Call(
+                func=ast.Name(id=BF16_TRUNC, ctx=ast.Load()), args=[node], keywords=[]
+            ),
+            node,
+        )
+
+
+def widen_bfloat_lane_arrays(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """*stmts* with each bfloat lane array kept in float: declared ``float``,
+    so that its stores widen their values, and each read narrowed back
+    through :data:`BF16_TRUNC`, both exact.
+
+    Metal miscompiles per-thread bfloat arrays: with 512 bytes of them per
+    thread (32 arrays of 8 elements, as the jam over a scalar contraction's
+    32 head-dim lanes copies one array of 8 keys, or 16 of 16), some
+    elements read back as signed zeros.  A bfloat value bit-cast into a
+    ushort or half array reads back wrong too; float arrays of the same
+    values read back exact, as do half and ushort arrays of values that
+    never were bfloat.  The float elements take twice the bytes; the budgets
+    (:class:`LaneArrayBudget`, :func:`_lane_array_bytes`) count them as the
+    bfloat values they hold, which ran as fast as bfloat arrays (welford,
+    softmax and a row norm at 8 to 32 lanes on an M5 Max).  The read takes
+    the bits as they are: no rounding, and no float -> bfloat conversion,
+    which Metal miscompiles in lane copies (:func:`_round_bf16_cast`)."""
+    arrays: set[str] = set()
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Assign)
+                and _is_call(node.value, "_metal_lane_array")
+                and (element := cast("ast.Constant", node.value.args[0])).value
+                == "bfloat"
+            ):
+                element.value = "float"
+                arrays.update(t.id for t in node.targets if isinstance(t, ast.Name))
+    if not arrays:
+        return stmts
+    return [_NarrowBf16LaneReads(arrays).visit(stmt) for stmt in stmts]
 
 
 #: The integer-rounded float -> bfloat conversion every lane copy uses
