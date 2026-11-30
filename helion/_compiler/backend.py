@@ -3069,6 +3069,36 @@ class Backend(abc.ABC):
         is handed out (fresh or from the in-memory cache)."""
         return None
 
+    def after_failed_search(
+        self, bound: BoundKernel[Any], args: Sequence[object]
+    ) -> None:
+        """Runs in ``BoundKernel.autotune`` when the search over ``args``
+        ended without a config (``exc.InvalidConfig``, ``exc.NoConfigFound``):
+        none of the configs that it compiled for ``bound`` ran on them.  A
+        backend keys here what the code of those configs shows to set
+        ``args`` apart from the binding, as it does for a config compiled to
+        run; ``autotune`` then searches on the binding that the kernel gives
+        for ``args`` where that is another one, and raises the error where
+        it is not.  Not called after an unrecoverable error or in a
+        distributed search, where the error is raised as it is."""
+        return None
+
+    def render_record(self, bound: BoundKernel[Any], config: Config) -> object:
+        """Runs in a render worker (``autotuner.render_pool``) once it has
+        generated the code of ``config``: what that code generation recorded
+        on the worker's copy of ``bound`` and the searching process is to
+        know with the source, or None.  It is pickled with the source, and
+        ``adopt_render_record`` takes it in the searching process."""
+        return None
+
+    def adopt_render_record(
+        self, bound: BoundKernel[Any], config: Config, record: object
+    ) -> None:
+        """Runs in ``BoundKernel.compile_config`` when it loads the source
+        that a render worker made for ``config`` instead of generating it,
+        with the worker's ``render_record`` when that is not None."""
+        return None
+
     def decorator_settings(self, settings: Settings) -> list[str]:
         """Extra ``name=value`` parts of the ``@helion.kernel`` repro decorator.
 

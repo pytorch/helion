@@ -3049,7 +3049,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if rendered is not None and rendered.status == "ok":
                     assert renders is not None and rendered.code is not None
-                    renders.kernel.prime_rendered_code(config, rendered.code)
+                    renders.kernel.prime_rendered_code(
+                        config, rendered.code, rendered.record
+                    )
                     self._render_fork_only_failures = 0
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a

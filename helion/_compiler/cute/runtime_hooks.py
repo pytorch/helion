@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 from typing import Hashable
 from typing import NamedTuple
+from typing import cast
 
 import sympy
 from torch._dynamo.source import TensorProperty
@@ -42,6 +43,7 @@ from ...runtime.kernel import evaluate_sympy_expr
 from ...runtime.kernel import maybe_skip_dtype_check_in_meta_registrations
 from ...runtime.kernel import tensor_property_value
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import shape_env_var_hints
 from ..inductor_lowering_extra import patch_inductor_lowerings
 from . import grouped_static_tail
 from .aux_tensor import host_function_has_tcgen05_aux_kernel_pattern
@@ -162,7 +164,34 @@ def finish_codegen(bound: BoundKernel[Any], config: Config) -> None:
 
 
 def register_compiled(bound: BoundKernel[Any], config: Config) -> None:
+    if _SEARCHING_CANDIDATES.get():
+        # A config of the search that runs on the binding: its reference
+        # config or a candidate, compiled now or by an earlier search.
+        cute_env_state(bound.env).searched_reduction_extents.extend(
+            bound._cute_reduction_extents.get(bound._normalized_config_copy(config), ())
+        )
     register_reduction_extent_specializations(bound, config)
+
+
+def begin_search(bound: BoundKernel[Any]) -> None:
+    """A search starts on ``bound``: forget the configs of the last one
+    (``register_outgrown_reduction_extents``)."""
+    cute_env_state(bound.env).searched_reduction_extents.clear()
+
+
+def render_record(bound: BoundKernel[Any], config: Config) -> object:
+    """What a render worker hands over with the source of ``config``: the
+    reduction extents that its code generation recorded (``finish_codegen``)
+    on the worker's copy of ``bound``."""
+    return bound._cute_reduction_extents.get(bound._normalized_config_copy(config))
+
+
+def adopt_render_record(
+    bound: BoundKernel[Any], config: Config, record: object
+) -> None:
+    bound._cute_reduction_extents[bound._normalized_config_copy(config)] = cast(
+        "tuple[Hashable, ...]", record
+    )
 
 
 def register_grouped_static_tail_specializations(bound: BoundKernel[Any]) -> None:
@@ -199,6 +228,57 @@ def register_reduction_extent_specializations(
     bound._extend_descriptor_specializations(
         bound.kernel._cute_reduction_extent_descriptors,
         bound._cute_reduction_extents.get(bound._normalized_config_copy(config), ()),
+        lambda descriptor: PreparedMetadataSpecializationExtractor(
+            _CuteReductionExtentExtractor(descriptor, param_names)
+        ),
+    )
+
+
+def register_outgrown_reduction_extents(
+    bound: BoundKernel[Any], args: Sequence[object]
+) -> None:
+    """Key the hint-sized reduction extents of a failed search's configs
+    whose layout ``args`` outgrow.
+
+    The configs that a search compiles key no bucket
+    (``register_reduction_extent_specializations``), so a binding made at
+    one size also takes the search of a first call at another.  Where that
+    call is in a larger bucket, every config with a hint-sized layout
+    raises its guard on the arguments (``emit_hint_bucket_guard``), and a
+    search whose configs all have one ends without a config: its reference
+    config fails, or each of its candidates does.  What code generation
+    recorded for those configs says the same without the error: ``args``
+    give the extent a larger bucket than the hints that its layout was
+    sized from.  Keying such an extent sets the binding of ``args`` apart
+    from this one, and the search runs there (``BoundKernel.autotune``).
+
+    Only the configs that the failed search itself compiled are read
+    (``register_compiled`` since ``begin_search``), wherever their code was
+    generated (``render_record``): the search of a binding that rendered
+    such a layout before and fails for another reason keys nothing.
+    """
+    param_names = tuple(bound.kernel.signature.parameters)
+
+    def outgrown(descriptor: _CuteReductionExtent) -> bool:
+        extractor = _CuteReductionExtentExtractor(descriptor, param_names)
+        bucket = extractor(args)
+        laid_out = extractor.bound_value(bound.env)
+        return (
+            isinstance(bucket, int) and isinstance(laid_out, int) and bucket > laid_out
+        )
+
+    bound._extend_descriptor_specializations(
+        bound.kernel._cute_reduction_extent_descriptors,
+        [
+            descriptor
+            for descriptor in dict.fromkeys(
+                cast(
+                    "list[_CuteReductionExtent]",
+                    cute_env_state(bound.env).searched_reduction_extents,
+                )
+            )
+            if outgrown(descriptor)
+        ],
         lambda descriptor: PreparedMetadataSpecializationExtractor(
             _CuteReductionExtentExtractor(descriptor, param_names)
         ),
@@ -298,3 +378,17 @@ class _CuteReductionExtentExtractor:
                 return None
             values[symbol] = value
         return next_power_of_2(evaluate_sympy_expr(self.descriptor.extent, values))
+
+    def bound_value(self, env: CompileEnvironment) -> Hashable:
+        """The bucket that the binding's thread layout was sized for: the
+        extent at the bind-time hints (``plan_hint_bucket``), whatever the
+        inputs of the call that compiles the config."""
+        hints = shape_env_var_hints(env.shape_env)
+        if any(symbol not in hints for symbol in self.descriptor.symbols):
+            return None
+        return next_power_of_2(
+            evaluate_sympy_expr(
+                self.descriptor.extent,
+                {symbol: int(hints[symbol]) for symbol in self.descriptor.symbols},
+            )
+        )

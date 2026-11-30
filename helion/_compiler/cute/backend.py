@@ -3130,6 +3130,25 @@ class CuteBackend(Backend):
 
         runtime_hooks.register_compiled(bound, config)
 
+    def after_failed_search(
+        self, bound: BoundKernel[Any], args: Sequence[object]
+    ) -> None:
+        from . import runtime_hooks
+
+        runtime_hooks.register_outgrown_reduction_extents(bound, args)
+
+    def render_record(self, bound: BoundKernel[Any], config: Config) -> object:
+        from . import runtime_hooks
+
+        return runtime_hooks.render_record(bound, config)
+
+    def adopt_render_record(
+        self, bound: BoundKernel[Any], config: Config, record: object
+    ) -> None:
+        from . import runtime_hooks
+
+        runtime_hooks.adopt_render_record(bound, config, record)
+
     def decorator_settings(self, settings: Settings) -> list[str]:
         from . import runtime_hooks
 
@@ -3535,6 +3554,11 @@ class CuteBackend(Backend):
         force: bool = True,
         **kwargs: object,
     ) -> Config:
+        from . import runtime_hooks
+
+        # Ahead of the budget below: a start that raises leaves the settings
+        # as they are.
+        runtime_hooks.begin_search(bound_kernel)
         original_budget = bound_kernel.settings.autotune_budget_seconds
         # "full" should mean the search algorithms run to completion unless the
         # caller explicitly provides a budget. Keep the defensive default budget
