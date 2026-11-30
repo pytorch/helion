@@ -101,6 +101,46 @@ traversal to focus search on parameters the surrogate model has identified as im
    :show-inheritance:
 ```
 
+### Heuristic Search
+
+{py:class}`~helion.autotuner.heuristic_search.HeuristicSearch` spends a fixed, small
+number of timed configs, or runs until nothing it tries helps any more. Where the
+surrogate-driven searches learn a kernel's space from a large random population, it
+starts from what is already known: the user's `autotune_seed_configs` and the
+compiler's seed configs first (the promoted default, then the seeds the compiler ranks
+first for the kernel, then the others, most different first), then the single changes
+a backend lists as the ones that paid off on kernels measured before
+({py:class}`~helion.autotuner.heuristic_policy.HeuristicPolicy`), a
+coordinate walk over the remaining knobs and a short search around each alternative
+structure. What is left of the budget goes to the seeds that were not timed and then to
+random configs. Every step is decided by re-timing the candidate beside the incumbent.
+A config whose generated code was already timed is not counted against the budget.
+
+```bash
+export HELION_AUTOTUNER=HeuristicSearch
+export HELION_AUTOTUNE_EFFORT=quick        # 10 timed configs
+export HELION_AUTOTUNE_EFFORT=full         # 100 timed configs (the default effort)
+export HELION_AUTOTUNE_MAX_GENERATIONS=25  # until the search converges
+```
+
+`autotune_max_generations`, which caps the generations of the other searches, asks
+this one to run until it converges instead of timing a fixed number of configs. Its
+generation is a window of 40 timed configs, first of its seeds and then of the stages
+after them, and it goes on for as long as a generation makes the best config 2% faster
+(the best config before and after it are timed together), at most as many generations
+as the setting says. Two generations of seeds are always timed where the cap allows,
+which is every seed of most kernels; the seeds of a kernel with more wait, like those a
+fixed budget leaves out, for what the stages leave. `autotune_budget_seconds` bounds
+every mode. Another fixed budget is the search's `max_trials` argument.
+
+```{eval-rst}
+.. automodule:: helion.autotuner.heuristic_search
+   :members: HeuristicSearch
+
+.. automodule:: helion.autotuner.heuristic_policy
+   :members: HeuristicMove, HeuristicPolicy
+```
+
 ### LLM-Guided Search
 
 {py:class}`~helion.autotuner.llm_search.LLMGuidedSearch` uses a large language model to

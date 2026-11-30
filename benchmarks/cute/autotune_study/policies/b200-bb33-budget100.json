@@ -1,0 +1,1072 @@
+{
+ "budget": 100,
+ "jobs": [
+  "bb__amax_sum_57fd7ff76261",
+  "bb__amax_sum_7079889cfc04",
+  "bb__amax_sum_7f67e161bd21",
+  "bb__amax_sum_821fb95bd167",
+  "bb__amax_sum_any_30cded63a2f9",
+  "bb__amax_sum_sum_4bf8a79efec4",
+  "bb__amax_sum_sum_671a76fab586",
+  "bb__amax_sum_sum_822c7c06b882",
+  "bb__amax_sum_sum_a97be2219d64",
+  "bb__amax_sum_sum_c94a0970300f",
+  "bb__amax_sum_sum_f58f591dd576",
+  "bb__mean_mean_7291b09200a4",
+  "bb__mean_var_mean_f541715270de",
+  "bb__pointwise_014bbb0703c3",
+  "bb__pointwise_3abc926270f6",
+  "bb__pointwise_52fe1925ccda",
+  "bb__pointwise_544fac7c5583",
+  "bb__pointwise_732ce9dc68ae",
+  "bb__pointwise_7899d74e0838",
+  "bb__pointwise_8bb40810003c",
+  "bb__pointwise_9128d8745e42",
+  "bb__pointwise_9595e73ff43b",
+  "bb__pointwise_ef561a2def29",
+  "bb__pointwise_f7babc5c978c",
+  "bb__sum_2ba0992ca00b",
+  "bb__sum_89a9de6a6901",
+  "bb__sum_cf864ca94168",
+  "bb__sum_sum_643db2887a01",
+  "bb__sum_sum_sum_260a107eaf32",
+  "bb__sum_sum_sum_4a1fb62e29b0",
+  "bb__var_mean_49afc8635b79",
+  "bb__var_mean_e2ecdbc22ad9",
+  "bb__var_mean_f4578c128d74"
+ ],
+ "folds": {
+  "0": {
+   "budget": 100,
+   "seed_order": "diverse",
+   "moves": [
+    {
+     "key": "cute_pair_lane_math",
+     "to": true,
+     "mean_gain": 0.027,
+     "gain_kernels": 9,
+     "kernels": 26
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_last",
+     "mean_gain": 0.01926,
+     "gain_kernels": 7,
+     "kernels": 43
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 2,
+     "mean_gain": 0.01769,
+     "gain_kernels": 9,
+     "kernels": 45
+    },
+    {
+     "key": "cute_warp_fp32_redux",
+     "to": true,
+     "mean_gain": 0.0168,
+     "gain_kernels": 3,
+     "kernels": 7
+    },
+    {
+     "key": "block_sizes",
+     "step": 1,
+     "mean_gain": 0.01028,
+     "gain_kernels": 6,
+     "kernels": 43
+    },
+    {
+     "key": "num_threads",
+     "step": -1,
+     "mean_gain": 0.00957,
+     "gain_kernels": 6,
+     "kernels": 45
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "nc_l2_first",
+     "mean_gain": 0.00754,
+     "gain_kernels": 5,
+     "kernels": 43
+    },
+    {
+     "key": "num_threads",
+     "step": 1,
+     "mean_gain": 0.00688,
+     "gain_kernels": 4,
+     "kernels": 45
+    },
+    {
+     "key": "cute_vector_widths",
+     "step": 1,
+     "mean_gain": 0.00586,
+     "gain_kernels": 6,
+     "kernels": 45
+    },
+    {
+     "key": "block_sizes",
+     "step": -1,
+     "mean_gain": 0.00398,
+     "gain_kernels": 4,
+     "kernels": 43
+    },
+    {
+     "key": "reduction_loops",
+     "step": -1,
+     "mean_gain": 0.00398,
+     "gain_kernels": 3,
+     "kernels": 19
+    },
+    {
+     "key": "num_threads",
+     "to": 256,
+     "mean_gain": 0.00392,
+     "gain_kernels": 2,
+     "kernels": 45
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 8,
+     "mean_gain": 0.00176,
+     "gain_kernels": 7,
+     "kernels": 45
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "streaming",
+     "mean_gain": 0.00139,
+     "gain_kernels": 5,
+     "kernels": 43
+    }
+   ],
+   "derived_from_kernels": 45,
+   "seed_trials": 8,
+   "tiers": [
+    [
+     "cute_defer_tile_reduce",
+     "load_eviction_policies",
+     "cute_pair_lane_math",
+     "num_threads",
+     "cute_min_blocks_per_mp",
+     "block_sizes",
+     "reduction_loops",
+     "cute_warp_fp32_redux",
+     "cute_vector_widths",
+     "cute_tail_peel",
+     "cute_lane_unroll",
+     "cute_replicated_reduction"
+    ],
+    [
+     "*"
+    ]
+   ],
+   "skip": [
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers",
+    "cute_vloop_sink"
+   ],
+   "passes": 3,
+   "confirm_top": 3,
+   "branch_keys": [
+    "flatten_loops",
+    "cute_vloop_sink",
+    "cute_lane_layouts",
+    "cute_tail_peel",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers"
+   ],
+   "bundles": []
+  },
+  "1": {
+   "budget": 100,
+   "seed_order": "diverse",
+   "moves": [
+    {
+     "key": "cute_pair_lane_math",
+     "to": true,
+     "mean_gain": 0.03079,
+     "gain_kernels": 9,
+     "kernels": 29
+    },
+    {
+     "key": "cute_warp_fp32_redux",
+     "to": true,
+     "mean_gain": 0.03025,
+     "gain_kernels": 4,
+     "kernels": 7
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 1,
+     "mean_gain": 0.01605,
+     "gain_kernels": 7,
+     "kernels": 46
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_last",
+     "mean_gain": 0.01261,
+     "gain_kernels": 6,
+     "kernels": 45
+    },
+    {
+     "key": "num_threads",
+     "step": -1,
+     "mean_gain": 0.01223,
+     "gain_kernels": 8,
+     "kernels": 46
+    },
+    {
+     "key": "cute_uniform_lane_compares",
+     "to": true,
+     "mean_gain": 0.01091,
+     "gain_kernels": 2,
+     "kernels": 46
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "nc_l2_first",
+     "mean_gain": 0.00855,
+     "gain_kernels": 5,
+     "kernels": 45
+    },
+    {
+     "key": "block_sizes",
+     "step": 1,
+     "mean_gain": 0.00792,
+     "gain_kernels": 4,
+     "kernels": 44
+    },
+    {
+     "key": "cute_vector_widths",
+     "step": 1,
+     "mean_gain": 0.0069,
+     "gain_kernels": 6,
+     "kernels": 46
+    },
+    {
+     "key": "block_sizes",
+     "step": -1,
+     "mean_gain": 0.00553,
+     "gain_kernels": 3,
+     "kernels": 44
+    },
+    {
+     "key": "cute_compiler_pipeline",
+     "to": "opt2",
+     "mean_gain": 0.00387,
+     "gain_kernels": 2,
+     "kernels": 46
+    },
+    {
+     "key": "num_threads",
+     "to": 256,
+     "mean_gain": 0.00384,
+     "gain_kernels": 2,
+     "kernels": 46
+    },
+    {
+     "key": "num_threads",
+     "step": 1,
+     "mean_gain": 0.0038,
+     "gain_kernels": 2,
+     "kernels": 46
+    },
+    {
+     "key": "reduction_loops",
+     "step": -1,
+     "mean_gain": 0.00378,
+     "gain_kernels": 3,
+     "kernels": 20
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 4,
+     "mean_gain": 0.00194,
+     "gain_kernels": 7,
+     "kernels": 46
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "streaming",
+     "mean_gain": 0.00176,
+     "gain_kernels": 5,
+     "kernels": 45
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 8,
+     "mean_gain": 0.00108,
+     "gain_kernels": 6,
+     "kernels": 46
+    }
+   ],
+   "derived_from_kernels": 46,
+   "seed_trials": 8,
+   "tiers": [
+    [
+     "cute_defer_tile_reduce",
+     "cute_pair_lane_math",
+     "cute_warp_fp32_redux",
+     "load_eviction_policies",
+     "num_threads",
+     "cute_min_blocks_per_mp",
+     "block_sizes",
+     "reduction_loops",
+     "loop_orders",
+     "cute_uniform_lane_compares",
+     "cute_vector_widths",
+     "cute_tail_peel",
+     "cute_compiler_pipeline",
+     "cute_lane_unroll",
+     "cute_replicated_reduction"
+    ],
+    [
+     "*"
+    ]
+   ],
+   "skip": [
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_tile_store_first",
+    "cute_store_packet_tiers",
+    "cute_unpadded_rows",
+    "cute_vloop_sink",
+    "flatten_loops"
+   ],
+   "passes": 3,
+   "confirm_top": 3,
+   "branch_keys": [
+    "flatten_loops",
+    "cute_vloop_sink",
+    "cute_lane_layouts",
+    "cute_unpadded_rows",
+    "cute_tail_peel",
+    "cute_reduction_reloads",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_tile_store_first",
+    "cute_store_packet_tiers"
+   ],
+   "bundles": [
+    {
+     "set": {
+      "cute_proven_bounds": true,
+      "flatten_loops": [
+       true
+      ]
+     },
+     "kernels": 2
+    }
+   ]
+  },
+  "2": {
+   "budget": 100,
+   "seed_order": "diverse",
+   "moves": [
+    {
+     "key": "cute_pair_lane_math",
+     "to": true,
+     "mean_gain": 0.02666,
+     "gain_kernels": 7,
+     "kernels": 30
+    },
+    {
+     "key": "cute_warp_fp32_redux",
+     "to": true,
+     "mean_gain": 0.02481,
+     "gain_kernels": 3,
+     "kernels": 8
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 2,
+     "mean_gain": 0.01846,
+     "gain_kernels": 10,
+     "kernels": 49
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_last",
+     "mean_gain": 0.01836,
+     "gain_kernels": 8,
+     "kernels": 47
+    },
+    {
+     "key": "cute_uniform_lane_compares",
+     "to": true,
+     "mean_gain": 0.01024,
+     "gain_kernels": 2,
+     "kernels": 49
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "nc_l2_first",
+     "mean_gain": 0.00838,
+     "gain_kernels": 6,
+     "kernels": 47
+    },
+    {
+     "key": "block_sizes",
+     "step": 1,
+     "mean_gain": 0.00735,
+     "gain_kernels": 4,
+     "kernels": 47
+    },
+    {
+     "key": "block_sizes",
+     "step": -1,
+     "mean_gain": 0.00711,
+     "gain_kernels": 5,
+     "kernels": 47
+    },
+    {
+     "key": "num_threads",
+     "step": -1,
+     "mean_gain": 0.00711,
+     "gain_kernels": 6,
+     "kernels": 49
+    },
+    {
+     "key": "cute_vector_widths",
+     "step": 1,
+     "mean_gain": 0.00659,
+     "gain_kernels": 6,
+     "kernels": 49
+    },
+    {
+     "key": "num_threads",
+     "step": 1,
+     "mean_gain": 0.00632,
+     "gain_kernels": 4,
+     "kernels": 49
+    },
+    {
+     "key": "num_threads",
+     "to": 256,
+     "mean_gain": 0.0036,
+     "gain_kernels": 2,
+     "kernels": 49
+    },
+    {
+     "key": "reduction_loops",
+     "step": -1,
+     "mean_gain": 0.00315,
+     "gain_kernels": 3,
+     "kernels": 22
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "streaming",
+     "mean_gain": 0.0016,
+     "gain_kernels": 5,
+     "kernels": 47
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 4,
+     "mean_gain": 0.00122,
+     "gain_kernels": 8,
+     "kernels": 49
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 8,
+     "mean_gain": 0.00108,
+     "gain_kernels": 7,
+     "kernels": 49
+    }
+   ],
+   "derived_from_kernels": 49,
+   "seed_trials": 8,
+   "tiers": [
+    [
+     "cute_defer_tile_reduce",
+     "load_eviction_policies",
+     "cute_pair_lane_math",
+     "cute_warp_fp32_redux",
+     "cute_min_blocks_per_mp",
+     "block_sizes",
+     "num_threads",
+     "reduction_loops",
+     "loop_orders",
+     "cute_uniform_lane_compares",
+     "cute_vector_widths",
+     "cute_tail_peel",
+     "cute_lane_unroll",
+     "cute_replicated_reduction"
+    ],
+    [
+     "*"
+    ]
+   ],
+   "skip": [
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers",
+    "cute_unpadded_rows",
+    "cute_vloop_sink"
+   ],
+   "passes": 3,
+   "confirm_top": 3,
+   "branch_keys": [
+    "flatten_loops",
+    "cute_vloop_sink",
+    "cute_lane_layouts",
+    "cute_unpadded_rows",
+    "cute_tail_peel",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers"
+   ],
+   "bundles": []
+  },
+  "3": {
+   "budget": 100,
+   "seed_order": "diverse",
+   "moves": [
+    {
+     "key": "cute_warp_fp32_redux",
+     "to": true,
+     "mean_gain": 0.03111,
+     "gain_kernels": 5,
+     "kernels": 8
+    },
+    {
+     "key": "cute_pair_lane_math",
+     "to": true,
+     "mean_gain": 0.02872,
+     "gain_kernels": 8,
+     "kernels": 28
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_last",
+     "mean_gain": 0.02425,
+     "gain_kernels": 9,
+     "kernels": 38
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 2,
+     "mean_gain": 0.01441,
+     "gain_kernels": 7,
+     "kernels": 39
+    },
+    {
+     "key": "num_threads",
+     "step": -1,
+     "mean_gain": 0.01364,
+     "gain_kernels": 8,
+     "kernels": 39
+    },
+    {
+     "key": "cute_vector_widths",
+     "step": 1,
+     "mean_gain": 0.00988,
+     "gain_kernels": 7,
+     "kernels": 39
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_first",
+     "mean_gain": 0.00809,
+     "gain_kernels": 6,
+     "kernels": 38
+    },
+    {
+     "key": "block_sizes",
+     "step": -1,
+     "mean_gain": 0.00808,
+     "gain_kernels": 4,
+     "kernels": 36
+    },
+    {
+     "key": "block_sizes",
+     "step": 1,
+     "mean_gain": 0.00528,
+     "gain_kernels": 4,
+     "kernels": 36
+    },
+    {
+     "key": "cute_compiler_pipeline",
+     "to": "opt2",
+     "mean_gain": 0.0044,
+     "gain_kernels": 2,
+     "kernels": 39
+    },
+    {
+     "key": "num_threads",
+     "step": 1,
+     "mean_gain": 0.00346,
+     "gain_kernels": 2,
+     "kernels": 39
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 10,
+     "mean_gain": 0.00152,
+     "gain_kernels": 4,
+     "kernels": 39
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "streaming",
+     "mean_gain": 0.00127,
+     "gain_kernels": 4,
+     "kernels": 38
+    }
+   ],
+   "derived_from_kernels": 39,
+   "seed_trials": 8,
+   "tiers": [
+    [
+     "load_eviction_policies",
+     "cute_warp_fp32_redux",
+     "cute_pair_lane_math",
+     "num_threads",
+     "block_sizes",
+     "cute_min_blocks_per_mp",
+     "loop_orders",
+     "cute_vector_widths",
+     "reduction_loops",
+     "cute_compiler_pipeline",
+     "cute_lane_unroll"
+    ],
+    [
+     "*"
+    ]
+   ],
+   "skip": [
+    "cute_defer_tile_reduce",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers",
+    "cute_tail_peel",
+    "cute_vloop_sink",
+    "flatten_loops"
+   ],
+   "passes": 3,
+   "confirm_top": 3,
+   "branch_keys": [
+    "flatten_loops",
+    "cute_vloop_sink",
+    "cute_lane_layouts",
+    "cute_tail_peel",
+    "cute_reduction_reloads",
+    "cute_defer_tile_reduce",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers"
+   ],
+   "bundles": [
+    {
+     "set": {
+      "cute_proven_bounds": true,
+      "flatten_loops": [
+       true
+      ]
+     },
+     "kernels": 2
+    }
+   ]
+  },
+  "4": {
+   "budget": 100,
+   "seed_order": "diverse",
+   "moves": [
+    {
+     "key": "cute_pair_lane_math",
+     "to": true,
+     "mean_gain": 0.0332,
+     "gain_kernels": 11,
+     "kernels": 31
+    },
+    {
+     "key": "cute_warp_fp32_redux",
+     "to": true,
+     "mean_gain": 0.02589,
+     "gain_kernels": 5,
+     "kernels": 10
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 8,
+     "mean_gain": 0.01468,
+     "gain_kernels": 7,
+     "kernels": 45
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "l1_l2_last",
+     "mean_gain": 0.0142,
+     "gain_kernels": 6,
+     "kernels": 43
+    },
+    {
+     "key": "cute_uniform_lane_compares",
+     "to": true,
+     "mean_gain": 0.01113,
+     "gain_kernels": 2,
+     "kernels": 45
+    },
+    {
+     "key": "num_threads",
+     "step": -1,
+     "mean_gain": 0.01104,
+     "gain_kernels": 8,
+     "kernels": 45
+    },
+    {
+     "key": "block_sizes",
+     "step": 1,
+     "mean_gain": 0.01059,
+     "gain_kernels": 6,
+     "kernels": 42
+    },
+    {
+     "key": "cute_vector_widths",
+     "step": 1,
+     "mean_gain": 0.00788,
+     "gain_kernels": 7,
+     "kernels": 45
+    },
+    {
+     "key": "block_sizes",
+     "step": -1,
+     "mean_gain": 0.00731,
+     "gain_kernels": 4,
+     "kernels": 42
+    },
+    {
+     "key": "num_threads",
+     "step": 1,
+     "mean_gain": 0.00688,
+     "gain_kernels": 4,
+     "kernels": 45
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "nc_l2_first",
+     "mean_gain": 0.00503,
+     "gain_kernels": 5,
+     "kernels": 43
+    },
+    {
+     "key": "cute_compiler_pipeline",
+     "to": "opt2",
+     "mean_gain": 0.00398,
+     "gain_kernels": 2,
+     "kernels": 45
+    },
+    {
+     "key": "reduction_loops",
+     "step": -1,
+     "mean_gain": 0.00398,
+     "gain_kernels": 3,
+     "kernels": 19
+    },
+    {
+     "key": "num_threads",
+     "to": 256,
+     "mean_gain": 0.00392,
+     "gain_kernels": 2,
+     "kernels": 45
+    },
+    {
+     "key": "cute_min_blocks_per_mp",
+     "to": 4,
+     "mean_gain": 0.00206,
+     "gain_kernels": 6,
+     "kernels": 45
+    },
+    {
+     "key": "load_eviction_policies",
+     "fill": "streaming",
+     "mean_gain": 0.00105,
+     "gain_kernels": 5,
+     "kernels": 43
+    }
+   ],
+   "derived_from_kernels": 45,
+   "seed_trials": 8,
+   "tiers": [
+    [
+     "cute_defer_tile_reduce",
+     "cute_pair_lane_math",
+     "block_sizes",
+     "cute_warp_fp32_redux",
+     "num_threads",
+     "load_eviction_policies",
+     "cute_min_blocks_per_mp",
+     "loop_orders",
+     "reduction_loops",
+     "cute_uniform_lane_compares",
+     "cute_vector_widths",
+     "cute_tail_peel",
+     "cute_compiler_pipeline",
+     "cute_lane_unroll",
+     "cute_replicated_reduction"
+    ],
+    [
+     "*"
+    ]
+   ],
+   "skip": [
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers",
+    "cute_unpadded_rows",
+    "cute_vloop_sink",
+    "flatten_loops"
+   ],
+   "passes": 3,
+   "confirm_top": 3,
+   "branch_keys": [
+    "flatten_loops",
+    "cute_vloop_sink",
+    "cute_lane_layouts",
+    "cute_tail_peel",
+    "cute_unpadded_rows",
+    "cute_reduction_reloads",
+    "cute_packet_prefetch",
+    "cute_pdl_spread",
+    "cute_reduction_sequence",
+    "cute_register_row",
+    "cute_register_tile_store_first",
+    "cute_scalar_epilogue_keep_inputs",
+    "cute_store_packet_tiers"
+   ],
+   "bundles": [
+    {
+     "set": {
+      "cute_proven_bounds": true,
+      "flatten_loops": [
+       true
+      ]
+     },
+     "kernels": 2
+    }
+   ]
+  }
+ },
+ "all": {
+  "budget": 100,
+  "seed_order": "diverse",
+  "moves": [
+   {
+    "key": "cute_pair_lane_math",
+    "to": true,
+    "mean_gain": 0.02936,
+    "gain_kernels": 11,
+    "kernels": 36
+   },
+   {
+    "key": "cute_warp_fp32_redux",
+    "to": true,
+    "mean_gain": 0.02589,
+    "gain_kernels": 5,
+    "kernels": 10
+   },
+   {
+    "key": "load_eviction_policies",
+    "fill": "l1_l2_last",
+    "mean_gain": 0.01755,
+    "gain_kernels": 9,
+    "kernels": 54
+   },
+   {
+    "key": "cute_min_blocks_per_mp",
+    "to": 2,
+    "mean_gain": 0.01623,
+    "gain_kernels": 10,
+    "kernels": 56
+   },
+   {
+    "key": "num_threads",
+    "step": -1,
+    "mean_gain": 0.01058,
+    "gain_kernels": 9,
+    "kernels": 56
+   },
+   {
+    "key": "cute_uniform_lane_compares",
+    "to": true,
+    "mean_gain": 0.00896,
+    "gain_kernels": 2,
+    "kernels": 56
+   },
+   {
+    "key": "block_sizes",
+    "step": 1,
+    "mean_gain": 0.0084,
+    "gain_kernels": 6,
+    "kernels": 53
+   },
+   {
+    "key": "load_eviction_policies",
+    "fill": "nc_l2_first",
+    "mean_gain": 0.00748,
+    "gain_kernels": 6,
+    "kernels": 54
+   },
+   {
+    "key": "cute_vector_widths",
+    "step": 1,
+    "mean_gain": 0.00734,
+    "gain_kernels": 8,
+    "kernels": 56
+   },
+   {
+    "key": "block_sizes",
+    "step": -1,
+    "mean_gain": 0.00631,
+    "gain_kernels": 5,
+    "kernels": 53
+   },
+   {
+    "key": "num_threads",
+    "step": 1,
+    "mean_gain": 0.00553,
+    "gain_kernels": 4,
+    "kernels": 56
+   },
+   {
+    "key": "cute_compiler_pipeline",
+    "to": "opt2",
+    "mean_gain": 0.00339,
+    "gain_kernels": 2,
+    "kernels": 56
+   },
+   {
+    "key": "num_threads",
+    "to": 256,
+    "mean_gain": 0.00315,
+    "gain_kernels": 2,
+    "kernels": 56
+   },
+   {
+    "key": "reduction_loops",
+    "step": -1,
+    "mean_gain": 0.00315,
+    "gain_kernels": 3,
+    "kernels": 24
+   },
+   {
+    "key": "cute_min_blocks_per_mp",
+    "to": 8,
+    "mean_gain": 0.00148,
+    "gain_kernels": 8,
+    "kernels": 56
+   },
+   {
+    "key": "load_eviction_policies",
+    "fill": "streaming",
+    "mean_gain": 0.00147,
+    "gain_kernels": 6,
+    "kernels": 54
+   },
+   {
+    "key": "cute_min_blocks_per_mp",
+    "to": 4,
+    "mean_gain": 0.00103,
+    "gain_kernels": 8,
+    "kernels": 56
+   }
+  ],
+  "derived_from_kernels": 56,
+  "seed_trials": 8,
+  "tiers": [
+   [
+    "cute_defer_tile_reduce",
+    "load_eviction_policies",
+    "cute_pair_lane_math",
+    "cute_warp_fp32_redux",
+    "num_threads",
+    "block_sizes",
+    "cute_min_blocks_per_mp",
+    "reduction_loops",
+    "loop_orders",
+    "cute_vector_widths",
+    "cute_tail_peel",
+    "cute_lane_unroll",
+    "cute_replicated_reduction"
+   ],
+   [
+    "*"
+   ]
+  ],
+  "skip": [
+   "cute_packet_prefetch",
+   "cute_pdl_spread",
+   "cute_reduction_sequence",
+   "cute_register_row",
+   "cute_register_tile_store_first",
+   "cute_scalar_epilogue_keep_inputs",
+   "cute_store_packet_tiers",
+   "cute_unpadded_rows",
+   "cute_vloop_sink",
+   "flatten_loops"
+  ],
+  "passes": 3,
+  "confirm_top": 3,
+  "branch_keys": [
+   "flatten_loops",
+   "cute_vloop_sink",
+   "cute_lane_layouts",
+   "cute_tail_peel",
+   "cute_unpadded_rows",
+   "cute_reduction_reloads",
+   "cute_packet_prefetch",
+   "cute_pdl_spread",
+   "cute_reduction_sequence",
+   "cute_register_row",
+   "cute_register_tile_store_first",
+   "cute_scalar_epilogue_keep_inputs",
+   "cute_store_packet_tiers"
+  ],
+  "bundles": [
+   {
+    "set": {
+     "cute_proven_bounds": true,
+     "flatten_loops": [
+      true
+     ]
+    },
+    "kernels": 2
+   }
+  ]
+ }
+}

@@ -1046,7 +1046,14 @@ class Settings(_Settings):
         "autotune_suspicious_rebenchmark_ratio": "When subprocess benchmarking is enabled, recheck rebenchmark timings below ratio*previous_timing before accepting them. Defaults to 0.9. Set HELION_AUTOTUNE_SUSPICIOUS_REBENCHMARK_RATIO=0 to disable.",
         "autotune_search_acf": "List of PTXAS Advanced Controls Files (ACFs) to search during autotuning. ACFs are highly specialized configurations for specific hardware and use cases; when autotuning with ACFs, default -O3 is always considered. Empty list disables.",
         "autotune_progress_bar": "If True, show progress bar during autotuning. Default is True. Set HELION_AUTOTUNE_PROGRESS_BAR=0 to disable.",
-        "autotune_max_generations": "Override the maximum number of generations for Pattern Search and Differential Evolution Search autotuning algorithms with HELION_AUTOTUNE_MAX_GENERATIONS=N or @helion.kernel(autotune_max_generations=N).",
+        "autotune_max_generations": (
+            "Override the maximum number of generations for Pattern Search and "
+            "Differential Evolution Search autotuning algorithms with "
+            "HELION_AUTOTUNE_MAX_GENERATIONS=N or "
+            "@helion.kernel(autotune_max_generations=N). HeuristicSearch, which "
+            "times a fixed number of configs otherwise, then runs until it "
+            "converges, at most N generations of 40 timed configs."
+        ),
         "autotune_budget_seconds": (
             "Wall-clock budget in seconds for the entire autotune. When the "
             "budget is exceeded the search returns the best config found so "

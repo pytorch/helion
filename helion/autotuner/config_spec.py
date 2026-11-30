@@ -1148,6 +1148,18 @@ def get_valid_store_cache_modifiers(backend_name: str) -> tuple[str, ...]:
     return ("",)
 
 
+def _canonical_config(config: helion.Config | None) -> str | None:
+    """``config`` as the persistent cache identity names a compiler config
+    (``ConfigSpec.cache_fingerprint_hash``)."""
+    if config is None:
+        return None
+    return json.dumps(
+        config.config,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
 class SearchDimensionInfo(NamedTuple):
     """One tunable search dimension described from the config spec.
 
@@ -2203,6 +2215,12 @@ class ConfigSpec:
         # retry. ``None`` leaves all benchmark behavior unchanged.
         self.compiler_seed_timeout_retry_repetitions: int | None = None
         self.autotuner_heuristics: list[str] = []
+        # Seeds the compiler ranks first, in its order: its structural pick
+        # for this kernel among the seeds it emits. ``HeuristicSearch``, which
+        # times only some of the seeds, takes these right after a promoted
+        # default; no other search reads them. They are part of the
+        # persistent cache identity (``cache_fingerprint_hash``).
+        self.autotuner_lead_seeds: list[helion.Config] = []
         self.matmul_facts: list[MatmulFact] = []
         # Whole-kernel composed contraction fact (built for ANY kernel with >=1
         # matmul fact); both matmul front ends read it so workload analysis is
@@ -4661,6 +4679,11 @@ class ConfigSpec:
         targets with no compiler default, seed, or user-declared built-in domain
         retain the historical structural hash verbatim. Declared domains affect
         persistent reuse but not the flat layout shared across shapes.
+
+        The seeds the compiler ranks first (``autotuner_lead_seeds``) are
+        part of that seed policy: ``HeuristicSearch`` times them before the
+        other seeds, so the ordered list is included where it is not empty.
+        A spec without lead seeds keeps the key it had.
         """
         structural_hash = self.structural_fingerprint_hash(
             advanced_controls_files=advanced_controls_files
@@ -4673,8 +4696,15 @@ class ConfigSpec:
             else hashlib.sha256(repr((legacy_hash, policy)).encode("utf-8")).hexdigest()
         )
         if self.compiler_seed_overflow_requested and self.compiler_seed_configs:
-            return hashlib.sha256(
+            result = hashlib.sha256(
                 repr((result, "compiler_seed_overflow:v1")).encode("utf-8")
+            ).hexdigest()
+        if self.autotuner_lead_seeds:
+            lead_seeds = tuple(
+                _canonical_config(config) for config in self.autotuner_lead_seeds
+            )
+            result = hashlib.sha256(
+                repr((result, "autotuner_lead_seeds:v1", lead_seeds)).encode("utf-8")
             ).hexdigest()
         return result
 
@@ -4730,18 +4760,9 @@ class ConfigSpec:
         ):
             return structural_hash
 
-        def canonical_config(config: helion.Config | None) -> str | None:
-            if config is None:
-                return None
-            return json.dumps(
-                config.config,
-                sort_keys=True,
-                separators=(",", ":"),
-            )
-
         compiler_config_identity = (
-            canonical_config(self.compiler_default_config),
-            tuple(canonical_config(config) for config in self.compiler_seed_configs),
+            _canonical_config(self.compiler_default_config),
+            tuple(_canonical_config(config) for config in self.compiler_seed_configs),
         )
         return hashlib.sha256(
             repr(

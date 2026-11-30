@@ -53,6 +53,7 @@ def mock_kernel(settings: Settings, **attrs: object) -> SimpleNamespace:
         cute_flash_search_enabled=False,
         compiler_seed_timeout_retry_repetitions=None,
         compiler_default_config=None,
+        autotuner_lead_seeds=[],
         create_config_generation=lambda **kwargs: SimpleNamespace(
             invalid_config_count=0
         ),

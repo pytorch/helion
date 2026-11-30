@@ -60,6 +60,48 @@ class RandomSearchConfig:
 
 
 @dataclass(frozen=True)
+class HeuristicSearchConfig:
+    """Budget and step sizes of ``HeuristicSearch``."""
+
+    # Timed configs the search may spend.
+    max_trials: int
+    # Of those, this many on seeds at the start (the user's seed configs are
+    # all timed, whatever this says, and a quarter of the seeds where that
+    # is more, up to half the budget); the other seeds wait for what the
+    # stages leave of the budget.
+    seed_trials: int
+    # Passes of the walk over every knob in a search with a fixed budget.
+    passes: int = 3
+    # Timed configs of one branch to another structure, renewed for as long
+    # as the last lot made the branch faster by ``branch_progress``.
+    branch_trials: int = 12
+    branch_progress: float = 0.1
+    # Configs timed at a time once the stages have nothing left to try (the
+    # seeds not timed yet, then random configs), and how near the incumbent
+    # one has to read to start a branch.
+    restart_batch: int = 8
+    restart_ratio: float = 1.5
+    # A search that runs until it converges (``autotune_max_generations``
+    # asks for one, and caps its generations) checks its progress every
+    # generation of ``convergence_window`` timed configs (of its seeds
+    # first, then of its stages) and goes on while the last one made the
+    # incumbent faster by ``convergence_progress``.
+    convergence_window: int = 40
+    convergence_progress: float = 0.02
+    # A candidate replaces the incumbent when it reads faster by this
+    # fraction beside it.
+    tolerance: float = 0.01
+    # Candidates whose first reading is within this fraction of the
+    # incumbent's are read again beside it (event-timed searches only), at
+    # most ``contest_width`` of one visit.
+    contest_slack_events: float = 0.06
+    contest_width: int = 3
+    # The fastest configs read again at the end, this often.
+    confirm_top: int = 3
+    confirm_rounds: int = 2
+
+
+@dataclass(frozen=True)
 class LLMSearchConfig:
     model: str = DEFAULT_LLM_MODEL
     configs_per_round: int = DEFAULT_LLM_CONFIGS_PER_ROUND
@@ -96,6 +138,17 @@ DIFFERENTIAL_EVOLUTION_DEFAULTS = DifferentialEvolutionConfig(
 
 RANDOM_SEARCH_DEFAULTS = RandomSearchConfig(
     count=1000,
+)
+
+HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
+    max_trials=100,
+    seed_trials=8,
+)
+
+# Ten timed configs: most of them on seeds, the rest on the best single moves.
+QUICK_HEURISTIC_SEARCH_DEFAULTS = HeuristicSearchConfig(
+    max_trials=10,
+    seed_trials=6,
 )
 
 # Full guided-search defaults used by direct LLMGuidedSearch construction.
@@ -376,6 +429,8 @@ class AutotuneEffortProfile:
     flash_structural_search: FlashStructuralSearchConfig | None = None
     # None keeps the single-pass final verification; lower efforts stay cheap.
     final_selection: FinalSelectionConfig | None = None
+    # (last: the fields before it are also given by position)
+    heuristic_search: HeuristicSearchConfig | None = None
 
 
 _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
@@ -414,6 +469,7 @@ _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
             count=100,
         ),
         llm_search=QUICK_LLM_SEARCH_DEFAULTS,
+        heuristic_search=QUICK_HEURISTIC_SEARCH_DEFAULTS,
         finishing_rounds=0,
         rebenchmark_threshold=0.9,  # <1.0 effectively disables rebenchmarking
     ),
@@ -423,6 +479,7 @@ _PROFILES: dict[AutotuneEffort, AutotuneEffortProfile] = {
         differential_evolution=DIFFERENTIAL_EVOLUTION_DEFAULTS,
         random_search=RANDOM_SEARCH_DEFAULTS,
         llm_search=LLM_SEARCH_DEFAULTS,
+        heuristic_search=HEURISTIC_SEARCH_DEFAULTS,
         flash_structural_search=FLASH_STRUCTURAL_SEARCH_DEFAULTS,
         final_selection=FINAL_SELECTION_DEFAULTS,
     ),
