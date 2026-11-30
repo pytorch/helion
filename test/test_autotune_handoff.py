@@ -12,6 +12,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Literal
 from typing import cast
 import unittest
@@ -561,6 +562,34 @@ class TestAutotuneHandoff(unittest.TestCase):
         )
         self.assertTrue(
             any(row.status == "accuracy_error" for row in point.measurements)
+        )
+        self.assert_cleaned_up(script)
+
+    def test_confirmation_pairs_results_with_its_configs_by_position(self) -> None:
+        """A provider may report a config in its planned form (a tunable the
+        config leaves out, filled in): the reading is that of the config
+        the confirmation asked for."""
+        script = _Script({1: [0.5], 2: [1.0]})
+        benchmark = _Provider.benchmark
+
+        def planned(
+            provider: _Provider, configs: list[Config], **kwargs: Any
+        ) -> list[BenchmarkResult]:
+            results = benchmark(provider, configs, **kwargs)
+            if kwargs.get("desc") != "Confirming handoff":
+                return results
+            return [
+                result._replace(config=Config(**result.config.config, filled=1))
+                for result in results
+            ]
+
+        with patch.object(_Provider, "benchmark", planned):
+            point = find_handoff(_Search(_Kernel(script), [[1, 2]]))
+
+        self.assertEqual(point.config, _config(1))
+        self.assertEqual(
+            [candidate.config for candidate in point.finalists],
+            [_config(1), _config(2)],
         )
         self.assert_cleaned_up(script)
 
