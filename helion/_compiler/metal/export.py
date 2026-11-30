@@ -30,6 +30,7 @@ from torch.utils._cpp_embed_headers import _embed_headers
 from ... import exc
 from .lane_fold import MSL_SCALAR_BYTES
 from .metal_launcher import DEFAULT_BLOCK_DIMS
+from .metal_launcher import check_grid
 from .metal_launcher import check_launcher_kwargs
 from .runtime_sizes import SIZE_HELPERS
 from .runtime_sizes import LaunchSizes
@@ -90,7 +91,10 @@ class MetalArgument:
     Buffers and scalars take the ``[[buffer(i)]]`` slots in order.  For a
     buffer, ``written`` says the kernel stores to it, ``read`` that it uses
     it otherwise (a load, or an operand view), and ``shares_storage`` that
-    another argument views the same memory.
+    another argument views the same memory.  ``counters`` marks the
+    ``int32`` ticket counters of a launch of ``hl.barrier()`` phases
+    (``ticketed_phases``), which the host code allocates zeroed and the
+    kernel updates through atomics: written, and read only as those zeros.
     """
 
     name: str
@@ -99,6 +103,7 @@ class MetalArgument:
     written: bool = False
     read: bool = False
     shares_storage: bool = False
+    counters: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -254,11 +259,14 @@ class MetalLaunch:
         writes, since MLX's outputs are fresh arrays; a written buffer that
         shares storage with another argument, since MLX passes each array as
         its own buffer; a buffer that is not row-contiguous, since the
-        kernel indexes it by its strides; and an input of fewer than
+        kernel indexes it by its strides; an input of fewer than
         ``MLX_MAX_CONSTANT_ARRAY_SIZE`` elements that the kernel reads
         through a ``device`` pointer (``MSLKernel.device_views``: MPP views
         and the loads that cast a buffer to one), since MLX binds such an
-        input in ``constant`` memory.
+        input in ``constant`` memory; the ticket counters of a launch of
+        ``hl.barrier()`` phases (``MetalArgument.counters``), which each
+        call has to start at 0; and a grid of more than ``MAX_GRID_X``
+        threadgroups along x, which :meth:`_MetalKernel.launch` refuses too.
 
         ``init_value`` is MLX's fill for every output, all that reaches the
         kernel of what its outputs held before the launch: None when the
@@ -288,6 +296,7 @@ class MetalLaunch:
         """
         msl = self.msl
         sizes = self.sizes
+        check_grid(self.grid[0])
         if sizes is not None and sizes.refusal is not None:
             raise exc.BackendUnsupported("metal", sizes.refusal)
         if sizes is not None and init_value == "captured":
@@ -580,7 +589,12 @@ def _check_mlx_buffers(
 ) -> None:
     for name, a in buffers.items():
         t = cast("torch.Tensor", a.value)
-        if a.written and a.read:
+        if a.counters:
+            reason = (
+                "holds the ticket counters of a launch of hl.barrier() phases, "
+                "which each call has to start at 0"
+            )
+        elif a.written and a.read:
             reason = "is read and written, but MLX hands a kernel fresh outputs"
         elif a.written and a.shares_storage:
             reason = "is written and shares storage, unlike MLX's arrays"
