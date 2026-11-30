@@ -3,7 +3,9 @@
 c10's erf: an elementwise kernel, one with a baked scalar, one with a 0-dim
 input, one with torch's c10 headers, one with a reduction's threadgroup
 scratch, one that writes part of an output the host zeroes, and an MPP
-matmul over device views.  Needs an Apple GPU and mlx."""
+matmul over device views.  A dynamic-shape kernel's launch, captured once,
+reads its sizes at run time: it runs at several sizes, matching eager.
+Needs an Apple GPU and mlx."""
 
 from __future__ import annotations
 
@@ -22,14 +24,19 @@ from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import mpp_only
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal_export import add_one
+from helion._testing.metal_export import first_half
 from helion._testing.metal_export import position_named
 from helion._testing.metal_export import row_sum
+from helion._testing.metal_export import rows_of_view
 from helion._testing.metal_export import scatter_even
 from helion._testing.metal_export import shift
+from helion._testing.metal_export import widen
 from helion._testing.metal_preamble import erf_of
 from helion.runtime import capture_metal_launches
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import helion
 
 DEVICE = "mps"
@@ -128,6 +135,102 @@ class TestRunUnderMLX(unittest.TestCase):
             torch.randn(128, 64, device=DEVICE),
         )
         self._check(addmm_k_loop, args, mpp_only(addmm_k_loop, args, None))
+
+
+@_requires_mps_and_mlx
+class TestRuntimeSizesUnderMLX(unittest.TestCase):
+    def _run_sizes(
+        self,
+        kernel: helion.Kernel,
+        captured: tuple[torch.Tensor, ...],
+        cases: list[tuple[torch.Tensor, ...]],
+        arrays: Callable[
+            [tuple[torch.Tensor, ...], tuple[tuple[int, ...], ...]], list[object]
+        ],
+        expected: Callable[..., torch.Tensor],
+    ) -> None:
+        """Capture ``kernel`` once on ``captured`` (on MPS), then run its
+        MLX kernel on each of ``cases`` (the kernel's arguments), its inputs
+        ``arrays(args, input_shapes)`` and its grid and output shape as
+        ``runtime_sizes`` gives them: each result is ``expected(*args)``,
+        exactly."""
+        import mlx.core as mx
+
+        (launch,) = capture_metal_launches(
+            kernel, tuple(t.to(DEVICE) for t in captured)
+        )
+        k = launch.to_mlx(init_value=None)
+        assert k.runtime_sizes is not None
+        fn = mx.fast.metal_kernel(
+            name=k.name,
+            input_names=list(k.input_names),
+            output_names=list(k.output_names),
+            source=k.source,
+            header=k.header,
+        )
+        names = list(kernel.signature.parameters)
+        for args in cases:
+            with self.subTest(shapes=[tuple(a.shape) for a in args]):
+                sizes = {n: tuple(a.shape) for n, a in zip(names, args, strict=True)}
+                grid, inputs, (shape,) = k.runtime_sizes.at(sizes)
+                (out,) = fn(
+                    inputs=arrays(args, inputs),
+                    grid=grid,
+                    threadgroup=k.threadgroup,
+                    output_shapes=[list(shape)],
+                    output_dtypes=[mx.float32],
+                )
+                got = torch.from_numpy(np.array(out))
+                self.assertTrue(torch.equal(got, expected(*args).reshape(shape)))
+
+    def test_one_kernel_at_several_sizes(self) -> None:
+        """Its sizes, ``m // 2`` and the strides among them, come from MLX's
+        shape of the input at each launch."""
+        import mlx.core as mx
+
+        self._run_sizes(
+            first_half,
+            (torch.randn(40, 72),),
+            [(torch.randn(m, n),) for m, n in ((40, 72), (9, 100), (2, 5), (300, 33))],
+            lambda args, _: [mx.array(args[0].numpy())],
+            lambda x: x[: x.size(0) // 2] * 2 + 1,
+        )
+
+    def test_views_of_arguments(self) -> None:
+        """The launch reads views of its arguments, which the caller passes
+        in the shapes ``runtime_sizes`` gives them."""
+        import mlx.core as mx
+
+        def args(rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+            return torch.randn(1, rows, 8, 16), torch.randn(128)
+
+        self._run_sizes(
+            rows_of_view,
+            args(6),
+            [args(rows) for rows in (6, 1, 33)],
+            lambda args, shapes: [
+                mx.array(a.numpy()).reshape(s)
+                for a, s in zip(args, shapes, strict=True)
+            ],
+            lambda x, w: x * w.view(8, 16),
+        )
+
+    def test_input_of_another_dtype(self) -> None:
+        """An int16 input passed as MLX's int32 array of the same bytes: its
+        last dimension scales by the item sizes."""
+        import mlx.core as mx
+
+        def int16(m: int, n: int) -> torch.Tensor:
+            w = torch.randint(-(2**31), 2**31 - 1, (m, n), dtype=torch.int32)
+            return w.view(torch.int16)
+
+        self._run_sizes(
+            widen,
+            (int16(24, 40),),
+            [(int16(m, n),) for m, n in ((24, 40), (5, 3), (100, 257))],
+            lambda args, _: [mx.array(args[0].view(torch.int32).numpy())],
+            lambda w: w.to(torch.float32) * 2,
+        )
 
 
 if __name__ == "__main__":
