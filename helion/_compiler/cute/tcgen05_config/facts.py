@@ -63,6 +63,7 @@ from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ..strategies import TCGEN05_STRATEGY_CONFIG_KEY
+from ..strategies import TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_C_INPUT_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY
 from ..strategies import TCGEN05_WARP_SPEC_STORE_WARPS_KEY
@@ -609,6 +610,25 @@ def materialized_operand_pdl_supported(
     # the plain one-CTA family) emit a TMA-role dependency wait before all
     # initial/refill operand reads. Alternative/fused schedules do not
     # inherit this proof or the separate producer launch.
+    #
+    # Three requests that the emitter refuses on those schedules are refused
+    # here as well:
+    # - the paired family's 2x2 cluster (``tcgen05_cluster_n`` 2). Its
+    #   consumer keeps the separate launch and the role's wait, but
+    #   ``materialized_fission_codegen`` accepts the dependent launch at
+    #   ``cluster_n`` 1 only, which the one-CTA family's parameters require
+    #   already;
+    # - the paired family's 4x1 cluster (``tcgen05_cluster_m`` 4): that
+    #   emitter accepts the pair's dependent launch at ``cluster_m`` 2 only
+    #   (and the one-CTA family's at 1, which its parameters require);
+    # - two A/B-load warps: ``cute_mma`` admits their shared-ring producer
+    #   without ``tcgen05_materialized_pdl`` only.
+    if (
+        config.get("tcgen05_cluster_n", 1) != 1
+        or config.get("tcgen05_cluster_m", 1) not in (1, 2)
+        or config.get(TCGEN05_WARP_SPEC_AB_LOAD_WARPS_KEY, 1) != 1
+    ):
+        return False
     parameters = seeds._paired_pipeline_parameters(state, config)
     tiles = (
         parameters[:3]

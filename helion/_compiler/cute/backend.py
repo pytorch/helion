@@ -3325,7 +3325,9 @@ class CuteBackend(Backend):
     def postprocess_seed_configs(
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
     ) -> list[Config]:
+        from .autotune.heuristics import CuteCollectiveMatmulHeuristic
         from .autotune.heuristics import postprocess_seed_configs
+        from .autotune.heuristics.cute_matmul_lead_seeds import mark_matmul_lead_seeds
         from .pdl_ops import config_conflicts_with_required_owner
         from .scalar_fragment_assertion import requires_assertion_owner
 
@@ -3348,12 +3350,24 @@ class CuteBackend(Backend):
             from .tcgen05_config.knobs import GROUPED_SPECIALIZED_INT
             from .tcgen05_config.surface import scalar_offset_pair_config
 
-            return [
+            configs = [
                 type(seed).from_dict({**seed.config, GROUPED_SPECIALIZED_INT: True})
                 if scalar_offset_pair_config(spec.tcgen05, seed.config)
                 else seed
                 for seed in configs
             ]
+        # Last of the filters: the gathered pipeline's knobs open on the
+        # gathered seeds that every step above left in the list.
+        configs = CuteCollectiveMatmulHeuristic.withhold_unproved_gathered_seeds(
+            env, device_ir, configs
+        )
+        # The list and the promoted default are final here (the filters above
+        # can drop seeds and the default, and the grouped offset pair's tag
+        # replaces the seeds it marks): which of the matmul lists' seeds
+        # lead.  (A seed that the heuristics' postprocessing names as it
+        # appends it, the two-group GELU seed, was named ahead of the
+        # filters.)
+        mark_matmul_lead_seeds(env, device_ir, configs)
         return configs
 
     def register_coverage_groups(

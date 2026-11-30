@@ -3351,6 +3351,21 @@ class CuteLoopedReductionEmitter(
                 ]
         return body
 
+    def finish_lane_loop_body(self) -> None:
+        # A packet store of this sweep was collected while the V-loop body
+        # was still being built, and flushes after it: one that a later
+        # statement of the body observes returns to its scalar store, unless
+        # the body accesses what may be its elements ahead of it as well.
+        context = self.strategy.lane_context
+        if context.vloop is not None:
+            # ``memory_ops`` is reloaded by ``backend_registry``; bind the
+            # helper at call time, not at import.
+            from .memory_ops import demote_reordered_tile_vec_stores
+
+            demote_reordered_tile_vec_stores(
+                context, self.strategy.fn, context.vloop.body, elementwise=True
+            )
+
     def rolled_range(
         self,
         state: CodegenState,

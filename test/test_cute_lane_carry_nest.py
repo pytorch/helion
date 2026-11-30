@@ -25,6 +25,8 @@ on CPU; the ``cuda`` tests run them against eager.
 from __future__ import annotations
 
 import ast
+from contextlib import ExitStack
+from contextlib import contextmanager
 import functools
 from itertools import combinations
 from types import SimpleNamespace
@@ -41,7 +43,11 @@ import helion
 from helion import exc
 from helion._compiler import tile_strategy
 from helion._compiler.cute.autotune import search_surface
+from helion._compiler.cute.autotune.heuristics import cute_lane_carry_rows
 from helion._compiler.cute.autotune.heuristics.cute import _row_lanes_hold_tile
+from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
+    CuteLaneCarryOneWaveHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_lane_carry_rows import (
     CuteLaneCarryRowHeuristic,
 )
@@ -67,6 +73,7 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
 
     from helion._testing.cute_lane_programs import Buffer
     from helion._testing.cute_lane_programs import Pointer
@@ -1373,6 +1380,44 @@ def _reduced_behind(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _odd_streams(
+    planes: torch.Tensor,
+    masked: torch.Tensor,
+    column: torch.Tensor,
+    shifted: torch.Tensor,
+    gathered: torch.Tensor,
+    order: torch.Tensor,
+    later: torch.Tensor,
+    grad: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row operands read other than as one whole row a load: two planes of
+    one tensor, rows behind an ``extra_mask``, one column of each row, rows
+    from their fifth element on, rows gathered in another order, the rows of
+    the split after the tile's, and rows that two loads read."""
+    splits, rows, hidden = grad.shape
+    row_sum = torch.empty([splits, rows], dtype=torch.float32, device=grad.device)
+    partial = torch.empty([splits, hidden], dtype=torch.float32, device=grad.device)
+    for tile_s in hl.tile(splits):
+        acc = hl.zeros([tile_s, hidden], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            a = planes[0, tile_s, tile_r, :] * planes[1, tile_s, tile_r, :]
+            b = hl.load(
+                masked,
+                [tile_s, tile_r, slice(None)],
+                extra_mask=(tile_r.index % 2 == 0)[None, :, None],
+            )
+            c = column[tile_s, tile_r, 0:1]
+            d = shifted[tile_s, tile_r, 4 : hidden + 4]
+            e = gathered[tile_s, tile_r, order]
+            f = later[tile_s.index + 1, tile_r, :]
+            row_sum[tile_s, tile_r] = torch.sum(
+                a + b * c + d + e + f + grad[tile_s, tile_r, :], dim=-1
+            )
+            acc = acc + torch.sum(grad[tile_s, tile_r, :] * a, dim=1)
+        partial[tile_s, :] = acc
+    return row_sum, partial
+
+
 def _kernel(fn: Callable[..., Any]) -> Any:
     return helion.kernel(fn, backend="cute", static_shapes=True, autotune_effort="none")
 
@@ -1393,6 +1438,7 @@ _KERNELS = {
         _running_rows,
         _decaying_partials,
         _reduced_behind,
+        _odd_streams,
     )
 }
 _SPLITS, _SERIAL_ROWS = 5, 3
@@ -1437,6 +1483,17 @@ def _args(
         return rand(*shape), torch.empty(shape, device=device)
     if name == "_scaled_rows":
         return rand(*shape), rand(*shape), rand(_SPLITS, rows)
+    if name == "_odd_streams":
+        return (
+            rand(2, *shape),
+            rand(*shape),
+            rand(*shape),
+            rand(_SPLITS, rows, hidden + 8),
+            rand(*shape),
+            torch.arange(hidden - 1, -1, -1, device=device),
+            rand(_SPLITS + 1, rows, hidden),
+            rand(*shape),
+        )
     return (rand(*shape),)
 
 
@@ -1894,6 +1951,407 @@ def test_an_output_that_is_the_input_is_refused() -> None:
                 bound.to_code(_vector_row(bound, 32, 8, trip))
 
 
+@contextmanager
+def _device(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> Iterator[None]:
+    """The compile environment of ``bound`` as on a device of ``num_sm`` SMs
+    and ``l2_bytes`` of L2, where given."""
+    spec = bound.config_spec
+    with ExitStack() as stack:
+        stack.enter_context(bound.env)
+        if num_sm is not None:
+            stack.enter_context(patch.object(spec, "num_sm", num_sm))
+        if l2_bytes is not None:
+            stack.enter_context(
+                patch.object(
+                    cute_lane_carry_rows, "_device_l2_bytes", return_value=l2_bytes
+                )
+            )
+        yield
+
+
+def _one_wave(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> list[helion.Config]:
+    """The one-wave seed of ``bound`` on that device (``_device``)."""
+    with _device(bound, num_sm, l2_bytes):
+        return CuteLaneCarryOneWaveHeuristic.get_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+
+
+def _leads(
+    bound: BoundKernel, num_sm: int | None = None, l2_bytes: int | None = None
+) -> list[helion.Config]:
+    """The one-wave seed of ``bound`` where it is the compiler's pick."""
+    with _device(bound, num_sm, l2_bytes):
+        return CuteLaneCarryOneWaveHeuristic.lead_seed_configs(
+            bound.env, bound.host_function.device_ir
+        )
+
+
+def _stream_policies(bound: BoundKernel, *streams: str) -> list[str]:
+    """``load_eviction_policies`` with the read-only load on the slots of the
+    named tensors."""
+    loads = [fact for fact in bound.config_spec.memory_op_facts if fact.kind == "load"]
+    policies = [""] * len(loads)
+    for fact in loads:
+        if fact.tensor_name in streams:
+            policies[cast("int", fact.eviction_index)] = "nc_l2_first"
+    return policies
+
+
+@pytest.mark.parametrize(
+    ("hidden", "rows", "num_sm", "minimum"),
+    [
+        # The five splits, a CTA each, at one CTA per SM, two and three.
+        (768, _TILED_ROWS, 148, 1),
+        (768, _TILED_ROWS, 3, 2),
+        (768, _TILED_ROWS, 2, 3),
+        # Five per SM: the searched count that holds them is 6, at which the
+        # row's 96 threads launch with 112 registers each.
+        (768, _TILED_ROWS, 1, None),
+        # 256 threads keep 128 registers at two CTAs per SM, not at three.
+        (2048, 8, 3, 2),
+        (2048, 8, 2, None),
+        # One warp keeps them at six.
+        (256, 2, 1, 6),
+        # A loop of three rows runs none of its trips at two rows.
+        (768, _SERIAL_ROWS, 148, None),
+    ],
+)
+def test_a_grid_of_one_wave_declares_its_ctas_per_sm(
+    hidden: int, rows: int, num_sm: int, minimum: int | None
+) -> None:
+    seeds = _one_wave(_bind("_mix_order", hidden, rows), num_sm)
+    assert [seed.config["cute_min_blocks_per_mp"] for seed in seeds] == (
+        [] if minimum is None else [minimum]
+    )
+
+
+def test_the_one_wave_seed_is_the_widest_row_at_two_rows_per_trip() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    spec = bound.config_spec
+    carrier = next(
+        seed for seed in _seeds(bound) or [] if _layout(bound, seed) == (96, 8, 2, 2)
+    )
+    counted = {**carrier.config, "cute_min_blocks_per_mp": 1}
+    # The operands a row reduction reads once, bf16 and fp32.  The weight is
+    # read again for every row; the residual and the scale feed no reduction.
+    policies = _stream_policies(bound, "grad", "x_hat")
+    stream_bytes = _SPLITS * _TILED_ROWS * 768 * (2 + 4)
+    with patch("torch.version.cuda", "13.0"):
+        # Streams an L2 holds stay in it for the kernel that reads them next.
+        (resident,) = _one_wave(bound, l2_bytes=stream_bytes)
+        (seed,) = _one_wave(bound, l2_bytes=stream_bytes - 1)
+    assert dict(resident.config) == counted
+    assert dict(seed.config) == {**counted, "load_eviction_policies": policies}
+    # No knob is lost to normalization, and the seed renders the one nest
+    # with the declared count and the read-only packets.
+    normalized = spec.normalized_config(seed)
+    assert all(normalized.config[key] == value for key, value in seed.config.items())
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(normalized)
+    assert len(_row_loops(code)) == 1, code
+    assert "block=(96, 1, 1)" in code, code
+    assert "_lane_unroll_loads" in code, code
+    assert "._helion_cute_min_blocks_per_mp = 1\n" in code, code
+    assert "_cute_load_nc_l2_evict_first_16b(grad.iterator" in code, code
+    assert "_cute_load_nc_l2_evict_first_32b(x_hat.iterator" in code, code
+    assert "_cute_load_nc_l2_evict_first_32b(residual.iterator" not in code, code
+    # A target without the read-only packet load takes the count alone.
+    with patch("torch.version.cuda", "12.8"):
+        (plain,) = _one_wave(bound, l2_bytes=0)
+    assert dict(plain.config) == counted
+
+
+def test_the_policy_goes_on_the_packets_the_read_only_load_takes() -> None:
+    """384 columns tile whole warps at four columns per thread at most: the
+    fp32 stream loads 16-byte packets and takes the policy, the bf16 one
+    8-byte packets, which the read-only load does not take."""
+    bound = _bind("_mix_order", 384, _TILED_ROWS)
+    spec = bound.config_spec
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(bound, num_sm=3, l2_bytes=0)
+    assert _layout(bound, seed) == (96, 4, 2, 2)
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, "x_hat")
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(spec.normalized_config(seed))
+    assert "_cute_load_nc_l2_evict_first_16b(x_hat.iterator" in code, code
+    assert code.count("_cute_load_nc_l2_evict_first") == 2, code
+    # At two columns per thread no stream's packet takes it.
+    narrow = _bind("_mix_order", 64, _TILED_ROWS)
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(narrow, num_sm=3, l2_bytes=0)
+    assert _layout(narrow, seed) == (32, 2, 2, 2)
+    assert "load_eviction_policies" not in seed.config
+
+
+def _bind_with(name: str, *replaced: tuple[int, torch.Tensor]) -> BoundKernel:
+    """The kernel of ``_bind(name, 768, _TILED_ROWS)``, with each ``(position,
+    tensor)`` of ``replaced`` as its argument there, as a device of five SMs
+    binds it: a CTA per SM of the five splits, where the seed leads once its
+    streams load packets."""
+    args = list(_args(name, 768, rows=_TILED_ROWS))
+    for position, tensor in replaced:
+        args[position] = tensor
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM, num_sm=_SPLITS):
+        return _KERNELS[name]._bind_isolated(tuple(args))
+
+
+# The bytes of one fp32 operand of the grid's rows of 768 columns.
+_STREAM_BYTES = _SPLITS * _TILED_ROWS * 768 * 4
+
+
+@pytest.mark.parametrize("case", ["splits", "element", "loads"])
+def test_the_l2_bound_counts_what_the_kernel_reads_of_a_stream(case: str) -> None:
+    """The streams exceed L2 where what the kernel reads of them does,
+    whatever the operands hold beyond that."""
+    if case == "splits":
+        # Four times the grid's splits: the kernel reads the first five.
+        bound = _bind_with(
+            "_mix_order", (2, torch.zeros(4 * _SPLITS, _TILED_ROWS, 768))
+        )
+        read = _STREAM_BYTES // 2 + _STREAM_BYTES
+        packets: tuple[str, ...] = ("grad", "x_hat")
+    elif case == "element":
+        # One element per row, which every column reads, of as many splits:
+        # one element for each row of the grid, and no packet.
+        bound = _bind_with("_mix_order", (2, torch.zeros(4 * _SPLITS, _TILED_ROWS, 1)))
+        read = _STREAM_BYTES // 2 + _SPLITS * _TILED_ROWS * 4
+        packets = ("grad",)
+    else:
+        # Both planes of the one operand, one element per row of the
+        # column, rows of 768 of the 776 the shifted operand holds, five of
+        # the six splits of the later one, and the rows of the operand that
+        # two loads read once: no more than it holds.
+        bound = _bind_with("_odd_streams")
+        read = 7 * _STREAM_BYTES + _SPLITS * _TILED_ROWS * 4
+        packets = ("planes", "grad")
+    with patch("torch.version.cuda", "13.0"):
+        (resident,) = _one_wave(bound, l2_bytes=read)
+        (seed,) = _one_wave(bound, l2_bytes=read - 1)
+    assert "load_eviction_policies" not in resident.config
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, *packets)
+
+
+@pytest.mark.parametrize("case", ["row stride", "base", "dtype", "element", "odd"])
+def test_a_stream_loaded_element_by_element_takes_no_policy_and_no_lead(
+    case: str,
+) -> None:
+    """Streams whose 16 or 32 bytes per thread the nest does not load as one
+    packet: the seed keeps its count, names the policy on the other streams
+    and is no lead, at bind as afterwards."""
+    shape = (_SPLITS, _TILED_ROWS, 768)
+    name, packets = "_mix_order", ("grad",)
+    elements: tuple[str, ...] = ("x_hat",)
+    if case == "row stride":
+        # Rows 769 elements apart start off a packet of eight.
+        replaced = (2, torch.zeros(_SPLITS, _TILED_ROWS, 769)[..., :768])
+    elif case == "base":
+        # A view one element into its storage starts off a packet too.
+        replaced = (2, torch.zeros(_SPLITS * _TILED_ROWS * 768 + 1)[1:].view(shape))
+    elif case == "dtype":
+        # An int16 row is 16 bytes per thread that the nest's vectorizer
+        # has no packet for.
+        name, packets, elements = "_row_sums", ("grad_weighted", "x_hat"), ("grad",)
+        replaced = (2, torch.zeros(shape, dtype=torch.int16))
+    elif case == "element":
+        # One element per row, rows eight elements apart: a layout of
+        # packets that holds none.
+        replaced = (2, torch.zeros(_SPLITS, _TILED_ROWS, 8)[..., :1])
+    else:
+        # A masked load, one column of a row, a row from its fifth element
+        # on, a gathered row and the row of a computed split, beside two
+        # loads of whole rows of one operand.
+        name, packets = "_odd_streams", ("planes", "grad")
+        elements = ("masked", "column", "shifted", "gathered", "later")
+        replaced = None
+    bound = _bind_with(name, *([] if replaced is None else [replaced]))
+    spec = bound.config_spec
+    with patch("torch.version.cuda", "13.0"):
+        (seed,) = _one_wave(bound, l2_bytes=0)
+        assert _leads(bound, l2_bytes=0) == []
+    assert _layout(bound, seed) == (96, 8, 2, 2)
+    assert seed.config["cute_min_blocks_per_mp"] == 1
+    assert seed.config["load_eviction_policies"] == _stream_policies(bound, *packets)
+    # The bind planted it without the mark (and, on the CPU's modelled L2,
+    # without the policy).
+    assert spec.autotuner_heuristics[-1] == "cute_lane_carry_one_wave"
+    assert dict(spec.compiler_seed_configs[-1].config) == {
+        key: value
+        for key, value in seed.config.items()
+        if key != "load_eviction_policies"
+    }
+    assert spec.autotuner_lead_seeds == []
+    # What the gate reads is what the lowering does: the other streams load
+    # read-only packets and these their elements.
+    with (
+        cpu_render_target(reduction_smem_budget_bytes=_SMEM),
+        patch("torch.version.cuda", "13.0"),
+    ):
+        code = bound.to_code(spec.normalized_config(seed))
+    for stream in packets:
+        assert f"b({stream}.iterator" in code, code
+    for operand in elements:
+        assert f"({operand}.iterator" in code, code
+        assert f"b({operand}.iterator" not in code, code
+        assert f"cute.arch.load({operand}.iterator" not in code, code
+
+
+def test_a_seed_the_space_does_not_hold_is_not_planted() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    assert len(_one_wave(bound)) == 1
+    with patch.object(
+        bound.config_spec,
+        "normalized_config",
+        side_effect=exc.InvalidConfig("pinned"),
+    ):
+        assert _one_wave(bound) == []
+        assert _leads(bound) == []
+
+
+def test_the_one_wave_seed_is_appended_behind_the_seeds_the_kernel_had() -> None:
+    bound = _bind("_mix_order", 768, _TILED_ROWS)
+    spec = bound.config_spec
+    (seed,) = _one_wave(bound)
+    rows = _seeds(bound)
+    assert rows is not None
+    # Appended: the seeds ahead of it are the ones the kernel had, and the
+    # config it runs with untuned declares no count.
+    assert [dict(planted.config) for planted in spec.compiler_seed_configs] == [
+        *(dict(row.config) for row in rows),
+        dict(seed.config),
+    ]
+    assert spec.autotuner_heuristics == [
+        "cute_lane_carry_row",
+        "cute_lane_carry_one_wave",
+    ]
+    assert spec.default_config().config["cute_min_blocks_per_mp"] == 0
+    assert not any(spec.default_config().config["load_eviction_policies"])
+    # Five CTAs on the modelled 148 SMs: no search times it ahead of the rest.
+    assert spec.autotuner_lead_seeds == []
+
+
+@pytest.mark.parametrize(
+    ("hidden", "num_sm", "leads"),
+    [
+        # A CTA per SM or more, in 16-byte bf16 and 32-byte fp32 packets.
+        (768, 5, True),
+        (768, 2, True),
+        # Fewer CTAs than SMs.
+        (768, 6, False),
+        # 8-byte bf16 packets, and 4- and 8-byte ones.
+        (384, 3, False),
+        (64, 3, False),
+    ],
+)
+def test_the_one_wave_seed_leads_where_it_was_timed(
+    hidden: int, num_sm: int, leads: bool
+) -> None:
+    bound = _bind("_mix_order", hidden, _TILED_ROWS)
+    (seed,) = _one_wave(bound, num_sm)
+    assert _leads(bound, num_sm) == ([seed] if leads else [])
+
+
+def test_a_bind_on_fewer_sms_marks_the_one_wave_seed_as_the_lead() -> None:
+    """The kernel of five splits as a device of three SMs binds it: the seed
+    declares two CTAs per SM and is the seed a search times first."""
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM, num_sm=3):
+        bound = _KERNELS["_mix_order"]._bind_isolated(
+            _args("_mix_order", 768, rows=_TILED_ROWS)
+        )
+    spec = bound.config_spec
+    (seed,) = _one_wave(bound)
+    assert seed.config["cute_min_blocks_per_mp"] == 2
+    assert dict(spec.compiler_seed_configs[-1].config) == dict(seed.config)
+    assert spec.autotuner_lead_seeds == [seed]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        # The tile's sums are stored: one row per trip only.
+        "_stored_tile_sums",
+        # The lowering declines the kernel at every config.
+        "_in_place",
+        # No row is reduced inside the loop.
+        "_reduced_behind",
+    ],
+)
+def test_a_kernel_without_two_rows_per_trip_gets_no_one_wave_seed(name: str) -> None:
+    bound = _bind(name, 768, _TILED_ROWS)
+    spec = bound.config_spec
+    assert _one_wave(bound) == []
+    assert _leads(bound) == []
+    assert "cute_lane_carry_one_wave" not in spec.autotuner_heuristics
+    assert spec.autotuner_lead_seeds == []
+
+
+def test_an_empty_grid_binds_without_a_one_wave_seed() -> None:
+    """A grid of no splits has no CTAs per SM to declare: the kernel binds
+    with the rows' seeds alone."""
+    args = tuple(arg[:0] for arg in _args("_row_sums", 768, rows=_TILED_ROWS))
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = _KERNELS["_row_sums"].bind(args)
+    spec = bound.config_spec
+    assert spec.autotuner_heuristics == ["cute_lane_carry_row"]
+    assert len(spec.compiler_seed_configs) == 9
+    assert _one_wave(bound) == []
+    assert "config_num_sm" not in bound.env.compiler_fact_specialization_facts
+
+
+@pytest.mark.parametrize(
+    ("name", "rows", "keyed"),
+    [
+        ("_mix_order", _TILED_ROWS, True),
+        # None of the loop's trips runs two rows: no seed on any device.
+        ("_mix_order", _SERIAL_ROWS, False),
+        # The rows' structure, which the lowering declines.
+        ("_in_place", _TILED_ROWS, False),
+        # No row is reduced inside the loop.
+        ("_reduced_behind", _TILED_ROWS, False),
+    ],
+)
+def test_the_binding_is_keyed_on_the_sm_count_where_the_seed_follows_it(
+    name: str, rows: int, keyed: bool
+) -> None:
+    """The declared count follows the SM count, so a kernel that takes the
+    seed on some device binds again on a device with another count (at one
+    SM this one gets none), and no other kernel does."""
+    bound = _bind(name, 768, rows)
+    if name == "_in_place":
+        assert search_surface.cute_lane_carry_row(bound.config_spec) is not None
+    assert ("config_num_sm" in bound.env.compiler_fact_specialization_facts) is keyed
+
+
+def test_disabled_heuristics_leave_the_sm_count_out_of_the_key() -> None:
+    """With the heuristics disabled nothing is seeded, so the binding of a
+    kernel that takes the one-wave seed otherwise does not follow the SM
+    count."""
+    assert "config_num_sm" in (
+        _bind("_mix_order", 768, _TILED_ROWS).env.compiler_fact_specialization_facts
+    )
+    kernel = helion.kernel(
+        _mix_order,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        disable_autotuner_heuristics=True,
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=_SMEM):
+        bound = kernel.bind(_args("_mix_order", 768, rows=_TILED_ROWS))
+    assert bound.config_spec.compiler_seed_configs == []
+    assert "config_num_sm" not in bound.env.compiler_fact_specialization_facts
+
+
 def test_the_rows_knobs_open_on_the_structure() -> None:
     """``cute_unpadded_rows`` and ``cute_lane_unroll`` are searched on the
     row's structure, whatever its length and the loop's: the search space is
@@ -1993,7 +2451,7 @@ def test_seeds_that_never_compile_on_the_nest_are_not_planted() -> None:
     heuristics = spec.autotuner_heuristics
     assert "cute_resident_reduction" not in heuristics
     assert "cute_tile_vec" not in heuristics
-    assert heuristics == ["cute_lane_carry_row"]
+    assert heuristics == ["cute_lane_carry_row", "cute_lane_carry_one_wave"]
     schedules = {
         seed.config.get("cute_reduction_schedule")
         for seed in spec.compiler_seed_configs
@@ -2077,7 +2535,10 @@ def test_the_tile_vector_gives_way_to_rows_per_trip() -> None:
     included, it plants nothing."""
     bound = _bind("_row_sums", 768, _TILED_ROWS)
     spec = bound.config_spec
-    assert spec.autotuner_heuristics == ["cute_lane_carry_row"]
+    assert spec.autotuner_heuristics == [
+        "cute_lane_carry_row",
+        "cute_lane_carry_one_wave",
+    ]
     _grid_tile, row_tile = (item.block_ids[0] for item in spec.block_sizes)
     assert all(
         spec.cute_vector_widths.config_get(seed.config["cute_vector_widths"], row_tile)
@@ -2300,6 +2761,21 @@ def test_rows_per_trip_match_eager(
         2 if unroll > 1 else 0
     ), code
     _check(bound.compile_config(config)(*args), _expected(name, args, trip))
+
+
+# The one-wave seed as a kernel whose streams exceed L2 plants it (these few
+# rows as on a device without one, so the target's read-only loads run): the
+# count is launch metadata and the policies are cache hints, so the results
+# are the two-row trip's.
+@pytest.mark.cuda
+@skipIfNotCUDA()
+@pytest.mark.parametrize("name", ["_mix_order", "_row_sums"])
+def test_the_one_wave_seed_matches_eager(name: str) -> None:
+    bound, args = _compiled(name, 96, 8, _TILED_ROWS)
+    (seed,) = _one_wave(bound, l2_bytes=0)
+    config = bound.config_spec.normalized_config(seed)
+    assert config.config["cute_min_blocks_per_mp"] >= 1
+    _check(bound.compile_config(config)(*args), _expected(name, args, 2))
 
 
 @pytest.mark.cuda

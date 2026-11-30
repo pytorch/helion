@@ -14,6 +14,9 @@ import torch
 
 import helion
 from helion._compiler.cute.autotune.heuristics.cute import CutePointwiseVecHeuristic
+from helion._compiler.cute.autotune.heuristics.cute_fallback_tile import (
+    CuteFallbackTileHeuristic,
+)
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
 from helion._testing import skipUnlessBackends
@@ -109,10 +112,16 @@ _SEED_KEYS = {"block_sizes", "num_threads", "cute_vector_widths", "loop_orders"}
 
 def _component_seeds(bound: BoundKernel) -> list[dict[str, object]]:
     """The seeds that set the tiles, threads, vector widths and loop order
-    alone and keep one tile on a single thread: the component-packet seeds."""
+    alone and keep one tile on a single thread: the component-packet seeds.
+    A kernel no heuristic seeds has the fallback seed alone
+    (``CuteFallbackTileHeuristic``), which sets those keys too where the
+    lowering takes packets of the dtype and is none of them."""
+    spec = bound.config_spec
+    if spec.autotuner_heuristics == [CuteFallbackTileHeuristic.name]:
+        return []
     return [
         dict(seed.config)
-        for seed in bound.config_spec.compiler_seed_configs
+        for seed in spec.compiler_seed_configs
         if set(seed.config) == _SEED_KEYS and 1 in seed.config["num_threads"]
     ]
 

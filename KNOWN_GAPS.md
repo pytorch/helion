@@ -2376,6 +2376,63 @@ these labelled lines.
   was qualified on homogeneous B200s.
 - Pinned by: No test pins the incorrect indexing choices.
 
+## grid-floors-use-the-current-gpu
+
+- Area: the search floors of the grid block sizes
+  (`ConfigSpec.raise_grid_block_minimums`; Triton, Gluon, TileIR, CuTe and
+  FlyDSL, the backends whose grid policy raises them) and what reads
+  them, in a process that uses GPUs with different numbers of compute
+  units.
+- What is wrong: The floors are sized from a budget of
+  `num_compute_units() * 64` programs for each root grid (a floor is
+  rounded down to a power of two, so the grid at the floors can be larger
+  than the budget). `num_compute_units` (`helion/_compat.py`) reads
+  `torch.cuda.current_device()`, not the device a kernel is bound for, and
+  caches its first answer for the process. With a device 0 of 128 compute
+  units and a device 1 of 148 (simulated device properties), it returns
+  128 with device 0 current and 128 again with device 1 current; a fresh
+  process with device 1 current gets 148. The floor follows the count:
+
+  ```python
+  for tile in hl.tile(x.size(0)):  # x, y: 262145 int64 elements
+      out[tile] = x[tile] + y[tile]
+  ```
+
+  starts its search at blocks of 32 with 128 units and at blocks of 16
+  with 148 (CuTe, CPU bind, the probe patched to each count). So a kernel
+  bound for device 1 gets one floor or the other by which device the
+  process asked about first. Seeds that read the floors follow them,
+  bound the same way. The `cute_subwarp_rows` seeds of a row sum over an
+  fp32 `x` of `[262145, 64]` (`out[tile] = x[tile, :].sum(-1)`) take
+  blocks of 32 rows with 128 units and of 16 with 148. The fallback seed
+  (`CuteFallbackTileHeuristic`), the one seed of an int32 add over
+  `[3001, 289]` tiled along both dims, takes blocks of `[32, 2]` and of
+  `[16, 2]`. Its `get_seed_configs`, called on the 262145-element loop
+  above, returns 32 threads on a block of 32 with 128 units and no seed
+  with 148, but a bind does not plant it there:
+  `cute_pointwise_min_blocks` seeds that loop, alike at both counts.
+  These are reproduced configuration results, not measurements on mixed
+  hardware.
+- Since: on `main` when the entry was added (the probe and the floors
+  reproduced at `377b8f286`, the floors again at `a5e5b3a09`).
+- Why deferred: The floors belong to a bound kernel, and devices can share
+  one: the binding key holds the device type and its compute capability
+  (`_device_specialization_key`, `helion/runtime/kernel.py`), and the SM
+  count or a product name only where the backend's seed heuristics ask for
+  it (the specialization facts they register, or own when they fire; the
+  named targets of `compiler_promotion_specialization_key`); it does not
+  hold the device. Reading the count of the spec's own device in the floor
+  (`device_num_sm(self.device)` for a CUDA device) would correct GPUs
+  whose kernels are bound apart; GPUs whose counts differ would still
+  reuse the first binding's floors wherever they share one bound kernel. A
+  whole fix puts the count into the binding key of every kernel with a
+  floored grid, which changes which bound kernels and search spaces
+  devices share on these backends, and it has to be agreed with the CPU
+  models and tests that give the two probes different counts (128 for
+  `num_compute_units`, the modelled device's 148 for `device_num_sm`).
+  Checking it on a device takes a machine with two kinds of GPU.
+- Pinned by: none.
+
 ## index-tensor-out-of-bounds
 
 - Area: compiled kernels, Triton and CuTe backends: a load or a store in a
@@ -3876,13 +3933,157 @@ these labelled lines.
   and
   `test/test_cute_online_to_3pass_guards.py::test_global_max_and_sum_cannot_replace_first_tile_statistic`.
 
+## cute-online-pair-sums-lanes-in-their-own-frames
+
+- Area: CuTe backend, the online pair of `fold_lane_reductions`
+  (`helion/_compiler/cute/fold_lane_reductions.py`: `_online_pair_plan`
+  and the combine that `fold_loop` emits for it), at configs that give a
+  thread several packets of its tile (a `cute_vector_widths` entry above 1
+  on a tile wider than its threads' packets). The pair takes a device loop
+  that reduces its tile by an fp32 max and then by an fp32 sum of
+  `exp(x - frame)` over the values the max folded, for a `frame` computed
+  from that max between the two reductions.
+- What is wrong: the two reductions are fused into one pass over the
+  packets. Each lane (one packet of a thread) folds its own max, sums
+  against a frame computed from that max, with 0 in place of a max of
+  `-inf`, and is rescaled to the tile's frame after the cross-thread max;
+  a lane of `-inf` gets the term 0. That is not always the sum the
+  statements compute. Two kernels over an fp32 `x` of 8 x 512 at
+  `block_sizes [1, 256]`, `num_threads [1, 32]`,
+  `cute_vector_widths [1, 4]` (two packets of four columns per thread and
+  tile). Each is `for tile_m in hl.tile(m):` around
+  `for tile_n in hl.tile(n):`; below is what follows
+  `v = x[tile_m, tile_n]` in the column loop. `total` is a per-row value
+  (`hl.zeros` of `[tile_m]`) that starts ahead of the column loop and is
+  stored after it; `lowest` is `floor[tile_m]` of an fp32 `floor`, read
+  ahead of it.
+
+  ```python
+  # on a floor of -inf: 0 for a row of -inf, where the statements give
+  # NaN (exp(-inf - -inf)), and with fast_math=True NaN for a row of
+  # -3e38, or of -1e10, with a 0 in columns 0 and 256, where they give
+  # 2.0; on a floor of +inf: NaN for a row of 1.0, where they give 0
+  frame = torch.maximum(lowest, torch.amax(v, dim=-1))
+  total = total + torch.exp(v - frame[:, None]).sum(dim=-1)
+  # NaN for a row of -100 with a 0 in columns 0 and 256, where the
+  # statements give 2.0
+  top = torch.amax(v, dim=-1)
+  total = total + torch.exp(v - (top + top)[:, None]).sum(dim=-1)
+  ```
+
+  The first kernel's combine gives each lane the term
+
+  ```python
+  cutlass.Float32(0) if _fold_parts_[0] == cutlass.Float32(float('-inf')) \
+      else _fold_parts__2[0] * cute.math.exp(_fold_parts__1[0] - _pair_frame)
+  ```
+
+  of the lane's max, sum and frame (`_pair_frame` is the tile's frame,
+  with 0 in place of `-inf`). The zero is what the statements sum for a
+  lane of `-inf` under a frame above `-inf`, and not under a frame of
+  `-inf`; and a lane whose frame is the tile's frame of `+inf` is
+  multiplied by `exp(inf - inf)`. With `fast_math` the lane's exponent is
+  `fma(x, C, -S)` for `S` the lane's frame times `C = log2(e)`
+  (`_helion_scaled_0_lane = v_0_lane * 1.4426950408889634`), a rounded
+  product; the lane's frame is the larger of the floor and the lane's
+  max, on a floor of `-inf` a finite lane max itself. For a frame below
+  about -2.36e38 (on that floor a lane of the lowest fp32 or bf16
+  values, the padding of a mask) `S` is `-inf`, and the lane sums
+  `exp2(inf)`. Short of that the rounding of `S` alone can overflow the
+  lane: at a lane max of -1e10 on a floor of `-inf` the fp32 spacing at
+  `S` is 1024, and the exponent of the lane's max comes to 439.7. Either
+  lane is then rescaled by 0 beside a tile max of 0. In the second
+  kernel the plan asks of the frame only that it does not decrease with
+  the max (`_is_monotone_in`), which `top + top` meets while it lies
+  below a negative max: a lane of -100 sums `exp(100)`, inf in fp32,
+  against its own frame of -200 (`v_0_lane = _pair_root + _pair_root`)
+  and is rescaled by `exp(-200)`, which is 0.
+
+  These results are read from the loops as rendered on CPU and worked in
+  fp32, not from a launch. Both kernels render the pair at that config,
+  and at 64 x 4096 in 19 of the 36 seeds of each though not in the
+  default config; so do bf16 rows read with `.to(torch.float32)`. The
+  device tests of a fix that was attempted (Why deferred) failed with
+  this pass on a B200, on these kernels and this config: on the rows with
+  a tile of `-inf` on a floor of `-inf` and the row under a floor of
+  `+inf` of the first, on four of the five rows of its `fast_math` test,
+  and on the row of -100 of the second, NaN where eager PyTorch returns
+  2.0. An online softmax whose frame is the running max and whose running
+  sum is rescaled by `exp(run_max - new_max)` forms the pair too. Without
+  `fast_math` these inputs do not show in it: its frame is at least every
+  lane's max, and its result is NaN in every lowering from a leading
+  tile of `-inf` on, by that rescale (`exp(-inf - -inf)`), and from a
+  tile that holds `+inf` on, by that tile's own sum (`exp(inf - inf)`)
+  and by the rescale of every tile after it. With `fast_math` it renders
+  the statements above, a lane's frame being the larger of the running
+  max and the lane's max: while the running max is that low, as it is in
+  a row's first tile, a lane of -1e10 or one below -2.36e38 gives the
+  same NaN beside a tile max of 0.
+- Since: on `main` when this entry was added (rendered at `377b8f286`
+  and at `a5e5b3a09`).
+- Why deferred: the correction looks local, a stricter test of the frame
+  and another select in the combine, and was attempted as one, in a
+  commit of its own on `377b8f286` that was not landed. It took more.
+  The frame has to be the max raised by values that do not depend on it,
+  and the combine has to give a lane of `-inf`, a lane in the tile's own
+  frame and, with `fast_math`, a lane whose sum overflowed what the
+  statements sum for it: other code per tile and lane in every fused
+  pair, the online softmax kernels that are right today among them,
+  which was not timed. The attempt's review met more inputs of the kind,
+  worked by hand and not rendered for this entry: a frame that is NaN
+  for one lane alone, a scale of zero. And the pass, fused or in two
+  folds, places the statements of a lane body by what their text reads
+  and assigns. For bodies written by hand, which no kernel was found to
+  emit, the review traced a name read above its assignment, a name bound
+  per lane and once, and a V-loop's variable read outside its loop, and
+  held each against the fix: a loop whose frame the stricter test
+  declines compiles as two folds, so the fix has more loops reach them.
+  The review ran twelve rounds and ended with three findings open, at
+  474 changed lines of the pass and about 750 of its tests. `main` has
+  since come to refuse three of those bodies, which the pass of
+  `377b8f286` folded, whether their frame fuses or compiles as two folds
+  (`refuse_reads_ahead` and `refuse_plain_carries` in `fold_loop`, from
+  "[cutedsl] Pack NCHW flat tiles, channel operands, bool bytes and
+  jammed stores"): a lane statement that reads a name which a statement
+  run once assigns below it, a statement run once that reads a name
+  which a V-loop below it assigns again, and a statement run once that
+  reassigns a V-loop's local. It still folds others, among them a V-loop
+  local with the name of the max reduce's result (in two folds the sum's
+  lane loop runs that V-loop again and subtracts its last element) and,
+  fused, a statement between the reductions that reads the max V-loop's
+  variable or assigns its name (it runs once, ahead of the lane loop)
+  and a frame assigned below the sum's V-loop (each lane computes it
+  ahead of that V-loop). A fix is the two changes above together with
+  the rest of a model of the lane bodies the pass takes (as for
+  `vector-lane-reduction-hoist`; `cute-lane-fold-carries-across-lanes`
+  holds what the fold's guard leaves open for the elements of a register
+  cache), timed on the kernels that fuse and run over the CuTe GPU
+  lanes: a project of its own.
+- Pinned by: the zero term of a lane of `-inf`, in
+  `test/test_cute_lane_fold_reductions.py::test_online_pair_zeroes_the_rescaled_term_of_an_empty_lane`.
+  No test holds a frame below the max or an overflowing lane.
+
 ## vector-lane-reduction-hoist
 
 - Area: CuTe backend, `hoist_warp_reduce` and the lane loops it leaves
   alone, at configs with a `cute_vector_widths` entry above 1.
 - What is wrong: the pass that runs a vector lane loop's cross-thread reduce
-  once per tile does not check the loop's other statements, and a loop it
-  leaves alone keeps a per-lane reduce whose result is read as the tile's.
+  once per tile checks only some of the loop's other statements, and a loop
+  it leaves alone keeps a per-lane reduce whose result is read as the
+  tile's. It leaves a loop alone for a reduce it cannot hoist (such as one
+  whose dtype nothing states, or whose input is carried from lane to lane)
+  and for a statement of the lane that its fold loops have no place for:
+  one behind the last reduce, one between two reduces that no reduce reads,
+  one ahead of the first that the first fold loop cannot take (a store
+  beside several reduces whose tensor is not proven apart from the tensors
+  the loop reads, an atomic update). Where only such a statement keeps the
+  loop and one of its reduces reads a reduce's result, of its own lane or,
+  through a value the loop carries, of the lane before, the config is
+  refused. The pass follows the result through the names of the lane
+  body (a name a statement may bind, or whose element it stores into),
+  and not through memory or a call that changes an argument. The loop
+  stays where no reduce reads one that way, and where a reduce does not
+  hoist.
   Three kernels at `block_sizes [4, 128]`, `num_threads [0, 32]`,
   `cute_vector_widths [1, 4]`. Each is `for tile_m in hl.tile(m):` around
   `for tile_n in hl.tile(n):` over an fp32 `x` of 16 x 126; below is what
@@ -4113,6 +4314,60 @@ these labelled lines.
   transcendental; judging it takes timings of its own.
 - Pinned by: `test/test_autotuner_heuristics.py::TestPointwiseGatheredSlab::test_rolled_copy_of_an_op_reads_its_index_in_the_enclosing_graph`
   (`slab_numel == 576`).
+
+## cute-seed-opens-search-knobs-at-some-extents
+
+- Area: the CuTe search space (`cute_flat_fields`,
+  `helion/_compiler/cute/autotune/search_surface.py`) of a pointwise kernel
+  with an operand along its contiguous axis that does not vary over an
+  outer axis, and `Kernel.autotune_multi` over shapes of such a kernel.
+- What is wrong: the search varies `cute_vloop_sink` and `cute_lane_unroll`
+  on a kernel one of whose seeds sets them, and the pointwise family's seed
+  with several rows a thread
+  (`CutePointwiseVecHeuristic._broadcast_hoist_seeds`), which sets both,
+  fits some extents of a kernel and not others. One kernel then has two
+  search spaces (`ConfigSpec.structural_fingerprint`), and
+  `autotune_multi`, which compares the fingerprints of its arg sets, raises
+  `InvalidAPIUsage` ("structurally compatible ConfigSpec instances") for
+  two shapes of it. Bind only, B200 model:
+
+  ```python
+  for tile_n, tile_c in hl.tile([n, c]):
+      out[tile_n, tile_c] = x[tile_n, tile_c] * weight[tile_c] + bias[tile_c]
+  ```
+
+  With an fp32 `x` of `[64, 256]` two seeds set the knobs and the search
+  takes `cute_lane_unroll` from 1, 2, 4, 8 and 16 and `cute_vloop_sink`
+  from both values; with `[24, 256]` no seed does and the search holds them
+  at 1 and False. `[4096, 256]`, `[512, 256]` and `[4096, 24]` read as the
+  first, `[4, 256]` as the second, and bf16 the same. The two fields have
+  the same `choices` at every shape and differ in their `search_choices`
+  alone: the first shape's seeds with the knobs on normalize to themselves
+  and render at the second. A kernel whose structure opens a knob has it
+  at every extent and is not affected in that knob: both for a reduction
+  over a strided full slice and for a flattened gather along one tile
+  stored along another, `cute_lane_unroll` alone for a lone row and for a
+  row under a device loop.
+- Since: on `main` when the entry was added.
+- Why deferred: there are two ways out, and neither is a local correction.
+  Giving such a kernel one search space, by opening the two knobs on its
+  structure or by holding them closed, adds them to its search at the
+  extents the seed does not fit or takes them from it at the extents it
+  fits: either changes what a search times and chooses for kernels that
+  work today, and judging it takes a census of the kernels whose search
+  space moves and timings of its own. Letting `autotune_multi` compare the
+  two fields by their `choices` alone leaves the two search spaces as they
+  are and changes what a public method accepts and does: the first arg set
+  anchors config generation, so the joint search would vary the two knobs
+  or hold them by the order of its arg sets, and with the 24-row shape
+  first it could not reach the configs that are the other shape's seeds.
+  Which of the two `autotune_multi` should do is the user's decision.
+- Pinned by: `test/test_cute_masked_element_columns.py`, for a padded
+  window: `test_the_layout_is_not_planted_where_no_other_seed_unrolls_lanes`
+  (24 batch elements: no seed unrolls lanes and the search holds
+  `cute_lane_unroll` at 1) beside
+  `test_a_window_no_packet_divides_gets_element_columns` (512: a seed
+  does).
 
 ## ref-eager-singleton-tile-load
 
@@ -8371,4 +8626,431 @@ these labelled lines.
   the component, for a state that a rule on searches removes. Whether a
   process runs one search at a time, or which of the above the autotuner
   does, is a rule for searches as a whole and the user's decision.
+- Pinned by: none.
+
+## cute-lane-loop-runs-accesses-lane-by-lane
+
+- Area: CuTe backend, lane loops of several scalar lanes per thread (a
+  tile wider than its threads at `cute_vector_widths` 1,
+  `helion/_compiler/cute/lane_loops/`), around a device loop with a store
+  through one tensor argument and another store, or a load, through
+  another argument that shares its storage (two overlapping views of one
+  buffer). At a thread per element the two stores, like the load and the
+  store, are unordered across threads, by the same pairing of the thread
+  barriers (the thread-per-element launches of each case under "What is
+  wrong").
+- What is wrong: a thread runs the loop's loads and stores once per lane,
+  the stores of one lane ahead of the loads and of the first store of the
+  next, where the program loads a tile before it stores it and finishes
+  the first store of a tile before it begins the second. An element that
+  two stores write, from two lanes of one thread, keeps the later lane's
+  value and not the later store's; a lane that loads an element which an
+  earlier lane of its thread stored reads the stored value, and not what
+  the tensor held before the tile's store. The two cases escape
+  different checks. A loop with reductions is split into passes, and the
+  split proves every store against the loads that feed its reductions,
+  through whichever argument: two arguments are one tensor to it unless
+  they are proven apart (`_lane_split_reorders_aliasing_memory`). It
+  compares no store with another store. A loop without reductions is not
+  split, and its accesses are ordered by the thread barriers
+  (`lane_loops/barriers.add_thread_barriers`), which refuse a load that
+  meets another lane's store of its tensor ("across the lanes":
+  `x[tile] = x[tile + 1]`) and pair the accesses of one tensor name: two
+  arguments that share storage are two names under `static_shapes` and
+  are not paired; without it the views of one real tensor are one name
+  (`_current_rename_groups`) and are compared by subscript, so the load
+  and the store of the copy below, both at `[tile_r, tile_c]`, count as
+  one thread's and one lane's own element whatever the views' offsets.
+
+  Two stores: at `block_sizes [1, 1024]`, `num_threads [0, 32]`,
+  `cute_vector_widths [1, 1]`, `cute_lane_layouts ["blocked", "strided"]`,
+  inside `for tile_r in hl.tile(rows):`, with the row's running max and
+  sum carried through the loop and stored after it:
+
+  ```python
+  for tile_v in hl.tile(vocab):
+      x = logits[tile_r, tile_v] + bias[tile_v]
+      block_max = torch.amax(x, dim=-1)
+      block_sum = torch.sum(torch.exp(x - block_max[:, None]), dim=-1)
+      ...  # the online combine into run_max and run_sum
+      out[tile_r, tile_v] = x
+      negated[tile_r, tile_v] = -x
+  ```
+
+  called with `out = buffer[:, :-32]` and `negated = buffer[:, 32:]`, for
+  fp32 `logits` of 64 x 3001 and `buffer` of 64 x 3033: a thread's strided
+  lanes are 32 elements apart, the distance of the two views. On B200 each
+  of the 2969 elements of a row that both stores write holds the value of
+  the store to `out`. Run tile by tile, the program leaves the value of
+  the store to `negated` on 2905 of them: all but the first 32 elements of
+  the second and of the third tile, which those tiles' stores to `out`
+  overwrite. (What such a program leaves depends on its tile size; the
+  reference is the program at the config's.) The kernel matched its
+  program at four blocked lanes per thread on a 128-element tile, a
+  config in which the two writes of an element come from two threads.
+  (So it did at a 256-element tile of 8-wide vector lanes on `main`;
+  `hoist_warp_reduce` refuses that config now, for the reductions the
+  stores keep in the vector lane loop.) With a thread per element on
+  tiles of 64, of 128 and of 1024 elements two threads make the two
+  writes as well; the launches of those configs compared the buffer, and
+  not the maxima and sums the kernel returns. The buffer held the
+  program's values in each launch on the tiles of 64 and of 128
+  elements, and in no launch on the 1024-element tile
+  (`num_threads [0, 1024]`), 15,762 to 25,842 of its 194,112 elements
+  differing, the counts of a race: at a thread per element the kernel
+  has no lane loop, and its code holds no barrier between one thread's
+  store to `out` and another's to `negated`, on any of the three tiles.
+  A loop of the two stores alone, without the reductions, renders the same
+  pass (both stores in one loop over a thread's 32 lanes, strided or
+  blocked). In each launch it left `out`'s value on all 2969 elements at
+  strided lanes, as the loop with the reductions does, and the program's
+  values at blocked lanes. (The launches of the thread-per-element tiles
+  and of the two stores alone were made on `main` at `40c7f4c20`, 10 of
+  each, and again at the commit that added this entry, 30 of each.)
+
+  A load and a store: at `block_sizes [64, 16]`, `num_threads [64, 1]`,
+
+  ```python
+  for tile_r, tile_c in hl.tile(x.shape):
+      copy[tile_r, tile_c] = x[tile_r, tile_c]
+  ```
+
+  called with `x = buffer[:, :-1]` and `copy = buffer[:, 1:]`, for an
+  int64 `buffer` of 512 x 17 that holds 0 to 8703: a thread's 16 lanes are
+  the columns of a row, and each lane loads the element that the lane
+  before it stored. On B200 every row holds its first element in all 17
+  columns, where the program leaves in columns 1 to 16 what columns 0 to
+  15 held: 7680 of the 8704 elements differ, with `static_shapes` and
+  without, in each of 40 launches. With a thread per element
+  (`num_threads [64, 16]`) the kernel has no lane loop, and the barriers'
+  pairing shows between threads: the code holds no barrier between one
+  thread's load and another's store through the other argument, and the
+  result is a race, whose counts are those of a run. When the entry was
+  written the call left the program's values in 28 of 40 launches with
+  `static_shapes` and in 1 of 40 without (32 to 416 elements differed in
+  the others). In 42 later rounds of 40, 11 of them on `main` at
+  `40c7f4c20` and the others at the commit that added this entry, it
+  left them in 31 to 40 with `static_shapes` and in 0 to 3 without (32
+  to 352 elements differed in the others). The counts vary from run to
+  run on one tree and do not tell the two trees apart: without
+  `static_shapes`, one run of 10 rounds at that commit left them in none
+  of 40 and another in up to 3, and one on `main` in 0 to 2. The default
+  config left them in each of 40.
+- Since: on `main` when the entry was added (the two stores reproduced at
+  `377b8f286` and at `a5e5b3a09`, with the same counts; the load and the
+  store at `a5e5b3a09`).
+- Why deferred: a fix orders the accesses (the loads of a thread's lanes
+  ahead of their stores, a pass over the lanes per store) or refuses the
+  loop. For two stores the split would have to compare the stores of a
+  loop with one another as it compares them with the loads; for a load
+  and a store the barriers would have to pair the accesses of two
+  arguments that are not proven apart by where they lie in the storage
+  they share: under `static_shapes` they do not pair them, and without
+  it they pair those of one real tensor's views by subscript alone.
+  Either needs a proof finer than the tensors' storage: two stores of one
+  tensor at different elements (`out[tile, 0]` and `out[tile, 1]`) are
+  right today, and must be neither split nor refused. That is a proof
+  per element and lane (`_lane_accesses_are_iteration_independent`, the
+  barriers' address maps), which reads one tensor's subscripts: for two
+  views it has to place both in the buffer they share, by their offsets
+  and strides, which neither proof reads today. Without it every loop
+  that stores two arguments, or loads one and stores another, where the
+  two are not proven apart, would be refused or split, in every lowering
+  that builds a lane loop (the reduction split and the plain loop,
+  strided and blocked lanes). Either way it changes which configs
+  compile, or the code they compile to, for loops that work today, so
+  judging it takes the CuTe GPU lanes and readings of its own. The order
+  of two threads' accesses of one element is no lane loop's to decide:
+  it takes the same pairing in the thread barriers.
+- Pinned by: the last assertions of
+  `test/test_cute_fallback_tile.py::test_a_load_that_a_write_may_reach_takes_no_seed`
+  (the load and the store of the two views, beside an atomic add, in one
+  pass over a thread's 16 lanes), the last assertion of
+  `test/test_cute_fallback_tile.py::test_two_writes_that_may_overlap_take_no_seed`
+  (two stores alone, beside an atomic add, in one pass over a thread's 16
+  lanes) and of
+  `test/test_cute_tile_vec_stored.py::test_two_stores_that_may_overlap_take_no_seed`
+  (the config's code holds both stores in one pass over the lanes).
+
+## rolled-sweep-interleaves-overlapping-views
+
+- Area: reduction rolling (`ReductionRoller`,
+  `helion/_compiler/roll_reduction.py`), every backend, at a config with
+  `reduction_loops` set: a tile body that stores over the reduction dim
+  into one view and loads over it from a view of the same storage that
+  overlaps the stored one at other elements.
+- What is wrong: the statements over the reduction dim that follow one
+  another share a sweep, and a sweep runs a chunk at a time
+  (`reduction_loops` elements on Triton; one element, or the V elements of
+  a packet, per thread on CuTe), where the program finishes each statement
+  over the whole row before it begins the next. A store of one chunk
+  reaches elements that a load of the sweep reads in another chunk. The
+  roller proves a store against the loads that a later sweep replays
+  (`_effect_may_change_read`), and no store against a load of its own
+  sweep. With `buf` a 32 x 80 bf16 buffer, on a B200 at `block_sizes [4]`,
+  `reduction_loops [32]` (CuTe: `num_threads [4, 1]`,
+  `cute_vector_widths [1, 1]`), with `static_shapes` and without:
+
+  ```python
+  for tile_m in hl.tile(m):
+      dst[tile_m, :] = (-x[tile_m, :].to(torch.float32)).to(dst.dtype)
+      out[tile_m] = torch.sum(x[tile_m, :].to(torch.float32), dim=-1)
+  ```
+
+  called with `x = buf[:, 1:65]` and `dst = buf[:, :64]`, `buf` ones with
+  `buf[:, 1] = 2`: every row sum is -62 in the program, whose second read
+  of `x` sees the 63 elements that the store negated. Triton returns -60
+  in all 32 rows (the second read of a chunk comes before the next chunk
+  negates its last element) and CuTe 65 (the second read of an element
+  comes before the next element's store).
+
+  ```python
+  for tile_m in hl.tile(m):
+      x_tile = x[tile_m, :]
+      dst[tile_m, :] = x_tile
+      out[tile_m] = torch.sum(x_tile.to(torch.float32), dim=-1)
+  ```
+
+  called with `x = buf[:, 15:79]` and `dst = buf[:, 16:80]`, `buf` random:
+  the program leaves the old `x` in `dst`. Triton leaves 32 elements
+  wrong, one per row, and all 32 row sums: the first element that the
+  second chunk loads is the last that the first chunk stored. CuTe leaves
+  2015 of the 2048 elements wrong and all 32 row sums: every load after a
+  row's first reads what the element before it stored. (At
+  `cute_vector_widths [16, 1]`, where a store reaches memory 16 elements
+  at a time, 95 elements.)
+- Since: on `main` when the entry was added (reproduced at `2058e0628`,
+  with the same values).
+- Why deferred: a fix ends the sweep between a store and a later load of
+  an overlapping view, or refuses to roll the body (a load ahead of the
+  store has no sweep to move to: its later chunks follow the store's
+  earlier ones), and either needs a proof finer than the tensors'
+  storage: one view stored and loaded again at one subscript, and two
+  slices of one buffer that do not overlap, are right today and must be
+  neither split nor refused. That is a proof per element over the views' offsets and
+  strides, where the binding keys only whether two arguments' storages
+  overlap (`tensors_have_proven_disjoint_storage`). It changes which
+  configs roll, or the code they compile to, on every backend, for
+  kernels that pass two views of one buffer and work today, so judging it
+  takes every backend's lanes and timings of its own.
+- Pinned by: none on a device. The CuTe render of one sweep over views
+  shifted like the second kernel's (a load of `x` per element ahead of the
+  store of `dst`) is in
+  `test/test_cute_dynamic_vector_reduction.py::test_a_roll_restores_no_store_it_accesses_ahead_at_another_address`.
+
+## cute-packet-store-flushes-behind-a-later-access
+
+- Area: CuTe backend, the bf16, fp16 or fp32 packet stores of a lane body
+  (a looped reduction with `reduction_loops` set at a reduction vector
+  width above 1, or a tile lane): a lane body in which statements ahead of
+  a packet store access what may be its elements at another address than
+  the store's, and a later statement accesses again the elements of that
+  store or, in a roll, of any of the roll's packet stores.
+- What is wrong: the store goes as a packet whose flush runs after the
+  V-loop, behind the later access: the flush overwrites a later store of
+  the elements, and a reload reads them from before the store. A packet
+  store that a later statement of its lane body observes returns to
+  per-element stores (`demote_reordered_tile_vec_stores`), with three
+  exceptions, in which a restored store would run ahead of an access that
+  precedes it, in the lane's next elements
+  (`_cute_accesses_ahead_of_site`: the stored tensor or one not proven
+  disjoint from it at another address than the store's, another packet
+  store of such a tensor at another address, or anything through an
+  address that is built on no tensor argument):
+  - A roll (`CuteLoopedReductionEmitter.finish_lane_loop_body`) restores
+    none of its packet stores once the statements ahead of one of them do
+    that: also a store that nothing reaches ahead keeps its packet behind
+    its later accesses.
+  - A tile lane keeps the packet of such a store when all that observes
+    it is a later access through an address built on no tensor argument
+    (a stack tensor's pointer). A later statement that names the stored
+    tensor, or one not proven disjoint from it, restores the store
+    whatever precedes it.
+  - A component packet of a tile lane (`component_group_refusal`), whose
+    sibling stores return to per-element stores together, keeps its group
+    behind a later load or store through an address built on no tensor
+    argument when such an access also stands ahead of its last sibling,
+    before the siblings or between them. (An access that names the stored
+    tensor, or one not proven disjoint from it, refuses the group wherever
+    it stands, and so does a load whose pointer names no tensor at all,
+    not in its offsets either.)
+
+  On a B200, a roll at `block_sizes [4]`, `num_threads [4, 1]`,
+  `reduction_loops [32]`, `cute_vector_widths [16, 1]`, with
+  `static_shapes` and without:
+
+  ```python
+  for tile_m in hl.tile(m):
+      x_tile = x[tile_m, :].to(torch.float32)
+      dst[tile_m, :] = x_tile.to(dst.dtype)
+      hl.store(
+          dst,
+          [tile_m, slice(None)],
+          (-x_tile).to(dst.dtype),
+          extra_mask=x_tile < 0,
+      )
+      out[tile_m] = torch.sum(x_tile, dim=-1)
+  ```
+
+  The program leaves `abs(x)` in `dst`.
+  - `x = buf[:, 1:65]` and `dst = buf[:, :64]` of a random 32 x 80 bf16
+    buffer (`x`, whose rows begin 2 bytes into a packet, loads per
+    element): 1018 of the 2048 elements end negative, every negative one.
+  - `x_tile` read through a stack tensor's pointer
+    (`hl.stacktensor_like(template, pointers[0])[tile_m, :]`) to a random
+    32 x 64 bf16 tensor, `dst` a tensor of its own: 1025 of the 2048
+    elements, every negative one.
+
+  A tile lane at `block_sizes [1024]`, `num_threads [128]`,
+  `cute_vector_widths [1, 8]`, `cute_lane_layouts ["blocked", "blocked"]`,
+  `static_shapes`, on 2 x 1024 bf16 tensors, with `pointers[0]` the rows
+  of a third tensor and `pointers[1]` those of `dst`:
+
+  ```python
+  for row, col in hl.tile([rows, columns], block_size=[1, None]):
+      first = hl.stacktensor_like(template, pointers[0])
+      second = hl.stacktensor_like(template, pointers[1])
+      value = x[row.begin, col]
+      first[row.begin, col] = value
+      dst[row.begin, col] = value
+      second[row.begin, col] = -value
+      out[row.begin, col] = value
+  ```
+
+  The program leaves `-x` in `dst`; all 2048 elements hold `x`.
+
+  Each kernel is right at 1-element vectors (`cute_vector_widths [1, 1]`).
+  The component packet's form was not run: its group is decided as on
+  `main` for such a lane body.
+- Since: on `main` when the entry was added (reproduced at `2058e0628`,
+  with the same counts).
+- Why deferred: restoring the store is right where the accesses ahead of
+  it leave alone what the lane's earlier elements stored, and wrong where
+  they reach it. With a view shifted the other way than the first
+  example's (`x = buf[:, 15:79]`, `dst = buf[:, 16:80]`), every load
+  would read what the element before it stored, where the packets are
+  wrong at their lanes' boundaries only. Telling the two apart takes the
+  proof per element over the views' offsets that
+  `rolled-sweep-interleaves-overlapping-views` waits for, and for a
+  pointer a fact about where it points, which the binding does not hold.
+- Pinned by: the renders that keep the packet store behind the later
+  access, in `test/test_cute_dynamic_vector_reduction.py`:
+  `test_a_roll_restores_no_store_it_accesses_ahead_at_another_address`
+  (a roll's shifted views and pointer), the second half of
+  `test_a_tile_lane_store_behind_which_a_pointer_is_accessed_stays_per_element`
+  (a tile lane's shifted views) and, for a tile lane's pointer ahead of
+  the store, the decision in
+  `test_a_pointer_alone_restores_a_tile_lane_store_nothing_reaches_ahead`;
+  a component packet's, in
+  `test/test_cute_component_packets.py::test_group_refusal_accepts_a_whole_group`.
+
+## cute-static-shapes-leave-overlapping-arguments-unordered
+
+- Area: CuTe backend, where the trace gives each tensor argument a fake
+  storage of its own: with `static_shapes=True`, and with or without it
+  for arguments that are FakeTensors of an outer trace (Dynamo,
+  `make_fx`). A tile body that stores through one tensor argument and
+  loads through another argument that shares its storage (the same tensor
+  passed twice, a view of it, an overlapping slice of one buffer).
+- What is wrong: the accesses through the two arguments are ordered as
+  accesses of two tensors. The barrier walk
+  (`mark_intra_loop_raw_barriers`,
+  `helion/_compiler/loop_dependency_checker.py`) relates accesses by
+  storage (`_storage_id`). Under static shapes every argument has a fake
+  storage of its own, and the walk merges those of arguments that overlap
+  at runtime only for a backend with `orders_overlapping_inputs`
+  (`CompileEnvironment.input_storage_aliases`), which Triton sets and CuTe
+  does not. So no `cute.arch.sync_threads()` orders a store before another
+  thread's load of the stored element through the other argument, and a
+  lowering that such a barrier stops takes the load ahead of the store.
+  Without `static_shapes` real tensor arguments that overlap get one
+  fake storage (`CompileEnvironment._to_fake_tensor`), the walk orders a
+  load behind a store through the other argument, and the kernels below
+  have the barrier; Triton's have it either way. An argument that is a
+  FakeTensor of an outer trace gets a storage of its own whatever the
+  setting: rendered on CPU without `static_shapes` for two slices of one
+  outer FakeTensor, or for one passed twice, the first kernel below has
+  no barrier (not run on a device).
+
+  One fake storage does not order every tile body of two such arguments
+  either. With it the arguments are also one name to the lane-loop and
+  thread-barrier passes (`_current_rename_groups`,
+  `helion/_compiler/tile_strategy.py`), which compare two accesses by
+  their subscripts, as those of one tensor, and not by where the two
+  views lie in the storage. A store behind another thread's load is
+  theirs to order on CuTe (`lane_loops/barriers.add_thread_barriers`),
+  not the walk's (`intra_loop_barriers_order_reads`). So without
+  `static_shapes` the copy `copy[tile] = x[(n - 1) - tile.index]` through
+  two slices of one buffer gets their barrier, and the copy
+  `copy[tile_r, tile_c] = x[tile_r, tile_c]` through two views a column
+  apart gets none, as under `static_shapes`: at a thread per element,
+  launches of it go wrong either way.
+  `cute-lane-loop-runs-accesses-lane-by-lane` has that kernel and its
+  launches. "Right without `static_shapes`" is said below of this
+  entry's kernels, called with real tensors.
+
+  ```python
+  @helion.kernel(
+      backend="cute",
+      static_shapes=True,
+      config=helion.Config(block_sizes=[1024], num_threads=[1024]),
+  )
+  def negate_then_read_reversed(x, alias):
+      n = x.size(0)
+      out = torch.empty_like(x)
+      for tile in hl.tile(n):
+          x[tile] = -x[tile]
+          out[tile] = alias[(n - 1) - tile.index]
+      return out
+
+  x = torch.randn(1024, device="cuda")
+  out = negate_then_read_reversed(x, x)
+  ```
+
+  The program returns the negated `x`, reversed. On a B200, 384 to 512 of
+  the 1024 elements of `out` were wrong in each of 20 launches (512 in
+  each at `num_threads=[256]`, a config that the kernel refuses without
+  `static_shapes`: no barrier orders the lanes of its lane loop). The
+  kernel is right with `static_shapes=False`.
+
+  In a looped reduction at a reduction vector width above 1, the missing
+  barrier lets a packet load pass a packet store of the same elements
+  (`_cute_looped_unroll_uniform_definitions` lets a packet load pass a
+  store's per-lane append, and a barrier stop it):
+
+  ```python
+  for tile_m in hl.tile(m):
+      dst[tile_m, :] = (-x[tile_m, :].to(torch.float32)).to(dst.dtype)
+      out[tile_m] = torch.sum(x[tile_m, :].to(torch.float32), dim=-1)
+  ```
+
+  called with one random 32 x 64 bf16 tensor as `x` and as `dst`, at
+  `block_sizes [4]`, `num_threads [4, 1]`, `reduction_loops [32]`,
+  `cute_vector_widths [16, 1]`: all 32 row sums are those of `x` from
+  before the store, the negation of the program's. At that config the
+  first kernel of `cute-packet-store-flushes-behind-a-later-access`,
+  called with one 32 x 70 view of a random 32 x 80 bf16 buffer as `x` and
+  as `dst`, leaves 1028 elements negative, every negative one of the 64
+  columns that flush as packets: the chunk that straddles column 70 loads
+  `x` per element ahead of the store, at the store's address under
+  another name. Both kernels are right at `cute_vector_widths [1, 1]`,
+  and without `static_shapes`.
+- Since: on `main` when the entry was added (reproduced at `2058e0628`,
+  with the same counts).
+- Why deferred: `orders_overlapping_inputs` keys every binding of a
+  kernel on the overlap partition of its arguments (`_overlap_aliases`)
+  and has the barrier walk merge their storages. Set for CuTe, it gives
+  the first kernel its barrier, and it changes the cache keys and the
+  bindings of every CuTe kernel that is given overlapping arguments, and
+  with the barriers the packets and the lane loops of their code. With
+  the property alone, five tests of the CuTe CPU lane that pin CuTe's own
+  alias specializations fail (in `test_cute_scan_specialization.py`,
+  `test_cute_persistent_store_packets.py`,
+  `test_cute_interchanged_store_dce.py` and
+  `test_cute_register_tile_reductions.py`); the GPU lanes were not run.
+  Reconciling the two alias mechanisms and judging the new bindings takes
+  the CuTe lanes and timings of their own. For FakeTensors of an outer
+  trace the property is not enough: they have no addresses, so the
+  partition merges one tensor passed twice alone, and two overlapping
+  views of one would need overlap facts that the binding does not hold.
 - Pinned by: none.

@@ -1655,6 +1655,15 @@ class ConfigSpec:
         # collective marker; the ``cute_collective_*`` fragments then stay out
         # of the search surface while normalization keeps their defaults.
         self.cute_collective_knobs_enabled: bool = True
+        # Set by the CuTe seed postprocessing when the compiler seeds held
+        # seeds of the gathered pipeline (``cute_collective_compute``
+        # ``"tma_gather"``), whether or not it kept them: the pipeline's knobs
+        # are searchable then. It withholds the seeds from a binding whose
+        # operand layouts the pipeline's proof refuses
+        # (``withhold_unproved_gathered_seeds``), and knobs that only the kept
+        # seeds opened would change the search space with the operands' sizes
+        # and alignment.
+        self.cute_gathered_mma_seeded: bool = False
         self.has_pallas_inner_loops: bool = False
         # Set by the Pallas graph lowering when an inner-loop dot can consume
         # an f32 producer directly instead of its explicit bf16/f16 cast.

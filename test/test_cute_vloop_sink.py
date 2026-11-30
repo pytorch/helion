@@ -86,6 +86,8 @@ from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_with_policy_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_dynamic
 from helion._testing.cute_vloop_sink_kernels import col_weighted_mean_static
+from helion._testing.split_reduction_kernels import batched_column_sum
+from helion._testing.split_reduction_kernels import broadcast_sum_matmul
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -1833,12 +1835,15 @@ def _bind_with_sink_seeds(
     kernel: helion.Kernel, args: tuple[torch.Tensor, ...]
 ) -> tuple[BoundKernel, list[dict[str, object]]]:
     """``kernel`` bound on CPU, with the strided heuristic's (vloop-sink)
-    seed configs, of which there must be some."""
+    seed configs, of which there must be some; the twins that
+    ``CuteStridedLaunchBoundHeuristic`` appends under a launch bound are not
+    among them."""
     bound = cpu_bind(kernel, args)
     seeds = [
         seed.config
         for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("cute_vloop_sink")
+        and not seed.config.get("cute_min_blocks_per_mp")
     ]
     assert seeds
     return bound, seeds
@@ -2104,8 +2109,10 @@ def test_strided_reduction_heuristic_leaves_short_reductions_to_the_register_til
 
 def _sunk_seeds(spec: ConfigSpec, *fields: str) -> list[tuple[Any, ...]]:
     """``fields`` of each compiler seed of ``spec`` that sinks its V-loop
-    (the strided-reduction seeds), ``reduction_threads`` naming the
-    ``num_threads`` entry of the rolled reduction."""
+    (the strided-reduction seeds, without the twins that
+    ``CuteStridedLaunchBoundHeuristic`` appends under a launch bound),
+    ``reduction_threads`` naming the ``num_threads`` entry of the rolled
+    reduction."""
     (reduction,) = spec.reduction_loops.valid_block_ids()
 
     def value(seed: helion.Config, field: str) -> object:
@@ -2117,6 +2124,7 @@ def _sunk_seeds(spec: ConfigSpec, *fields: str) -> list[tuple[Any, ...]]:
         tuple(value(seed, field) for field in fields)
         for seed in spec.compiler_seed_configs
         if seed.config.get("cute_vloop_sink")
+        and not seed.config.get("cute_min_blocks_per_mp")
     ]
 
 
@@ -3912,18 +3920,17 @@ def test_column_reduction_heuristic_seeds_the_coalesced_layout(
     # The seeded layout actually sinks.
     assert FRAGMENT_REDUCE in bound.to_code(normalized)
     # Dynamic extents are proven through the exact input metadata; static
-    # ones need no such specialization.
+    # ones need no such specialization.  Either registers the SM count,
+    # which can decide whether the heuristic fires
+    # (test_column_reduction_binds_apart_by_the_sm_count).
     assert CuteColumnReductionHeuristic.register_facts(
         bound.env, bound.host_function.device_ir
-    ) == {"input_tensor_metadata"}
+    ) == {"input_tensor_metadata", "device_num_sm"}
     static_bound = cpu_bind(col_reduce_sum_static, (x,))
     assert "cute_column_reduction" in static_bound.config_spec.autotuner_heuristics
-    assert (
-        CuteColumnReductionHeuristic.register_facts(
-            static_bound.env, static_bound.host_function.device_ir
-        )
-        == frozenset()
-    )
+    assert CuteColumnReductionHeuristic.register_facts(
+        static_bound.env, static_bound.host_function.device_ir
+    ) == {"device_num_sm"}
     # The seed only enables sinking where the pass can fire: a zero-origin
     # grid tile whose extent is a multiple of an aligned vector width (>= 2).
     for kernel, shape in (
@@ -4156,6 +4163,82 @@ def test_column_reduction_heuristic_matches_transformed_nd_and_narrow_grids(
     )
 
 
+def _col_reduce_sum_on_narrow_blocks(x: torch.Tensor) -> torch.Tensor:
+    """``_col_reduce_sum_fn`` with its column tile on blocks of at most 8."""
+    m, n = x.size()
+    out = torch.zeros(n, dtype=x.dtype, device=x.device)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(8)
+    for tile_n in hl.tile(n, block_size=block_n):
+        col_acc = hl.zeros([tile_n], dtype=torch.float32)
+        for tile_m in hl.tile(m, block_size=block_m):
+            col_acc += torch.sum(x[tile_m, tile_n].to(torch.float32), dim=0)
+        out[tile_n] = col_acc.to(out.dtype)
+    return out
+
+
+@pytest.mark.parametrize(
+    "order", [(114, 132), (132, 114)], ids=["fewer-sms-first", "more-sms-first"]
+)
+def test_column_reduction_binds_apart_by_the_sm_count(
+    cpu_only: None, order: tuple[int, int]
+) -> None:
+    """Blocks of at most 8 bf16 columns are below the four measured shapes,
+    so only a narrow-grid tile can fit, and the SM count decides whether it
+    is seeded: 1920 columns are 120 tiles of 16, which leave SMs idle on 132
+    SMs, where the 8-column tile joins, and not on 114.  The binding is
+    keyed on the count with or without the seed, so in either order the
+    second device binds for itself, and each device gets its binding
+    again."""
+    kernel = helion.kernel(
+        _col_reduce_sum_on_narrow_blocks,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+    )
+    args = (torch.empty(4096, 1920, dtype=torch.bfloat16),)
+    bounds = {}
+    for num_sm in order:
+        with cpu_render_target(
+            fake_device_sm_count=num_sm,
+            num_sm=num_sm,
+            reduction_smem_budget_bytes=232448,
+        ):
+            bounds[num_sm] = kernel.bind(args)
+            assert kernel.bind(args) is bounds[num_sm]
+    assert bounds[114] is not bounds[132]
+    name = CuteColumnReductionHeuristic.name
+    assert name not in bounds[114].config_spec.autotuner_heuristics
+    assert name in bounds[132].config_spec.autotuner_heuristics
+    narrow = [
+        seed.config["num_threads"]
+        for seed in bounds[132].config_spec.compiler_seed_configs
+        if seed.config["block_sizes"] == [4096, 8]
+    ]
+    assert narrow == [[128, 2]]
+    for bound in bounds.values():
+        assert "device_num_sm" in [
+            extractor.fact
+            for extractor in bound._compiler_seed_specialization_extractors
+        ]
+    # With the heuristics disabled nothing seeds, and no count is keyed.
+    plain = helion.kernel(
+        _col_reduce_sum_on_narrow_blocks,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        disable_autotuner_heuristics=True,
+    )
+    with cpu_render_target(
+        fake_device_sm_count=132, num_sm=132, reduction_smem_budget_bytes=232448
+    ):
+        unseeded = plain.bind(args)
+    assert "device_num_sm" not in [
+        extractor.fact
+        for extractor in unseeded._compiler_seed_specialization_extractors
+    ]
+
+
 def _split_column_sum_fn(x: torch.Tensor, rows_per_split: hl.constexpr) -> torch.Tensor:
     """Column sums of ``x``'s blocks of ``rows_per_split`` rows, the last one
     partial: the serial loop walks a split's rows with an explicit tile and
@@ -4281,9 +4364,9 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
     cpu_only: None,
 ) -> None:
     """Splits of 600 rows of 64 contiguous bf16 columns, walked by an explicit
-    row loop: warp-sized CTAs with a shuffle combine per chunk, and
-    whole-split chunks with one cross-warp combine, both sinking the column
-    vector."""
+    row loop: warp-sized CTAs that walk a split in chunks with a shuffle
+    combine (the first seed's once, after the chunks), and whole-split
+    chunks with one cross-warp combine, both sinking the column vector."""
     x = torch.empty(4700, 64, dtype=torch.bfloat16)
     bound = cpu_bind(split_column_sum_static, (x, 600))
     spec = bound.config_spec
@@ -4294,13 +4377,19 @@ def test_split_column_reduction_heuristic_seeds_the_coalesced_layout(
         ([1, 32, 1024], [1, 4, 128]),
         ([1, 32, 128], [1, 4, 8]),
     ]
+    # The first chunked seed defers its combine to the end of the row loop.
+    assert [seed.get("cute_defer_tile_reduce", False) for seed in seeds] == [
+        True,
+        False,
+        False,
+    ]
     for seed in seeds:
         assert seed["cute_vector_widths"] == [1, 8, 1]
         assert seed["cute_lane_layouts"] == ["blocked", "blocked", "strided"]
         assert seed["cute_vloop_sink"] is True
         assert seed["cute_lane_unroll"] == 8
-    # One seed of each family sinks: the per-chunk shuffle combine and the
-    # cross-warp fragment combine.
+    # One seed of each family sinks: the shuffle combine and the cross-warp
+    # fragment combine.
     chunked = bound.to_code(spec.normalized_config(spec.compiler_seed_configs[0]))
     assert "_vsink_vec" in chunked
     assert "_cute_grouped_reduce_warp(" in chunked
@@ -4462,37 +4551,6 @@ def test_split_column_reduction_folds_threads_into_a_one_packet_column_tile(
     ]
 
 
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _batched_column_sum(x: torch.Tensor) -> torch.Tensor:
-    """Column sums of each of ``x``'s ``[rows, C]`` planes."""
-    batches, rows, n = x.size()
-    out = torch.empty([batches, n], dtype=torch.float32, device=x.device)
-    for tile_b, tile_c in hl.tile([batches, n]):
-        acc = hl.zeros([tile_b, tile_c], dtype=torch.float32)
-        for tile_r in hl.tile(rows):
-            acc = acc + torch.sum(x[tile_b, tile_r, tile_c].to(torch.float32), dim=1)
-        out[tile_b, tile_c] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
-def _broadcast_sum_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
-    """``a @ b`` as a broadcast product summed over ``k``."""
-    m, k = a.size()
-    n = b.size(1)
-    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for tile_k in hl.tile(k):
-            acc = acc + torch.sum(
-                a[tile_m, tile_k][:, :, None].to(torch.float32)
-                * b[tile_k, tile_n][None, :, :].to(torch.float32),
-                dim=1,
-            )
-        out[tile_m, tile_n] = acc
-    return out
-
-
 def test_split_column_reduction_heuristic_takes_batched_and_broadcast_sums(
     cpu_only: None,
 ) -> None:
@@ -4503,8 +4561,8 @@ def test_split_column_reduction_heuristic_takes_batched_and_broadcast_sums(
     a = torch.empty(64, 256, dtype=torch.bfloat16)
     b = torch.empty(256, 64, dtype=torch.bfloat16)
     for kernel, args in (
-        (_batched_column_sum, (torch.empty(8, 600, 64, dtype=torch.bfloat16),)),
-        (_broadcast_sum_matmul, (a, b)),
+        (batched_column_sum, (torch.empty(8, 600, 64, dtype=torch.bfloat16),)),
+        (broadcast_sum_matmul, (a, b)),
     ):
         bound = cpu_bind(kernel, args)
         spec = bound.config_spec
@@ -4771,6 +4829,90 @@ def test_operator_comparison_fragment_sinks_across_reduction(
     assert "cute.make_rmem_tensor(8, cutlass.Boolean)" in code
     assert "_cute_load_v16b_if(" in code
     assert ".load()" not in code
+
+
+def test_two_split_and_half_width_seeds_keep_the_default_grid_order(
+    cpu_only: None,
+) -> None:
+    """Where the three shape seeds put the column tile first in the grid
+    order (grids of more CTAs than the SMs hold at once), the two-split seed
+    and the half-width seed behind them keep the default order, the form each
+    was measured in, the half-width one on a grid that outnumbers the SMs'
+    CTAs as the first shape's does."""
+
+    def sunk(bound: BoundKernel) -> list[dict[str, object]]:
+        return [
+            seed.config
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.config.get("cute_vloop_sink")
+        ]
+
+    # 512 splits of 80 fp32 columns on 148 SMs, which hold 4736 one-warp
+    # CTAs or 2368 of four warps: 5120 warps of 8 columns, 2560 CTAs of
+    # four warps and of one warp on 16 columns, 1280 of the two-split seed.
+    x = torch.empty(64, 8, 96, 80, dtype=torch.float32)
+    seeds = sunk(cpu_bind(_split_column_store_sum, (x, torch.empty_like(x))))
+    assert [
+        (seed["block_sizes"], seed["num_threads"], seed.get("loop_orders"))
+        for seed in seeds
+    ] == [
+        ([1, 1, 8, 128], [1, 1, 2, 16], [[2, 1, 0]]),
+        ([1, 1, 16, 128], [1, 1, 4, 32], [[2, 1, 0]]),
+        ([1, 1, 16, 128], [1, 1, 4, 8], None),
+        ([1, 2, 16, 64], [1, 1, 4, 16], None),
+    ]
+    assert not seeds[3].get("cute_defer_tile_reduce")
+    # 64 splits of 600 bf16 columns on 64 SMs, which hold 2048 one-warp
+    # CTAs or 1024 of four warps: 2432 warps of 16 columns for the first
+    # shape and for the half-width seed, 1216 CTAs of 32 columns.
+    x = torch.empty(64, 128, 600, dtype=torch.bfloat16)
+    seeds = sunk(
+        cpu_bind(
+            _split_gelu_backward_erf,
+            (x, torch.empty_like(x), torch.empty_like(x)),
+            num_sm=64,
+        )
+    )
+    assert [
+        (seed["block_sizes"], seed["num_threads"], seed.get("loop_orders"))
+        for seed in seeds
+    ] == [
+        ([1, 16, 128], [1, 2, 16], [[1, 0]]),
+        ([1, 32, 128], [1, 4, 32], [[1, 0]]),
+        ([1, 32, 128], [1, 4, 8], None),
+        ([1, 16, 64], [1, 4, 8], None),
+    ]
+
+
+def test_the_half_width_seed_carries_witnesses_in_the_form_that_does_not_defer(
+    cpu_only: None,
+) -> None:
+    """The half-width seed sets ``cute_defer_tile_reduce`` itself, and a
+    coverage carrier holds the knob at its default: the candidate carrier is
+    the seed without the knob (``_carrier_seeds``), so the knob's witness is
+    the seed again, as for the first chunked seed where that one defers."""
+    x = torch.empty(64, 128, 600, dtype=torch.bfloat16)
+    bound = cpu_bind(
+        _split_gelu_backward_erf, (x, torch.empty_like(x), torch.empty_like(x))
+    )
+    spec = bound.config_spec
+    generation = spec.create_config_generation()
+    (half,) = [
+        seed.config
+        for _flat, seed in generation.seed_flat_config_pairs()
+        if seed.config["cute_vector_widths"] == [1, 4, 1]
+    ]
+    assert half["cute_defer_tile_reduce"] is True
+    # The three shapes walk a 128-row split in one chunk: no combine to
+    # defer, so the half-width seed is the knob's one carrier.
+    (group,) = [
+        group
+        for group in spec.compiler_coverage_groups
+        if group.key == "cute_defer_tile_reduce"
+    ]
+    (witness,) = group.witnesses
+    assert witness.carrier.config == {**half, "cute_defer_tile_reduce": False}
+    assert witness.value is True
 
 
 # GPU numerics for grid vector-loop sinking (``cute_vloop_sink``).

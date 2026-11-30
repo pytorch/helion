@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 
 import pytest
 import torch
@@ -8,10 +9,10 @@ import torch
 import helion
 from helion._compat import supports_torch_compile_template_lowering
 from helion._compiler.ast_extension import unparse
-from helion._compiler.cute.autotune.heuristics.cute import CuteCollectiveMatmulHeuristic
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
+import helion.language as hl
 from helion.runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 
@@ -20,12 +21,46 @@ moe_matmul_ogs = import_example("moe_matmul_ogs").moe_matmul_ogs
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
+def _routed_matmul_fp32_out(
+    a: torch.Tensor,
+    w: torch.Tensor,
+    counts: torch.Tensor,
+    offsets: torch.Tensor,
+    order: torch.Tensor,
+    max_rows: int,
+) -> torch.Tensor:
+    """``moe_matmul_ogs`` storing into a float32 output."""
+    rows, k = a.shape
+    groups, _, n = w.shape
+    out = torch.zeros(rows, n, dtype=torch.float32, device=a.device)
+    for group in hl.grid(groups):
+        start = offsets[group]
+        count = counts[group]
+        if count != 0:
+            for tile_m, tile_n in hl.tile([max_rows, n]):
+                valid = tile_m.index < count
+                source = order[(start + torch.where(valid, tile_m.index, 0)).squeeze(0)]
+                acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+                for tile_k in hl.tile(k):
+                    acc = torch.addmm(acc, a[source, tile_k], w[group, tile_k, tile_n])
+                block_m, block_n = acc.size()
+                hl.store(
+                    out,
+                    [source, tile_n],
+                    acc,
+                    extra_mask=valid.view(block_m, 1).expand(block_m, block_n),
+                )
+    return out
+
+
 def _bound(
     shape: tuple[int, int, int, int],
     dtype: torch.dtype,
     static: bool,
     *,
     lhs_offset: int = 0,
+    fn=moe_matmul_ogs.fn,
+    heuristics: bool = True,
 ):
     rows, k, n, groups = shape
     lhs_storage = torch.empty(rows * k + lhs_offset, dtype=dtype)
@@ -38,12 +73,21 @@ def _bound(
         rows // groups + 32,
     )
     kernel = helion.kernel(
-        moe_matmul_ogs.fn,
+        fn,
         backend="cute",
         static_shapes=static,
         autotune_effort="none",
+        disable_autotuner_heuristics=not heuristics,
     )
     return cpu_bind(kernel, inputs)
+
+
+@functools.cache
+def _admitted_search_space() -> tuple[tuple[str | int, ...], ...]:
+    """The search space of a binding whose operands the gathered proof
+    admits."""
+    spec = _bound((256, 128, 128, 4), torch.bfloat16, False).config_spec
+    return spec.structural_fingerprint()
 
 
 @pytest.mark.parametrize(
@@ -152,14 +196,11 @@ def test_an_outer_trace_binding_refuses_the_gathered_config() -> None:
 
 def test_gathered_seeds_keep_wide_columns_and_pipeline_depth() -> None:
     bound = _bound((1024, 512, 512, 8), torch.float16, False)
-    assert bound.host_function is not None
-    with bound.env:
-        seeds = CuteCollectiveMatmulHeuristic.get_seed_configs(
-            bound.env, bound.host_function.device_ir
-        )
+    # The seeds the autotuner receives: a binding whose operands the proof
+    # admits keeps the gathered ones.
     gathered = [
         seed
-        for seed in seeds
+        for seed in bound.config_spec.compiler_seed_configs
         if seed.config.get("cute_collective_compute") == "tma_gather"
     ]
     assert {
@@ -174,6 +215,82 @@ def test_gathered_seeds_keep_wide_columns_and_pipeline_depth() -> None:
         assert (
             normalized["cute_gathered_mma_stages"] == seed["cute_gathered_mma_stages"]
         )
+    # Where the pipeline is seeded, the search can choose it.
+    fields = bound.config_spec._flat_fields()
+    assert "tma_gather" in fields["cute_collective_compute"].search_choices
+
+
+@pytest.mark.parametrize(
+    ("shape", "dtype", "lhs_offset", "fn"),
+    [
+        # float32 operands: the pipeline's MMA takes 16-bit ones
+        ((256, 128, 128, 4), torch.float32, 0, moe_matmul_ogs.fn),
+        # K = 100: A's rows are not a multiple of 8 elements apart
+        ((256, 100, 128, 4), torch.bfloat16, 0, moe_matmul_ogs.fn),
+        # A one element into its storage: no 16-byte base
+        ((256, 128, 128, 4), torch.bfloat16, 1, moe_matmul_ogs.fn),
+        # 16-bit operands stored into a float32 output
+        ((256, 128, 128, 4), torch.bfloat16, 0, _routed_matmul_fp32_out),
+    ],
+    ids=["fp32", "k100", "offset", "fp32_out"],
+)
+def test_gathered_seeds_need_operands_the_proof_admits(
+    shape, dtype, lhs_offset, fn
+) -> None:
+    """The operand facts of the gathered proof hold for every config of a
+    binding or for none, so a binding that fails them gets no gathered seed
+    and no lead seed (those are gathered seeds): each would be a refused
+    trial.  Its search space stays the one of a binding that passes, with the
+    pipeline's knobs open: ``autotune_multi`` requires one search space of
+    the bindings it tunes together.  The pinned config is refused as
+    before."""
+    bound = _bound(shape, dtype, False, lhs_offset=lhs_offset, fn=fn)
+    spec = bound.config_spec
+    assert "cute_collective_matmul" in spec.autotuner_heuristics
+    assert not [
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.config.get("cute_collective_compute") == "tma_gather"
+    ]
+    assert spec.autotuner_lead_seeds == []
+    compute = spec._flat_fields()["cute_collective_compute"]
+    assert "tma_gather" in compute.choices
+    assert "tma_gather" in compute.search_choices
+    space = {row[0]: row for row in spec.structural_fingerprint()}
+    admitted = {row[0]: row for row in _admitted_search_space()}
+    for key in (
+        "cute_collective_compute",
+        "cute_gathered_mma_n",
+        "cute_gathered_mma_stages",
+    ):
+        assert space[key] == admitted[key]
+    if fn is moe_matmul_ogs.fn and dtype == torch.bfloat16:
+        # The admitted binding's kernel and dtype at another K or base: what
+        # ``autotune_multi`` compares.
+        assert spec.structural_fingerprint() == _admitted_search_space()
+    with pytest.raises(helion.exc.BackendUnsupported, match="gathered MMA"):
+        bound.to_code(
+            helion.Config(
+                block_sizes=[128, 32, 64],
+                num_threads=[4, 32, 1],
+                cute_vector_widths=[1, 1, 1, 1],
+                cute_collective_mma=True,
+                cute_collective_compute="tma_gather",
+            )
+        )
+
+
+def test_gathered_knobs_stay_closed_without_compiler_seeds() -> None:
+    """The pipeline's knobs open where the compiler seeded it.  With the
+    heuristics disabled nothing is seeded, the kernel binds and the search
+    does not reach the pipeline."""
+    bound = _bound((256, 128, 128, 4), torch.bfloat16, False, heuristics=False)
+    spec = bound.config_spec
+    assert not spec.compiler_seed_configs
+    fields = spec._flat_fields()
+    assert fields["cute_collective_compute"].search_choices == ("warp", "tcgen05")
+    assert fields["cute_gathered_mma_n"].search_choices == (256,)
+    assert fields["cute_gathered_mma_stages"].search_choices == (3,)
 
 
 def test_gathered_wrapper_uses_runtime_m_extent_and_exact_tensor_shapes() -> None:

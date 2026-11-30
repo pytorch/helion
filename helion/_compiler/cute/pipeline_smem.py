@@ -121,7 +121,11 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     carry (``stages_through_epi_tma_ring``: a boolean mask stays on the direct
     read, which the register mechanisms still prefetch and hoist).
     ``epilogue_transcendental_ops`` counts the distinct transcendental unary
-    ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``).
+    ops the chain applies (``Tcgen05UnaryEpilogueChain.transcendental_op_count``);
+    ``epilogue_erf`` records an error function of the carrier among them
+    (``Tcgen05UnaryEpilogueChain.applies_erf``), for the chain of a stored
+    tile: facts without an output ring (``no_output_ring``, the row-scatter
+    sinks, whose chains' ops the count sums) record none.
     ``exchange_bytes`` are the row-reduction sinks' hand-off between the
     warps that share a row (``TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES`` per
     sink), which only the bm=128 CTA pair allocates (``"warp_pair"``
@@ -142,6 +146,7 @@ class Tcgen05PipelineSmemFacts(NamedTuple):
     hoisted_rowvec_remaining_rows: tuple[Tcgen05RowvecAuxRow, ...] = ()
     output_count: int = 1
     no_output_ring: bool = False
+    epilogue_erf: bool = False
 
     @property
     def epilogue_transcendental(self) -> bool:
@@ -479,6 +484,7 @@ def analyze_pipeline_smem_facts(
         exchange_bytes=row_reduction_exchange_bytes(graphs, node),
         hoisted_rowvec_expr_count=len(hoisted_exprs),
         hoisted_rowvec_remaining_rows=tuple(hoisted_remaining_rows),
+        epilogue_erf=chain.applies_erf,
     )
 
 

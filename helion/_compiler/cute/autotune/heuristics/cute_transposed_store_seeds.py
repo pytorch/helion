@@ -760,8 +760,11 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
         take 16-byte ones only, and a kernel of dynamic shapes takes none.
         A store with an ``extra_mask`` stays scalar, and a load with one
         keeps its packet only where the mask is uniform over it
-        (``memory_ops._cute_lane_uniform_mask``), which a seed does not
-        prove: neither gets packets of its own.  The same for a subscript
+        (``memory_ops._cute_lane_uniform_mask``), which the seeds of this
+        family do not prove: neither gets packets of its own.  (The seed
+        for rows masked along their contiguous axis proves it of its masks,
+        ``cute_masked_row_packets._masks_whole_packets``, and asks here for
+        the packet of the load without one.)  The same for a subscript
         that adds a scalar to a tile's index (``tile_c.index + 3``): N-D stores
         with one on any dim keep their lanes scalar (1-D flat-row shifted
         stores carry ``shifted=False`` and check ``flat_row_shift_gcd``

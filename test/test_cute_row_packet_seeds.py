@@ -1,8 +1,9 @@
 """Row seeds outside ``CuteReductionTileHeuristic``
 (``heuristics/cute_row_packets.py``): rows that are no whole number of warps
 of 16-byte packets, which pack several rows into a warp; the warp rows of
-grids too large for one row per CTA; and the slices a kernel sweeps beside
-its row reduction, which take one packet per row thread."""
+grids too large for one row per CTA; the packet rows of such grids that
+those leave out; and the slices a kernel sweeps beside its row reduction,
+which take one packet per row thread."""
 
 from __future__ import annotations
 
@@ -17,6 +18,9 @@ import torch
 import helion
 from helion._compiler.cute.autotune.heuristics import cute_row_packets
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionTileHeuristic
+from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
+    CuteFlooredPacketRowHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     CuteFlooredWarpRowHeuristic,
 )
@@ -48,6 +52,7 @@ from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
 from helion._compiler.cute.autotune.heuristics.cute_row_packets import (
     slice_packet_entries,
 )
+from helion._testing import cpu_render_target
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_dropout_rows import dropout_residual_norm
@@ -77,6 +82,7 @@ ROW_HEURISTICS = (
     CuteSubwarpRowHeuristic,
     CuteMaskedTailRowHeuristic,
     CuteSliceSweepPacketHeuristic,
+    CuteFlooredPacketRowHeuristic,
 )
 
 
@@ -720,6 +726,91 @@ def dropout_residual_layernorm(
     return out
 
 
+def masked_softmax_over_heads(scores: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """A softmax over the keys of each ``(batch, head, query)`` row, plus a
+    mask the heads share: three tile axes over the rows."""
+    batch, heads, queries, _ = scores.shape
+    out = torch.empty_like(scores)
+    for tile_b, tile_h, tile_q in hl.tile([batch, heads, queries]):
+        x = (
+            scores[tile_b, tile_h, tile_q, :].to(torch.float32)
+            + mask[tile_b, tile_q, :].to(torch.float32)[:, None, :, :]
+        )
+        out[tile_b, tile_h, tile_q, :] = torch.softmax(x, dim=-1).to(out.dtype)
+    return out
+
+
+def kept_scores_softmax(scores: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """A softmax over the scores a bool mask keeps: the row is loaded from
+    a bool tensor beside the scores."""
+    out = torch.empty_like(scores)
+    for tile in hl.tile(scores.size(0)):
+        x = torch.where(keep[tile, :], scores[tile, :], -3.0e38)
+        out[tile, :] = torch.softmax(x.to(torch.float32), dim=-1).to(out.dtype)
+    return out
+
+
+def scores_plus_counts(scores: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+    """A softmax over each row of scores plus a row of integer counts: the
+    row is loaded from an integer tensor beside the scores."""
+    out = torch.empty_like(scores)
+    for tile in hl.tile(scores.size(0)):
+        x = scores[tile, :] + counts[tile, :].to(torch.float32)
+        out[tile, :] = torch.softmax(x, dim=-1)
+    return out
+
+
+def weighted_count_sums(counts: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+    """The sum of each row of counts times a row of weights that every row
+    shares."""
+    out = torch.empty([counts.size(0)], dtype=torch.float32, device=counts.device)
+    for tile in hl.tile(counts.size(0)):
+        row = counts[tile, :].to(torch.float32) * weights[:].to(torch.float32)[None, :]
+        out[tile] = row.sum(-1)
+    return out
+
+
+def row_sums_for_each_batch(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """The sums of the rows of ``x``, stored for each batch of ``out`` with
+    the batch axis fixed at one batch a CTA: the batches share the rows."""
+    for tile_b, tile_m in hl.tile([out.size(0), out.size(1)], block_size=[1, None]):
+        out[tile_b, tile_m] = x[tile_m, :].to(torch.float32).sum(-1)[None, :]
+    return out
+
+
+def window_row_sums(
+    scores: torch.Tensor, offsets: torch.Tensor, shift: torch.Tensor
+) -> torch.Tensor:
+    """The sum of each ``(batch, head, query)`` row of a window's scores,
+    plus an int64 offset row and a shift row that the batches and heads
+    share."""
+    batch, heads, queries, _ = scores.shape
+    out = torch.empty(
+        [batch, heads, queries], dtype=torch.float32, device=scores.device
+    )
+    for tile_b, tile_h, tile_q in hl.tile([batch, heads, queries]):
+        x = (
+            scores[tile_b, tile_h, tile_q, :].to(torch.float32)
+            + offsets[tile_q, :].to(torch.float32)[None, None, :, :]
+            + shift[tile_q, :].to(torch.float32)[None, None, :, :]
+        )
+        out[tile_b, tile_h, tile_q] = torch.sum(x, dim=-1)
+    return out
+
+
+def pairwise_distances(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """The L1 distance of every row of ``a`` to every row of ``b``: the
+    rows of either are shared along the other's tile axis."""
+    out = torch.empty([a.size(0), b.size(0)], dtype=torch.float32, device=a.device)
+    for tile_i, tile_j in hl.tile([a.size(0), b.size(0)]):
+        difference = (
+            a[tile_i, :].to(torch.float32)[:, None, :]
+            - b[tile_j, :].to(torch.float32)[None, :, :]
+        )
+        out[tile_i, tile_j] = torch.sum(torch.abs(difference), dim=-1)
+    return out
+
+
 @functools.cache
 def _bound(
     fn: Callable[..., object],
@@ -727,14 +818,19 @@ def _bound(
     dtype: torch.dtype = torch.bfloat16,
     fp32: tuple[int, ...] = (),
     fp64: tuple[int, ...] = (),
+    boolean: tuple[int, ...] = (),
+    int32: tuple[int, ...] = (),
     every_other: tuple[int, ...] = (),
+    padded: tuple[int, ...] = (),
+    pad: int = 8,
     static_shapes: bool = True,
 ) -> BoundKernel:
     """``fn`` bound on CPU, once a module, to ``dtype`` tensors of
     ``shapes`` (an int is passed as it is); the arguments at the positions
-    ``fp32`` are float32, those at ``fp64`` float64, and those at
-    ``every_other`` are views of every other element of rows twice as
-    long."""
+    ``fp32`` are float32, those at ``fp64`` float64, those at ``boolean``
+    bool, those at ``int32`` int32, those at ``every_other`` are views of
+    every other element of rows twice as long, and those at ``padded`` views
+    of the first elements of rows ``pad`` elements longer."""
 
     def argument(index: int, shape: tuple[int, ...] | int) -> torch.Tensor | int:
         if isinstance(shape, int):
@@ -744,8 +840,15 @@ def _bound(
             kind = torch.float32
         elif index in fp64:
             kind = torch.float64
+        elif index in boolean:
+            kind = torch.bool
+        elif index in int32:
+            kind = torch.int32
         if index in every_other:
             return torch.empty(*shape[:-1], 2 * shape[-1], dtype=kind)[..., ::2]
+        if index in padded:
+            row = torch.empty(*shape[:-1], shape[-1] + pad, dtype=kind)
+            return row[..., : shape[-1]]
         return torch.empty(*shape, dtype=kind)
 
     kernel = helion.kernel(
@@ -768,6 +871,29 @@ def _layernorm(rows: int, hidden: int, **options: object) -> BoundKernel:
         (hidden,),
         **options,
     )
+
+
+@functools.cache
+def _window_sums(
+    batch: int, heads: int, pitch: int = 56, offsets: torch.dtype = torch.int64
+) -> BoundKernel:
+    """``window_row_sums`` on the 49 x 49 windows of ``batch * heads`` bf16
+    planes padded to ``pitch`` x ``pitch`` (a row's 49 keys lie ``pitch``
+    apart in memory), with 49 x 49 offsets of the dtype ``offsets`` and bf16
+    shifts, whose rows lie 49 apart."""
+    planes = torch.empty(batch * heads, pitch, pitch, dtype=torch.bfloat16)
+    kernel = helion.kernel(
+        window_row_sums, backend="cute", static_shapes=True, autotune_effort="full"
+    )
+    with cpu_target():
+        return cpu_bind(
+            kernel,
+            (
+                planes[:, :49, :49].view(batch, heads, 49, 49),
+                torch.empty(49, 49, dtype=offsets),
+                torch.empty(49, 49, dtype=torch.bfloat16),
+            ),
+        )
 
 
 def _rotate(tokens: int, heads: int, dim: int) -> BoundKernel:
@@ -797,6 +923,7 @@ def _seeds(
     heuristic: type[
         CuteSubwarpRowHeuristic
         | CuteFlooredWarpRowHeuristic
+        | CuteFlooredPacketRowHeuristic
         | CuteMaskedTailRowHeuristic
         | CuteSliceSweepPacketHeuristic
         | CuteLaneSplitRowHeuristic
@@ -978,12 +1105,12 @@ def test_cta_holds_a_warp_of_threads_and_no_more_than_it_launches() -> None:
     assert "block=(8, 128, 1)" in _render(many, seeds[0])
 
 
-def test_one_row_plan_serves_the_four_families(
+def test_one_row_plan_serves_the_five_families(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The warp rows above the floor and their twins with packets on the
-    # quarter rows: two of the four families, in the order they are
-    # appended.
+    # The warp rows above the floor, their twins with packets on the quarter
+    # rows and the packet row: three of the five families, in the order they
+    # are appended.
     shapes = [(25216, 256)]
     bound = _bound(rmsnorm_first_quarter, *shapes)
     env, device_ir = bound.env, bound.host_function.device_ir
@@ -992,12 +1119,19 @@ def test_one_row_plan_serves_the_four_families(
         (heuristic.name, heuristic.get_seed_configs(env, device_ir))
         for heuristic in ROW_HEURISTICS
     ]
-    assert [len(seeds) for _, seeds in families] == [2, 0, 0, 2]
-    assert bound.config_spec.autotuner_heuristics[-2:] == [
+    assert [len(seeds) for _, seeds in families] == [2, 0, 0, 2, 1]
+    assert bound.config_spec.autotuner_heuristics[-3:] == [
         CuteFlooredWarpRowHeuristic.name,
         CuteSliceSweepPacketHeuristic.name,
+        CuteFlooredPacketRowHeuristic.name,
     ]
-    # A bind makes the plan once.
+    # The packet row's 16 threads take the quarter row four elements each.
+    (packet_row,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert packet_row.config["num_threads"] == [4, 16, 16]
+    assert packet_row.config["cute_vector_widths"] == [16, 4, 1]
+    # A bind makes the plan twice: for the SM-count fact of the packet rows
+    # (``register_facts``, on a floored grid alone) and for the five
+    # families' seeds, which share one.
     plans = []
     row_plan = cute_row_packets._row_plan
     monkeypatch.setattr(
@@ -1006,7 +1140,7 @@ def test_one_row_plan_serves_the_four_families(
         lambda env, device_ir: plans.append(row_plan(env, device_ir)) or plans[-1],
     )
     rebound = _bound.__wrapped__(rmsnorm_first_quarter, *shapes)
-    assert len(plans) == 1
+    assert len(plans) == 2
     assert rebound.config_spec.compiler_seed_configs == (
         bound.config_spec.compiler_seed_configs
     )
@@ -1045,8 +1179,13 @@ def test_warp_rows_above_the_occupancy_floor_are_seeded() -> None:
     )
     assert _values(seeds, "block_sizes") == [[2], [4]]
     assert _values(seeds, "num_threads") == [[2, 32], [4, 32]]
-    assert spec.compiler_seed_configs == seeds
-    assert spec.autotuner_heuristics == [CuteFlooredWarpRowHeuristic.name]
+    # The packet row follows them
+    # (``test_packet_rows_follow_the_16_byte_warp_rows``).
+    assert spec.compiler_seed_configs[:2] == seeds
+    assert spec.autotuner_heuristics == [
+        CuteFlooredWarpRowHeuristic.name,
+        CuteFlooredPacketRowHeuristic.name,
+    ]
 
 
 def test_floored_warp_rows_read_the_row_floor(
@@ -1066,6 +1205,547 @@ def test_floored_warp_rows_read_the_row_floor(
     )
     assert CuteReductionTileHeuristic.warp_rows_seed_configs(bound.env, device_ir)
     assert _seeds(CuteFlooredWarpRowHeuristic, bound) == []
+
+
+def _row_entry(bound: BoundKernel, seed: Config, key: str) -> object:
+    """The entry of the reduced row in the per-block list ``key`` of ``seed``."""
+    spec = bound.config_spec
+    (loop,) = spec.reduction_loops
+    return getattr(spec, key).config_get(seed.config[key], loop.block_id)
+
+
+def _floors(bound: BoundKernel) -> list[int]:
+    spec = bound.config_spec
+    return [item._fragment(spec).low for item in spec.block_sizes]
+
+
+def test_packet_row_threads_follow_the_packet_count() -> None:
+    row_trip = CuteFlooredPacketRowHeuristic.row_trip
+    # A power of two of packets: one per thread, the row one trip.
+    assert row_trip(256, 16) == (16, 256)
+    assert row_trip(128, 8) == (16, 128)
+    assert row_trip(1024, 16) == (64, 1024)
+    # No packet tiles 49 elements: four threads in trips of a packet each.
+    assert row_trip(49, 4) == (4, 16)
+    assert row_trip(100, 8) == (4, 32)
+    # Whole packets that are no power of two of them, fewer than four, or
+    # more than two warps of them.
+    assert row_trip(768, 16) is None
+    assert row_trip(32, 16) is None
+    assert row_trip(2048, 16) is None
+    # No packet tiles the row, of one trip or of more than sixteen.
+    assert row_trip(12, 8) is None
+    assert row_trip(1001, 8) is None
+
+
+def test_packet_rows_take_a_floor_above_the_warp_rows() -> None:
+    # 65536 rows start the search at 8 rows per CTA, above the four of the
+    # warp rows, and the row is whole warps of packets: no other family
+    # seeds the kernel.
+    bound = _layernorm(65536, 256)
+    spec = bound.config_spec
+    assert _floors(bound) == [8]
+    assert not _has_warp_rows(bound)
+    # One 32-byte packet on each of 16 threads, the row one trip, and the
+    # floor's 8 rows: four warps.
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert seed.config == {
+        "block_sizes": [8],
+        "num_threads": [8, 16],
+        "reduction_loops": [256],
+        "cute_vector_widths": [16, 1],
+        "cute_lane_layouts": ["strided", "blocked"],
+        "cute_reduction_reloads": ["register_prefetch"],
+    }
+    assert spec.compiler_seed_configs == [seed]
+    assert spec.autotuner_heuristics == [CuteFlooredPacketRowHeuristic.name]
+    # The search times it right after the promoted default.
+    assert spec.autotuner_lead_seeds == [seed]
+    code = _render(bound, seed)
+    assert "block=(16, 8, 1)" in code
+    assert "VectorType.get([16]" in code
+    assert _scalar_accesses(code) == 0
+
+
+def test_packet_rows_hold_every_tile_axis_at_its_floor() -> None:
+    # The batch axis starts at two blocks, which the other families do not
+    # hold: they keep the outer axes at one.
+    bound = _bound(masked_softmax_over_heads, (64, 16, 256, 128), (64, 256, 128))
+    spec = bound.config_spec
+    assert _floors(bound) == [2, 1, 4]
+    # 8 threads of a 32-byte packet on the 128 keys; the floors' 8 rows have
+    # a thread each: two warps.  The tile axes run innermost first.
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert seed.config["block_sizes"] == [2, 1, 4]
+    assert seed.config["num_threads"] == [2, 0, 4, 8]
+    assert seed.config["reduction_loops"] == [128]
+    assert _row_entry(bound, seed, "cute_vector_widths") == 16
+    assert seed.config["loop_orders"] == [[2, 1, 0]]
+    assert spec.compiler_seed_configs == [seed]
+    assert spec.autotuner_lead_seeds == [seed]
+    code = _render(bound, seed)
+    assert "block=(8, 4, 2)" in code
+    assert _scalar_accesses(code) == 0
+    # Three tile axes that start at two blocks would take a fourth thread
+    # axis beside the row's, and a launch has three: the lowering would walk
+    # the two batches of a CTA on one thread, 32 threads for the 64 spelled.
+    crowded = _bound(masked_softmax_over_heads, (64, 64, 64, 128), (64, 64, 128))
+    assert _floors(crowded) == [2, 2, 2]
+    assert _seeds(CuteFlooredPacketRowHeuristic, crowded) == []
+    assert crowded.config_spec.compiler_seed_configs == []
+
+
+def test_packet_rows_follow_the_16_byte_warp_rows() -> None:
+    bound = _layernorm(25216, 256)
+    spec = bound.config_spec
+    warp_rows = _seeds(CuteFlooredWarpRowHeuristic, bound)
+    assert _values(warp_rows, "num_threads") == [[2, 32], [4, 32]]
+    # The floor's two rows of 16 threads are one warp: two more rows fill
+    # the second.
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert seed.config["block_sizes"] == [4]
+    assert seed.config["num_threads"] == [4, 16]
+    assert _row_entry(bound, seed, "cute_vector_widths") == 16
+    assert spec.compiler_seed_configs == [*warp_rows, seed]
+    assert spec.autotuner_lead_seeds == [seed]
+
+
+def test_packet_row_that_is_a_warp_row_is_not_seeded_twice() -> None:
+    # The rows of ``x`` and the residual lie 264 apart: they start on 8
+    # elements, a 16-byte packet, and a warp of those on each of the floor's
+    # two rows is the first of the warp rows.
+    bound = _layernorm(25216, 256, padded=(0, 1))
+    spec = bound.config_spec
+    assert _floors(bound) == [2]
+    warp_rows = _seeds(CuteFlooredWarpRowHeuristic, bound)
+    assert _values(warp_rows, "num_threads") == [[2, 32], [4, 32]]
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+    assert spec.compiler_seed_configs == warp_rows
+    assert spec.autotuner_heuristics == [CuteFlooredWarpRowHeuristic.name]
+    assert spec.autotuner_lead_seeds == []
+    # Beside a swept quarter row the packet row would spell the row's 32
+    # threads for the slice, which the first warp row's twin with packets on
+    # the slice leaves on them: one layout in two configs.
+    quarter = _bound(rmsnorm_first_quarter, (25216, 256), padded=(0,))
+    spec = quarter.config_spec
+    warp_rows = _seeds(CuteFlooredWarpRowHeuristic, quarter)
+    twins = _seeds(CuteSliceSweepPacketHeuristic, quarter)
+    assert _values(twins, "num_threads") == [[2, 32, 0], [4, 32, 0]]
+    assert _values(twins, "cute_vector_widths") == [[8, 2, 1], [8, 2, 1]]
+    assert _seeds(CuteFlooredPacketRowHeuristic, quarter) == []
+    assert spec.compiler_seed_configs == [*warp_rows, *twins]
+    assert spec.autotuner_lead_seeds == []
+    # Over three tile axes the packet row would be the first warp row with
+    # the tile axes reversed.
+    heads = _bound(
+        masked_softmax_over_heads, (32, 16, 64, 256), (32, 64, 256), padded=(0,)
+    )
+    spec = heads.config_spec
+    assert _floors(heads) == [1, 1, 2]
+    warp_rows = _seeds(CuteFlooredWarpRowHeuristic, heads)
+    assert _values(warp_rows, "num_threads") == [[0, 0, 2, 32], [0, 0, 4, 32]]
+    assert _seeds(CuteFlooredPacketRowHeuristic, heads) == []
+    assert spec.compiler_seed_configs == warp_rows
+    assert spec.autotuner_lead_seeds == []
+
+
+def test_packet_rows_need_32_byte_packets(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Before sm_100 a packet is 16 bytes, which no measurement covers: 32
+    # threads on the 256-wide rows, two elements of the window's offsets.
+    for bound in (_layernorm(25216, 256), _window_sums(128, 8)):
+        assert _seeds(CuteFlooredPacketRowHeuristic, bound)
+        monkeypatch.setattr(bound.config_spec, "target_device_capability", (9, 0))
+        assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+
+
+def test_packet_is_32_bytes_of_the_widest_element_on_the_row() -> None:
+    # fp32 scores beside a bool mask: eight scores, not the 32 elements of
+    # the mask the reduction reads.
+    kept = _bound(
+        kept_scores_softmax, (25216, 128), (25216, 128), fp32=(0,), boolean=(1,)
+    )
+    fact = kept.config_spec.reduction_kernel_fact
+    assert fact is not None
+    assert fact.reductions[0].input_load_itemsize == 1
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, kept)
+    assert _row_entry(kept, seed, "cute_vector_widths") == 8
+    assert seed.config["num_threads"] == [4, 16]
+    assert "VectorType.get([8]" in _render(kept, seed)
+
+
+def test_rows_no_packet_tiles_take_trips_of_four_threads() -> None:
+    # 49 bf16 keys a row, stored 56 apart, beside an int64 offset row: four
+    # elements to a packet (32 bytes of the offsets, and the keys' rows do
+    # not start on 16 elements).  The shifts, whose rows lie 49 apart, are
+    # shared by the batches and heads: they load element by element and do
+    # not narrow the packet.
+    bound = _window_sums(128, 8)
+    spec = bound.config_spec
+    assert _floors(bound) == [4, 1, 1]
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert _row_entry(bound, seed, "cute_vector_widths") == 4
+    # Four threads in trips of 16 elements, the last of one element.  The
+    # floors' four rows are 16 threads: the missing rows go to the heads,
+    # which they divide, not to the 49 queries.
+    assert seed.config["reduction_loops"] == [16]
+    assert seed.config["block_sizes"] == [4, 4, 1]
+    assert seed.config["num_threads"] == [4, 4, 1, 4]
+    assert seed.config["loop_orders"] == [[2, 1, 0]]
+    assert spec.compiler_seed_configs == [seed]
+    code = _render(bound, seed)
+    assert "block=(4, 4, 4)" in code
+    assert "VectorType.get([4]" in code
+
+
+def test_packet_starts_on_the_rows_of_every_stream() -> None:
+    # With bf16 offsets the widest element leaves the 49 keys 16 to a
+    # packet, but their rows lie 56 apart: every row starts on 8 elements,
+    # not on 16.  Two trips of four such packets.
+    bound = _window_sums(128, 8, offsets=torch.bfloat16)
+    assert _floors(bound) == [4, 1, 1]
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert _row_entry(bound, seed, "cute_vector_widths") == 8
+    assert seed.config["reduction_loops"] == [32]
+    assert seed.config["num_threads"] == [4, 4, 1, 4]
+    code = _render(bound, seed)
+    assert "VectorType.get([8]" in code
+    assert "VectorType.get([16]" not in code
+    # Contiguous keys lie 49 apart, so no packet starts on every row, where
+    # the offsets alone would leave the keys four to a packet.
+    contiguous = _window_sums(128, 8, pitch=49)
+    assert _floors(contiguous) == [4, 1, 1]
+    assert _seeds(CuteFlooredPacketRowHeuristic, contiguous) == []
+    assert contiguous.config_spec.compiler_seed_configs == []
+
+
+def test_packet_starts_on_the_rows_of_integer_streams() -> None:
+    # int32 counts load as packets of the fp32 scores' carrier, so their rows
+    # hold the packet too: stored 260 apart they start on four elements,
+    # where the scores alone would take eight (and the counts would load
+    # element by element).  64 threads of four on each of the floor's rows.
+    shapes = [(25216, 256), (25216, 256)]
+    bound = _bound(
+        scores_plus_counts, *shapes, fp32=(0,), int32=(1,), padded=(1,), pad=4
+    )
+    assert _floors(bound) == [2]
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert _row_entry(bound, seed, "cute_vector_widths") == 4
+    assert seed.config["num_threads"] == [2, 64]
+    code = _render(bound, seed)
+    assert "VectorType.get([4]" in code
+    assert _scalar_accesses(code) == 0
+    # Integer rows alone are no stream to seed on: beside fp32 weights that
+    # every row shares, these rows of 128 int32 would pass for 16 packets of
+    # eight.
+    counts = _bound(weighted_count_sums, (25216, 128), (128,), fp32=(1,), int32=(0,))
+    assert _floors(counts) == [2]
+    assert CuteFlooredPacketRowHeuristic.row_trip(128, 8) == (16, 128)
+    assert _seeds(CuteFlooredPacketRowHeuristic, counts) == []
+    assert counts.config_spec.autotuner_lead_seeds == []
+
+
+def test_rows_without_a_stream_get_no_packet_rows() -> None:
+    # Each operand's rows are shared along the other's tile axis: no tensor
+    # has a row for every row of the grid, so nothing holds a packet to an
+    # alignment (rows stored 100 apart rendered element by element under a
+    # 16-element packet).  These rows of 128 bf16 would pass for eight
+    # 32-byte packets.
+    bound = _bound(pairwise_distances, (512, 128), (512, 128))
+    assert _floors(bound) == [4, 4]
+    assert CuteFlooredPacketRowHeuristic.row_trip(128, 16) == (8, 128)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+    assert bound.config_spec.compiler_seed_configs == []
+    assert bound.config_spec.autotuner_lead_seeds == []
+
+
+def layernorm_of_a_reshaped_argument(
+    buffer: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    """``residual_layernorm`` of rows that the wrapper views in ``buffer``,
+    placed by ``buffer`` itself."""
+    rows, hidden = residual.shape
+    x = buffer.view(rows, hidden)
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(rows):
+        summed = x[tile, :].to(torch.float32) + residual[tile, :].to(torch.float32)
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-6)
+        y = y * weight[None, :].to(torch.float32) + bias[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def layernorm_of_an_absolute_view(
+    buffer: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    """``residual_layernorm`` of rows that the wrapper views in ``buffer``
+    at a storage offset of its own choosing."""
+    rows, hidden = residual.shape
+    x = buffer.as_strided((rows, hidden), (hidden, 1), 1)
+    out = torch.empty([rows, hidden], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(rows):
+        summed = x[tile, :].to(torch.float32) + residual[tile, :].to(torch.float32)
+        mean = torch.mean(summed, dim=-1, keepdim=True)
+        centered = summed - mean
+        var = torch.mean(centered * centered, dim=-1, keepdim=True)
+        y = centered * torch.rsqrt(var + 1e-6)
+        y = y * weight[None, :].to(torch.float32) + bias[None, :].to(torch.float32)
+        out[tile, :] = y.to(out.dtype)
+    return out
+
+
+def rows_of_a_view_scaled_by_another_sum(
+    x: torch.Tensor, buffer: torch.Tensor
+) -> torch.Tensor:
+    """``rows_scaled_by_another_sum`` with the swept rows viewed by the
+    wrapper in ``buffer`` at a storage offset of its own choosing."""
+    y = buffer.as_strided((x.size(0), 64), (64, 1), 1)
+    out = torch.empty_like(y)
+    for tile in hl.tile(x.size(0)):
+        total = x[tile, :].to(torch.float32).sum(-1, keepdim=True)
+        out[tile, :] = (y[tile, :].to(torch.float32) * total).to(out.dtype)
+    return out
+
+
+def rows_of_a_view_indexed_by_an_arange(
+    x: torch.Tensor, buffer: torch.Tensor
+) -> torch.Tensor:
+    """``rows_of_a_view_scaled_by_another_sum`` with the swept rows indexed
+    by an ``hl.arange`` of their extent instead of a slice."""
+    y = buffer.as_strided((x.size(0), 64), (64, 1), 1)
+    out = torch.empty_like(y)
+    for tile in hl.tile(x.size(0)):
+        total = x[tile, :].to(torch.float32).sum(-1, keepdim=True)
+        index = hl.arange(64)
+        out[tile, :] = (y[tile, index].to(torch.float32) * total).to(out.dtype)
+    return out
+
+
+def rows_flagged_into_a_view(
+    x: torch.Tensor, y: torch.Tensor, buffer: torch.Tensor
+) -> torch.Tensor:
+    """``rows_scaled_by_another_sum`` that stores the sign of each scaled
+    element, as a bool, into rows that the wrapper views in ``buffer`` at a
+    storage offset of its own choosing."""
+    flags = buffer.as_strided((x.size(0), 64), (64, 1), 1)
+    for tile in hl.tile(x.size(0)):
+        total = x[tile, :].to(torch.float32).sum(-1, keepdim=True)
+        flags[tile, :] = (y[tile, :].to(torch.float32) * total) > 0
+    return flags
+
+
+def test_slices_of_a_wrapper_view_get_no_packet_rows() -> None:
+    # The base proof places a view that the wrapper takes of an argument by
+    # the argument's stand-in, which starts its storage (``KNOWN_GAPS.md``,
+    # cute-packet-base-proof-places-views-on-the-stand-in), and the packet
+    # row is timed for certain, the first seed with packets for most of its
+    # kernels.  A kernel that walks such a view in a packet dtype gets none,
+    # along the row and along a slice swept beside it, however the view is
+    # placed (the trace does not tell); the same rows in arguments of their
+    # own are seeded.
+    name = CuteFlooredPacketRowHeuristic.name
+
+    def bind(fn: Callable[..., object], *args: torch.Tensor) -> BoundKernel:
+        kernel = helion.kernel(
+            fn,
+            backend="cute",
+            static_shapes=True,
+            autotune_effort="full",
+            ignore_warnings=[
+                helion.exc.FastMathUnused,
+                helion.exc.TensorOperationInWrapper,
+            ],
+        )
+        return cpu_bind(kernel, args)
+
+    rows, hidden = 25216, 256
+    operands = [
+        torch.empty(rows, hidden, dtype=torch.bfloat16),
+        torch.empty(hidden, dtype=torch.bfloat16),
+        torch.empty(hidden, dtype=torch.bfloat16),
+    ]
+    # The rows reshaped from an argument that starts its storage, where the
+    # proof is right, and the reviewers' case: 30 bytes into its storage and
+    # 2 more for the view, read as 32 bytes in and 2 bytes into a packet.
+    whole = torch.empty(rows * hidden, dtype=torch.bfloat16)
+    odd = torch.empty(rows * hidden + 16, dtype=torch.bfloat16)[15:]
+    assert odd.as_strided((rows, hidden), (hidden, 1), 1).data_ptr() % 32 == 2
+    # 6 bytes into its storage and 2 more for the view of the swept rows:
+    # read as 8 bytes in, the slice's packet, and 2 bytes into one.
+    swept = torch.empty(65536 * 64 + 4, dtype=torch.bfloat16)[3:]
+    wide = torch.empty(65536, 256, dtype=torch.bfloat16)
+    for bound, floors in (
+        (bind(layernorm_of_a_reshaped_argument, whole, *operands), [2]),
+        (bind(layernorm_of_an_absolute_view, odd, *operands), [2]),
+        (bind(rows_of_a_view_scaled_by_another_sum, wide, swept), [8]),
+        # The same rows through an index that is no slice,
+        (bind(rows_of_a_view_indexed_by_an_arange, wide, swept), [8]),
+        # and a store of a dtype that loads no packet and stores bytes as
+        # one: 3 bytes into its storage and 1 more for the view.
+        (
+            bind(
+                rows_flagged_into_a_view,
+                wide,
+                torch.empty(65536, 64, dtype=torch.bfloat16),
+                torch.empty(65536 * 64 + 4, dtype=torch.bool)[3:],
+            ),
+            [8],
+        ),
+    ):
+        assert _floors(bound) == floors
+        assert name not in bound.config_spec.autotuner_heuristics
+        assert bound.config_spec.autotuner_lead_seeds == []
+    assert name in _layernorm(rows, hidden).config_spec.autotuner_heuristics
+    scaled = _bound(rows_scaled_by_another_sum, (65536, 256), (65536, 64))
+    assert name in scaled.config_spec.autotuner_heuristics
+
+
+def test_tile_axis_fixed_at_one_block_is_an_axis_of_the_grid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One batch a CTA: the batch axis is no block size of the config.  Rows
+    # that its batches share are no stream.
+    shared = _bound(row_sums_for_each_batch, (65536, 256), (4, 65536), fp32=(1,))
+    spec = shared.config_spec
+    assert spec.cute_tile_fixed_block_sizes == {0: 1}
+    assert [item.block_id for item in spec.block_sizes] == [1]
+    assert _floors(shared) == [8]
+    assert _seeds(CuteFlooredPacketRowHeuristic, shared) == []
+    assert CuteFlooredPacketRowHeuristic.name not in spec.autotuner_heuristics
+    assert spec.autotuner_lead_seeds == []
+    # The rows of ``x`` here are a stream, one for every batch and head.
+    bound = _bound(rmsnorm_heads_of_one_batch, (4, 65536, 256))
+    spec = bound.config_spec
+    assert spec.cute_tile_fixed_block_sizes == {0: 1}
+    assert _floors(bound) == [8]
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, bound)
+    assert seed.config["block_sizes"] == [8]
+    assert seed.config["num_threads"] == [8, 16]
+    assert spec.autotuner_lead_seeds == [seed]
+    # The grid is the 8192 CTAs of the heads for each of the 4 batches:
+    # eight for each of 4096 SMs, and no more.
+    monkeypatch.setattr("helion.runtime.get_num_sm", lambda device: 4096)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == [seed]
+    monkeypatch.setattr("helion.runtime.get_num_sm", lambda device: 4097)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+
+
+def test_slice_without_a_packet_gets_no_packet_rows() -> None:
+    # The 64-wide rows of ``y`` are swept beside the 256-wide row: four
+    # elements on each of its 16 threads.
+    shapes = [(65536, 256), (65536, 64)]
+    packets = _bound(rows_scaled_by_another_sum, *shapes)
+    (seed,) = _seeds(CuteFlooredPacketRowHeuristic, packets)
+    assert seed.config["num_threads"] == [8, 16, 16]
+    assert seed.config["cute_vector_widths"] == [16, 4, 1]
+    # As fp64 they load no packets: no seed.
+    scalar = _bound(rows_scaled_by_another_sum, *shapes, fp64=(1,))
+    assert _floors(scalar) == [8]
+    assert _seeds(CuteFlooredPacketRowHeuristic, scalar) == []
+    assert scalar.config_spec.compiler_seed_configs == []
+
+
+def test_floor_that_does_not_divide_its_axis_gets_no_packet_rows() -> None:
+    # With 16 heads the 49 queries start at two blocks: a CTA of two would
+    # mask every load.
+    bound = _window_sums(128, 16)
+    assert _floors(bound) == [4, 1, 2]
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+    assert bound.config_spec.compiler_seed_configs == []
+    # Nor do the rows a CTA is missing go to an axis they do not divide:
+    # 25218 rows in blocks of four.
+    bound = _layernorm(25218, 256)
+    assert _floors(bound) == [2]
+    assert _has_warp_rows(bound)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+
+
+def test_packet_rows_need_a_floored_grid_of_small_ctas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One row per CTA is searchable: ``CuteReductionTileHeuristic`` seeds
+    # the rows.
+    assert _seeds(CuteFlooredPacketRowHeuristic, _layernorm(2048, 256)) == []
+    # A row the subwarp rows seed keeps theirs: the eight 32-byte packets
+    # of 128 elements would be the second of them again.
+    subwarp = _layernorm(25216, 128)
+    assert _floors(subwarp) == [2]
+    assert CuteFlooredPacketRowHeuristic.row_trip(128, 16) == (8, 128)
+    assert _values(_seeds(CuteSubwarpRowHeuristic, subwarp), "num_threads") == [
+        [8, 16],
+        [8, 8],
+    ]
+    assert _seeds(CuteFlooredPacketRowHeuristic, subwarp) == []
+    assert subwarp.config_spec.autotuner_lead_seeds == []
+    # A floor of 16 rows of 16 threads is eight warps.
+    wide = _layernorm(151552, 256)
+    assert _floors(wide) == [16]
+    assert _seeds(CuteFlooredPacketRowHeuristic, wide) == []
+    assert wide.config_spec.compiler_seed_configs == []
+    # 6304 CTAs are fewer than eight for each of 1024 SMs.
+    bound = _layernorm(25216, 256)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound)
+    monkeypatch.setattr("helion.runtime.get_num_sm", lambda device: 1024)
+    assert _seeds(CuteFlooredPacketRowHeuristic, bound) == []
+
+
+@pytest.mark.parametrize(
+    "order", [(1024, 148), (148, 1024)], ids=["more-sms-first", "fewer-first"]
+)
+def test_a_device_of_fewer_sms_binds_again_and_gets_the_packet_row(
+    order: tuple[int, int],
+) -> None:
+    # 6304 CTAs are eight for each of 148 SMs and not for each of 1024.  The
+    # binding is keyed on the count with or without the seed, so in either
+    # order the second device binds for itself.
+    kernel = helion.kernel(
+        residual_layernorm,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="full",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    )
+    args = (
+        torch.empty(25216, 256, dtype=torch.bfloat16),
+        torch.empty(25216, 256, dtype=torch.bfloat16),
+        torch.empty(256, dtype=torch.bfloat16),
+        torch.empty(256, dtype=torch.bfloat16),
+    )
+    name = CuteFlooredPacketRowHeuristic.name
+    bounds = {}
+    for num_sm in order:
+        # The CPU arguments stand for a device's: ``Kernel.bind`` keys them
+        # on that device's SM count (a CPU tensor's key has none).
+        with cpu_render_target(fake_device_sm_count=num_sm, num_sm=num_sm):
+            bounds[num_sm] = kernel.bind(args)
+    assert name not in bounds[1024].config_spec.autotuner_heuristics
+    assert name in bounds[148].config_spec.autotuner_heuristics
+    for bound in bounds.values():
+        assert "device_num_sm" in bound.env.compiler_fact_specialization_facts
+
+
+def test_packet_rows_key_on_the_count_by_their_other_gates() -> None:
+    # The key goes with every gate but the count's: a floored grid whose
+    # packet row no count seeds (a row the subwarp rows seed, a floor of
+    # eight warps) is not keyed, nor is a grid without a floor.
+    for bound, keyed in (
+        (_layernorm(25216, 256), True),
+        (_layernorm(25216, 128), False),
+        (_layernorm(151552, 256), False),
+        (_layernorm(2048, 256), False),
+    ):
+        facts = CuteFlooredPacketRowHeuristic.register_facts(
+            bound.env, bound.host_function.device_ir
+        )
+        assert facts == (frozenset({"device_num_sm"}) if keyed else frozenset())
 
 
 def test_warp_rows_get_a_twin_with_packets_on_the_swept_slices() -> None:
@@ -1620,8 +2300,9 @@ def test_slice_of_a_dtype_without_packets_gets_no_seed_at_either_width() -> None
 
 
 # One kernel per gate of ``_row_plan``, each a row that would get seeds if
-# its gate were dropped.  A case binds its kernel and checks the facts that
-# make it the case it names.
+# its gate were dropped, and one that the plan takes and every family
+# declines (``_outer_tile_axis_above_its_floor``).  A case binds its kernel
+# and checks the facts that make it the case it names.
 
 
 def _reduced_blocks(bound: BoundKernel) -> set[int]:
@@ -1941,17 +2622,20 @@ def _fp64_row() -> BoundKernel:
 
 
 def _outer_tile_axis_above_its_floor() -> BoundKernel:
-    # 200000 tokens of 4 heads: the token axis starts at 32 blocks.
+    # 200000 tokens of 4 heads: the token axis starts at 32 blocks.  The plan
+    # takes the kernel (``outer_floored``): the families that hold the outer
+    # axes at one block skip it, and 32 tokens of 8 threads are eight warps,
+    # more than the packet rows put in a CTA.
     bound = _rotate(200000, 4, 128)
     spec = bound.config_spec
     assert spec.block_sizes[0]._fragment(spec).low == 32
     return bound
 
 
-# 33 cases, one per way a kernel fails the plan: the argmax row, the pinned
-# loop, the half row reduced beside the row and the stepped row twice, as
-# the sub-warp rows and the floored warp rows read the plan for different
-# row lengths.
+# 33 cases, one per way a kernel fails the plan or, with an outer tile axis
+# above its floor, every family of it: the argmax row, the pinned loop, the
+# half row reduced beside the row and the stepped row twice, as the sub-warp
+# rows and the floored warp rows read the plan for different row lengths.
 @pytest.mark.parametrize(
     "declined",
     [

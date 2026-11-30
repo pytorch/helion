@@ -7858,9 +7858,15 @@ def cute_flat_fields(
                 fields["cute_collective_static_layouts"] = BooleanFragment()
                 capability = config_spec.target_device_capability
                 native_collective = capability is not None and capability[0] == 10
-                gathered_collective = native_collective and any(
-                    seed.config.get("cute_collective_compute") == "tma_gather"
-                    for seed in config_spec.compiler_seed_configs
+                # The gathered pipeline's knobs open where the compiler
+                # seeded it, also on a binding whose gathered seeds were
+                # withheld for its operand layouts
+                # (``cute_gathered_mma_seeded``): knobs that only the kept
+                # seeds opened would change the search space
+                # (``structural_fingerprint``) with the operands' sizes and
+                # alignment.
+                gathered_collective = (
+                    native_collective and config_spec.cute_gathered_mma_seeded
                 )
                 fields["cute_collective_compute"] = EnumFragment(
                     choices=("warp", "tcgen05", "tma_gather")
@@ -8128,7 +8134,15 @@ def cute_flat_fields(
         # (better-benchmark's gsw_dHdT, one element per thread)
         # measured faster at 48.  A count the block cannot reach (more than 2048
         # threads per SM) is ignored by ptxas, as 6 already is for
-        # 512 threads.
+        # 512 threads.  A count is also a grant: at 0 ptxas holds the
+        # registers under occupancy thresholds of its own, issuing some
+        # of a block's loads behind the arithmetic on the first ones,
+        # and under a count it can take registers up to the cap to
+        # issue them ahead of their uses.  A kernel that needs fewer
+        # than the cap can so end with more registers, and fewer
+        # resident CTAs, than at 0; many assemble to the same code
+        # (``CuteLaneCarryOneWaveHeuristic`` and
+        # ``CuteStridedLaunchBoundHeuristic`` have the measurements).
         if (
             config_spec.supports_config_key("cute_min_blocks_per_mp")
             and len(config_spec.cute_lane_layouts) > 0

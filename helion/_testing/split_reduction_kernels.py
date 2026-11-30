@@ -3,7 +3,10 @@
 sunk reduction nests: per-split column sums walked by an explicit row loop
 with masked loads (better-benchmark's BatchNorm backward partial sums, at
 test sizes), column sums over a row loop whose bound is passed in, and the
-count of the cross-thread combines its device loops hold."""
+count of the cross-thread combines its device loops hold.  Beside them the
+two other loop nests the split column reduction's seed heuristic takes,
+shared by its seed tests: a batched column sum and a broadcast-sum
+contraction."""
 
 from __future__ import annotations
 
@@ -56,6 +59,37 @@ def split_column_sums(
         total[tile_s, tile_n] = acc
         dot[tile_s, tile_n] = acc_dot
     return total, dot
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def batched_column_sum(x: torch.Tensor) -> torch.Tensor:
+    """Column sums of each of ``x``'s ``[rows, C]`` planes."""
+    batches, rows, n = x.size()
+    out = torch.empty([batches, n], dtype=torch.float32, device=x.device)
+    for tile_b, tile_c in hl.tile([batches, n]):
+        acc = hl.zeros([tile_b, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            acc = acc + torch.sum(x[tile_b, tile_r, tile_c].to(torch.float32), dim=1)
+        out[tile_b, tile_c] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def broadcast_sum_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a @ b`` as a broadcast product summed over ``k``."""
+    m, k = a.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = acc + torch.sum(
+                a[tile_m, tile_k][:, :, None].to(torch.float32)
+                * b[tile_k, tile_n][None, :, :].to(torch.float32),
+                dim=1,
+            )
+        out[tile_m, tile_n] = acc
+    return out
 
 
 def split_column_sums_reference(

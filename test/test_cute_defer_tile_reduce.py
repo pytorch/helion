@@ -6,7 +6,8 @@ or the carries, a tile with one thread, which has nothing to combine, and a
 loop whose range does not say whether it runs a tile; the autotuner offers
 the knob where the pass can move every tile reduction of such a loop, in a
 kernel without a matmul, with witnesses on seeds that walk several tiles
-with several threads of several rows each."""
+with several threads of several rows each; and the split column reduction's
+first chunked seed sets the knob itself on a split of static extent."""
 
 from __future__ import annotations
 
@@ -868,3 +869,175 @@ def test_seeds_with_several_threads_over_several_tiles_carry_the_witnesses() -> 
         spec = _spec(col_reduce_sum_static, torch.empty(shape, dtype=torch.bfloat16))
         assert _KNOB in spec._flat_fields()
         assert not witnesses(spec)
+
+
+@helion.kernel(backend="cute", static_shapes=False, autotune_effort="none")
+def _batched_column_sums(x: torch.Tensor) -> torch.Tensor:
+    """Column sums of each of ``x``'s ``[rows, C]`` planes, the rows dynamic."""
+    batches, rows, n = x.size()
+    out = torch.empty([batches, n], dtype=torch.float32, device=x.device)
+    for tile_b, tile_c in hl.tile([batches, n]):
+        acc = hl.zeros([tile_b, tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            acc = acc + torch.sum(x[tile_b, tile_r, tile_c].to(torch.float32), dim=1)
+        out[tile_b, tile_c] = acc
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _split_column_maxima(x: torch.Tensor, rows_per_split: hl.constexpr) -> torch.Tensor:
+    """``split_column_sums`` with a maximum for the sum, the rows past the
+    input reading as ``-inf``."""
+    rows, n = x.size()
+    # pyrefly: ignore [unsupported-operation]
+    splits = (rows + rows_per_split - 1) // rows_per_split
+    out = torch.empty([splits, n], dtype=torch.float32, device=x.device)
+    for tile_s, tile_n in hl.tile([splits, n]):
+        acc = hl.full([tile_s, tile_n], float("-inf"), dtype=torch.float32)
+        # pyrefly: ignore [no-matching-overload]
+        for tile_r in hl.tile(rows_per_split):
+            row = tile_s.index[:, None] * rows_per_split + tile_r.index[None, :]
+            valid = (row < rows) & (tile_r.index[None, :] < rows_per_split)
+            mask = valid[:, :, None]
+            vals = hl.load(x, [row, tile_n], extra_mask=mask).to(torch.float32)
+            vals = torch.where(mask, vals, float("-inf"))
+            acc = torch.maximum(acc, torch.amax(vals, dim=1))
+        out[tile_s, tile_n] = acc
+    return out
+
+
+def _layouts(seeds: list[helion.Config]) -> list[tuple[object, object, object]]:
+    """``(block_sizes, num_threads, the knob)`` of each of ``seeds``."""
+    return [
+        (seed.config["block_sizes"], seed.config["num_threads"], seed.config.get(_KNOB))
+        for seed in seeds
+    ]
+
+
+def test_the_split_column_reductions_first_chunked_seed_defers() -> None:
+    # Splits of 600 rows: the 128-row seeds walk five chunks on one warp
+    # each, the 1024-row seed takes the split in one chunk on sixteen.
+    x = torch.empty(4700, 64, dtype=torch.bfloat16)
+    spec = _spec(split_column_sums, x, x, 600)
+    assert _layouts(spec.compiler_seed_configs) == [
+        ([1, 16, 128], [1, 2, 16], True),
+        ([1, 32, 1024], [1, 4, 128], None),
+        ([1, 32, 128], [1, 4, 8], None),
+    ]
+    # The witnesses are what they were before that seed deferred: every
+    # carrier holds the covered knobs at their defaults, and the knob's own
+    # witnesses (the code the test above renders) are the first seed again
+    # and the other chunked seed with the knob.
+    witnesses = [
+        (group.key, witness)
+        for group in spec.compiler_coverage_groups
+        if not group.dependencies
+        for witness in group.witnesses
+    ]
+    assert not any(witness.carrier.config[_KNOB] for _key, witness in witnesses)
+    generation = spec.create_config_generation()
+    seeds = [seed.config for _flat, seed in generation.seed_flat_config_pairs()]
+    assert [
+        {**witness.carrier.config, _KNOB: witness.value}
+        for key, witness in witnesses
+        if key == _KNOB
+    ] == [seeds[0], {**seeds[2], _KNOB: True}]
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _batched_column_sums_beside_a_copy(
+    x: torch.Tensor, g: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """Each batch's column sums of ``x``, with ``g`` copied to ``y`` in the
+    row loop: a load that no reduction reads, on the reduced rows and both
+    grid axes, which opens ``cute_early_sweep_loads``."""
+    batches, rows, n = x.size()
+    out = torch.empty([batches, n], dtype=torch.float32, device=x.device)
+    for tile_b, tile_n in hl.tile([batches, n]):
+        acc = hl.zeros([tile_b, tile_n], dtype=torch.float32)
+        for tile_r in hl.tile(rows):
+            acc = acc + torch.sum(x[tile_b, tile_r, tile_n].to(torch.float32), dim=1)
+            y[tile_b, tile_r, tile_n] = g[tile_b, tile_r, tile_n]
+        out[tile_b, tile_n] = acc
+    return out
+
+
+def test_the_deferring_seed_carries_the_early_sweep_witness_without_the_knob() -> None:
+    # ``register_early_sweep_loads_coverage`` reads the canonical seeds
+    # itself.  The first chunked seed defers, and a carrier holds every
+    # covered knob at its default: the seed is that group's carrier in the
+    # form that does not defer, as it is the other groups'.
+    x = torch.empty(8, 600, 64, dtype=torch.bfloat16)
+    spec = _spec(_batched_column_sums_beside_a_copy, x, x.clone(), x.clone())
+    assert _layouts(spec.compiler_seed_configs) == [
+        ([1, 16, 128], [1, 2, 16], True),
+        ([1, 32, 1024], [1, 4, 128], None),
+        ([1, 32, 128], [1, 4, 8], None),
+    ]
+    (group,) = [
+        group
+        for group in spec.compiler_coverage_groups
+        if group.key == "cute_early_sweep_loads"
+    ]
+    assert [
+        (witness.carrier.config["num_threads"], witness.carrier.config[_KNOB])
+        for witness in group.witnesses
+    ] == [([1, 2, 16], False), ([1, 4, 128], False), ([1, 4, 8], False)]
+
+
+def test_seeds_that_combine_once_or_across_warps_keep_the_combine_per_chunk() -> None:
+    x = torch.empty(4700, 64, dtype=torch.bfloat16)
+    # Splits of 100 rows: every seed takes a split in one 128-row chunk.
+    spec = _spec(split_column_sums, x, x, 100)
+    assert "cute_split_column_reduction" in spec.autotuner_heuristics
+    assert len(spec.compiler_seed_configs) == 3
+    assert not any(_KNOB in seed.config for seed in spec.compiler_seed_configs)
+    # A carried maximum: the row loop has no sum the pass moves.
+    spec = _spec(_split_column_maxima, x, 600)
+    assert "cute_split_column_reduction" in spec.autotuner_heuristics
+    assert len(spec.compiler_seed_configs) == 3
+    assert not any(_KNOB in seed.config for seed in spec.compiler_seed_configs)
+    # One column sum over a one-axis grid is the column reduction's, whose
+    # seeds take the rows in one chunk.
+    spec = _spec(col_reduce_sum_static, torch.empty(4096, 64, dtype=torch.bfloat16))
+    assert spec.compiler_seed_configs
+    assert not any(seed.config.get(_KNOB) for seed in spec.compiler_seed_configs)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args"),
+    [(_batched_column_sums, ()), (bounded_column_sums, (600,))],
+    ids=["dynamic_rows", "a_bound_passed_in"],
+)
+def test_a_split_of_runtime_extent_keeps_the_combine_per_chunk(
+    kernel: Kernel[Any], args: tuple[object, ...]
+) -> None:
+    # Nothing says that a chunk covers such a split, so every seed walks a
+    # deferrable sum and carries the knob's witness, the sixteen-warp one
+    # too.  Nothing says that its row loop runs a chunk either (a call that
+    # passes a bound of 0 runs in the binding of 600), so the deferred code
+    # tests the loop's bounds to keep the carry of a loop that ran no chunk
+    # (test_a_loop_of_a_runtime_bound_keeps_the_carry_when_it_runs_no_tile).
+    # The seed was measured on static splits, whose deferred code has no
+    # such test: no seed takes the knob on a runtime extent, whatever it is
+    # read from.  The witnesses give that form to a pattern search, which
+    # times them in its first population; HeuristicSearch does not read
+    # them, and comes to the form by walking the knob.
+    x = torch.empty(8, 600, 64, dtype=torch.bfloat16)
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(kernel, (x, *args))
+    spec = bound.config_spec
+    assert "cute_split_column_reduction" in spec.autotuner_heuristics
+    seeds = spec.compiler_seed_configs
+    assert _layouts(seeds) == [
+        ([1, 16, 128], [1, 2, 16], None),
+        ([1, 32, 1024], [1, 4, 128], None),
+        ([1, 32, 128], [1, 4, 8], None),
+    ]
+    assert all(walks_a_deferrable_tile_sum(bound.env, seed) for seed in seeds)
+    assert [
+        (witness.carrier.config["num_threads"], witness.value)
+        for group in spec.compiler_coverage_groups
+        if group.key == _KNOB
+        for witness in group.witnesses
+    ] == [([1, 2, 16], True), ([1, 4, 128], True), ([1, 4, 8], True)]

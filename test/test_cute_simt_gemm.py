@@ -287,16 +287,18 @@ def test_split_k_barrier_simt_gemm_matches_reference() -> None:
     b = torch.randn(64, 8192, device=DEVICE).T
     kernel = _kernel(split_k_matmul.fn)
     bound = kernel.bind((a, b))
-    seed = next(
-        seed
-        for seed in bound.config_spec.compiler_seed_configs
-        if seed.config.get("cute_simt_mma")
+    spec = bound.config_spec
+    first = next(
+        seed for seed in spec.compiler_seed_configs if seed.config.get("cute_simt_mma")
     )
-    compiled = bound.compile_config(seed)
-    for _ in range(3):
-        a.normal_()
-        b.normal_()
-        torch.testing.assert_close(compiled(a, b), a @ b, atol=1e-2, rtol=1e-3)
+    # The first seed, and the lead where this device's SM count gives one:
+    # the only seed that sizes the reducer's tiles.
+    for seed in (first, *spec.autotuner_lead_seeds):
+        compiled = bound.compile_config(seed)
+        for _ in range(3):
+            a.normal_()
+            b.normal_()
+            torch.testing.assert_close(compiled(a, b), a @ b, atol=1e-2, rtol=1e-3)
 
 
 def _assert_scalar_dot(code: str) -> None:
