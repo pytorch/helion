@@ -4144,6 +4144,41 @@ def view_args(
     return parts, anchors, always_live, outer
 
 
+def outer_inside(cg: GenerateAST, view: View) -> list[bool]:
+    """Whether each outer index ``view_args`` gives *view* lies inside its
+    dim at every load, known at codegen: a literal inside a static size, or
+    the batch tile's offset (its one index, ``_check_batch``) when its loop
+    starts at 0 or past and its last tile starts before the dim's end."""
+    from .backend import static_extent
+    from .operand_elements import static_loop
+    from .operand_elements import tiles_in_range
+
+    t = view.tensor
+    inside: list[bool] = []
+    for i, x in view.outer:
+        size = static_extent(t.size(i))
+        if isinstance(x, int) and size is not None:
+            inside.append(0 <= (x + size if x < 0 else x) < size)
+        else:
+            inside.append(False)
+    if view.batch is not None:
+        i, block = view.batch
+        loop = static_loop(cg, block)
+        inside.append(
+            loop is not None
+            and loop[1] >= 0
+            and tiles_in_range(cg, block, 1, static_extent(t.size(i)))
+        )
+    return inside
+
+
+def inside_dim(size: ast.expr) -> bool:
+    """Whether an outer index's ``size`` in a fragment run's view is None:
+    the index lies inside its dim (:func:`outer_inside`), so its loads check
+    nothing."""
+    return isinstance(size, ast.Constant) and size.value is None
+
+
 def planned(node: Node | None) -> bool:
     """Whether the MPP planner lowers *node* cooperatively."""
     from .backend import MetalBackend

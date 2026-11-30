@@ -120,6 +120,11 @@ class TestFragmentChain(TestCase):
         self.assertEqual(msl.count("metal::fast::exp2("), 8 + 2)
         self.assertNotIn("metal::fast::exp(", msl)
         self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
+        # The batch index, its tile's offset over the whole dim, lies inside
+        # it: no element load of q, k or v checks it (the select cost the
+        # loads 8x on an M5 when the query block was the fastest grid dim).
+        self.assertRegex(msl, r"k_view\[[^\n]*offset_0 \* 8192")
+        self.assertNotIn("0 <= offset_0", msl)
         self.assertIn("fragment", matmul_choices(attention.bind(args).config_spec))
 
     def test_chained_rhs(self) -> None:
