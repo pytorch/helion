@@ -166,7 +166,11 @@ class TestCapabilityHooks(unittest.TestCase):
         device_function, device_ir, program_id and tile_dispatch keep their
         documented no-op defaults on every other backend: ``None`` / ``False``
         answers, the input returned unchanged, and no mutation of the lists
-        they are handed.  The defaults never look at their arguments."""
+        they are handed.  The defaults never look at their arguments.  Metal
+        overrides ``rewrite_lowered_root`` and ``after_device_codegen`` for
+        the guards on a root's stores, which ``test_metal_multi_root.py``
+        tests; its ``after_device_codegen`` does nothing before a root was
+        lowered."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -178,11 +182,13 @@ class TestCapabilityHooks(unittest.TestCase):
                 error = backend.unsupported("a root")
                 body: list[object] = [arg]
                 self.assertIsNone(backend.tile_begin_expr(arg, 0))
-                self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
-                self.assertEqual(body, [arg])
+                if name != "metal":
+                    self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
+                    self.assertEqual(body, [arg])
+                # Metal's does nothing before a root was lowered.
+                self.assertIsNone(backend.after_device_codegen(arg, arg, arg))
                 self.assertIs(backend.explain_root_failure(arg, error), error)
                 self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
-                self.assertIsNone(backend.after_device_codegen(arg, arg, arg))
                 self.assertIsNone(backend.prepare_device_loop(arg, arg, arg))
                 outputs: list[object] = [arg]
                 self.assertIsNone(

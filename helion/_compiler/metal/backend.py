@@ -56,11 +56,13 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..device_ir_analysis import DeviceIRAnalysis
     from ..emitter_protocols import RetryPolicy
+    from ..generate_ast import GenerateAST
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
     from ..inductor_lowering import GraphInterpreter
     from ..reduction_strategy import BlockReductionStrategy
     from ..tile_dispatch import TileStrategyDispatch
+    from ..tile_strategy import DeviceGridState
     from ..tile_strategy import TileStrategy
     from .free_arange import FreeArangePlan
     from .grid_budget import RootWork
@@ -478,6 +480,9 @@ class MetalBackend(Backend):
         self._uniform_extent: int | None = None
         #: Whether this pass may elide masks per axis (``pre_codegen``).
         self._per_axis_masks = False
+        # The thread layout of each root, in root order, set by
+        # ``rewrite_lowered_root``.
+        self._root_dims: list[tuple[int, int, int]] = []
         # The config's ``threadgroup_budget``, its num_warps and whether its
         # tiles take one SIMD group (``search_surface.fragment_tiles``), set
         # by ``create_loop_strategy`` for the reduction strategies built after
@@ -1210,6 +1215,82 @@ class MetalBackend(Backend):
             and self.mpp_plan.by_matmul
             and self.mpp_plan.fragment is not None
         )
+        self._root_dims = []
+
+    def rewrite_lowered_root(
+        self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
+    ) -> bool:
+        # Record the root's thread layout and start the next root's from
+        # scratch: the launch is built from the roots' layouts
+        # (``_launch_dims``), and a root laid out in fewer threads than the
+        # launch keeps its surplus threads from writing
+        # (``multi_root.guard_surplus_stores``).  Until the last root is
+        # done, ``max_thread_block_dims`` holds the current root's layout
+        # (``launch_axis_sizes`` adds the earlier roots');
+        # ``after_device_codegen`` sets it back to the launch's block.
+        codegen._record_thread_axis_sizes(grid_state.thread_axis_sizes)
+        codegen._record_thread_axis_sizes(codegen.active_thread_axis_sizes())
+        x, y, z = codegen.max_thread_block_dims
+        self._root_dims.append((x, y, z))
+        codegen.max_thread_block_dims = [1, 1, 1]
+        return False
+
+    def launch_axis_sizes(self, codegen: GenerateAST) -> dict[int, int]:
+        """The launch's thread count along each axis as far as the kernel
+        has claimed it: ``codegen.launch_thread_axis_sizes()``, which sees
+        the current root's loops and free ``hl.arange`` dims, with the
+        layouts of the roots already lowered, which
+        :meth:`rewrite_lowered_root` takes out of ``max_thread_block_dims``."""
+        sizes = codegen.launch_thread_axis_sizes()
+        for dims in self._root_dims:
+            for axis, size in enumerate(dims):
+                sizes[axis] = max(sizes.get(axis, 1), size)
+        return sizes
+
+    def after_device_codegen(
+        self, codegen: GenerateAST, host: HostFunction, config: Config
+    ) -> None:
+        from .multi_root import guard_root
+        from .multi_root import guard_roots
+        from .multi_root import record_repeated_reads
+        from .multi_root import write_updates_once
+
+        if not self._root_dims:
+            return
+        launch = self._launch_dims()
+        codegen.max_thread_block_dims = list(launch)
+        if len(self._root_dims) == 1:
+            # An in-place update that the root's own threads repeat lands once.
+            function = codegen.device_function
+            guarded = guard_root(function, launch)
+            write_updates_once([cast("list[ast.stmt]", function.body)], guarded)
+            record_repeated_reads(function, guarded)
+            return
+        # Each root fits a threadgroup, but their per-axis maximum need not:
+        # refuse here rather than when Metal builds the pipeline.
+        if math.prod(launch) > MAX_THREADS_PER_THREADGROUP:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"roots laid out in {self._root_dims} threads share a "
+                f"{list(launch)} launch, more than "
+                f"{MAX_THREADS_PER_THREADGROUP} threads per threadgroup",
+            )
+        # A narrower root with an MPP or fragment matmul, which no store
+        # guard reaches, keeps its stores; an in-place update a root's threads
+        # repeat lands once.
+        bodies, guarded = guard_roots(
+            codegen.device_function, self._root_dims, [launch] * len(self._root_dims)
+        )
+        write_updates_once(bodies, guarded)
+        record_repeated_reads(codegen.device_function, guarded)
+
+    def _launch_dims(self) -> tuple[int, int, int]:
+        """The threadgroup of the launch: the per-axis maximum of the roots'
+        thread layouts (``rewrite_lowered_root``, which every root reaches:
+        Metal has no root emitters)."""
+        from .multi_root import axis_max
+
+        return axis_max(self._root_dims)
 
     def _uniform_thread_extent(self, tile_strategy: TileStrategyDispatch) -> int | None:
         """The one thread extent E of every strategy's thread axes, or
@@ -1624,11 +1705,10 @@ class MetalBackend(Backend):
             settings.autotune_budget_seconds = original_budget
 
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
-        from ..device_function import DeviceFunction
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
 
-        dims = tuple(DeviceFunction.current().codegen.max_thread_block_dims)
+        dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:
             assert all(dim in (1, self._uniform_extent) for dim in dims), (
                 f"tile masks are elided only if every launch axis is 1 or "

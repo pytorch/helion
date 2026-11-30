@@ -53,6 +53,10 @@ TEMPLATE_CALLS = frozenset(
 #: registers: the casts and ``decltype``.  (``MetalBackend.pure_device_calls``)
 PURE_CALLS = TEMPLATE_CALLS | {"decltype"}
 
+#: A statement ``helion_device_barrier()`` emits a threadgroup barrier over
+#: device memory (``multi_root.write_updates_once``).
+DEVICE_BARRIER = "helion_device_barrier"
+
 _TOKEN = re.compile(
     r"""
     (?P<space>\s+)
