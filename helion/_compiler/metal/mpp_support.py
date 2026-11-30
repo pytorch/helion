@@ -27,11 +27,16 @@ def mpp_preamble() -> list[str]:
 
 
 def mpp_available(device: torch.device) -> bool:
-    """Whether MPP's matmul lowering can run on ``device``: macOS 26 or
-    newer, whose Metal compiler ships MPP's headers.  A kernel bound to CPU
-    tensors, as when rendering MSL only, compiles nothing: assume it can.
+    """Whether MPP's matmul lowering can run on ``device``, as PyTorch
+    reports it (``torch.backends.mps.is_mpp_available``).  A kernel bound to
+    CPU tensors, as when rendering MSL only, compiles nothing: assume it can.
 
-    This reads the OS version only: a Metal language version lowered with
-    ``PYTORCH_MPS_METAL_VERSION`` still reaches the preamble's ``#error``
-    guards (:func:`mpp_preamble`) at launch."""
-    return device.type != "mps" or torch.backends.mps.is_macos_or_newer(26, 0)
+    Older PyTorch builds lack that query; there this checks for macOS 26,
+    whose Metal compiler ships MPP's headers, and the preamble's ``#error``
+    guards (:func:`mpp_preamble`) catch the rest at launch."""
+    if device.type != "mps":
+        return True
+    is_mpp_available = getattr(torch.backends.mps, "is_mpp_available", None)
+    if is_mpp_available is not None:
+        return is_mpp_available()
+    return torch.backends.mps.is_macos_or_newer(26, 0)

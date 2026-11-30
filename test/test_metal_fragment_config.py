@@ -466,22 +466,36 @@ class TestFragmentConfig(unittest.TestCase):
             self.assertEqual(_lowering(msl), "fragment")
             config = helion.Config(block_sizes=[16, 16, 64], metal_matmul="mpp")
             with self.assertRaisesRegex(
-                exc.BackendUnsupported, "needs macOS 26 or later; use.*fragment"
+                exc.BackendUnsupported, "unavailable on this device; use.*fragment"
             ):
                 render_msl(addmm_k_loop, deep, config)
 
-    def test_mpp_available_follows_macos(self) -> None:
-        """MPS kernels take MPP on macOS 26 or newer, whose Metal compiler
-        ships MPP's headers; CPU-bound kernels never ask."""
+    def test_mpp_available_follows_torch(self) -> None:
+        """MPS kernels take MPP when PyTorch reports it available, or on
+        macOS 26 or newer with a PyTorch that can't tell; CPU-bound kernels
+        never ask."""
         mps = torch.device("mps")
-        for newer in (False, True):
+        cpu = torch.device("cpu")
+        for available in (False, True):
             with mock.patch.object(
-                torch.backends.mps, "is_macos_or_newer", return_value=newer
-            ) as is_macos_or_newer:
-                self.assertTrue(mpp_support.mpp_available(torch.device("cpu")))
-                is_macos_or_newer.assert_not_called()
+                torch.backends.mps,
+                "is_mpp_available",
+                return_value=available,
+                create=True,
+            ) as is_mpp_available:
+                self.assertTrue(mpp_support.mpp_available(cpu))
+                is_mpp_available.assert_not_called()
+                self.assertEqual(mpp_support.mpp_available(mps), available)
+                is_mpp_available.assert_called_once_with()
+        for newer in (False, True):
+            with (
+                mock.patch.object(
+                    torch.backends, "mps", mock.Mock(spec=["is_macos_or_newer"])
+                ) as mps_backend,
+            ):
+                mps_backend.is_macos_or_newer.return_value = newer
                 self.assertEqual(mpp_support.mpp_available(mps), newer)
-                is_macos_or_newer.assert_called_once_with(26, 0)
+                mps_backend.is_macos_or_newer.assert_called_once_with(26, 0)
 
     def test_threads(self) -> None:
         """The search gives a matmul config a threadgroup its matmuls run

@@ -1391,7 +1391,7 @@ class MetalBackend(Backend):
                     if choice != "mpp"
                 ]
                 raise metal_unsupported(
-                    "MPP matmul lowering needs macOS 26 or later; use "
+                    "MPP matmul lowering is unavailable on this device; use "
                     f"metal_matmul={' or '.join(others)}"
                 )
         if metal_matmul(config) == "mpp":
