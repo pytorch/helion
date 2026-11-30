@@ -1,0 +1,162 @@
+diff --git a/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py b/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
+index f95581485..f69b21476 100644
+--- a/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
++++ b/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
+@@ -18,7 +18,7 @@ The structure is ``qwen3_5_moe_tp4``'s; what differs is the model:
+ - W2's K (512) is one MMA step: 128-row tiles (``scale_tile``), eight per task.
+ 
+ The roots: router partials (64 experts x one of 16 K chunks of 384), input
+-quant (NVFP4, 128 groups a task), routing (one token a task; the picks also as
++quant (NVFP4, 128 groups a task), routing (all rows in one task; the picks also as
+ a bitmap of the 256 experts, 8 words), shared gate / up, shared activation,
+ shared down (its weights stream while the routing runs), routed W13 (128-row
+ tile x distinct-expert slot, full K, SwiGLU, NVFP4 activation), routed W2
+@@ -62,7 +62,6 @@ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import popcount
+ from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import scale_tile
+ from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
+ from pretuned_kernels.megakernels.glm5_3_tp4._setup import NORM_EPS
+-from pretuned_kernels.megakernels.qwen3_5_moe_tp4._common import pick_bits
+ import torch
+ import torch.distributed as dist
+ 
+@@ -109,31 +108,60 @@ DSMEM_TENSORS = frozenset({"norm_partial", "norm_input"})
+ 
+ 
+ def _route(logits, bias, live, experts, routed_scale):
+-    """A token's top-8 from its FP32 router logits [experts] (noaux_tc with one
+-    group): the sigmoid scores, the picks the largest score + bias in full FP32
+-    (``stable_key``'s order: ties to the lower expert), one int32 max of the
+-    order-preserving value bits and one min of the expert at it per pick; the
+-    picks' scores over their sum (one reduction) times ``routed_scale``. Its ids
+-    in pick order (``experts`` where ``live`` fails), weights and the picks as a
+-    bitmap of the experts."""
++    """The rows' top-8 from their FP32 router logits as [halves, rows, experts
++    // halves] (expert h * experts // halves + c at [h, row, c]; noaux_tc with
++    one group): the sigmoid scores, the picks the largest score + bias in full
++    FP32 (``stable_key``'s order: ties to the lower expert), one int32 max of
++    the order-preserving value bits and one min of the expert at it per pick;
++    the picks' scores over their sum times ``routed_scale``. A row's half
++    fits a warp and the halves are registers, so the rows (outer to the halves'
++    columns) spread over the warps and every reduction stays in one. Their ids
++    in pick order (``experts`` where ``live`` [rows] fails), weights and the
++    picks as a bitmap of the experts [rows, experts // 32]."""
++    halves = 2
++    columns = experts // halves
+     scores = torch.sigmoid(logits)
+-    bits = (scores + bias).view(torch.int32)
++    bits = (scores + bias.view(halves, 1, columns)).view(torch.int32)
+     values = torch.where(bits < 0, -2147483648 - bits, bits)
+-    indices = hl.arange(experts).to(torch.int32)
++    indices = hl.arange(experts).to(torch.int32).view(halves, 1, columns)
+     picks = hl.arange(8)
+-    ids = hl.full([8], 0, dtype=torch.int32)
+-    for pick in hl.static_range(8):
+-        best = torch.amax(values)
+-        best_id = torch.amin(torch.where(values == best, indices, experts))
+-        values = torch.where(indices == best_id, -2147483648, values)
+-        ids = torch.where(picks == pick, best_id, ids)
+-    # Every pick's score in one reduction (one-hot sums: exact).
+-    weights = torch.sum(
+-        torch.where(indices[None, :] == ids[:, None], scores[None, :], 0.0), dim=1
++    ids = hl.full([logits.size(1), 8], 0, dtype=torch.int32)
++    weights = hl.full([logits.size(1), 8], 0.0, dtype=torch.float32)
++    # A loop, not unrolled: a pick is 16 values a thread, so eight copies
++    # would be cold code.
++    for pick in range(8):
++        best = torch.amax(torch.amax(values, dim=2), dim=0)
++        best_id = torch.amin(
++            torch.amin(
++                torch.where(values == best[:, None][None], indices, experts), dim=2
++            ),
++            dim=0,
++        )
++        chosen = indices == best_id[:, None][None]
++        values = torch.where(chosen, -2147483648, values)
++        # The pick's score (one-hot sums: exact).
++        weight = torch.sum(
++            torch.sum(torch.where(chosen, scores, 0.0), dim=2, dtype=torch.float32),
++            dim=0,
++            dtype=torch.float32,
++        )
++        ids = torch.where(picks[None, :] == pick, best_id[:, None], ids)
++        weights = torch.where(picks[None, :] == pick, weight[:, None], weights)
++    total = torch.sum(weights, dim=1, dtype=torch.float32)
++    ids = torch.where(live[:, None], ids, experts)
++    # pick_bits a row: the picks are distinct, so the sum of their bits is
++    # their union.
++    lanes = hl.arange(experts // 32)
++    union = torch.sum(
++        torch.where(
++            ((ids >> 5).unsqueeze(1) == lanes[:, None][None]) & live[:, None, None],
++            1 << (ids & 31).unsqueeze(1),
++            0,
++        ),
++        dim=2,
++        dtype=torch.int32,
+     )
+-    total = torch.sum(weights)
+-    ids = torch.where(live, ids, experts)
+-    return ids, weights / total * routed_scale, pick_bits(ids, live, experts // 32)
++    return ids, weights / total[:, None] * routed_scale, union
+ 
+ 
+ CONFIG = {
+@@ -279,6 +307,15 @@ def glm5_3_moe_tp4(
+     router_logits = torch.empty(
+         (rows, experts), dtype=torch.float32, device=hidden_input.device
+     )
++    # The routing root's views: the experts in halves (``_route``).
++    route_halves = 2  # _route's halves
++    route_partials = router_partials.view(
++        padded_rows, router_chunks, route_halves, experts // route_halves
++    ).permute(2, 0, 1, 3)
++    route_logits = router_logits.view(
++        rows, route_halves, experts // route_halves
++    ).permute(1, 0, 2)
++    route_bias = correction_bias.view(route_halves, experts // route_halves)
+     input_q = torch.empty(
+         (rows, packed_hidden), dtype=torch.uint8, device=hidden_input.device
+     )
+@@ -395,24 +432,27 @@ def glm5_3_moe_tp4(
+         )
+         input_scale[quant_tile_row, quant_tile_group] = block_scale
+ 
+-    # Routing, one token a task (padded rows pick no experts).
+-    for topk_tile_t in hl.tile(padded_rows, block_size=1):
+-        topk_token = topk_tile_t.begin
++    # Routing, all rows in one task (padded rows pick no experts), the experts
++    # in halves (``_route``).
++    for topk_tile_t in hl.tile(padded_rows, block_size=padded_rows):
++        topk_live = topk_tile_t.index < rows
+         # The bias loads under the partials' sum.
+-        topk_bias = correction_bias[:]
+-        topk_logits = torch.sum(router_partials[topk_token, :, :], dim=0)
+-        if topk_token < rows:
+-            router_logits[topk_token, :] = topk_logits
+-        topk_id, topk_weight, topk_union = _route(
++        topk_bias = route_bias[:, :]
++        topk_logits = route_partials[:, topk_tile_t, 0, :]
++        for topk_chunk in hl.static_range(1, router_chunks):
++            topk_logits = topk_logits + route_partials[:, topk_tile_t, topk_chunk, :]
++        hl.store(
++            route_logits,
++            [slice(None), topk_tile_t, slice(None)],
+             topk_logits,
+-            topk_bias,
+-            hl.arange(top_k) * 0 + topk_token < rows,
+-            experts,
+-            routed_scale,
++            extra_mask=topk_live[None, :, None],
++        )
++        topk_id, topk_weight, topk_union = _route(
++            topk_logits, topk_bias, topk_live, experts, routed_scale
+         )
+-        topk_ids[topk_tile_t, :] = topk_id[None, :]
+-        topk_weights[topk_tile_t, :] = topk_weight[None, :]
+-        token_experts[topk_tile_t, :] = topk_union[None, :]
++        topk_ids[topk_tile_t, :] = topk_id
++        topk_weights[topk_tile_t, :] = topk_weight
++        token_experts[topk_tile_t, :] = topk_union
+ 
+     # Shared gate/up: BF16 K chunks.
+     for sp_tile_n, sp_tile_c, sp_tile_t in hl.tile(

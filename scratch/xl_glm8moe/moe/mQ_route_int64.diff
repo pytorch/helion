@@ -1,0 +1,31 @@
+diff --git a/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py b/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
+index f95581485..7ff3c7b32 100644
+--- a/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
++++ b/pretuned_kernels/megakernels/glm5_3_tp4/glm5_3_moe_tp4.py
+@@ -111,8 +111,8 @@ DSMEM_TENSORS = frozenset({"norm_partial", "norm_input"})
+ def _route(logits, bias, live, experts, routed_scale):
+     """A token's top-8 from its FP32 router logits [experts] (noaux_tc with one
+     group): the sigmoid scores, the picks the largest score + bias in full FP32
+-    (``stable_key``'s order: ties to the lower expert), one int32 max of the
+-    order-preserving value bits and one min of the expert at it per pick; the
++    (``stable_key``'s order: ties to the lower expert), one int64 max a pick of
++    the order-preserving value bits above the expert's complement; the
+     picks' scores over their sum (one reduction) times ``routed_scale``. Its ids
+     in pick order (``experts`` where ``live`` fails), weights and the picks as a
+     bitmap of the experts."""
+@@ -122,10 +122,12 @@ def _route(logits, bias, live, experts, routed_scale):
+     indices = hl.arange(experts).to(torch.int32)
+     picks = hl.arange(8)
+     ids = hl.full([8], 0, dtype=torch.int32)
++    # One int64 max a pick: the value above the expert's complement (ties to
++    # the lower expert, as an int32 max then a min of the expert at it).
++    keys = values.to(torch.int64) * 512 + (511 - indices).to(torch.int64)
+     for pick in hl.static_range(8):
+-        best = torch.amax(values)
+-        best_id = torch.amin(torch.where(values == best, indices, experts))
+-        values = torch.where(indices == best_id, -2147483648, values)
++        best_id = 511 - (torch.amax(keys) & 511).to(torch.int32)
++        keys = torch.where(indices == best_id, -9223372036854775807, keys)
+         ids = torch.where(picks == pick, best_id, ids)
+     # Every pick's score in one reduction (one-hot sums: exact).
+     weights = torch.sum(
