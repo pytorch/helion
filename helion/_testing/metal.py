@@ -117,6 +117,24 @@ def addmm_k_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def scores_softmax(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+    """softmax(q @ k.T) over one key tile.  Under ``metal_matmul="scalar"``
+    the passes after the max read the key tile again, from a lane array per
+    head-dim lane of the scalar contraction."""
+    m, _ = q.size()
+    n = k.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=q.device)
+    for tile_m in hl.tile(m):
+        for tile_n in hl.tile(n):
+            s = torch.mm(
+                q[tile_m, :].to(torch.float32), k[tile_n, :].T.to(torch.float32)
+            )
+            p = torch.exp(s - torch.amax(s, -1, keepdim=True))
+            out[tile_m, tile_n] = p / p.sum(-1, keepdim=True)
+    return out
+
+
 def mpp_only(
     kernel: helion.Kernel, args: tuple[object, ...], config: helion.Config | None
 ) -> helion.Config:
