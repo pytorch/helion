@@ -4018,9 +4018,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # Source an autotune render worker produced, keyed like the compile
         # cache and consumed by the next compile_config of that config.
         self._primed_renders: ConfigCache[tuple[str, object]] = ConfigCache()
-        # Configs whose cached callable was loaded from a worker's source: the
-        # facts code generation records on this kernel (see to_code) are
-        # missing until the parent renders them itself.
+        # Configs whose cached callable was loaded from a worker's source, on
+        # a backend whose renders register specializations: those are
+        # missing on this kernel until the parent renders the config itself.
         self._render_only_configs: ConfigCache[None] = ConfigCache()
         # Normalized configs whose persistent reductions (an override's None,
         # a row the backend holds wide in registers) the backend refused to
@@ -4550,24 +4550,35 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         """Hand :meth:`compile_config` the source a render worker made for ``config``.
 
         Honoured only while the autotuner measures candidates: the next
-        ``compile_config(config)`` loads ``code`` instead of generating it,
-        and remembers that the facts code generation records on this kernel
-        (guard facts, CuTe specializations; see :meth:`to_code`) are missing
-        for that config. ``record`` is the part of them that the worker's
-        backend sent with the source because the search needs it
-        (``Backend.render_record``); the backend takes it at that compile
-        (``Backend.adopt_render_record``). The first ``compile_config`` of
-        such a config outside the search renders it again so a config that
-        runs for real always went through this process's code generation;
-        that render happens when the selected config is set on the kernel,
-        after the search returned and outside its wall-clock budget. Workers
-        render from the parent's state at fork time; with
-        ``static_shapes=False`` that state holds the sizes the parent's own
-        renders have specialized so far, so ``code`` can differ from what
-        this process generates for ``config`` at another time
-        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs and
-        render-history-changes-source). See
-        :mod:`helion.autotuner.render_pool`.
+        ``compile_config(config)`` loads ``code`` instead of generating it.
+        ``record`` is what the worker's backend sent with the source because
+        the search needs it (``Backend.render_record``); the backend takes it
+        at that compile (``Backend.adopt_render_record``).
+
+        On a backend whose renders register specializations
+        (``Backend.render_registers_specializations``: CuTe), those are
+        missing for that config, and its first ``compile_config`` outside the
+        search renders it again, so a config that runs for real always went
+        through this process's code generation; that render happens when the
+        selected config is set on the kernel, after the search returned and
+        outside its wall-clock budget. Workers render from the parent's
+        state at fork time; with ``static_shapes=False`` that state holds
+        the sizes the parent's own renders have specialized so far, so
+        ``code`` can differ from what this process generates for ``config``
+        at another time (``KNOWN_GAPS.md``,
+        to-code-specializes-sizes-for-later-configs and
+        render-history-changes-source).
+
+        On the others (Triton) the kernel loaded from ``code`` is the one
+        that runs wherever it stays in the compile cache, like one rendered
+        here (the ephemeral cache of :meth:`autotune` still evicts the
+        winner, which is rendered again). ``code`` then has to be the source
+        this process would render now, from a render that left the state
+        later renders are known to read as it is: the autotuner hands over
+        no other (``RenderAhead``'s ``shape_state``,
+        ``render_pool.shape_env_state``; see
+        :mod:`helion.autotuner.render_pool`), and the load publishes the
+        guard facts.
         """
         normalized = self._normalized_config_copy(self._normalize_config(config))
         self._primed_renders[normalized] = (code, record)
@@ -4622,7 +4633,16 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         try:
             if primed is not None and _SEARCHING_CANDIDATES.get():
                 triton_code, record = primed
-                self._render_only_configs[config] = None
+                if self.env.backend.render_registers_specializations():
+                    self._render_only_configs[config] = None
+                else:
+                    # ``primed`` is what a render here would produce now, and
+                    # that render would leave nothing that later renders are
+                    # known to read (the pool's ``shape_env_state`` check);
+                    # of what this process publishes, the guard facts.
+                    with self.env:
+                        self._publish_guarded_input_facts()
+                    self._render_only_configs.pop(config, None)
                 if record is not None:
                     self.env.backend.adopt_render_record(self, config, record)
             else:

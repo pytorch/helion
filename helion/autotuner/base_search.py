@@ -1141,10 +1141,11 @@ class BaseSearch(BaseAutotuner):
             self.settings.autotune_precompile
             and self.config_spec.backend.supports_precompile()
         ):
-            # The adapted timeout kills precompile subprocesses. Render
-            # workers (CuTe) keep the configured timeout: past a narrower one
-            # fitted on the population's render times they would only fall
-            # back to rendering the slower configs in this process.
+            # The adapted timeout kills precompile subprocesses. Without a
+            # pool, render workers (CuTe) keep the configured timeout: past a
+            # narrower one fitted on the population's render times they would
+            # only fall back to rendering the slower configs in this process.
+            # A pool backend's render workers follow the adapted timeout.
             self.log.debug("No precompile pool; the compile timeout is not adapted")
             return
 
