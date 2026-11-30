@@ -346,7 +346,8 @@ class RenderAhead:
     alive at once) and waits for the i-th. The consumer takes configs in
     order, as the provider's streaming loop does, so a budget cut wastes at
     most ``jobs`` renders; ``close`` kills whatever is still running and
-    starts no more. Configs the kernel already compiled get no worker
+    starts no more. Configs the consumer wants no worker for
+    (``needs_worker``: the kernel has them compiled, say) get none
     (``cached``). When a worker cannot be forked (an OS limit, a daemonic
     parent that may not have children, ...) the remaining futures turn
     ``unavailable``; whatever a future's status, the consumer still compiles
@@ -364,20 +365,22 @@ class RenderAhead:
         facts: CudaDeviceFacts | None,
         result_path: Callable[[], str],
         log: AutotuningLogger,
-        already_compiled: Callable[[Config], bool] = lambda config: False,
+        needs_worker: Sequence[bool] | None = None,
     ) -> None:
         self.kernel = kernel
         self.jobs = max(1, jobs)
         self.facts = facts
         self.log = log
+        if needs_worker is None:
+            needs_worker = [True] * len(configs)
         self.futures = [
             RenderFuture(
                 config=config,
                 result_path=result_path(),
                 timeout=timeout,
-                status="cached" if already_compiled(config) else "pending",
+                status="pending" if worker else "cached",
             )
-            for config in configs
+            for config, worker in zip(configs, needs_worker, strict=True)
         ]
         self._next = 0
         # ``unavailable``: a fork failed, no more workers for this kernel;
