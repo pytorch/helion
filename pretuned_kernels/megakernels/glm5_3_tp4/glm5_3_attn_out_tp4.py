@@ -22,6 +22,14 @@ Per rank: 16 heads. The roots:
   this rank's symmetric partial.
 - the all-reduce (rank order, FP32) + residual and the post-attention RMSNorm
   (``qwen3_5_moe_tp4``'s tail).
+- the next MoE's router logits, folded through o_proj as the reference
+  megakernel does (``router_fold_weights``): with W' = W_router diag(gamma)
+  (gamma: the post-attention norm weight) and Q_r = W' W_o^(r), the rank's term
+  Q_r attn_v + W'[:, slice r] residual[slice r] (FP32 weights as BF16 hi + lo,
+  interleaved per 64 experts so that one 128-row tile holds both halves: the
+  ring's o_proj tile shape; per (64 experts, 256 K) task, then summed in K order
+  into this rank's symmetric term); in the norm, each token's terms in rank
+  order times its RMSNorm rstd. The MoE kernel then starts routed.
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step: 32-pick splits; the window in the draft extend). The splits are
@@ -49,6 +57,7 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import graph_time
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
 from pretuned_kernels.megakernels._qwen3_5_tp4 import run_main
 from pretuned_kernels.megakernels._qwen3_5_tp4 import say
+from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
 from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
@@ -67,15 +76,33 @@ import helion.language as hl
 # the indexing and warp specialization from the binding
 # (``ring_config_fields``), so one source serves every world size (the
 # all-reduce loads a partial per rank) and window.
-RING_LOADS = ("w_uv", "att_rows", "op_w0", "op_x0", "op_w1", "op_x1", "op_w2", "op_x2")
+RING_LOADS = (
+    "w_uv",
+    "att_rows",
+    "op_w0",
+    "op_x0",
+    "op_w1",
+    "op_x1",
+    "op_w2",
+    "op_x2",
+    "router_chunks",
+    "attn_v",
+    "residual_rows",
+)
 GATHER_LOADS = ("kv_cache",)
 
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
-# tasks' waits: tiles a loop, by (T, heads); else 4 each.
-TAIL_TILES = {(1, 16): [8, 9, 9, 9], (6, 16): [4] * 4, (6, 8): [7] * 4}
+# tasks' waits, the router fold's attention term's not (the candidates: W_UV, the
+# o_proj chunks, that term): tiles a loop, by (T, heads); else 4 each.
+TAIL_TILES = {
+    (1, 16): [8, 9, 9, 9, 0],
+    (6, 16): [4, 4, 4, 4, 0],
+    (6, 8): [7, 7, 7, 7, 0],
+}
 CONFIG = {
-    # W_UV's K, then per o_proj chunk its rows and K.
-    "block_sizes": [64, 16, 64, 16, 64, 16, 64],
+    # W_UV's K, then per o_proj chunk its rows and K, then the router fold's
+    # residual and attention terms (rows, K).
+    "block_sizes": [64, 16, 64, 16, 64, 16, 64, 16, 64, 16, 64],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -97,7 +124,9 @@ def mk_config(bound) -> helion.Config:
     in place until the P V product)."""
     stages = [0] * len(bound.config_spec.default_config().config["range_num_stages"])
     stages[0] = 2
-    tails = TAIL_TILES.get(tuple(map(int, bound.fake_args[0].shape[:2])), [4] * 4)
+    tails = TAIL_TILES.get(
+        tuple(map(int, bound.fake_args[0].shape[:2])), [4, 4, 4, 4, 0]
+    )
     return helion.Config(
         **CONFIG,
         **ring_config_fields(bound, RING_LOADS, gathers=GATHER_LOADS),
@@ -122,6 +151,9 @@ def glm5_3_attn_out_tp4(
     residual,  # [T, 6144] bf16
     norm_weight,  # [6144] bf16: post_attention_layernorm
     symmetric_partial,  # [T, 6144] bf16 symmetric memory
+    router_hilo,  # [512, 4096 + 6144 / 4] bf16: [Q_r | W'_slice r] hi / lo (router_fold_weights)
+    symmetric_router,  # [T, 256] fp32 symmetric memory: this rank's router term
+    rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
 ):
     hl.specialize(q.size())
@@ -139,6 +171,10 @@ def glm5_3_attn_out_tp4(
     hl.specialize(norm_weight.stride())
     hl.specialize(symmetric_partial.size())
     hl.specialize(symmetric_partial.stride())
+    hl.specialize(router_hilo.size())
+    hl.specialize(router_hilo.stride())
+    hl.specialize(symmetric_router.size())
+    hl.specialize(symmetric_router.stride())
 
     rows, heads, qk_dim = q.shape
     top_k = topk.size(1)
@@ -193,6 +229,20 @@ def glm5_3_attn_out_tp4(
     remote_partials = torch.ops.symm_mem.get_remote_tensors(
         symmetric_partial, group_name
     )
+    # The router fold's K in chunks of 256: a head's value rows each (Q_r), then
+    # this rank's residual slice (W'_slice).
+    experts = router_hilo.size(0) // 2
+    residual_chunks = router_hilo.size(1) // v_head - heads
+    k_chunks = heads + residual_chunks
+    router_chunks = router_hilo.view(2 * experts, k_chunks, v_head)
+    # (the whole residual by chunk: a slice view's row stride would give its
+    # ring loads a buffer of their own)
+    residual_rows = residual.view(rows, hidden // v_head, v_head)
+    router_parts = torch.empty(
+        (k_chunks, rows, experts), dtype=torch.float32, device=dev
+    )
+    remote_routers = torch.ops.symm_mem.get_remote_tensors(symmetric_router, group_name)
+    router_logits = torch.empty((rows, experts), dtype=torch.float32, device=dev)
     output = torch.empty((rows, hidden), dtype=torch.bfloat16, device=dev)
     residual_output = torch.empty_like(output)
     # All-reduce / norm tiles of 512 columns: each task polls every rank's
@@ -299,6 +349,49 @@ def glm5_3_attn_out_tp4(
         o2_sum = op_partials[0, o2_t, o2_n] + op_partials[1, o2_t, o2_n] + o2_acc.T
         symmetric_partial[o2_t, o2_n] = o2_sum.to(torch.bfloat16)
 
+    # The router fold, after o_proj in root order (its tasks then take workers
+    # past the o_proj chunks' placement, which earlier roots would shift; the
+    # logits are needed only after the all-reduce). The residual term per (64
+    # experts, K chunk of this rank's slice):
+    for rr_e, rr_c, rr_t in hl.tile(
+        [2 * experts, residual_chunks, rows], block_size=[128, 1, None]
+    ):
+        rr_acc = hl.zeros([rr_e, rr_t], dtype=torch.float32)
+        for rr_k in hl.tile(v_head):
+            rr_acc = hl.dot(
+                router_chunks[rr_e, heads + rr_c.begin, rr_k],
+                residual_rows[rr_t, rank * residual_chunks + rr_c.begin, rr_k].T,
+                acc=rr_acc,
+            )
+        # hi + lo of the tile's 64 experts
+        rr_sum = torch.sum(rr_acc.reshape(2, 64, rr_acc.size(1)), dim=0)
+        router_parts[heads + rr_c.begin, rr_t, rr_e.begin // 2 + hl.arange(64)] = (
+            rr_sum.T
+        )
+
+    # The router fold's attention term per (64 experts, head): Q_r over the
+    # head's value rows.
+    for rq_e, rq_h, rq_t in hl.tile(
+        [2 * experts, heads, rows], block_size=[128, 1, None]
+    ):
+        rq_acc = hl.zeros([rq_e, rq_t], dtype=torch.float32)
+        for rq_k in hl.tile(v_head):
+            rq_acc = hl.dot(
+                router_chunks[rq_e, rq_h.begin, rq_k],
+                attn_v[rq_t, rq_h.begin, rq_k].T,
+                acc=rq_acc,
+            )
+        rq_sum = torch.sum(rq_acc.reshape(2, 64, rq_acc.size(1)), dim=0)
+        router_parts[rq_h.begin, rq_t, rq_e.begin // 2 + hl.arange(64)] = rq_sum.T
+
+    # This rank's router term per token: the chunks in K order.
+    for rp_t in hl.tile(rows, block_size=1):
+        rp_token = rp_t.begin
+        rp_sum = router_parts[0, rp_token, :]
+        for rp_c in hl.static_range(1, k_chunks):
+            rp_sum = rp_sum + router_parts[rp_c, rp_token, :]
+        symmetric_router[rp_token, :] = rp_sum
+
     hl.pdl_launch_dependents()
     # Each token's sum over ranks (in rank order), then the residual.
     for comm_tile_t, comm_tile_n in hl.tile(
@@ -327,7 +420,14 @@ def glm5_3_attn_out_tp4(
         output[norm_token, norm_tile_n] = (
             norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
         ).to(torch.bfloat16)
-    return output, residual_output, attn_v
+        # The router logits from the token's first column block: the ranks'
+        # terms in rank order times the same rstd.
+        if norm_tile_n.begin == 0:
+            lg_total = hl.zeros([experts], dtype=torch.float32)
+            for remote_router in remote_routers:
+                lg_total = lg_total + remote_router[norm_token, :]
+            router_logits[norm_token, :] = lg_total * norm_scale
+    return output, residual_output, attn_v, router_logits
 
 
 def compile_kernel(args: tuple):
@@ -336,10 +436,54 @@ def compile_kernel(args: tuple):
     return compiled(glm5_3_attn_out_tp4, mk_config, args)
 
 
+def router_fold_weights(
+    router: torch.Tensor,
+    norm_weight: torch.Tensor,
+    o_proj: torch.Tensor,
+    rank: int,
+    world: int,
+) -> torch.Tensor:
+    """``router_hilo``: ``[Q_r | W'[:, slice r]]`` (the reference megakernel's
+    router hoist) as FP32 split into BF16 hi + lo, with ``W' = router
+    diag(norm_weight)`` (exact in FP64), ``Q_r = W' o_proj`` (``o_proj`` this
+    rank's [hidden, heads * 256] shard; the FP64 product rounded to FP32) and
+    slice r = columns [hidden / world * r, hidden / world * (r + 1)); rows 128 b
+    + [0, 64) the hi halves of experts 64 b + [0, 64), rows 128 b + [64, 128)
+    their lo halves."""
+    width = router.size(1) // world
+    scaled = router.double() * norm_weight.double()[None, :]
+    full = torch.cat(
+        [scaled @ o_proj.double(), scaled[:, width * rank : width * (rank + 1)]], dim=1
+    ).float()
+    hi = full.to(torch.bfloat16)
+    lo = (full - hi.float()).to(torch.bfloat16)
+    blocks = router.size(0) // 64
+    return torch.stack(
+        [hi.view(blocks, 64, -1), lo.view(blocks, 64, -1)], dim=1
+    ).reshape(2 * router.size(0), -1)
+
+
 # The served windows: the target's verify window (EAGLE 5/1/6; the MTP draft
 # extend's is 6 too) and the MTP draft's decode step.
 TOKENS = (6, 1)
 SCALE_LOG2 = _setup.SOFTMAX_SCALE * math.log2(math.e)
+
+
+def router_args(
+    router: torch.Tensor,
+    norm_weight: torch.Tensor,
+    o_proj: torch.Tensor,
+    residual: torch.Tensor,
+    group: dist.ProcessGroup,
+) -> tuple:
+    """The kernel's router fold arguments (``router_hilo`` .. ``rank``) on this
+    rank of ``group``."""
+    rank, world = group.rank(), group.size()
+    hilo = router_fold_weights(router, norm_weight, o_proj, rank, world)
+    symmetric = symmetric_buffer(
+        (residual.size(0), router.size(0)), torch.float32, group.group_name, hilo.device
+    )
+    return hilo, symmetric, rank
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -348,11 +492,22 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     picks): the value rows (the sparse MLA merged inside), the residual output (the ranks'
     reference partials in rank order plus the residual) and the normed output
     within 2e-2 relative RMS (P in E4M3 over 128-pick splits above 4 rows:
-    ~1.0e-2 at the short context), and a second launch bitwise equal."""
+    ~1.0e-2 at the short context), the folded router logits against the
+    router on the reference's normed output (stock's MoE gate) within 1e-2,
+    and a second launch bitwise equal."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.AttnShape()
     w = _setup.out_weights(shape, seed=100 + rank, device=device)
+    router = (
+        torch.randn(
+            256,
+            shape.hidden,
+            generator=torch.Generator(device=device).manual_seed(5),
+            device=device,
+        )
+        * 0.02
+    ).to(torch.bfloat16)
     ok = True
     for tokens in TOKENS:
         g = torch.Generator(device=device)
@@ -364,6 +519,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             1 + 0.1 * torch.randn(shape.hidden, generator=g, device=device)
         ).to(torch.bfloat16)
         partials = symmetric_partials(tokens, shape.hidden, group.group_name, device)
+        fold = router_args(router, norm_weight, w["o_proj"], residual, group)
         for context in (300, 5000):
             c = _setup.make_cache(tokens, context, shape, seed=11 + rank, device=device)
             args = (
@@ -374,7 +530,14 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
                 w["o_proj"],
                 SCALE_LOG2,
             )
-            launch = (*args, residual, norm_weight, partials[0], group.group_name)
+            launch = (
+                *args,
+                residual,
+                norm_weight,
+                partials[0],
+                *fold,
+                group.group_name,
+            )
             out = compile_kernel(launch)(*launch)
             torch.cuda.synchronize()
             _, v, partial = _setup.out_reference(
@@ -387,7 +550,16 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             )
             ok &= report(rows, "residual_out", out[1], residual_output, 2e-2)
             ok &= report(rows, "output", out[0], output, 2e-2)
-            launch = (*args, residual, norm_weight, partials[1], group.group_name)
+            logits = output.float() @ router.float().T
+            ok &= report(rows, "router logits", out[3], logits, 1e-2)
+            launch = (
+                *args,
+                residual,
+                norm_weight,
+                partials[1],
+                *fold,
+                group.group_name,
+            )
             again = compile_kernel(launch)(*launch)
             deterministic = torch.equal(again[0], out[0])
             rows.append(
@@ -434,16 +606,31 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         )
         norm_weight = torch.ones(shape.hidden, device=device, dtype=torch.bfloat16)
         partials = symmetric_partials(tokens, shape.hidden, group.group_name, device)
+        router = (torch.randn(256, shape.hidden, generator=g, device=device) * 0.02).to(
+            torch.bfloat16
+        )
+        folds = [
+            router_args(router, norm_weight, w["o_proj"], residual, group)
+            for w in weights
+        ]
 
         def step(
             args=args,
             residual=residual,
             norm_weight=norm_weight,
             partials=partials,
+            folds=folds,
             group_name=group.group_name,
         ) -> None:
             for i in range(layers):
-                launch = (*args[i], residual, norm_weight, partials[i % 2], group_name)
+                launch = (
+                    *args[i],
+                    residual,
+                    norm_weight,
+                    partials[i % 2],
+                    *folds[i],
+                    group_name,
+                )
                 compile_kernel(launch)(*launch)
 
         median, minimum = graph_time(step, layers, reps)

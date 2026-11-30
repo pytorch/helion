@@ -670,6 +670,7 @@ def _glm5_3_args(
     and dtypes."""
     import dataclasses
 
+    from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_buffer
     from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
     from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_lm_head_tp4 as lm_head
@@ -732,6 +733,7 @@ def _glm5_3_args(
             group_name,
         )
     if name == "glm5_3_attn_out_tp4":
+        experts = _setup.MOE_SHAPE.num_experts
         return (
             empty(tokens, heads, a.kv_lora + a.rope, dtype=e4m3),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
@@ -742,6 +744,10 @@ def _glm5_3_args(
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
             partial(H),
+            # the router fold: [Q_r | W'_slice r] hi / lo, this rank's router term
+            empty(2 * experts, heads * a.v_head + H // world, dtype=bf16),
+            symmetric_buffer((tokens, experts), torch.float32, group_name, _CPU),
+            0,
             group_name,
         )
     if name == "glm5_3_indexer_tp4":
