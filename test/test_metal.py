@@ -2475,12 +2475,21 @@ class TestMetalScalarDot(unittest.TestCase):
 
     def test_acc_with_other_out_dtype(self) -> None:
         """The product sum is rounded to out_dtype, then added to the acc in
-        the acc's dtype, as Triton does."""
+        the acc's dtype, as Triton does: every element is a bfloat value at
+        most half a bfloat step from the float32 sum, which lies within
+        K * 2**-24 * sum|x_k * y_k| of the exact sum in any order of the
+        adds.  (Compared exactly with the exact sum rounded once, the test
+        failed for 83 of 5000 seeds: a float32 sum near a midpoint between
+        two bfloat values rounds the other way.)"""
         x = torch.randn(16, 32, device=DEVICE)
         y = torch.randn(32, 16, device=DEVICE)
         out, _ = self._run(dot_acc_bf16_out, (x, y))
-        ref = (x.cpu().double() @ y.cpu().double()).float().bfloat16().float()
-        torch.testing.assert_close(out.cpu(), ref, rtol=0, atol=0)
+        out = out.cpu().double()
+        torch.testing.assert_close(out, out.bfloat16().double(), rtol=0, atol=0)
+        xd, yd = x.cpu().double(), y.cpu().double()
+        half_step = torch.exp2(torch.floor(torch.log2(out.abs())) - 8)
+        bound = half_step + x.size(1) * 2**-24 * (xd.abs() @ yd.abs())
+        self.assertLessEqual(((out - xd @ yd).abs() - bound).max().item(), 0.0)
 
     def test_fallback(self) -> None:
         """A config without ``metal_matmul`` that MPP can't run computes on
@@ -8471,6 +8480,11 @@ class TestMetalLaneFold(unittest.TestCase):
     def test_dot_k_beside_a_fold(self) -> None:
         """A row sum folds d's lanes from strategy creation, and the dot over
         d asks for the fold again."""
+        # s is rounded to bf16 in the kernel from a float32 sum and in the
+        # reference from a double one; about one draw in 20 puts an element
+        # of s on a rounding boundary, where one bf16 step exceeds the
+        # tolerance, so the inputs must not depend on what ran before.
+        torch.manual_seed(0)
         q = torch.randn(32, 40, device=DEVICE)
         kt = torch.randn(40, 64, device=DEVICE)
         v = torch.randn(64, 40, device=DEVICE)
