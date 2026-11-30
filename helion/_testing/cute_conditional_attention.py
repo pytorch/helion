@@ -14,6 +14,7 @@ from contextlib import contextmanager
 import inspect
 import json
 import sys
+from types import CodeType
 from typing import TYPE_CHECKING
 
 import torch
@@ -45,6 +46,13 @@ def observe_fragment_discovery(
 
     records: list[dict[str, object]] = []
     code = computed_fragment_supported.__code__
+    # The final check runs in the root's codegen or in a closure of it
+    # (supports_coordinates).
+    root_code = codegen_computed_fragment_root.__code__
+    codegen_codes = {
+        root_code,
+        *(const for const in root_code.co_consts if isinstance(const, CodeType)),
+    }
     previous = sys.gettrace()
     assert previous is None
 
@@ -56,7 +64,7 @@ def observe_fragment_discovery(
             final_codegen = (
                 on_codegen_graphs is not None
                 and parent is not None
-                and parent.f_code is codegen_computed_fragment_root.__code__
+                and parent.f_code in codegen_codes
             )
             destination = directory / "codegen" if final_codegen else directory
             destination.mkdir(exist_ok=True)
@@ -87,7 +95,10 @@ def observe_fragment_discovery(
             )
             if final_codegen:
                 assert on_codegen_graphs is not None and parent is not None
-                on_codegen_graphs(parent.f_locals["cg"], frame.f_locals["graphs"])
+                # A closure's caller is the root's codegen, which holds cg.
+                owner = parent if parent.f_code is root_code else parent.f_back
+                assert owner is not None and owner.f_code is root_code
+                on_codegen_graphs(owner.f_locals["cg"], frame.f_locals["graphs"])
         elif event == "return":
             records.append({"line": frame.f_lineno, "result": argument})
         return observe
