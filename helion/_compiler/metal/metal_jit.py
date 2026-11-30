@@ -371,9 +371,12 @@ class MSLKernel:
     attributes: tuple[tuple[str, str, str], ...]
     #: ``[[required_threads_per_threadgroup]]``, when the launch fixes it.
     threads: tuple[int, int, int] | None
-    #: Kernel scope, each line indented by 4: the declarations before the
-    #: body (baked host constants, constexprs), then the threadgroup arrays
-    #: ``(type, name, slots)``, then the body.
+    #: Kernel scope, each line indented by 4: the host values the launch
+    #: bakes into the source, ``(name, declaration)``; the other
+    #: declarations before the body (block sizes, launch dims, reduction
+    #: sites); then the threadgroup arrays ``(type, name, slots)``, then the
+    #: body.
+    constexprs: tuple[tuple[str, str], ...]
     prologue: tuple[str, ...]
     scratch: tuple[tuple[str, str, int], ...]
     body: tuple[str, ...]
@@ -399,6 +402,7 @@ class MSLKernel:
                 *self.preamble,
                 *self.tables,
                 f"{threads}kernel void {self.name}(\n    {sig}\n) {{",
+                *(line for _, line in self.constexprs),
                 *self.prologue,
                 *(f"    threadgroup {t} {n}[{slots}];" for t, n, slots in self.scratch),
                 *self.body,
@@ -646,7 +650,7 @@ def _generate_msl_kernel(
     msl_parts.append("")
 
     params: list[MSLParam] = []
-    scalar_preamble: list[str] = []
+    constexprs: list[tuple[str, str]] = []
     for name, arg in zip(param_names, args, strict=True):
         if name in by_value:
             params.append(MSLParam("constant", by_value[name], name, by_value=True))
@@ -657,7 +661,7 @@ def _generate_msl_kernel(
             # only tensors and runtime scalars, so bake the value into the
             # shader.  The launch plan keys on these values, so a different
             # one recompiles rather than reusing a stale shader.
-            scalar_preamble.append(f"    {_constexpr_decl(name, arg)}")
+            constexprs.append((name, f"    {_constexpr_decl(name, arg)}"))
             continue
         # A 0-dim tensor too: its loads index element 0.
         params.append(
@@ -675,7 +679,7 @@ def _generate_msl_kernel(
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
-    prologue = list(scalar_preamble)
+    prologue: list[str] = []
 
     # Declare _BLOCK_SIZE_* constants from module globals
     block_sizes = {
@@ -778,6 +782,7 @@ def _generate_msl_kernel(
         params=tuple(params),
         attributes=tuple(attributes),
         threads=required_threads_per_threadgroup,
+        constexprs=tuple(constexprs),
         prologue=tuple(prologue),
         scratch=tuple(scratch),
         body=tuple(body),
