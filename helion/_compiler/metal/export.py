@@ -92,9 +92,12 @@ class MetalArgument:
     buffer, ``written`` says the kernel stores to it, ``read`` that it uses
     it otherwise (a load, or an operand view), and ``shares_storage`` that
     another argument views the same memory.  ``counters`` marks the
-    ``int32`` ticket counters of a launch of ``hl.barrier()`` phases
-    (``ticketed_phases``), which the host code allocates zeroed and the
-    kernel updates through atomics: written, and read only as those zeros.
+    ``int32`` counters of a launch of ``hl.barrier()`` phases
+    (``ticketed_phases``), which the kernel updates through atomics and
+    starts from zero: ticket counters the host code allocates zeroed per
+    call, per-tile counters zeroed once and reset by the kernel's last
+    arrivers (``metal_launcher.tile_counters``).  Written, and read only as
+    those zeros.
     """
 
     name: str

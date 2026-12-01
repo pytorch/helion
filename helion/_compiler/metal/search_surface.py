@@ -71,6 +71,17 @@ METAL_FRAGMENT_ROW_SPLIT_CHOICES = (1, 2, 4, 8)
 #: coalesced loads; off, the default, as before the key.
 METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 
+#: How an ``hl.barrier()`` between two roots orders them where each phase-1
+#: tile reads only its own tile's phase-0 results (``tile_completion.py``):
+#: ``"per_tile"``, the default, runs a tile's phase-1 task in the phase-0
+#: task that completes the tile; ``"ticketed"`` launches the phase-1 tasks
+#: as their own threadgroups, which wait for all of phase 0
+#: (``ticketed_phases.py``).  Neither is faster everywhere: the per-tile
+#: tail runs in the threadgroups that finish last, the ticketed one
+#: everywhere at once.
+METAL_BARRIER = "metal_barrier"
+METAL_BARRIER_CHOICES = ("per_tile", "ticketed")
+
 
 @dataclasses.dataclass(frozen=True)
 class MetalKernelFacts:
@@ -122,6 +133,9 @@ class MetalKernelFacts:
     #: ``metal_fragment_stage`` can load from a threadgroup tile
     #: (``fragment_mma.can_stage``).
     fragment_staging: bool = False
+    #: Whether the kernel's ``hl.barrier()`` separates two roots, one per
+    #: phase, which ``metal_barrier`` can order per tile.
+    tile_barrier: bool = False
     #: Whether the matmuls' fragment runs can take the M5's 16x16 atom
     #: (``fragment_mma.nax_refusal``): the GPU runs it and each group's
     #: operands are both half or both bfloat, so the tiles decide.
@@ -202,6 +216,11 @@ def metal_fragment_row_split(config: Mapping[str, object]) -> int:
     value = config.get(METAL_FRAGMENT_ROW_SPLIT, 1)
     assert isinstance(value, int)
     return value
+
+
+def metal_barrier(config: Mapping[str, object]) -> object:
+    """The config's ``metal_barrier``, ``"per_tile"`` when it names none."""
+    return config.get(METAL_BARRIER, METAL_BARRIER_CHOICES[0])
 
 
 def metal_matmul(config: Mapping[str, object]) -> object:
@@ -613,6 +632,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_HOIST,
             METAL_FRAGMENT_ROW_SPLIT,
             METAL_FRAGMENT_STAGE,
+            METAL_BARRIER,
         }
     )
 
@@ -623,11 +643,15 @@ class MetalSearchSurface(BackendSearchSurface):
         ``metal_fragment_hoist`` where a fragment operand is invariant in its
         loop; ``metal_fragment_row_split`` where SIMD groups can split the
         fragment grids' rows; ``metal_fragment_stage`` where a fragment
-        operand is a device view a threadgroup tile can hold."""
+        operand is a device view a threadgroup tile can hold; and
+        ``metal_barrier`` where an ``hl.barrier()`` separates two roots."""
+        fields: dict[str, ConfigSpecFragment] = {}
+        if kernel_facts(config_spec).tile_barrier:
+            fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
         choices = matmul_choices(config_spec)
         if len(choices) == 1:
-            return {}
-        fields: dict[str, ConfigSpecFragment] = {METAL_MATMUL: EnumFragment(choices)}
+            return fields
+        fields[METAL_MATMUL] = EnumFragment(choices)
         if not lowers_on_fragments(config_spec):
             return fields
         if len(tables := _table_choices(config_spec)) > 1:
@@ -643,12 +667,14 @@ class MetalSearchSurface(BackendSearchSurface):
         return fields
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
-        """The default config leaves ``metal_matmul``,
+        """The default config leaves ``metal_matmul``, ``metal_barrier``,
         ``metal_tabulate_max_entries`` and unstaged ``range_num_stages`` out,
-        as before they were searched: a config without them means MPP, no
-        tables and no prefetch."""
+        as before they were searched: a config without them means MPP, a
+        per-tile barrier where one applies, no tables and no prefetch."""
         if metal_matmul(config.config) == METAL_MATMUL_CHOICES[0]:
             config.config.pop(METAL_MATMUL, None)
+        if metal_barrier(config.config) == METAL_BARRIER_CHOICES[0]:
+            config.config.pop(METAL_BARRIER, None)
         if metal_tabulate_max_entries(config.config) == 0:
             config.config.pop(METAL_TABULATE, None)
         if not metal_fragment_hoist(config.config):
@@ -788,6 +814,7 @@ class MetalSearchSurface(BackendSearchSurface):
     ) -> None:
         for key, choices in (
             (METAL_MATMUL, METAL_MATMUL_CHOICES),
+            (METAL_BARRIER, METAL_BARRIER_CHOICES),
             (METAL_TABULATE, METAL_TABULATE_CHOICES),
             (METAL_FRAGMENT_ROW_SPLIT, METAL_FRAGMENT_ROW_SPLIT_CHOICES),
         ):
