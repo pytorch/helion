@@ -258,11 +258,18 @@ class ReductionRoller:
         else:
             source = node.args[0]
             dim = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim", -1)
+            if source is None:
+                # Inductor's stable sort of a 0-dim value is the value itself
+                # and a constant index: it does not read its operand, which
+                # ``strip_unused_inputs`` replaced with None.
+                return False
         assert isinstance(source, torch.fx.Node) and isinstance(dim, int)
         value = source.meta["val"]
         assert isinstance(value, torch.Tensor)
+        # A 0-dim value has no axis to order along.
         return (
-            CompileEnvironment.current().get_block_id(value.shape[dim])
+            value.ndim > 0
+            and CompileEnvironment.current().get_block_id(value.shape[dim])
             == self.rdim.block_id
         )
 
