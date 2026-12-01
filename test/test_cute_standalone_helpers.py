@@ -442,27 +442,36 @@ def test_drop_parameters_keeps_defaults_aligned() -> None:
 
 def test_repro_caller_fits_the_entry_point() -> None:
     """The repro caller stops passing dropped callables and passes the
-    hard-coded scalars their values instead of placeholders."""
+    hard-coded scalars their values instead of placeholders. Its variables
+    have the parameters' names: the value of one named ``float`` is written
+    without that name."""
     call = ast.parse(
         textwrap.dedent("""
             def call():
                 from torch._dynamo.testing import rand_strided
-                x = rand_strided(size=(8,), stride=(1,), dtype=torch.float32, device='cuda')
+                x = rand_strided(size=(8,), stride=(1,), dtype=torch.float32, device='cpu')
                 fn = "UNSUPPORTED TYPE - REPLACE"
                 check = False
-                scale = 1.1
+                float = 1.1
                 shift = 1.1
-                kernel(x, fn, check, scale, shift)
+                kernel(x, fn, check, float, shift)
         """)
     ).body[0]
     assert isinstance(call, ast.FunctionDef)
-    _fit_repro_call(call, "kernel", {"fn"}, {"check": True, "scale": float("inf")})
+    _fit_repro_call(call, "kernel", {"fn"}, {"check": True, "float": -math.inf})
     lines = ast.unparse(call).splitlines()
     assert "    fn = 'UNSUPPORTED TYPE - REPLACE'" not in lines
     assert "    check = True" in lines
-    assert "    scale = float('inf')" in lines
     assert "    shift = 1.1" in lines
-    assert lines[-1] == "    kernel(x, check, scale, shift)"
+    assert lines[-1] == "    kernel(x, check, float, shift)"
+    seen = []
+    namespace = {"torch": torch, "kernel": lambda *args: seen.append(args[1:])}
+    exec(
+        compile(ast.Module(body=[call], type_ignores=[]), "<repro>", "exec"),
+        namespace,
+    )
+    namespace["call"]()
+    assert seen == [(True, -math.inf, 1.1)]
 
 
 def test_only_scalars_host_guards_need_are_made_concrete() -> None:
