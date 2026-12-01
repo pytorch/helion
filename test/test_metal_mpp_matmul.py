@@ -11228,6 +11228,336 @@ class TestMppFold(_MppCase):
         _close(out, 0.5 + _mm(x, y))
 
 
+def _nibble_codes(wpt: torch.Tensor, signed: bool) -> torch.Tensor:
+    """The 4-bit codes of ``wpt`` [N, K / 2] as float64 [N, K]: element k is
+    nibble k % 2 of byte k // 2, the low nibble first; signed codes are two's
+    complement."""
+    b = wpt.cpu().to(torch.int16)
+    q = torch.stack([b & 15, (b >> 4) & 15], -1).flatten(-2)
+    return (torch.where(q >= 8, q - 16, q) if signed else q).double()
+
+
+@helion.kernel(**S)
+def nibble_int8_acc(xq: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """int8 x signed 4-bit codes, unpacked from bytes packed along K
+    (wpt [N, K / 2]), accumulated by the op: an int4b view."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.int32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.int32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            w = ((nib ^ 8) - 8).to(torch.int8)
+            acc = hl.dot(xq[tm, tk], w.T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_int8_fold(
+    xq: torch.Tensor, wpt: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """W4A8 with 64-wide weight groups: each K tile's int8 x int4b product,
+    scaled by its group's column scales, into a float carry."""
+    m, k = xq.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(
+                xq[tm, tk], ((nib ^ 8) - 8).to(torch.int8).T, out_dtype=torch.int32
+            )
+            acc = acc + d.to(torch.float32) * s[tk.begin // 64, tn][None, :]
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_half_acc(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """half x unsigned 4-bit codes, accumulated by the op: a uint4b view."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_half_fold(
+    x: torch.Tensor,
+    xs: torch.Tensor,
+    wpt: torch.Tensor,
+    s: torch.Tensor,
+    b: torch.Tensor,
+) -> torch.Tensor:
+    """W4A16 on unsigned codes with 64-wide groups: each K tile's half x
+    uint4b product times its group's scales, plus the bias times the
+    activations' group sums (xs [M, K / 64]), into a float carry."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float16, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=64):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            d = hl.dot(x[tm, tk], nib.to(torch.float16).T, out_dtype=torch.float32)
+            g = tk.begin // 64
+            acc = (
+                acc
+                + d * s[g, tn].to(torch.float32)[None, :]
+                + xs[tm, g][:, None] * b[g, tn].to(torch.float32)[None, :]
+            )
+        out[tm, tn] = acc.to(torch.float16)
+    return out
+
+
+@helion.kernel(**S)
+def nibble_bf16_signed(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """bfloat x signed 4-bit codes: an int4b view beside a bfloat left."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], ((nib ^ 8) - 8).to(torch.bfloat16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_from_one(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """Codes from k = 1 on: the K loop starts at an odd code, so its tiles
+    don't start at a low nibble."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(1, k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_kn(x: torch.Tensor, wkn: torch.Tensor) -> torch.Tensor:
+    """Codes read from a [K / 2, N] view whose K dim has unit stride (the
+    transpose of a packed [N, K / 2]), unpacked as [K, N] with no permute."""
+    m, k = x.size()
+    n = wkn.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wkn[tk.index // 2, tn].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16), acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@_requires_mps
+class TestMppNibbles(_MppCase):
+    """A right operand that unpacks 4-bit codes from bytes packed two to a
+    byte along K is read by the op itself, as MPP's 4-bit type of the
+    bytes: ``int4b_format`` for signed codes (beside an int8 or 16-bit
+    float left), ``uint4b_format`` for unsigned ones (beside a 16-bit
+    float), with nothing unpacked or staged."""
+
+    def _viewed(self, msl: str, fmt: str) -> None:
+        self.assertIn(f"tensor<device {fmt}, dextents<int32_t, 2>", msl)
+        self.assertNotIn("_mpp_tile", msl)
+        self.assertNotIn("threadgroup_barrier", msl)
+
+    def test_int8_by_signed_codes(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 64])),
+            ((48, 256, 64), helion.Config(block_sizes=[32, 64, 128], num_warps=4)),
+            # M, N and K tails: the view's extents end at the tensor.
+            ((40, 288, 72), helion.Config(block_sizes=[32, 32, 64], num_warps=2)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                out, _, msl = _run(nibble_int8_acc, (xq, wpt), config)
+                self._viewed(msl, "int4b_format")
+                ref = _d(xq) @ _nibble_codes(wpt, signed=True).T
+                torch.testing.assert_close(out.cpu().double(), ref, atol=0, rtol=0)
+
+    def test_int8_by_signed_codes_folded(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((64, 256, 128), helion.Config(block_sizes=[32, 128], num_warps=4)),
+            ((64, 256, 128), helion.Config(block_sizes=[64, 64], num_warps=4)),
+            ((50, 192, 200), helion.Config(block_sizes=[16, 64], num_warps=2)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                s = torch.rand(k // 64, n, device=DEVICE) + 0.5
+                out, code, msl = _run(nibble_int8_fold, (xq, wpt, s), config)
+                self._viewed(msl, "int4b_format")
+                self.assertIn("fold=True, bits='float'", code)
+                q = _nibble_codes(wpt, signed=True)
+                ref = torch.zeros(m, n, dtype=torch.float64)
+                for g in range(k // 64):
+                    part = (
+                        _d(xq)[:, g * 64 : (g + 1) * 64] @ q[:, g * 64 : (g + 1) * 64].T
+                    )
+                    ref += part * _d(s)[g][None, :]
+                # float32 adds of exact int32 products: rounding relative to
+                # the largest output.
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-6 * ref.abs().max().item(), rtol=0
+                )
+
+    def test_half_by_unsigned_codes(self) -> None:
+        torch.manual_seed(0)
+        for (m, k, n), config in (
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 64])),
+            ((48, 256, 64), helion.Config(block_sizes=[16, 32, 32])),
+            ((40, 288, 72), helion.Config(block_sizes=[32, 64, 64], num_warps=4)),
+        ):
+            with self.subTest(shape=(m, k, n), config=config):
+                x = torch.randn(m, k, device=DEVICE).half()
+                wpt = torch.randint(
+                    0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE
+                )
+                out, _, msl = _run(nibble_half_acc, (x, wpt), config)
+                self._viewed(msl, "uint4b_format")
+                _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+    def test_codes_the_op_cant_read(self) -> None:
+        """MPP takes 4-bit codes only at K tiles of multiples of 32
+        (``MPPTensorOpsMatMul2dImpl.h``), and a view of them starts at a
+        byte: a K tile of 16, or a K loop from an odd k, keeps the codes a
+        computed, staged operand, with the kernel's results."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 256, device=DEVICE).half()
+        wpt = torch.randint(0, 256, (64, 128), dtype=torch.uint8, device=DEVICE)
+        codes = _nibble_codes(wpt, signed=False)
+        for kernel, config, ref in (
+            (nibble_half_acc, helion.Config(block_sizes=[16, 32, 16]), _d(x) @ codes.T),
+            (
+                nibble_from_one,
+                helion.Config(block_sizes=[16, 32, 64]),
+                _d(x)[:, 1:] @ codes[:, 1:].T,
+            ),
+        ):
+            with self.subTest(kernel=kernel.name):
+                out, _, msl = _run(kernel, (x, wpt), config)
+                self.assertNotIn("4b_format", msl)
+                self.assertIn("threadgroup_barrier", msl)
+                _close(out, ref)
+
+    def test_half_by_unsigned_codes_folded(self) -> None:
+        """W4A16's per-group form on the raw unsigned codes."""
+        torch.manual_seed(0)
+        m, k, n = 50, 192, 136
+        x = torch.randn(m, k, device=DEVICE).half()
+        xs = x.float().view(m, k // 64, 64).sum(-1)
+        wpt = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device=DEVICE)
+        s = (torch.rand(k // 64, n, device=DEVICE) * 0.02).half()
+        b = (torch.randn(k // 64, n, device=DEVICE) * 0.01).half()
+        q = _nibble_codes(wpt, signed=False)
+        w = q * _d(s).repeat_interleave(64, 0).T + _d(b).repeat_interleave(64, 0).T
+        ref = _d(x) @ w.T
+        for config in (
+            helion.Config(block_sizes=[32, 64], num_warps=2),
+            helion.Config(block_sizes=[64, 128], num_warps=8),
+        ):
+            with self.subTest(config=config):
+                out, code, msl = _run(nibble_half_fold, (x, xs, wpt, s, b), config)
+                self._viewed(msl, "uint4b_format")
+                self.assertIn("fold=True", code)
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=2e-3, rtol=2e-3
+                )
+
+    def test_bfloat_by_signed_codes(self) -> None:
+        torch.manual_seed(0)
+        x = torch.randn(40, 256, device=DEVICE).bfloat16()
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_bf16_signed, (x, wpt), helion.Config(block_sizes=[32, 32, 64])
+        )
+        self._viewed(msl, "int4b_format")
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=True).T)
+
+    def test_k_tails_shorter_than_32_codes(self) -> None:
+        """A last K tile of 14 or 16 codes on the view: MPP requires a K
+        tile of 32 codes, not a K extent, and zero-fills past it."""
+        torch.manual_seed(0)
+        for k, config in ((270, [16, 32, 64]), (272, [16, 32, 32])):
+            xq = torch.randint(-127, 128, (32, k), dtype=torch.int8, device=DEVICE)
+            x = torch.randn(32, k, device=DEVICE).half()
+            wpt = torch.randint(
+                0, 256, (48, (k + 1) // 2), dtype=torch.uint8, device=DEVICE
+            )
+            for kernel, a, signed in (
+                (nibble_int8_acc, xq, True),
+                (nibble_half_acc, x, False),
+            ):
+                with self.subTest(k=k, kernel=kernel.name):
+                    out, _, msl = _run(
+                        kernel, (a, wpt), helion.Config(block_sizes=config)
+                    )
+                    self._viewed(msl, "int4b_format" if signed else "uint4b_format")
+                    ref = _d(a) @ _nibble_codes(wpt, signed=signed)[:, :k].T
+                    if signed:
+                        torch.testing.assert_close(out.cpu().double(), ref)
+                    else:
+                        _close(out, ref)
+
+    def test_codes_a_tile_broadcasts(self) -> None:
+        """Bytes [N, 1] beside a K of 32: Helion's indexing repeats the one
+        byte along K, which a view would read once, so the codes stay a
+        computed operand."""
+        x = torch.ones(16, 32, device=DEVICE).half()
+        wpt = torch.full((16, 1), 0x21, dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_half_acc,
+            (x, wpt),
+            helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp"),
+        )
+        self.assertNotIn("4b_format", msl)
+        # Element k reads nibble k % 2 of byte 0: 1, 2, 1, 2, ...
+        _close(out, torch.full((16, 16), 48.0, dtype=torch.float64))
+
+    def test_codes_of_a_unit_stride_k_dim(self) -> None:
+        """[K / 2, N] bytes whose K dim has unit stride, unpacked as [K, N]."""
+        torch.manual_seed(0)
+        x = torch.randn(32, 256, device=DEVICE).half()
+        wpt = torch.randint(0, 256, (40, 128), dtype=torch.uint8, device=DEVICE)
+        out, _, msl = _run(
+            nibble_kn, (x, wpt.T), helion.Config(block_sizes=[32, 32, 64])
+        )
+        self._viewed(msl, "uint4b_format")
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+
 @_requires_mps
 class TestMppBatchedRejects(_MppCase):
     """Batched forms and matmuls with no acc that stay rejected."""

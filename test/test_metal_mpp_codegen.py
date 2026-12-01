@@ -170,6 +170,61 @@ def mm_store_last(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Te
 _STORE_CONFIG = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_k(
+    x: torch.Tensor, wpt: torch.Tensor, signed: hl.constexpr
+) -> torch.Tensor:
+    """x times 4-bit codes unpacked from wpt [N, K / 2], two to a byte along
+    K: signed codes (``(c ^ 8) - 8``) or the unsigned ones."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32 if x.dtype != torch.int8 else I32)
+        for tile_k in hl.tile(k):
+            byte = wpt[tile_n, tile_k.index // 2].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+            if signed:
+                c = (c ^ 8) - 8
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype).T, acc=acc)
+        out[tile_m, tile_n] = acc.to(F32)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_rows(x: torch.Tensor, wkn: torch.Tensor) -> torch.Tensor:
+    """Codes unpacked as [K, N] from [K / 2, N] bytes whose K dim has unit
+    stride."""
+    m, k = x.size()
+    n = wkn.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            byte = wkn[tile_k.index // 2, tile_n].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype), acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_n(x: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
+    """Codes packed two to a byte along K in a [K / 2, N] tensor whose unit
+    stride is N's: no 4-bit layout MPP reads."""
+    m, k = x.size()
+    n = wp.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            byte = wp[tile_k.index // 2, tile_n].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype), acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
 class TestMppTileStore(unittest.TestCase):
     """A store of an MPP group's whole tile into a tensor whose N dim has
     unit stride writes the element loop's values into a cooperative tensor
@@ -342,6 +397,49 @@ class TestMppCodegen(unittest.TestCase):
         deep = (torch.randn(32, 1024), torch.randn(1024, 32))
         msl = render_msl(per_tile_dot, deep, helion.Config(block_sizes=[16, 16, 512]))
         self.assertNotIn("matmul2d_descriptor", msl)
+
+    def test_four_bit_codes_by_k(self) -> None:
+        """4-bit codes unpacked along K are the op's 4-bit view of their
+        bytes: signed ones ``int4b_format`` beside an int8 or half left,
+        unsigned ones ``uint4b_format`` beside a half left, read straight
+        from device memory.  Unsigned codes beside an int8 left (MPP has no
+        int8 x uint4b op) and codes packed along K in bytes whose unit
+        stride is N's stay computed, staged operands."""
+        config = helion.Config(
+            block_sizes=[32, 64, 64], num_warps=4, metal_matmul="mpp"
+        )
+        wpt = torch.randint(0, 256, (64, 64), dtype=torch.uint8)
+        x8 = torch.randint(-127, 128, (32, 128), dtype=torch.int8)
+        x16 = torch.randn(32, 128).half()
+        for x, signed, fmt in (
+            (x8, True, "int4b_format"),
+            (x16, True, "int4b_format"),
+            (x16, False, "uint4b_format"),
+        ):
+            with self.subTest(dtype=x.dtype, signed=signed):
+                msl = render_msl(codes_by_k, (x, wpt, signed), config)
+                self.assertIn(
+                    f"tensor<device {fmt}, dextents<int32_t, 2>, tensor_inline>("
+                    "(device uchar*)(wpt) + ",
+                    msl,
+                )
+                # K is the bytes' unit-stride dim: the descriptor transposes B.
+                self.assertIn("matmul2d_descriptor(32, 64, 64, false, true,", msl)
+                self.assertNotIn("_mpp_tile", msl)
+                self.assertNotIn("threadgroup_barrier", msl)
+        for msl in (
+            render_msl(codes_by_k, (x8, wpt, False), config),
+            render_msl(codes_by_n, (x16, wpt), config),
+        ):
+            self.assertNotIn("4b_format", msl)
+            # Staged: threads write the codes into threadgroup memory.
+            self.assertIn("threadgroup_barrier", msl)
+        # One column of codes ([K / 2, 1]): a dim of size 1, which Helion's
+        # loads repeat along any tile, stays staged.
+        one = torch.randint(0, 256, (64, 1), dtype=torch.uint8)
+        msl = render_msl(codes_by_rows, (x16, one), config)
+        self.assertNotIn("4b_format", msl)
+        self.assertIn("threadgroup_barrier", msl)
 
 
 if __name__ == "__main__":
