@@ -1045,6 +1045,7 @@ def _operand(
     widen: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    left: _Operand | None = None,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1059,15 +1060,16 @@ def _operand(
     element (``few_rows``).  A load before the operand's loop is its device
     view under ``invariant_views``, and records the view otherwise
     (:func:`_invariant_view`).  With ``nibbles`` (a right operand, on MPP's
-    cooperative ops), 4-bit codes unpacked from bytes along K are the 4-bit
-    view of the bytes (:func:`_nibble_view`)."""
+    cooperative ops, beside the left operand ``left``), 4-bit codes
+    unpacked from bytes along K are the 4-bit view of the bytes
+    (:func:`_nibble_view`)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
-        if nibbles and batch is None:
-            nibble_view = _nibble_view(node, dims, graphs)
+        if nibbles and batch is None and left is not None:
+            nibble_view = _nibble_view(node, dims, graphs, left)
             if nibble_view is not None:
                 return _Operand(val.dtype, nibble_view)
         widened = _widened_view(node, dims, batch, graphs)
@@ -1204,12 +1206,14 @@ def _nibble_view(
     node: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
     graphs: Graphs,
+    left: _Operand,
 ) -> View | None:
     """The 4-bit view (``View.nibbles``) of a right operand that unpacks
     4-bit codes from bytes packed two to a byte along K, or None.
 
     The operand, ``[K, N]`` or the transpose of ``[N, K]``, converts codes
-    to the left operand's dtype: ``c.to(dtype)`` for the unsigned codes ``c
+    to a dtype MPP pairs the codes with, as it does the left operand
+    (``left``): ``c.to(dtype)`` for the unsigned codes ``c
     = (byte >> ((k % 2) * 4)) & 15`` (``uint4b_format``), or for the signed
     ``((c ^ 8) - 8)`` (``int4b_format``), where ``byte`` loads element ``k
     // 2`` of a uint8 or int8 tensor dim of unit stride, ``w[n, k.index //
@@ -1221,9 +1225,11 @@ def _nibble_view(
     staging.  The K loop must start at an even k, so that each tile's
     first code is a low nibble, and the bytes' K extent must be static.
     Bytes with a dim of size 1 stay a computed operand: Helion's loads
-    drop such a dim, repeating its element wherever a tile indexes it.
-    Any other expression, including signed codes written another way,
-    stays a computed operand."""
+    drop such a dim, repeating its element wherever a tile indexes it.  A
+    staged bfloat left operand may be staged into a float32 tile
+    (:func:`_stage_in_float`), which MPP doesn't pair with 4-bit codes, so
+    codes beside one stay a computed operand, as do codes in any other
+    expression, including signed codes written another way."""
     (k_block, k_factor), (n_block, n_factor) = dims
     if k_factor != 1 or n_factor != 1:
         return None
@@ -1257,7 +1263,9 @@ def _nibble_view(
         codes = graphs.origin(flipped.args[0])
         signed = True
     fmt, lefts = _NIBBLE_LEFTS[signed]
-    if out_dtype not in lefts:
+    if out_dtype not in lefts or left.dtype not in lefts:
+        return None
+    if left.staged and left.dtype == torch.bfloat16:
         return None
     if not (
         codes.target is torch.ops.aten.bitwise_and.Scalar
@@ -1593,6 +1601,7 @@ def _plan_matmuls(
                 defer_vecs=fragment is not None,
                 invariant_views=invariant_views,
                 nibbles=nibbles,
+                mixed_floats=fragment is None,
             )
         else:
             group = _plan_full_k(
@@ -1603,6 +1612,7 @@ def _plan_matmuls(
                 widen,
                 invariant_views,
                 nibbles,
+                mixed_floats=fragment is None,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -1929,6 +1939,7 @@ def _plan_group(
     defer_vecs: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    mixed_floats: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
@@ -1972,6 +1983,9 @@ def _plan_group(
     fill = seed.args[1] if seed.target is full else None
     if not (isinstance(fill, (int, float)) and math.isfinite(fill)):
         seed = _scalar_seed(outer, m, n, batch, graphs)
+    lhs_operand = _operand(
+        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+    )
     group = MppGroup(
         gid,
         matmul,
@@ -1979,14 +1993,7 @@ def _plan_group(
         m,
         n,
         kdim[0],
-        _operand(
-            lhs,
-            ((m, 1), kdim),
-            batch,
-            graphs,
-            _widen(widen, rhs, graphs),
-            invariant_views,
-        ),
+        lhs_operand,
         _operand(
             rhs,
             (kdim, (n, 1)),
@@ -1994,13 +2001,13 @@ def _plan_group(
             graphs,
             invariant_views=invariant_views,
             nibbles=nibbles,
+            left=lhs_operand,
         ),
         k_factor=kdim[1],
         levels=levels,
         batch_block=batch,
     )
-    if group.lhs.dtype != group.rhs.dtype:
-        raise metal_unsupported("MPP operands of two dtypes")
+    _check_dtypes(group, mixed_floats)
     if update:
         upd = _insert(_mpp_upd, acc, args=(placeholder, acc))
         for user in list(acc.users):
@@ -2185,6 +2192,16 @@ def _mnk(matmul: Node, k_block: int) -> tuple[int, int, tuple[int, int], int | N
     return m, n, kdim, batch
 
 
+def _check_dtypes(group: MppGroup, mixed_floats: bool) -> None:
+    """Refuse operands of two dtypes, but for two float dtypes on MPP's
+    cooperative ops (``mixed_floats``): ``matmul2d`` multiplies every pair
+    of half, bfloat and float into float (MPPTensorOpsMatMul2d.h), the
+    group's accumulator.  Simdgroup fragments take one element type."""
+    lhs, rhs = group.lhs.dtype, group.rhs.dtype
+    if lhs != rhs and not (mixed_floats and lhs in _DTYPES and rhs in _DTYPES):
+        raise metal_unsupported("MPP operands of two dtypes")
+
+
 def acc_dtype(operand: torch.dtype) -> torch.dtype:
     """The dtype an op over *operand* elements accumulates in."""
     return torch.int32 if operand == torch.int8 else torch.float32
@@ -2228,6 +2245,7 @@ def _plan_full_k(
     widen: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    mixed_floats: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
@@ -2255,6 +2273,9 @@ def _plan_full_k(
         seed = _insert(_mpp_coop, acc, before=matmul)
         matmul.replace_input_with(acc, seed)
         acc = seed
+    lhs_operand = _operand(
+        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+    )
     group = MppGroup(
         gid,
         matmul,
@@ -2262,14 +2283,7 @@ def _plan_full_k(
         m,
         n,
         kdim[0],
-        _operand(
-            lhs,
-            ((m, 1), kdim),
-            batch,
-            graphs,
-            _widen(widen, rhs, graphs),
-            invariant_views,
-        ),
+        lhs_operand,
         _operand(
             rhs,
             (kdim, (n, 1)),
@@ -2277,11 +2291,11 @@ def _plan_full_k(
             graphs,
             invariant_views=invariant_views,
             nibbles=nibbles,
+            left=lhs_operand,
         ),
         batch_block=batch,
     )
-    if group.lhs.dtype != group.rhs.dtype:
-        raise metal_unsupported("MPP operands of two dtypes")
+    _check_dtypes(group, mixed_floats)
     _storage(group, acc)
     group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)

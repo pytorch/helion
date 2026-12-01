@@ -5255,12 +5255,16 @@ class TestMppStagingRejects(_MppCase):
             None,
             "an hl.dot over per-thread parts with out_dtype=torch.float16",
         )
-        self._rejects(
-            computed_rhs,
-            (self.x, self.y.float()),
-            TILE16,
-            "MPP operands of two dtypes",
-        )
+        # Two float dtypes run on MPP (TestMppMixedFloats), on simdgroup
+        # fragments not: they take one element type.
+        args = (self.x, self.y.float())
+        out, code, _ = _run(computed_rhs, args, mpp_only(computed_rhs, args, TILE16))
+        self._assert_mpp(code)
+        _close(out, _d(self.x) @ torch.exp(_d(self.y)))
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, re.escape("MPP operands of two dtypes")
+        ):
+            _run(computed_rhs, args, fragment_config([16, 16, 16]))
         self._rejects(
             parts_arange_base,
             (a, b0, b1),
@@ -11370,6 +11374,32 @@ def nibble_bf16_signed(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(**S)
+def nibble_float_staged_left(
+    d: torch.Tensor, wpt: torch.Tensor, k: hl.constexpr, half_codes: hl.constexpr
+) -> torch.Tensor:
+    """A bfloat left built from a vector loaded before the K loop, which is
+    staged into a float32 tile (``_stage_in_float``), beside signed codes
+    converted to bfloat, or to half (``half_codes``)."""
+    m = d.size(0)
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=d.device)
+    for tm, tn in hl.tile([m, n]):
+        dt = d[tm]
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a = (dt[:, None] + hl.zeros([tm, tk], dtype=torch.float32)).to(
+                torch.bfloat16
+            )
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            codes = (nib ^ 8) - 8
+            w = codes.to(torch.float16) if half_codes else codes.to(torch.bfloat16)
+            acc = hl.dot(a, w.T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
 def nibble_from_one(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
     """Codes from k = 1 on: the K loop starts at an odd code, so its tiles
     don't start at a low nibble."""
@@ -11576,6 +11606,25 @@ class TestMppNibbles(_MppCase):
         # Element k reads nibble k % 2 of byte 0: 1, 2, 1, 2, ...
         _close(out, torch.full((16, 16), 48.0, dtype=torch.float64))
 
+    def test_codes_beside_a_bfloat_staged_in_float(self) -> None:
+        """MPP pairs no float32 tile with 4-bit codes: beside a bfloat left
+        staged into one, the codes stay a computed operand.  Today the codes
+        beside a computed left also arrive masked, which no 4-bit view
+        matches, so this holds the outcome whatever form they take; the
+        check in ``_nibble_view`` is what keeps it when they don't."""
+        torch.manual_seed(0)
+        d = torch.randn(40, device=DEVICE)
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, code, msl = _run(
+            nibble_float_staged_left,
+            (d, wpt, 256, False),
+            helion.Config(block_sizes=[32, 32, 64], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertTrue(_staged_as_float(msl))
+        self.assertNotIn("4b_format", msl)
+        _close(out, _bf(d)[:, None] * _nibble_codes(wpt, signed=True).sum(1))
+
     def test_codes_of_a_unit_stride_k_dim(self) -> None:
         """[K / 2, N] bytes whose K dim has unit stride, unpacked as [K, N]."""
         torch.manual_seed(0)
@@ -11586,6 +11635,196 @@ class TestMppNibbles(_MppCase):
         )
         self._viewed(msl, "uint4b_format")
         _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+
+@helion.kernel(**S)
+def mixed_acc(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A float32 accumulation of operands of two float dtypes."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def mixed_full_k(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Operands of two float dtypes over a ``:`` K: one op."""
+    m, _ = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        out[tm, tn] = hl.dot(x[tm, :], y[:, tn])
+    return out
+
+
+@helion.kernel(**S)
+def mixed_tile_products(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Each K tile's product of operands of two float dtypes, without an
+    acc, added into a float32 carry."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            acc = acc + hl.dot(x[tm, tk], y[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def nibble_f32_left(x: torch.Tensor, wpt: torch.Tensor) -> torch.Tensor:
+    """float32 activations times unsigned codes converted to half: MPP has
+    no float x uint4b op, so the codes stay a computed half operand."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            byte = wpt[tn, tk.index // 2].to(torch.int32)
+            nib = (byte >> ((tk.index % 2) * 4)[None, :]) & 0xF
+            acc = hl.dot(x[tm, tk], nib.to(torch.float16).T, acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def mixed_zero_point(
+    xq: torch.Tensor,
+    q: torch.Tensor,
+    sx: torch.Tensor,
+    xs: torch.Tensor,
+    sw: torch.Tensor,
+    bw: torch.Tensor,
+) -> torch.Tensor:
+    """W4A8 with one activation scale per row: the int8 products' carry,
+    then the zero-point term as a float32 x float16 matmul over the groups
+    (``xs [M, G]`` by ``bw [G, N]``)."""
+    m, k = xq.size()
+    n = q.size(1)
+    groups = xs.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            w = (q[tk, tn].to(torch.int32) - 8).to(torch.int8)
+            d = hl.dot(xq[tm, tk], w, out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * sw[tk.begin // 32, tn][None, :]
+        zp = hl.zeros([tm, tn], dtype=torch.float32)
+        for tg in hl.tile(groups):
+            zp = hl.dot(xs[tm, tg], bw[tg, tn], acc=zp)
+        out[tm, tn] = acc * sx[tm][:, None] + zp
+    return out
+
+
+@_requires_mps
+class TestMppMixedFloats(_MppCase):
+    """MPP multiplies any two of half, bfloat and float into float: an
+    hl.dot of two float dtypes is an op too, not a reason to keep every
+    matmul of the kernel on the scalar contraction."""
+
+    def test_two_float_dtypes(self) -> None:
+        torch.manual_seed(0)
+        for a, b in (
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+            (torch.bfloat16, torch.float16),
+            (torch.float16, torch.bfloat16),
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+        ):
+            with self.subTest(a=a, b=b):
+                x = torch.randn(48, 96, device=DEVICE).to(a)
+                y = torch.randn(96, 40, device=DEVICE).to(b)
+                out, code, _ = _run(
+                    mixed_acc, (x, y), helion.Config(block_sizes=[16, 16, 32])
+                )
+                self._assert_mpp(code)
+                # At float32 precision, as the scalar contraction was: rounding
+                # the float32 operand to the other dtype first would be off by
+                # 2e-4 (half) to 2e-3 (bfloat) of the largest output.
+                ref = _d(x) @ _d(y)
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-5 * ref.abs().max().item(), rtol=0
+                )
+        x = torch.randn(48, 96, device=DEVICE).half()
+        y = torch.randn(96, 40, device=DEVICE)
+        for kernel, config in (
+            (mixed_full_k, helion.Config(block_sizes=[16, 16])),
+            (mixed_tile_products, helion.Config(block_sizes=[16, 16])),
+        ):
+            with self.subTest(kernel=kernel.name):
+                out, code, _ = _run(kernel, (x, y), mpp_only(kernel, (x, y), config))
+                self.assertIn("_helion_mpp_run(", code)
+                _close(out, _d(x) @ _d(y))
+        # A computed float16 lhs beside a float32 rhs, formerly a test of the
+        # scalar contraction.
+        x16, y32 = _randn(32, 48), _randn(48, 40, dtype=torch.float32)
+        out, code, _ = _run(dot_mixed_dtypes, (x16, y32), None)
+        self.assertIn("_helion_mpp_run(", code)
+        _close(out, (2 * _d(x16)) @ _d(y32))
+
+    def test_bfloat_staged_in_float_beside_half_codes(self) -> None:
+        """A bfloat left staged into a float32 tile beside codes converted to
+        half: no 4-bit view, both operands staged, on MPP.  As in
+        TestMppNibbles.test_codes_beside_a_bfloat_staged_in_float, the codes
+        also arrive masked today; the test holds the outcome."""
+        torch.manual_seed(0)
+        d = torch.randn(40, device=DEVICE)
+        wpt = torch.randint(0, 256, (48, 128), dtype=torch.uint8, device=DEVICE)
+        out, code, msl = _run(
+            nibble_float_staged_left,
+            (d, wpt, 256, True),
+            helion.Config(block_sizes=[32, 32, 64], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertTrue(_staged_as_float(msl))
+        self.assertNotIn("4b_format", msl)
+        _close(out, _bf(d)[:, None] * _nibble_codes(wpt, signed=True).sum(1))
+
+    def test_float32_left_beside_codes(self) -> None:
+        """MPP pairs 4-bit codes with a half, bfloat or int8 left only: a
+        float32 left keeps the codes a computed half operand, on MPP."""
+        torch.manual_seed(0)
+        x = torch.randn(48, 256, device=DEVICE)
+        wpt = torch.randint(0, 256, (64, 128), dtype=torch.uint8, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 32, 64], metal_matmul="mpp")
+        out, code, msl = _run(nibble_f32_left, (x, wpt), config)
+        self.assertIn("_helion_mpp_run(", code)
+        self.assertNotIn("4b_format", msl)
+        _close(out, _d(x) @ _nibble_codes(wpt, signed=False).T)
+
+    def test_zero_point_of_two_dtypes(self) -> None:
+        """Both of a per-row W4A8 kernel's matmuls on MPP with a float16
+        zero-point plane beside float32 group sums."""
+        torch.manual_seed(0)
+        m, k, n = 40, 96, 48
+        g = k // 32
+        xq = torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE)
+        q = torch.randint(0, 16, (k, n), dtype=torch.uint8, device=DEVICE)
+        sx = torch.rand(m, device=DEVICE) * 0.01 + 1e-3
+        xs = torch.randn(m, g, device=DEVICE)
+        sw = torch.rand(g, n, device=DEVICE) * 0.02
+        bw = (torch.randn(g, n, device=DEVICE) * 0.01).half()
+        out, code, msl = _run(
+            mixed_zero_point,
+            (xq, q, sx, xs, sw, bw),
+            helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp"),
+        )
+        # Both matmuls run on MPP (the carry's fold is a third tensor).
+        self.assertEqual(code.count("_helion_mpp_run("), 2)
+        self.assertIn("tensor<device half", msl)
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(xq).view(m, g, 32), (_d(q) - 8).view(g, 32, n)
+        )
+        ref = (tiles * _d(sw)[:, None, :]).sum(0) * _d(sx)[:, None] + _d(xs) @ _d(bw)
+        _close(out, ref)
 
 
 @_requires_mps
@@ -15981,8 +16220,6 @@ class TestMppWholeKDotRejects(_WholeKDotCase):
             _randn(48, 48, dtype=torch.bfloat16),
         )
         self._scalar(dot_bf16_out, (xb, yb), None, _mm(xb, yb))
-        y32 = _randn(48, 40, dtype=torch.float32)
-        self._scalar(dot_mixed_dtypes, (x, y32), None, (2 * xd) @ y32.cpu().double())
         # A float32 out_dtype over a float16 acc: the product sum, rounded to
         # float32, adds to the acc, whose dtype the result takes.
         xh, yh = _randn(32, 48).half(), _randn(48, 40).half()

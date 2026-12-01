@@ -550,6 +550,9 @@ def _grid_layout(
         or group.fold is not None
         or group.product is not None
         or group.batch_block is not None
+        # Operands of two float dtypes (``mpp_matmul._check_dtypes``) take
+        # the cooperative op, as in :func:`_register_op`.
+        or group.lhs.dtype != group.rhs.dtype
         or group.k_factor != 1
         # A staged seed, a materialization or a staged vector reads the
         # accumulator over the whole tile, not one SIMD group's sub-tile.
@@ -665,6 +668,9 @@ def _register_op(
         or group.batch_block is not None
         or group.k_factor != 1
         or not group.lhs.dtype.is_floating_point
+        # Operands of two float dtypes (``mpp_matmul._check_dtypes``) take
+        # the cooperative op: register runs over them are untested.
+        or group.lhs.dtype != group.rhs.dtype
         or _nibble_group(group)
     ):
         return None
