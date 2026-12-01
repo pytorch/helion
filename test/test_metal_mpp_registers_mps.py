@@ -191,7 +191,7 @@ class TestMppRegisters(unittest.TestCase):
                     # others only those whose window saves loads do (3-bit
                     # codes 8 K positions apart on an M4's).
                     self.assertTrue(windowed)
-                self.assertEqual("_helion_masked(w[" in msl, k != 1024 or not windowed)
+                self.assertEqual("_helion_masked(w[" in msl, k != 1024)
                 self.assertNotIn("_mbw", plain_msl)
                 self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
                 self._close(out, affine_reference(args, torch.float16))

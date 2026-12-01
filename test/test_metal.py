@@ -7895,9 +7895,11 @@ class TestMetalDeferredGroupSum(unittest.TestCase):
 class TestMetalTileMaskElision(unittest.TestCase):
     """A tile whose block divides its extent drops its bounds mask when the
     launch runs exactly its threads on its axis (``mask_elision``), and no
-    free ``hl.arange`` claims threads of its own.  A kernel with MPP ops, or
-    whose launch refutes the dispatch's plan, takes the uniform rule: every
-    thread axis of every strategy has one extent."""
+    free ``hl.arange`` claims threads of its own, and MPP's staging writes
+    and element loops then drop their in-tile checks
+    (``MetalBackend.tile_index_inside``).  A fragment kernel, or one whose
+    launch refutes the dispatch's plan, takes the uniform rule: every thread
+    axis of every strategy has one extent."""
 
     def test_welford_drops_every_mask(self) -> None:
         weight, bias, x = _welford_args(64, 1024, torch.bfloat16)
@@ -8011,30 +8013,29 @@ class TestMetalTileMaskElision(unittest.TestCase):
         torch.testing.assert_close(centred.cpu(), expected.float())
         torch.testing.assert_close(doubled, x * 2.0)
 
-    def test_mpp_kernels_keep_their_masks(self) -> None:
-        """A cooperative accumulator holds the tile in MPP's layout, so the
-        Scalar statements its element loop re-runs keep their masks."""
+    def test_mpp_kernels_drop_masks_per_axis(self) -> None:
+        """A cooperative accumulator's element loop re-runs the Scalar
+        statements at elements inside the tile, so an MPP kernel drops its
+        masks per axis like any other."""
         x = torch.randn(64, 64, device=DEVICE)
         y = torch.randn(64, 64, device=DEVICE)
         w = torch.randn(64, device=DEVICE)
         expected = (x.cpu().double() @ y.cpu().double()) * w.cpu().double()
-        for kernel, config, masks in (
+        for kernel, config in (
             (
                 mm_scale_cols,
                 helion.Config(
                     block_sizes=[32, 32, 32], num_threads=[32, 1, 0], num_warps=4
                 ),
-                ["mask_0", "mask_1", "mask_2"],
             ),
             (
                 grid_mm_scale_cols,
                 helion.Config(block_sizes=[16, 16, 16], num_threads=[16, 16, 1]),
-                ["mask_1", "mask_2", "mask_3"],
             ),
         ):
             with self.subTest(kernel=kernel.fn.__name__):
                 bound = kernel.bind((x, y, w))
-                self.assertEqual(_tile_masks(bound.to_code(config)), masks)
+                self.assertEqual(_tile_masks(bound.to_code(config)), [])
                 torch.testing.assert_close(
                     bound.compile_config(config)(x, y, w).cpu().double(),
                     expected,

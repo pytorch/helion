@@ -476,7 +476,7 @@ class MetalBackend(Backend):
         #: per-axis elision (``MaskElisionRefuted``); set by ``MetalRetry``.
         self.uniform_masks = False
         self._uniform_extent: int | None = None
-        #: Whether this pass may elide masks per axis: not under MPP ops.
+        #: Whether this pass may elide masks per axis (``pre_codegen``).
         self._per_axis_masks = False
         # The config's ``threadgroup_budget``, its num_warps and whether its
         # tiles take one SIMD group (``search_surface.fragment_tiles``), set
@@ -661,16 +661,39 @@ class MetalBackend(Backend):
         a literal extent, recorded so that ``launcher_keyword_args`` checks
         the launch runs exactly that many threads on the axis: then no thread
         of the tile indexes past it.  A tile on no thread axis indexes the
-        same element on every thread.  A kernel with MPP ops keeps the
-        uniform rule: their staging writes and materialization reads bound a
-        wider sibling's surplus threads with the masks of the tiles beside
-        them."""
+        same element on every thread."""
         if thread_axis is None or self._uniform_rule():
             return True
         if thread_extent is None:
             return False
         self._elided_masks.append((block_id, thread_axis, thread_extent))
         return True
+
+    def tile_index_inside(
+        self,
+        block_id: int,
+        thread_axis: int | None,
+        threads: int,
+        lanes: int,
+        tile: int,
+    ) -> bool:
+        """Whether a thread's index within a ``tile``-wide block, its thread
+        on ``thread_axis`` (of ``threads``) times ``lanes`` plus its lane,
+        surely lies inside the tile, so MPP's staging writes and
+        materialization reads need no bound on it (``mpp_matmul._in_tile``).
+        Only a wider sibling's surplus threads on the axis index past it.
+        Under the uniform rule a tile has none unless its masks are forced;
+        under the per-axis rule, when the block's threads times lanes are
+        its tile (a block on no thread axis has one thread), recorded like
+        an elided mask so that the launch confirms the axis runs exactly
+        those threads (``launcher_keyword_args``)."""
+        if self.force_tile_mask():
+            return False
+        if self._uniform_rule():
+            return True
+        if threads * lanes != tile:
+            return False
+        return self.allows_elided_tile_mask(block_id, thread_axis, threads)
 
     def launches_surplus_tile_threads(self) -> bool:
         # Each launch axis takes the largest extent among the strategies that
@@ -1175,10 +1198,17 @@ class MetalBackend(Backend):
         self._mask_elision = not self.free_arange_plan
         self._elided_masks = []
         self._uniform_extent = self._uniform_thread_extent(tile_strategy)
-        # MPP's staging and materialization bound a sibling's surplus threads
-        # through the tile masks of the strategies they share an axis with.
+        # MPP's staging and materialization bound a block's index within its
+        # tile under the per-axis rule too (``tile_index_inside``).  Fragment
+        # runs keep the uniform rule: on an M5 Max, held_bfloat's 64 x 64 x 32
+        # fragment tile on 4 x 8 threads stores wrong values once its
+        # always-true store masks drop, or under any guard the compiler can
+        # fold, and right ones under the masks' index bounds alone
+        # (TestFragmentNax.test_held).
         self._per_axis_masks = not (
-            self.mpp_plan is not None and self.mpp_plan.by_matmul
+            self.mpp_plan is not None
+            and self.mpp_plan.by_matmul
+            and self.mpp_plan.fragment is not None
         )
 
     def _uniform_thread_extent(self, tile_strategy: TileStrategyDispatch) -> int | None:

@@ -16,6 +16,10 @@ generates the kernel again under the earlier rule, which drops masks only
 when every thread axis of every strategy has one extent, so no axis can
 have surplus threads whichever one the code lands on.
 
+MPP's staging writes and materialization reads skip their checks that an
+index lies inside its tile on the same records
+(``MetalBackend.tile_index_inside``); fragment runs keep the uniform rule.
+
 The per-axis rule matters for any launch that isn't square: a GEMV that
 lays 32 word columns of its weights beside 8 threads of its K split kept
 every mask under the uniform rule, and its masked loads ran it 1.4-1.7x

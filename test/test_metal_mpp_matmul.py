@@ -11866,7 +11866,7 @@ _FENCED = (
     r"threadgroup_barrier\(mem_flags::mem_threadgroup\);"
 )
 #: Of the threads that hold a vector element, one writes it.
-_OWNED = r"_mpp_owner\w*\)\) \{ _mpp_vec"
+_OWNED = r"_mpp_owner\w*\)+ \{ _mpp_vec"
 
 
 def _vec(dtype: str) -> str:
@@ -12954,7 +12954,7 @@ class TestMppEpilogueVectors(unittest.TestCase):
                 vecs=(),
                 mats=1,
             )
-            self.assertRegex(msl, r"_mpp_owner\)\) \{ _mpp_mat\[")
+            self.assertRegex(msl, r"_mpp_owner\)+ \{ _mpp_mat\[")
         self._check(
             own_rownorm, (x, y), None, rt / (rt.abs().sum(-1, keepdim=True) + 1), mats=1
         )
@@ -17045,7 +17045,7 @@ class TestMppLaneDistribution(unittest.TestCase):
                 self.assertNotIn("_mpp_lanes_", msl)
 
 
-# --- Uniform launches: masks the shared per-tile rule proves true ----------
+# --- Launches that run exactly each tile's threads: masks proved true -----
 
 
 @helion.kernel(**S)
@@ -17117,8 +17117,8 @@ class TestMppUniformLaunch(_MppCase):
     """When every strategy of a planner MPP kernel has one thread extent, the
     launch has no surplus threads: a block whose extent divides it drops its
     masks, and a tile loop's staging writes and materialized-tile reads
-    drop their in-tile checks.  Each config's launch is asserted, since only
-    a uniform one takes this path."""
+    drop their in-tile checks.  Each config's launch is asserted, since the
+    proof rests on it (``TestMppPerAxisLaunch``: two extents)."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -17207,10 +17207,36 @@ class TestMppUniformLaunch(_MppCase):
 
 
 @_requires_mps
+class TestMppPerAxisLaunch(_MppCase):
+    """A launch of two thread extents that runs exactly each tile's threads
+    on its axis proves the same: its masks drop, and so do its staging
+    writes' in-tile checks (``MetalBackend.tile_index_inside``)."""
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+
+    def test_two_thread_extents(self) -> None:
+        """int4_gemm launched as 16 x 8 or 8 x 16, the packed weight staged
+        as the two parts of each byte: each tile's block divides its extent
+        on exactly its threads, so neither its loads nor its staging writes
+        check bounds."""
+        config = helion.Config(block_sizes=[128, 16, 16], num_warps=4)
+        for m, launch in ((1, (16, 8, 1)), (16, (8, 16, 1))):
+            lhs, rhs, ref = _int4_args(m, 256, 128)
+            with self.subTest(m=m):
+                out, code, msl = _run(int4_gemm, (lhs, rhs), config)
+                _close(out, ref)
+                self.assertIn(f"_block_dims={launch}", code)
+                self.assertNotRegex(msl, _masked_load("B"))
+                self.assertNotRegex(msl, r"\(indices_\d+ - offset_\d+\) < \d+\)")
+                self.assertRegex(msl, r"if \((true|_mpp_owner)\) \{ _mpp_tile\[")
+
+
+@_requires_mps
 class TestMppUniformLaunchKeepsMasks(_MppCase):
     """What a uniform launch doesn't prove stays checked: an extent that
-    doesn't divide its block, a launch with two thread extents, and kernels
-    whose free ``hl.arange`` claims threads no strategy owns."""
+    doesn't divide its block, and kernels whose free ``hl.arange`` claims
+    threads no strategy owns."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -17233,19 +17259,6 @@ class TestMppUniformLaunchKeepsMasks(_MppCase):
                 _close(out, ref)
                 self.assertIn(f"_block_dims={launch}", code)
                 self.assertRegex(msl, r"\bindices_\d+ < 3\)")
-
-    def test_two_thread_extents(self) -> None:
-        """int4_gemm launched as 16 x 8 or 8 x 16 keeps its tile masks and
-        its staging write's in-tile checks."""
-        config = helion.Config(block_sizes=[128, 16, 16], num_warps=4)
-        for m, launch in ((1, (16, 8, 1)), (16, (8, 16, 1))):
-            lhs, rhs, ref = _int4_args(m, 256, 128)
-            with self.subTest(m=m):
-                out, code, msl = _run(int4_gemm, (lhs, rhs), config)
-                _close(out, ref)
-                self.assertIn(f"_block_dims={launch}", code)
-                self.assertRegex(msl, _masked_load("B"))
-                self.assertRegex(msl, r"if \(\(\(\(indices_\d+ - offset_\d+\) < 128\)")
 
     def test_threads_no_strategy_owns(self) -> None:
         """Free ``hl.arange`` rows keep their masks at a launch whose
@@ -17376,7 +17389,7 @@ def _assert_one_writer(case: unittest.TestCase, code: str, msl: str) -> None:
 
 #: A staging write that an owner test pins, in a lane loop from 0.
 _OWNED_LANES = (
-    r"for \(int \w*lane_\d+ = 0;[^{]*\{[^}]*_mpp_owner\w*\)\) \{ _mpp_(tile|seed)"
+    r"for \(int \w*lane_\d+ = 0;[^{]*\{[^}]*_mpp_owner\w*\)+ \{ _mpp_(tile|seed)"
 )
 
 
