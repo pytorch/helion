@@ -780,7 +780,7 @@ class TestFragmentConfig(unittest.TestCase):
                     g,
                 ),
                 fragment_config([16, 16, 256]),
-                "its 32 MMA steps are unrolled (max 16)",
+                "its 32 MMA steps are unrolled (max 16); use a smaller K block",
             ),
         ):
             with (

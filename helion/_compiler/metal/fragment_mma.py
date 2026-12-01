@@ -424,8 +424,11 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
     """Raise ``BackendUnsupported`` unless the fragment run lowers the group:
     a matmul whose K is a block, accumulated across its K loop, a per-K-tile
     product, or one run over a ``:`` K whose extent fits a fragment K tile
-    (:func:`k_tile_refusal`; a config can't change it, so the search offers
-    fragments only when it fits), whose result is read only by element
+    of the 8x8 atom, or, for an aten matmul, of the 16x16 atom where a
+    plan may take that one (:func:`k_tile_refusal`,
+    :func:`_nax_takes_k_tile`; a config can't change the extent, so the
+    search offers fragments only when it fits one of them), whose result
+    is read only by element
     loops (stores and in-place updates, no Scalar read and no staged
     vector), whose computed operands a lane recomputes at any element: from
     loads, iotas, tile indices, constants, 0-d values and element-wise ops,
@@ -448,10 +451,13 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
         refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
     if group.k_factor != 1:
         refuse("a matmul over a K held as per-thread parts")
-    if not group.levels and not is_tile_product(group):
-        k = _whole_k_tile(group.k_block)
-        if k is not None and (why := k_tile_refusal(k)) is not None:
-            refuse(f"a matmul over a ':' K: {why}")
+    k = _whole_k(group)
+    if (
+        k is not None
+        and (why := k_tile_refusal(k)) is not None
+        and not _nax_takes_k_tile(group, plan, k)
+    ):
+        refuse(f"a matmul over a ':' K: {why}")
     if group.mats:
         refuse("a matmul whose result is read in the Scalar layout")
     if any(g is group for g in plan.by_vec.values()):
@@ -489,6 +495,24 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
                 f"the operand {node.name}, computed from a load of a tensor the "
                 "kernel writes"
             )
+
+
+def _nax_takes_k_tile(group: MppGroup, plan: MppPlan, k: int) -> bool:
+    """Whether the 16x16 atom could run ``group`` over a ':' K of ``k``
+    that the 8x8 atom refuses: a K of 256 is 32 of the 8x8 atom's 8-deep
+    steps but 8 of the 16x16 atom's 32-deep ones.  Whether ``plan`` takes
+    that atom depends on the config as well (:func:`nax_refusal`); a plan
+    that keeps the 8x8 atom is refused when its run is built
+    (:func:`fragment_grid`).  An ``hl.dot`` keeps the 8x8 atom's bound:
+    refused here, it stays on the scalar contraction
+    (``mpp_matmul._takes_dots``), where a refusal when its run is built
+    would fail a config that compiles without it."""
+    return (
+        group.matmul.target is not dot
+        and nax_available()
+        and nax_operands(plan.groups())
+        and k_tile_refusal(k, ATOM_NAX) is None
+    )
 
 
 def chain_source(group: MppGroup, side: int, plan: MppPlan) -> MppGroup:
@@ -669,6 +693,15 @@ def _whole_k_tile(block: int) -> int | None:
     return env.backend.static_rdim_size(max(1, env.block_sizes[block].size_hint()))
 
 
+def _whole_k(group: MppGroup) -> int | None:
+    """The K tile of ``group``'s one run over a ``:`` K when no config
+    changes it (:func:`_whole_k_tile`), or None: a K loop's block or a
+    per-K-tile product, or a K a config sizes."""
+    if group.levels or is_tile_product(group):
+        return None
+    return _whole_k_tile(group.k_block)
+
+
 def fragment_grid(
     group: MppGroup, m: int, n: int, k: int, atom: FragmentAtom = ATOM_8X8
 ) -> tuple[int, int, int]:
@@ -684,7 +717,13 @@ def fragment_grid(
             f"a fragment matmul tile {m}x{n}x{k}: M and N must be multiples of {edge}"
         )
     if (why := k_tile_refusal(k, atom)) is not None:
-        raise metal_unsupported(f"{why}; use a smaller K block")
+        if _whole_k(group) is None:
+            raise metal_unsupported(f"{why}; use a smaller K block")
+        # A ':' K has no block a config changes (_nax_takes_k_tile).
+        raise metal_unsupported(
+            f"{why}; the 16x16 atom takes this ':' K in 32-deep steps, at 16 "
+            "rows a SIMD group in whole 16x16 blocks, or use metal_matmul='mpp'"
+        )
     rows, cols, flipped = (
         (n // 8, m // 8, 1) if transposed(group) else (m // 8, n // 8, 0)
     )
