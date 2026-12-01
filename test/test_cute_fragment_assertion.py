@@ -12,6 +12,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 import torch
+from torch._decomp import decompositions
 
 import helion
 from helion import exc
@@ -97,7 +98,21 @@ def _check_captured_scalar(
     return out
 
 
+def _binary_cross_entropy_asserts_its_range() -> bool:
+    """Whether PyTorch's decomposition of ``binary_cross_entropy`` asserts
+    that its input lies in [0, 1], as the 2.16 nightlies do; in 2.15 and
+    before the check is a comment, and the decomposition returns a NaN."""
+    try:
+        decompositions.binary_cross_entropy(torch.tensor([2.0]), torch.tensor([0.0]))
+    except RuntimeError:
+        return True
+    return False
+
+
 def test_assertions_in_binary_cross_entropy_decomposition():
+    if not _binary_cross_entropy_asserts_its_range():
+        pytest.skip("this PyTorch's binary_cross_entropy decomposition asserts nothing")
+
     @helion.kernel(backend="cute", static_shapes=True)
     def loss(x: torch.Tensor, target: torch.Tensor):
         out = torch.empty_like(x)
