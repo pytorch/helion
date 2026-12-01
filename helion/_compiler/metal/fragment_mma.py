@@ -1899,9 +1899,13 @@ def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
     tensors = [
         f"auto _nax_a = _nax_op.get_left_input_cooperative_tensor<{t}, {t}, float>();",
         f"auto _nax_b = _nax_op.get_right_input_cooperative_tensor<{t}, {t}, float>();",
+        # The operands' types without their address space: in a template
+        # function, as MLX's export wraps the body (``MetalLaunch.to_mlx``),
+        # decltype keeps ``thread`` and no destination overload matches.
         (
             "auto _nax_c = _nax_op.get_destination_cooperative_tensor"
-            "<decltype(_nax_a), decltype(_nax_b), float>();"
+            "<metal::remove_addrspace_t<decltype(_nax_a)>, "
+            "metal::remove_addrspace_t<decltype(_nax_b)>, float>();"
         ),
     ]
     lines: list[str] = []

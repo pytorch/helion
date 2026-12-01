@@ -75,6 +75,9 @@ class TestFragmentNax(TestCase):
         element's column as the atom's lane holds it."""
         msl = _render(views_epilogue, _views(), fragment_config([32, 32, 64]))
         self.assertEqual(msl.count("_nax_op.run(_nax_a, _nax_b, _nax_c);"), 8)
+        # The destination names its operands' types without the address
+        # space decltype keeps in MLX's template function (test_metal_export_mlx).
+        self.assertIn("metal::remove_addrspace_t<decltype(_nax_a)>", msl)
         self.assertEqual(_descriptors(msl), {"false, false"})
         self.assertIn("float acc[32];", msl)
         self.assertIn("int _e_n = 16 * ((_fi >> 3) % 2) + 2 * _fn + (_fi & 3);", msl)
