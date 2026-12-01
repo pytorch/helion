@@ -118,6 +118,18 @@ def _widen_k(config: Config, block: int) -> bool:
     return isinstance(size, int) and extent is not None and extent % size == 0
 
 
+def _nibble_k(config: Config, block: int) -> bool:
+    """Whether a K loop over ``block`` runs its cooperative ops on 4-bit
+    codes (``mpp_matmul._nibble_view``): the config's tile of it is a
+    multiple of 32, which ``matmul2d`` requires of sub-byte element types
+    (``MPPTensorOpsMatMul2dImpl.h``), and at most one op's K."""
+    from ..compile_environment import CompileEnvironment
+    from .mpp_matmul import MAX_OP_TILE
+
+    size = CompileEnvironment.current().block_sizes[block].from_config(config)
+    return isinstance(size, int) and size % 32 == 0 and size <= MAX_OP_TILE[2]
+
+
 def threadgroup_budget(config: Config, device_ir: DeviceIR | None = None) -> int:
     """The threads a launch may use: ``num_warps`` SIMD groups, at most
     Metal's 1024, and at least what the reduction dims' lane forms need
@@ -843,7 +855,9 @@ class MetalBackend(Backend):
         with HostFunction.current().lent_device_ir(device_ir):
             mpp_graphs = [i.copy() for i in device_ir.graphs]
             try:
-                mpp = plan_mpp_matmuls(mpp_graphs, set())
+                # 4-bit codes as the views an MPP config's K tiles of 32 to
+                # 256 read (``_nibble_k``), not as staged operands.
+                mpp = plan_mpp_matmuls(mpp_graphs, set(), nibble_k=lambda block: True)
             except exc.BackendUnsupported:
                 mpp = None
             fragment_graphs = [i.copy() for i in device_ir.graphs]
@@ -1180,6 +1194,7 @@ class MetalBackend(Backend):
                 functools.partial(_widen_k, config),
                 REGISTER_LOWERING if metal_matmul(config) == "mpp" else None,
                 self.invariant_views,
+                functools.partial(_nibble_k, config),
             )
             self.mpp_plan_refused = False
         if metal_matmul(config) == "mpp":

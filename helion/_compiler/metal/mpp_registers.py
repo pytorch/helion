@@ -433,6 +433,8 @@ def register_run_spec(
     a word of packed codes per element of a row in K order.  ``affine``
     False keeps the op off the affine split."""
     plan = current_plan()
+    if _nibble_group(group):
+        return None
     threads = math.prod(cg.launch_thread_axis_sizes().values())
     if threads != SIMD_WIDTH:
         assert plan.split == 1
@@ -640,6 +642,15 @@ def _affine_candidate(atom: Atom, sides: tuple[str, str]) -> bool:
     return sides[1] == "reg" and atom.left == "half" and atom.right == "float"
 
 
+def _nibble_group(group: MppGroup) -> bool:
+    """Whether an operand of the group's op is a 4-bit view, which the
+    cooperative op reads itself (``mpp_matmul._nibble_view``)."""
+    return any(
+        o.view is not None and o.view.nibbles is not None
+        for o in (group.lhs, group.rhs)
+    )
+
+
 def _register_op(
     group: MppGroup, plan: MppPlan, block_m: int, block_n: int, k: int
 ) -> tuple[Atom, tuple[str, str]] | None:
@@ -654,6 +665,7 @@ def _register_op(
         or group.batch_block is not None
         or group.k_factor != 1
         or not group.lhs.dtype.is_floating_point
+        or _nibble_group(group)
     ):
         return None
     kinds: list[str] = []
