@@ -27,6 +27,7 @@ from ..backend import BackendState
 from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
+from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
@@ -1996,9 +1997,16 @@ class MetalBackend(Backend):
             settings.autotune_budget_seconds = original_budget
 
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
+        from ..compile_environment import CompileEnvironment
+        from ..device_function import DeviceFunction
         from .free_arange import check_free_arange_launch
         from .mpp_matmul import check_mpp_launch
 
+        if CompileEnvironment.current().settings.fast_math:
+            # MSL emission takes the setting's max, min and folds.
+            DeviceFunction.current().codegen.ensure_module_statements(
+                f"{FAST_MATH_GLOBAL} = True"
+            )
         dims = self._launch_dims()
         if self._uniform_rule() and self._uniform_extent is not None:
             assert all(dim in (1, self._uniform_extent) for dim in dims), (
@@ -2019,7 +2027,6 @@ class MetalBackend(Backend):
             if self.mpp_plan.fragment is None and (
                 self.mpp_plan.lines or self.mpp_plan.line_seeds
             ):
-                from ..compile_environment import CompileEnvironment
                 from .mpp_lines import publish_lines
 
                 publish_lines(

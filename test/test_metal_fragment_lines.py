@@ -20,6 +20,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import matmul_softmax
+from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import row_lse
 import helion.language as hl
@@ -285,6 +286,20 @@ class TestFragmentLines(TestCase):
         msl = render_msl(row_sums, (x, y), fragment_config([16, 16]))
         _assert_lines(msl)
         self.assertIn("if (_fn == 0) {", msl)
+
+    def test_fast_math_folds(self) -> None:
+        """Under ``fast_math`` the row max folds with MSL's ``max``, over a
+        lane's elements and the row's lanes, with no tie-break of +0
+        against -0; the row sum folds as before."""
+        x = torch.randn(13, 32, dtype=torch.float16)
+        y = torch.randn(32, 32, dtype=torch.float16)
+        msl = render_msl(matmul_softmax_fast, (x, y), fragment_config([16, 16]))
+        _assert_lines(msl)
+        self.assertNotIn("as_type<uint>(_lr)", msl)
+        self.assertNotIn("::c10::metal::max(_lr", msl)
+        self.assertIn("::metal::max(_lr, ", msl)
+        self.assertIn("_lr = ::metal::max(_lr, simd_shuffle_xor(_lr, 1));", msl)
+        self.assertIn("_lr = (_lr + simd_shuffle_xor(_lr, 8));", msl)
 
     def test_one_row_block(self) -> None:
         """A one-row M block grows to an 8-row fragment, whose rows past

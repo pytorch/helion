@@ -47,6 +47,7 @@ from helion._testing.metal_fragment import jagged_args
 from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import matmul_softmax
+from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
@@ -658,9 +659,11 @@ class TestFragmentMma(unittest.TestCase):
         running row max before each N tile's op."""
         x = torch.randn(13, 32, device=DEVICE, dtype=torch.float16)
         y = torch.randn(32, 32, device=DEVICE, dtype=torch.float16)
-        out, msl = _run(matmul_softmax, (x, y), fragment_config([16, 16]))
-        self._close(out, torch.softmax(x.cpu().double() @ y.cpu().double(), 1))
-        self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
+        ref = torch.softmax(x.cpu().double() @ y.cpu().double(), 1)
+        for kernel in (matmul_softmax, matmul_softmax_fast):
+            out, msl = _run(kernel, (x, y), fragment_config([16, 16]))
+            self._close(out, ref)
+            self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
         xf = torch.randn(13, 32, device=DEVICE) * 0.3
         yf = torch.randn(32, 40, device=DEVICE) * 0.3
         out, msl = _run(row_lse, (xf, yf), fragment_config([16, 16]))

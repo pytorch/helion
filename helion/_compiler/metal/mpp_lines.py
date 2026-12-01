@@ -35,7 +35,6 @@ import math
 from typing import TYPE_CHECKING
 
 from ..ast_extension import statement_from_string
-from ..compile_environment import CompileEnvironment
 from ._constants import SIMD_WIDTH
 from .coop_layout import RowElements
 from .coop_layout import RowLayout
@@ -57,9 +56,6 @@ if TYPE_CHECKING:
 #: for each group's op over such a block.
 LINES_GLOBAL_PREFIX = "_METAL_MPP_LINES_"
 ROWS_GLOBAL_PREFIX = "_METAL_MPP_ROWS_"
-#: Set (True) when the kernel's ``fast_math`` lets max and min lines fold
-#: without NaN tests (:func:`fast_folds`).
-FAST_GLOBAL = "_METAL_MPP_FAST_FOLDS"
 #: The threadgroup buffer of the line reductions' exchanges, sized at MSL
 #: emission (``EmitState.line_exchange``).
 LINE_EXCHANGE = "_mpp_lx"
@@ -126,8 +122,6 @@ def publish_lines(plan: MppPlan, block_dims: tuple[int, ...], on_gpu: bool) -> N
                     f"{(block, elements.capacity, elements.slots)!r}"
                 )
             )
-    if blocks and CompileEnvironment.current().settings.fast_math:
-        statements.append(statement_from_string(f"{FAST_GLOBAL} = True"))
     # Each line reduction over rows that several SIMD groups hold takes its
     # exchange's two halves (:func:`_exchange`), counted in the threadgroup
     # memory before MSL emission (``MetalBackend.finalize_kernel_def``).
@@ -177,13 +171,6 @@ def read_globals(
                 RowElements(capacity, tuple(slots)),
             )
     return lines, rows
-
-
-def fast_folds(fn_globals: dict[str, object]) -> bool:
-    """Whether :func:`publish_lines` recorded that the kernel's
-    ``fast_math`` lets max and min lines fold with MSL's ``max`` and
-    ``min``."""
-    return fn_globals.get(FAST_GLOBAL) is True
 
 
 def root_rows(state: EmitState, root: str) -> tuple[RowLayout, RowElements] | None:
