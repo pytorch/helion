@@ -32,7 +32,8 @@ DEFAULT_OPTIONS: dict[str, object] = {
     #     @triton.jit
     #     def triton_poi_fused_relu_0(in_ptr0, out_ptr0, xnumel, XBLOCK : tl.constexpr):
     # where with it
-    #     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="quick")
+    #     @helion.kernel(backend="cute", static_shapes=True, autotune_effort="quick",
+    #                    autotuner_fn=helion.inductor.tuner.autotuner_fn)
     #     def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
     "cuda_backend": "helion",
     # No device assert of an indirect index, which a Helion kernel cannot emit.

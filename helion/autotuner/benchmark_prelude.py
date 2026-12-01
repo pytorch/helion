@@ -396,19 +396,34 @@ class BenchmarkPrelude:
             ) from error
 
 
+def read_prelude(path: str) -> BenchmarkPrelude:
+    """The prelude ``BenchmarkPrelude.save`` wrote, as one a search in this
+    process can be timed behind (``timed_behind``): the steps' functions
+    loaded as the worker loads a candidate's, the arguments with the storage
+    they shared where they were saved. helion.inductor's tuner process reads
+    the prelude its parent's kernel sequence built this way
+    (``helion.inductor.tuner``); its fingerprint is the parent's, since the
+    steps keep their functions' source files and the arguments their layouts
+    and shared storage. The file is a trusted temporary artifact of the
+    parent process, as the kernel arguments are
+    (``kernel_args.load_trusted_kernel_args``)."""
+    payload = torch.load(path, weights_only=False)
+    trees = cast("list[list[object]]", resolve_portable_args(payload["args"]))
+    functions = [_load_compiled_fn(spec) for spec in payload["functions"]]
+    return BenchmarkPrelude(
+        tuple(
+            PreludeStep(fn, tuple(args))
+            for fn, args in zip(functions, trees[1:], strict=True)
+        ),
+        tuple(trees[0]),
+    )
+
+
 @functools.cache
 def load_prelude(path: str) -> LoadedPrelude:
     """The prelude ``BenchmarkPrelude.save`` wrote, once per process: every
-    job of the worker runs the same steps on the same tensors. The file is
-    a trusted temporary artifact of the parent autotuner process, as the
-    kernel arguments are (``kernel_args.load_trusted_kernel_args``)."""
-    payload = torch.load(path, weights_only=False)
-    trees = resolve_portable_args(payload["args"])
-    functions = [_load_compiled_fn(spec) for spec in payload["functions"]]
-    return LoadedPrelude(
-        list(zip(functions, cast("list[list[object]]", trees[1:]), strict=True)),
-        cast("list[object]", trees[0]),
-    )
+    job of the worker runs the same steps on the same tensors."""
+    return read_prelude(path).loaded()
 
 
 class KernelSequence:

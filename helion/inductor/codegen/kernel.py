@@ -1212,10 +1212,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # No buffer or kernel names, so identical schedules share one module.
         self.codegen_body()
         code = IndentedBuffer()
+        # A kernel that searches its config on its first call runs the search
+        # in helion.inductor's tuner process (helion.inductor.tuner):
+        #     import helion.inductor.tuner
+        #     @helion.kernel(backend="cute", static_shapes=True,
+        #                    autotune_effort="quick",
+        #                    autotuner_fn=helion.inductor.tuner.autotuner_fn)
+        # Without it the search runs in the process that runs the graph, whose
+        # benchmark worker reruns the user's script before it times anything:
+        # a script whose top level calls the compiled function, with no
+        # `if __name__ == "__main__":` guard, calls it again in the worker,
+        # and the kernel fails with NoConfigFound. A kernel with
+        # autotune_effort="none" searches nothing and names no autotuner_fn.
+        tuner = (
+            helion_config.tune_in_subprocess and helion_config.autotune_effort != "none"
+        )
         code.writelines(
             [
                 "import torch",
                 "import helion",
+                *(["import helion.inductor.tuner"] if tuner else []),
                 "import helion.language as hl",
                 "",
             ]
@@ -1224,6 +1240,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             f'backend="{helion_config.backend}", static_shapes=True, '
             f'autotune_effort="{helion_config.autotune_effort}"'
         )
+        if tuner:
+            settings += ", autotuner_fn=helion.inductor.tuner.autotuner_fn"
         if self.has_fp32_dot:
             tf32 = torch.backends.cuda.matmul.fp32_precision == "tf32"
             settings += f', dot_precision="{"tf32" if tf32 else "ieee"}"'

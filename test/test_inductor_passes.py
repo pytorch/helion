@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib.metadata
 import os
@@ -43,8 +44,10 @@ from helion._testing import skipIfPallasTpu
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
+from helion.autotuner.benchmark_prelude import PreludeRefused
 import helion.inductor
 from helion.inductor import config as helion_config
+from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
@@ -55,6 +58,9 @@ from helion.inductor.lowering.mm import _read_past
 from helion.inductor.lowering.mm import _slices_keep
 from helion.inductor.lowering.mm import _zero_pad_source
 from helion.inductor.support import split_k_reduction
+from helion.runtime.cute.structural_config import select_structural_policy
+from helion.runtime.ref_mode import RefMode
+from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -170,6 +176,62 @@ class TestDynamoBackend(TestCase):
             self.assertRaisesRegex(ValueError, "HELION_BACKEND must be one of"),
         ):
             helion_config._default_backend()
+
+
+class TestTunerProcess(TestCase):
+    """helion.inductor.tuner's parts that need no tuner process (a search in
+    one: test_inductor_backend.py)."""
+
+    def test_structural_policy(self):
+        # The tuner process runs default_autotuner_fn's search, so a CuTe
+        # kernel that names its autotuner_fn keeps the structural policy the
+        # default autotuner gets, where another autotuner_fn gets none.
+        def policy(**settings):
+            # (no reference mode, effort "none" or AOT cache, which take the
+            # policy away from every kernel, whatever the environment says)
+            settings = Settings(
+                backend="cute",
+                ref_mode=RefMode.OFF,
+                autotune_effort="quick",
+                autotune_cache="LocalAutotuneCache",
+                **settings,
+            )
+            return select_structural_policy(settings, [])[2]
+
+        default = policy()
+        self.assertIsNotNone(default)
+        self.assertEqual(policy(autotuner_fn=tuner.autotuner_fn), default)
+        self.assertIsNone(policy(autotuner_fn=lambda *args, **kwargs: None))
+
+        # An autotuner_fn that does not hash, compared by identity.
+        @dataclasses.dataclass
+        class Unhashable:
+            def __call__(self, *args, **kwargs):
+                return None
+
+        self.assertIsNone(policy(autotuner_fn=Unhashable()))
+
+    def test_failure(self):
+        # An exception of the tuner process's search is raised again here, of
+        # its own class (kernel_sequence tunes a kernel alone on a
+        # PreludeRefused), with its message, its traceback there the cause.
+        try:
+            raise PreludeRefused("the prelude cannot reach the benchmark worker")
+        except PreludeRefused as error:
+            failed = tuner._Failed.capture(error)
+            message = str(error)
+        restored = failed.restore()
+        self.assertIs(type(restored), PreludeRefused)
+        self.assertEqual(str(restored), message)
+        self.assertIn("raise PreludeRefused(", str(restored.__cause__))
+
+        # One that does not pickle is a RuntimeError naming it.
+        class Unpicklable(Exception):
+            pass
+
+        restored = tuner._Failed.capture(Unpicklable("lost")).restore()
+        self.assertIs(type(restored), RuntimeError)
+        self.assertRegex(str(restored), r"Unpicklable: lost$")
 
 
 class TestPostGradPass(TestCase):

@@ -16,10 +16,12 @@ options={"helion.backend": "triton", "helion.native_matmul": False}. A kernel
 that Helion does not support yet fails the compile with Unsupported, as with
 Halide.
 
-Helion compiles and autotunes each kernel on its first call; its errors are not
-caught, so they fail the compile or that call. Needs the Inductor of torch 2.16
-(nightly), and for matmuls InductorChoices.use_native_matmul
-(pytorch/pytorch#204025).
+Helion compiles each kernel on its first call, after searching its config in a
+tuner process of helion.inductor's own (tuner/), whose benchmark workers rerun
+nothing of the user's script: it needs no `if __name__ == "__main__":` guard.
+Helion's errors are not caught, so they fail the compile or that call. Needs the
+Inductor of torch 2.16 (nightly), and for matmuls
+InductorChoices.use_native_matmul (pytorch/pytorch#204025).
 
 The package follows Inductor's stages: dynamo.py hands Dynamo's graphs to
 Inductor, fx_passes/ rewrites the post-grad FX graph (HelionPostGradPass),

@@ -23,6 +23,7 @@ from helion.autotuner.benchmark_prelude import PreludeRefused
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
 from helion.inductor import kernel_sequence
+from helion.inductor import tuner
 from helion.inductor.codegen.scheduling import HelionScheduling
 from helion.inductor.codegen.sequence import module_key
 from helion.inductor.codegen.sequence import note_call
@@ -158,6 +159,16 @@ def test_a_kernel_whose_search_cannot_time_behind_a_prelude_is_tuned_alone(
         lambda settings, config_spec, kernel: "the regime does not flush per call",
     )
     assert _second_kernel_preludes(_module()) == [None]
+
+
+def test_the_tuner_process_searches_behind_the_call_before() -> None:
+    """helion.inductor.tuner's autotuner_fn runs the default search in the
+    tuner process, behind the prelude the call is timed behind here
+    (``runs_default_search``)."""
+    (prelude,) = _second_kernel_preludes(_module(autotuner_fn=tuner.autotuner_fn))
+    assert prelude is not None
+    (step,) = prelude.steps  # pyrefly: ignore [missing-attribute]
+    assert step.fn is fill
 
 
 def test_a_kernel_that_skips_the_first_run_is_tuned_alone_later() -> None:
