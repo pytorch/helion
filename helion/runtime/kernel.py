@@ -60,6 +60,7 @@ from .._compiler.autotuner_heuristics import compiler_seed_configs
 from .._compiler.autotuner_heuristics import compiler_seed_specialization_facts
 from .._compiler.autotuner_heuristics import register_compiler_coverage_groups
 from .._compiler.backend_registry import get_backend
+from .._compiler.backend_registry import registry_generation
 from .._compiler.compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from .._compiler.compile_environment import CompileEnvironment
 from .._compiler.compile_environment import _concrete_tensor_satisfies_alignment_guard
@@ -1886,6 +1887,12 @@ class Kernel(Generic[_R]):
                 settings or Settings(), configs or [], cute_structural_policy
             )
         )
+        # The ``settings.backend`` that ``_validate_structural_policy`` last
+        # accepted for a policy-bound kernel, and the backend registry's
+        # generation at the time (a backend registered again under the same
+        # name defines other policy classes).
+        self._structural_policy_backend: str | None = None
+        self._structural_policy_generation = -1
         self._key_fn: Callable[..., Hashable] | None = key
         # Whether the kernel declares distributed intent via an hl.ProcessGroupName
         # argument. Computed once so the per-call is_distributed check stays cheap
@@ -2010,18 +2017,36 @@ class Kernel(Generic[_R]):
     def _validate_structural_policy(self) -> None:
         # Legacy kernels retain their existing mutable Settings behavior. An
         # explicitly policy-bound kernel cannot silently change its IR contract.
-        if self.cute_structural_policy is not None:
-            policy_type = get_backend(self.settings.backend).structural_policy_type()
-            if policy_type is None:
-                raise StructuralPolicyError(
-                    "A policy-bound Kernel requires a backend with a structural "
-                    f"policy (the {self.settings.backend} backend has none)"
-                )
-            require_same_structural_policy(
-                policy_type.from_settings(self.settings),
-                self.cute_structural_policy,
-                context="Kernel settings",
+        policy = self._cute_structural_policy
+        if policy is None:
+            return
+        settings = self.settings
+        # Every call asks, since the settings are mutable.  The backend that
+        # the full check last accepted, as it is registered still, and
+        # settings that are the policy's need no second policy object.  (The
+        # backend's name is read once: the one that is checked is the one
+        # that is remembered.)
+        backend = settings.backend
+        generation = registry_generation()
+        if (
+            backend == self._structural_policy_backend
+            and generation == self._structural_policy_generation
+            and policy.matches_settings(settings)
+        ):
+            return
+        policy_type = get_backend(backend).structural_policy_type()
+        if policy_type is None:
+            raise StructuralPolicyError(
+                "A policy-bound Kernel requires a backend with a structural "
+                f"policy (the {backend} backend has none)"
             )
+        require_same_structural_policy(
+            policy_type.from_settings(settings),
+            policy,
+            context="Kernel settings",
+        )
+        self._structural_policy_backend = backend
+        self._structural_policy_generation = generation
 
     @property
     def cute_structural_policy(self) -> CuteStructuralPolicy | None:
