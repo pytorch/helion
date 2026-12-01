@@ -25,8 +25,10 @@ WAIT_CALL = "cute.arch.griddepcontrol_wait()"
 
 PRODUCER_GRID = 128
 PRODUCER_BLOCK = 1024
-# A long producer must outlive host launch latency for the missing-wait
-# negative control to expose its race reliably.
+# The producer's spin count ahead of its stores in the missing-wait controls.
+# Launched eagerly, the producer must outlive the host's launch latency for a
+# control to expose its race; in a CUDA graph it keeps the stores well after
+# the dependent's start.
 CONTROL_DELAY = 4096
 
 

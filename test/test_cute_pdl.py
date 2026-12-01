@@ -1314,9 +1314,13 @@ def test_the_spread_knob_rides_on_cute_pdl(cpu_only: None) -> None:
 # the launch attribute becomes a programmatic edge.  A control that launches
 # the knob-on module without its wait has to read stale data: that proves the
 # producer really overlaps the launch and the wait is load-bearing.  The
-# pure-launch chain at the end shows why a kernel that releases its dependents
-# at entry has to stay an ordinary launch (the materialized-fission producer,
-# which ``_stage_config`` keeps away from the knob).  The release placements
+# controls run inside a CUDA graph (``_stale_graph_runs``), and so do the
+# zero-stale checks they back up, at the same producer delay: launched
+# eagerly, the host's launch latency can let the producer finish before the
+# dependent starts, and the race is then never lost.  The pure-launch chain at
+# the end shows why a kernel that releases its dependents at entry has to stay
+# an ordinary launch (the materialized-fission producer, which
+# ``_stage_config`` keeps away from the knob).  The release placements
 # (``cute_pdl_release``) are told apart by a dependent that does not wait: it
 # reaches the kernel's input while the kernel still reads it only when the
 # kernel released at entry.
@@ -1352,11 +1356,9 @@ def _stale_runs(
     """Runs producer -> ``fn`` back to back and counts runs whose output
     differs (bitwise) from the reference of the source just produced.
 
-    ``delay`` is the producer's spin count ahead of every store: the
-    zero-stale assertions hold at any delay, while the positive control (a
-    programmatic launch without the wait) needs a producer that outlives the
-    consumer's host launch latency, or the race it demonstrates may never
-    be lost."""
+    ``delay`` is the producer's spin count ahead of every store.  The
+    zero-stale assertions hold at any delay; a positive control (a
+    programmatic launch without the wait) uses ``_stale_graph_runs``."""
     stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
     for i in range(iterations):
         j = i & 1
@@ -1366,11 +1368,43 @@ def _stale_runs(
     return int(stale)
 
 
+def _stale_graph_runs(
+    fn: Callable[..., torch.Tensor],
+    x: torch.Tensor,
+    sources: list[torch.Tensor],
+    references: list[torch.Tensor],
+    replays: int,
+    *,
+    delay: int = _CONTROL_DELAY,
+) -> int:
+    """``_stale_runs`` inside one CUDA graph: producer -> ``fn`` for each
+    source, captured once and replayed ``replays`` times; counts the outputs
+    that differ (bitwise) from their references.  The graph starts ``fn``
+    behind its producer with no host launch in between, so a programmatic
+    launch without its wait loses the race whatever the host's launch
+    latency is.  ``delay`` defaults to the controls' ``CONTROL_DELAY``."""
+
+    def chain() -> list[torch.Tensor]:
+        outputs = []
+        for source in sources:
+            _produce(source, x, delay=delay)
+            outputs.append(fn(x))
+        return outputs
+
+    replay = _make_cudagraph_replay(chain)
+    stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
+    for _ in range(replays):
+        for out, reference in zip(replay(), references, strict=True):
+            stale += (out != reference).any()
+    torch.cuda.synchronize()
+    return int(stale)
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
+@skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
 class TestCutePdl(TestCase):
-    @skipIfCudaCapabilityLessThan((9, 0), reason="PDL needs sm90")
     def test_explicit_api_chain_eager_and_graph_replay(self) -> None:
         @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
         def entry_release(x: torch.Tensor) -> torch.Tensor:
@@ -1407,6 +1441,7 @@ class TestCutePdl(TestCase):
         self.assertEqual(
             _stale_runs(entry, x, sources, references, 8, delay=_CONTROL_DELAY), 0
         )
+        self.assertEqual(_stale_graph_runs(entry, x, sources, references, 4), 0)
         standalone_code = bound.to_code(
             helion.Config(block_sizes=[256], num_threads=128),
             options=helion.OutputCodeOptions(allow_helion_deps=False),
@@ -1417,12 +1452,11 @@ class TestCutePdl(TestCase):
             _stale_runs(standalone, x, sources, references, 8, delay=_CONTROL_DELAY),
             0,
         )
+        self.assertEqual(_stale_graph_runs(standalone, x, sources, references, 4), 0)
         # The same programmatic launch without its wait must see stale input:
         # this proves the delayed producer exercises the dependency edge.
         control = _attribute_only_control(bound, code)
-        self.assertGreater(
-            _stale_runs(control, x, sources, references, 8, delay=_CONTROL_DELAY), 0
-        )
+        self.assertGreater(_stale_graph_runs(control, x, sources, references, 4), 0)
         side = torch.cuda.Stream()
         with torch.cuda.stream(side):
             _produce(sources[0], x, delay=_CONTROL_DELAY)
@@ -1494,36 +1528,18 @@ class TestCutePdl(TestCase):
                     int(bool(release.get("cute_pdl_spread")) and not control),
                 )
                 self.assertEqual(_stale_runs(on, x, sources, references, iterations), 0)
-                # One graph holding producer -> kernel -> producer -> kernel:
-                # the launch attribute becomes a programmatic edge inside the
-                # graph.
-                side = torch.cuda.Stream()
-                with torch.cuda.stream(side):
-                    _produce(sources[0], x)
-                    on(x)
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    _produce(sources[0], x)
-                    out0 = on(x)
-                    _produce(sources[1], x)
-                    out1 = on(x)
-                for _ in range(iterations // 4):
-                    graph.replay()
-                    torch.cuda.synchronize()
-                    self.assertTrue(torch.equal(out0, references[0]))
-                    self.assertTrue(torch.equal(out1, references[1]))
+                # Producer -> kernel -> producer -> kernel in one graph, where the
+                # launch attribute becomes a programmatic edge: the conditions of
+                # the control below.
+                self.assertEqual(
+                    _stale_graph_runs(on, x, sources, references, iterations // 4), 0
+                )
             _bound, on, on_code = _build(kernel, x, **_COLUMN, cute_pdl=True)
             if control:
                 attribute_only = _attribute_only_control(bound, on_code)
                 self.assertGreater(
-                    _stale_runs(
-                        attribute_only,
-                        x,
-                        sources,
-                        references,
-                        iterations,
-                        delay=_CONTROL_DELAY,
+                    _stale_graph_runs(
+                        attribute_only, x, sources, references, iterations // 2
                     ),
                     0,
                 )
@@ -1600,7 +1616,6 @@ class TestCutePdl(TestCase):
         # its wait.
         n = 512 * 1024
         x = torch.empty(n, dtype=torch.bfloat16, device=DEVICE)
-        out = torch.empty_like(x)
         flag = torch.zeros(1, dtype=torch.int32, device=DEVICE)
         sources = [
             torch.randn(n, dtype=torch.bfloat16, device=DEVICE),
@@ -1609,19 +1624,20 @@ class TestCutePdl(TestCase):
         iterations = 50
 
         def stale_runs(*, middle_is_dependent: bool, release_first: bool) -> int:
-            stale = torch.zeros((), dtype=torch.int64, device=DEVICE)
-            for i in range(iterations):
-                j = i & 1
-                _produce(sources[j], x, delay=256)
+            # The middle kernel and the copy behind each producer, in one graph.
+            def middle_then_copy(x: torch.Tensor) -> torch.Tensor:
                 _tk()._middle[(_PRODUCER_GRID,)](
                     flag, RELEASE_FIRST=release_first, launch_pdl=middle_is_dependent
                 )
+                out = torch.empty_like(x)
                 _tk()._copy_without_wait[(n // _BLOCK,)](
                     x, out, n, BLOCK=_BLOCK, launch_pdl=True
                 )
-                stale += (out != sources[j]).any()
-            torch.cuda.synchronize()
-            return int(stale)
+                return out
+
+            return _stale_graph_runs(
+                middle_then_copy, x, sources, sources, iterations // 2, delay=256
+            )
 
         # The fission producer's shape: an ordinary launch that releases at
         # entry.  It starts after the producer completes, so its dependents
