@@ -46,7 +46,9 @@ allocations, as it does every tensor of the launch).
 Re-entrancy, as for ``flash_flex.flex_split_workspace``: the tensors are
 cached per device and CUDA stream.  Launches on one stream run in order,
 each leaves the counters at zero and reads no row that it did not write, so
-they share all of them; launches on another stream have their own.  Under
+they share all of them; launches on another stream have their own.  (A
+stream is its queue, the launcher's ``stream_queue``: on CUDA's per-thread
+default stream every host thread has its own.)  Under
 CUDA-graph capture they are allocated inside the capture and not cached: the
 graph owns them, and the counters' zeroing is a memset node of every replay.
 """
@@ -57,16 +59,19 @@ from typing import Any
 
 import torch
 
+from ..triton.launcher import stream_queue
 from .paired_sum import _ordinary_tensor
+from .stream_capture import stream_capturing
 
 # One pair of counters per (device, CUDA stream), shared by every kernel
-# that counts arrivals: by the device's index and the stream's raw handle
-# on CUDA, and by the device elsewhere.
-_TICKETS: dict[tuple[object, int | None], torch.Tensor] = {}
+# that counts arrivals: by the device's index and the stream's queue on
+# CUDA (``stream_queue``: the raw handle, with the thread on the per-thread
+# stream), and by the device elsewhere.
+_TICKETS: dict[tuple[object, object], torch.Tensor] = {}
 # ``(counters, *workspaces, *prototypes, True)`` by that pair, the ``(rows,
 # columns)`` of each workspace and the columns of each output.
 _STATES: dict[
-    tuple[object, int | None, tuple[tuple[int, int], ...], tuple[int, ...]],
+    tuple[object, object, tuple[tuple[int, int], ...], tuple[int, ...]],
     tuple[Any, ...],
 ] = {}
 _state_bytes = 0
@@ -86,6 +91,14 @@ _NEW_EMPTY = torch._C.TensorBase.new_empty
 # Where the arrivals of a launch without helpers start: below zero, and
 # below it still after every CTA of a launch has counted itself.
 NO_HELPERS = -(1 << 31)
+# What every launch asks Torch (``partial_sum_state``), bound once: the
+# lookup of each through ``torch._C`` costs the call as much as the answer.
+# (The questions about a CUDA stream stay lookups: a build of Torch
+# without CUDA does not define them.)
+_FUNCTION_MODE_ENABLED = torch._C._is_torch_function_mode_enabled
+_DISPATCH_MODES = torch._C._len_torch_dispatch_stack
+_DETERMINISTIC = torch._C._get_deterministic_algorithms
+_FILLS_UNINITIALIZED = torch._C._get_deterministic_fill_uninitialized_memory
 
 
 def _empty(device: torch.device, *shape: int) -> torch.Tensor:
@@ -97,13 +110,15 @@ def partial_sum_ticket(like: torch.Tensor) -> torch.Tensor:
     two int32 that hold zero when a launch starts (the arrivals, and the
     helpers that have seen them all)."""
     device = like.device
-    # The raw handle of the current stream: a ``torch.cuda.Stream`` object
-    # costs microseconds.
-    key = (
-        (device.index, torch._C._cuda_getCurrentRawStream(device.index))
-        if device.type == "cuda"
-        else (device, None)
-    )
+    key: tuple[object, object]
+    if device.type == "cuda":
+        # The raw handle of the current stream: a ``torch.cuda.Stream``
+        # object costs microseconds.  (The default stream, handle zero, is
+        # its own queue.)
+        stream = torch._C._cuda_getCurrentRawStream(device.index)
+        key = (device.index, stream_queue(stream) if stream else stream)
+    else:
+        key = (device, None)
     ticket = _TICKETS.get(key)
     if ticket is None:
         ticket = torch.zeros(2, dtype=torch.int32, device=device)
@@ -171,7 +186,13 @@ def partial_sum_state(
 
     Every launch calls this, so the lookup stays short: the device's index
     and the raw handle of its current stream, with the launch site's two
-    constant tuples.
+    constant tuples.  A CUDA tensor says both without a ``torch.device``
+    (whose ``type`` is a new string at every read), and the stream is asked
+    whether it captures only where it can: CUDA captures no launch of the
+    default stream, whose handle is zero.  The stream that is asked is the
+    one whose handle is the key, the current stream of the tensor's device;
+    another stream than the default one is keyed by its queue
+    (``stream_queue``).
     """
     if isinstance(like, tuple):
         first = like[0]
@@ -181,18 +202,15 @@ def partial_sum_state(
         plain = type(like) in _PLAIN
     if (
         not plain
-        or torch._C._is_torch_function_mode_enabled()
+        or _FUNCTION_MODE_ENABLED()
         # (The truth of ``_get_current_dispatch_mode_stack()``.)
-        or torch._C._len_torch_dispatch_stack()
+        or _DISPATCH_MODES()
         or _PARAMETER.sum is not _SUM
         or _PARAMETER.to is not _TO
         or _PARAMETER.new_empty is not _NEW_EMPTY
         # Uninitialized memory is filled: the factories run, and Torch fills
         # their tensors.
-        or (
-            torch._C._get_deterministic_algorithms()
-            and torch._C._get_deterministic_fill_uninitialized_memory()
-        )
+        or (_DETERMINISTIC() and _FILLS_UNINITIALIZED())
     ):
         return _as_written(first, workspaces, outputs)
     if bound:
@@ -211,18 +229,20 @@ def partial_sum_state(
                 or tensor.data_ptr() % 16
             ):
                 return _as_written(first, workspaces, outputs)
-    device = first.device
-    if device.type == "cuda":
-        index = device.index
-        # (``torch.cuda.is_current_stream_capturing`` without its Python frame.)
-        if torch._C._cuda_isCurrentStreamCapturing():
-            return _fresh(device, workspaces, outputs)
-        key = (index, torch._C._cuda_getCurrentRawStream(index), workspaces, outputs)
+    if first.is_cuda:
+        index = first.get_device()
+        stream = torch._C._cuda_getCurrentRawStream(index)
+        if stream:
+            if stream_capturing(index, stream):
+                return _fresh(first.device, workspaces, outputs)
+            stream = stream_queue(stream)
+        key = (index, stream, workspaces, outputs)
     else:
-        key = (device, None, workspaces, outputs)
+        key = (first.device, None, workspaces, outputs)
     state = _STATES.get(key)
     if state is None:
         global _state_bytes
+        device = first.device
         size = 4 * (sum(rows * columns for rows, columns in workspaces) + sum(outputs))
         if size > STATE_CACHE_BYTES:
             return _fresh(device, workspaces, outputs)

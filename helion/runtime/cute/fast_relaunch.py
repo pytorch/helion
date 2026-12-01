@@ -116,6 +116,7 @@ class CuteFastRelaunch:
         "pointer_slots",
         "raw_grid",
         "raw_kwargs",
+        "relaunch",
         "scalar_fast",
         "scalar_guards",
         "tensor_guard",
@@ -222,6 +223,16 @@ class CuteFastRelaunch:
             self.capi_func = packed_launch.capi_func
             self.cuda_result = packed_launch.cuda_result
             self.cuda_error = packed_launch.cuda_error
+        # What ``launch`` runs, called with the state: this launch's own
+        # straight-line code where its shape allows (``compile_relaunch``),
+        # else the general method.  A plain function, and one that does not
+        # hold the state: a bound method here, or the state among the
+        # generated function's globals, would be a reference cycle, and
+        # dropping the state (``launch_caches.drop_relaunch_state``) would
+        # leave its executor to the cyclic collector.
+        self.relaunch: Callable[
+            [CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]
+        ] = compile_relaunch(self) or CuteFastRelaunch.launch_general
 
     def try_launch(
         self,
@@ -237,7 +248,7 @@ class CuteFastRelaunch:
             or compile_options != self.compile_options
         ):
             return FASTPATH_MISS
-        return self.launch(args)
+        return self.relaunch(self, args)
 
     def try_launch_raw(
         self,
@@ -253,11 +264,21 @@ class CuteFastRelaunch:
             or len(args) != self.arg_count
         ):
             return FASTPATH_MISS
-        return self.launch(args)
+        return self.relaunch(self, args)
 
     def launch(self, args: tuple[object, ...]) -> tuple[bool, object]:
         """Guards, then the relaunch, for a launch whose grid / block /
         options and argument count already matched."""
+        return self.relaunch(self, args)
+
+    def launch_general(
+        self, args: tuple[object, ...], guarded: bool | None = None
+    ) -> tuple[bool, object]:
+        """``launch`` for every shape of launch, read from the state at each
+        call (``relaunch`` is this method, or the code that
+        ``compile_relaunch`` writes for one shape).  ``guarded`` is the C++
+        guard's answer for ``args`` where the caller has asked it, so that a
+        launch asks it once."""
         # One C++ check of every tensor (``cxx_tensor_guards``); when it
         # is absent or misses (a negative view misses it, unless the caller
         # excluded the Negative dispatch key, under which eager PyTorch reads
@@ -265,10 +286,10 @@ class CuteFastRelaunch:
         # was included), the compiled metadata guard (dtype, shape,
         # stride, device, not a negative view, compiled pointer alignment)
         # decides.
-        cxx_check = self.cxx_check
-        if (
-            cxx_check is None or not cxx_check(*self.pick_tensors(args))
-        ) and not self.tensor_guard(args):
+        if guarded is None:
+            cxx_check = self.cxx_check
+            guarded = cxx_check is not None and cxx_check(*self.pick_tensors(args))
+        if not guarded and not self.tensor_guard(args):
             return FASTPATH_MISS
         for position, (index, kind, value) in enumerate(self.scalar_fast):
             arg = args[index]
@@ -334,6 +355,123 @@ class CuteFastRelaunch:
             if error_code == 0:
                 return (True, 0)
             raise cast("Any", self.cuda_error)(error_code)
+
+
+def compile_relaunch(
+    state: CuteFastRelaunch,
+) -> Callable[[CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]] | None:
+    """``CuteFastRelaunch.launch_general`` as straight-line code for the
+    launch that ``state`` serves at every call: tensors that the C++ guard
+    accepts, scalars equal to the pinned ones, pointers poked into the
+    packed arguments of a C-API entry.  None for a state without the C++
+    guard or the packed arguments, or with an alias guard: those take the
+    general method.  The function takes the state as its first argument and
+    holds none of it but what the state itself holds (its lock, cells and
+    entry), so the two form no cycle.
+
+    The general method reads the launch's shape from the state at each
+    call: a loop over the scalars, the pointers gathered into a list and
+    tested through ``map``, a loop over the writers, an attribute of the
+    state per step.  For a memory-bound kernel of tens of microseconds that
+    is host time the device waits for.  Here the same steps are written out
+    for this state's tensors and scalars, in the general method's order and
+    with its answers: an argument that the C++ guard or a scalar's exact
+    comparison does not accept goes to the general method with the C++
+    guard's answer, and that method decides as before (the Python metadata
+    guard, a scalar's normalizing guard).  What a test or a caller may
+    replace after construction is still read at the call:
+    ``state.cxx_check`` and the stream accessor of ``torch._C``.
+    """
+    if (
+        state.cxx_check is None
+        or state.packed_args is None
+        or state.alias_guard is not None
+    ):
+        return None
+    namespace: dict[str, object] = {
+        "general": CuteFastRelaunch.launch_general,
+        "pick": state.pick_tensors,
+        "miss": FASTPATH_MISS,
+        "torch": torch,
+        "device_index": state.device_index,
+        "lock": state.lock,
+        "packed": state.packed_args,
+        "capi": state.capi_func,
+        "result": state.cuda_result,
+        "cuda_error": state.cuda_error,
+        "crash": raise_direct_launch_crash,
+        "copysign": math.copysign,
+        "hit_none": (True, None),
+        "hit_zero": (True, 0),
+    }
+    lines = [
+        "def relaunch(state, args):",
+        "    cxx_check = state.cxx_check",
+        "    if cxx_check is None or not cxx_check(*pick(args)):",
+        "        return general(state, args, False)",
+    ]
+    for position, (index, kind, value) in enumerate(state.scalar_fast):
+        namespace[f"kind{position}"] = kind
+        namespace[f"value{position}"] = value
+        test = (
+            f"type(scalar := args[{index}]) is not kind{position}"
+            f" or scalar != value{position}"
+        )
+        if kind is float and value == 0.0:
+            # -0.0 == 0.0, but a float travels by value and is pinned in the
+            # argument array: the sign of a zero must match too.
+            namespace[f"sign{position}"] = math.copysign(1.0, cast("float", value))
+            test += f" or copysign(1.0, scalar) != sign{position}"
+        lines += [f"    if {test}:", "        return general(state, args, True)"]
+    for position, index in enumerate(state.pointer_indices):
+        lines.append(f"    pointer{position} = args[{index}].data_ptr()")
+    # The compiled schema's pointer alignment (no pointer equality): one
+    # test for the pointers of each alignment.
+    aligned: dict[int, list[str]] = {}
+    for position, mask in enumerate(state.pointer_masks):
+        if mask:
+            aligned.setdefault(mask, []).append(f"pointer{position}")
+    if aligned:
+        tests = " or ".join(
+            f"({' | '.join(pointers)}) & {mask}" for mask, pointers in aligned.items()
+        )
+        lines += [f"    if {tests}:", "        return miss"]
+    lines += [
+        "    raw = torch._C._cuda_getCurrentRawStream(device_index)",
+        "    with lock:",
+    ]
+    for position, writer in state.pointer_writers:
+        namespace[f"writer{position}"] = writer
+        lines.append(f"        writer{position}.value = pointer{position}")
+    for position, slot in state.pointer_slots:
+        lines.append(f"        packed[{slot}] = pointer{position}")
+    lines += [
+        "        if raw != state.last_raw:",
+        "            for stream_writer in state.by_ref_writers:",
+        "                stream_writer.value = raw",
+        "            for stream_slot in state.by_val_slots:",
+        "                packed[stream_slot] = raw",
+        "            state.last_raw = raw",
+        "        try:",
+        "            capi(packed)",
+        "        except Exception as error:",
+        "            crash(error)",
+    ]
+    if state.cuda_result is None:
+        lines.append("    return hit_none")
+    else:
+        lines += [
+            "        error_code = result.value",
+            "    if error_code == 0:",
+            "        return hit_zero",
+            "    raise cuda_error(error_code)",
+        ]
+    exec("\n".join(lines), namespace)
+    # (Out of its own globals: a function that they name is a cycle too.)
+    return cast(
+        "Callable[[CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]]",
+        namespace.pop("relaunch"),
+    )
 
 
 SCALAR_TYPES: dict[str, type] = {"bool": bool, "int": int, "float": float}

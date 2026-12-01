@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 from typing import ClassVar
@@ -1121,6 +1122,95 @@ def test_a_captured_launch_owns_its_counters_and_rows() -> None:
     torch.testing.assert_close(sums, values.sum(0), rtol=1e-5, atol=1e-5)
     torch.cuda.synchronize()
     assert partial_sums.partial_sum_ticket(values).tolist() == [0, 0]
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_only_a_stream_that_can_capture_is_asked_whether_it_does() -> None:
+    """CUDA captures no launch of the default stream, so a launch there does
+    not ask (the question is a CUDA call of every launch); a launch of
+    another stream asks, and gets tensors of its own while that one
+    captures."""
+    like = torch.empty(4, device=DEVICE)
+    request = (((3, 8),), (8,))
+    answers: list[tuple[int, bool]] = []
+    capturing = partial_sums.stream_capturing
+
+    def ask(index: int, stream: int) -> bool:
+        # (The launch passes the handle that it has read for its key.)
+        assert stream == torch.cuda.current_stream(index).cuda_stream
+        answers.append((index, capturing(index, stream)))
+        return answers[-1][1]
+
+    # The device that is asked is the tensor's.
+    no, yes = (like.get_device(), False), (like.get_device(), True)
+    with _no_state(), patch.object(partial_sums, "stream_capturing", ask):
+        assert torch.cuda.current_stream().cuda_stream == 0
+        state = partial_sums.partial_sum_state(like, *request)
+        assert partial_sums.partial_sum_state(like, *request) is state
+        assert not answers
+        with torch.cuda.stream(torch.cuda.Stream(device=DEVICE)):
+            other = partial_sums.partial_sum_state(like, *request)
+            assert partial_sums.partial_sum_state(like, *request) is other
+        assert answers == [no, no] and other is not state
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            captured = partial_sums.partial_sum_state(like, *request)
+            assert partial_sums.partial_sum_state(like, *request) is not captured
+        assert answers == [no, no, yes, yes]
+        assert captured[0] is not state[0] and captured[0] is not other[0]
+        assert len(partial_sums._STATES) == 2
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_the_per_thread_stream_keeps_a_state_per_thread() -> None:
+    """CUDA's per-thread default stream (handle 2) is a queue of its own in
+    every host thread, and no order relates the launches of two threads on
+    it: each thread keeps a state and counters of its own there
+    (``stream_queue``), where two threads on one ordinary stream share
+    theirs.  A thread that starts after another has ended is not handed what
+    the ended thread kept."""
+    like = torch.empty(4, device=DEVICE)
+    request = (((3, 8),), (8,))
+
+    def take(stream: torch.cuda.Stream) -> tuple[object, ...]:
+        with torch.cuda.stream(stream):
+            state = partial_sums.partial_sum_state(like, *request)
+            return state, state[0], partial_sums.partial_sum_ticket(like)
+
+    per_thread = torch.cuda.ExternalStream(2, device=like.device)
+    shared = torch.cuda.Stream(device=like.device)
+    with _no_state():
+        try:
+            # One worker thread, alive beside this one while both take theirs.
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                mine = take(per_thread)
+                theirs = worker.submit(take, per_thread).result()
+                mine_again = take(per_thread)
+                theirs_again = worker.submit(take, per_thread).result()
+                on_shared = take(shared)
+                their_shared = worker.submit(take, shared).result()
+            assert len(partial_sums._STATES) == 3
+            assert len(partial_sums._TICKETS) == 3
+            # The worker has ended: the next thread often gets its identifier.
+            with ThreadPoolExecutor(max_workers=1) as successor:
+                later = successor.submit(take, per_thread).result()
+            assert len(partial_sums._STATES) == 4
+            assert len(partial_sums._TICKETS) == 4
+        finally:
+            # The counters' fills are queued on each thread's stream: the
+            # device is done with them before the caches drop the tensors.
+            torch.cuda.synchronize(like.device)
+    for mine_, theirs_, mine_again_, theirs_again_, on_shared_, their_shared_ in zip(
+        mine, theirs, mine_again, theirs_again, on_shared, their_shared, strict=True
+    ):
+        assert mine_ is not theirs_
+        assert mine_again_ is mine_ and theirs_again_ is theirs_
+        assert their_shared_ is on_shared_ is not mine_
+    for later_, mine_, theirs_ in zip(later, mine, theirs, strict=True):
+        assert later_ is not theirs_ and later_ is not mine_
+    # A state's counters are its queue's.
+    assert mine[1] is mine[2] and theirs[1] is theirs[2]
 
 
 class _DoubledSum(torch.overrides.TorchFunctionMode):

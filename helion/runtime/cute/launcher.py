@@ -3889,28 +3889,22 @@ def default_cute_launcher(
 ) -> object:
     _ensure_cuda_context()
     pending = prepare_capture_launch(cute_kernel, args, grid)
-    result = _default_cute_launcher_untracked(cute_kernel, grid, *args, **kwargs)
+    # The relaunch of a kernel launched before, compared as the host code
+    # spells the launch (every tensor and scalar argument still guarded).  It
+    # is tried here, not in a function of its own: a call that passes the
+    # launch's arguments on packs them again, at every launch.
+    fastpath = getattr(cute_kernel, _FASTPATH_ATTRIBUTE, None)
+    hit = False
+    result = None
+    if fastpath.__class__ is _CuteFastRelaunch:
+        hit, result = fastpath.try_launch_raw(args, grid, kwargs)
+    if not hit:
+        result = _default_cute_launcher_normalized(
+            cute_kernel, grid, args, kwargs, dict(kwargs)
+        )
     if pending is not None:
         pending.finish()
     return result
-
-
-def _default_cute_launcher_untracked(
-    cute_kernel: object,
-    grid: tuple[int, ...],
-    *args: object,
-    **kwargs: object,
-) -> object:
-    # The relaunch of a kernel launched before, compared as the host code
-    # spells the launch (every tensor and scalar argument still guarded).
-    fastpath = getattr(cute_kernel, _FASTPATH_ATTRIBUTE, None)
-    if fastpath.__class__ is _CuteFastRelaunch:
-        hit, result = fastpath.try_launch_raw(args, grid, kwargs)
-        if hit:
-            return result
-    return _default_cute_launcher_normalized(
-        cute_kernel, grid, args, kwargs, dict(kwargs)
-    )
 
 
 def _cute_record_raw_launch(
