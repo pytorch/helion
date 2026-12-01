@@ -69,8 +69,11 @@ def test_collision_retains_real_caller_fallback_and_never_seeds(
     original = torch.arange(17 * 20, dtype=torch.float32).view(17, 20)
     bound = cpu_bind(kernel, (original,))
     assert not bound.config_spec.cute_host_paired_sum_available
+    # The helper layouts decline.  The sum that the kernel computes itself
+    # calls none of the colliding names, so its choice stays where the
+    # kernel has one.
     assert all(
-        "cute_host_paired_sum" not in config
+        config.get("cute_host_paired_sum", "off") in ("off", "epilogue")
         for config in _population(bound, (original,))
     )
     for layout in ("mapped", "narrow"):

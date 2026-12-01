@@ -191,6 +191,7 @@
  "test/test_cute_hoist_loop_invariant_recip.py": 3.5,
  "test/test_cute_hoist_warp_reduce.py": 1.9,
  "test/test_cute_host_full_sum.py": 0.7,
+ "test/test_cute_host_partial_sums.py": 121.8,
  "test/test_cute_host_remainder_fills.py": 1.4,
  "test/test_cute_inductor_epilogues_gpu.py": 29.7,
  "test/test_cute_integer_extrema_cuda.py": 20.5,

@@ -207,7 +207,7 @@ def test_real_paired_surface_crosses_retirement_and_v_lag_only_on_paired_parents
     retirement = "cute_mma_dag_early_tmem_retirement"
     v_lag = "cute_mma_dag_v_lag"
     keys = bound.config_spec.search_surface.compiler_refinement_keys
-    assert keys == (KEY, retirement, v_lag)
+    assert keys == (KEY, retirement, v_lag, "cute_host_paired_sum")
     with bound.env:
         generation = ConfigGeneration(bound.config_spec)
         # A parent as the search hands it over: a searched paired config

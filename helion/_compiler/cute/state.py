@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     from .flex_match import FlexMatch
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .gdn_recurrence import CuteGdnRecurrencePlan
+    from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
@@ -233,6 +234,11 @@ class CuteCodegenState:
     # (``append_device_remainder_fills``); their host statements are dropped
     # when the host wrapper is finalized.
     remainder_fills: list[RemainderFill] = dataclasses.field(default_factory=list)
+    # The host statements whose ``sum(0)`` calls the kernel computes
+    # (``host_partial_sums.reserve_device_partial_sums``) and the device
+    # statements that do it, appended once the body is otherwise complete.
+    partial_sums: list[PartialSumStatement] = dataclasses.field(default_factory=list)
+    partial_sum_epilogue: tuple[str, ...] = ()
     # ``resident_while_plan``'s memo for this pass's graph copies, which die
     # with the pass (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)

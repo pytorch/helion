@@ -282,7 +282,7 @@ def test_negative_admission_has_no_seeds_and_rejects_explicit_choice(
     bound = cpu_bind(_single, _arguments(dtype, enabled))
     assert not bound.config_spec.cute_host_paired_sum_available
     assert all(
-        "cute_host_paired_sum" not in seed
+        seed.get("cute_host_paired_sum", "off") in ("off", "epilogue")
         for seed in bound.config_spec.compiler_seed_configs
     )
     with pytest.raises(InvalidConfig, match="terminal sum/cast"):

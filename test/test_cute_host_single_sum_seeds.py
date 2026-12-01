@@ -95,6 +95,7 @@ def test_generic_single_seeds_have_independent_nested_configs() -> None:
     bound = cpu_bind(_single, arguments)
     assert {config[PAIRED_SUM_KEY] for config in _population(bound, arguments)[:5]} == {
         "off",
+        "epilogue",
         "mapped",
         "narrow",
     }

@@ -41,6 +41,11 @@ if TYPE_CHECKING:
 
 
 KEY = "cute_host_paired_sum"
+# The tails that leave the sum to the host after the launch (ATen's, or a
+# helper in one of two layouts), and the one the kernel computes itself (where
+# the row count is static).
+_HOST_TAILS = ("off", "mapped", "narrow")
+_KERNEL_TAILS = ("epilogue",)
 
 # The computed-fragment lowering's coverage groups a layer-norm backward
 # kernel also carries (the resident family is its promoted route; the
@@ -139,6 +144,12 @@ def _family(bound: BoundKernel) -> list[helion.Config]:
         return CuteResidentReductionHeuristic.serial_row_seed_configs(
             bound.env, bound.host_function.device_ir
         )
+
+
+def _tail(family: Sequence[helion.Config], mode: str) -> helion.Config:
+    """The family's seed with host tail ``mode``."""
+    (seed,) = (seed for seed in family if seed[KEY] == mode)
+    return seed
 
 
 def _search(bound: BoundKernel, args: tuple[object, ...]) -> LFBOTreeSearch:
@@ -266,8 +277,14 @@ def test_entire_old_seed_prefix_and_default_are_preserved(
         if not seed.config.get("cute_reduction_local_tree")
         and not seed.config.get("cute_reduction_row_schedule")
     ]
-    assert current == [*old, *_family(bound), *deeper]
-    assert len(current) == len(old) + 3 + len(deeper)
+    family = _family(bound)
+    assert current == [*old, *family, *deeper]
+    # One seed a tail; the kernel sums the rows itself only where their count
+    # is static.
+    assert [seed[KEY] for seed in family] == [
+        *_HOST_TAILS,
+        *(_KERNEL_TAILS if static else ()),
+    ]
     assert [
         group.mechanism
         for group in spec.compiler_coverage_groups
@@ -287,7 +304,7 @@ def test_typed_feature_width_and_real_slot_mapping_survive_normalization(
 ) -> None:
     bound, _args = _bind(17, columns, dtype=dtype)
     family = _family(bound)
-    assert [seed[KEY] for seed in family] == ["off", "mapped", "narrow"]
+    assert [seed[KEY] for seed in family] == [*_HOST_TAILS, *_KERNEL_TAILS]
     assert bound.host_function is not None
     spec = bound.config_spec
     with bound.env:
@@ -318,7 +335,7 @@ def test_typed_feature_width_and_real_slot_mapping_survive_normalization(
             assert normalized["cute_reduction_reloads"] == ["auto"]
             assert normalized["cute_reduction_group_rows"] == 1
             assert normalized[KEY] == seed[KEY]
-    code = bound.to_code(family[-1])
+    code = bound.to_code(_tail(family, "narrow"))
     assert f"block=({columns}, 1, 1)" in code
     assert "m_block = 4" in code
     assert "_cute_try_single_sum_cast(" in code
@@ -339,7 +356,10 @@ def test_family_reaches_actual_first_full_lfbo_benchmark(
         flat, normalized = search.config_gen.strict_config_pair(seed)
         assert search.config_gen.unflatten(flat) == normalized
         assert normalized in delivered
-    assert {config[KEY] for config in delivered} == {"off", "mapped", "narrow"}
+    assert {config[KEY] for config in delivered} == {
+        *_HOST_TAILS,
+        *(_KERNEL_TAILS if static else ()),
+    }
 
 
 @pytest.mark.parametrize("columns", (1, 16, 31, 33, 1025, 2048, 4096))
@@ -387,10 +407,12 @@ def test_disabled_heuristics_keep_explicit_config_support() -> None:
     hook.assert_not_called()
     assert not bound.config_spec.compiler_seed_configs
     assert bound.config_spec.cute_host_paired_sum_available
-    assert "_cute_try_single_sum_cast(" in bound.to_code(_family(bound)[-1])
+    assert "_cute_try_single_sum_cast(" in bound.to_code(
+        _tail(_family(bound), "narrow")
+    )
 
 
-@pytest.mark.parametrize("mode", ("off", "mapped", "narrow"))
+@pytest.mark.parametrize("mode", (*_HOST_TAILS, *_KERNEL_TAILS))
 def test_explicit_host_mode_remains_authoritative(mode: str) -> None:
     bound, args = _bind(autotune_config_overrides={KEY: mode})
     search = _search(bound, args)
@@ -416,8 +438,9 @@ def test_family_owns_nested_lists_and_helper_does_not_change_producer() -> None:
     bound, _args = _bind()
     family = _family(bound)
     original = deepcopy(family)
+    assert [seed[KEY] for seed in original] == [*_HOST_TAILS, *_KERNEL_TAILS]
     family[1].config["num_threads"][0] = 2
-    assert family[0] == original[0] and family[2] == original[2]
+    assert family[0] == original[0] and family[2:] == original[2:]
     producers = []
     for seed in original:
         tree = ast.parse(bound.to_code(seed))
@@ -429,6 +452,8 @@ def test_family_owns_nested_lists_and_helper_does_not_change_producer() -> None:
             ]
         )
     assert producers[0] == producers[1] == producers[2]
+    # The kernel-side sum is the one tail that is part of the producer.
+    assert producers[3] != producers[0]
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -454,7 +479,7 @@ def test_structural_family_without_host_sum_has_only_ordinary_producer() -> None
 
 def test_narrow_seed_keeps_the_row_mean_collective_in_the_consume_pass() -> None:
     bound, _args = _bind(17, 32)
-    code = bound.to_code(_family(bound)[-1])
+    code = bound.to_code(_tail(_family(bound), "narrow"))
     assert "_cute_try_single_sum_cast(" in code
     assert "block=(32, 1, 1)" in code
     # The grad_weight lane sum over the four resident rows splits into an

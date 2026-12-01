@@ -1691,6 +1691,9 @@ class ConfigSpec:
             "CuteTcgen05Config", self.search_surface.new_spec_state(self)
         )
         self.cute_host_paired_sum_available: bool = False
+        # Whether the host body holds a ``partial.sum(0)`` that the kernel can
+        # compute itself (the knob's ``"epilogue"`` choice).
+        self.cute_host_partial_sum_available: bool = False
         # A separately launched, proved pointwise producer can share one
         # Config with a native GEMM. Keep its ordinary SIMT layout knobs in
         # the native search schema; MMA-owned axes retain their auto layout.

@@ -1801,6 +1801,7 @@ class CuteBackend(Backend):
     def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
         from ..program_id import L2GroupingProgramIDs
         from ..program_id import XYZProgramIDs
+        from .host_partial_sums import check_partial_sum_grid
 
         pid = fn.pid
         if isinstance(pid, L2GroupingProgramIDs):
@@ -1845,6 +1846,7 @@ class CuteBackend(Backend):
             grid_expr = expr_from_string(
                 f"(*{{grid}}, {simt_cluster_n})", grid=grid_expr
             )
+        check_partial_sum_grid(fn, grid_expr)
         return grid_expr
 
     @property
@@ -2914,6 +2916,7 @@ class CuteBackend(Backend):
         from .autotune.config_keys import SELECTION_HANDOFF_KEY
         from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
         from .fallback_cluster import outline_fallback_cluster_bodies
+        from .host_partial_sums import check_kernel_keeps_partial_sums
         from .passes import launch_attributes
         from .passes import pdl
         from .passes.pipeline import run_kernel_def_passes
@@ -2938,6 +2941,7 @@ class CuteBackend(Backend):
         # The final body, the spread pad included: a kernel whose shared
         # memory cannot fit one block fails here, not in libNVVM.
         check_smem_budget(fn_def, ctx.constexpr_values, fn.pid)
+        check_kernel_keeps_partial_sums(fn, fn_def)
         wide_loops = fn.cute_state.lanes.wide_pid_loops
         if wide_loops:
             for node in ast.walk(fn_def):
@@ -3633,6 +3637,14 @@ class CuteBackend(Backend):
             "_cute_try_single_sum_cast": "from helion.runtime.cute.single_sum import try_single_sum_cast as _cute_try_single_sum_cast",
             "_cute_try_full_sum": "from helion.runtime.cute.full_sum import try_full_sum as _cute_try_full_sum",
             "_cute_remainder_fill": "from helion._compiler.cute.remainder_fill_runtime import _cute_remainder_fill",
+            "_cute_partial_sum_helper": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_helper",
+            "_cute_partial_sum_last": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_last",
+            "_cute_partial_sum_done": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_done",
+            "_cute_partial_sum_release": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_release",
+            "_cute_partial_column_sum_vector": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_column_sum_vector",
+            "_cute_partial_column_sum_scalar": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_column_sum_scalar",
+            "_cute_partial_sum_state": "from helion.runtime.cute.partial_sums import partial_sum_state as _cute_partial_sum_state",
+            "_cute_partial_sum_empty_like": "from torch import empty_like as _cute_partial_sum_empty_like",
             "_cute_grouped_reduce_warp": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_warp",
             "_cute_complete_row_tensor_copy": "from helion._compiler.cute.tensor_copy_helpers import _cute_complete_row_tensor_copy",
             "_cute_grouped_reduce_cluster": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster",
@@ -5843,9 +5855,13 @@ class CuteBackend(Backend):
         return Tcgen05PersistentProgramIDs(is_blocked=pid_type == "persistent_blocked")
 
     def lower_owned_lane_loop(self, codegen: GenerateAST) -> None:
+        from .host_partial_sums import reserve_device_partial_sums
         from .lane_loops.root_passes import run_root_lane_passes
 
         run_root_lane_passes(codegen)
+        # The body is complete and the launch call is rendered next: the
+        # kernel gets the arguments of the sums it computes for the host.
+        reserve_device_partial_sums(codegen)
 
     def tracks_statement_owners(self) -> bool:
         return True
@@ -5958,6 +5974,7 @@ class CuteBackend(Backend):
     ) -> None:
         from .atomic_privatization import privatize_atomic_targets
         from .cute_reshape import run_deferred_rebound_checks
+        from .host_partial_sums import append_device_partial_sums
         from .host_remainder_fills import append_device_remainder_fills
         from .lane_loops.root_passes import reject_lane_reads_without_lane_loops
 
@@ -5977,6 +5994,9 @@ class CuteBackend(Backend):
             codegen, host, config
         )
         privatize_atomic_targets(codegen, host)
+        # Last: the CTA that sums the partial rows reads what every statement
+        # above stored.
+        append_device_partial_sums(codegen)
 
     def finalize_host_statements(
         self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
@@ -5984,6 +6004,8 @@ class CuteBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from .host_metadata import can_bake_tensor_shapes
         from .host_metadata import post_kernel_metadata_statements
+        from .host_partial_sums import EPILOGUE
+        from .host_partial_sums import lower_host_partial_sums
         from .host_remainder_fills import lower_host_remainder_fills
         from .host_sums import PAIRED_SUM_KEY
         from .host_sums import lower_host_sums
@@ -6006,9 +6028,14 @@ class CuteBackend(Backend):
         statements = lower_host_remainder_fills(
             statements, cute_codegen_state(codegen).remainder_fills
         )
-        statements = lower_host_sums(
-            host, statements, cast("str", fn.config.get(PAIRED_SUM_KEY, "off"))
-        )
+        layout = cast("str", fn.config.get(PAIRED_SUM_KEY, "off"))
+        if layout == EPILOGUE:
+            # The kernel computed these sums; no helper layout applies.
+            statements = lower_host_partial_sums(
+                statements, cute_codegen_state(codegen).partial_sums
+            )
+            layout = "off"
+        statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
         if zero_fill_launches_apply(fn, env, fn.config):
