@@ -23,6 +23,8 @@ import torch
 from ...language.matmul_ops import dot
 from ..compile_environment import CompileEnvironment
 from ..utils import is_full_slice
+from .analysis.match_common import is_k_mask
+from .analysis.match_common import strip_k_mask
 from .autotune.config_keys import CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY
 from .chunk_prepare import _packed_workspace_is_proven
 from .chunk_prepare import _register_packed_workspace_specialization
@@ -429,7 +431,14 @@ def _validate_recurrence_semantics(
     from ...language.tile_ops import tile_id
     from ...language.tile_ops import tile_index
 
-    inner_nodes = list(loop.graph.nodes)  # type: ignore[attr-defined]
+    # The masks past the dots' K tiles (the token tiles) are read through:
+    # the external schedule computes the four contractions from operand tiles
+    # of its own, so the masks leave the plan and its code as they were.
+    inner_nodes = [
+        node
+        for node in loop.graph.nodes  # type: ignore[attr-defined]
+        if not is_k_mask(node)
+    ]
     root_nodes = list(root.graph.nodes)  # type: ignore[attr-defined]
     expected_inner, expected_root = _recurrence_target_counts()
     if (
@@ -469,12 +478,12 @@ def _validate_recurrence_semantics(
             and transpose.args == (source, [1, 0])
         )
 
-    if not bf16_transpose_of(projection.args[1], state_phi) or not bf16_transpose_of(
-        output_state.args[1], state_phi
-    ):
+    if not bf16_transpose_of(
+        strip_k_mask(projection.args[1]), state_phi
+    ) or not bf16_transpose_of(strip_k_mask(output_state.args[1]), state_phi):
         return False
 
-    residual_to_bf16 = output_residual.args[1]
+    residual_to_bf16 = strip_k_mask(output_residual.args[1])
     if not isinstance(residual_to_bf16, torch.fx.Node) or not _is_convert(
         residual_to_bf16,
         residual_to_bf16.args[0] if residual_to_bf16.args else None,
@@ -500,11 +509,17 @@ def _validate_recurrence_semantics(
     value_f32 = residual_args[0]
     if not _is_convert(value_f32, value_load, torch.float32):
         return False
-    if not bf16_transpose_of(update.args[0], residual) or update.args[1] is not ak_load:
+    if (
+        not bf16_transpose_of(strip_k_mask(update.args[0]), residual)
+        or strip_k_mask(update.args[1]) is not ak_load
+    ):
         return False
-    if projection.args[0] is not kd_load or output_state.args[0] is not qd_load:
+    if (
+        strip_k_mask(projection.args[0]) is not kd_load
+        or strip_k_mask(output_state.args[0]) is not qd_load
+    ):
         return False
-    if output_residual.args[0] is not aq_load:
+    if strip_k_mask(output_residual.args[0]) is not aq_load:
         return False
 
     carried = next(iter(loop.graph.find_nodes(op="output"))).args[0]  # type: ignore[attr-defined]
@@ -1002,10 +1017,10 @@ def _match_chunk_recurrence_graphs(
     ):
         return None
 
-    projection_lhs = _single_ref_load(projection.args[0])
-    output_state_lhs = _single_ref_load(output_state.args[0])
-    output_residual_lhs = _single_ref_load(output_residual.args[0])
-    update_rhs = _single_ref_load(update.args[1])
+    projection_lhs = _single_ref_load(strip_k_mask(projection.args[0]))
+    output_state_lhs = _single_ref_load(strip_k_mask(output_state.args[0]))
+    output_residual_lhs = _single_ref_load(strip_k_mask(output_residual.args[0]))
+    update_rhs = _single_ref_load(strip_k_mask(update.args[1]))
     if any(
         item is None
         for item in (
@@ -1025,7 +1040,7 @@ def _match_chunk_recurrence_graphs(
     aq_load, aq = output_residual_lhs
     ak_load, ak = update_rhs
 
-    projection_state = _strip_value_casts(projection.args[1])
+    projection_state = _strip_value_casts(strip_k_mask(projection.args[1]))
     state_phi = (
         _strip_value_casts(projection_state.args[0])
         if isinstance(projection_state, torch.fx.Node) and projection_state.args
@@ -1034,17 +1049,17 @@ def _match_chunk_recurrence_graphs(
     if (
         not _is_call(state_phi, _new_var)
         or not _is_matrix_transpose_of(
-            projection.args[1], cast("torch.fx.Node", state_phi)
+            strip_k_mask(projection.args[1]), cast("torch.fx.Node", state_phi)
         )
         or not _is_matrix_transpose_of(
-            output_state.args[1], cast("torch.fx.Node", state_phi)
+            strip_k_mask(output_state.args[1]), cast("torch.fx.Node", state_phi)
         )
     ):
         return None
     assert isinstance(state_phi, torch.fx.Node)
 
     # Both residual consumers must see the same explicit BF16-rounded value.
-    residual_operand = output_residual.args[1]
+    residual_operand = strip_k_mask(output_residual.args[1])
     residual = (
         residual_operand.args[0]
         if isinstance(residual_operand, torch.fx.Node)
@@ -1058,7 +1073,7 @@ def _match_chunk_recurrence_graphs(
         or output_residual.args[2] is not output_state
         or not isinstance(residual, torch.fx.Node)
         or not _is_bf16_roundtrip(residual)
-        or not _is_matrix_transpose_of(update.args[0], residual)
+        or not _is_matrix_transpose_of(strip_k_mask(update.args[0]), residual)
     ):
         return None
     residual_source = cast("torch.fx.Node", residual.args[0]).args[0]

@@ -56,6 +56,8 @@ from ..inductor_lowering import prepare_added_node_lowering
 from ..utils import is_full_slice
 from .analysis.match_common import host_tensor_name as _host_tensor_name
 from .analysis.match_common import is_call as _is_call
+from .analysis.match_common import is_k_mask
+from .analysis.match_common import strip_k_mask
 from .analysis.match_common import strip_new_var as _strip_new_var
 from .analysis.match_common import unit_fixed_block as _unit_fixed_block
 from .flex_match import FLEX_KV_BLOCK
@@ -976,7 +978,7 @@ def _match_inner_body(
         elif node.target is memory_ops.store or node.target in _loop_targets():
             ctx.decline(f"flex_bwd: Q body has {node.target}")
             return None
-        elif node.target is _mask_to:
+        elif node.target is _mask_to and not is_k_mask(node):
             ctx.decline("flex_bwd: Q body has a masked value")
             return None
     if len(dots) != 5 or len(atomics) != 1:
@@ -990,8 +992,11 @@ def _match_inner_body(
 
     # S^T = dot(K, permute(Q)) and dP^T = dot(V, permute(dO)): fp32 out, no acc.
     s_dot = dp_dot = dv_dot = dk_dot = dq_dot = None
+    # The dots' matrices are read through their masks past the K tile: the
+    # flex backward bodies zero P past the sequences (``fbwd_zero_past``),
+    # and dS with it.
     for dot in dots:
-        a, b = dot.args[0], dot.args[1]
+        a, b = strip_k_mask(dot.args[0]), strip_k_mask(dot.args[1])
         acc = dot.args[2] if len(dot.args) > 2 else None
         out_dtype = dot.args[3] if len(dot.args) > 3 else None
         if out_dtype not in (None, torch.float32):
@@ -1018,7 +1023,7 @@ def _match_inner_body(
         if (
             s_dot is None
             and dp_dot is None
-            and any(resolves_to(d.args[0], v_root) for d in dots)
+            and any(resolves_to(strip_k_mask(d.args[0]), v_root) for d in dots)
         ):
             return _match_inner_body(ctx, inner, v_root, k_root)
         ctx.decline(
@@ -1035,9 +1040,9 @@ def _match_inner_body(
         )
         return None
     assert s_dot and dp_dot and dv_dot and dk_dot and dq_dot
-    if any(not _permute_is_transpose(d.args[1]) for d in (s_dot, dp_dot)) or (
-        not _permute_is_transpose(dq_dot.args[0])
-    ):
+    if any(
+        not _permute_is_transpose(strip_k_mask(d.args[1])) for d in (s_dot, dp_dot)
+    ) or (not _permute_is_transpose(strip_k_mask(dq_dot.args[0]))):
         ctx.decline("flex_bwd: operands must be transposed with permute([1, 0])")
         return None
 
@@ -1062,8 +1067,8 @@ def _match_inner_body(
             return None
         return name, value
 
-    q_perm = s_dot.args[1]
-    do_perm = dp_dot.args[1]
+    q_perm = strip_k_mask(s_dot.args[1])
+    do_perm = strip_k_mask(dp_dot.args[1])
     assert isinstance(q_perm, torch.fx.Node) and isinstance(do_perm, torch.fx.Node)
     q_load = q_perm.args[0]
     do_load = do_perm.args[0]
@@ -1072,7 +1077,10 @@ def _match_inner_body(
     if q_facts is None or do_facts is None:
         ctx.decline("flex_bwd: Q / dO load is not query[b, h, tile_m, :]")
         return None
-    if dv_dot.args[1] is not do_load or dk_dot.args[1] is not q_load:
+    if (
+        strip_k_mask(dv_dot.args[1]) is not do_load
+        or strip_k_mask(dk_dot.args[1]) is not q_load
+    ):
         ctx.decline("flex_bwd: dV must consume dO and dK must consume Q")
         return None
     q_value = q_facts[1]
@@ -1105,7 +1113,8 @@ def _match_inner_body(
     p_node = None
     for candidate in exp2_nodes:
         if any(
-            _is_call(u, _prims.convert_element_type.default) and u is dv_dot.args[0]
+            _is_call(u, _prims.convert_element_type.default)
+            and u is strip_k_mask(dv_dot.args[0])
             for u in candidate.users
         ):
             p_node = candidate
@@ -1139,7 +1148,7 @@ def _match_inner_body(
             score_src = _strip_new_var(score_src)
 
     # dS = P * (dP^T - delta[None, :]); grad region; convert.
-    ds_c = dk_dot.args[0]
+    ds_c = strip_k_mask(dk_dot.args[0])
     if not (
         isinstance(ds_c, torch.fx.Node)
         and ds_c.target is _prims.convert_element_type.default
@@ -1147,7 +1156,7 @@ def _match_inner_body(
     ):
         ctx.decline("flex_bwd: dK must consume dS converted to the io dtype")
         return None
-    dq_perm = dq_dot.args[0]
+    dq_perm = strip_k_mask(dq_dot.args[0])
     assert isinstance(dq_perm, torch.fx.Node)
     if dq_perm.args[0] is not ds_c:
         ctx.decline("flex_bwd: dQ must consume the transposed converted dS")

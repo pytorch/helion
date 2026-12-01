@@ -24,6 +24,7 @@ from .match_common import match_args as _args
 from .match_common import node_tensor
 from .match_common import require_match as _require
 from .match_common import scalar_value
+from .match_common import strip_k_mask
 from .match_common import strip_new_var
 
 if TYPE_CHECKING:
@@ -120,8 +121,11 @@ def prove_gathered_softmax(
         )
         lhs_cast, v, correction, precision = _args(numerator, matmul_ops.dot, 4)
         _require(precision is None)
+        # The page's probabilities are read through their mask past the K
+        # tile: the keys are the page's whole columns (``qk.columns``), and
+        # the row mask below already zeroes those past each row's limit.
         p32, cast_type = _args(
-            lhs_cast, torch.ops.prims.convert_element_type.default, 2
+            strip_k_mask(lhs_cast), torch.ops.prims.convert_element_type.default, 2
         )
         _require(cast_type == torch.bfloat16)
         (diff,) = _args(p32, aten.exp2.default, 1)

@@ -47,6 +47,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing.cute_aux import as_sm100
 from helion._testing.cute_aux import cpu_codegen
 import helion.language as hl
+from helion.language import _tracing_ops
 from helion.runtime.kernel import Kernel
 
 if TYPE_CHECKING:
@@ -404,6 +405,26 @@ def test_ragged_and_unequal_lengths() -> None:
     assert match.num_kv == 5
     assert match.plan.mask_region is not None
     assert _targets(match.plan.mask_region.graph) == {_aten.ge.Tensor}
+
+
+def test_plan_reads_p_through_its_kv_tail_mask() -> None:
+    """Without ``fast_math`` P keeps its mask past the KV tile in the PV dots
+    of both walks, since its lanes there need not be finite; the plan reads
+    P through it."""
+    flex = _flex_kernel()
+    kernel = Kernel(flex.fn, settings=flex.settings.copy(fast_math=False))
+    q, k, v = _qkv(q_seq=300, kv_seq=640)
+    block_mask = create_block_mask(_causal, 2, 4, 300, 640, BLOCK_SIZE=128, device=_CPU)
+    bound = _bind(kernel, _flex_args(q, k, v, _identity, block_mask))
+    masked = [
+        dot
+        for info in _host(bound).device_ir.graphs
+        for dot in info.graph.find_nodes(op="call_function", target=hl.dot)
+        if dot.args[0].target is _tracing_ops._mask_to
+    ]
+    assert len(masked) == 2
+    match = _match_or_fail(bound)
+    assert (match.q_seq, match.kv_seq) == (300, 640)
 
 
 def test_grouped_query_heads() -> None:

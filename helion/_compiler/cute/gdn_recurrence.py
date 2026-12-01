@@ -51,6 +51,8 @@ from ...language.matmul_ops import dot
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..utils import is_full_slice
+from .analysis.match_common import is_k_mask
+from .analysis.match_common import strip_k_mask
 from .autotune.config_keys import CUTE_GDN_RECURRENCE_EPILOGUE_WARPS_KEY
 from .autotune.config_keys import CUTE_GDN_RECURRENCE_MMA_M_KEY
 from .autotune.config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
@@ -259,6 +261,11 @@ def _match_gdn_recurrence_graphs(
 
     root_nodes = list(root.graph.nodes)
     inner = list(loop.graph.nodes)
+    # The masks past the dots' K tiles are read through: the schedule
+    # computes the contractions from operand tiles of its own, over a whole
+    # ``dhead`` (``gdn_shape_admitted``) and with the update's rows past
+    # ``seqlen`` zeroed by the gate proved below, as the kernel's are.
+    k_masks = {node for node in inner if is_k_mask(node)}
     expected_root: Counter[object] = Counter(
         {_get_symnode: 1, full: 1, _for_loop: 1, operator.getitem: 1, _phi: 1}
     )
@@ -335,7 +342,7 @@ def _match_gdn_recurrence_graphs(
         != expected_root
     ):
         return None
-    if _call_counts(inner) != expected_inner:
+    if _call_counts([node for node in inner if node not in k_masks]) != expected_inner:
         return None
 
     # Root: zero-initialized [dhead, block_v] fp32 carrier, one chunk loop over
@@ -414,17 +421,17 @@ def _match_gdn_recurrence_graphs(
         len(projection.args) != 4
         or projection.args[2] is not None
         or projection.args[3] is not torch.float32
-        or not _is_convert(projection.args[1], state_phi, torch.bfloat16)
+        or not _is_convert(strip_k_mask(projection.args[1]), state_phi, torch.bfloat16)
     ):
         return None
-    w_load = projection.args[0]
+    w_load = strip_k_mask(projection.args[0])
     if not _is_plain_load(w_load):
         return None
     assert isinstance(w_load, torch.fx.Node)
 
     if len(update.args) != 4 or update.args[3] is not None:
         return None
-    permute = update.args[0]
+    permute = strip_k_mask(update.args[0])
     if (
         not _is_call(permute, torch.ops.aten.permute.default)
         or len(cast("torch.fx.Node", permute).args) != 2
@@ -435,7 +442,7 @@ def _match_gdn_recurrence_graphs(
     if not _is_plain_load(k_load):
         return None
     assert isinstance(k_load, torch.fx.Node)
-    update_bf16 = update.args[1]
+    update_bf16 = strip_k_mask(update.args[1])
     if (
         not isinstance(update_bf16, torch.fx.Node)
         or not _is_call(update_bf16, convert)

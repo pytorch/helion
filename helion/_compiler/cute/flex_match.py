@@ -47,6 +47,7 @@ from .analysis.match_common import host_tensor_name as _host_tensor_name
 from .analysis.match_common import is_call as _is_call
 from .analysis.match_common import is_neg_inf
 from .analysis.match_common import scalar_value
+from .analysis.match_common import strip_k_mask
 from .analysis.match_common import strip_new_var as _strip_new_var
 from .analysis.match_common import unit_fixed_block as _unit_fixed_block
 from .attention_plan import AttentionScorePlan
@@ -1451,7 +1452,10 @@ def _match_inner_body(ctx: _Ctx, inner: _InnerLoop) -> _Body | None:
     if chain is None:
         return None
     exp_base, roles, p_node = chain
-    pv_p = pv_dot.args[0]
+    # P is read through its mask past the KV tile: the flex bodies set the
+    # scores past the KV length to -inf (``mask_r2p_sm100_rank1``), which
+    # zeroes P there.
+    pv_p = strip_k_mask(pv_dot.args[0])
     pv_dtype = k_value.dtype
     if _is_call(pv_p, _prims.convert_element_type.default):
         assert isinstance(pv_p, torch.fx.Node)

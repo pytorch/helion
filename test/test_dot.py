@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import io
 import itertools
+import math
 import os
 from typing import Callable
 import unittest
@@ -309,8 +310,7 @@ class TestDot(RefEagerTestBase, TestCase):
 
     def test_hl_dot_operand_also_summed(self):
         """A sum of a dot operand ahead of the dot masks it too: it must not
-        reuse the dot's mask, which comes after it, nor keep the dot's operand
-        masked when the loaded partner's zeros already cancel its padding."""
+        reuse the dot's mask, which comes after it."""
 
         @helion.kernel(
             static_shapes=True, config=helion.Config(block_sizes=[16, 16, 16])
@@ -1585,6 +1585,83 @@ for input_dtype, acc_dtype, static_shapes_option in itertools.product(
         )(_test_func)
 
     setattr(TestDot, test_name, _test_func)
+
+
+@helion.kernel(static_shapes=True)
+def weighted_sum_to_runtime_end(
+    x: torch.Tensor, v: torch.Tensor, end: torch.Tensor
+) -> torch.Tensor:
+    m = x.size(0)
+    d = hl.specialize(v.size(1))
+    out = torch.empty([m, d], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        stop = end[()]
+        acc = hl.zeros([tile_m, d], dtype=torch.float32)
+        for tile_n in hl.tile(0, stop):
+            weights = torch.exp2(x[tile_m, tile_n] + 20.0)
+            acc = hl.dot(weights.to(v.dtype), v[tile_n, :], acc=acc)
+        out[tile_m, :] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True)
+def base2_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    d = hl.specialize(q.size(1))
+    out = torch.empty_like(q)
+    for tile_m in hl.tile(q.size(0)):
+        m_i = hl.full([tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_m, d], dtype=torch.float32)
+        q_tile = q[tile_m, :]
+        for tile_n in hl.tile(k.size(0)):
+            scores = hl.dot(q_tile, k[tile_n, :].T)
+            m_ij = torch.maximum(m_i, torch.amax(scores, -1))
+            p = torch.exp2(scores - m_ij[:, None])
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = hl.dot(p.to(v.dtype), v[tile_n, :], acc=acc * alpha[:, None])
+            m_i = m_ij
+        out[tile_m, :] = (acc / l_i[:, None]).to(out.dtype)
+    return out
+
+
+@onlyBackends(["triton", "cute", "metal"])
+class TestDotNonFinitePadding(TestCase):
+    """A matrix computed from a load's 0 fill can be inf past the K tile,
+    where its partner's 0 makes the product NaN: its mask stays
+    (``node_masking._finite_past_k``).  Metal runs its scalar contraction,
+    which reads the operands as the graph gives them."""
+
+    def _config(self, **config: object) -> dict[str, object]:
+        if _get_backend() == "metal":
+            config["metal_matmul"] = "scalar"
+        return config
+
+    def test_overflowing_weights_past_a_runtime_end(self):
+        """``exp2(0 + 20)`` is inf in float16 in the lanes past the 5 keys."""
+        x = torch.full((16, 64), -30.0, device=DEVICE)
+        v = torch.randn(64, 32, device=DEVICE, dtype=torch.float16)
+        end = torch.tensor(5, device=DEVICE)
+        _, out = code_and_output(
+            weighted_sum_to_runtime_end,
+            (x, v, end),
+            **self._config(block_sizes=[16, 16]),
+        )
+        expected = torch.exp2(x[:, :5] + 20.0).half().float() @ v[:5].float()
+        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-3)
+
+    def test_attention_with_low_scores_in_a_partial_key_tile(self):
+        """Every score is below -64, so the 8 lanes past the 40 keys hold
+        ``exp2(0 - m)`` with ``m < -64``: inf in float16."""
+        q = -(torch.rand(32, 16, device=DEVICE) + 2).half()
+        k = (torch.rand(40, 16, device=DEVICE) + 2).half()
+        v = torch.randn(40, 16, device=DEVICE, dtype=torch.float16)
+        _, out = code_and_output(
+            base2_attention, (q, k, v), **self._config(block_sizes=[16, 16])
+        )
+        scores = q.float() @ k.float().T
+        expected = torch.softmax(scores * math.log(2), -1) @ v.float()
+        torch.testing.assert_close(out.float(), expected, rtol=1e-2, atol=1e-2)
 
 
 @onlyBackends(["triton", "pallas", "cute"])

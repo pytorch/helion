@@ -53,6 +53,7 @@ from .analysis.match_common import host_tensor_load
 from .analysis.match_common import is_call
 from .analysis.match_common import root_grid_origin_is_canonical
 from .analysis.match_common import split_scale
+from .analysis.match_common import strip_k_mask
 from .analysis.match_common import strip_new_var
 from .autotune.flash_surface import enable_cute_flash_bwd_search
 from .cute_flash_bwd_common import FBWD_2CTA_DS_OFFSETS
@@ -255,10 +256,12 @@ def _match_bwd_inner_graph(
     def _uses_placeholder(node: object, placeholder: torch.fx.Node) -> bool:
         return strip_new_var(node) is placeholder
 
-    # Classify dots.
+    # Classify dots.  The fused body reads the dots' operands without the
+    # masks past their K tiles: ``match_attention_bwd`` admits only dims that
+    # are multiples of its 128-wide tiles, so no lane lies past one.
     qk_dot = dp_dot = dv_dot = dq_dot = dk_dot = None
     for node in dot_nodes:
-        a, b, acc = node.args[0], node.args[1], node.args[2]
+        a, b, acc = strip_k_mask(node.args[0]), strip_k_mask(node.args[1]), node.args[2]
         if acc is not None:
             if _uses_placeholder(acc, dv_arg):
                 dv_dot = node
@@ -286,9 +289,9 @@ def _match_bwd_inner_graph(
     assert dq_dot is not None and dk_dot is not None
 
     # Q and dO tile loads feed the permutes of qk/dp.
-    q_tile = typing.cast("torch.fx.Node", qk_dot.args[1]).args[0]
+    q_tile = typing.cast("torch.fx.Node", strip_k_mask(qk_dot.args[1])).args[0]
     q_load = host_tensor_load(q_tile, index_len=2)
-    dp_permute = dp_dot.args[1]
+    dp_permute = strip_k_mask(dp_dot.args[1])
     if not (
         isinstance(dp_permute, torch.fx.Node)
         and dp_permute.target is torch.ops.aten.permute.default
@@ -389,7 +392,7 @@ def _match_bwd_inner_graph(
     # body computes dK and dV from those tensors, so the accumulating dots
     # must take the same tiles: with another operand the kernel computes
     # something else.
-    dv_a = dv_dot.args[0]
+    dv_a = strip_k_mask(dv_dot.args[0])
     if not (
         isinstance(dv_a, torch.fx.Node)
         and dv_a.target is torch.ops.prims.convert_element_type.default
@@ -397,11 +400,14 @@ def _match_bwd_inner_graph(
         and dv_a.args[1] == io_dtype
     ):
         return None
-    if strip_new_var(dv_dot.args[1]) is not do_tile:
+    if strip_new_var(strip_k_mask(dv_dot.args[1])) is not do_tile:
         return None
-    if dk_dot.args[0] is not ds_node or strip_new_var(dk_dot.args[1]) is not q_tile:
+    if (
+        strip_k_mask(dk_dot.args[0]) is not ds_node
+        or strip_new_var(strip_k_mask(dk_dot.args[1])) is not q_tile
+    ):
         return None
-    if not _is_permute_of(dq_dot.args[0], ds_node):
+    if not _is_permute_of(strip_k_mask(dq_dot.args[0]), ds_node):
         return None
 
     # atomic_add(dq, [tile_m, :], dq_dot * out_scale, 'relaxed')

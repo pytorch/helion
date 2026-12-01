@@ -126,6 +126,35 @@ def strip_new_var(node: object) -> object:
     return skip_copies(node)
 
 
+def strip_k_mask(node: object) -> object:
+    """``node`` without the ``_mask_to(x, 0)`` that zeroes an ``hl.dot``
+    operand past its K tile, which ``node_masking`` keeps where the
+    operand's lanes there may not be finite.  A plan reads an operand through
+    it only where its own code leaves no such lane in the contraction."""
+    from ....language._tracing_ops import _mask_to
+
+    if is_call(node, _mask_to) and node.args[1] == 0:  # type: ignore[union-attr]
+        return node.args[0]  # type: ignore[union-attr]
+    return node
+
+
+def is_k_mask(node: object) -> bool:
+    """Whether ``node`` is a ``_mask_to(x, 0)`` read only as a matrix of
+    ``hl.dot`` or ``hl.dot_scaled`` calls: the mask ``strip_k_mask`` reads
+    through."""
+    from ....language.matmul_ops import dot_operand_indices
+
+    if not isinstance(node, torch.fx.Node) or strip_k_mask(node) is node:
+        return False
+    for user in node.users:
+        indices = dot_operand_indices(user)
+        if indices is None or node not in (user.args[i] for i in indices):
+            return False
+        if any(arg is node for i, arg in enumerate(user.args) if i not in indices):
+            return False
+    return bool(node.users)
+
+
 def host_tensor_name(node: object) -> str | None:
     """The name of a ``_host_tensor(name)`` node; None for anything else."""
     from ....language._tracing_ops import _host_tensor

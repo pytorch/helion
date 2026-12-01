@@ -3110,6 +3110,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         a mixed op the same way).  This spares the scalar ``cvt`` round
         trips the re-typed leaves cost (the XU pipe serialized the chain).
         """
+        from ...language import _tracing_ops
         from ...language import view_ops
         from .cute_mma_dag import _is_swap_permute
 
@@ -3117,15 +3118,22 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         # aliasing a value of the enclosing region (``program.aliases``; a
         # 16-bit operand converted at the root and read by a loop's dots)
         # resolves to that value first, as ``_Evaluator.evaluate`` resolves
-        # it, so the fold finds the same node (``_mask_to`` stays: a masked
-        # root is not folded).
+        # it, so the fold finds the same node.  A ``_mask_to`` stays the root
+        # where it selects over a ragged axis; on whole tiles it is an
+        # identity (``value_bounds`` is None), which the fold looks through.
         aliases = self.program.aliases
         root = strip_new_vars(value)
         while True:
             if root in aliases:
                 root = strip_new_vars(aliases[root])
-            elif _is_swap_permute(root) or (
-                root.op == "call_function" and root.target is view_ops.subscript
+            elif (
+                _is_swap_permute(root)
+                or (root.op == "call_function" and root.target is view_ops.subscript)
+                or (
+                    root.op == "call_function"
+                    and root.target is _tracing_ops._mask_to
+                    and self.value_bounds(root, ("0",) * root.meta["val"].ndim) is None
+                )
             ):
                 root = strip_new_vars(cast("Node", root.args[0]))
             else:

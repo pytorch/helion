@@ -44,6 +44,7 @@ from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing.cute_aux import as_sm100
 import helion.language as hl
+from helion.language import _tracing_ops
 from helion.runtime.kernel import Kernel
 
 if TYPE_CHECKING:
@@ -303,6 +304,24 @@ def test_causal_mask_plan_and_surface() -> None:
     subtiled = spec.default_config()
     subtiled.config["epilogue_subtile"] = 2
     assert not _attention_config_envelope_ok(subtiled)
+
+
+def test_plan_reads_p_and_ds_through_their_tail_masks() -> None:
+    """Without ``fast_math`` P^T, dS and dS^T keep their masks past the tile
+    in the dV, dK and dQ dots of both walks, since their lanes there need not
+    be finite; the plan reads the dots' matrices through them."""
+    backward = _bwd_kernel()
+    kernel = Kernel(backward.fn, settings=backward.settings.copy(fast_math=False))
+    with _as_sm100_flex():
+        bound = kernel._bind_isolated(_args(_tensors(q_seq=300, kv_seq=640), _causal))
+    masked = [
+        dot
+        for info in _host(bound).device_ir.graphs
+        for dot in info.graph.find_nodes(op="call_function", target=hl.dot)
+        if dot.args[0].target is _tracing_ops._mask_to
+    ]
+    assert len(masked) == 6
+    _match_or_fail(bound)
 
 
 def test_runtime_scale_and_grouped_heads() -> None:

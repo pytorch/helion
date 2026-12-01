@@ -975,7 +975,10 @@ def match_paged_attention(program: MmaDagProgram) -> PagedAttentionPlan | None:
         return None
     if len(query.tile_dims) != 2 or query.loops or query.grouped or query.windows:
         return None
-    transposed_key = qk.args[1]
+    # The key, like the value (``_block_scaled_operand``), is read through
+    # the mask past its K tile, which the MMA DAG takes to be an identity on
+    # the whole tiles it runs.
+    transposed_key = _zero_mask(qk.args[1])
     if not _call(transposed_key, torch.ops.aten.permute.default) or transposed_key.args[
         1
     ] != [1, 0]:

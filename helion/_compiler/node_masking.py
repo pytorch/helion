@@ -31,6 +31,7 @@ from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_expr
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Sequence
 
@@ -512,12 +513,16 @@ def _dots_zeroed_by_partner(
     """The ``hl.dot`` users taking ``mask`` as a matrix whose partner is
     already 0 past the K tile, so their padded lanes' products are 0 without it.
 
-    That fails only for a lane holding inf or NaN.  A known one (a constant
-    fill) keeps the mask; an unknown value (such as attention's probabilities,
-    multiplied by loaded values) is taken to be finite, as every ``hl.dot``
-    operand was before they were masked, which keeps such matmuls' graphs
-    unchanged.
+    That fails for a lane holding inf or NaN, whose product with 0 is NaN.  A
+    known one (a constant fill) keeps the mask, and so does a matrix whose
+    lanes past the K tile are not proven finite (``_finite_past_k``): a value
+    computed from a load's 0 fill need not be, as attention's ``exp2(score -
+    max)`` overflows there once the running max is low.  Under ``fast_math``,
+    which assumes infinities and NaNs away as the masked values do, every
+    other matrix is taken to be finite, which keeps such matmuls' graphs as
+    they were before their operands were masked.
     """
+    from ..language.matmul_ops import dot
     from ..language.matmul_ops import dot_operand_indices
 
     if mask.args[1] != 0 or (
@@ -533,6 +538,9 @@ def _dots_zeroed_by_partner(
         or "pallas_deferred_mask_block_ids" in source.meta
     ):
         return []
+    matrix = mask.args[0]
+    assert isinstance(matrix, torch.fx.Node)
+    fast_math = CompileEnvironment.current().settings.fast_math
     dots = []
     for user in mask.users:
         indices = dot_operand_indices(user)
@@ -540,16 +548,304 @@ def _dots_zeroed_by_partner(
             continue
         lhs, rhs = (user.args[i] for i in indices)
         if mask is lhs:
-            partner = rhs
+            partner, k_dim = rhs, -1
         elif mask is rhs:
-            partner = lhs
+            partner, k_dim = lhs, -2
         else:
             continue
         if isinstance(partner, torch.fx.Node) and partner.target is _mask_to:
             partner = partner.args[0]
-        if isinstance(partner, torch.fx.Node) and cached_masked_value(partner) == 0:
+        if not (
+            isinstance(partner, torch.fx.Node) and cached_masked_value(partner) == 0
+        ):
+            continue
+        if fast_math or _finite_past_k(matrix, k_dim, scaled=user.target is not dot):
             dots.append(user)
     return dots
+
+
+_Bounds = tuple[float, float]
+
+
+def _hull(*values: float) -> _Bounds:
+    return min(values), max(values)
+
+
+def _mul_bounds(a: _Bounds, b: _Bounds) -> _Bounds:
+    return _hull(*(x * y for x in a for y in b))
+
+
+def _add_bounds(a: _Bounds, b: _Bounds, alpha: float = 1) -> _Bounds:
+    scaled = _mul_bounds(b, (alpha, alpha))
+    return a[0] + scaled[0], a[1] + scaled[1]
+
+
+def _sub_bounds(a: _Bounds, b: _Bounds, alpha: float = 1) -> _Bounds:
+    scaled = _mul_bounds(b, (alpha, alpha))
+    return a[0] - scaled[1], a[1] - scaled[0]
+
+
+def _div_bounds(a: _Bounds, b: _Bounds) -> _Bounds | None:
+    if b[0] <= 0 <= b[1]:
+        return None
+    return _hull(*(x / y for x in a for y in b))
+
+
+def _abs_bounds(a: _Bounds) -> _Bounds:
+    if a[0] >= 0:
+        return a
+    if a[1] <= 0:
+        return -a[1], -a[0]
+    return 0.0, max(-a[0], a[1])
+
+
+# Bounds on what each pointwise op computes from bounds on its operands, for
+# ``_bounds_past_tile``, before the rounding of its result.
+_POINTWISE_BOUNDS: dict[object, Callable[..., _Bounds | None]] = {
+    torch.ops.prims.convert_element_type.default: lambda a, dtype: a,
+    torch.ops.aten.add.Tensor: _add_bounds,
+    torch.ops.aten.sub.Tensor: _sub_bounds,
+    torch.ops.aten.mul.Tensor: _mul_bounds,
+    torch.ops.aten.div.Tensor: _div_bounds,
+    torch.ops.aten.neg.default: lambda a: (-a[1], -a[0]),
+    torch.ops.aten.abs.default: _abs_bounds,
+    torch.ops.aten.maximum.default: lambda a, b: (max(a[0], b[0]), max(a[1], b[1])),
+    torch.ops.aten.minimum.default: lambda a, b: (min(a[0], b[0]), min(a[1], b[1])),
+    torch.ops.aten.exp.default: lambda a: (
+        None if a[1] >= 700 else (math.exp(a[0]), math.exp(a[1]))
+    ),
+    torch.ops.aten.exp2.default: lambda a: (
+        None if a[1] >= 1000 else (2.0 ** a[0], 2.0 ** a[1])
+    ),
+}
+
+# A value returned by ``_view_source_dim`` for a dim a view broadcasts.
+_BROADCAST = -1
+
+
+def _finite_past_k(matrix: torch.fx.Node, dim: int, *, scaled: bool) -> bool:
+    """Whether the lanes of ``matrix`` past the tile of its dim ``dim`` are
+    finite, so that a partner's 0 there cancels them.  An integer matrix's
+    are, unless ``scaled``: an ``hl.dot_scaled`` matrix may carry fp8 bytes
+    as ``uint8``, which must then hold the fill's 0.  A floating one's are
+    when bounds on them, computed from loads' 0 fill and constants
+    (``_bounds_past_tile``), are: a dequantized ``(x[tile_m, tile_k].float()
+    * torch.exp2(s[tile_k] - 127.0)).to(torch.bfloat16)`` is about 0 there.
+    ``torch.exp2(x[tile_m, tile_k] + 20.0).to(torch.float16)`` is inf, and
+    attention's ``exp2(score - max)`` is unknown, and may be inf."""
+    val = matrix.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return False
+    if not (scaled or val.dtype.is_floating_point or val.dtype.is_complex):
+        return True
+    block = CompileEnvironment.current().resolve_block_id(val.size(dim))
+    return (
+        block is not None
+        and _bounds_past_tile(matrix, dim % val.ndim, block, {}) is not None
+    )
+
+
+def _bounds_past_tile(
+    node: torch.fx.Node,
+    dim: int,
+    block: int,
+    memo: dict[tuple[torch.fx.Node, int], _Bounds | None],
+) -> _Bounds | None:
+    """Bounds on the lanes of ``node`` past the tile of ``block``, its dim
+    ``dim``, or None when they are not known to lie within half the range of
+    its dtype, or, in a dtype that is not floating, to be 0.
+
+    A load holds its 0 fill there (a Pallas load whose mask was deferred
+    holds stale lanes) and a ``full`` its value.  A view moves the dim
+    (``_view_source_dim``), and a pointwise op of ``_POINTWISE_BOUNDS``
+    computes the bounds from its operands', where an operand broadcast along
+    the dim brings the value it holds everywhere, as a ``full`` or a number
+    does.  A ``where`` takes its other value's where its condition is a
+    load's fill, false, and else the hull of both.  Anything else, such as a
+    loop's input or a reduction, is unknown.  Each node's bounds are widened
+    by the rounding of its dtype (``_rounded``), so they hold however the
+    backend rounds the arithmetic along the way."""
+    if (node, dim) in memo:
+        return memo[node, dim]
+    memo[node, dim] = None
+    val = node.meta.get("val")
+    if (
+        not isinstance(val, torch.Tensor)
+        or CompileEnvironment.current().resolve_block_id(val.size(dim)) != block
+    ):
+        return None
+    bounds = _computed_bounds_past_tile(node, val, dim, block, memo)
+    if bounds is not None:
+        bounds = _rounded(bounds, val.dtype)
+    memo[node, dim] = bounds
+    return bounds
+
+
+def _rounded(bounds: _Bounds, dtype: torch.dtype) -> _Bounds | None:
+    """``bounds`` on a value of ``dtype``, widened to cover its rounding, or
+    None when they reach past half the dtype's range (or, in a dtype that is
+    not floating, are not 0).  The widening is the dtype's epsilon relative
+    to the value, at least 2**-20 for the approximate exp2 and division of
+    the backends' float32 arithmetic, plus the smallest normal value for a
+    subnormal result's rounding or flush to 0."""
+    if not dtype.is_floating_point:
+        return bounds if bounds == (0.0, 0.0) else None
+    info = torch.finfo(dtype)
+    eps = max(info.eps, 2.0**-20)
+    lo = bounds[0] - abs(bounds[0]) * eps - info.tiny
+    hi = bounds[1] + abs(bounds[1]) * eps + info.tiny
+    return (lo, hi) if max(-lo, hi) <= info.max / 2 else None
+
+
+def _computed_bounds_past_tile(
+    node: torch.fx.Node,
+    val: torch.Tensor,
+    dim: int,
+    block: int,
+    memo: dict[tuple[torch.fx.Node, int], _Bounds | None],
+) -> _Bounds | None:
+    """``_bounds_past_tile`` of ``node``, whose fake value is ``val``, before
+    the rounding of its result."""
+    from ..language.memory_ops import load
+
+    if node.target is load:
+        if "pallas_deferred_mask_block_ids" in node.meta:
+            return None
+        return (0.0, 0.0) if cached_masked_value(node) == 0 else None
+    if node.target in (full, torch.ops.aten.full.default):
+        return _uniform_bounds(node)
+    source_dim = _view_source_dim(node, dim)
+    if source_dim is not None:
+        source = node.args[0]
+        assert isinstance(source, torch.fx.Node)
+        if source_dim == _BROADCAST:
+            return _uniform_bounds(source)
+        return _bounds_past_tile(source, source_dim, block, memo)
+    where = node.target is torch.ops.aten.where.self and not node.kwargs
+    compute = _POINTWISE_BOUNDS.get(node.target)
+    if not where and compute is None:
+        return None
+    operands: list[object] = []
+    for arg in node.args:
+        if isinstance(arg, torch.fx.Node):
+            operands.append(_operand_bounds_past_tile(arg, val, dim, block, memo))
+        elif isinstance(arg, torch.dtype):
+            operands.append(arg)
+        else:
+            number = _number(arg)
+            operands.append(None if number is None else (number, number))
+    if where:
+        condition, chosen, other = cast("list[_Bounds | None]", operands)
+        if condition == (0.0, 0.0):
+            return other
+        if chosen is None or other is None:
+            return None
+        return _hull(*chosen, *other)
+    assert compute is not None
+    alpha = node.kwargs.get("alpha", 1)
+    if None in operands or set(node.kwargs) - {"alpha"} or _number(alpha) is None:
+        return None
+    if "alpha" in node.kwargs:
+        return compute(*operands, alpha=alpha)
+    return compute(*operands)
+
+
+def _operand_bounds_past_tile(
+    operand: torch.fx.Node,
+    out: torch.Tensor,
+    dim: int,
+    block: int,
+    memo: dict[tuple[torch.fx.Node, int], _Bounds | None],
+) -> _Bounds | None:
+    """``_bounds_past_tile`` of ``operand`` of a pointwise op whose result is
+    ``out``: along a dim it broadcasts, the value it holds everywhere,
+    rounded to its dtype."""
+    val = operand.meta.get("val")
+    if not isinstance(val, torch.Tensor):
+        return None
+    operand_dim = dim - (out.ndim - val.ndim)
+    if operand_dim < 0 or CompileEnvironment.current().known_equal(
+        val.size(operand_dim), 1
+    ):
+        bounds = _uniform_bounds(operand)
+        return None if bounds is None else _rounded(bounds, val.dtype)
+    return _bounds_past_tile(operand, operand_dim, block, memo)
+
+
+def _uniform_bounds(node: torch.fx.Node) -> _Bounds | None:
+    """The value every lane of ``node`` holds when it is a ``full`` of a
+    finite number, as bounds, else None."""
+    if node.target not in (full, torch.ops.aten.full.default):
+        return None
+    number = _number(node.args[1])
+    return None if number is None else (number, number)
+
+
+def _number(value: object) -> float | None:
+    """``value`` as a float when it is a finite Python number, else None."""
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _view_source_dim(node: torch.fx.Node, dim: int) -> int | None:
+    """The dim of the source of ``node``, a view, whose lanes the lanes of
+    ``node``'s dim ``dim`` are, each at its own coordinate along it:
+    ``_BROADCAST`` where an ``expand`` broadcasts the source along it, and
+    None when ``node`` is no such view or the coordinate may move.  The views
+    are ``permute``, ``unsqueeze``, ``squeeze``, ``alias``, the ``_new_var``
+    copy, a subscript with ``None`` and ``:``, an ``expand``, and a ``view``
+    or ``reshape`` that keeps the dim's size and the product of the sizes
+    after it, so that row-major order keeps each lane's coordinate."""
+    from ..language.view_ops import subscript
+    from .utils import is_full_slice
+
+    env = CompileEnvironment.current()
+    source = node.args[0] if node.args else None
+    out = node.meta.get("val")
+    val = source.meta.get("val") if isinstance(source, torch.fx.Node) else None
+    if not isinstance(out, torch.Tensor) or not isinstance(val, torch.Tensor):
+        return None
+    if node.target in (torch.ops.aten.alias.default, _new_var):
+        return dim
+    if node.target is torch.ops.aten.permute.default:
+        return cast("Sequence[int]", node.args[1])[dim] % val.ndim
+    if node.target is torch.ops.aten.unsqueeze.default:
+        inserted = cast("int", node.args[1]) % out.ndim
+        return None if dim == inserted else dim - (dim > inserted)
+    if node.target is torch.ops.aten.squeeze.dim:
+        removed = cast("int", node.args[1]) % val.ndim
+        return dim + (val.ndim > out.ndim and dim >= removed)
+    if node.target is subscript:
+        dims: list[int | None] = []
+        taken = 0
+        for index in cast("Sequence[object]", node.args[1]):
+            if index is None:
+                dims.append(None)
+            elif is_full_slice(index):
+                dims.append(taken)
+                taken += 1
+            else:
+                return None
+        dims.extend(range(taken, val.ndim))
+        return dims[dim] if len(dims) == out.ndim else None
+    if node.target is torch.ops.aten.expand.default:
+        source_dim = dim - (out.ndim - val.ndim)
+        if source_dim < 0 or env.known_equal(val.size(source_dim), 1):
+            return _BROADCAST
+        return source_dim
+    if node.target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default):
+        after = math.prod(out.shape[dim + 1 :])
+        return next(
+            (
+                index
+                for index in range(val.ndim)
+                if env.known_equal(math.prod(val.shape[index + 1 :]), after)
+                and env.known_equal(val.size(index), out.size(dim))
+            ),
+            None,
+        )
+    return None
 
 
 class LoopCarry(NamedTuple):
