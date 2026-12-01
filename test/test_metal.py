@@ -7874,21 +7874,58 @@ def _gemv(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def _gemv_decay(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """:func:`_gemv` halving its accumulator before each K tile's dot: the
+    loop reads the accumulator, so each tile's sum stays in the loop."""
+    m, k = x.size()
+    n = w.size(0)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = acc * 0.5
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_n, tile_k].T)
+        out[tile_m, tile_n] = acc
+    return out
+
+
 @_requires_darwin
 class TestMetalDeferredGroupSum(unittest.TestCase):
     """A GEMV whose K tile spreads over threads sums the threads' partials
     once, after the K loop (``deferred_reduction``)."""
 
     def test_split_k_gemv_matches_torch(self) -> None:
+        """K's tile of 256 or of 32 on 32 threads: each thread sums 8 lanes
+        or holds one element, whose sum its add takes inline."""
         x = torch.randn(1, 1000, device=DEVICE, dtype=torch.float16)
         w = torch.randn(70, 1000, device=DEVICE, dtype=torch.float16)
+        for block_k in (256, 32):
+            with self.subTest(block_k=block_k):
+                config = helion.Config(
+                    block_sizes=[1, 8, block_k],
+                    metal_matmul="scalar",
+                    num_threads=[1, 8, 32],
+                )
+                out = _gemv.bind((x, w)).compile_config(config)(x, w)
+                torch.testing.assert_close(
+                    out.float(), x.float() @ w.float().T, atol=5e-2, rtol=1e-2
+                )
+
+    def test_decayed_gemv_keeps_its_sums_in_the_loop(self) -> None:
+        """One element of K's tile of 32 per thread, its accumulator halved
+        before each tile's dot: the sum, named, stays in the loop."""
+        x = torch.randn(1, 1024, device=DEVICE, dtype=torch.float16)
+        w = torch.randn(70, 1024, device=DEVICE, dtype=torch.float16)
         config = helion.Config(
-            block_sizes=[1, 8, 256], metal_matmul="scalar", num_threads=[1, 8, 32]
+            block_sizes=[1, 8, 32], metal_matmul="scalar", num_threads=[1, 8, 32]
         )
-        out = _gemv.bind((x, w)).compile_config(config)(x, w)
-        torch.testing.assert_close(
-            out.float(), x.float() @ w.float().T, atol=5e-2, rtol=1e-2
-        )
+        out = _gemv_decay.bind((x, w)).compile_config(config)(x, w)
+        expected = torch.zeros(1, 70, dtype=torch.float64)
+        for k in range(0, 1024, 32):
+            tile = x[:, k : k + 32].cpu().double() @ w[:, k : k + 32].cpu().double().T
+            expected = expected * 0.5 + tile
+        torch.testing.assert_close(out.cpu().double(), expected, atol=1e-3, rtol=1e-3)
 
 
 @_requires_darwin
