@@ -2,9 +2,10 @@
 (``MetalLaunch.to_mlx``) reproduce Helion's own launches, bit for bit but for
 c10's erf: an elementwise kernel, one with a baked scalar, one with a 0-dim
 input, one with torch's c10 headers, one with a reduction's threadgroup
-scratch, one that writes part of an output the host zeroes, and an MPP
-matmul over device views.  A dynamic-shape kernel's launch, captured once,
-reads its sizes at run time: it runs at several sizes, matching eager.
+scratch, one that writes part of an output the host zeroes, an MPP
+matmul over device views, and a fragment matmul on the M5's 16x16 atom.
+A dynamic-shape kernel's launch, captured once, reads its sizes at run
+time: it runs at several sizes, matching eager.
 Needs an Apple GPU and mlx."""
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 
+from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import mpp_only
@@ -31,6 +33,8 @@ from helion._testing.metal_export import rows_of_view
 from helion._testing.metal_export import scatter_even
 from helion._testing.metal_export import shift
 from helion._testing.metal_export import widen
+from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import views_epilogue
 from helion._testing.metal_preamble import erf_of
 from helion.runtime import capture_metal_launches
 
@@ -63,11 +67,17 @@ class TestRunUnderMLX(unittest.TestCase):
         config: helion.Config | None = None,
         exact: bool = True,
         init_value: float | Literal["captured"] | None = None,
-    ) -> None:
+    ) -> torch.Tensor:
+        """Run ``kernel``'s one launch under MLX and compare it with
+        Helion's own launch; MLX's output."""
         import mlx.core as mx
 
         def to_mx(t: torch.Tensor) -> mx.array:
-            return mx.array(t.detach().cpu().numpy())
+            t = t.detach().cpu()
+            if t.dtype == torch.bfloat16:
+                # numpy has no bfloat16: the bits, read back as MLX's.
+                return mx.array(t.view(torch.int16).numpy()).view(mx.bfloat16)
+            return mx.array(t.numpy())
 
         (launch,) = capture_metal_launches(kernel, args, config)
         k = launch.to_mlx(init_value=init_value)
@@ -93,6 +103,7 @@ class TestRunUnderMLX(unittest.TestCase):
             self.assertTrue(torch.equal(got, expected.cpu()))
         else:
             torch.testing.assert_close(got, expected.cpu())
+        return got
 
     def test_elementwise(self) -> None:
         self._check(add_one, (torch.randn(40, 72, device=DEVICE),))
@@ -135,6 +146,30 @@ class TestRunUnderMLX(unittest.TestCase):
             torch.randn(128, 64, device=DEVICE),
         )
         self._check(addmm_k_loop, args, mpp_only(addmm_k_loop, args, None))
+
+    @unittest.skipUnless(
+        sys.platform == "darwin"
+        and torch.backends.mps.is_available()
+        and fast_half_inputs(),
+        "requires an M5's neural accelerators",
+    )
+    def test_fragment_matmul_on_the_16x16_atom(self) -> None:
+        """A fragment matmul on the M5's 16x16 atom (bfloat views, a 32x32
+        tile over two 32-deep K steps): in the template function MLX's
+        export runs the body in, the atom's destination takes its operands'
+        types without the ``thread`` that decltype keeps there."""
+        args = (
+            torch.randn(32, 64, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(64, 32, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(32, device=DEVICE),
+        )
+        config = fragment_config([32, 32, 64])
+        (launch,) = capture_metal_launches(views_epilogue, args, config)
+        self.assertIn("_nax_op.run(", launch.source)
+        got = self._check(views_epilogue, args, config)
+        x, y, bias = (a.cpu().double() for a in args)
+        ref = torch.relu(x @ y + bias)
+        torch.testing.assert_close(got.double(), ref, atol=1e-2, rtol=1e-2)
 
 
 @_requires_mps_and_mlx
