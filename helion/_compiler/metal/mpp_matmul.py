@@ -922,6 +922,16 @@ def _view(
         _view_dim(index[p], value.size(first + j), graphs)
         for j, p in enumerate(positions)
     ]
+    # A widened dim's extent is its size (view_args), a literal; a run-time
+    # size is c x the loop's end only through the binding's key
+    # (factored_dims._check_extent), so the operand is staged instead.
+    from .backend import static_extent
+
+    if any(
+        d.factor != 1 and static_extent(tensor.size(p)) is None
+        for d, p in zip(value_dims, positions, strict=True)
+    ):
+        raise _NotAView("an MPP view of a widened dim of run-time size")
     if extra_mask is not None:
         if rank == 3:
             raise _NotAView("a masked batched MPP view")
@@ -4225,8 +4235,8 @@ def view_args(
             always_live.append(True)
             # A widened hl.arange covers [c * begin, c * end) of K, and the
             # load's lowering (factored_dims._check_extent) proved the dim is
-            # c x the loop's end, a literal: the view's extent, the dim's
-            # size, is the live K.
+            # c x the loop's end, a literal (_view stages one of run-time
+            # size): the view's extent, the dim's size, is the live K.
             assert size is not None
             info = cg.active_device_loops[dim.block_id][-1].block_id_to_info[
                 dim.block_id

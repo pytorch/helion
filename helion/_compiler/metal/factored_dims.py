@@ -46,8 +46,11 @@ from ...language.tile_ops import tile_begin
 from ..ast_extension import create
 from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
+from ..compile_environment import _has_unbacked
+from ..compile_environment import _to_sympy
 from ..generate_ast import GenerateAST
 from ..indexing_strategy import SubscriptIndexing
+from ..tile_strategy import LoopDimInfo
 from .free_arange import MATMUL_LHS
 from .free_arange import check_lane_carries
 from .free_arange import live_graphs
@@ -280,16 +283,28 @@ def _check_extent(
 ) -> None:
     """Eager clips a widened slice at the tensor's end, while the parts cover
     ``[c * begin, c * end)`` masked by the loop's mask; they agree only when
-    the indexed dim is ``c * end``."""
+    the indexed dim is ``c * end``.  Input sizes equal only at this
+    binding's values key the bound kernel on their equality, as a tile
+    loop's end does (``LoopDimInfo.is_end_matching_keyed``, whose end is
+    here ``c * end``)."""
     env = CompileEnvironment.current()
     assert index.end is not None
     tensor_dim = sum(1 for k in subscript[:pos] if k is not None)
     size = tensor.size(tensor_dim)
-    if env.known_equal(size, index.factor * index.end):
+    widened_end = index.factor * index.end
+    if env.known_equal(size, widened_end):
         return
+    end_expr = _to_sympy(widened_end)
+    if LoopDimInfo(end_expr=end_expr).is_end_matching_keyed(size):
+        return
+    # Input sizes that differ at this binding differ whatever the user
+    # specializes; an end from an int argument (unbacked) has no such value.
+    differ = not _has_unbacked(end_expr) and env.size_hint(size) != env.size_hint(
+        widened_end
+    )
     hint = (
         ""
-        if isinstance(size, int) and isinstance(index.end, int)
+        if (isinstance(size, int) and isinstance(index.end, int)) or differ
         else (
             ", and can't prove it of symbolic sizes; pass static_shapes=True and "
             "hl.specialize() any int argument the sizes come from"

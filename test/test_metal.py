@@ -14649,6 +14649,26 @@ class TestMetalFactoredDims(unittest.TestCase):
             bound = kernel.bind(args)
             bound.to_code(config or bound.config_spec.default_config())
 
+    def test_widened_copy_dynamic_shapes(self) -> None:
+        """With dynamic shapes the parts' extent, 2 x (k2 // 2), is the dim
+        only at an even width: one binding serves 18 and 74 columns, keyed
+        on that equality as a tile loop's end is."""
+        kernel = helion.kernel(widened_copy.fn, backend="metal", static_shapes=False)
+        a = torch.randn(5, 18, device=DEVICE)
+        b = torch.randn(7, 74, device=DEVICE)
+        bound = kernel.bind((a,))
+        self.assertIs(kernel.bind((b,)), bound)
+        compiled = bound.compile_config(bound.config_spec.default_config())
+        for x in (a, b):
+            torch.testing.assert_close(compiled(x), x)
+        # Compiled, the binding is keyed on the equality: an even width still
+        # takes it, an odd one binds again and is refused.
+        self.assertIs(kernel.bind((torch.randn(3, 40, device=DEVICE),)), bound)
+        odd = kernel.bind((torch.randn(5, 17, device=DEVICE),))
+        self.assertIsNot(odd, bound)
+        with self.assertRaisesRegex(exc.BackendUnsupported, "exactly 2 x"):
+            odd.to_code(odd.config_spec.default_config())
+
     def test_widened_copy(self) -> None:
         """kh = 37, so no block size divides it; ``num_threads=[4, 0]``
         lane-loops the widened tile."""
@@ -14920,15 +14940,17 @@ class TestMetalFactoredDims(unittest.TestCase):
             rf"{exact}, and can't prove it of symbolic sizes; pass "
             r"static_shapes=True and hl.specialize\(\) any int argument"
         )
-        a = torch.randn(5, 18)
+        # With dynamic shapes 17 columns are not 2 x (17 // 2), as an even
+        # width is (test_widened_copy_dynamic_shapes), whatever the user
+        # specializes.
         self._assert_rejected(
             helion.kernel(widened_copy.fn, backend="metal", static_shapes=False),
-            (a,),
-            hint,
+            (torch.randn(5, 17),),
+            rf"a load of dim 1 .*{exact}(?!, and)",
         )
         self._assert_rejected(
             helion.kernel(_widened_copy_intarg, backend="metal", static_shapes=True),
-            (a, 9),
+            (torch.randn(5, 18), 9),
             hint,
         )
 
