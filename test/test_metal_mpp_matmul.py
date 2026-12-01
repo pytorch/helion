@@ -40,6 +40,7 @@ from helion._testing import import_example
 from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import mpp_only
+from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
@@ -8675,14 +8676,21 @@ class TestMppLaneJamRejects(_MppCase):
         )
 
     def test_lane_reduction(self) -> None:
-        """A lane reduction whose lane body holds a ``for``, the op's K loop."""
+        """A lane reduction whose lane body holds a ``for``, the op's K loop,
+        with the row sum in the Scalar layout (``no_mpp_lines``).  Where the
+        op's layout keeps it in registers, as the M5 Max's does, it is a line
+        (``metal/mpp_lines.py``) and the kernel runs."""
         y = torch.randn(72, 64, device=DEVICE)
-        self._rejects(
-            row_sum,
-            (self.x, y),
-            None,
-            "lane reduction beside a statement the split cannot schedule",
-        )
+        with no_mpp_lines():
+            self._rejects(
+                row_sum,
+                (self.x, y),
+                None,
+                "lane reduction beside a statement the split cannot schedule",
+            )
+        if coop_layout.gpu_family() == "M5":
+            out, _, _ = _run(row_sum, (self.x, y), None)
+            _close(out, (_d(self.x) @ _d(y)).sum(-1))
 
     def test_colon_k_seed_positions(self) -> None:
         """A ':' K seed whose dims, or whose producers' dims, meet M and N out
@@ -9283,7 +9291,13 @@ class TestMppInvariantViews(unittest.TestCase):
     """``attention_q_before_loop`` with its q tile read at the op (32 x 128,
     where staging it before the key loop leaves too little threadgroup
     memory) and staged before the loop (32 x 64), against float64, with
-    tails in M and N."""
+    tails in M and N; S's rows in the Scalar layout (``no_mpp_lines``: in
+    registers, no materialization takes the memory)."""
+
+    def setUp(self) -> None:
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def test_attention(self) -> None:
         torch.manual_seed(0)
@@ -13901,7 +13915,10 @@ class TestMppEpilogueVectors(unittest.TestCase):
         """Two ops in one body, each staging the row vector they share (the
         two vectors, never live together, share one tile), and a row sum of
         another op's or the result's own materialization read by the store
-        (another op's sum reuses its materialization's tile)."""
+        (another op's sum reuses its materialization's tile, with the rows in
+        the Scalar layout: ``no_mpp_lines``, as the M4 Pro's layout of a
+        16 x 32 op keeps them in registers; its numbers are checked as
+        planned too)."""
         x = torch.randn(48, 64, device=DEVICE, dtype=torch.float16)
         y, w = (
             torch.randn(64, 40, device=DEVICE, dtype=torch.float16) for _ in range(2)
@@ -13918,15 +13935,19 @@ class TestMppEpilogueVectors(unittest.TestCase):
         rt = _mm(x, y)
         for bn in (16, 32):
             config = helion.Config(block_sizes=[16, bn], num_threads=[128 // bn, bn])
-            msl = self._check(
-                other_rownorm,
-                (x, y, w),
-                config,
-                _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1),
-                vecs=(),
-                mats=1,
-            )
+            with no_mpp_lines():
+                msl = self._check(
+                    other_rownorm,
+                    (x, y, w),
+                    config,
+                    _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1),
+                    vecs=(),
+                    mats=1,
+                )
             self.assertRegex(msl, r"_mpp_owner\)+ \{ _mpp_mat\[")
+            # And as planned where the layout keeps the rows in registers.
+            out, _, _ = _run(other_rownorm, (x, y, w), config, "lines")
+            _close(out, _mm(x, w) / (_tile_row_sums(rt.abs(), bn) + 1))
         self._check(
             own_rownorm, (x, y), None, rt / (rt.abs().sum(-1, keepdim=True) + 1), mats=1
         )
@@ -13934,7 +13955,12 @@ class TestMppEpilogueVectors(unittest.TestCase):
     def test_attention(self) -> None:
         """``examples/attention.py``'s ``acc / l_i`` divides in the store's
         element loop, so only the scores are materialized, and an M tile of
-        32 rows over a head dim of 128 fits the threadgroup's memory."""
+        32 rows over a head dim of 128 fits the threadgroup's memory; with
+        the rows in the Scalar layout (``no_mpp_lines``: in registers, ``l_i``
+        is a line, ``test_metal_mpp_lines_mps``)."""
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
         for shape, config in (
             ((1, 3, 72, 64), None),
             ((1, 3, 72, 64), helion.Config(block_sizes=[1, 32, 64], num_warps=4)),
@@ -14399,7 +14425,10 @@ class TestMppLaneFoldRejects(_MppCase):
                 ),
             ),
         ):
-            self._rejects(kernel, args, config, message)
+            # The row max in the Scalar layout: in registers it is stored
+            # once, after the op's loads (``mpp_lines``).
+            with no_mpp_lines():
+                self._rejects(kernel, args, config, message)
 
 
 # --- hl.dot accumulators seeded away from zero -----------------------------
@@ -18922,7 +18951,14 @@ _ATTENTION_SHARED = (
 class TestMppTileSharing(unittest.TestCase):
     """MPP threadgroup tiles that are never live together share one tile,
     with a threadgroup barrier before each later user's first access and,
-    in a loop, after the last user's last access."""
+    in a loop, after the last user's last access.  The attention kernels
+    keep S's rows in the Scalar layout (``no_mpp_lines``), whose
+    materialization shares with P's tile: in registers, S takes no tile."""
+
+    def setUp(self) -> None:
+        patch = no_mpp_lines()
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def _attention(
         self, shape: tuple[int, ...], dtype: torch.dtype

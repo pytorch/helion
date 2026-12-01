@@ -129,6 +129,7 @@ from .lane_fold import load_mask_other
 from .lane_fold import pointer_base
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .mask_elision import MppLinesUnavailable
 from .matmul_ops import scalar_contraction
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import PURE_CALLS
@@ -151,6 +152,8 @@ if TYPE_CHECKING:
     from ..device_ir import IfGraphInfo
     from ..generate_ast import GenerateAST
     from .backend import MetalBackend
+    from .coop_layout import DestinationOp
+    from .fragment_lines import MppLines
     from .fragment_mma import FragmentLowering
     from .mpp_registers import RegisterLowering
     from .mpp_registers import RegisterRun
@@ -671,6 +674,15 @@ class MppPlan:
     #: ``coherent(device)`` alias, which a cooperative tile store's tensor
     #: view can't write through, so they keep the element loop.
     handed_on: set[Node] = dataclasses.field(default_factory=set)
+
+    #: Each group's op at the threadgroup's scope, by gid, as its
+    #: accumulator's codegen declares it (``coop_layout.DestinationOp``);
+    #: None for an op on register operands or fragments.  ``mpp_lines``
+    #: reads the layouts of the ops lines lie over from it.
+    dest_ops: dict[int, DestinationOp | None] = dataclasses.field(default_factory=dict)
+    #: The bytes of threadgroup memory the line reductions' exchanges take,
+    #: set when the kernel's launch is known (``mpp_lines.publish_lines``).
+    line_exchange_bytes: int = 0
 
     def groups(self) -> list[MppGroup]:
         """Every group that holds a cooperative tensor: each matmul's, and
@@ -1546,6 +1558,7 @@ def plan_mpp_matmuls(
     registers: RegisterLowering | None = None,
     invariant_views: bool = False,
     nibble_k: Callable[[int], bool] | None = None,
+    lines: MppLines | None = None,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -1561,7 +1574,9 @@ def plan_mpp_matmuls(
     they are); ``registers`` (``mpp_registers.REGISTER_LOWERING`` under
     the config's ``metal_matmul="mpp"``) marks the computed operands it can
     build in registers, which codegen does where the launch is one SIMD
-    group, instead of staging them; ``invariant_views`` reads each operand
+    group, instead of staging them; ``lines`` (``fragment_lines.MPP_LINES``
+    for a kernel with row reductions) keeps an MPP plan's row values in
+    registers (``mpp_lines``); ``invariant_views`` reads each operand
     that is a load before its loop as its device view at the op instead of
     staging it there (:func:`_invariant_view`); ``nibble_k`` says of a K
     block whether the config's tile of it is one a cooperative op over 4-bit
@@ -1596,7 +1611,14 @@ def plan_mpp_matmuls(
         and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
     )
     return _plan_matmuls(
-        graphs, take_dots, fragment, widen_k, registers, invariant_views, nibble_k
+        graphs,
+        take_dots,
+        fragment,
+        widen_k,
+        registers,
+        invariant_views,
+        nibble_k,
+        lines,
     )
 
 
@@ -1620,10 +1642,13 @@ def _plan_matmuls(
     registers: RegisterLowering | None = None,
     invariant_views: bool = False,
     nibble_k: Callable[[int], bool] | None = None,
+    lines: MppLines | None = None,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
     plan = MppPlan(fragment=fragment, registers=registers)
+    if fragment is not None:
+        lines = None
     taken: set[Node] = set()
     products: list[MppGroup] = []
     live = live_graphs(graphs)
@@ -1690,7 +1715,7 @@ def _plan_matmuls(
                 k_block,
                 known,
                 widen,
-                defer_vecs=fragment is not None,
+                defer_vecs=fragment is not None or lines is not None,
                 invariant_views=invariant_views,
                 nibbles=nibbles,
                 mixed_floats=fragment is None,
@@ -1733,6 +1758,10 @@ def _plan_matmuls(
             plan.by_seed[fold.seed] = fold
     if plan.by_matmul:
         if fragment is None:
+            if lines is not None:
+                # Row values over the ops' rows (``mpp_lines``), before the
+                # partners join element-wise ops of several groups.
+                lines.plan_lines(plan, known)
             _classify_partner_uses(plan, known)
         else:
             fragment.plan_lines(plan, known)
@@ -1740,8 +1769,14 @@ def _plan_matmuls(
         _order_memory(plan, live, known)
         _prune_partners(plan)
         _unlink_dropped(plan)
+        if fragment is None and lines is not None:
+            _check_line_inputs(plan)
         if fragment is not None:
             fragment.plan_holds(plan, known)
+        elif lines is not None:
+            # Only over blocks whose rows hold lines, whose layouts
+            # ``mpp_lines.publish_lines`` checks.
+            lines.plan_holds(plan, known)
         for group in plan.groups():
             _stage_epilogue_vecs(group, plan, known)
             _finalize(group, plan, known)
@@ -1792,6 +1827,40 @@ def _link_element_staging(plan: MppPlan) -> None:
                 h.stage_uses.setdefault(node, set()).add(g.matmul)
                 operand.elements = h.gid
                 break
+
+
+def _check_line_inputs(plan: MppPlan) -> None:
+    """Ask for a pass without lines (``MppLinesUnavailable``) when pruning
+    has moved to the Scalar layout a value the lines need in registers:
+    ``_prune_derived`` drops a value with a Scalar consumer after the lines
+    are planned, but a line reduction re-runs its input at each element it
+    holds, and a value that reads a line reads it at its element's row."""
+    groups = list(plan.by_matmul.values())
+
+    def in_registers(n: Node) -> bool:
+        return any(n in g.cur or n in g.derived or n in g.update for g in groups)
+
+    for red, group in plan.line_reds.items():
+        src = red.args[0]
+        if isinstance(src, Node) and src not in group.cur | group.derived:
+            raise MppLinesUnavailable(
+                f"the row reduction {red.name} reads {src.name}, which another "
+                "use keeps in the Scalar layout"
+            )
+    for line in plan.lines:
+        for user in line.users:
+            if (
+                user in plan.lines
+                or user in plan.line_stores
+                or user.op == "output"
+                or user.target is torch.ops.aten.sym_size.int
+                or in_registers(user)
+            ):
+                continue
+            raise MppLinesUnavailable(
+                f"{user.name} reads the row value {line.name}, but another use "
+                "keeps it in the Scalar layout"
+            )
 
 
 def _unlink_dropped(plan: MppPlan) -> None:
@@ -2036,9 +2105,9 @@ def _plan_group(
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
     activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
-    (a fragment plan) leaves the update's operands that no element
-    recomputes unstaged, in ``pending_vecs``: they may be row values
-    ``fragment_lines`` keeps in registers.  ``invariant_views``: see
+    (a fragment plan, or an MPP plan with lines) leaves the update's
+    operands that no element recomputes unstaged, in ``pending_vecs``: they
+    may be row values ``fragment_lines`` keeps in registers.  ``invariant_views``: see
     :func:`plan_mpp_matmuls`."""
     acc, lhs, rhs = matmul_operands(matmul)
     assert acc is not None
@@ -4323,18 +4392,30 @@ def _acc_expr(
     dtype_str = CompileEnvironment.current().backend.dtype_str
     # MSL's char is not int8_t (signed char), the only 8-bit integer type
     # matmul2d takes; the walker casts each char pointer to it.
-    dtypes = (
-        *(
-            o.view.nibbles
-            if o.view is not None and o.view.nibbles is not None
-            else "int8_t"
-            if o.dtype == torch.int8
-            else dtype_str(torch.float32 if o.float_tile else o.dtype)
-            for o in (group.lhs, group.rhs)
-        ),
-        dtype_str(group.acc_dtype),
+    lhs_dtype, rhs_dtype = (
+        o.view.nibbles
+        if o.view is not None and o.view.nibbles is not None
+        else "int8_t"
+        if o.dtype == torch.int8
+        else dtype_str(torch.float32 if o.float_tile else o.dtype)
+        for o in (group.lhs, group.rhs)
     )
+    dtypes = (lhs_dtype, rhs_dtype, dtype_str(group.acc_dtype))
     staged = [int(o.staged) for o in (group.lhs, group.rhs)]
+    # Imported here: coop_layout builds on affine_fold, which imports this
+    # module.
+    from .coop_layout import DestinationOp
+
+    current_plan().dest_ops[group.gid] = (
+        None
+        if lowering is not None or spec is not None
+        else DestinationOp.of_acc(
+            (m, n, k),
+            dtypes,
+            (_transposed(group.lhs), _transposed(group.rhs)),
+            (group.lhs.staged, group.rhs.staged),
+        )
+    )
     if group.product is not None:
         # A fold's tensor: the walker reads its product's at the same index.
         keywords += ", fold=True"
@@ -5817,6 +5898,46 @@ def elementize(
         ast.fix_missing_locations(loop)
         return loop
 
+    def fenced(chosen: list[ast.stmt]) -> bool:
+        """Whether an element-level loop re-runs a read of a staged vector's
+        tile, which barriers on each side of the loop order."""
+        return any(names_read(s) & vec_bufs for s in chosen)
+
+    #: Each held value's root (:func:`hold_loop`).
+    held_roots: dict[str, str] = {}
+
+    def partner_keywords(root: str, body: list[ast.stmt]) -> list[ast.keyword]:
+        """``partners=(...)``: the other cooperative tensors an element-level
+        loop over ``root`` reads, at its slot index, directly or through a
+        value held of one (:func:`hold_loop`)."""
+        read = {n for x in body for n in names_read(x)}
+        partners = sorted(
+            (
+                {alias[n] for n in read if n in alias}
+                | {held_roots[n] for n in read if n in held_roots}
+            )
+            - {root}
+            - set(folds.values())
+        )
+        assert set(partners) <= classes.get(root, frozenset()), (root, partners)
+        if not partners:
+            return []
+        return [
+            ast.keyword(
+                "partners", ast.Tuple([ast.Constant(r) for r in partners], ast.Load())
+            )
+        ]
+
+    def line_keywords(
+        root: str, body: list[ast.stmt], chosen: list[ast.stmt]
+    ) -> list[ast.keyword]:
+        """A hold's or a line reduction's partners, and ``fenced=True`` when
+        it re-runs a staged vector's read (``mpp_lines``)."""
+        keywords = partner_keywords(root, body)
+        if fenced(chosen):
+            keywords.append(ast.keyword("fenced", ast.Constant(True)))
+        return keywords
+
     def hold_loop(t: str, value: ast.Call, seen: list[ast.stmt]) -> ast.For:
         """The loop that writes a held value at each element a lane holds of
         its root, re-running what it is computed from; its name then reads
@@ -5826,17 +5947,18 @@ def elementize(
         root = derived.get(src.id, alias.get(src.id))
         assert root is not None, src.id
         derived[t] = root
+        held_roots[t] = root
         binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
         put = ast.Expr(
             ast.Call(ast.Name(PUT, ast.Load()), [ast.Name(src.id, ast.Load())], [])
         )
-        head, _ = rerun(binds, {src.id}, [src], seen)
+        head, chosen = rerun(binds, {src.id}, [src], seen)
         loop = ast.For(
             target=ast.Name("_it", ast.Store()),
             iter=ast.Call(
                 ast.Name(HOLD_LOOP, ast.Load()),
                 [ast.Name(root, ast.Load()), ast.Constant(t)],
-                [],
+                line_keywords(root, head, chosen),
             ),
             body=[*head, put],
             orelse=[],
@@ -5857,13 +5979,13 @@ def elementize(
         if not (isinstance(mask, ast.Constant) and mask.value is None):
             acc_args.append(copy.deepcopy(mask))
         acc = ast.Expr(ast.Call(ast.Name(LINE_ACC, ast.Load()), acc_args, []))
-        head, _ = rerun(binds, names_read(acc), list(acc_args), seen)
+        head, chosen = rerun(binds, names_read(acc), list(acc_args), seen)
         loop = ast.For(
             target=ast.Name("_it", ast.Store()),
             iter=ast.Call(
                 ast.Name(LINE_RED, ast.Load()),
                 [ast.Name(root, ast.Load()), copy.deepcopy(op), ast.Constant(t)],
-                [],
+                line_keywords(root, head, chosen),
             ),
             body=[*head, acc],
             orelse=[],
@@ -6087,25 +6209,11 @@ def elementize(
         loop_body, chosen = rerun(binds, names_read(store_stmt), checked, seen)
         loop_body.append(copy.deepcopy(store_stmt))
         iter_args: list[ast.expr] = [ast.Name(root, ast.Load())]
-        if any(names_read(s) & vec_bufs for s in chosen):
+        if fenced(chosen):
             # Barriers on each side: after the vector's staging writes, and
             # before the next writes to its tile.
             iter_args.append(ast.Constant(True))
-        partners = sorted(
-            {alias[n] for x in loop_body for n in names_read(x) if n in alias}
-            - {root}
-            - set(folds.values())
-        )
-        assert set(partners) <= classes.get(root, frozenset()), (root, partners)
-        keywords: list[ast.keyword] = []
-        if partners:
-            # The partners are read at the loop's slot index.
-            keywords.append(
-                ast.keyword(
-                    "partners",
-                    ast.Tuple([ast.Constant(r) for r in partners], ast.Load()),
-                )
-            )
+        keywords = partner_keywords(root, loop_body)
         return ast.For(
             target=ast.Name("_it", ast.Store()),
             iter=ast.Call(ast.Name(ELEMENTS, ast.Load()), iter_args, keywords),
@@ -6357,6 +6465,24 @@ def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]
     return [*before, loop.body[at], *after]
 
 
+def _is_line_loop(s: ast.stmt) -> TypeGuard[ast.For]:
+    """Whether ``s`` is a line loop (``LINES``), which assigns its targets'
+    row slots for the statements after it."""
+    return isinstance(s, ast.For) and call_name(s.iter) == LINES
+
+
+def _line_store(s: ast.For) -> bool:
+    """Whether a line loop stores its row values rather than filling lines."""
+    assert isinstance(s.iter, ast.Call)
+    return bool(ast.literal_eval(s.iter.args[3]))
+
+
+def _line_targets(s: ast.For) -> set[str]:
+    """The lines a line loop assigns."""
+    assert isinstance(s.iter, ast.Call)
+    return set(ast.literal_eval(s.iter.args[2]))
+
+
 def _defines(s: ast.AST) -> set[str]:
     """The names a statement leaves assigned for the statements after it:
     every name it assigns, nested bodies included, except inside an element
@@ -6420,9 +6546,10 @@ def _distribute_lane_loop(
     lane's access would meet another lane's store in an order the jam,
     which runs every lane's copy of a statement before the next, doesn't
     have.  Within a run, a lane-invariant store of a tensor the run doesn't
-    touch moves after the run's loop, and a lane-invariant assignment moves
-    ahead of it when neither the run nor those deferred stores read the
-    name it assigns or store a tensor it reads."""
+    touch moves after the run's loop, and a lane-invariant assignment, or a
+    line loop that fills row values, moves ahead of it when neither the run
+    nor those deferred stores read the name it assigns or store a tensor it
+    reads."""
     variant = {lane}
     changed = True
     while changed:
@@ -6507,6 +6634,18 @@ def _distribute_lane_loop(
         ):
             # Ahead of the run's loop and the stores deferred after it: none
             # of them reads what it assigns or stores to a tensor it reads.
+            out.append(s)
+        elif (
+            run
+            and _is_line_loop(s)
+            and not _line_store(s)
+            and not _line_targets(s) & set().union(*map(names_read, [*run, *deferred]))
+            and not names_read(s) & stored([*run, *deferred])
+        ):
+            # A line loop (``fragment_lines``) that fills a thread's row values
+            # and reads no lane moves ahead of the run's loop as an assignment
+            # does.  A line store keeps its place among the run's loads and
+            # stores.
             out.append(s)
         elif (
             run

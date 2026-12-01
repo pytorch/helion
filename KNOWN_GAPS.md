@@ -1840,3 +1840,26 @@ these labelled lines.
   timing of every Metal kernel with a loop, including descending `hl.grid`
   loops that need a signed counter; judging it takes Metal-wide measurements.
 - Pinned by: none.
+
+## metal-mpp-int8-accumulates-through-float-before-m5
+
+- Area: the Metal backend's MPP matmuls of int8 operands into an int32
+  accumulator (`metal_matmul="mpp"`, `mpp_matmul.py`), measured on an M4
+  Pro under macOS 27; the M5 Max is exact. Other GPUs before the M5 are
+  not measured.
+- What is wrong: an int32 accumulator past 2**24 loses its low bits, as a
+  float32 sum would. With int8 tensors `x` (32 x 1072) and `y`
+  (1072 x 128), zero except `x[:, :1064] = 127`, `x[:, 1064] = 9`,
+  `y[:1040] = 127`, `y[1040:1064] = 1` and `y[1064] = 1`, every element
+  of `acc = torch.addmm(acc, x[tm, tk], y[tk, :])` over `hl.tile(k)`,
+  from `hl.zeros([tm, n], dtype=torch.int32)`, is 2**24 + 1 in eager
+  PyTorch, and 2**24 from `main`'s MPP lowering at
+  `block_sizes=[32, 16], num_warps=4` on the M4 Pro. Helion emits
+  `int8_t` operands into an `int` destination; the rounding is inside
+  MPP's `matmul2d`.
+- Since: on `main` when the entry was added.
+- Why deferred: a fix chooses another lowering of int8 matmuls on the
+  GPUs that round (the fragment or scalar path, or a split of K whose
+  partial sums stay below 2**24), which changes the generated code and
+  timing of every int8 MPP matmul there and takes measurements on each.
+- Pinned by: none.
