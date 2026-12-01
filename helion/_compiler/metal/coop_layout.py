@@ -36,6 +36,7 @@ import dataclasses
 import functools
 import itertools
 import math
+import platform
 import re
 from typing import TYPE_CHECKING
 
@@ -324,6 +325,93 @@ kernel void _helion_dest_layout(
     out[t] = same;
 }}
 """
+
+
+def macos_major() -> int:
+    """This process's macOS major version, 0 off macOS.  Read from the
+    platform, not ``torch.backends.mps.is_macos_or_newer``, which answers
+    false for versions its build doesn't know (27 for torch 2.16)."""
+    release = platform.mac_ver()[0]
+    return int(release.split(".")[0]) if release else 0
+
+
+_INT_BITS_PROBE = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+kernel void _helion_int_bits(
+    device int* out [[buffer(0)]],
+    uint t [[thread_index_in_threadgroup]]
+) {{
+    constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
+    auto d = op.get_destination_cooperative_tensor<
+        tensor<device int8_t, extents<int32_t, 64, 32>, tensor_inline>,
+        tensor<device {right}, extents<int32_t, 64, 32>, tensor_inline>, int>();
+    int same = 1;
+    for (ushort i = 0; i < d.get_capacity(); i++) {{
+        if (d.is_valid_element(i)) {{
+            float f = (0.1f + float(t * 64u + i) * 0x1p-10f) * (i % 2 ? -1.0f : 1.0f);
+            d[i] = as_type<int>(f);
+        }}
+    }}
+    // A loop-carried update, as a fold's element loop makes after each op.
+    // Its products are exact, so a fused and an unfused evaluation agree.
+    for (ushort step = 0; step < 3; step++) {{
+        for (ushort i = 0; i < d.get_capacity(); i++) {{
+            if (d.is_valid_element(i)) {{
+                d[i] = as_type<int>(as_type<float>(int(d[i])) * 2.0f - 0.25f);
+            }}
+        }}
+    }}
+    for (ushort i = 0; i < d.get_capacity(); i++) {{
+        if (d.is_valid_element(i)) {{
+            float f = (0.1f + float(t * 64u + i) * 0x1p-10f) * (i % 2 ? -1.0f : 1.0f);
+            for (ushort step = 0; step < 3; step++) {{
+                f = f * 2.0f - 0.25f;
+            }}
+            same &= as_type<float>(int(d[i])) == f;
+        }}
+    }}
+    out[t] = same;
+}}
+"""
+
+
+def int_destination_keeps_bits(on_gpu: bool) -> bool:
+    """Whether the int32 destination cooperative tensors of int8 ops keep
+    any 32-bit pattern, such as a float32's bits, through a loop-carried
+    update (``mpp_matmul._plan_fold``'s ``bits_of``).  On macOS 26, CI's
+    M2 job, a float carry held so came out up to 8e-5 off, where macOS 27
+    on an M4 Pro and an M5 keeps it exactly; whether the OS or the M2
+    changes the bits is not established, so both macOS 27 and a probe on
+    the GPU that runs the kernel are required (:func:`_probe_int_bits`,
+    over int8 by int8 ops on one and four SIMD groups).  Where no GPU runs
+    the kernel (codegen bound on CPU tensors), the bits are taken to be
+    kept, so the generated code is deterministic there."""
+    if not on_gpu:
+        return True
+    if macos_major() < 27:
+        return False
+    return all(_probe_int_bits("int8_t", simdgroups) for simdgroups in (1, 4))
+
+
+@functools.cache
+def _probe_int_bits(right: str, simdgroups: int) -> bool:
+    """:func:`int_destination_keeps_bits` for one op on this process's
+    Metal GPU: a kernel writes float32 bits of both signs into the int32
+    destination tensor of an int8 by ``right`` op on ``simdgroups`` SIMD
+    groups, updates them three times as float32 and reads them back."""
+    threads = simdgroups * SIMD_WIDTH
+    source = _INT_BITS_PROBE.format(right=right, simdgroups=simdgroups)
+    with unset_fake_temporarily():
+        lib = torch.mps.compile_shader(source)  # type: ignore[attr-defined]
+        out = torch.zeros(threads, dtype=torch.int32, device="mps")
+        lib._helion_int_bits(out, threads=threads, group_size=threads)
+        return bool(out.all().item())
 
 
 def same_destination_layout(
