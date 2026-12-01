@@ -387,11 +387,22 @@ class AccuracyCheckJob:
                         args, None, idx_to_clone=self.mutated_arg_indices
                     )
                 baseline_output = _load_trusted_baseline_output(self.baseline_path)
+                device = _cuda_device_of(args)
                 # The worker ran the previous candidates on these arguments:
                 # a fresh output must not inherit their (correct) values.
-                poison_cached_device_memory(_cuda_device_of(args))
-                output = fn(*args)
-                synchronize_device()
+                poison_cached_device_memory(device)
+                # On the arguments' device, as BenchmarkJob calls a candidate:
+                # the worker's current device is cuda:0, where the kernel of a
+                # candidate whose arguments are on cuda:1 would launch and
+                # fault on them (CUDA error: an illegal memory access was
+                # encountered), every candidate failing the search.
+                with (
+                    torch.cuda.device(device)
+                    if device is not None
+                    else contextlib.nullcontext()
+                ):
+                    output = fn(*args)
+                    synchronize_device()
             finally:
                 _unload_compiled_fn(fn)
 

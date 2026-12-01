@@ -1595,6 +1595,40 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertIn("Tensor-likes are not equal", result.message)
 
+    @pytest.mark.cuda
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two CUDA devices")
+    def test_accuracy_check_job_runs_on_the_arguments_device(self) -> None:
+        # The worker's current device is cuda:0. A candidate whose arguments
+        # are on cuda:1 runs on cuda:1, where its kernel finds them: on cuda:0
+        # every candidate's kernel faulted (an illegal memory access).
+        devices = []
+
+        def fn(x: torch.Tensor) -> torch.Tensor:
+            devices.append(torch.cuda.current_device())
+            return x + 1
+
+        x = torch.ones(4, device=torch.device(DEVICE.type, 1))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args_path = Path(tmpdir) / "args.pt"
+            baseline_path = Path(tmpdir) / "baseline.pt"
+            torch.save((x,), args_path)
+            torch.save(x + 1, baseline_path)
+
+            with patch(
+                "helion.autotuner.benchmark_job._load_compiled_fn",
+                return_value=fn,
+            ):
+                result = AccuracyCheckJob(
+                    fn_spec=cast("SerializedCompiledFunction", object()),
+                    args_path=str(args_path),
+                    baseline_path=str(baseline_path),
+                    atol=0.0,
+                    rtol=0.0,
+                )()
+
+        self.assertTrue(result.ok, result.message)
+        self.assertEqual(devices, [1])
+
     def test_accuracy_check_job_reports_shape_mismatch(self) -> None:
         fn = _ReturnValue(torch.zeros(2, 3))
 
@@ -2668,6 +2702,38 @@ class TestBenchmarkWorkerFailureModes(unittest.TestCase):
                 module_name=None,
             )
 
+            self.assertEqual(
+                _run_spawned_precompile(fn_spec, args_path, result_path), 0
+            )
+            with result_path.open("rb") as f:
+                result = pickle.load(f)
+            self.assertEqual(result, {"status": "ok"})
+
+    @pytest.mark.slow
+    @pytest.mark.cuda
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two CUDA devices")
+    def test_spawn_precompile_runs_on_the_arguments_device(self) -> None:
+        # The spawned process's current device is cuda:0. A candidate whose
+        # arguments are on cuda:1 runs on cuda:1, where a Triton kernel can
+        # launch on them: on cuda:0 every Triton candidate failed ("Pointer
+        # argument cannot be accessed from Triton").
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            args_path = tmp_path / "args.pt"
+            result_path = tmp_path / "result.pkl"
+            x = torch.ones(4, device=torch.device(DEVICE.type, 1))
+            torch.save((x,), args_path)
+            fn_spec = SerializedCompiledFunction(
+                function_name="on_its_device",
+                source_code=(
+                    "import torch\n"
+                    "def on_its_device(x):\n"
+                    "    assert torch.cuda.current_device() == x.device.index\n"
+                    "    return x + 1\n"
+                ),
+                filename="<test_spawn_precompile_runs_on_the_arguments_device>",
+                module_name=None,
+            )
             self.assertEqual(
                 _run_spawned_precompile(fn_spec, args_path, result_path), 0
             )
