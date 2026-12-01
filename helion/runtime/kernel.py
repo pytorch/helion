@@ -1332,9 +1332,11 @@ def _make_prepared_arg_guard(
     # (``_walk_input_tensors``), or both are empty, so they overlap nothing.
     # Checked after the structural checks (``_append_tensor_alias_checks``).
     identity_checks: list[tuple[str, bool]] = []
-    # Plain tensors whose dtype / device / shape / stride one C++ guard
-    # (dynamo's ``TensorGuards``) checks in front of the Python checks: ~0.1
-    # us per tensor against ~0.5 us for the four attribute comparisons.
+    # Tensors whose dtype / device / shape / stride one C++ guard (dynamo's
+    # ``TensorGuards``) checks in front of the Python checks: ~0.1 us per
+    # tensor against ~0.5 us for the four attribute comparisons.  A
+    # ``Parameter`` is one of them: the guard pins each argument's exact
+    # type, and a Parameter reads its metadata as the tensor it wraps does.
     cxx_tensor_paths: list[tuple[str, torch.Tensor]] = []
 
     def append_checks(
@@ -1376,7 +1378,7 @@ def _make_prepared_arg_guard(
                 )
             tensor_paths.append((prefix, weakref.ref(value)))
             static_indices = getattr(value, "_dynamo_static_indices", None)
-            if value_type is torch.Tensor and static_indices is None:
+            if static_indices is None:
                 # (The C++ guard also pins requires_grad and the dispatch
                 # keys: a change there falls back to the full dispatch.)
                 cxx_tensor_paths.append((prefix, value))
@@ -1554,10 +1556,11 @@ def _make_prepared_arg_guard(
 def _prepared_cxx_tensor_check(
     tensors: Sequence[torch.Tensor],
 ) -> Callable[..., bool] | None:
-    """One C++ check of every tensor's type, dtype, device, requires_grad,
-    dispatch keys, sizes and strides against these tensors' (dynamo's
-    ``TensorGuards``), or None when the guard is unavailable or does not
-    accept them (the Python checks then stand alone)."""
+    """One C++ check of every tensor's exact type (``torch.Tensor`` or
+    ``Parameter``), dtype, device, requires_grad, dispatch keys, sizes and
+    strides against these tensors' (dynamo's ``TensorGuards``), or None when
+    the guard is unavailable or does not accept them (the Python checks then
+    stand alone)."""
     try:
         from torch._C._dynamo.guards import TensorGuards
     except ImportError:  # pragma: no cover - older torch

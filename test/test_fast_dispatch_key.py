@@ -799,6 +799,53 @@ class TestFastDispatchKey(unittest.TestCase):
         self.assertFalse(guard(({"pair": [x, y], "other": 2},)))
         self.assertFalse(guard(({"pair": [x, torch.empty_like(x)], "scale": 2},)))
 
+    def test_prepared_guard_checks_a_parameter_in_the_tensor_guard(self) -> None:
+        """A ``Parameter`` reads its metadata as the tensor it wraps does, so
+        the one C++ guard of the plain tensors checks it too, with its exact
+        type and ``requires_grad`` as for a plain tensor: the generated guard
+        compares none of its metadata in Python."""
+        x = torch.empty(64)
+        weight = torch.nn.Parameter(torch.empty(64))
+        guard = _make_prepared_arg_guard(_static_add1, ([x, weight],))
+        names = guard.__globals__
+        self.assertIn("cxx_tensor_check", names)
+        self.assertFalse(
+            [
+                name
+                for name in names
+                if name.startswith(("dtype_", "shape_", "stride_", "device_"))
+            ]
+        )
+
+        def parameter(data: torch.Tensor, **kwargs: bool) -> torch.nn.Parameter:
+            return torch.nn.Parameter(data, **kwargs)
+
+        self.assertTrue(guard(([torch.empty(64), parameter(torch.empty(64))],)))
+        for other in (
+            # A plain tensor in the Parameter's place, and the reverse.
+            [x, torch.empty(64)],
+            [parameter(torch.empty(64)), weight],
+            # A Parameter that autograd does not track.
+            [x, parameter(torch.empty(64), requires_grad=False)],
+            # Another dtype, shape and strides.
+            [x, parameter(torch.empty(64, dtype=torch.float64))],
+            [x, parameter(torch.empty(65))],
+            [x, parameter(torch.empty(128)[::2])],
+        ):
+            self.assertFalse(guard((other,)))
+        # Static indices keep a Parameter on the Python comparisons, as they
+        # keep a plain tensor there.
+        marked = parameter(torch.empty(64))
+        marked._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        python_guard = _make_prepared_arg_guard(_static_add1, ([x, marked],))
+        self.assertTrue(
+            [name for name in python_guard.__globals__ if name.startswith("dtype_")]
+        )
+        again = parameter(torch.empty(64))
+        again._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        self.assertTrue(python_guard(([torch.empty(64), again],)))
+        self.assertFalse(python_guard(([torch.empty(64), parameter(torch.empty(64))],)))
+
     def test_prepared_guard_does_not_retain_tensors_with_gc_disabled(self) -> None:
         gc_was_enabled = gc.isenabled()
         gc.disable()
