@@ -4473,6 +4473,16 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         normalized = self._normalized_config_copy(self._normalize_config(config))
         self._primed_renders[normalized] = (code, record)
 
+    def _forget_compiled_configs(self) -> None:
+        """Drop the code that the binding has compiled, or was handed, for
+        configs, so that ``compile_config`` generates each again: for a
+        caller that changed what code generation rests on.  The config that
+        the binding runs stays as it is."""
+        self._compile_cache.clear()
+        self._cache_path_map.clear()
+        self._primed_renders.clear()
+        self._render_only_configs.clear()
+
     def compile_config(
         self, config: ConfigLike | None = None, *, allow_print: bool = True
     ) -> CompiledConfig:

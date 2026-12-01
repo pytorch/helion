@@ -1933,6 +1933,12 @@ class CuteBackend(Backend):
         return True
 
     @property
+    def reads_aot_export_facts(self) -> bool:
+        # The packets of a load under an ``extra_mask`` read the guard facts
+        # (``cute_tensor_is_empty``).
+        return True
+
+    @property
     def pads_small_matmul_dims(self) -> bool:
         # The ordinary lowerings read and write exactly the extent (a tile
         # past a small M / N is declined or mis-folded, not masked), so the

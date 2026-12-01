@@ -1428,6 +1428,14 @@ these labelled lines.
   code, so a compile-mode call of the second into the same file stops with
   `StructuralPolicyError` ("Dynamic standalone binding collision"), in
   either order.
+  One guard fact is not generated into a dynamic export's code: whether an
+  input of a load under an `extra_mask` has elements
+  (`key_masked_load_zero_extents`). An AOT cache holds a dynamic-shape
+  binding to code generated without the guard facts, in every mode
+  (`AOTAutotuneCache._hold_to_exported_code`,
+  `CompileEnvironment.guard_facts_enforced`), where no masked load rests on
+  that one, so a table with elements and one without share a variant whose
+  code holds for both.
 - Since: reproduced on `main` at `a3a16f6c4`.
 - Why deferred: the export without a structural policy is built on one
   binding's code for every call: it keeps one binding a file, and the error

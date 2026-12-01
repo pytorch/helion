@@ -857,6 +857,17 @@ class Backend(abc.ABC):
         """Reject a new backend schedule the legacy AOT bundle cannot reproduce."""
         return None
 
+    @property
+    def reads_aot_export_facts(self) -> bool:
+        """Whether code generation reads what an AOT cache holds a binding
+        to (``AOTAutotuneCache._hold_to_exported_code``).
+
+        The code that such a binding compiled before the hold is not what
+        it generates afterwards, and the cache drops it.  A backend that
+        generates the same code either way keeps it.
+        """
+        return False
+
     def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
         """Choose a usable program when an AOT winner needs an unavailable dependency."""
         return spec.default_config()

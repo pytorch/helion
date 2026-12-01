@@ -863,6 +863,21 @@ class CompileEnvironment:
                 default=True,
             )
         )
+        # Whether every call that this binding's code serves passed the
+        # binding's guard facts on input sizes (``keyed_size_equalities`` and
+        # the other relations that ``BoundKernel._guarded_input_facts`` keys).
+        # True for a bound kernel's own launches.  An AOT cache turns it off
+        # for good in a dynamic-shape binding that it takes
+        # (``AOTAutotuneCache._hold_to_exported_code``): the dispatcher of
+        # such a binding's export keys none of those facts, so the code is
+        # launched for inputs on either side of each, and the cache times
+        # the code that it exports.  The switch is for a lowering that would
+        # rest on such a fact: it reads the switch and does without.  It
+        # does not undo what the trace made of a fact: a size that a guard
+        # fixed is a constant in every shape computed after it, and the code
+        # keeps what was generated from those (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.guard_facts_enforced: bool = True
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 f"helion_input_alignment_limit_{id(self)}",
