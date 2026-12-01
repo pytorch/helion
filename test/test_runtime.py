@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import ast
+import builtins
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import functools
 import sys
+import threading
+import types
 from types import SimpleNamespace
 from typing import cast
 import unittest
@@ -13,6 +18,8 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.backend import read_launcher_source
+from helion._compiler.output_code_utils import private_module_statements
 from helion._testing import DEVICE
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
@@ -26,7 +33,9 @@ import helion.language as hl
 import helion.runtime
 from helion.runtime.triton import launcher as triton_launcher
 from helion.runtime.triton.launcher import _get_persistent_state
+from helion.runtime.triton.launcher import _get_remote_copy_scratch
 from helion.runtime.triton.launcher import default_launcher as triton_default_launcher
+from helion.runtime.triton.launcher import stream_queue
 
 # The launcher's checks run against a faked driver; the persistent state and
 # padding tests run on the GPU (``cuda``).
@@ -685,6 +694,122 @@ class TestPersistentTritonState(unittest.TestCase):
         self.assertEqual(retained[0].item(), 7)
         self.assertNotEqual(independent.data_ptr(), state.data_ptr())
         self.assertEqual(torch.count_nonzero(independent).item(), 0)
+
+    @skipIfRocm("the per-thread default stream is CUDA's")
+    def test_the_per_thread_stream_keeps_a_state_per_thread(self) -> None:
+        """Two host threads on CUDA's per-thread default stream (handle 2)
+        are two queues: each keeps a state and a remote-copy scratch of its
+        own, where two threads on one ordinary stream share them.  A thread
+        that starts after another has ended is a queue as well, and is not
+        handed what the ended thread kept."""
+        kernel = SimpleNamespace()
+        like = torch.empty(1, device=DEVICE)
+        namespace = ((1,), 1, 2, None, False, (), ((8, torch.uint32),))
+
+        def take(stream: torch.cuda.Stream) -> tuple[torch.Tensor, torch.Tensor]:
+            with torch.cuda.stream(stream):
+                return (
+                    _get_persistent_state(kernel, like, namespace, 0, 8, torch.uint32),
+                    _get_remote_copy_scratch(kernel, like, 0, 8),
+                )
+
+        per_thread = torch.cuda.ExternalStream(2, device=like.device)
+        shared = torch.cuda.Stream(device=like.device)
+        # One worker thread, alive beside this one for the whole test.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            mine = take(per_thread)
+            theirs = worker.submit(take, per_thread).result()
+            mine_again = take(per_thread)
+            theirs_again = worker.submit(take, per_thread).result()
+            on_shared = take(shared)
+            their_shared = worker.submit(take, shared).result()
+        # The worker has ended: the next thread often gets its identifier.
+        with ThreadPoolExecutor(max_workers=1) as successor:
+            later = successor.submit(take, per_thread).result()
+        # The constructors queued fills on each thread's stream: the device
+        # is done with them before the tensors are released.
+        torch.cuda.synchronize(like.device)
+        for index in range(2):
+            self.assertIsNot(mine[index], theirs[index])
+            self.assertIs(mine_again[index], mine[index])
+            self.assertIs(theirs_again[index], theirs[index])
+            self.assertIs(their_shared[index], on_shared[index])
+            self.assertIsNot(on_shared[index], mine[index])
+            self.assertIsNot(later[index], theirs[index])
+            self.assertIsNot(later[index], mine[index])
+
+
+class TestStreamQueue(unittest.TestCase):
+    def test_the_per_thread_stream_is_a_queue_per_thread(self) -> None:
+        """Launcher state kept per stream is keyed by the stream's raw
+        handle; CUDA's per-thread default stream (handle 2) is a queue of
+        its own in every host thread, so its key is of the thread too."""
+        self.assertIsNone(stream_queue(None))
+        for handle in (0, 1, 3, 0x7F12_3456_7890):
+            self.assertEqual(stream_queue(handle), handle)
+        # One worker thread, alive beside this one for the whole test.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            mine = stream_queue(2)
+            theirs = worker.submit(stream_queue, 2).result()
+            self.assertNotEqual(mine, theirs)
+            self.assertEqual(stream_queue(2), mine)
+            self.assertEqual(worker.submit(stream_queue, 2).result(), theirs)
+            self.assertEqual(worker.submit(stream_queue, 7).result(), 7)
+        # Keys of dictionaries, apart from every raw handle.
+        self.assertEqual(len({mine, theirs, 2}), 3)
+
+    def test_a_thread_started_after_another_ended_is_another_queue(self) -> None:
+        """The device may still work through what an ended thread queued on
+        its per-thread stream, so the thread that starts next is not handed
+        the ended thread's state: its key is its own, where the
+        interpreter's thread identifier is one that the next thread can get
+        (on Linux it often does)."""
+        queues: list[object] = []
+        identifiers: list[int] = []
+
+        def record() -> None:
+            identifiers.append(threading.get_ident())
+            queues.append(stream_queue(2))
+
+        for _ in range(8):
+            thread = threading.Thread(target=record)
+            thread.start()
+            thread.join()
+        self.assertEqual(len(identifiers), 8)
+        # ``queues`` keeps every key alive, so none can be made again.
+        self.assertEqual(len(set(queues)), 8)
+        self.assertNotIn(stream_queue(2), queues)
+
+    def test_the_inlined_launcher_names_no_builtin_for_a_queue(self) -> None:
+        """Exported code inlines the launcher into a module that defines its
+        kernel after it, under the kernel's own name, which may be a
+        builtin's: a queue's key is made without naming a builtin, in a
+        thread's first call as well."""
+        inlined = ast.Module(
+            body=private_module_statements(
+                read_launcher_source(triton_launcher.__name__),
+                "_make_runtime",
+                ["stream_queue"],
+            ),
+            type_ignores=[],
+        )
+        namespace: dict[str, object] = {"types": types}
+        exec(compile(inlined, "<inlined launcher>", "exec"), namespace)
+        inlined_queue = cast("types.SimpleNamespace", namespace["_make_runtime"]())
+
+        def taken(*args: object, **kwargs: object) -> None:
+            raise AssertionError("the inlined launcher named a builtin")
+
+        # Every builtin's name is the kernel's.
+        namespace.update(
+            {name: taken for name in dir(builtins) if not name.startswith("_")}
+        )
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            mine = inlined_queue.stream_queue(2)
+            theirs = worker.submit(inlined_queue.stream_queue, 2).result()
+        self.assertEqual(inlined_queue.stream_queue(2), mine)
+        self.assertNotEqual(mine, theirs)
+        self.assertEqual(inlined_queue.stream_queue(7), 7)
 
 
 @pytest.mark.cuda

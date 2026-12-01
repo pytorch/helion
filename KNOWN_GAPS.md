@@ -1583,3 +1583,92 @@ these labelled lines.
   no call reaches at another size (an `hl.specialize`d size, a `narrow`
   that raises for a shorter input).
 - Pinned by: none.
+
+## kernel-named-like-a-builtin-breaks-its-generated-code
+
+- Area: the generated module of a kernel whose own name, or one of whose
+  parameters' names, is a Python builtin's (`max`, `zip`, `float`, `len`,
+  ...), on every backend: the module that the process compiles, the exports
+  (`to_code(allow_helion_deps=False)`, `to_code(jax_fn=True)`, the
+  standalone CuTe export) and the AOT standalone files.
+- What is wrong: a generated module defines its kernel at module level
+  under the kernel's own name. Every other load of that name which Python,
+  or a library that compiles a function of the module, looks up in the
+  module gets the kernel in place of the builtin: in the host code and the
+  device code that the compiler writes, in text that the user gives
+  `hl.inline_triton`, and in the launcher and the helpers that an export
+  carries ahead of the kernel. A parameter of that name does the same to
+  the loads inside the host function. Each kernel below runs under names
+  that are no builtin's. Measured on a B200, on main at `20a27a1f3`:
+  - In the process, CuTe. `@helion.kernel(autotune_effort="none",
+    static_shapes=True) def max(x, y)` with `m, k = x.size()`,
+    `k2, n = y.size()`,
+    `out = torch.empty([m, n], dtype=x.dtype, device=x.device)`, in
+    `for tile_m, tile_n in hl.tile([m, n])` the statements
+    `acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)` and
+    `out[tile_m, tile_n] = acc` around a `for tile_k in hl.tile(k)` with
+    `acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])`, called
+    on two 512 x 512 bfloat16 tensors, raises
+    `AttributeError: 'int' object has no attribute 'size'` in its host
+    function, whose launch grid is `min(..., max(1, _NUM_SM // 2))`; so it
+    does named `min`. Named `type` it raises
+    `TypeError: type() missing 1 required positional argument: 'y'` while
+    CuTe DSL compiles the device function, named `range`
+    `TypeError: range() takes 2 positional arguments but 3 were given`, and
+    named `locals` `TypeError: locals() missing 2 required positional
+    arguments: 'x' and 'y'`: the DSL's preprocessor writes loads of these
+    names into the functions that it compiles. Under a plain name with a
+    third parameter `max` or `min`, which nothing reads, and called with
+    `3` for it, the kernel raises `TypeError: 'int' object is not callable`
+    in the same grid expression.
+  - In the process, Triton. `def float(x)` with `m, n = x.size()`,
+    `out = torch.empty([m], dtype=x.dtype, device=x.device)` and, in
+    `for tile_m in hl.tile(m)`, the statements
+    `acc = hl.full([tile_m], -math.inf, dtype=x.dtype)` and
+    `out[tile_m] = acc` around a `for tile_n in hl.tile(n)` with
+    `acc = torch.maximum(acc, x[tile_m, tile_n].amax(-1))`, raises
+    `CompilationError: AttributeError("'constexpr' object has no attribute
+    'size'")` (under CuTe `AttributeError: 'str' object has no attribute
+    'size'`): the device code writes the identity as `float('-inf')`.
+    `def getattr(x)` with `out = torch.empty_like(x)` and, in
+    `for tile in hl.tile(x.size(0))`, `value = x[tile]` and
+    `out[tile] = hl.inline_triton("{0}.to(getattr({0}, 'dtype'))", [value],
+    value)` raises `CompilationError: TypeError('getattr() takes 1
+    positional argument but 2 were given')`. A kernel named `min` whose
+    `hl.grid(lo, hi)` has bounds loaded from tensors under
+    `pid_type="persistent_blocked"` (the device code clips a worker's first
+    program id with `min`), and one named `len` that returns two values
+    from `hl.inline_triton` (the device code checks their count with
+    `len`), raise `CompilationError` as well.
+  - Exported. The dependency-free Triton export of
+    `def enumerate(x, y)` that stores `x[tile] + y[tile]`, run in an
+    interpreter without helion, fails in its first launch with
+    `TypeError: enumerate() missing 1 required positional argument: 'y'`
+    (the inlined launcher calls `enumerate` in every launch). The
+    standalone CuTe export of the same kernel named `zip` fails with
+    `TypeError: zip() got an unexpected keyword argument 'strict'` in
+    `_standalone_validate_args`. The AOT standalone file of the kernel
+    named `tuple` with a static dispatch key fails in its dispatcher
+    (`TypeError: missing a required argument: 'y'`), and the structural
+    writer's file of the kernel named `int` raises
+    `ValueError: AOT key returned an invalid config index`.
+  - Under the Pallas interpreter. The torch standalone of the add kernel
+    named `len` fails in `_pallas_prepare_args`
+    (`TypeError: len() missing 1 required positional argument: 'y'`) and its
+    pure-JAX module in the kernel's own entry
+    (`ValueError: zip() argument 2 is shorter than argument 1`).
+- Since: on `main` when the entry was added.
+- Why deferred: the fix gives each such load the builtin again, which takes
+  a pass over every generated module that follows Python's scoping, the
+  parameters of its functions included, and, for the functions that a
+  library compiles, what that library takes for a builtin: CuTe DSL
+  resolves eleven builtins by their names and writes four of them into the
+  functions itself; Triton refuses an alias and an import, takes some
+  builtins as the attribute of a module, and takes `isinstance`, `getattr`
+  and `hasattr` by their names or through a module that `triton.language`
+  reaches (`tl.core.builtins.getattr`, which compiles in the kernel named
+  `getattr` above). The pass has to run in `to_code`, in both exporters
+  and in both AOT writers, with a table per backend. It is a change of its
+  own, of about two thousand lines with its tests, in which five rounds of
+  review each found further cases.
+- Pinned by: none.

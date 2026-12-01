@@ -922,8 +922,13 @@ def _tcgen05_grouped_static_plans(cute_kernel: object) -> list[dict[str, object]
     return list(cute_launch_descriptor(cute_kernel).grouped_static_plans)
 
 
-def _tcgen05_split_k_plan_present(cute_kernel: object) -> bool:
-    return cute_launch_descriptor(cute_kernel).split_k_plan is not None
+def _cute_stream_workspace_plan_present(cute_kernel: object) -> bool:
+    """Whether the launch arguments hold the pointer of an exchange workspace
+    that is kept per (stream, capture): the split-K workspace
+    (``_tcgen05_split_k_workspace``) or the MMA DAG fix-up workspace
+    (``_mma_dag_fixup_workspace``)."""
+    descriptor = cute_launch_descriptor(cute_kernel)
+    return descriptor.split_k_plan is not None or descriptor.fixup_plan is not None
 
 
 def _tcgen05_grouped_device_split_sizes(plan: dict[str, object]) -> bool:
@@ -1519,9 +1524,10 @@ def _cute_grouped_launch_contexts(
             continue
         if context not in contexts:
             contexts.append(context)
-    if _tcgen05_split_k_plan_present(cute_kernel):
-        # The split-K workspace is cached per (stream, capture)
-        # (``_tcgen05_split_k_workspace``): the same pointers relaunched on
+    if _cute_stream_workspace_plan_present(cute_kernel):
+        # The split-K and the MMA DAG fix-up workspace are cached per
+        # (stream, capture) (``_tcgen05_split_k_workspace``,
+        # ``_mma_dag_fixup_workspace``): the same pointers relaunched on
         # another stream or under capture must miss the last-launch cache
         # too, or they would reuse the earlier launch's workspace pointer.
         device = next(
@@ -2958,10 +2964,13 @@ def _cute_launch_arg_cache_key(
     if signature is None:
         signature = _cute_arg_signature(cute_kernel, args)
     key: list[object] = [len(args), grid, _cute_bake_tensor_shapes_guard(cute_kernel)]
-    if _tcgen05_split_k_plan_present(cute_kernel):
-        # The split-K workspace pointer in the launch arguments is cached per
-        # (stream, capture) (``_tcgen05_split_k_workspace``); a captured
-        # graph must not reuse the arguments of an eager launch.
+    if _cute_stream_workspace_plan_present(cute_kernel):
+        # The workspace pointer in the launch arguments is cached per
+        # (stream, capture) (``_tcgen05_split_k_workspace``,
+        # ``_mma_dag_fixup_workspace``): a launch on another stream must not
+        # reuse the arguments that hold this stream's workspace, where its
+        # partials and counters would mix with this stream's, nor a captured
+        # graph the arguments of an eager launch.
         device = next(
             (arg.device for arg in args if isinstance(arg, torch.Tensor)), None
         )
