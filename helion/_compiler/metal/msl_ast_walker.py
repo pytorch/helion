@@ -231,6 +231,13 @@ class EmitState:
     #: The float slots the MPP line reductions' exchanges take so far
     #: (``mpp_lines.LINE_EXCHANGE``).
     line_exchange: int = 0
+    #: The threadgroup tiles a thread may have written since the last
+    #: barrier every thread passed on its way here, or None when that is
+    #: unknown (in and after a loop, after an ``if``).  An MPP op none of
+    #: whose staged tiles is among them needs no barrier before its run
+    #: (:func:`_emit_coop_run`): the last barrier made every write of them
+    #: visible.
+    tg_written: set[str] | None = dataclasses.field(default_factory=set)
 
     #: Each register array's (a line's, a held value's) Metal element type,
     #: from its FX node's dtype (``fragment_lines.codegen_slot``); a line's
@@ -256,6 +263,16 @@ class EmitState:
     #: Each pipelined tile (``fragment_mma.pipeline_tile_copies``) of the K
     #: loop being emitted, to the registers its copy writes it from.
     tile_regs: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+
+    def barrier(self, parts: list[str], pad: str) -> None:
+        """Emit a threadgroup barrier at this point of the body."""
+        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        self.tg_written = set()
+
+    def wrote(self, tile: str) -> None:
+        """Record a write to the threadgroup tile ``tile``."""
+        if self.tg_written is not None:
+            self.tg_written.add(tile)
 
     def is_declared(self, name: str) -> bool:
         return name in self.declared or any(name in s for s in self._enclosing)
@@ -406,6 +423,7 @@ def _emit_stmts(
                     _ast_expr_to_msl(a, subs=subs) for a in call.args[:4]
                 )
                 parts.append(f"{pad}if ({pred}) {{ {buf}[{index}] = {value}; }}")
+                state.wrote(buf)
             elif _is_call_to(call, "_helion_mpp_put"):
                 # An element loop's write of the updated element (mpp_matmul's
                 # _helion_mpp_update).
@@ -441,8 +459,9 @@ def _emit_stmts(
                     f"{pad}threadgroup_barrier(mem_flags::mem_device | "
                     "mem_flags::mem_threadgroup);"
                 )
+                state.tg_written = set()
             elif _is_call_to(call, "_helion_mpp_barrier"):
-                parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+                state.barrier(parts, pad)
             elif _is_call_to(call, "_helion_mpp_materialize"):
                 assert isinstance(call, ast.Call)
                 _emit_coop_materialize(call, parts, pad, state)
@@ -456,15 +475,19 @@ def _emit_stmts(
         elif isinstance(stmt, ast.If):
             test_msl = _ast_expr_to_msl(stmt.test, subs=subs)
             parts.append(f"{pad}if ({test_msl}) {{")
+            # Each branch starts from the writes before the ``if``.
+            before = None if state.tg_written is None else set(state.tg_written)
             with state.block_scope():
                 _emit_stmts(stmt.body, parts, indent=indent + 4, state=state, subs=subs)
             if stmt.orelse:
                 parts.append(f"{pad}}} else {{")
+                state.tg_written = None if before is None else set(before)
                 with state.block_scope():
                     _emit_stmts(
                         stmt.orelse, parts, indent=indent + 4, state=state, subs=subs
                     )
             parts.append(f"{pad}}}")
+            state.tg_written = None
         elif isinstance(stmt, ast.For):
             _emit_for(stmt, parts, indent=indent, state=state, subs=subs)
         elif isinstance(stmt, ast.AugAssign):
@@ -597,7 +620,7 @@ def _emit_coop_acc(
         # has read the tile before any thread writes it again, as the next
         # tile of an enclosing loop does.  Elements past a rounded block are
         # never read, so they keep no value.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
         parts.extend(
             _unrolled_elements(
                 name,
@@ -608,7 +631,7 @@ def _emit_coop_acc(
                 clip=True,
             )
         )
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     state.declare(name)
     state.coop[name] = name
     state.coop_group[name] = (gid, dtypes)
@@ -629,7 +652,7 @@ def _emit_coop_materialize(
     assert state.coop_tile[root][1] == cols
     bits = state.coop_bits.get(root)
     element = "*_it" if bits is None else f"as_type<{bits[0]}>(*_it)"
-    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    state.barrier(parts, pad)
     parts.extend(
         _unrolled_elements(
             coop,
@@ -640,7 +663,7 @@ def _emit_coop_materialize(
             clip=True,
         )
     )
-    parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    state.barrier(parts, pad)
 
 
 def _coop_view(
@@ -775,6 +798,12 @@ def _staged_view(
     )
 
 
+def _invariant_run(call: ast.Call) -> bool:
+    """Whether an MPP run's staged tiles are all staged before its loop
+    (``mpp_matmul._codegen_matmul``'s ``invariant``)."""
+    return any(k.arg == "invariant" for k in call.keywords)
+
+
 def _emit_coop_run(
     name: str, call: ast.Call, parts: list[str], pad: str, state: EmitState
 ) -> None:
@@ -810,10 +839,16 @@ def _emit_coop_run(
     (a_decls, a_live, a_handle), (b_decls, b_live, b_handle) = handles
     inner = pad + "    "
     body = [a_handle, b_handle, f"_mpp_op_{gid}.run(_mpp_a, _mpp_b, {src.id});"]
-    staged = any(spaces)
-    if staged:
-        # Every thread's staging writes are visible to every SIMD group's run.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+    # An op whose staged tiles are all staged before its loop
+    # (``mpp_matmul._hoist_invariant``) reads tiles nothing writes in the
+    # loop: the barriers around the loop (:func:`_emit_for`) order them.
+    staged = any(spaces) and not _invariant_run(call)
+    tiles = {_ast_expr_to_msl(call.args[2 + 9 * i]) for i in range(2) if spaces[i]}
+    if staged and (state.tg_written is None or state.tg_written & tiles):
+        # Every thread's staging writes are visible to every SIMD group's
+        # run; a barrier since the last write of the tiles already makes
+        # them so.
+        state.barrier(parts, pad)
     parts.append(f"{pad}{{")
     parts.extend(inner + line for line in a_decls + b_decls)
     live = a_live + b_live
@@ -830,7 +865,7 @@ def _emit_coop_run(
     parts.append(f"{pad}}}")
     if staged:
         # Every run has read the staged tiles before the next K tile's writes.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     if state.coop.get(name) != root:
         parts.append(f"{pad}thread auto& {name} = {src.id};")
         state.coop[name] = root
@@ -998,7 +1033,7 @@ def _emit_for(
         fenced = len(it.args) > 1 and ast.literal_eval(it.args[1])
         if fenced:
             # The loop reads a staged vector's tile: after its staging writes.
-            parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+            state.barrier(parts, pad)
 
         tile_store = _coop_tile_store(stmt, root, state)
         stmts = stmt.body if tile_store is None else stmt.body[:-1]
@@ -1027,7 +1062,7 @@ def _emit_for(
                 parts.extend(tile_store.store(pad))
         if fenced:
             # Every element has read the tile before its next writes.
-            parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+            state.barrier(parts, pad)
         return
 
     # --- Regular range / tl.range ---
@@ -1092,15 +1127,30 @@ def _emit_for(
         lambda e: _ast_expr_to_msl(e, subs=subs),
     )
     parts += before + tile_before
+    # The tiles of the loop's ops that are staged before it are written
+    # before the first barrier, and read until the one after it.
+    invariant = any(
+        isinstance(node, ast.Call)
+        and _is_call_to(node, "_helion_mpp_run")
+        and _invariant_run(node)
+        for node in ast.walk(stmt)
+    )
+    if invariant:
+        state.barrier(parts, pad)
     cond = _range_condition(loop_var, end, args[2] if len(args) >= 3 else None)
     parts.append(
         f"{pad}for (int {loop_var} = {start}; {cond}; {loop_var} += {step}) {{"
     )
     parts += top + tile_top
+    # The writes of the body's last iteration reach its start.
+    state.tg_written = None
     with state.block_scope():
         state.declare(loop_var)
         _emit_stmts(stmt.body, parts, indent=indent + 4, state=state, subs=subs)
     parts.append(f"{pad}}}")
+    state.tg_written = None
+    if invariant:
+        state.barrier(parts, pad)
     state.register_steps = saved_steps
     for buf in set(state.tile_regs) - piped:
         del state.tile_regs[buf]

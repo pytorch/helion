@@ -399,7 +399,7 @@ def emit_line_reduce(
     tie = None if fast else LANE_COMBINE.get(op)
     if _fenced(stmt):
         # After the vector's staging writes.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     parts.append(f"{pad}float {target}[{layout.rows}];")
     for r in range(layout.rows):
         lines = [f"{pad}{{"]
@@ -464,7 +464,7 @@ def emit_line_reduce(
         parts += _exchange(state, layout, target, combine, pad)
     if _fenced(stmt):
         # Before the next writes to the vector's tile.
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     state.lines[target] = layout.rows
     state.declare(target)
 
@@ -533,10 +533,8 @@ def _exchange(
             f"{inner}    _lxb[({row_expr(state, layout, r)}) * {layout.peers} + "
             f"{rank}[{LINE_GROUP}]] = {target}[{r}];"
         )
-    lines += [
-        f"{inner}}}",
-        f"{inner}threadgroup_barrier(mem_flags::mem_threadgroup);",
-    ]
+    lines.append(f"{inner}}}")
+    state.barrier(lines, inner)
     for r in range(layout.rows):
         row = f"({row_expr(state, layout, r)}) * {layout.peers}"
         lines += [f"{inner}{{", f"{inner}    float _lr = _lxb[{row}];"]
@@ -596,9 +594,9 @@ def emit_hold_loop(
 
     fenced = _fenced(stmt)
     if fenced:
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     parts.extend(element_loop(root_arg.id, root, pad, state, body))
     if fenced:
-        parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
+        state.barrier(parts, pad)
     state.held[target] = root
     state.declare(target)

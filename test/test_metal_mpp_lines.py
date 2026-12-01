@@ -2,13 +2,15 @@
 layout check that finds each thread's rows of an op's destination
 (``coop_layout.row_layout``), and the MSL of a row reduction folded in
 registers, across a row's lanes by ``simd_shuffle_xor`` and across its SIMD
-groups through a threadgroup exchange.  Renders on CPU tensors
+groups through a threadgroup exchange, with attention's P staged before the
+sum's exchange and three barriers per key step.  Renders on CPU tensors
 (``helion._testing.metal.render_msl``), whose layout is the M5 Max's for the
 tiles ``coop_layout._shared_rows_layout`` covers; the GPU runs them in
 ``test_metal_mpp_lines_mps.py``."""
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 import unittest
 
@@ -149,20 +151,63 @@ def _attention(
     return render_msl(kernel, args, config)
 
 
+def _key_loop(msl: str) -> str:
+    """The body of the MSL's key loop: from its header to the line before
+    the loop's own closing brace."""
+    start = msl.index("for (int offset_")
+    indent = msl.rindex("\n", 0, start)
+    pad = msl[indent + 1 : start]
+    end = msl.index(f"\n{pad}}}", start)
+    return msl[start:end]
+
+
 class TestMppLinesCodegen(unittest.TestCase):
-    """Row reductions of MPP results in registers."""
+    """Attention's row max and row sum of its scores in registers, and the
+    barriers of its key loop."""
 
     def test_attention(self) -> None:
         """32 x 128 on 4 SIMD groups: S's row max and row sum fold in
         registers, over each row's lanes (``simd_shuffle_xor`` by 1 and 8)
-        and its 4 SIMD groups (two exchanges of 2 x 32 rows x 4 partials),
-        the max testing its terms for a NaN; S isn't materialized."""
+        and its 4 SIMD groups (two exchanges of 2 x 32 rows x 4 partials);
+        S isn't materialized, and P is staged once, before the sum's
+        exchange, whose barrier also makes P visible to the PV op: the key
+        loop takes three barriers, the exchanges' and the PV op's, and the
+        QK op, on q staged before the loop, none."""
         msl = _attention((32, 128))
         self.assertNotIn("_mpp_mat", msl)
         self.assertIn("threadgroup float _mpp_lx[512];", msl)
         self.assertIn("simd_shuffle_xor(_lr, 1)", msl)
         self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
         self.assertIn("isunordered(", msl)
+        loop = _key_loop(msl)
+        self.assertEqual(loop.count(BARRIER), 3)
+        self.assertNotIn(BARRIER, loop[: loop.index("_mpp_op_0.run(")])
+        barriers = [m.start() for m in re.finditer(re.escape(BARRIER), loop)]
+        p_writes = [m.start() for m in re.finditer(r"_mpp_tile_1\[", loop)]
+        self.assertLess(max(p_writes), barriers[1])
+        run = loop.index("_mpp_op_1.run(")
+        self.assertLess(barriers[1], run)
+        self.assertLess(run, barriers[2])
+        self._assert_loop_fenced(msl)
+
+    def test_staged_before_the_loop(self) -> None:
+        """32 x 64, S's rows in the Scalar layout: the QK op reads q's tile,
+        staged once before the key loop, with no barrier of its own in the
+        loop; the barriers before and after the loop order the tile's
+        writes and reads."""
+        msl = _attention((32, 64))
+        self.assertNotIn("_mpp_lx", msl)
+        loop = _key_loop(msl)
+        self.assertNotIn(BARRIER, loop[: loop.index("_mpp_op_0.run(")])
+        self._assert_loop_fenced(msl)
+
+    def _assert_loop_fenced(self, msl: str) -> None:
+        """A barrier right before the key loop and right after it."""
+        start = msl.index("for (int offset_")
+        self.assertTrue(msl[:start].rstrip().endswith(BARRIER))
+        after = msl[start + len(_key_loop(msl)) :].lstrip()
+        self.assertTrue(after.startswith("}"), after[:40])
+        self.assertTrue(after[1:].lstrip().startswith(BARRIER), after[:120])
 
     def test_fast_math_folds(self) -> None:
         """Under ``fast_math`` the row max folds with MSL's ``max``: no NaN
