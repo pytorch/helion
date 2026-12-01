@@ -756,11 +756,11 @@ def compiled_artifact(device: int, cache_hash: str) -> dict[str, Any] | None:
 def inductor_helion_options() -> dict[str, Any]:
     """The ``torch.compile`` options of helion.inductor's implementations:
     the backend's kernels on helion.inductor's backend (its config.backend:
-    CuTe under HELION_BACKEND=cute, else Triton), each autotuned on its first
-    call with the effort of HELION_AUTOTUNE_EFFORT as helion.inductor's
-    config reads it (stripped, one of its names; full when unset), and no
-    device assert of an indirect index, which a Helion kernel cannot emit
-    (Inductor's check_bounds)."""
+    CuTe unless HELION_BACKEND names another backend, which gives Triton),
+    each autotuned on its first call with the effort of HELION_AUTOTUNE_EFFORT
+    as helion.inductor's config reads it (stripped, one of its names; full
+    when unset), and no device assert of an indirect index, which a Helion
+    kernel cannot emit (Inductor's check_bounds)."""
     from helion.inductor import config as inductor_config
 
     effort = (

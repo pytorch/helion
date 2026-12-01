@@ -35,6 +35,7 @@ from helion._testing import skipIfFbTriton
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
+from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
     # helion.inductor uses the Inductor of torch 2.16, e.g. config.strict_reduction.
@@ -70,6 +71,7 @@ from helion._compiler.cute.tcgen05.search_plan import (
 )
 import helion.inductor
 from helion.inductor import config as helion_config
+from helion.inductor import dynamo as helion_dynamo
 from helion.inductor import kernel_sequence
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.lowering.mm import register_mm
@@ -297,9 +299,25 @@ def scale_kernel(x: torch.Tensor) -> torch.Tensor:
 class InductorBackendTestCase(TestCase):
     def setUp(self):
         super().setUp()
-        self.enterContext(config.patch(cuda_backend="helion"))
-        settings = {"native_matmul": True, "autotune_effort": "none"}
+        settings = {
+            "native_matmul": True,
+            "autotune_effort": "none",
+            # The lane's backend, which onlyBackends reads from HELION_BACKEND
+            # as @helion.kernel does (Triton when unset), where helion.inductor's
+            # own default is CuTe.
+            "backend": "cute" if _get_backend() == "cute" else "triton",
+        }
         self.enterContext(helion_config.patch(settings))
+
+    @staticmethod
+    def torch_compile(fn, **kwargs):
+        """torch.compile(fn, backend="helion"), with assert_indirect_indexing
+        as Inductor's config has it around this call. backend="helion" turns it
+        off (DEFAULT_OPTIONS), and options win over the config, so without it a
+        test's a[i] @ b would compile with no bounds check of i where
+        test_matmul_unsupported expects "Unsupported: check_bounds"."""
+        options = {"assert_indirect_indexing": config.assert_indirect_indexing}
+        return torch.compile(fn, backend="helion", options=options, **kwargs)
 
     def compile(
         self, fn, *args, expected=None, tol=None, backend="triton", expect_helion=True
@@ -312,7 +330,9 @@ class InductorBackendTestCase(TestCase):
             helion_config.patch(backend=backend),
             self.assertNoLogs("torch._inductor.scheduler", level="CRITICAL"),
         ):
-            result, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            result, codes = run_and_get_code(
+                self.torch_compile(fn, fullgraph=True), *args
+            )
         if expected is None:
             low = (torch.float16, torch.bfloat16)
             expected = fn(*(a.float() if a.dtype in low else a for a in args))
@@ -346,7 +366,7 @@ class InductorBackendTestCase(TestCase):
             helion_config.patch(backend=backend),
             self.assertRaisesRegex(Exception, f"Unsupported: {re.escape(names)}"),
         ):
-            torch.compile(fn, fullgraph=True)(*args)
+            self.torch_compile(fn, fullgraph=True)(*args)
 
     def check_bmm_epilogue(self, backend):
         (source,) = self.compile(
@@ -474,10 +494,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, out0: torch.
         ],
     )
     def test_backward(self, native_matmul):
-        # AOTAutograd compiles the backward graph at its first run, in the autograd
-        # thread, with the config of this thread: cuda_backend "helion" and
-        # autotune_effort="none" from setUp, and native_matmul. Its dot, relu's
-        # backward times b.T, is
+        # AOTAutograd compiles the backward graph at its first run, after
+        # backend="helion" returned, in the autograd thread: under cuda_backend
+        # "helion" from backend="helion"'s options, which Inductor patches around
+        # the backward's compile as around the forward's, and with the config of
+        # this thread, autotune_effort="none" from setUp and native_matmul. Its
+        # dot, relu's backward times b.T, is
         #   helion_fused_mm_threshold_backward_0(le, tangents_1, permute, buf0)
         # and with native_matmul=False
         #   extern_kernels.mm(buf0, permute, out=buf1)
@@ -499,7 +521,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, out0: torch.
             setattr, matmul, "allow_bf16_reduced_precision_reduction", reduction
         )
         a, b = randn(40, 72).requires_grad_(), randn(72, 136)
-        out = torch.compile(lambda a, b: torch.relu(a @ b), fullgraph=True)(a, b)
+        out = self.torch_compile(lambda a, b: torch.relu(a @ b), fullgraph=True)(a, b)
         _, (code,) = run_and_get_code(lambda: out.sum().backward())
         (source,) = SOURCE_RE.findall(code)
         self.assertIn('autotune_effort="none"', source)
@@ -836,7 +858,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
         args = [randn(32, 64), randn(64, 48)]
         counters.clear()
         with config.patch({"triton.cudagraphs": True}):
-            compiled = torch.compile(fn, fullgraph=True)
+            compiled = self.torch_compile(fn, fullgraph=True)
             torch.compiler.cudagraph_mark_step_begin()
             result, (code,) = run_and_get_code(compiled, *args)
             self.assertEqual(result, fn(*args))
@@ -1712,7 +1734,8 @@ class TestInductorBackend(InductorBackendTestCase):
     def test_cuda_backend(self):
         # import helion.inductor makes "helion" a cuda_backend, and keeps the others.
         scheduling = common.get_scheduling_for_device("cuda")
-        self.assertIsInstance(scheduling(None), helion.inductor.HelionScheduling)
+        with config.patch(cuda_backend="helion"):
+            self.assertIsInstance(scheduling(None), helion.inductor.HelionScheduling)
         for backend in ("triton", "halide"):
             with config.patch(cuda_backend=backend):
                 self.assertNotIsInstance(
@@ -1776,7 +1799,8 @@ class TestInductorBackend(InductorBackendTestCase):
             self.assertIs(registered.inner, custom_pass)
 
     def test_options(self):
-        # The settings are torch.compile options with a "helion." prefix.
+        # The settings are torch.compile options with a "helion." prefix, also
+        # with Inductor's own backend under cuda_backend "helion".
         x = torch.randn(64, 100, device=DEVICE)
         options = {"cuda_backend": "helion", "helion.fast_math": True}
         with config.patch(cuda_backend="triton"):
@@ -1784,6 +1808,49 @@ class TestInductorBackend(InductorBackendTestCase):
             self.assertIn("fast_math=True", code)
             with self.assertRaisesRegex(RuntimeError, "helion.fast_mathh"):
                 torch.compile(torch.exp, options={"helion.fast_mathh": True})(x)
+
+    def test_dynamo_backend(self):
+        # backend="helion" alone makes every kernel Helion's: x[i] needs no
+        # option (DEFAULT_OPTIONS turns assert_indirect_indexing off), and its
+        # options take the "helion." settings. An unknown option raises.
+        x = torch.randn(64, 100, device=DEVICE)
+        i = torch.randint(0, 64, (32,), device=DEVICE)
+        fn = lambda x, i: x[i] * 2  # noqa: E731
+        options = {"helion.fast_math": True}
+        result, (code,) = run_and_get_code(
+            torch.compile(fn, backend="helion", options=options), x, i
+        )
+        self.assertEqual(result, fn(x, i))
+        self.assertIn("fast_math=True", code)
+        self.assertNotIn("async_compile.triton(", code)
+        with self.assertRaisesRegex(RuntimeError, "helion.fast_mathh"):
+            options = {"helion.fast_mathh": True}
+            torch.compile(torch.exp, backend="helion", options=options)(x)
+
+    def test_dynamo_backend_without_cute(self):
+        # Where CuTe cannot run, backend="helion" says so before Inductor
+        # compiles CUDA tensors into CuTe kernels, with the settings that give
+        # Triton kernels instead; it compiles Triton kernels, and CPU graphs
+        # into C++ kernels, as before.
+        x = torch.randn(64, device=DEVICE)
+        reason = "the CuTe DSL is not installed"
+        cute = {"helion.backend": "cute"}
+        with patch.object(
+            helion_dynamo, "_cute_backend_requirement_error", return_value=reason
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HELION_BACKEND=triton or"):
+                torch.compile(torch.exp, backend="helion", options=cute)(x)
+            for options, arg in (
+                ({"helion.backend": "triton"}, x),
+                ({**cute, "cuda_backend": "triton"}, x),
+                ({**cute, "cuda-backend": "triton"}, x),
+                (cute, x.cpu()),
+            ):
+                torch._dynamo.reset()
+                result = torch.compile(torch.exp, backend="helion", options=options)(
+                    arg
+                )
+                self.assertEqual(result, arg.exp())
 
     @skipIfRefEager(
         "ref mode binds add_kernel without the host function Helion's Dynamo "
@@ -1803,8 +1870,10 @@ class TestInductorBackend(InductorBackendTestCase):
     )
     def test_helion_kernel_numerics(self):
         # Helion lowers a @helion.kernel through Inductor as for cuda_backend
-        # "triton", with the fp32 constant of x * 0.1 for a bf16 x.
-        code, _ = code_and_output(scale_kernel, (randn(64, 128),))
+        # "triton", also under cuda_backend "helion", with the fp32 constant of
+        # x * 0.1 for a bf16 x.
+        with config.patch(cuda_backend="helion"):
+            code, _ = code_and_output(scale_kernel, (randn(64, 128),))
         self.assertIn("tl.full([], 0.1, tl.float32)", code)
 
     @parametrize("case", ["online_softmax_off", "pattern_matcher_off", "integer"])
@@ -2255,7 +2324,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             for source_hash in ("a", "a", "b"):
                 torch._dynamo.reset()
                 with helion_config.patch(_source_hash=source_hash):
-                    torch.compile(lambda x: x.sum(-1))(x)
+                    self.torch_compile(lambda x: x.sum(-1))(x)
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
@@ -2374,7 +2443,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             # 1e37 with weights of thousands, whose product overflows. The mean
             # is finite and the variance overflows, as in eager.
             x[:, :32768], x[:, 32768:] = 1e37, -1e37
-            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+            compiled = self.torch_compile(fn, fullgraph=True, dynamic=False)
             var, mean = compiled(x)
             self.assertTrue(torch.isinf(var).all() and torch.isfinite(mean).all())
             # One value of 1e5 among randn(): the combine weighs the partials'
@@ -2392,7 +2461,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             # blocks' means, delta = -6e38, as Triton's welford_combine does.)
             x = torch.empty(8, 65536, device=DEVICE)
             x[:, :32768], x[:, 32768:] = 3e38, -3e38
-            var, mean = torch.compile(fn, fullgraph=True, dynamic=False)(x)
+            var, mean = self.torch_compile(fn, fullgraph=True, dynamic=False)(x)
             self.assertTrue(torch.isinf(var).all() and torch.isfinite(mean).all())
             return
         x = torch.randn(24, 4096, device=DEVICE)
@@ -2411,7 +2480,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # for the rdim of 100553424).
         x = torch.empty(2, 963, device=DEVICE)
         x[0], x[1] = 2e19, 100553424.0
-        var, mean = torch.compile(lambda x: torch.var_mean(x, -1), fullgraph=True)(x)
+        var, mean = self.torch_compile(lambda x: torch.var_mean(x, -1), fullgraph=True)(
+            x
+        )
         torch.testing.assert_close(mean, x[:, 0], rtol=0, atol=0)
         ulp = torch.tensor([2.0**41, 8.0], device=DEVICE)
         self.assertTrue(((var >= 0) & (var <= ulp * ulp)).all(), var)
@@ -2770,7 +2841,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # 13 bits (the mean 4.4e-5 off) or flushes to 0.
         x = torch.full((8, 65536), 1.0005e-36, device=DEVICE)
         with pin_blocks(64), looped, config.patch(split_reductions=False):
-            var, mean = torch.compile(torch.var_mean, fullgraph=True)(x, -1)
+            var, mean = self.torch_compile(torch.var_mean, fullgraph=True)(x, -1)
         torch.testing.assert_close(mean, x.mean(-1), rtol=1e-5, atol=0)
 
     @parametrize("case", ["persistent", "looped"])

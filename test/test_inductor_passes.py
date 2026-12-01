@@ -2,7 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import importlib.metadata
+import os
 import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
@@ -11,6 +15,7 @@ from unittest.mock import patch
 import pytest
 import sympy
 import torch
+from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
@@ -114,6 +119,57 @@ class TestSourceHash(TestCase):
             "helion._compiler.cute.tcgen05_constants",
         }
         self.assertLessEqual(expected, rule_modules)
+
+
+class TestDynamoBackend(TestCase):
+    def test_entry_point(self):
+        # pyproject.toml registers backend="helion" as a torch_dynamo_backends
+        # entry point, which torch.compile loads by its name.
+        entry_points = importlib.metadata.entry_points(group="torch_dynamo_backends")
+        self.assertIn(
+            "helion",
+            entry_points.names,
+            "pip install -e . registers it in a checkout installed before it",
+        )
+        self.assertEqual(entry_points["helion"].value, "helion.inductor:dynamo_backend")
+        self.assertIs(lookup_backend("helion"), helion.inductor.dynamo_backend)
+
+    @pytest.mark.slow
+    def test_entry_point_without_import(self):
+        # A fresh interpreter finds backend="helion" without importing helion:
+        # torch.compile looks the name up through the entry point, which imports
+        # helion.inductor.
+        code = (
+            "import sys, torch\n"
+            "torch.compile(torch.exp, backend='helion')\n"
+            "print('helion.inductor' in sys.modules)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "True")
+
+    def test_default_backend(self):
+        # helion.inductor's kernels are CuTe's unless HELION_BACKEND names
+        # another backend, where a @helion.kernel without backend= is Triton's.
+        for env, backend in (
+            (None, "cute"),
+            ("", "cute"),
+            ("cute", "cute"),
+            ("triton", "triton"),
+            ("tileir", "triton"),
+        ):
+            with patch.dict(os.environ):
+                os.environ.pop("HELION_BACKEND", None)
+                if env is not None:
+                    os.environ["HELION_BACKEND"] = env
+                self.assertEqual(helion_config._default_backend(), backend, env)
+        with (
+            patch.dict(os.environ, {"HELION_BACKEND": "triton_typo"}),
+            self.assertRaisesRegex(ValueError, "HELION_BACKEND must be one of"),
+        ):
+            helion_config._default_backend()
 
 
 class TestPostGradPass(TestCase):
