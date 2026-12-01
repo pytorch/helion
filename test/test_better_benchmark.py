@@ -387,12 +387,27 @@ def test_kill_job_kills_the_workers_in_sessions_of_their_own(tmp_path: Path) -> 
 
 # A job leader that exits on its own, leaving a worker behind in a session of
 # its own (init's child once its parent exits); the worker's pid goes to
-# argv[1].
+# argv[1] once the worker carries the job's environment.
 _LEAVER = """
-import os, subprocess, sys
+import os, subprocess, sys, time
 if os.fork() == 0:
     os.setsid()
     worker = subprocess.Popen(["sleep", "60"])
+    # Popen returns once the exec closes its close-on-exec pipe, before the
+    # kernel records the new image's environment: until then the worker's
+    # /proc environ reads as empty, and the marker as absent.
+    # A worker that never gets there (a zombie's environ reads as empty too)
+    # is killed, and no pid goes to argv[1]: the test fails on reading it.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        with open(f"/proc/{worker.pid}/environ", "rb") as f:
+            if f.read():
+                break
+        time.sleep(0.001)
+    else:
+        worker.kill()
+        worker.wait()
+        os._exit(1)
     with open(sys.argv[1], "w") as f:
         f.write(str(worker.pid))
     os._exit(0)
