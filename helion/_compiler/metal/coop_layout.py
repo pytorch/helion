@@ -295,6 +295,32 @@ class DestinationOp:
     right: str
     acc: str
 
+    @staticmethod
+    def of_acc(
+        tile: tuple[int, int, int],
+        dtypes: tuple[str, str, str],
+        transposed: tuple[bool, bool],
+        staged: tuple[bool, bool],
+    ) -> DestinationOp:
+        """The op of an ``_helion_mpp_acc`` marker (``mpp_matmul``): its M x N
+        x K, its operands' and accumulator's element types, transpose flags
+        and whether each operand is a staged (threadgroup) tile rather than a
+        device view, its tensors typed as ``msl_ast_walker`` declares them."""
+        m, n, k = tile
+        lhs_t, rhs_t = transposed
+        lhs_extents = f"{m}, {k}" if lhs_t else f"{k}, {m}"
+        rhs_extents = f"{k}, {n}" if rhs_t else f"{n}, {k}"
+        spaces = ["threadgroup" if s else "device" for s in staged]
+        lhs = (
+            f"tensor<{spaces[0]} {dtypes[0]}, extents<int32_t, {lhs_extents}>, "
+            "tensor_inline>"
+        )
+        rhs = (
+            f"tensor<{spaces[1]} {dtypes[1]}, extents<int32_t, {rhs_extents}>, "
+            "tensor_inline>"
+        )
+        return DestinationOp(m, n, k, lhs_t, rhs_t, lhs, rhs, dtypes[2])
+
 
 _DEST_PROBE = r"""
 #include <metal_stdlib>
@@ -367,6 +393,252 @@ def _probe_destination(op: DestinationOp, dest: str, simdgroups: int) -> bool:
         out = torch.zeros(threads, dtype=torch.int32, device="mps")
         lib._helion_dest_layout(out, threads=threads, group_size=threads)
         return bool(out.all().item())
+
+
+_TG_PROBE = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+kernel void _helion_tg_layout(
+    device int* out [[buffer(0)]],
+    uint t [[thread_index_in_threadgroup]]
+) {{
+    constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr}, false,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
+    auto c = op.get_destination_cooperative_tensor<{left}, {right}, {acc}>();
+    device int* o = out + t * {stride};
+    o[0] = c.get_capacity();
+    for (ushort i = 0; i < {slots}; i++) {{
+        int a0 = -1, a1 = -1;
+        if (i < c.get_capacity() && c.is_valid_element(i)) {{
+            auto x = c.get_multidimensional_index(i); a0 = x[0]; a1 = x[1];
+        }}
+        o[1 + 2 * i] = a0; o[2 + 2 * i] = a1;
+    }}
+}}
+"""
+
+
+def destination_elements(op: DestinationOp, simdgroups: int, on_gpu: bool) -> Coords:
+    """The ``(row, col)`` of each element each thread of the threadgroup
+    holds of ``op``'s destination at the scope of its ``simdgroups`` SIMD
+    groups, by thread index in the threadgroup: probed on the GPU when
+    ``on_gpu`` (:func:`_probe_threadgroup`), else the M5 Max's layout of a
+    tile whose rows every SIMD group holds (:func:`_shared_rows_layout`),
+    so the generated code is deterministic there; empty where that model
+    has no layout for the tile."""
+    if on_gpu:
+        return _probe_threadgroup(op, simdgroups)
+    return _shared_rows_layout(op.m, op.n, simdgroups)
+
+
+@functools.cache
+def _probe_threadgroup(op: DestinationOp, simdgroups: int) -> Coords:
+    """:func:`destination_elements` on this process's Metal GPU, read by a
+    kernel that writes ``get_multidimensional_index`` of every element of
+    every thread; an element that isn't valid on its thread is at
+    :data:`INVALID`."""
+    threads = simdgroups * SIMD_WIDTH
+    slots = max(8, -(-op.m * op.n // threads)) * 2
+    stride = 1 + 2 * slots
+    source = _TG_PROBE.format(
+        m=op.m,
+        n=op.n,
+        k=op.k,
+        tl=str(op.transpose_left).lower(),
+        tr=str(op.transpose_right).lower(),
+        simdgroups=simdgroups,
+        left=op.left,
+        right=op.right,
+        acc=op.acc,
+        stride=stride,
+        slots=slots,
+    )
+    # Codegen may ask under its fake tensor mode; the probe runs for real.
+    with unset_fake_temporarily():
+        lib = torch.mps.compile_shader(source)  # type: ignore[attr-defined]
+        out = torch.full((threads * stride,), -1, dtype=torch.int32, device="mps")
+        lib._helion_tg_layout(out, threads=threads, group_size=threads)
+        rows = out.cpu().view(threads, stride).tolist()
+    coords = []
+    for row in rows:
+        capacity = row[0]
+        assert 0 <= capacity <= slots, (op, simdgroups, capacity)
+        # The multidimensional index lists the column first.
+        coords.append(
+            tuple(
+                INVALID if row[1 + 2 * i] < 0 else (row[2 + 2 * i], row[1 + 2 * i])
+                for i in range(capacity)
+            )
+        )
+    return tuple(coords)
+
+
+def _shared_rows_layout(m: int, n: int, simdgroups: int) -> Coords:
+    """The M5 Max's layout of an ``m x n`` destination whose rows every SIMD
+    group holds, as it lays out a tile of 16 or 32 rows whose SIMD groups
+    each take a multiple of 16 columns, at least as many as the tile's
+    rows: SIMD group ``s`` holds the 16-column blocks ``s, s + simdgroups,
+    ...``, and in each 16 x 16 block lane ``l`` holds rows ``fm`` and ``fm +
+    8``, ``fm = bits 1, 2 and 4 of l``, at the four columns from ``4 * (l &
+    1) + 8 * (bit 3 of l)``, in that order within a 16-row block, each
+    16-row block's elements before the next's, as on half and bfloat
+    operands (on float ones the rows lie so, the elements in another
+    order).  Empty for any other tile: the M5 Max splits the rows of a
+    taller tile, or one with fewer columns per SIMD group, between its SIMD
+    groups."""
+    if m not in (16, 32) or n % (16 * simdgroups) or n // simdgroups < m:
+        return ()
+    coords = []
+    for t in range(simdgroups * SIMD_WIDTH):
+        s, lane = divmod(t, SIMD_WIDTH)
+        fm = (lane >> 1 & 1) + (lane >> 2 & 1) * 2 + (lane >> 4 & 1) * 4
+        fn = (lane & 1) * 4 + (lane >> 3 & 1) * 8
+        elements = []
+        for atom in range(m // 16):
+            for block in range(s, n // 16, simdgroups):
+                for row in (fm, fm + 8):
+                    elements += [
+                        (16 * atom + row, 16 * block + fn + j) for j in range(4)
+                    ]
+        coords.append(tuple(elements))
+    return tuple(coords)
+
+
+@dataclasses.dataclass(frozen=True)
+class RowLayout:
+    """Where a destination's rows lie over the threadgroup's threads, when
+    each thread can keep a value per row it holds in registers
+    (``fragment_lines``' lines over an MPP op): thread ``t``, lane ``l`` of
+    SIMD group ``s``, holds the rows ``base + offsets[r]`` for its ``rows``
+    row slots ``r``, ``base`` the sum of ``lane_weights[b]`` over the bits
+    ``b`` set in ``l`` plus ``group_base[s]``.  The lanes holding a row
+    differ only in the bits of ``combine``; ``peers`` SIMD groups hold each
+    row, SIMD group ``s`` the ``rank[s]``-th of them, and they hold the same
+    rows, the others none of them.  ``op_rows`` is the op's M, past every
+    row."""
+
+    rows: int
+    offsets: tuple[int, ...]
+    lane_weights: tuple[int, ...]
+    group_base: tuple[int, ...]
+    combine: int
+    peers: int
+    rank: tuple[int, ...]
+    op_rows: int
+
+    def row_expr(self, slot: int, lane: str, group: str, group_table: str) -> str:
+        """MSL for slot ``slot``'s row on the lane ``lane`` of SIMD group
+        ``group``; ``group_table`` names a ``constant`` table of
+        ``group_base`` when its entries aren't all 0."""
+        terms = [lane_expr(lane, self.lane_weights)]
+        if any(self.group_base):
+            terms.append(f"{group_table}[{group}]")
+        if self.offsets[slot]:
+            terms.append(str(self.offsets[slot]))
+        return " + ".join(t for t in terms if t != "0") or "0"
+
+
+@dataclasses.dataclass(frozen=True)
+class RowElements:
+    """A destination's elements by row slot (:class:`RowLayout`): every
+    thread holds ``capacity`` element slots, element ``e`` in row slot
+    ``slots[e]`` on every thread, or on none (None)."""
+
+    capacity: int
+    slots: tuple[int | None, ...]
+
+    def of_slot(self, slot: int) -> list[int]:
+        """The elements in row slot ``slot``."""
+        return [e for e, s in enumerate(self.slots) if s == slot]
+
+
+def row_layout(
+    coords: Coords, simdgroups: int, op_rows: int
+) -> tuple[RowLayout, RowElements] | None:
+    """The rows of a destination whose elements each thread holds at
+    ``coords`` (:func:`destination_elements`), or None when its rows don't
+    lie as a :class:`RowLayout` describes: every thread holds the same
+    element slots, each in one row slot on every thread; a thread's rows
+    are its base plus per-slot offsets, the base a sum of lane-bit weights
+    plus its SIMD group's; lanes sharing a row differ only in the lane bits
+    of weight 0, and SIMD groups sharing a row share all their rows, as
+    many of them for every row; and no element is on two threads."""
+    threads = simdgroups * SIMD_WIDTH
+    if len(coords) != threads or not coords[0]:
+        return None
+    capacity = len(coords[0])
+    if any(len(c) != capacity for c in coords):
+        return None
+    valid = [coords[0][e] != INVALID for e in range(capacity)]
+    if not any(valid) or any(
+        (c[e] != INVALID) != valid[e] for c in coords for e in range(capacity)
+    ):
+        return None
+    live = [e for e in range(capacity) if valid[e]]
+    held = [c[e] for c in coords for e in live]
+    if len(set(held)) != len(held):
+        # An element on two threads would count twice in a row's fold.
+        return None
+    base = [min(c[e][0] for e in live) for c in coords]
+    offset = [coords[0][e][0] - base[0] if valid[e] else 0 for e in range(capacity)]
+    if any(
+        c[e][0] != b + offset[e]
+        for c, b in zip(coords, base, strict=True)
+        for e in live
+    ):
+        return None
+    offsets = tuple(sorted({offset[e] for e in live}))
+    slots = tuple(
+        offsets.index(offset[e]) if valid[e] else None for e in range(capacity)
+    )
+    group_base = tuple(base[s * SIMD_WIDTH] for s in range(simdgroups))
+    lane_base = [base[lane] - group_base[0] for lane in range(SIMD_WIDTH)]
+    if any(
+        base[s * SIMD_WIDTH + lane] != group_base[s] + lane_base[lane]
+        for s in range(simdgroups)
+        for lane in range(SIMD_WIDTH)
+    ):
+        return None
+    weights = lane_bits(lane_base)
+    if weights is None:
+        return None
+    combine = sum(1 << b for b, w in enumerate(weights) if w == 0)
+    lane_rows = [frozenset(b + o for o in offsets) for b in lane_base]
+    # Lanes that share a row must hold the same rows and differ only in the
+    # combine bits, which every lane of a row folds over.
+    for a, b in itertools.combinations(range(SIMD_WIDTH), 2):
+        if lane_rows[a] & lane_rows[b] and (a ^ b) & ~combine:
+            return None
+    group_rows = [
+        frozenset(group_base[s] + r for rows in lane_rows for r in rows)
+        for s in range(simdgroups)
+    ]
+    holders: dict[int, list[int]] = {}
+    for s, b in enumerate(group_base):
+        holders.setdefault(b, []).append(s)
+    if len({len(h) for h in holders.values()}) != 1:
+        return None
+    for a, b in itertools.combinations(holders.values(), 2):
+        if group_rows[a[0]] & group_rows[b[0]]:
+            return None
+    if max(max(rows) for rows in group_rows) >= op_rows:
+        return None
+    rank = tuple(holders[group_base[s]].index(s) for s in range(simdgroups))
+    layout = RowLayout(
+        len(offsets),
+        offsets,
+        weights,
+        group_base,
+        combine,
+        len(next(iter(holders.values()))),
+        rank,
+        op_rows,
+    )
+    return layout, RowElements(capacity, slots)
 
 
 #: Whether an Apple GPU family's matrix units run ``matmul2d`` on half

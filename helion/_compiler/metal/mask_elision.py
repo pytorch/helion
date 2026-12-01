@@ -61,14 +61,30 @@ class InvariantStagingOverBudget(exc.Base):
         return str(self)
 
 
+class MppLinesUnavailable(exc.Base):
+    """An MPP plan's row values lie over rows whose layout keeps none of
+    them in one thread's registers (``mpp_lines.publish_lines``): generated
+    again, the plan keeps them in the Scalar layout.  An ``exc.Base``, so
+    codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
 class MetalRetry(RetryPolicy):
     """Metal's regeneration: a pass whose launch refutes its masks is
-    generated again under the uniform rule, and one whose loads staged
-    before their loops need too much threadgroup memory with those loads
-    read as device views (``MetalBackend.finalize_kernel_def``);
-    ``MatmulFallback`` handles the rest."""
+    generated again under the uniform rule, one whose loads staged before
+    their loops need too much threadgroup memory with those loads read as
+    device views (``MetalBackend.finalize_kernel_def``), and one whose MPP
+    ops' layouts keep no row values in registers without lines
+    (``mpp_lines.publish_lines``); ``MatmulFallback`` handles the rest."""
 
-    signals = (MaskElisionRefuted, InvariantStagingOverBudget, BackendUnsupported)
+    signals = (
+        MaskElisionRefuted,
+        InvariantStagingOverBudget,
+        MppLinesUnavailable,
+        BackendUnsupported,
+    )
 
     def __init__(self) -> None:
         # Imported here: search_surface imports the compiler, which imports
@@ -84,12 +100,14 @@ class MetalRetry(RetryPolicy):
         backend = _metal_backend()
         backend.uniform_masks = False
         backend.invariant_views = False
+        backend.mpp_lines_off = False
         try:
             with self._matmul.scope():
                 yield
         finally:
             backend.uniform_masks = False
             backend.invariant_views = False
+            backend.mpp_lines_off = False
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -101,6 +119,14 @@ class MetalRetry(RetryPolicy):
             if backend.uniform_masks:
                 return None
             backend.uniform_masks = True
+            return config
+        if isinstance(signal, MppLinesUnavailable):
+            from .search_surface import _metal_backend
+
+            backend = _metal_backend()
+            if caller_graphs or backend.mpp_lines_off:
+                return None
+            backend.mpp_lines_off = True
             return config
         if isinstance(signal, InvariantStagingOverBudget):
             from .search_surface import _metal_backend

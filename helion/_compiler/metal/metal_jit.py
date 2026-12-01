@@ -71,6 +71,9 @@ from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
 from .masked_branch import branch_masked_steps
+from .mpp_lines import LINE_EXCHANGE
+from .mpp_lines import fast_folds
+from .mpp_lines import read_globals as read_line_globals
 from .mpp_matmul import ACC
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
@@ -633,14 +636,17 @@ def _generate_msl_kernel(
             MSLParam("device", DTYPE_TO_METAL[arg.dtype], name, by_value=False)
         )
 
+    # An MPP plan's line layouts (``mpp_lines``); its line code reads the
+    # lane and SIMD group indices.
+    mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
     if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
-    if uses_registers:
+    if uses_registers or mpp_line_layouts:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if simdgroups > 1 or grid:
+    if simdgroups > 1 or grid or mpp_line_layouts:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
@@ -707,21 +713,31 @@ def _generate_msl_kernel(
             if required_threads_per_threadgroup is None
             else math.prod(required_threads_per_threadgroup)
         ),
+        mpp_lines=mpp_line_layouts,
+        mpp_rows=mpp_line_rows,
+        fast_folds=fast_folds(fn_globals),
     )
 
     body: list[str] = []
     _emit_stmts(body_stmts, body, indent=4, state=state)
-    # The grid runs' tiles share the threadgroup memory with the planned
-    # buffers; the tiles' leading dimensions and the lane bases of the
-    # register operands' layouts open the body.
+    # The grid runs' tiles and the line reductions' exchanges share the
+    # threadgroup memory with the planned buffers; the tiles' leading
+    # dimensions and the lane bases of the register operands' layouts open
+    # the body.
     planned = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
+    planned += MSL_SCALAR_BYTES["float"] * state.line_exchange
     tiles, lds, used = grid_tiles(state.grid_runs, planned)
-    if tiles and used > MAX_THREADGROUP_MEMORY_BYTES:
+    if (tiles or state.line_exchange) and used > MAX_THREADGROUP_MEMORY_BYTES:
+        users = "MPP staging and grid runs' tiles"
+        if state.line_exchange:
+            users = "MPP staging, grid runs' tiles and row exchanges"
         raise exc.BackendUnsupported(
             "metal",
-            f"MPP staging and grid runs' tiles need {used} bytes of threadgroup "
-            f"memory (max {MAX_THREADGROUP_MEMORY_BYTES})",
+            f"{users} need {used} bytes of threadgroup memory "
+            f"(max {MAX_THREADGROUP_MEMORY_BYTES})",
         )
+    if state.line_exchange:
+        scratch.append(("float", LINE_EXCHANGE, state.line_exchange))
     scratch += [(t, f"{GRID_TILE}_{t}", n) for t, n in tiles.items()]
     decls = [
         *(f"constexpr int _mst{gid}_ld = {ld};" for gid, ld in lds.items()),

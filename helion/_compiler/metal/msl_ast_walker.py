@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from typing import Iterator
 
 from ... import exc
+from . import mpp_lines
 from ._constants import SIMD_WIDTH
 from .coop_layout import DestinationOp
 from .coop_layout import same_destination_layout
@@ -86,6 +87,8 @@ if TYPE_CHECKING:
 
     from .affine_fold import Fact
     from .coop_layout import Atom
+    from .coop_layout import RowElements
+    from .coop_layout import RowLayout
     from .mpp_registers import CoopLanes
     from .operand_elements import ElementBody
 
@@ -216,6 +219,19 @@ class EmitState:
     #: row slots, and a line reduction's partial and combine, which its
     #: ``_helion_mpp_line_acc`` folds an element into.
     lines: dict[str, int] = dataclasses.field(default_factory=dict)
+    #: An MPP plan's line layouts (``mpp_lines``): each M block's rows, and
+    #: each group's elements by row slot with its block, by gid.
+    mpp_lines: dict[int, RowLayout] = dataclasses.field(default_factory=dict)
+    mpp_rows: dict[int, tuple[int, RowElements]] = dataclasses.field(
+        default_factory=dict
+    )
+    #: Whether max and min lines fold with MSL's ``max`` and ``min``, under
+    #: the kernel's ``fast_math`` (``mpp_lines.fast_folds``).
+    fast_folds: bool = False
+    #: The float slots the MPP line reductions' exchanges take so far
+    #: (``mpp_lines.LINE_EXCHANGE``).
+    line_exchange: int = 0
+
     #: Each register array's (a line's, a held value's) Metal element type,
     #: from its FX node's dtype (``fragment_lines.codegen_slot``); a line's
     #: copy takes its source's when declared.
@@ -503,16 +519,16 @@ def _emit_coop_acc(
         state.coop_rounded.add(name)
     state.coop_tile[name] = (block_m, block_n)
     state.coop_dims[name] = (tm, tn)
-    lhs_extents = f"{tm}, {tk}" if lhs_t else f"{tk}, {tm}"
-    rhs_extents = f"{tk}, {tn}" if rhs_t else f"{tn}, {tk}"
     scope = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z) / 32"
     flags = f"{str(bool(lhs_t)).lower()}, {str(bool(rhs_t)).lower()}"
     desc = f"_mpp_desc_{gid}"
-    lhs_space = "threadgroup" if lhs_staged else "device"
-    rhs_space = "threadgroup" if rhs_staged else "device"
-    lhs_dtype, rhs_dtype, acc_dtype = dtypes
-    lhs = f"tensor<{lhs_space} {lhs_dtype}, extents<int32_t, {lhs_extents}>, tensor_inline>"
-    rhs = f"tensor<{rhs_space} {rhs_dtype}, extents<int32_t, {rhs_extents}>, tensor_inline>"
+    dest_op = DestinationOp.of_acc(
+        (tm, tn, tk),
+        dtypes,
+        (bool(lhs_t), bool(rhs_t)),
+        (bool(lhs_staged), bool(rhs_staged)),
+    )
+    lhs, rhs, acc_dtype = dest_op.left, dest_op.right, dest_op.acc
     atom = register_atom(call)
     if atom is not None:
         # An op on register operands (``mpp_registers``): one SIMD group's,
@@ -529,9 +545,7 @@ def _emit_coop_acc(
             ]
         )
     else:
-        state.coop_ops[name] = DestinationOp(
-            tm, tn, tk, bool(lhs_t), bool(rhs_t), lhs, rhs, acc_dtype
-        )
+        state.coop_ops[name] = dest_op
         parts.extend(
             [
                 (
@@ -944,8 +958,13 @@ def _emit_for(
             **(subs or {}),
             **{name: element for name, r in state.coop.items() if r == root},
         }
+        rows_loop = mpp_lines.reads_rows(state, root, stmt)
         if root in state.fragments:
             element_subs |= element_reads(state, root, stmt)
+        elif rows_loop:
+            # Lines and held values (``mpp_lines``), read at the element's
+            # row slot and element slot.
+            element_subs |= mpp_lines.element_reads(state, root, stmt)
         # Partners' tensors (``mpp_matmul._classify_partner_uses``) hold the
         # same element at each slot as this one: read at the loop's.
         partners = {
@@ -1000,7 +1019,10 @@ def _emit_for(
         else:
             if tile_store is not None:
                 parts.append(f"{pad}{tile_store.declaration()}")
-            parts.extend(_unrolled_elements(coop, root, pad, state, body))
+            if rows_loop:
+                parts.extend(mpp_lines.element_loop(coop, root, pad, state, body))
+            else:
+                parts.extend(_unrolled_elements(coop, root, pad, state, body))
             if tile_store is not None:
                 parts.extend(tile_store.store(pad))
         if fenced:

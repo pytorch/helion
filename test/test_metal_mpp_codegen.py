@@ -455,9 +455,9 @@ class TestMppCodegen(unittest.TestCase):
 
 
 @functools.cache
-def _q_before_loop(block_sizes: tuple[int, ...]) -> tuple[str, str]:
+def _q_before_loop(block_sizes: tuple[int, ...], num_warps: int = 4) -> tuple[str, str]:
     """``attention_q_before_loop``'s generated module and MSL at
-    ``block_sizes``, generated once for the module's tests."""
+    ``block_sizes`` and ``num_warps``."""
     h = torch.float16
     args = (
         torch.randn(2, 64, 128, dtype=h),
@@ -465,7 +465,7 @@ def _q_before_loop(block_sizes: tuple[int, ...]) -> tuple[str, str]:
         torch.randn(2, 256, 128, dtype=h),
     )
     config = helion.Config(
-        block_sizes=list(block_sizes), num_warps=4, metal_matmul="mpp"
+        block_sizes=list(block_sizes), num_warps=num_warps, metal_matmul="mpp"
     )
     return render_code_and_msl(attention_q_before_loop, args, config)
 
@@ -477,11 +477,24 @@ class TestMppInvariantViews(unittest.TestCase):
     ``MetalRetry``)."""
 
     def test_read_at_the_op_when_staging_leaves_too_little(self) -> None:
-        """32 x 128: q's tile (8 KB) beside S's materialization (16 KB) and
-        P's tile (8 KB) needs 32904 bytes; read at the op, 24712."""
-        _, msl = _q_before_loop((32, 128))
+        """32 x 128 on 8 SIMD groups, whose S keeps its rows in the Scalar
+        layout (``mpp_lines``: the CPU's layout of the op splits its rows
+        between SIMD groups): q's tile (8 KB) beside S's materialization (16
+        KB) and P's tile (8 KB) needs 32904 bytes; read at the op, 24712."""
+        _, msl = _q_before_loop((32, 128), num_warps=8)
         self.assertRegex(msl, Q_VIEW)
         self.assertEqual(len(re.findall(r"threadgroup half _mpp_tile\w*\[", msl)), 1)
+
+    def test_staged_beside_rows_in_registers(self) -> None:
+        """32 x 128 on 4 SIMD groups keeps S's rows in registers
+        (``mpp_lines``): with no materialization q's tile fits, staged once
+        before the loop."""
+        _, msl = _q_before_loop((32, 128))
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertNotIn("_mpp_mat", msl)
+        self.assertEqual(
+            len(re.findall(r"threadgroup half _mpp_tile\w*\[4096\]", msl)), 2
+        )
 
     def test_staged_before_the_loop_when_it_fits(self) -> None:
         """32 x 64 fits with q staged once before the loop, as before."""
@@ -503,9 +516,9 @@ class TestMppInvariantViews(unittest.TestCase):
         """``least_threadgroup_buffers``, read from the generated module at
         codegen, counts no more bytes than the MSL declares, with q staged
         before the loop and read at the op."""
-        for block_sizes in ((32, 64), (32, 128)):
+        for block_sizes, num_warps in (((32, 64), 4), ((32, 128), 8)):
             with self.subTest(block_sizes=block_sizes):
-                code, msl = _q_before_loop(block_sizes)
+                code, msl = _q_before_loop(block_sizes, num_warps)
                 module = ast.parse(code)
                 (kernel,) = [
                     n
