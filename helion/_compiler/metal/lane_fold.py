@@ -502,45 +502,13 @@ def widen_bfloat_lane_arrays(stmts: list[ast.stmt]) -> list[ast.stmt]:
 BF16_CAST = "helion_bf16_cast"
 
 
-def _round_bf16_cast(node: ast.Call) -> ast.AST:
-    """``node``, or for a ``static_cast`` to bfloat the same conversion
-    through :data:`BF16_CAST`: Metal miscompiles float -> bfloat conversions
-    that lane copies multiply (exact in float16 and float32 at the same
-    MSL), and its own cast flushes bfloat subnormals; BF16_CAST rounds in
-    integer arithmetic, as the MPP path's float tiles do."""
-    if (
-        isinstance(node.func, ast.Name)
-        and node.func.id == "static_cast"
-        and isinstance(node.args[0], ast.Name)
-        and node.args[0].id == "bfloat"
-    ):
-        return ast.copy_location(
-            ast.Call(
-                func=ast.Name(id=BF16_CAST, ctx=ast.Load()),
-                args=node.args[1:],
-                keywords=[],
-            ),
-            node,
-        )
-    return node
-
-
-class _RoundBf16(ast.NodeTransformer):
-    def visit_Call(self, node: ast.Call) -> ast.AST:
-        self.generic_visit(node)
-        return _round_bf16_cast(node)
-
-
-def round_bf16_casts(stmts: list[ast.stmt]) -> list[ast.stmt]:
-    """``stmts`` with each conversion to bfloat through :data:`BF16_CAST`
-    (:func:`_round_bf16_cast`), as lane copies convert."""
-    return [_RoundBf16().visit(copy.deepcopy(stmt)) for stmt in stmts]
-
-
-def _converted_scalar(node: ast.Call, scalars: frozenset[str]) -> ast.expr | None:
-    """The value ``node`` converts to bfloat when it is one of ``scalars``,
-    as is or through float (``static_cast(bfloat, static_cast(float, s))``,
-    ``bfloat(s)``), otherwise None."""
+def _bf16_conversion(node: ast.Call) -> ast.expr | None:
+    """The value ``node`` converts to bfloat, ``static_cast(bfloat, x)`` (as
+    ``cast_expr`` writes a conversion) or ``bfloat(x)`` (as ``full_expr``
+    writes a fill), otherwise None.  A conversion through float
+    (``static_cast(float, x)``, as ``cast_expr`` writes every one) gives
+    ``x``: :data:`BF16_CAST` takes its argument through float itself, and
+    passes a value that is a bfloat already unchanged."""
     if not isinstance(node.func, ast.Name):
         return None
     if (
@@ -561,6 +529,45 @@ def _converted_scalar(node: ast.Call, scalars: frozenset[str]) -> ast.expr | Non
         and value.args[0].id == "float"
     ):
         value = value.args[1]
+    return value
+
+
+def _round_bf16_cast(node: ast.Call) -> ast.AST:
+    """``node``, or for a conversion to bfloat (:func:`_bf16_conversion`)
+    the same conversion through :data:`BF16_CAST`: Metal miscompiles float
+    -> bfloat conversions that lane copies multiply (exact in float16 and
+    float32 at the same MSL), and its own cast flushes bfloat subnormals;
+    BF16_CAST rounds in integer arithmetic, as the MPP path's float tiles
+    do."""
+    value = _bf16_conversion(node)
+    if value is None:
+        return node
+    return ast.copy_location(
+        ast.Call(
+            func=ast.Name(id=BF16_CAST, ctx=ast.Load()),
+            args=[value],
+            keywords=[],
+        ),
+        node,
+    )
+
+
+class _RoundBf16(ast.NodeTransformer):
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        return _round_bf16_cast(node)
+
+
+def round_bf16_casts(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """``stmts`` with each conversion to bfloat through :data:`BF16_CAST`
+    (:func:`_round_bf16_cast`), as lane copies convert."""
+    return [_RoundBf16().visit(copy.deepcopy(stmt)) for stmt in stmts]
+
+
+def _converted_scalar(node: ast.Call, scalars: frozenset[str]) -> ast.expr | None:
+    """The value ``node`` converts to bfloat (:func:`_bf16_conversion`) when
+    it is one of ``scalars``, otherwise None."""
+    value = _bf16_conversion(node)
     if isinstance(value, ast.Name) and value.id in scalars:
         return value
     return None

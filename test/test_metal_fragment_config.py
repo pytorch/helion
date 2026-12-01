@@ -26,7 +26,9 @@ from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
 from helion._testing.metal_fragment import fp8_rows
 from helion._testing.metal_fragment import fragment_config
+from helion._testing.metal_fragment import gqa_causal
 from helion._testing.metal_fragment import k_from_16
+from helion._testing.metal_fragment import matmul_beside_fill
 from helion._testing.metal_fragment import nvfp4_cpu_args
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import views_epilogue
@@ -587,6 +589,32 @@ class TestFragmentConfig(unittest.TestCase):
                 compiled[str(lowering(config))] += 1
         self.assertEqual(refused, [])
         self.assertTrue(all(compiled.values()), compiled)
+
+    def test_bfloat_conversions(self) -> None:
+        """A kernel with fragment runs converts to bfloat in integer
+        arithmetic (``helion_bf16_cast``), never with Metal's cast, which
+        it compiles as a conversion to half at some configs: attention's P
+        built for its matmul with V, and its bfloat output.  A conversion
+        through float drops that step, so the queries, bfloat already, pass
+        unchanged."""
+        q, k, v = (torch.randn(1, h, 128, 128, dtype=torch.bfloat16) for h in (4, 2, 2))
+        config = fragment_config(
+            [64, 64], loop_orders=[[1, 0]], metal_fragment_hoist=False
+        )
+        msl = render_msl(gqa_causal, (q, k, v), config)
+        self.assertEqual(msl.count("static_cast<bfloat>"), 0)
+        self.assertEqual(msl.count("helion_bf16_cast(static_cast<float>("), 0)
+        self.assertIn("inline bfloat helion_bf16_cast(bfloat v)", msl)
+        self.assertRegex(msl, r"out\[[^\n]*\] = v_\d+;")
+        self.assertRegex(msl, r"auto v_\d+ = helion_bf16_cast\(")
+        # hl.full's conversion, a functional cast, rounds the same way.
+        x = torch.randn(32, 64, dtype=torch.bfloat16)
+        y = torch.randn(64, 32, dtype=torch.bfloat16)
+        msl = render_msl(
+            matmul_beside_fill, (x, y, torch.ones(2)), fragment_config([32, 32, 32])
+        )
+        self.assertNotRegex(msl, r"\bbfloat\(")
+        self.assertRegex(msl, r"auto full_?\d* = helion_bf16_cast\(load_?\d*\);")
 
     def test_whole_k(self) -> None:
         """A matmul over a ':' K is one fragment run from zeroed
