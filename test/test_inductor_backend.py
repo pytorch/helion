@@ -39,6 +39,7 @@ from helion._testing import _has_cute_dsl
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfFbTriton
+from helion._testing import skipIfFn
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
@@ -3678,6 +3679,10 @@ torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
 # (two runs of a script that searches two CuTe kernels: about 160 s alone)
 @pytest.mark.timeout(900)
 @skipIfRefEager("reference mode searches no config")
+# The script compiles for Triton or CuTe and puts its input on a CUDA device,
+# which the torch of the Pallas and Metal jobs does not have.
+@onlyBackends(["triton", "cute"])
+@skipIfFn(lambda: not torch.cuda.is_available(), "the script runs on a CUDA device")
 class TestTunerProcessScript(TestCase):
     """Scripts that compile with backend="helion" in an interpreter of their
     own, whose kernels search in the tuner process (helion.inductor.tuner)."""
