@@ -40,7 +40,15 @@ the chunk's K steps (``k``: a shared-memory sum of the warps' partials at
 the end) or the tile's 16-row atoms (``m``).  The row prologue and the row
 index statements are re-instantiated per row the thread issues or stores,
 so any row index expression (a gather, a modulus) is supported; the K tail
-beyond the last whole chunk is zero-filled by cp.async's ``src-size``.
+beyond the last whole chunk is zero-filled by cp.async's ``src-size``.  A
+row that its load masks off streams row 0 in its place, which the matcher
+requires the row operand to hold: a valid program can mask every row of an
+empty one.  That is all a row needs that fails the mask of its own tile (the
+stores carry it: the row is never stored) or the load's bound on its row
+index (a gathered index outside its table is no valid program: eager
+PyTorch raises, and the row stores what row 0 gives); a row that any other
+mask takes out (an ``extra_mask``) is stored, and takes the value of a row
+of zeros there.
 
 The kernel's dependents (``cute_pdl``) are released after the ring's last
 MMA whatever ``cute_pdl_release`` says (the normalizer pins the key to its
@@ -434,6 +442,14 @@ def _conjuncts(expr: ast.expr | None) -> list[ast.expr]:
     return [expr]
 
 
+def _conjunction(parts: list[ast.expr]) -> ast.expr | None:
+    if not parts:
+        return None
+    if len(parts) == 1:
+        return parts[0]
+    return ast.BoolOp(op=ast.And(), values=parts)
+
+
 def _lane_base_axis(
     value: ast.expr, *, k_var: str, lane_var: str, width: int
 ) -> int | None:
@@ -486,6 +502,77 @@ def _k_bound(conjunct: ast.expr, lane_base: str) -> int | None:
     return None
 
 
+def _is_row_bound(conjunct: ast.expr, row_index: ast.expr, rows: object) -> bool:
+    """``ROW_INDEX < N`` with N the rows of the row operand: the load's own
+    bound on the row index (of a gathered row, say)."""
+    if not (
+        isinstance(conjunct, ast.Compare)
+        and len(conjunct.ops) == 1
+        and isinstance(conjunct.ops[0], ast.Lt)
+        and len(conjunct.comparators) == 1
+    ):
+        return False
+    bound = _int32_const(conjunct.comparators[0])
+    return (
+        bound is not None
+        and isinstance(rows, int)
+        and bound == rows
+        and ast.dump(_strip_int32(conjunct.left)) == ast.dump(row_index)
+    )
+
+
+def _only_reads(stmt: ast.stmt) -> bool:
+    """An assignment of a name whose value computes and reads, no more: its
+    calls are ``cutlass`` and ``operator`` functions (casts, arithmetic)
+    and loads."""
+    if not (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+    ):
+        return False
+    for node in ast.walk(stmt.value):
+        if isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            if not (
+                name.startswith(("cutlass.", "operator."))
+                or name.endswith(".load")
+                or _is_load_call(node)
+            ):
+                return False
+    return True
+
+
+def _effects_under(stmts: list[ast.stmt], conjunct: str) -> tuple[bool, bool]:
+    """``(every effect sits under a test of conjunct, a test of it exists)``
+    for ``stmts``: an effect is a store, an atomic, any call the pass does
+    not know to only read, and a test of ``conjunct`` (an ``ast.dump``) is
+    an ``if`` without ``else`` whose condition holds it."""
+    found = False
+    for stmt in stmts:
+        if isinstance(stmt, ast.If):
+            if not stmt.orelse and conjunct in {
+                ast.dump(part) for part in _conjuncts(stmt.test)
+            }:
+                found = True
+                continue
+            for branch in (stmt.body, stmt.orelse):
+                covered, inner = _effects_under(branch, conjunct)
+                if not covered:
+                    return False, False
+                found = found or inner
+        elif not _only_reads(stmt):
+            return False, False
+    return True, found
+
+
+def _guards_every_effect(stmts: list[ast.stmt], conjunct: str) -> bool:
+    """Whether the effects of ``stmts`` all sit under an ``if`` that tests
+    ``conjunct``: nothing then observes a row that fails it.  Statements
+    without such an ``if`` do not say that (the row's value flows on)."""
+    return all(_effects_under(stmts, conjunct))
+
+
 @dataclasses.dataclass
 class _Match:
     row_loop: ast.For
@@ -497,6 +584,9 @@ class _Match:
     row_index_slice: list[ast.stmt]
     row_index: ast.expr
     row_predicate: ast.expr | None
+    # The conjuncts of ``row_predicate`` that a valid program can fail for a
+    # row it stores: such a row is stored as a row of zeros.
+    row_mask: ast.expr | None
     w_name: str
     w_row_dim: int
     w_k_dim: int
@@ -533,6 +623,7 @@ def _match_row_loop(
     k_block_var: str | None,
     tensors: dict[str, torch.Tensor],
     aligned: set[str],
+    nonempty: set[str],
     thread_axis: int,
 ) -> _Match | None:
     if not (_is_lane_loop(stmt) and isinstance(stmt, ast.For)):
@@ -751,7 +842,10 @@ def _match_row_loop(
     # The K bounds masks: every K-dependent conjunct of the row packet and
     # every conjunct of the vector packet must be ``LANE_BASE < K_stop``,
     # the K loop's own extent, which the ring's zero-filled tail reproduces;
-    # an operand without a mask must hold the whole K range.
+    # an operand without a mask must hold the whole K range.  So must a row
+    # operand whose rows a predicate can take out, with or without a K mask:
+    # the ring streams the K range of row 0 in the place of such a row, and
+    # a valid program can mask every row of a table narrower than that.
     row_predicate_parts: list[ast.expr] = []
     k_bounds: dict[str, list[int]] = {"row": [], "vector": []}
     for part in _conjuncts(row_packet.predicate):
@@ -771,20 +865,29 @@ def _match_row_loop(
         ("row", w_fake, w_k_term[1]),
         ("vector", x_fake, x_k_dim),
     ):
-        if k_bounds[role]:
-            if any(bound != k_loop.stop for bound in k_bounds[role]):
-                return _no(f"the {role} packet's K bound is not the K loop's extent")
-        else:
+        if any(bound != k_loop.stop for bound in k_bounds[role]):
+            return _no(f"the {role} packet's K bound is not the K loop's extent")
+        if not k_bounds[role] or (role == "row" and row_predicate_parts):
             size = fake.size(dim)
             if not isinstance(size, int) or size < k_loop.stop:
-                return _no(f"the unmasked {role} operand does not hold the K range")
-    row_predicate: ast.expr | None = None
-    if row_predicate_parts:
-        row_predicate = (
-            row_predicate_parts[0]
-            if len(row_predicate_parts) == 1
-            else ast.BoolOp(op=ast.And(), values=row_predicate_parts)
-        )
+                return _no(f"the {role} operand does not hold the K range")
+    row_predicate = _conjunction(row_predicate_parts)
+    # A row that fails its predicate streams row 0 in its place.  Two kinds
+    # of conjunct need no more than that: one that every store carries (the
+    # row tile's own mask: the row is never stored), and the load's bound on
+    # the row index, which only an index outside the operand fails (not a
+    # valid program: eager PyTorch raises).  A row that fails any other (an
+    # ``extra_mask``) is stored, as a row of zeros.
+    row_mask = _conjunction(
+        [
+            part
+            for part in row_predicate_parts
+            if not (
+                _is_row_bound(part, w_row_term[0], w_fake.size(w_row_term[1]))
+                or _guards_every_effect(post, ast.dump(part))
+            )
+        ]
+    )
     seeds = _reads(w_row_term[0])
     if row_predicate is not None:
         seeds |= _reads(row_predicate)
@@ -792,6 +895,30 @@ def _match_row_loop(
     if needed & k_dependent:
         return _no("the row index depends on K")
     row_index_slice = [s for s in lane_stmts if assigned_name(s) in needed]
+    # A masked load reads without its branch: a row that fails its predicate
+    # streams row 0 of the row operand, and a masked gather of the row's
+    # statements reads its tensor's first element (``_AddressSelect``).  A
+    # valid program can mask every element of an empty tensor, so each of
+    # these tensors must hold one: by its static extents, and in every call
+    # that the code serves (``nonempty``: code that runs without the
+    # binding's dispatch guards can meet a static extent that came from a
+    # size only the binding fixes).
+    unmasked = {w_address.tensor} if row_predicate is not None else set()
+    for row_stmt in (*pre, *row_index_slice, *post):
+        for node in ast.walk(row_stmt):
+            gather = _masked_gather(node)
+            if gather is not None:
+                unmasked.add(gather[2].tensor)
+    for name in sorted(unmasked):
+        fake = tensors.get(name)
+        if (
+            fake is None
+            or name not in nonempty
+            or not all(isinstance(size, int) and size >= 1 for size in fake.size())
+        ):
+            return _no(
+                f"a masked load reads the first element of {name}, which may be empty"
+            )
     # ---- the reduce of the fold and ``ACC = ACC + DOT``: the statements
     # after the element loop (in the lane body and after the lane loop).
     tail = [*lane_tail, *trailing]
@@ -869,6 +996,7 @@ def _match_row_loop(
         row_index_slice=row_index_slice,
         row_index=w_row_term[0],
         row_predicate=row_predicate,
+        row_mask=row_mask,
         w_name=w_address.tensor,
         w_row_dim=w_row_term[1],
         w_k_dim=w_k_term[1],
@@ -939,38 +1067,53 @@ def _without_entry_release(body: list[ast.stmt]) -> list[ast.stmt]:
     return result
 
 
+def _masked_gather(stmt: ast.AST) -> tuple[ast.IfExp, ast.expr, _Address] | None:
+    """``(value, ADDR, the parsed address)`` of
+    ``X = (ADDR).load() if COND else ZERO`` with an indexed address (None:
+    another statement)."""
+    if not isinstance(stmt, ast.Assign):
+        return None
+    value = stmt.value
+    if not (
+        isinstance(value, ast.IfExp)
+        and isinstance(value.body, ast.Call)
+        and isinstance(value.body.func, ast.Attribute)
+        and value.body.func.attr == "load"
+        and not value.body.args
+        and not value.body.keywords
+        and isinstance(value.orelse, ast.Call)
+        and len(value.orelse.args) == 1
+        and isinstance(value.orelse.args[0], ast.Constant)
+        and value.orelse.args[0].value == 0
+    ):
+        return None
+    pointer = value.body.func.value
+    address = _parse_address(pointer)
+    if address is None or not address.terms:
+        return None
+    return value, pointer, address
+
+
 class _AddressSelect(ast.NodeTransformer):
     """``X = (ADDR).load() if COND else ZERO`` ->
     ``T = (ADDR if COND else BASE).load(); X = T if COND else ZERO``.
 
     The row prologue's gathers are masked on the value, which the DSL lowers
     to a branch around the load; the rewrite loads unconditionally from the
-    masked address (the tensor's own base with zero offsets, in bounds for
-    any tensor) and keeps the value select, so every mask -- the bounds mask
-    and an ``extra_mask`` alike -- yields exactly what the lowering yielded,
-    and the prologue is straight-line."""
+    masked address (the tensor's own base with zero offsets, in bounds for a
+    tensor that holds an element, which the matcher requires of these:
+    ``_match_row_loop``) and keeps the value select, so every mask -- the
+    bounds mask and an ``extra_mask`` alike -- yields exactly what the
+    lowering yielded, and the prologue is straight-line."""
 
     def __init__(self, new_var: Callable[[str], str]) -> None:
         self.new_var = new_var
 
     def visit_Assign(self, node: ast.Assign) -> ast.AST | list[ast.AST]:
-        value = node.value
-        if not (
-            isinstance(value, ast.IfExp)
-            and isinstance(value.body, ast.Call)
-            and isinstance(value.body.func, ast.Attribute)
-            and value.body.func.attr == "load"
-            and not value.body.args
-            and not value.body.keywords
-            and isinstance(value.orelse, ast.Call)
-            and len(value.orelse.args) == 1
-            and isinstance(value.orelse.args[0], ast.Constant)
-            and value.orelse.args[0].value == 0
-        ):
+        gather = _masked_gather(node)
+        if gather is None:
             return node
-        address = _parse_address(value.body.func.value)
-        if address is None or not address.terms:
-            return node
+        value, pointer, address = gather
         base = f"{address.tensor}.iterator" + "".join(
             f" + cutlass.Int32(0) * cutlass.Int32({address.tensor}.layout.stride[{dim}])"
             for _, dim in address.terms
@@ -981,9 +1124,7 @@ class _AddressSelect(ast.NodeTransformer):
             targets=[ast.Name(id=loaded, ctx=ast.Store())],
             value=ast.Call(
                 func=ast.Attribute(
-                    value=ast.IfExp(
-                        test=value.test, body=value.body.func.value, orelse=safe
-                    ),
+                    value=ast.IfExp(test=value.test, body=pointer, orelse=safe),
                     attr="load",
                     ctx=ast.Load(),
                 ),
@@ -1133,8 +1274,10 @@ def _emit_ring(
             f"({tidx} + {(j % q) * threads})" if j % q else tidx for j in range(pt)
         ]
     # ---- the row pointers: the row prologue and the row index statements
-    # instantiated once per distinct packet row of the thread (a row past the
-    # tile reads row 0; it is never stored).
+    # instantiated once per distinct packet row of the thread.  A row that
+    # its load masks off streams row 0's bytes, which the matcher saw the
+    # operand holds; where such a row is stored, the epilogue gives it the
+    # value of the zeros the load reads (``row_mask``).
     slice_names = _assigned_names([*match.pre, *match.row_index_slice])
     rowptr_of: dict[str, str] = {}
     for jr, row in enumerate(dict.fromkeys(row_exprs)):
@@ -1307,17 +1450,58 @@ def _emit_ring(
     # the accumulator's start) and the stores.
     # The stores need the accumulator's start and whatever row prologue
     # values they read (the row index, a bias): that backward slice of the
-    # prologue, not the row gather the packets needed.
-    pre_defs = {
-        name: stmt for stmt in match.pre if (name := assigned_name(stmt)) is not None
+    # prologue, not the row gather the packets needed.  A row with a mask
+    # needs the mask as well, through the row index statements it reads: the
+    # row is decided here, where it is stored, so that the ring carries no
+    # per-row state.
+    epilogue_stmts = list(match.pre)
+    epilogue_seeds = {match.acc} | {
+        name for stmt in match.post for name in _reads(stmt)
     }
+    if match.row_mask is not None:
+        epilogue_stmts += match.row_index_slice
+        epilogue_seeds |= _reads(match.row_mask)
     needed_by_post = _closure(
-        {match.acc} | {name for stmt in match.post for name in _reads(stmt)},
-        {name: stmt.value for name, stmt in pre_defs.items()},  # type: ignore[attr-defined]
+        epilogue_seeds,
+        {
+            name: stmt.value  # type: ignore[attr-defined]
+            for stmt in epilogue_stmts
+            if (name := assigned_name(stmt)) is not None
+        },
         set(),
     )
-    epilogue_pre = [stmt for stmt in match.pre if assigned_name(stmt) in needed_by_post]
+    epilogue_pre = [
+        stmt for stmt in epilogue_stmts if assigned_name(stmt) in needed_by_post
+    ]
     post_names = _assigned_names([*epilogue_pre, *match.post])
+
+    def zero_row_dot(value: str, mask: str, tag: str, indent: str) -> None:
+        # ``value`` holds the dot of row 0, which the row streamed.  A row
+        # that fails ``mask`` reads as zeros, whose dot with the vector
+        # is +0.0, or NaN where the vector holds an infinity or a NaN (zero
+        # times it).  ``value - value`` is that wherever the dot of row 0 is
+        # finite, since the vector then is.  A dot that is not finite says
+        # nothing about the vector (row 0 can hold an infinity or a NaN, and
+        # finite bf16 operands can overflow fp32): it is settled by the
+        # products of zero with the vector's elements, up to the first that
+        # is not finite.
+        kz = v(f"_ring_kz_{tag}")
+        emit(f"{indent}if not ({mask}):")
+        emit(f"{indent}    {value} = {value} - {value}")
+        emit(f"{indent}    if {value} != {value}:")
+        emit(f"{indent}        {value} = cutlass.Float32(0.0)")
+        emit(f"{indent}        {kz} = cutlass.Int32({k0})")
+        emit(f"{indent}        while {kz} < {k1}:")
+        element = (
+            f"({match.x_name}.iterator + cutlass.Int32({kz}) "
+            f"* cutlass.Int32({match.x_name}.layout.stride[{match.x_k_dim}])).load()"
+        )
+        emit(
+            f"{indent}            {value} = {value} + cutlass.Float32(0.0) * cutlass.Float32({element})"
+        )
+        emit(
+            f"{indent}            {kz} = {kz} + 1 if {value} == {value} else cutlass.Int32({k1})"
+        )
 
     def epilogue(row_text: str, acc_text: str, tag: str, indent: str) -> None:
         mapping = {name: v(f"{name}_{tag}") for name in post_names}
@@ -1325,6 +1509,13 @@ def _emit_ring(
         emit(f"{indent}{mapping[match.row_var]} = {row_text}")
         L.extend(_instantiate(epilogue_pre, mapping, indent, v))
         acc_name = mapping[match.acc]
+        if match.row_mask is not None:
+            # A row that its load masks off by an ``extra_mask`` is stored
+            # all the same.
+            value = v(f"_ring_val_{tag}")
+            emit(f"{indent}{value} = {acc_text}")
+            zero_row_dot(value, _rename_expr(match.row_mask, mapping), tag, indent)
+            acc_text = value
         emit(f"{indent}{acc_name} = {acc_name} + {acc_text}")
         L.extend(_instantiate(match.post, mapping, indent, v))
 
@@ -1423,6 +1614,7 @@ def ring_mma_dot(
     k_block_var: str | None,
     tensors: dict[str, torch.Tensor],
     aligned: set[str],
+    nonempty: set[str],
     new_var: Callable[[str], str],
     rename_groups: dict[str, str] | None = None,
     smem_budget: int = RING_SMEM_BUDGET,
@@ -1433,7 +1625,8 @@ def ring_mma_dot(
     ring, when the body does not hold exactly one candidate row loop or when
     that loop does not match.  ``tensors`` maps the kernel's tensor argument
     names to their fake tensors, ``aligned`` names those whose base is
-    provably 16-byte aligned, ``rename_groups`` maps variable names to the
+    provably 16-byte aligned, ``nonempty`` those that hold an element in
+    every call the code serves, ``rename_groups`` maps variable names to the
     canonical names the final print gives them, and ``smem_budget`` is the
     device's per-CTA shared memory."""
     if thread_block_dims is None or rows is None or chunk is None:
@@ -1481,6 +1674,7 @@ def ring_mma_dot(
         k_block_var=k_block_var,
         tensors=tensors,
         aligned=aligned,
+        nonempty=nonempty,
         thread_axis=thread_axis,
     )
     if match is None:
