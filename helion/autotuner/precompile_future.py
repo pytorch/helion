@@ -25,6 +25,9 @@ from typing import NoReturn
 from typing import cast
 import uuid
 
+import torch
+from torch.utils._pytree import tree_flatten
+
 from .. import exc
 from .._compiler.zero_fill_kernels import zero_fill_kernel_names
 from ..runtime.precompile_shim import already_compiled
@@ -507,11 +510,29 @@ def _run_kernel_in_subprocess_spawn(
         fn = _load_compiled_fn(fn_spec)
         args = load_trusted_kernel_args(args_path)
         assert isinstance(args, (tuple, list))
-        synchronize_device()
-        with capture_output() as _cap:
-            # Keep asynchronous device buffers alive until execution completes.
-            _output = fn(*args)
-        synchronize_device()
+        # On the arguments' device: this process's current device is cuda:0,
+        # where a Triton candidate whose arguments are on cuda:1 fails to
+        # launch ("Pointer argument cannot be accessed from Triton"), which
+        # fails the search. A forked child keeps its parent's current device.
+        device = next(
+            (
+                leaf.device
+                for leaf in tree_flatten(list(args))[0]
+                if isinstance(leaf, torch.Tensor) and leaf.device.type == "cuda"
+            ),
+            None,
+        )
+        with (
+            torch.cuda.device(device)
+            if device is not None
+            else contextlib.nullcontext()
+        ):
+            synchronize_device()
+            with capture_output() as _cap:
+                # Keep asynchronous device buffers alive until execution
+                # completes.
+                _output = fn(*args)
+            synchronize_device()
         _write_result_file(result_path, {"status": "ok"})
         status = 0
     except Exception as exc:
