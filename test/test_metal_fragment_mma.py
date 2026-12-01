@@ -1332,6 +1332,41 @@ class TestFragmentNax(unittest.TestCase):
                 self._close(cast("torch.Tensor", lse), ref_lse, tol=2e-2)
                 self._assert_nax(msl)
 
+    def test_head_dim_256(self) -> None:
+        """Attention at head_dim 256 (Gemma 2's and 3's), a ':' K the 16x16
+        atom takes in 8 steps: the example's over two SIMD groups of 16
+        rows, and causal GQA with Gemma 2's softcap of 50 (``gqa_causal``)
+        in 32x32 tiles over two SIMD groups, the row tiles the grid's fast
+        axis, whose bfloat conversions Metal compiles as conversions to
+        half unless they round in integer arithmetic."""
+        ex = import_example("attention")
+        kernel = helion.kernel(
+            ex.attention.fn, backend="metal", static_shapes=True, fast_math=True
+        )
+        q, k, v = (
+            torch.randn(1, 2, 64, 256, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(3)
+        )
+        ref, ref_lse = ex._attention_reference(
+            q.cpu().float(), k.cpu().float(), v.cpu().float()
+        )
+        config = fragment_config([1, 32, 32], metal_fragment_row_split=2)
+        (out, lse), _, msl = run_with_msl(kernel, (q, k, v), config)
+        self._close(cast("torch.Tensor", out), ref, tol=2e-2)
+        self._close(cast("torch.Tensor", lse), ref_lse, tol=2e-2)
+        self._assert_nax(msl)
+        q = torch.randn(1, 4, 64, 256, device=DEVICE).mul(4).to(torch.bfloat16)
+        k, v = (
+            torch.randn(1, 2, 64, 256, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        config = fragment_config(
+            [32, 32], metal_fragment_row_split=2, loop_orders=[[1, 0]]
+        )
+        out, msl = _run(gqa_causal, (q, k, v, 50.0), config)
+        self._close(out, gqa_causal_reference(q, k, v, softcap=50.0), tol=2e-2)
+        self._assert_nax(msl)
+
     def test_causal_attention(self) -> None:
         """``examples/attention.py``'s causal_attention (bfloat), whose mask
         loads ``tile.index`` with new axes, over 1 and 2 SIMD groups of 16

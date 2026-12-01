@@ -16,7 +16,9 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.metal.search_surface import MetalSearchSurface
+from helion._compiler.metal.search_surface import matmul_choices
 from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -26,6 +28,7 @@ from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import views_epilogue
+import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
@@ -38,6 +41,24 @@ attention = helion.kernel(
     static_shapes=True,
     fast_math=True,
 )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def addmm_beside_dot(
+    x: torch.Tensor, y: torch.Tensor, a: torch.Tensor, b: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """x @ y over a K loop beside an ``hl.dot`` over a ':' K, a @ b."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    dotted = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        dotted[tile_m, tile_n] = hl.dot(a[tile_m, :], b[:, tile_n], out_dtype=F32)
+    return out, dotted
 
 
 def _render(
@@ -131,6 +152,56 @@ class TestFragmentNax(TestCase):
         # The hoisted q's 16 elements of each of its two steps, kept as
         # bfloat bits (test_element_storage).
         self.assertIn("ushort _frag_h0_0[32];", msl)
+
+    def test_head_dim_256(self) -> None:
+        """A ':' K of 256 (attention's head_dim 256, Gemma 2's and 3's) is
+        32 of the 8x8 atom's steps, past their unrolled bound, but 8 of the
+        16x16 atom's: the search offers fragments where a plan may take
+        that atom, and a run over two SIMD groups of 16 rows takes it; a
+        plan that keeps the 8x8 atom (8 rows a SIMD group) is refused when
+        its run is built, as is every fragment config without the 16x16
+        atom."""
+        args = tuple(torch.randn(1, 2, 128, 256, dtype=BF16) for _ in range(3))
+        for nax in (True, False):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                # A bound kernel keeps the config spec of its first bind.
+                attention.reset()
+                choices = matmul_choices(attention.bind(args).config_spec)
+                self.assertEqual("fragment" in choices, nax, choices)
+        msl = _render(
+            attention, args, fragment_config([1, 32, 32], metal_fragment_row_split=2)
+        )
+        # QK^T: two blocks of scores over eight steps; PV: sixteen blocks.
+        self.assertEqual(msl.count("_nax_op.run("), 32)
+        for nax, split, message in (
+            (True, 4, r"\(max 16\); the 16x16 atom takes this ':' K in 32-deep"),
+            (False, 2, r"a matmul over a ':' K: .* 32 MMA steps are unrolled"),
+        ):
+            with self.subTest(nax=nax, row_split=split), fragment_atom(nax):
+                config = fragment_config([1, 32, 32], metal_fragment_row_split=split)
+                with self.assertRaisesRegex(exc.BackendUnsupported, message):
+                    render_msl(attention, args, config)
+
+    def test_dot_over_whole_k(self) -> None:
+        """An ``hl.dot`` over a ':' K of 256 keeps the 8x8 atom's bound, so
+        it stays on the scalar contraction whichever atom the kernel's aten
+        matmul takes: the 8x8 one at a 16-deep K block (two steps of each
+        of 16 blocks), the 16x16 one at a 32-deep block (one step of each
+        of 4)."""
+        args = (
+            torch.randn(32, 64, dtype=BF16),
+            torch.randn(64, 32, dtype=BF16),
+            torch.randn(32, 256, dtype=BF16),
+            torch.randn(256, 32, dtype=BF16),
+        )
+        for k_block, mma, count in (
+            (16, "simdgroup_multiply_accumulate(", 32),
+            (32, "_nax_op.run(", 4),
+        ):
+            with self.subTest(k_block=k_block):
+                config = fragment_config([32, 32, k_block])
+                msl = _render(addmm_beside_dot, args, config)
+                self.assertEqual(msl.count(mma), count)
 
     def test_element_storage(self) -> None:
         """A lane keeps bfloat fragment elements as their bits, which the
