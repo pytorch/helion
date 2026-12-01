@@ -65,6 +65,18 @@ def _bound_names(statement: ast.stmt) -> set[str]:
             for node in ast.walk(target)
             if isinstance(node, ast.Name)
         }
+    if isinstance(statement, ast.Try):
+        # ``try: from ... import name`` / ``except ImportError: name = None``:
+        # whichever branch runs binds the names, so the statement is theirs.
+        blocks = (
+            statement.body,
+            *(handler.body for handler in statement.handlers),
+            statement.orelse,
+            statement.finalbody,
+        )
+        return {
+            name for block in blocks for inner in block for name in _bound_names(inner)
+        }
     return set()
 
 
@@ -187,7 +199,10 @@ class _Helpers:
     def __init__(self) -> None:
         self.needed: dict[str, set[str]] = {}
         self.packages: dict[str, str | None] = {}
-        self.bindings: dict[str, dict[str, ast.stmt]] = {}
+        # The statements that bind a name of a helper module, in order: the
+        # last one that binds it whatever happens, and the ``try`` statements
+        # behind it, which may leave the name as it was.
+        self.bindings: dict[str, dict[str, list[ast.stmt]]] = {}
 
     def require(self, module_name: str, names: set[str]) -> str:
         if module_name in (
@@ -205,11 +220,14 @@ class _Helpers:
             self.packages[module_name] = module.__package__
             source = inspect.getsource(module)
             statements = ast.parse(source).body
-            self.bindings[module_name] = {
-                name: statement
-                for statement in statements
-                for name in _bound_names(statement)
-            }
+            bound: dict[str, list[ast.stmt]] = {}
+            for statement in statements:
+                for name in _bound_names(statement):
+                    if isinstance(statement, ast.Try):
+                        bound.setdefault(name, []).append(statement)
+                    else:
+                        bound[name] = [statement]
+            self.bindings[module_name] = bound
             self.needed[module_name] = set()
         bindings = self.bindings[module_name]
         pending = list(names)
@@ -222,9 +240,9 @@ class _Helpers:
                     f"Cannot export CuTe helper {module_name}.{name}"
                 )
             self.needed[module_name].add(name)
-            statement = bindings[name]
             pending.extend(
                 node.id
+                for statement in bindings[name]
                 for node in ast.walk(statement)
                 if isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
@@ -311,7 +329,11 @@ class _Helpers:
                 symbols = frozenset(self.needed[name])
                 if resolved.get(name) == symbols:
                     continue
-                selected = {self.bindings[name][symbol] for symbol in self.needed[name]}
+                selected = {
+                    statement
+                    for symbol in self.needed[name]
+                    for statement in self.bindings[name][symbol]
+                }
                 whole = ast.Module(
                     body=copy.deepcopy(
                         sorted(

@@ -363,6 +363,34 @@ def test_sass_checked_kernels_are_not_exported() -> None:
     assert "_helion_cute_sass_checks" not in bound.to_code(plain, options=options)
 
 
+def test_reduction_helpers_bring_their_optional_import(tmp_path: Path) -> None:
+    """The helper that reduces within a warp reads a flag of its module,
+    which a ``try`` statement around an optional import of the CuTe DSL
+    decides: the export copies that statement with the names it binds."""
+
+    @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+    def _row_max(x: torch.Tensor) -> torch.Tensor:
+        m, n = x.size()
+        out = torch.empty([m], dtype=x.dtype, device=x.device)
+        for tile_m in hl.tile(m):
+            acc = hl.full([tile_m], -math.inf, dtype=x.dtype)
+            for tile_n in hl.tile(n):
+                acc = torch.maximum(acc, x[tile_m, tile_n].amax(-1))
+            out[tile_m] = acc
+        return out
+
+    x = torch.randn(64, 256, device=DEVICE)
+    bound = _row_max.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    assert "_REDUX_SYNC_AVAILABLE = prims is not None" in code
+    path = tmp_path / "native_row_max.py"
+    path.write_text(code)
+    torch.testing.assert_close(_load(path)._row_max(x), x.amax(-1))
+
+
 def test_dynamic_shapes_rejected() -> None:
     kernel = helion.kernel(
         _pointwise.fn, backend="cute", autotune_effort="none", static_shapes=False
