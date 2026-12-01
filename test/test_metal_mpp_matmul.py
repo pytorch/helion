@@ -10865,10 +10865,10 @@ class TestMppInt8(_MppCase):
 
     def test_group_products(self) -> None:
         """Each group's product scaled into a float carry, also with M's
-        rows on lanes.  The int32 product is read through its
-        materialization: an op's destinations of two dtypes may lay out
-        differently, so the fold holds only a carry of the product's dtype
-        (``mpp_matmul._plan_fold``; TestMppFold.test_int_carry)."""
+        rows on lanes.  The carry is a fold held as its bits in an int32
+        tensor of the product's op, which has no float destination
+        (``mpp_matmul._plan_fold``; TestMppFold.test_float_carry_of_int8_products),
+        so the product needs no materialization."""
         x, y = self.x, self.y
         s = torch.rand(3, 48, device=DEVICE)
         groups = torch.einsum(
@@ -10881,8 +10881,8 @@ class TestMppInt8(_MppCase):
             with self.subTest(config=config):
                 out, code, msl = _run(i8_group_products, (x, y, s), config)
                 self.assertEqual(code.count("_helion_mpp_run("), 1)
-                self.assertNotIn("fold=True", code)
-                self.assertIn("_mpp_mat", msl)
+                self.assertIn("fold=True, bits='float'", code)
+                self.assertNotIn("_mpp_mat", msl)
                 torch.testing.assert_close(
                     out.cpu().double(), ref, rtol=1e-6, atol=1e-2
                 )
@@ -10998,13 +10998,80 @@ def fold_reads_its_seed(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(**S)
+def fold_grouped_int8(
+    xq: torch.Tensor,
+    q: torch.Tensor,
+    sx: torch.Tensor,
+    xs: torch.Tensor,
+    sw: torch.Tensor,
+    bw: torch.Tensor,
+) -> torch.Tensor:
+    """Grouped int8 quantization, as a W4A8 matmul computes it: each 32-deep
+    K tile's int32 product of int8 activations and 4-bit codes shifted to
+    int8 (a computed operand, so staged), scaled by its row's and column's
+    group scales, plus the zero-point term, into a float carry."""
+    m, k = xq.size()
+    _, n = q.size()
+    out = torch.empty([m, n], dtype=torch.float16, device=xq.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            g = tk.begin // 32
+            w = (q[tk, tn].to(torch.int32) - 8).to(torch.int8)
+            d = hl.dot(xq[tm, tk], w, out_dtype=torch.int32)
+            acc = (
+                acc
+                + d.to(torch.float32) * sx[tm, g][:, None] * sw[g, tn][None, :]
+                + xs[tm, g][:, None] * bw[g, tn][None, :]
+            )
+        out[tm, tn] = acc.to(torch.float16)
+    return out
+
+
+@helion.kernel(**S)
+def fold_int8_seeded(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """A float carry of int8 products seeded at 0.5, stored as ``out``'s
+    dtype."""
+    m, k = x.size()
+    _, n = y.size()
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.full([tm, tn], 0.5, dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            d = hl.dot(x[tm, tk], y[tk, tn], out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * s[tk.begin // 32, tn][None, :]
+        out[tm, tn] = acc.to(out.dtype)
+    return out
+
+
+@helion.kernel(**S)
+def fold_int8_row_sums(
+    x: torch.Tensor, y: torch.Tensor, s: torch.Tensor
+) -> torch.Tensor:
+    """A float carry of int8 products read in the Scalar layout after its
+    loop: a row sum."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k, block_size=32):
+            d = hl.dot(x[tm, tk], y[tk, :], out_dtype=torch.int32)
+            acc = acc + d.to(torch.float32) * s[tk.begin // 32, :][None, :]
+        out[tm] = acc.sum(1)
+    return out
+
+
 @_requires_mps
 class TestMppFold(_MppCase):
     """A K loop carry that each K tile's product updates element-wise is
     held as a second cooperative tensor of the product's op, of the carry's
-    dtype; an element loop updates it after each op, reading the product at
-    the same index, so the product needs no materialization.  A carry the
-    planner can't hold so keeps the product's materialization."""
+    dtype (a float32 carry of int8 products as its bits in an int32 one); an
+    element loop updates it after each op, reading the product at the same
+    index, so the product needs no materialization.  A carry the planner
+    can't hold so keeps the product's materialization."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -11080,6 +11147,98 @@ class TestMppFold(_MppCase):
                 descriptors = re.findall(r"matmul2d_descriptor\(\d+, \d+", msl)
                 self.assertEqual(len(set(descriptors)), 1, descriptors)
                 _close(out, _mm(x, y).sum(1))
+
+    def test_float_carry_of_int8_products(self) -> None:
+        """A float carry of int8 per-tile products is a fold too, held as its
+        bits in an int32 tensor of the product's op: MPP has no float
+        destination for int8 operands.  Without the product's
+        materialization, a 128-row tile fits in threadgroup memory."""
+        torch.manual_seed(0)
+
+        def inputs(m: int, n: int, k: int = 96) -> tuple[torch.Tensor, ...]:
+            g = k // 32
+            return (
+                torch.randint(-127, 128, (m, k), dtype=torch.int8, device=DEVICE),
+                torch.randint(0, 16, (k, n), dtype=torch.uint8, device=DEVICE),
+                torch.rand(m, g, device=DEVICE) * 0.01 + 1e-3,
+                torch.randn(m, g, device=DEVICE),
+                torch.rand(g, n, device=DEVICE) * 0.02,
+                torch.randn(g, n, device=DEVICE) * 0.01,
+            )
+
+        def ref(xq, q, sx, xs, sw, bw):
+            m, k = xq.shape
+            g = k // 32
+            tiles = torch.einsum(
+                "mgk,gkn->gmn",
+                _d(xq).view(m, g, 32),
+                (_d(q) - 8).view(g, 32, q.shape[1]),
+            )
+            scale = _d(sx).T[:, :, None] * _d(sw)[:, None, :]
+            return (tiles * scale).sum(0) + _d(xs) @ _d(bw)
+
+        for (m, n), config in (
+            ((48, 40), helion.Config(block_sizes=[16, 16])),
+            ((48, 40), helion.Config(block_sizes=[32, 32], num_warps=4)),
+            ((160, 136), helion.Config(block_sizes=[64, 64], num_warps=4)),
+            ((160, 136), helion.Config(block_sizes=[128, 64], num_warps=4)),
+            ((4, 40), helion.Config(block_sizes=[16, 16])),
+        ):
+            with self.subTest(m=m, n=n, config=config):
+                args = inputs(m, n)
+                out, code, msl = _run(fold_grouped_int8, args, config)
+                self._folded(code, msl)
+                self.assertIn("bits='float'", code)
+                self.assertIn("as_type<float>(*_it)", msl)
+                want = ref(*args)
+                err = (out.cpu().double() - want).abs().max() / want.abs().max()
+                self.assertLess(err.item(), 1e-3)
+
+    def test_float_carry_of_int8_products_seeded_and_stored(self) -> None:
+        """The fold's fill is the seed's bits, and its stores read the carry
+        as float32: element-wise for a float32 output (the op has no float
+        destination), through a tile of the op's own int32 destination for
+        an int32 one."""
+        torch.manual_seed(0)
+        x = torch.randint(-127, 128, (48, 96), dtype=torch.int8, device=DEVICE)
+        y = torch.randint(-127, 128, (96, 40), dtype=torch.int8, device=DEVICE)
+        # Powers of two: every partial sum is exact in float32.
+        s = 2.0 ** torch.randint(-2, 2, (3, 40), device=DEVICE).float()
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(x).view(48, 3, 32), _d(y).view(3, 32, 40)
+        )
+        want = 0.5 + (tiles * _d(s)[:, None, :]).sum(0)
+        config = helion.Config(block_sizes=[16, 16])
+        for dtype, expect in ((torch.float32, want), (torch.int32, want.trunc())):
+            with self.subTest(dtype=dtype):
+                out = torch.empty(48, 40, dtype=dtype, device=DEVICE)
+                out, code, msl = _run(fold_int8_seeded, (x, y, s, out), config)
+                self._folded(code, msl)
+                self.assertIn("as_type<int>(0.5f)", msl)
+                if dtype == torch.int32:
+                    self.assertIn("_mpp_store0.store(", msl)
+                else:
+                    self.assertNotIn("_mpp_store", msl)
+                torch.testing.assert_close(out.cpu().double(), expect, rtol=0, atol=0)
+
+    def test_float_carry_of_int8_products_read_after_the_loop(self) -> None:
+        """A row sum after the loop reads the fold's materialization, a float
+        tile of the bits' values."""
+        torch.manual_seed(0)
+        x = torch.randint(-127, 128, (48, 96), dtype=torch.int8, device=DEVICE)
+        y = torch.randint(-127, 128, (96, 32), dtype=torch.int8, device=DEVICE)
+        s = torch.rand(3, 32, device=DEVICE)
+        tiles = torch.einsum(
+            "mgk,gkn->gmn", _d(x).view(48, 3, 32), _d(y).view(3, 32, 32)
+        )
+        want = (tiles * _d(s)[:, None, :]).sum(0).sum(1)
+        out, code, msl = _run(
+            fold_int8_row_sums, (x, y, s), helion.Config(block_sizes=[16])
+        )
+        self.assertEqual(code.count("fold=True"), 1)
+        self.assertIn("as_type<float>(*_it)", msl)
+        self.assertRegex(msl, r"threadgroup float _mpp_mat\w*\[")
+        torch.testing.assert_close(out.cpu().double(), want, rtol=1e-6, atol=1e-2)
 
     def test_kept_in_the_scalar_layout(self) -> None:
         """A carry seeded from a load, one product that updates two carries,
