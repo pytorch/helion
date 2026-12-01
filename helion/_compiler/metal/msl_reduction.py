@@ -7,7 +7,9 @@ kernel that takes the headers.  They provide:
 
 - ``c10::metal::simd_{sum,prod,max,min}`` -- 32-lane SIMD-group reductions with
   bfloat upcasting, a ``long`` fallback in the headers (Metal has no 64-bit
-  SIMD reduction), and NaN propagation for floating-point min/max.
+  SIMD reduction), and NaN propagation for floating-point min/max (but in
+  a ``fast_math`` kernel that carries the copies, ``c10_helpers``'
+  ``FAST_HELPERS``, which ignore a NaN).
 - ``c10::metal::simd_arg{min,max}(value, index)`` (the headers) --
   ``simd_ballot``-based index selection returning a ``pair``.
 

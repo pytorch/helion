@@ -16,8 +16,9 @@ of a row through a small threadgroup exchange; an element loop reads a line
 at its element's row slot.
 
 Under the kernel's ``fast_math``, which may change NaN behavior, a max or a
-min line folds with MSL's own ``max`` and ``min``: no NaN tests, and no
-tie-break of +0 against -0 between a row's lanes.
+min line folds with MSL's own ``max`` and ``min``: no NaN tests, with the
+tie-break of +0 against -0 between a row's lanes kept, so they hold one
+value.
 
 The layouts are checked when the kernel's launch is known
 (:func:`publish_lines`, from ``MetalBackend.launcher_keyword_args``): a
@@ -35,7 +36,6 @@ import math
 from typing import TYPE_CHECKING
 
 from ..ast_extension import statement_from_string
-from ..compile_environment import CompileEnvironment
 from ._constants import SIMD_WIDTH
 from .coop_layout import RowElements
 from .coop_layout import RowLayout
@@ -57,9 +57,6 @@ if TYPE_CHECKING:
 #: for each group's op over such a block.
 LINES_GLOBAL_PREFIX = "_METAL_MPP_LINES_"
 ROWS_GLOBAL_PREFIX = "_METAL_MPP_ROWS_"
-#: Set (True) when the kernel's ``fast_math`` lets max and min lines fold
-#: without NaN tests (:func:`fast_folds`).
-FAST_GLOBAL = "_METAL_MPP_FAST_FOLDS"
 #: The threadgroup buffer of the line reductions' exchanges, sized at MSL
 #: emission (``EmitState.line_exchange``).
 LINE_EXCHANGE = "_mpp_lx"
@@ -126,8 +123,6 @@ def publish_lines(plan: MppPlan, block_dims: tuple[int, ...], on_gpu: bool) -> N
                     f"{(block, elements.capacity, elements.slots)!r}"
                 )
             )
-    if blocks and CompileEnvironment.current().settings.fast_math:
-        statements.append(statement_from_string(f"{FAST_GLOBAL} = True"))
     # Each line reduction over rows that several SIMD groups hold takes its
     # exchange's two halves (:func:`_exchange`), counted in the threadgroup
     # memory before MSL emission (``MetalBackend.finalize_kernel_def``).
@@ -177,13 +172,6 @@ def read_globals(
                 RowElements(capacity, tuple(slots)),
             )
     return lines, rows
-
-
-def fast_folds(fn_globals: dict[str, object]) -> bool:
-    """Whether :func:`publish_lines` recorded that the kernel's
-    ``fast_math`` lets max and min lines fold with MSL's ``max`` and
-    ``min``."""
-    return fn_globals.get(FAST_GLOBAL) is True
 
 
 def root_rows(state: EmitState, root: str) -> tuple[RowLayout, RowElements] | None:
@@ -389,8 +377,9 @@ def emit_line_reduce(
     (:func:`_tree`), then the row's lanes by ``simd_shuffle_xor`` over the
     layout's combine bits
     (a max or a min by ``fragment_lines.LANE_COMBINE``, so every lane ends
-    with the same bits; by MSL's own under ``fast_math``,
-    ``EmitState.fast_folds``).  Where several SIMD groups hold a row, the first
+    with the same bits; under ``fast_math``, ``EmitState.fast_folds``, by
+    ``fragment_lines.FAST_LANE_COMBINE``, MSL's own with the same tie-break
+    of +0 against -0 and no NaN test).  Where several SIMD groups hold a row, the first
     lane of the row in each writes its partial into the exchange, a
     threadgroup barrier later every thread folds the row's partials in SIMD
     group order, and the next run of this reduction takes the exchange's
@@ -398,6 +387,7 @@ def emit_line_reduce(
     passed this run's barrier, so after every read of this half, and one
     barrier per run orders both."""
     from .fragment_lines import COMBINE
+    from .fragment_lines import FAST_LANE_COMBINE
     from .fragment_lines import IDENTITY
     from .fragment_lines import LANE_COMBINE
     from .fragment_lines import line_subs
@@ -418,7 +408,7 @@ def emit_line_reduce(
     element = "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
     fast = state.fast_folds and op in _TREE
     combine = _TREE[op] if fast else COMBINE[op]
-    tie = None if fast else LANE_COMBINE.get(op)
+    tie = (FAST_LANE_COMBINE if fast else LANE_COMBINE).get(op)
     if _fenced(stmt):
         # After the vector's staging writes.
         state.barrier(parts, pad)
@@ -493,7 +483,8 @@ def emit_line_reduce(
 
 #: The max or min of two values, MSL's own, which ignore a NaN: :func:`_tree`
 #: tests the terms for one apart; under ``fast_math`` (``EmitState.fast_folds``)
-#: also the lanes' and the exchange's combine, with no test.
+#: also the exchange's combine, with no test, and the lanes' through
+#: ``fragment_lines.FAST_LANE_COMBINE``.
 _TREE = {"max": "metal::max({a}, {b})", "min": "metal::min({a}, {b})"}
 
 
