@@ -433,6 +433,22 @@ class View:
     #: ``(tensor dim, block)`` of a batched matmul's batch tile, whose one
     #: index at codegen is its offset.
     batch: tuple[int, int] | None = None
+    #: A 4-bit view (:func:`_nibble_view`): MPP's ``int4b_format`` (signed)
+    #: or ``uint4b_format`` (unsigned) element type, read from the bytes of
+    #: ``tensor``, two elements to a byte along its unit-stride dim, the low
+    #: nibble first.  ``positions`` name the byte tensor's dims; ``strides``
+    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``).
+    nibbles: str | None = None
+
+
+def view_size(view: View, position: int) -> int | torch.SymInt:
+    """The size, in the view's elements, of the tensor dim at ``position``:
+    a 4-bit view's packed dim, its K (``positions[0]``), holds two to a
+    byte."""
+    size = view.tensor.size(position)
+    if view.nibbles is not None and position == view.positions[0]:
+        return 2 * size
+    return size
 
 
 @dataclasses.dataclass
@@ -1081,6 +1097,7 @@ def _operand(
     graphs: Graphs,
     widen: bool = False,
     invariant_views: bool = False,
+    nibbles: bool = False,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1094,12 +1111,18 @@ def _operand(
     decode's activation does, is that view, read and widened at each
     element (``few_rows``).  A load before the operand's loop is its device
     view under ``invariant_views``, and records the view otherwise
-    (:func:`_invariant_view`)."""
+    (:func:`_invariant_view`).  With ``nibbles`` (a right operand, on MPP's
+    cooperative ops), 4-bit codes unpacked from bytes along K are the 4-bit
+    view of the bytes (:func:`_nibble_view`)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
+        if nibbles and batch is None:
+            nibble_view = _nibble_view(node, dims, graphs)
+            if nibble_view is not None:
+                return _Operand(val.dtype, nibble_view)
         widened = _widened_view(node, dims, batch, graphs)
         if widened is not None and widen and _few_rows(widened):
             return _Operand(val.dtype, widened, few_rows=True)
@@ -1219,6 +1242,220 @@ WIDENING = (
     torch.ops.aten._to_copy.default,
 )
 
+#: MPP's 4-bit right-operand element types (``MPPTensorOpsMatMul2d.h``), by
+#: whether the codes are signed, with the left operand dtypes each pairs
+#: with: ``int8_t x int4b_format -> int32_t`` and ``half`` or ``bfloat`` x
+#: either format -> float.
+NIBBLE_FORMATS = ("int4b_format", "uint4b_format")
+_NIBBLE_LEFTS = {
+    True: (NIBBLE_FORMATS[0], (torch.int8, torch.float16, torch.bfloat16)),
+    False: (NIBBLE_FORMATS[1], (torch.float16, torch.bfloat16)),
+}
+
+
+def _nibble_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    graphs: Graphs,
+) -> View | None:
+    """The 4-bit view (``View.nibbles``) of a right operand that unpacks
+    4-bit codes from bytes packed two to a byte along K, or None.
+
+    The operand, ``[K, N]`` or the transpose of ``[N, K]``, converts codes
+    to the left operand's dtype: ``c.to(dtype)`` for the unsigned codes ``c
+    = (byte >> ((k % 2) * 4)) & 15`` (``uint4b_format``), or for the signed
+    ``((c ^ 8) - 8)`` (``int4b_format``), where ``byte`` loads element ``k
+    // 2`` of a uint8 or int8 tensor dim of unit stride, ``w[n, k.index //
+    2]`` (optionally through an integer ``.to``), with no mask, ``k`` the K
+    tile's index, and the shift broadcast along K.  MPP pairs an int8 left
+    operand with signed codes only and a 16-bit float with either; it reads
+    the bytes itself, two codes to a byte with the even k in the low nibble,
+    as the expression unpacks them, so the codes need no unpacking or
+    staging.  The K loop must start at an even k, so that each tile's
+    first code is a low nibble, the bytes' extents must be static, and
+    their codes must span fewer than 2**31 elements at the widest op tile,
+    which an MPP handle indexes in int32.
+    Bytes with a dim of size 1 stay a computed operand: Helion's loads
+    drop such a dim, repeating its element wherever a tile indexes it.
+    Any other expression, including signed codes written another way,
+    stays a computed operand."""
+    (k_block, k_factor), (n_block, n_factor) = dims
+    if k_factor != 1 or n_factor != 1:
+        return None
+    value = graphs.origin(node)
+    # The K axis of the value the conversion and the unpacking compute.
+    k_axis = 0
+    if value.target is torch.ops.aten.permute.default and list(_seq(value.args[1])) == [
+        1,
+        0,
+    ]:
+        value = graphs.origin(_node(value.args[0]))
+        k_axis = 1
+    if value.target is not _CONVERT or not isinstance(value.args[0], Node):
+        return None
+    out_dtype = value.meta["val"].dtype
+    codes = graphs.origin(value.args[0])
+    signed = False
+    if (
+        codes.target is torch.ops.aten.sub.Tensor
+        and codes.args[1] == 8
+        and codes.kwargs.get("alpha", 1) == 1
+        and isinstance(codes.args[0], Node)
+    ):
+        flipped = graphs.origin(codes.args[0])
+        if not (
+            flipped.target is torch.ops.aten.bitwise_xor.Scalar
+            and flipped.args[1] == 8
+            and isinstance(flipped.args[0], Node)
+        ):
+            return None
+        codes = graphs.origin(flipped.args[0])
+        signed = True
+    fmt, lefts = _NIBBLE_LEFTS[signed]
+    if out_dtype not in lefts:
+        return None
+    if not (
+        codes.target is torch.ops.aten.bitwise_and.Scalar
+        and codes.args[1] == 15
+        and isinstance(codes.args[0], Node)
+    ):
+        return None
+    shifted = graphs.origin(codes.args[0])
+    if not (
+        isinstance(shifted.target, torch._ops.OpOverload)
+        and shifted.target.overloadpacket in _SHIFTS
+        and all(isinstance(a, Node) for a in shifted.args[:2])
+    ):
+        return None
+    byte = graphs.origin(_node(shifted.args[0]))
+    if byte.target is _CONVERT and byte.meta["val"].dtype in _INT_DTYPES:
+        byte = graphs.origin(_node(byte.args[0]))
+    if byte.target is not load or byte.args[2] is not None:
+        return None
+    host = byte.args[0]
+    assert isinstance(host, Node)
+    tensor = host.meta["val"]
+    index = _seq(byte.args[1])
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.dtype not in (torch.uint8, torch.int8)
+        or tensor.ndim != 2
+        or len(index) != 2
+        or not _parity_shift(_node(shifted.args[1]), k_block, k_axis, graphs)
+    ):
+        return None
+    k_pos, n_pos = k_axis, 1 - k_axis
+    half = index[k_pos]
+    if not isinstance(half, Node):
+        return None
+    half = graphs.origin(half)
+    if not (
+        half.target is torch.ops.aten.div.Tensor_mode
+        and half.kwargs.get("rounding_mode") == "floor"
+        and half.args[1] == 2
+        and _is_tile_index(half.args[0], k_block, graphs)
+    ):
+        return None
+    try:
+        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos), graphs)
+    except _NotAView:
+        return None
+    if n_dim.block_id != n_block or n_dim.factor != 1:
+        return None
+    from .backend import static_extent
+
+    env = CompileEnvironment.current()
+    k_stride = env.known_stride(tensor, k_pos)
+    n_stride = env.known_stride(tensor, n_pos)
+    k_size = static_extent(tensor.size(k_pos))
+    n_size = static_extent(tensor.size(n_pos))
+    if (
+        k_stride != 1
+        or n_stride is None
+        or k_size is None
+        or n_size is None
+        # The codes' span at the widest op tile, which can pass the
+        # tensor's extents (``view_span``, which codegen checks): an MPP
+        # handle indexes in int32, while the bytes' loads compute 64-bit
+        # offsets.
+        or max(2 * k_size, MAX_OP_TILE[2])
+        + (max(n_size, _WIDE_TILE) - 1) * 2 * n_stride
+        > 2**31 - 1
+        or env.known_equal(tensor.size(k_pos), 1)
+        or env.known_equal(tensor.size(n_pos), 1)
+        or not _even_begin(byte, k_block, graphs)
+    ):
+        return None
+    return View(
+        tensor,
+        (Dim(k_block), n_dim),
+        (k_pos, n_pos),
+        (1, 2 * n_stride),
+        (),
+        nibbles=fmt,
+    )
+
+
+def _even_begin(node: Node, k_block: int, graphs: Graphs) -> bool:
+    """Whether the loop over ``k_block`` that ``node`` runs in starts at an
+    even index, known at compile time: an even literal, or a product with
+    one; no such loop (a ``:`` K) starts at 0."""
+    graph = node.graph
+    while (loop := _enclosing_loop(graph, graphs)) is not None:
+        if _tracing_ops.is_for_loop_target(loop.target):
+            ids = cast("ForLoopGraphInfo", graphs.info(loop.args[0])).block_ids
+            if k_block in ids:
+                return _even(_seq(loop.args[1])[ids.index(k_block)])
+        graph = loop.graph
+    return True
+
+
+def _even(value: object) -> bool:
+    if isinstance(value, int):
+        return value % 2 == 0
+    if not isinstance(value, Node) or value.target not in (
+        operator.mul,
+        torch.ops.aten.mul.Tensor,
+        torch.ops.aten.mul.Scalar,
+    ):
+        return False
+    return any(isinstance(a, int) and a % 2 == 0 for a in value.args[:2])
+
+
+def _is_tile_index(node: object, block: int, graphs: Graphs) -> bool:
+    if not isinstance(node, Node):
+        return False
+    node = graphs.origin(node)
+    if node.target is not tile_index:
+        return False
+    return block_id_of(_node(node.args[0]).meta["val"]) == block
+
+
+def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool:
+    """Whether ``node`` is ``(k % 2) * 4`` of the K tile's index ``k``,
+    broadcast along the value's K axis ``k_axis`` (``[None, :]`` for 1,
+    ``[:, None]`` for 0; a 1-D value broadcasts along the last axis)."""
+    node = graphs.origin(node)
+    val = node.meta["val"]
+    if node.target is view_ops.subscript:
+        entries = list(_seq(node.args[1]))
+        k_entry = [None, slice(None)] if k_axis == 1 else [slice(None), None]
+        if entries != k_entry or not isinstance(node.args[0], Node):
+            return False
+        node = graphs.origin(node.args[0])
+    elif not (isinstance(val, torch.Tensor) and val.ndim == 1 and k_axis == 1):
+        return False
+    if node.target is not torch.ops.aten.mul.Tensor:
+        return False
+    a, b = node.args[:2]
+    parity = a if b == 4 else b if a == 4 else None
+    if not isinstance(parity, Node):
+        return False
+    parity = graphs.origin(parity)
+    if parity.target is not torch.ops.aten.remainder.Scalar or parity.args[1] != 2:
+        return False
+    return _is_tile_index(parity.args[0], k_block, graphs)
+
 
 def _few_rows(view: View) -> bool:
     """Whether an lhs ``view``'s rows number at most :data:`_WIDENED_ROWS`. A
@@ -1273,6 +1510,7 @@ def plan_mpp_matmuls(
     widen_k: Callable[[int], bool] | None = None,
     registers: RegisterLowering | None = None,
     invariant_views: bool = False,
+    nibble_k: Callable[[int], bool] | None = None,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -1290,7 +1528,10 @@ def plan_mpp_matmuls(
     build in registers, which codegen does where the launch is one SIMD
     group, instead of staging them; ``invariant_views`` reads each operand
     that is a load before its loop as its device view at the op instead of
-    staging it there (:func:`_invariant_view`).
+    staging it there (:func:`_invariant_view`); ``nibble_k`` says of a K
+    block whether the config's tile of it is one a cooperative op over 4-bit
+    codes runs, where a right operand of codes unpacked along K is their
+    4-bit view (:func:`_nibble_view`; None: no such view).
 
     Each use of a group's cooperative value is decided from the FX graph: an
     element-wise use or a store that an element loop can evaluate at any
@@ -1317,10 +1558,10 @@ def plan_mpp_matmuls(
     take_dots = (
         bool(dots)
         and all(_dot_admissible(m, dot_ks) for m in dots)
-        and _takes_dots(graphs, threaded, fragment, widen_k)
+        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
     )
     return _plan_matmuls(
-        graphs, take_dots, fragment, widen_k, registers, invariant_views
+        graphs, take_dots, fragment, widen_k, registers, invariant_views, nibble_k
     )
 
 
@@ -1343,6 +1584,7 @@ def _plan_matmuls(
     widen_k: Callable[[int], bool] | None = None,
     registers: RegisterLowering | None = None,
     invariant_views: bool = False,
+    nibble_k: Callable[[int], bool] | None = None,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
@@ -1403,6 +1645,9 @@ def _plan_matmuls(
             k_block = g.block_ids[0]
         assert k_block is not None
         widen = fragment is not None and (widen_k is None or widen_k(k_block))
+        # 4-bit views are for MPP's cooperative ops at a K tile they run
+        # (``nibble_k``); fragment MMAs read elements of 8 bits or more.
+        nibbles = fragment is None and nibble_k is not None and nibble_k(k_block)
         if loop_k:
             group = _plan_group(
                 len(plan.by_matmul),
@@ -1412,10 +1657,17 @@ def _plan_matmuls(
                 widen,
                 defer_vecs=fragment is not None,
                 invariant_views=invariant_views,
+                nibbles=nibbles,
             )
         else:
             group = _plan_full_k(
-                len(plan.by_matmul), matmul, k_block, known, widen, invariant_views
+                len(plan.by_matmul),
+                matmul,
+                k_block,
+                known,
+                widen,
+                invariant_views,
+                nibbles,
             )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
@@ -1564,6 +1816,7 @@ def _takes_dots(
     threaded: set[int],
     fragment: FragmentLowering | None = None,
     widen_k: Callable[[int], bool] | None = None,
+    nibble_k: Callable[[int], bool] | None = None,
 ) -> bool:
     """Whether the planner takes the kernel's ``hl.dot`` calls: it
     plans a copy of the graphs with them, with ``fragment``'s lowering when
@@ -1584,7 +1837,13 @@ def _takes_dots(
         if _matmul_derived(_node(m.args[side]), known)
     }
     try:
-        plan = _plan_matmuls(copies, take_dots=True, fragment=fragment, widen_k=widen_k)
+        plan = _plan_matmuls(
+            copies,
+            take_dots=True,
+            fragment=fragment,
+            widen_k=widen_k,
+            nibble_k=nibble_k,
+        )
     except exc.BackendUnsupported:
         return False
     if any(
@@ -1734,6 +1993,7 @@ def _plan_group(
     widen: bool = False,
     defer_vecs: bool = False,
     invariant_views: bool = False,
+    nibbles: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
@@ -1792,7 +2052,14 @@ def _plan_group(
             _widen(widen, rhs, graphs),
             invariant_views,
         ),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs, invariant_views=invariant_views),
+        _operand(
+            rhs,
+            (kdim, (n, 1)),
+            batch,
+            graphs,
+            invariant_views=invariant_views,
+            nibbles=nibbles,
+        ),
         k_factor=kdim[1],
         levels=levels,
         batch_block=batch,
@@ -2025,6 +2292,7 @@ def _plan_full_k(
     graphs: Graphs,
     widen: bool = False,
     invariant_views: bool = False,
+    nibbles: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
@@ -2067,7 +2335,14 @@ def _plan_full_k(
             _widen(widen, rhs, graphs),
             invariant_views,
         ),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs, invariant_views=invariant_views),
+        _operand(
+            rhs,
+            (kdim, (n, 1)),
+            batch,
+            graphs,
+            invariant_views=invariant_views,
+            nibbles=nibbles,
+        ),
         batch_block=batch,
     )
     if group.lhs.dtype != group.rhs.dtype:
@@ -3128,7 +3403,13 @@ def _operand_key(
         return None
     if operand.view is not None:
         view = operand.view
-        return (operand.dtype, view.positions, view.strides, operand.few_rows)
+        return (
+            operand.dtype,
+            view.positions,
+            view.strides,
+            operand.few_rows,
+            view.nibbles,
+        )
     if (
         loop is None
         or not any(graphs.within(ld.graph, loop.graph) for ld in loads)
@@ -4003,7 +4284,9 @@ def _acc_expr(
     # matmul2d takes; the walker casts each char pointer to it.
     dtypes = (
         *(
-            "int8_t"
+            o.view.nibbles
+            if o.view is not None and o.view.nibbles is not None
+            else "int8_t"
             if o.dtype == torch.int8
             else dtype_str(torch.float32 if o.float_tile else o.dtype)
             for o in (group.lhs, group.rhs)
@@ -4431,9 +4714,10 @@ def view_args(
     value_anchor = value.id if isinstance(value, ast.Name) else None
 
     def size_of(i: int) -> tuple[int | None, str]:
-        """Dim *i*'s size as an int (None: symbolic, read at run time) and
-        as text."""
-        size = static_extent(t.size(i))
+        """Dim *i*'s size, in the view's elements, as an int (None:
+        symbolic, read at run time) and as text."""
+        # A 4-bit view's packed dim is static (_nibble_view).
+        size = static_extent(view_size(view, i))
         return size, str(size) if size is not None else fn.literal_expr(t.size(i))
 
     def stride_text(i: int) -> str:
@@ -4483,7 +4767,7 @@ def view_args(
             if dim.block_id == k_block and not (
                 base is None
                 and info is not None
-                and info.is_end_matching_keyed(t.size(i))
+                and info.is_end_matching_keyed(view_size(view, i))
             ):
                 assert info is not None and info.end_var_name is not None
                 extent = (

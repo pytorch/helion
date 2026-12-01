@@ -68,6 +68,7 @@ from .mpp_matmul import HOLD_LOOP
 from .mpp_matmul import LINE_ACC
 from .mpp_matmul import LINE_RED
 from .mpp_matmul import LINES
+from .mpp_matmul import NIBBLE_FORMATS
 from .mpp_matmul import REG_RUN
 from .mpp_registers import emit_register_combine
 from .mpp_registers import emit_register_run
@@ -711,7 +712,12 @@ def _coop_view(
         decls.append(f"long {xv} = (long)({idx});")
         live.append(f"0 <= {xv} && {xv} < (long)({size})")
         terms.append(f"{xv} * {stride}")
-    base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
+    if dtype in NIBBLE_FORMATS:
+        # Two 4-bit elements to a byte (``mpp_matmul.View.nibbles``): the
+        # origin, an even element offset, halves to the byte it starts at.
+        base = f"(device uchar*)({ptr}) + (({' + '.join(terms)}) / 2)"
+    else:
+        base = _typed(f"{ptr} + ({' + '.join(terms)})", "device", dtype)
     # Handle dims are innermost first.
     if strides[1] == "1":
         dims, handle_strides = f"{extents[1]}, {extents[0]}", f"1, {strides[0]}"
