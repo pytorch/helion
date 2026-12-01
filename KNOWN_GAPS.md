@@ -1229,3 +1229,349 @@ these labelled lines.
 - Pinned by: `test_an_empty_root_does_not_narrow_a_later_live_root` in
   `test/test_cartesian_grid_codegen.py` runs with `debug_dtype_asserts`
   off and checks the stores above without the asserts.
+
+## dynamic-shapes-empty-input-reshape-fails-to-bind
+
+- Area: tracing a kernel's wrapper with `static_shapes=False`, every
+  backend.
+- What is wrong: a kernel whose wrapper reshapes an input through a product
+  of its sizes fails to bind when the call that is traced has a zero extent
+  in that input:
+
+      @helion.kernel(static_shapes=False)
+      def copy_rows(w3):
+          w = w3.view(w3.size(0) * w3.size(1), w3.size(2))
+          out = torch.empty_like(w)
+          for tile in hl.tile(w.size()):
+              out[tile] = w[tile]
+          return out
+
+  `copy_rows.bind((torch.empty(0, 2, 64),))` raises `TorchOpTracingError:
+  AssertionError: 2 not in VR[1, 1]`, from a range that PyTorch's `ShapeEnv`
+  refines for a guard of the reshape, and `(3, 0, 64)` raises
+  `TorchOpTracingError: ZeroDivisionError: integer modulo by zero`, in
+  `torch._refs._reshape_view_helper_core_alg`. `(3, 2, 64)` and `(0, 1, 64)`
+  bind, and so does every one of them with `static_shapes=True`. Eager
+  PyTorch reshapes all of them. A call with `(0, 2, 64)` after one with
+  `(16, 2, 64)` is traced again and raises the same error. Measured on
+  `main` at `dfd3c9cfa` with PyTorch 2.15.0: the binds on CPU and the two
+  calls on a B200, with the Triton and the CuTe backend.
+- Since: on `main` when the entry was added.
+- Why deferred: with dynamic shapes every size is traced as a symbol, a size
+  of zero included (`specialize_zero_one` follows `static_shapes`), and the
+  symbolic reshape of PyTorch takes a size symbol for a positive number. A
+  fix makes the extents of zero of a traced call static, which changes
+  what a binding of every backend is keyed on and which calls it serves, or
+  changes how PyTorch reshapes a tensor with symbolic sizes.
+- Pinned by: none.
+
+## inductor-dynamic-graph-does-not-guard-specialized-sizes
+
+- Area: a kernel called inside `torch.compile` with dynamic shapes
+  (`helion/_compiler/_dynamo`, `helion/_compiler/_inductor`); measured with
+  the CuTe backend.
+- What is wrong: a kernel that specializes the size of an input with
+  `hl.specialize` runs, inside a compiled dynamic-shape graph, at other
+  sizes than the one its code was generated for:
+
+  ```python
+  CONFIG = helion.Config(
+      block_sizes=[1, 64], num_threads=[0, 16], cute_vector_widths=[1, 4]
+  )
+
+  @helion.kernel(backend="cute", static_shapes=False, config=CONFIG)
+  def rows_of_flags(table, flags):
+      k = hl.specialize(table.size(0))
+      n = flags.size(0)
+      out = torch.empty([n, k], dtype=table.dtype, device=table.device)
+      for tile_n, tile_k in hl.tile([n, k]):
+          keep = flags[tile_n]
+          out[tile_n, tile_k] = hl.load(
+              table, [None, tile_k], extra_mask=(keep > 0)[:, None]
+          )
+      return out
+
+  def graph(table, flags):
+      return rows_of_flags(table, flags)
+
+  compiled = torch.compile(
+      graph, fullgraph=True, backend="inductor", dynamic=True
+  )
+  ```
+
+  `table` is fp16 and `flags` holds eight int32 ones. After a first call
+  with a table of 64 elements, the graph's only guard on the table's size is
+  `2 <= L['table'].size()[0] <= 2147483647`. A call with a table of 2
+  elements, a view of a 64-element buffer, then compiles nothing and
+  returns an `(8, 64)` tensor whose rows hold the buffer's 64 elements, 62
+  of them from past the table's end, where the kernel's `torch.empty([n,
+  k])` asks for `(8, 2)`. A table of 128 elements returns its first 64. A
+  graph whose first call has a table of 128 elements fails in the lowering:
+  `RuntimeError: Helion kernel trace or compile environment differed between
+  Dynamo capture and Inductor lowering`. `hl.specialize` records its guard
+  in the `ShapeEnv` of the kernel's own trace, whose symbols mirror the
+  graph's sizes; `infer_output_spec` (`helion/_compiler/_dynamo/variables.py`)
+  hands no guard on the specialized size back to Dynamo, and the lowering
+  renders the kernel from placeholder inputs that give every dynamic size
+  64 elements (`lower_helion_kernel`,
+  `helion/_compiler/_inductor/template_buffer.py`), so the code is generated
+  for 64 elements whatever the graph is called with. Measured on `main` at
+  `a3a16f6c4` on a B200 with PyTorch 2.15.0.
+- Since: on `main` when the entry was added.
+- Why deferred: the compiled graph has to carry the specialization: a guard
+  that Dynamo installs for the specialized size when the kernel is captured,
+  so that another size compiles the graph again, or a size that the capture
+  makes static. Either changes which graphs a kernel inside `torch.compile`
+  compiles and when, for every kernel that specializes a size, and what the
+  capture and the lowering have to agree on about a kernel's trace.
+- Pinned by: none.
+
+## aot-export-serves-other-input-classes
+
+- Area: AOT standalone export in compile mode (`helion.aot_kernel` under
+  `HELION_AOT_MODE=compile`), Triton and CuTe:
+  `AOTAutotuneCache._maybe_run_compile` and the dispatcher that
+  `aot_compile.generate_standalone_file` writes. Without a structural policy
+  (the default): the dynamic export (`static_shapes=False`, also the
+  default) for every class below, and the static export for the residue of
+  a base pointer. With a structural policy: the dynamic export for size
+  guard facts.
+- What is wrong: a dynamic export without a structural policy holds the
+  code of one binding, the one whose compile-mode call exported last, and
+  sends every call to it. Its dispatcher checks the index width and the
+  values of `hl.specialize` and `hl.constexpr` inputs; among several stored
+  configs the heuristic's key picks one. It checks nothing else that the
+  runtime keys a binding on: no runtime input specialization
+  (`CompileEnvironment.runtime_input_specializations`, CuTe's packet
+  residues `cute_persistent_vec_alignment_matrix_v3` among them), no size
+  guard fact (`BoundKernel._guarded_input_facts`), no dtype and no rank.
+  The code is the binding's own, generated with its dispatch guards taken
+  as enforced, so it holds for the class of the exporting call alone.
+
+  A size guard fact, Triton. A compile-mode call of `add_one` below with a
+  `[64, 1]` input exports a kernel without the second dim (the binding's
+  fact is `x.size(1) == 1`), and the exported function returns 511 wrong
+  elements of 512 for a `[64, 8]` input. In process the two shapes are two
+  bindings and both results are right. Measured with Triton's CPU
+  interpreter as the launcher:
+
+  ```python
+  # CUDA_VISIBLE_DEVICES="" HELION_AOT_MODE=compile \
+  #     HELION_AOT_DATA_DIR=$PWD/aot python repro.py
+  import pathlib
+  from unittest.mock import patch
+
+  import torch
+
+  import helion
+  from helion._hardware import HardwareInfo
+  from helion._testing import cpu_render_target
+  from helion._testing.cute_codegen import load_generated_module
+  from helion._testing.triton_codegen import interpret_triton_kernel
+
+  here = pathlib.Path(__file__).resolve().parent
+  (here / "k.py").write_text(
+      "import torch\n"
+      "import helion.language as hl\n"
+      "def add_one(x):\n"
+      "    out = torch.empty_like(x)\n"
+      "    for tile in hl.tile(x.size()):\n"
+      "        out[tile] = x[tile] + 1\n"
+      "    return out\n"
+  )
+  (here / "aot").mkdir(exist_ok=True)
+  (here / "aot" / "heuristic_add_one.py").write_text(
+      "CONFIGS = [{'block_sizes': [8, 8]}]\n"
+      "def autotune_add_one(*args):\n"
+      "    return CONFIGS[0]\n"
+  )
+  kernel = helion.aot_kernel(
+      load_generated_module(here / "k.py").add_one, backend="triton"
+  )
+  # The process has no device.
+  hardware = HardwareInfo("cuda", "none", "13.0", "sm100")
+  with (
+      cpu_render_target(),
+      patch(
+          "helion.autotuner.aot_cache.get_hardware_info",
+          return_value=hardware,
+      ),
+  ):
+      x = torch.randn(64, 1)
+      # What a compile-mode call does.
+      kernel.bind((x,)).autotune((x,), force=False)
+  add_one = load_generated_module(here / "k_add_one_standalone.py").add_one
+  y = torch.randn(64, 8)
+  wrong = add_one(y, _launcher=interpret_triton_kernel) != y + 1
+  print(int(wrong.sum()), "of", y.numel())
+  ```
+
+  Packet residues, CuTe. A row sum, `out[row] = x[row, :].float().sum(-1)`
+  for `row in hl.tile(x.shape[0])`, with the stored config
+  `block_sizes=[1], reduction_loops=[32], num_threads=[1, 4],
+  cute_vector_widths=[8, 1]`, is exported by a compile-mode call with a
+  fresh `[64, 64]` bf16 input: its kernel loads a row in packets of eight
+  lanes. The exported function launches that kernel for an input of the
+  same shape two bytes into its storage, and for a `[64, 61]` input. In
+  process the three inputs are three bindings, and the code of the other
+  two has no packet load. These are launches recorded on CPU from the
+  generated source; no device ran them. The static export keys a variant
+  by dtype, shape and stride, so it launches the packet kernel for the
+  `[64, 64]` view two bytes into its storage as well.
+
+  Under a structural policy the export keeps a variant for each class of
+  the runtime input specializations and raises `ValueError` ("No standalone
+  variant") for the unaligned view and for the `[64, 61]` input. It keeps
+  none for a size guard fact: `add_one` exported at `[1, 64]` with the CuTe
+  backend launches the kernel of `[1, 64]` for a `[9, 64]` input (recorded
+  on CPU). The two inputs are two bindings with one variant key and other
+  code, so a compile-mode call of the second into the same file stops with
+  `StructuralPolicyError` ("Dynamic standalone binding collision"), in
+  either order.
+- Since: reproduced on `main` at `a3a16f6c4`.
+- Why deferred: the export without a structural policy is built on one
+  binding's code for every call: it keeps one binding a file, and the error
+  of `_check_ordinary_dynamic_answer` says so. The runtime keeps a binding
+  for each class. A check of the class in the dispatcher is not enough on
+  that design: every CuTe binding of a packet dtype carries its residue
+  class, whether or not its code has a packet, so the file of one binding
+  would refuse most other shapes and views, calls that it serves correctly
+  today among them. Serving them takes a variant for each class in the
+  file, as the structural export keeps: the file's table format, a form of
+  each classifier that needs no Helion import, and compile runs that visit
+  every class. The other way is code that holds for every class, generated
+  without the binding's dispatch guards as Inductor's render of a dynamic
+  graph is: that takes the packets out of every dynamic CuTe export that
+  has them and leaves to a guard what no lowering reads through that switch
+  (alias classes, a dim that the binding fixed at 1, dtype and rank). The
+  structural export would have to key its variants on the guard facts too,
+  which turns its dynamic variants of every kernel with such a fact into
+  one variant a class. Each of these changes which calls an exported file
+  accepts or how fast it serves them.
+- Pinned by: `test_a_plain_dynamic_export_rejects_a_binding_the_hook_answers_otherwise_for`
+  and `test_dynamic_standalone_still_accepts_pointer_config` in
+  `test/test_aot_autotuning.py` hold the design (the binding that exports
+  last writes the file, which serves the calls of other shapes), and
+  `test_dynamic_standalone_checks_baked_inputs` its two checks.
+
+## dispatch-does-not-key-guarded-values
+
+- Area: dispatch of a binding (`BoundKernel._guarded_input_facts` and
+  `_number_key`, `helion/runtime/kernel.py`) and the stand-in of a
+  static-shape input (`CompileEnvironment._to_fake_tensor`,
+  `helion/_compiler/compile_environment.py`), every backend; measured
+  through a masked tile packet of the CuTe backend.
+- What is wrong: a trace turns a value that it compares into a literal under
+  a guard, and takes some values of its example inputs for constants. The
+  key of a binding does not hold every such value. It holds the sizes that
+  the trace of a dynamic-shape binding specializes, replaces or equates and
+  the `!= 1` guards that code generation records, every tensor size of a
+  static-shape binding, and a value that the kernel `hl.specialize`s. It
+  does not hold a guard that only bounds a size of a dynamic-shape binding.
+  With either setting of `static_shapes` it holds a plain number argument by
+  its type alone, and neither a number that the wrapper reads from a
+  tensor's data (the trace takes that one at its hint) nor the storage
+  offset of an input (a static-shape trace reads 0 for it, whatever the
+  input's). A tensor that the wrapper sizes by `min(driver.size(0), 64)`
+  is traced, for a driver of 128 elements, with the literal extent 64
+  under the guard `driver.size(0) > 64`. A call that fails the guard gets
+  the same binding and runs code that was generated for 64 elements on a
+  tensor that the wrapper makes shorter, or empty:
+
+  ```python
+  CONFIG = helion.Config(
+      block_sizes=[1, 64], num_threads=[0, 16], cute_vector_widths=[1, 4]
+  )
+
+  @helion.kernel(
+      backend="cute",
+      static_shapes=False,
+      config=CONFIG,
+      ignore_warnings=[helion.exc.TensorOperationInWrapper],
+  )
+  def rows_of_flags(driver, flags):
+      k = min(driver.size(0), 64)
+      table = torch.zeros([k], dtype=torch.float16, device=driver.device)
+      n = flags.size(0)
+      out = torch.empty([n, 64], dtype=torch.float16, device=driver.device)
+      for tile_n, tile_k in hl.tile([n, 64]):
+          keep = flags[tile_n]
+          out[tile_n, tile_k] = hl.load(
+              table, [None, tile_k], extra_mask=(keep > 0)[:, None]
+          )
+      return out
+  ```
+
+  `flags` holds eight int32 zeros, so every load is masked off and the
+  program is valid for a table of any length. After a call with an fp32
+  driver of 128 elements, a call with a driver of 0 elements is served by
+  the same binding and stops with `CUDA error: an illegal memory access was
+  encountered`: the kernel loads the table in packets of four elements, a
+  packet whose mask fails reads the table's first elements, and the table
+  has none. A driver of 8 elements returns zeros. Measured on `main` at
+  `a3a16f6c4` on a B200 with PyTorch 2.15.0. On CPU the only guard of the
+  trace on an input size is that inequality, and drivers of 0, 8, 16, 64
+  and 256 elements bind to the binding of 128.
+
+  With `static_shapes=True` each length of the driver has a binding of its
+  own, and the program fails the same way where the number is no tensor
+  size. The kernel takes `(flags, n: int)` and sizes the table by
+  `min(n, 64)`, or takes `(flags, lengths)` and sizes it by
+  `min(int(lengths[0].item()), 64)`. In both, a call for 0 after a call for
+  128 is served by the same binding and stops with the same error, and a
+  call for 8 returns zeros (the same revision and machine). On CPU the
+  trace of the first has the guard `n > 64` on the argument, the trace of
+  the second equates the number that it read with its hint, 8192, and a
+  number from a tuple argument or from a module global is guarded like the
+  argument. A kernel that binds while a profiler runs records no guard at
+  all (`KernelCompiler._compilation_context` suppresses them) and has the
+  same literal.
+
+  The third form takes `(flags)` and sizes the table by
+  `64 - flags.storage_offset()`. A static-shape trace stands in for an
+  input with a tensor of its own at the input's sizes and strides
+  (`CompileEnvironment._to_fake_tensor`, `torch.empty_strided`), so it
+  reads 0 for the offset of every input, with no symbol and no guard, and
+  the table has 64 elements in the trace whichever view binds first;
+  `_tensor_key` keys a tensor by its dtype, sizes and strides. With
+  `backing` an int32 tensor of 128 zeros, a call with `backing[64:72]`
+  stops with the same error, as the first call of the kernel and after a
+  call with `backing[:8]`, which the same binding serves, and a call with
+  `backing[56:64]` returns zeros, first or second (the same revision and
+  machine). A dynamic-shape trace has the offset as a symbol and the
+  table's extent as 64 less that symbol.
+
+  Whatever code generation takes from a literal extent of such a tensor is
+  reached the same way; the packet is the reader that was measured.
+- Since: on `main` when the entry was added.
+- Why deferred: keying the guards that bound a value gives every binding
+  whose trace compares one (a `min`, a `max`, a `narrow`, a branch of the
+  wrapper) a binding for each outcome of each comparison, and keys a number
+  argument that today is keyed by its type. The dispatch key, the fast
+  dispatch schema and the guards of a prepared call grow by those facts for
+  every backend, and kernels that one binding serves today bind, compile and
+  autotune once a class. A number that the wrapper reads from a tensor's
+  data has no value before the wrapper runs, so no key can hold it. The
+  storage offset has no guard to key: a static-shape trace has its
+  stand-in's offset, not the input's, and what the wrapper reads there has
+  to agree with the stand-in. A wrapper that views an input's storage at
+  the input's own offset (`x.as_strided(size, stride,
+  x.storage_offset())`) works today at every offset through one binding
+  (offsets 0, 64 and 96, the same revision and machine): the trace places
+  the view on the stand-in, and the wrapper computes the offset again in
+  each call. Handing the trace the input's offset at that read, as a fact
+  that the key holds (`tensor_property_value` extracts it), places such a
+  view that many elements past its input in the layouts that the alias and
+  dependency analyses compare, unless the stand-in moves to the input's
+  offset as well, and gives each offset of such a program a binding, a
+  compile and a search of its own. A symbol for the offset, as a
+  dynamic-shape trace has it, makes the layouts of static-shape kernels
+  symbolic where code generation takes literals today. Each is a change to
+  what a static-shape trace stands in with and to what its key holds, for
+  every backend, and none is a correction of the read alone. The other
+  way, taking nothing from a literal extent that such a value can stand
+  behind, removes the packets and the other static lowerings of every
+  kernel whose wrapper derives a tensor with literal extents, most of which
+  no call reaches at another size (an `hl.specialize`d size, a `narrow`
+  that raises for a shorter input).
+- Pinned by: none.
