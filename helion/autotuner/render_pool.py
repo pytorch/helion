@@ -18,7 +18,8 @@ call in a child still fails loudly; the parent then renders that config
 itself, so a new CUDA dependency in code generation degrades to the serial
 path rather than to wrong code. Code generation is a pure function of the
 bound kernel and the config, so a worker's source is byte-identical to the
-parent's; the facts it records on the kernel are not (see
+parent's; the facts it records on the kernel stay in the worker, but for
+what the backend sends with the source (``Backend.render_record``; see
 ``BoundKernel.prime_rendered_code``). A worker renders from the parent's
 state at fork time: with ``static_shapes=False`` the parent's shape-env
 guards accumulate as the search renders, but they only widen the dispatch
@@ -143,9 +144,15 @@ def _render_in_child(
             code = kernel.to_triton_code(
                 config, emit_repro_caller=kernel.settings.print_output_code
             )
+        elapsed = time.perf_counter() - started
         _write_result_file(
             result_path,
-            {"status": "ok", "code": code, "elapsed": time.perf_counter() - started},
+            {
+                "status": "ok",
+                "code": code,
+                "record": kernel.env.backend.render_record(kernel, config),
+                "elapsed": elapsed,
+            },
         )
     except Exception as error:
         status = 1
@@ -174,6 +181,9 @@ class RenderFuture:
     start_time: float | None = None
     status: RenderStatus = "pending"
     code: str | None = None
+    # What the worker's code generation recorded for the searching process
+    # (``Backend.render_record``).
+    record: object = None
     # The worker's wall time for the render (code generation only).
     elapsed: float | None = None
     error: str | None = None
@@ -213,11 +223,21 @@ class RenderFuture:
                 "status": "error",
                 "error": "the render worker exited without writing a result",
             }
+        except Exception as error:
+            # A result that this process cannot load, the backend's record in
+            # it (``Backend.render_record``): a failed render like any other,
+            # and the consumer renders the config itself.
+            message = {
+                "status": "error",
+                "error": "the render worker's result does not load: "
+                f"{type(error).__name__}: {error}",
+            }
         finally:
             self._remove_result()
         if message["status"] == "ok":
             self.status = "ok"
             self.code = str(message["code"])
+            self.record = message["record"]
             self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
         else:
             self.status = "error"

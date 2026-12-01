@@ -740,8 +740,8 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             search = FiniteSearch(bound, (a, b), configs=[cfg1, cfg2])
 
             if expect_reject:
-                # FiniteSearch currently raises AssertionError if every config fails validation
-                with self.assertRaises(AssertionError):
+                # No config ran: every one of them fails validation.
+                with self.assertRaises(helion.exc.NoConfigFound):
                     search.autotune()
                 # All configs should have tripped the accuracy mismatch counter
                 self.assertEqual(
@@ -838,7 +838,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             bound = cast_to_fp8.bind((x,))
             search = FiniteSearch(bound, (x,), configs=[cfg1, cfg2])
             if expect_failures:
-                with self.assertRaises(AssertionError):
+                with self.assertRaises(helion.exc.NoConfigFound):
                     search.autotune()
             else:
                 winner = search.autotune()
@@ -1256,7 +1256,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         bound = add.bind((a, b))
         search = FiniteSearch(bound, (a, b), configs=[cfg1, cfg2])
 
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(helion.exc.NoConfigFound):
             search.autotune()
         self.assertEqual(
             search._autotune_metrics.num_accuracy_failures, len(search.configs)

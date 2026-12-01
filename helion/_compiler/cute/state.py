@@ -39,6 +39,7 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from typing import Hashable
 
     import sympy
     import torch
@@ -124,6 +125,11 @@ class CuteEnvState:
     hint_sized_reduction_extents: set[sympy.Expr] = dataclasses.field(
         default_factory=set
     )
+    # The descriptors of the hint-sized reduction extents of the configs that
+    # the binding's search has compiled (``runtime_hooks.register_compiled``;
+    # ``CuteBackend.autotune`` empties it), for the search that ends without
+    # a config (``runtime_hooks.register_outgrown_reduction_extents``).
+    searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(

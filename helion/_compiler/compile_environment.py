@@ -842,6 +842,9 @@ class CompileEnvironment:
             f"helion_runtime_arg_values_{id(self)}",
             default=None,
         )
+        self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
+            contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
+        )
         # Set while ``generate_ast`` regenerates a kernel whose tagged peer
         # transport failed a late precondition (``TaggedPeerFallback``):
         # its cross-rank pushes keep keyed peer counters.
@@ -1192,6 +1195,26 @@ class CompileEnvironment:
             yield
         finally:
             self._runtime_arg_values_by_name.reset(token)
+
+    @property
+    def runtime_args(self) -> tuple[object, ...] | None:
+        """The arguments of the call or the search that code is being
+        generated or compiled for, every one of them in the order of the
+        kernel's parameters, the defaults that a call leaves out included;
+        None outside one.  A late specialization is evaluated on them
+        (``BoundKernel._extend_descriptor_specializations``).
+        ``runtime_arg_values_by_name`` is what code generation reads: the
+        tensors among them, by parameter name
+        (``BoundKernel._compiling_for``)."""
+        return self._runtime_args.get()
+
+    @contextlib.contextmanager
+    def use_runtime_args(self, args: tuple[object, ...]) -> typing.Iterator[None]:
+        token = self._runtime_args.set(args)
+        try:
+            yield
+        finally:
+            self._runtime_args.reset(token)
 
     @property
     def dispatch_guards_enforced(self) -> bool:

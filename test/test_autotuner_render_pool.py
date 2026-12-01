@@ -7,6 +7,7 @@ import multiprocessing as mp
 import multiprocessing.context
 import operator
 import os
+import pathlib
 import pickle
 import tempfile
 import threading
@@ -142,6 +143,9 @@ def _render_once(tmp: str) -> RenderFuture:
     kernel = SimpleNamespace(
         settings=SimpleNamespace(print_output_code=False),
         to_triton_code=_generate_code_collecting_garbage,
+        env=SimpleNamespace(
+            backend=SimpleNamespace(render_record=lambda kernel, config: None)
+        ),
     )
     pool = RenderAhead(
         kernel,  # pyrefly: ignore[bad-argument-type]
@@ -477,14 +481,21 @@ class TestRenderPool(TestCase):
             for config in normalized:
                 self.assertIn(config, bound._compile_cache)  # pyrefly: ignore[missing-attribute]
                 self.assertIn(config, bound._render_only_configs)  # pyrefly: ignore[missing-attribute]
-                self.assertNotIn(config, bound._cute_reduction_extents)  # pyrefly: ignore[missing-attribute]
+                # The worker's record of the config's reduction extents came
+                # with its source (``Backend.render_record``).
+                self.assertIn(config, bound._cute_reduction_extents)  # pyrefly: ignore[missing-attribute]
+            from_worker = bound._cute_reduction_extents[normalized[0]]  # pyrefly: ignore[missing-attribute]
 
             # Outside the search the config about to run is rendered here,
-            # once, so code generation records its facts on this kernel.
+            # once, so code generation records its facts on this kernel: the
+            # extents that the worker sent among them.
             fn = bound.compile_config(configs[0])  # pyrefly: ignore[missing-attribute]
             parent_renders.assert_called_once()
             self.assertNotIn(normalized[0], bound._render_only_configs)  # pyrefly: ignore[missing-attribute]
-            self.assertIn(normalized[0], bound._cute_reduction_extents)  # pyrefly: ignore[missing-attribute]
+            self.assertEqual(
+                bound._cute_reduction_extents[normalized[0]],  # pyrefly: ignore[missing-attribute]
+                from_worker,
+            )
             self.assertIs(fn, bound._compile_cache[normalized[0]])  # pyrefly: ignore[missing-attribute]
             self.assertIs(fn, bound.compile_config(configs[0]))  # pyrefly: ignore[missing-attribute]
             parent_renders.assert_called_once()
@@ -626,6 +637,44 @@ class TestRenderPool(TestCase):
         self.assertEqual(len(streak), 1, warnings)
         self.assertIn("3 in a row", streak[0])
         self.assertIn("tensor data is not readable here", streak[0])
+
+    def test_worker_result_that_does_not_load_falls_back_to_the_parent(self) -> None:
+        # Render workers are forked: another precompile mode has no pool.
+        bound, args = _make_bound(autotune_precompile="fork")
+        search = PatternSearch(bound, args, initial_population=6, copies=1)
+        search._prepare()
+        provider = search.benchmark_provider
+        assert isinstance(provider, LocalBenchmarkProvider)
+        configs = _configs(bound, 2)
+
+        def unreadable_render(
+            kernel: object, config: helion.Config, facts: object, result_path: str
+        ) -> None:
+            # A result with a record of the backend that the searching
+            # process cannot unpickle: its class is not importable there.
+            pathlib.Path(result_path).write_bytes(
+                b"cno_such_module_of_a_render_record\nRecord\n."
+            )
+            os._exit(0)
+
+        parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
+        pools = _record_pools()
+        with (
+            patch.object(render_pool, "_render_in_child", unreadable_render),
+            patch.object(bound, "to_triton_code", parent_renders),
+            pools,
+            patch.object(
+                LocalBenchmarkProvider, "_benchmark_function", return_value=1.0
+            ),
+        ):
+            results = provider.benchmark(configs)
+        # A failed render like any other: the parent rendered both configs.
+        self.assertEqual([r.status for r in results], ["ok"] * 2)
+        self.assertEqual(parent_renders.call_count, 2)
+        (pool,) = pools.created
+        self.assertEqual([f.status for f in pool.futures], ["error"] * 2)
+        for future in pool.futures:
+            self.assertIn("does not load: ModuleNotFoundError", str(future.error))
 
     def test_fork_failure_mid_batch_falls_back_for_the_rest(self) -> None:
         bound, args = _make_bound()
