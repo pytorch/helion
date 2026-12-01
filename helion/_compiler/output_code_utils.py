@@ -26,10 +26,13 @@ import inspect
 from typing import TYPE_CHECKING
 from typing import Any
 
+from .._utils import cdiv
+from .._utils import next_power_of_2
 from .backend import dedupe_preserve_order
 from .backend import read_launcher_source
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from ..runtime.config import Config
@@ -45,6 +48,25 @@ _SHIM_DOC = (
     "the ``helion`` namespace built from this function. The launcher is inlined in "
     "this private scope so its symbols can never collide with the kernel name."
 )
+
+
+# The functions of the ``helion`` package that the host code of a kernel may
+# call. An export keeps that code as the user wrote it, so the ``helion``
+# namespace of the export has to hold the ones that it calls.
+_HOST_FUNCTIONS = (cdiv, next_power_of_2)
+
+
+def host_functions_read(body: ast.AST) -> list[Callable[..., object]]:
+    """The functions of ``_HOST_FUNCTIONS`` that ``body`` reads from the name
+    ``helion`` (``helion.cdiv``)."""
+    read = {
+        node.attr
+        for node in ast.walk(body)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "helion"
+    }
+    return [fn for fn in _HOST_FUNCTIONS if fn.__name__ in read]
 
 
 def build_dependency_free_code(
@@ -76,7 +98,7 @@ def build_dependency_free_code(
     import_lines[:] = dedupe_preserve_order(
         [imp for imp in import_lines if "helion" not in imp] + ["import types"]
     )
-    preamble: list[ast.stmt] = _runtime_shim_statements(info)
+    preamble: list[ast.stmt] = _runtime_shim_statements(info, body_root)
     if embedded:
         preamble += ast.parse(embedded).body
     body_root.body[:0] = preamble
@@ -147,7 +169,7 @@ def dependency_free_runtime_names(info: LauncherInfo) -> list[str]:
     )
 
 
-def _runtime_shim_statements(info: LauncherInfo) -> list[ast.stmt]:
+def _runtime_shim_statements(info: LauncherInfo, body: ast.AST) -> list[ast.stmt]:
     """The dependency-free launcher inlined as a local ``helion.runtime`` shim,
     returned as AST statements to prepend to the module body.
 
@@ -156,12 +178,23 @@ def _runtime_shim_statements(info: LauncherInfo) -> list[ast.stmt]:
     (``get_num_sm``, ``default_launcher``, ...) land at module level where they
     could clash with the generated kernel, and re-exported as ``helion.runtime``
     so the body's verbatim ``helion.runtime.<fn>(...)`` calls resolve against it.
+    The functions of ``helion`` itself that ``body`` calls (``helion.cdiv``)
+    are inlined in the same way and set on the namespace.
     """
     from ..runtime import _grid_range_length
 
+    functions = host_functions_read(body)
+    host_functions: list[ast.stmt] = []
+    namespace = "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
+    if functions:
+        host_functions = private_module_statements(
+            "".join(inspect.getsource(fn) for fn in functions),
+            "_make_helion_functions",
+            [fn.__name__ for fn in functions],
+        )
+        namespace += "helion.__dict__.update(_make_helion_functions().__dict__)\n"
     module = ast.parse(
-        "helion = types.SimpleNamespace(runtime=_make_helion_runtime())\n"
-        f"{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
+        f"{namespace}{info.launcher_alias} = helion.runtime.{info.launcher_symbol}\n"
     )
     return [
         *private_module_statements(
@@ -172,6 +205,7 @@ def _runtime_shim_statements(info: LauncherInfo) -> list[ast.stmt]:
             dependency_free_runtime_names(info),
             doc=_SHIM_DOC,
         ),
+        *host_functions,
         *module.body,
     ]
 
@@ -218,9 +252,9 @@ def private_module_statements(
     return module.body
 
 
-def dependency_free_runtime_source(info: LauncherInfo) -> str:
-    """Render the canonical dependency-free runtime shim as module source."""
-    module = ast.Module(body=_runtime_shim_statements(info), type_ignores=[])
+def dependency_free_runtime_source(info: LauncherInfo, body: ast.AST) -> str:
+    """Render the dependency-free runtime shim for ``body`` as module source."""
+    module = ast.Module(body=_runtime_shim_statements(info, body), type_ignores=[])
     ast.fix_missing_locations(module)
     return ast.unparse(module)
 

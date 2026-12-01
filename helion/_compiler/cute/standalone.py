@@ -13,6 +13,7 @@ from itertools import starmap
 import math
 import os
 from pathlib import Path
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -857,6 +858,20 @@ def _fit_repro_call(
     call.body = body
 
 
+def _module_identifiers(statements: list[ast.stmt]) -> set[str]:
+    """Every name of a module of ``statements``, in any of its scopes.
+    ``symtable`` has them all, also the ones that the syntax tree holds as
+    text (the name of ``except ... as``, a capture of ``match``)."""
+    module = ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[]))
+    tables = [symtable.symtable(ast.unparse(module), "<standalone>", "exec")]
+    names: set[str] = set()
+    while tables:
+        table = tables.pop()
+        names.update(table.get_identifiers())
+        tables.extend(table.get_children())
+    return names
+
+
 def build_standalone_code(
     bound: BoundKernel[Any], import_lines: list[str], body_root: ast.Module
 ) -> ast.Module:
@@ -956,13 +971,6 @@ def build_standalone_code(
         )
         for name, arg in kept
     )
-    host.body[:0] = [
-        *ast.parse(
-            f"_standalone_validate_args(({', '.join(name for name, _ in kept)},), "
-            f"{_schema_repr(argument_specs)})"
-        ).body,
-        *guards,
-    ]
     runtime_path = (
         Path(__file__).parents[2] / "runtime" / "cute" / "standalone_launcher.py"
     )
@@ -983,8 +991,31 @@ def build_standalone_code(
         + "\n}"
     )
     import_lines[:] = [ast.unparse(statement) for statement in imports]
+    # The schema of the arguments is a value of the module, ahead of the
+    # kernel's definition and under a name that nothing in the module has.
+    # Written into the entry point, the constant of a hard-coded infinity,
+    # ``float('inf')``, would call a parameter that is named ``float``.
+    helper_statements = helpers.emit()
+    taken = _module_identifiers([*runtime, *helper_statements, *body, *wrappers])
+    schema_name = "_STANDALONE_ARGUMENTS"
+    while schema_name in taken:
+        schema_name += "_"
+    host.body[:0] = [
+        *ast.parse(
+            f"_standalone_validate_args(({', '.join(name for name, _ in kept)},), "
+            f"{schema_name})"
+        ).body,
+        *guards,
+    ]
     body_root = ast.Module(
-        body=[*runtime, *helpers.emit(), *body, *wrappers, *ast.parse(table).body],
+        body=[
+            *runtime,
+            *helper_statements,
+            *ast.parse(f"{schema_name} = {_schema_repr(argument_specs)}").body,
+            *body,
+            *wrappers,
+            *ast.parse(table).body,
+        ],
         type_ignores=[],
     )
     ast.fix_missing_locations(body_root)
