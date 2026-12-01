@@ -21,6 +21,8 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
+from helion._testing.dot_scaled import decode_e2m1
+from helion._testing.dot_scaled import reference_dot_scaled
 from helion._testing.packed_mxfp8 import dynamic_packed_mxfp8_gemm
 from helion._testing.packed_mxfp8 import pack_e8m0_scales
 from helion._testing.packed_mxfp8 import packed_mxfp8_gemm
@@ -120,24 +122,13 @@ def _assert_scaled_dot_codegen(test: TestCase, code: str) -> None:
     test.assertIn("tl.dot_scaled(", code)
 
 
-def _reference_dot_scaled(
-    x: torch.Tensor, x_scale: torch.Tensor, y: torch.Tensor, y_scale: torch.Tensor
-) -> torch.Tensor:
-    """``x[m, k] * 2**(x_scale[m, k // g] - 127)`` times the same for ``y[k, n]``
-    with ``y_scale[n, k // g]``, summed over ``k``."""
-    group = x.shape[1] // x_scale.shape[1]
-    x_factor = torch.exp2(x_scale.float() - 127).repeat_interleave(group, dim=1)
-    y_factor = torch.exp2(y_scale.float() - 127).repeat_interleave(group, dim=1)
-    return (x.float() * x_factor) @ (y.float() * y_factor.T)
-
-
 def _packed_mxfp8_inputs(
     m: int, n: int, k: int, *, scales: tuple[int, int] = (120, 136), pad: int = 0
 ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
     args, (x_scale, y_scale) = packed_mxfp8_inputs(
         m, n, k, device=DEVICE, scales=scales, pad=pad
     )
-    return args, _reference_dot_scaled(args[0], x_scale, args[2].T, y_scale)
+    return args, reference_dot_scaled(args[0], x_scale, args[2].T, y_scale)
 
 
 @helion.kernel(autotune_effort="none", static_shapes=True)
@@ -1658,7 +1649,7 @@ class TestDotScaled(TestCase):
         x_bytes, y_bytes = (
             words.contiguous().view(torch.uint8)[:, :8] for words in (x_scale, y_scale)
         )
-        expected = _reference_dot_scaled(shifted(x), x_bytes, shifted(y).T, y_bytes)
+        expected = reference_dot_scaled(shifted(x), x_bytes, shifted(y).T, y_bytes)
         torch.testing.assert_close(result, expected, atol=2e-2, rtol=1e-2)
 
     @requires_packed_mxfp8_target
@@ -1685,7 +1676,7 @@ class TestDotScaled(TestCase):
         torch.manual_seed(1)
         one_row = torch.randint(124, 130, (1, 8), device=DEVICE, dtype=torch.uint8)
         y_bytes = y_scale.contiguous().view(torch.uint8)[:, :8]
-        expected = _reference_dot_scaled(x, one_row.expand(128, 8), y.T, y_bytes)
+        expected = reference_dot_scaled(x, one_row.expand(128, 8), y.T, y_bytes)
         code, result = code_and_output(
             packed_mxfp8_gemm, (x, pack_e8m0_scales(one_row), y, y_scale)
         )
@@ -2048,11 +2039,10 @@ class TestDotScaled(TestCase):
         )
 
         result = scaled_kernel(x, x_scale, y, y_scale)
-        expected = _reference_dot_scaled(x, x_scale, y, y_scale)
+        expected = reference_dot_scaled(x, x_scale, y, y_scale)
         torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-3)
 
     @requires_sm100
-    @skipIfRefEager("the reference dot_scaled does not unpack mixed fp4 formats")
     def test_mixed_formats(self):
         """fp8 x packed fp4 (K counted per element), and bf16 with no scale."""
         if _get_backend() == "cute":
@@ -2092,9 +2082,7 @@ class TestDotScaled(TestCase):
         torch.manual_seed(0)
         y = torch.randint(0, 256, (K // 2, N), device=DEVICE, dtype=torch.uint8)
         y_scale = torch.full((N, K // 32), 127, device=DEVICE, dtype=torch.uint8)
-        values = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=DEVICE)
-        codes = torch.stack([y & 15, y >> 4], 1).flatten(0, 1).long()
-        w = torch.where(codes >= 8, -values[codes % 8], values[codes % 8])
+        w = decode_e2m1(y, 0)
         x8 = (torch.randn(M, K, device=DEVICE) * 0.5).to(torch.float8_e4m3fn)
         x_scale = torch.full((M, K // 32), 127, device=DEVICE, dtype=torch.uint8)
         result = fp8_fp4(x8, x_scale, y, y_scale)

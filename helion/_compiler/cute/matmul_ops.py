@@ -279,8 +279,8 @@ def _cute_dot_scaled_operand(
     (0: mat1 ``[M, K]``, 3: mat2 ``[K, N]``) at this thread's coordinates.
 
     The scale (``[M, K // group]`` / ``[N, K // group]`` e8m0 bytes, the factor
-    ``2 ** (byte - 127)``) is read at the thread's own row and K coordinates
-    divided by the group.  ``expose_dot_scaled_scales`` hands it the scale
+    ``2 ** (byte - 127)``, NaN for byte 255) is read at the thread's own row and
+    K coordinates divided by the group.  ``expose_dot_scaled_scales`` hands it the scale
     tensor in place of the scale tile when both are full K slices indexed by
     the operand's own row tile; anything else is refused.
     """
@@ -304,7 +304,10 @@ def _cute_dot_scaled_operand(
             "cute", f"hl.dot_scaled {fmt} operand of dtype {data.dtype}"
         )
     if scale.dtype is not torch.uint8:
-        raise exc.BackendUnsupported("cute", "hl.dot_scaled scales other than e8m0")
+        raise exc.BackendUnsupported(
+            "cute",
+            f"hl.dot_scaled scales of dtype {scale.dtype} (E8M0 as uint8 bytes only)",
+        )
     if not (
         isinstance(scale_node, torch.fx.Node) and scale_node.target is _host_tensor
     ):
@@ -337,8 +340,8 @@ def _cute_dot_scaled_operand(
     )
     # Lanes past the row tile or past K (padded to a power of two) hold a
     # zero operand element; their scale must stay finite, since a byte past
-    # the scale tensor's last group (255 decodes to 2**128, infinite in fp32)
-    # would make the product 0 * inf = NaN.
+    # the scale tensor's last group (255 is E8M0's NaN) would make the product
+    # NaN.
     masks = [
         mask
         for block_id in (row_block_id, k_block_id)
@@ -346,9 +349,14 @@ def _cute_dot_scaled_operand(
     ]
     if masks:
         scale_load = f"({scale_load} if {' and '.join(masks)} else cutlass.Uint8(127))"
+    # E8M0: 2 ** (byte - 127), and NaN for byte 255 (as ``hl.dot_scaled`` documents).
+    byte = state.codegen.lift(
+        expr_from_string(scale_load), dce=True, prefix="scale_byte"
+    ).id
     factor = expr_from_string(
-        f"cute.math.exp2(cutlass.Float32({scale_load}) - cutlass.Float32(127.0),"
-        " fastmath=False)"
+        f"(cutlass.Float32(float('nan')) if {byte} == cutlass.Uint8(255) else"
+        f" cute.math.exp2(cutlass.Float32({byte}) - cutlass.Float32(127.0),"
+        " fastmath=False))"
     )
     data_ast = state.ast_args[position]
     if not isinstance(data_ast, ast.AST):
