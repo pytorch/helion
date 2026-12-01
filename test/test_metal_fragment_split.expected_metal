@@ -43,6 +43,18 @@ inline common_dtype<T, U> floor_divide(T x, U y) {
 using namespace c10::metal;
 using namespace metal;
 #include <metal_simdgroup_matrix>
+inline float helion_bf16_rne(float v) {
+    uint u = as_type<uint>(v);
+    uint r = (u & 0x7FFFFFFFu) > 0x7F800000u ? (u | 0x00400000u) : u + 0x7FFFu + ((u >> 16) & 1u);
+    return as_type<float>(r & 0xFFFF0000u);
+}
+template <typename T>
+inline bfloat helion_bf16_cast(T v) {
+    return as_type<bfloat>(ushort(as_type<uint>(helion_bf16_rne(float(v))) >> 16));
+}
+inline bfloat helion_bf16_cast(bfloat v) {
+    return v;
+}
 template <typename T, typename O>
 inline auto _helion_masked(T v, bool m, O other) {
     return m ? v : other;
@@ -155,9 +167,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -196,9 +208,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -237,9 +249,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -278,9 +290,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -338,9 +350,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -379,9 +391,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -420,9 +432,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -461,9 +473,9 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
                     auto v_36 = (v_34 * v_35);
                     auto v_37 = _helion_table_0[v_8];
                     auto v_38 = (v_37 * v_36);
-                    auto v_39 = static_cast<bfloat>(static_cast<float>(v_38));
-                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : static_cast<bfloat>(static_cast<float>(0)));
-                    auto _mpp_fv_0 = static_cast<bfloat>(static_cast<float>(_mask_to_1));
+                    auto v_39 = helion_bf16_cast(v_38);
+                    auto _mask_to_1 = ((mask_2 && mask_1) ? v_39 : helion_bf16_cast(0));
+                    auto _mpp_fv_0 = helion_bf16_cast(_mask_to_1);
                     _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_mpp_fv_0);
                 }
                 {
@@ -494,7 +506,7 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
             auto mask_0 = (indices_0 < 8);
             auto indices_1 = ((offset_1 + (tid[0] * 8)) + lane_1);
             auto mask_1 = ((tid[0] < 2) && (indices_1 < 48));
-            auto v_40 = static_cast<bfloat>(static_cast<float>(_fv));
+            auto v_40 = helion_bf16_cast(_fv);
             if ((mask_0 & mask_1)) {
                 out[((indices_0 * 48) + indices_1)] = v_40;
             }
@@ -511,7 +523,7 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
             auto mask_0 = (indices_0 < 8);
             auto indices_1 = ((offset_1 + (tid[0] * 8)) + lane_1);
             auto mask_1 = ((tid[0] < 2) && (indices_1 < 48));
-            auto v_40 = static_cast<bfloat>(static_cast<float>(_fv));
+            auto v_40 = helion_bf16_cast(_fv);
             if ((mask_0 & mask_1)) {
                 out[((indices_0 * 48) + indices_1)] = v_40;
             }
@@ -528,7 +540,7 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
             auto mask_0 = (indices_0 < 8);
             auto indices_1 = ((offset_1 + (tid[0] * 8)) + lane_1);
             auto mask_1 = ((tid[0] < 2) && (indices_1 < 48));
-            auto v_40 = static_cast<bfloat>(static_cast<float>(_fv));
+            auto v_40 = helion_bf16_cast(_fv);
             if ((mask_0 & mask_1)) {
                 out[((indices_0 * 48) + indices_1)] = v_40;
             }
@@ -545,7 +557,7 @@ constant float _helion_table_0[16] = {0.0f, 3.0517578125e-05f, 6.103515625e-05f,
             auto mask_0 = (indices_0 < 8);
             auto indices_1 = ((offset_1 + (tid[0] * 8)) + lane_1);
             auto mask_1 = ((tid[0] < 2) && (indices_1 < 48));
-            auto v_40 = static_cast<bfloat>(static_cast<float>(_fv));
+            auto v_40 = helion_bf16_cast(_fv);
             if ((mask_0 & mask_1)) {
                 out[((indices_0 * 48) + indices_1)] = v_40;
             }

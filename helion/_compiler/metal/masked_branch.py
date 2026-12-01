@@ -123,12 +123,13 @@ def _lane_call(call: ast.Call) -> bool:
 
 
 def _cast_operand(expr: ast.expr) -> ast.expr | None:
-    """The value *expr* casts, ``static_cast<float>(x)`` or ``float(x)``."""
+    """The value *expr* casts, ``static_cast<float>(x)``, ``float(x)`` or
+    ``helion_bf16_cast(x)`` (``BF16_CAST``, which keeps a zero's sign)."""
     if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
         name, args = expr.func.id, expr.args
         if name == "static_cast" and len(args) == 2:
             return args[1]
-        if name in _SCALAR_TYPES and len(args) == 1:
+        if (name in _SCALAR_TYPES or name == BF16_CAST) and len(args) == 1:
             return args[0]
     return None
 

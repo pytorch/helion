@@ -6,6 +6,7 @@ code and MSL."""
 from __future__ import annotations
 
 import contextlib
+import math
 import re
 from typing import TYPE_CHECKING
 from unittest import mock
@@ -184,6 +185,25 @@ def filled(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
         out[tile_m, tile_n] = acc
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def matmul_beside_fill(
+    x: torch.Tensor, y: torch.Tensor, fill: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """x @ y beside a bfloat tile filled with ``fill[0]``, a float the
+    kernel reads, which ``hl.full`` converts as ``bfloat(value)``."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    flat = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc
+        flat[tile_m, tile_n] = hl.full([tile_m, tile_n], fill[0], dtype=torch.bfloat16)
+    return out, flat
 
 
 def nvfp4_cpu_args(rows: int = 8) -> tuple[torch.Tensor, ...]:
@@ -532,3 +552,59 @@ def chained_rhs(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tens
             acc = torch.addmm(acc, w[:, tile_m], torch.exp(s))
         out[:, tile_n] = acc
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True, fast_math=True)
+def gqa_causal(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor
+) -> torch.Tensor:
+    """Causal grouped-query attention, bfloat in and out: ``q_in`` [B, H, L,
+    D] over ``k_in``, ``v_in`` [B, Hkv, L, D], the ``H // Hkv`` query heads
+    of a KV head one after another along the rows of one group, each row
+    tile's KV loop ending at its last row's position (a bound the tile
+    computes), P rounded to bfloat for its matmul with V."""
+    b, h, seq, d = q_in.shape
+    hkv = k_in.size(1)
+    head_dim = hl.specialize(d)
+    rep = h // hkv
+    q_view = q_in.reshape([b * hkv, rep * seq, head_dim])
+    k_view = k_in.reshape([b * hkv, seq, head_dim])
+    v_view = v_in.reshape([b * hkv, seq, head_dim])
+    out = torch.empty_like(q_view)
+    qk_scale = 1.0 / math.sqrt(head_dim) * 1.44269504  # 1/log(2)
+    block_m = hl.register_block_size(rep * seq)
+    for tile_b, tile_m in hl.tile([b * hkv, rep * seq], block_size=[1, block_m]):
+        row0 = tile_m.begin % seq
+        qpos = tile_m.index % seq
+        m_i = hl.full([tile_b, tile_m], -1.0e30, dtype=F32)
+        l_i = torch.full_like(m_i, 1.0)
+        acc = hl.zeros([tile_b, tile_m, head_dim], dtype=F32)
+        q = q_view[tile_b, tile_m, :]
+        for tile_n in hl.tile(0, row0 + block_m):
+            k = k_view[tile_b, tile_n, :]
+            qk = torch.bmm(q, k.transpose(1, 2), F32) * qk_scale
+            visible = tile_n.index[None, None, :] <= qpos[None, :, None]
+            qk = torch.where(visible, qk, float("-inf"))
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, :, None])
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            v = v_view[tile_b, tile_n, :]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out.view(q_in.size())
+
+
+def gqa_causal_reference(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``gqa_causal``'s result in float64 on the CPU."""
+    rep = q.size(1) // k.size(1)
+    qd = q.cpu().double()
+    kd, vd = (t.cpu().double().repeat_interleave(rep, 1) for t in (k, v))
+    s = qd @ kd.transpose(-1, -2) / math.sqrt(q.size(-1))
+    seq = q.size(2)
+    hidden = torch.arange(seq)[None, :] > torch.arange(seq)[:, None]
+    return torch.softmax(s.masked_fill(hidden, float("-inf")), -1) @ vd

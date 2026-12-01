@@ -42,10 +42,13 @@ from helion._testing.metal_fragment import fp8_rows
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import gqa_causal
+from helion._testing.metal_fragment import gqa_causal_reference
 from helion._testing.metal_fragment import held_bfloat
 from helion._testing.metal_fragment import jagged_args
 from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
+from helion._testing.metal_fragment import matmul_beside_fill
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
@@ -723,6 +726,39 @@ class TestFragmentMma(unittest.TestCase):
         out, msl = _run(chained_rhs, args, fragment_config([16, 16]))
         x, y, w = (a.cpu().double() for a in args)
         self._close(out, w @ torch.exp(x @ y))
+
+    def test_bfloat_conversions(self) -> None:
+        """Causal GQA attention (``gqa_causal``, bfloat, 4 query heads over
+        2 KV heads of 128 positions, head_dim 128) in 64x64 tiles on one
+        SIMD group, the row tiles the grid's fast axis: Metal compiles some
+        of its conversions to bfloat (the bfloat output's) as conversions to
+        half there, so they all round in integer arithmetic."""
+        q = torch.randn(1, 4, 128, 128, device=DEVICE).mul(4).to(torch.bfloat16)
+        k, v = (
+            torch.randn(1, 2, 128, 128, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        )
+        config = fragment_config(
+            [64, 64], loop_orders=[[1, 0]], metal_fragment_hoist=False
+        )
+        out, msl = _run(gqa_causal, (q, k, v), config)
+        self._close(out, gqa_causal_reference(q, k, v), tol=2e-2)
+        self.assertEqual(msl.count("static_cast<bfloat>"), 0)
+
+    def test_bfloat_fill(self) -> None:
+        """A fill (``hl.full``'s ``bfloat(value)``) in a kernel with
+        fragment runs rounds as torch does, a float subnormal included."""
+        x = torch.randn(32, 64, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(64, 32, device=DEVICE, dtype=torch.bfloat16)
+        fill = torch.tensor([2.0**-127, 1.0], device=DEVICE)
+        (out, flat), _, msl = run_with_msl(
+            matmul_beside_fill, (x, y, fill), fragment_config([32, 32, 32])
+        )
+        self._close(cast("torch.Tensor", out), x.cpu().double() @ y.cpu().double())
+        expected = fill[:1].cpu().to(torch.bfloat16).expand(32, 32)
+        got = cast("torch.Tensor", flat).cpu()
+        self.assertTrue(torch.equal(got.view(torch.int16), expected.view(torch.int16)))
+        self.assertIn("helion_bf16_cast(", msl)
 
     def test_hoist_k_tail(self) -> None:
         """A hoisted operand over a K of 12 in a K tile of 16: its elements

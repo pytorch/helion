@@ -60,12 +60,15 @@ from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
 from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
+from .lane_fold import BF16_CAST
 from .lane_fold import BF16_TRUNC
 from .lane_fold import BF16_TRUNC_PREAMBLE
 from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import names_in
+from .lane_fold import round_bf16_casts
+from .lane_fold import round_bf16_scalar_casts
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
@@ -482,8 +485,6 @@ def _generate_msl_kernel(
     the args, apart from the ``by_value`` parameters: runtime scalars, each
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
     """
-    from .lane_fold import BF16_CAST
-    from .lane_fold import round_bf16_scalar_casts
     from .mpp_matmul import BF16_CAST_PREAMBLE
     from .mpp_matmul import ROUND
     from .mpp_matmul import ROUND_PREAMBLE
@@ -553,6 +554,14 @@ def _generate_msl_kernel(
             if isinstance(arg, torch.Tensor) and arg.ndim == 0
         ),
     )
+    if _matmul_kinds(body_stmts)[1]:
+        # In a kernel with fragment runs, Metal compiles some conversions
+        # from float to bfloat as conversions to half: the bfloat holds the
+        # value's half bits (an attention's P operand, its output), at some
+        # configs only, as the code around the conversion varies.  Each
+        # conversion to bfloat there rounds in integer arithmetic, as lane
+        # copies' and register runs' do (BF16_CAST).
+        body_stmts = round_bf16_casts(body_stmts)
     msl_parts: list[str] = [
         "#include <metal_stdlib>",
         # The c10 helpers the kernel uses, once the rest is known
