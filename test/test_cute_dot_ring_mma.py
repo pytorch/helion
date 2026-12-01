@@ -26,6 +26,9 @@ from helion._compiler.cute.target_facts import SM8X_STATIC_SMEM_LIMIT_BYTES
 from helion._compiler.cute.target_facts import SM12X_MAX_SMEM_PER_BLOCK
 from helion._compiler.cute.target_facts import max_smem_per_block
 from helion._testing import DEVICE
+from helion._testing import PRETUNED_KERNELS_DIR
+from helion._testing import import_example
+from helion._testing import import_path
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -2302,3 +2305,45 @@ def test_ring_matches_torch_under_64_bit_indices(rows_dtype: torch.dtype) -> Non
     out = kernel(w, x)
     expected = (w.double() @ x.double()).to(torch.float16)
     torch.testing.assert_close(out.float(), expected.float(), **tolerance)
+
+
+def test_the_pretuned_gather_gemv_configs_stream_their_rows_through_the_ring() -> None:
+    """Each config of pretuned_kernels/gather_gemv_cute renders, for its input
+    on the B200, the kernel that its search timed: the gathered int8 rows on
+    the cp.async ring.  A config that lost the ring would still compute the
+    result, on scalar loads, and that is what the same config renders for a
+    vector whose data starts off a 16-byte boundary: the entry's table has
+    no config for such an input."""
+    entry = PRETUNED_KERNELS_DIR / "gather_gemv_cute"
+    heuristic = import_path(entry / "_helion_aot_gather_gemv_cute_cuda_sm100.py")
+    # A kernel of the test's own: the entry module's kernel is the one that
+    # the device tests bind.
+    kernel = import_path(
+        PRETUNED_KERNELS_DIR / "_example_kernel.py"
+    ).pretuned_cute_kernel(
+        import_example("gather_gemv").gather_gemv,
+        entry / "gather_gemv_cute.py",
+        ignore_warnings=[helion.exc.TiledKMatmulAccumulationWarning],
+    )
+    select = heuristic.autotune_gather_gemv_cute
+    idx = torch.empty(heuristic._GATHERED, dtype=torch.int64)
+
+    def render(w: Tensor, x: Tensor, tuned: dict[str, object]) -> str:
+        with mock_cuda_unavailable():
+            return cpu_bind(kernel, (w, idx, x)).to_code(helion.Config.from_dict(tuned))
+
+    sizes = heuristic._KEYS_gather_gemv_cute
+    configs = heuristic._CONFIGS_gather_gemv_cute
+    for size, tuned in zip(sizes, configs, strict=True):
+        assert tuned["cute_dot_ring_mma"] is True
+        w = torch.empty(heuristic._MATRICES, size, size, dtype=torch.int8)
+        x = torch.empty(size, dtype=torch.bfloat16)
+        assert select(w, idx, x) is tuned
+        assert "_cute_ring_cp_async_16(" in render(w, x, tuned), size
+    # The smallest input once more, with the vector as the elements of a
+    # longer one after its first: contiguous, two bytes off the boundary.
+    w = torch.empty(heuristic._MATRICES, sizes[0], sizes[0], dtype=torch.int8)
+    shifted = torch.empty(sizes[0] + 1, dtype=torch.bfloat16)[1:]
+    assert shifted.is_contiguous() and shifted.data_ptr() % 16 == 2
+    assert select(w, idx, shifted) is None
+    assert "_cute_ring_cp_async_16(" not in render(w, shifted, configs[0])

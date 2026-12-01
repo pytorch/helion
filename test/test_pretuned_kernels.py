@@ -71,10 +71,11 @@ def _current_compute_capability() -> str | None:
 
 
 def _skip_unless_sm100(test: unittest.TestCase) -> None:
-    """Skip a device test of the norm backward entries elsewhere than on the
-    GPU their tables are for: an entry takes the file of its GPU's own compute
-    capability, so another one of the family (SM103) has no table. The GPU is
-    the current one, which holds the tensors that the tests make."""
+    """Skip a device test of an entry for an example's kernel (norm backward,
+    gather_gemv) elsewhere than on the GPU its table is for: an entry takes
+    the file of its GPU's own compute capability, so another one of the
+    family (SM103) has no table. The GPU is the current one, which holds the
+    tensors that the tests make."""
     if (
         not is_cuda()
         or get_hardware_info(
@@ -82,7 +83,9 @@ def _skip_unless_sm100(test: unittest.TestCase) -> None:
         ).compute_capability
         != "sm100"
     ):
-        test.skipTest("The norm backward entries are pretuned for NVIDIA SM100 alone.")
+        test.skipTest(
+            "The entries for examples' kernels are pretuned for NVIDIA SM100 alone."
+        )
 
 
 def _pretuned_kernel_directory(name: str) -> Path:
@@ -359,6 +362,102 @@ def test_norm_bwd_cute_is_its_examples_kernel_with_a_config_per_input(
     tensors[1] = torch.empty(n, m).T
     assert tensors[1].shape == (m, n)
     assert select(*tensors, *arguments[count:]) is None
+
+
+_GATHER_GEMV_DTYPES = (torch.int8, torch.int64, torch.bfloat16)
+
+
+def _gather_gemv_arguments(
+    size: int,
+    *,
+    matrices: int = 8,
+    gathered: int = 2,
+    dtypes: tuple[torch.dtype, ...] = _GATHER_GEMV_DTYPES,
+    strided: int | None = None,
+    shifted: int | None = None,
+) -> tuple[object, ...]:
+    """What the gather_gemv heuristic reads of a call's arguments ``(w, idx,
+    x)``: the shape, dtype, layout and address of each tensor.  The tensor at
+    position ``strided`` is not contiguous, and the data of the one at
+    position ``shifted`` starts two bytes past a 16-byte boundary."""
+    extents = [(matrices, size, size), (gathered,), (size,)]
+    return tuple(
+        SimpleNamespace(
+            shape=torch.Size(extent),
+            dtype=dtype,
+            is_contiguous=lambda contiguous=position != strided: contiguous,
+            data_ptr=lambda address=4096 + 2 * (position == shifted): address,
+        )
+        for position, (extent, dtype) in enumerate(zip(extents, dtypes, strict=True))
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> None:
+    name = "gather_gemv_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    runner = _import_pretuned_runner()
+    kernel = module.gather_gemv_cute
+    # One definition: the example's function, for the CuTe backend, under the
+    # structural policy that the configs were searched in, bound per shape.
+    assert kernel.fn is import_example("gather_gemv").gather_gemv.fn
+    assert kernel.settings.backend == "cute"
+    assert kernel.cute_structural_policy == module._example_kernel.SEARCH_POLICY
+    assert kernel.settings.static_shapes is True
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"b200"}
+    # A config for each of the benchmark's inputs, which main() sweeps.
+    keys = heuristic._KEYS_gather_gemv_cute
+    configs = heuristic._CONFIGS_gather_gemv_cute
+    select = heuristic.autotune_gather_gemv_cute
+    assert keys == module.SHAPES and len(configs) == len(keys)
+    assert (heuristic._MATRICES, heuristic._GATHERED) == (
+        module.MATRICES,
+        module.GATHERED,
+    )
+    for index, size in enumerate(keys):
+        assert select(*_gather_gemv_arguments(size)) is configs[index]
+    # ... and for no other input: another size, another count of matrices
+    # (eight of S = 16384 have 2**31 elements, which takes 64-bit indices) or
+    # of gathered ones, another dtype of any tensor, a tensor that is not
+    # contiguous, weights or a vector whose data starts off a 16-byte
+    # boundary (the ring loads 16-byte packets of both; the indices' address
+    # does not count).
+    size = keys[0]
+    assert select(*_gather_gemv_arguments(size + 256)) is None
+    assert select(*_gather_gemv_arguments(size, matrices=4)) is None
+    assert select(*_gather_gemv_arguments(size, gathered=3)) is None
+    for position, other in enumerate((torch.bfloat16, torch.int32, torch.float16)):
+        dtypes = (
+            *_GATHER_GEMV_DTYPES[:position],
+            other,
+            *_GATHER_GEMV_DTYPES[position + 1 :],
+        )
+        assert select(*_gather_gemv_arguments(size, dtypes=dtypes)) is None
+    for position in range(3):
+        assert select(*_gather_gemv_arguments(size, strided=position)) is None
+    for position, expected in enumerate((None, configs[0], None)):
+        assert select(*_gather_gemv_arguments(size, shifted=position)) is expected
+    # (The same with tensors: the vector as every other element of a longer
+    # one.)
+    w, idx, x = (
+        torch.empty(argument.shape, dtype=argument.dtype)
+        for argument in _gather_gemv_arguments(size)
+    )
+    assert select(w, idx, x) is configs[0]
+    strided = torch.empty(2 * size, dtype=torch.bfloat16)[::2]
+    assert strided.shape == x.shape
+    assert select(w, idx, strided) is None
+    # (... and as the elements of a longer one after its first: contiguous,
+    # two bytes off the boundary.)
+    shifted = torch.empty(size + 1, dtype=torch.bfloat16)[1:]
+    assert shifted.shape == x.shape and shifted.is_contiguous()
+    assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 2
+    assert select(w, idx, shifted) is None
+    # The baseline on the Triton backend has a config for each input too.
+    assert list(module._TRITON_CONFIGS) == keys
 
 
 @pytest.mark.cpu_only
@@ -2112,6 +2211,83 @@ class TestPretunedCuteCodegen(TestCase):
             actual = kernel(shifted(grad_out), shifted(x), weight, rsqrt)
             for got, want in zip(actual, expected, strict=True):
                 torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute(self) -> None:
+        """The gather_gemv entry runs its example's kernel with the config of
+        its table: an input of the table does not search."""
+        _skip_unless_sm100(self)
+        name = "gather_gemv_cute"
+        module = _import_pretuned_kernel_module(name)
+        heuristic = _import_pretuned_heuristic(name)
+        kernel = module.gather_gemv_cute
+        kernel.reset()
+        searched = AssertionError("an input of the table searched")
+        with patch.object(
+            module._example_kernel, "default_autotuner_fn", side_effect=searched
+        ):
+            module.correctness_check()
+        (bound,) = kernel._bound_kernels.values()
+        self.assertEqual(
+            bound._config,
+            helion.Config.from_dict(heuristic._CONFIGS_gather_gemv_cute[0]),
+        )
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute_at_the_other_inputs(self) -> None:
+        """Every config of the gather_gemv table compiles and computes the
+        result of its input (``main()`` times the configs on weights of
+        zeros): the inputs after the smallest, which test_gather_gemv_cute
+        runs.  The largest takes 2 GiB of weights and as much again for the
+        reference of one gathered matrix."""
+        _skip_unless_sm100(self)
+        name = "gather_gemv_cute"
+        module = _import_pretuned_kernel_module(name)
+        heuristic = _import_pretuned_heuristic(name)
+        kernel = module.gather_gemv_cute
+        table = dict(
+            zip(
+                heuristic._KEYS_gather_gemv_cute,
+                heuristic._CONFIGS_gather_gemv_cute,
+                strict=True,
+            )
+        )
+        searched = AssertionError("an input of the table searched")
+        with patch.object(
+            module._example_kernel, "default_autotuner_fn", side_effect=searched
+        ):
+            for size in module.SHAPES[1:]:
+                with self.subTest(size=size):
+                    module.correctness_check([size])
+        # The kernel that an input bound has that input's config.
+        bound_configs = {
+            int(bound.fake_args[2].shape[0]): bound._config
+            for bound in kernel._bound_kernels.values()
+        }
+        for size in module.SHAPES[1:]:
+            with self.subTest(size=size):
+                self.assertEqual(
+                    bound_configs[size], helion.Config.from_dict(table[size])
+                )
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute_triton_baseline(self) -> None:
+        """The baseline of the gather_gemv entry on the Triton backend, which
+        only ``main()`` runs, compiles with each of its checked-in configs and
+        computes the result of its input."""
+        _skip_unless_sm100(self)
+        module = _import_pretuned_kernel_module("gather_gemv_cute")
+        for size in module.SHAPES:
+            with self.subTest(size=size):
+                args, expected = module._random_case(size)
+                baseline = module._helion_triton(size)
+                module._assert_close(baseline(*args), expected)
+                (bound,) = baseline._bound_kernels.values()
+                self.assertEqual(
+                    bound._config, helion.Config(**module._TRITON_CONFIGS[size])
+                )
 
     def test_b200_kernels_are_registered(self) -> None:
         runner = _import_pretuned_runner()
