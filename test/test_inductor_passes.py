@@ -1667,6 +1667,69 @@ class TestLayoutSplit(TestCase):
         with V.set_graph_handler(SimpleNamespace(current_node=transposed)):
             self.assertIsNone(HelionChoices.layout_split(4 * 94828, 8, 47))
 
+    @staticmethod
+    def statistics(x):
+        return torch.var_mean(x, [0, 2, 3], correction=0)
+
+    # The first kernel of a layout split, persistent over runs of 196, takes
+    # the mean of x * (1 / 256) where the sum of x overflows (SPLIT_LAYOUT,
+    # HelionKernel.welford()): runs of 196 values of 2**1018 summed to inf,
+    # and the mean was inf. Elsewhere it keeps sum(x) / 196. Both sums come
+    # before either division, so a config that rolls r takes them in one
+    # sweep, and the config spec keeps the parent's load slots.
+    SCALED_SUM = re.compile(
+        r"(tmp\d+) = hl\.full\(\[\], 0\.00390625, dtype=torch\.float64\)\n"
+        r"\s+(tmp\d+) = tmp0 \* \1\n"
+        r"\s+(tmp\d+) = torch\.sum\(\2, -1\)\n"
+        r"\s+(tmp\d+) = torch\.sum\(tmp0, -1\)\n"
+        r"\s+(tmp\d+) = (tmp\d+) \* \1\n"
+        r"\s+(tmp\d+) = \3 / \5\n"
+        r"\s+(tmp\d+) = \4 / \6\n"
+        r"\s+(tmp\d+) = torch\.isinf\(\8\)\n"
+        r"\s+(tmp\d+) = torch\.isnan\(\8\)\n"
+        r"\s+(tmp\d+) = torch\.logical_or\(\9, \10\)\n"
+        r"\s+tmp\d+ = torch\.where\(\11, \7, \8\)\n"
+    )
+
+    def test_a_persistent_first_kernel_scales_its_mean(self):
+        # An fp64 [8, 1024, 14, 14] over N, H and W, which Inductor would not
+        # split, and a [256, 8, 14, 14], which it would; a var_mean over the
+        # last dim of the runs, Inductor's persistent kernel, keeps its sum
+        # of x.
+        for shape in ((8, 1024, 14, 14), (256, 8, 14, 14)):
+            with self.subTest(shape=shape):
+                x = cuda_tensor(*shape, dtype=torch.float64)
+                first, *_ = helion_sources(self.statistics, x, backend="triton")
+                self.assertRegex(first, self.SCALED_SUM)
+        x = cuda_tensor(8192, 196, dtype=torch.float64)
+        fn = functools.partial(torch.var_mean, dim=-1, correction=0)
+        (source,) = helion_sources(fn, x, backend="triton")
+        self.assertIn("torch.sum(tmp0, -1)", source)
+        self.assertNotIn("0.00390625", source)
+
+        # So does a persistent var_mean over runs of 196 that reads the split's
+        # variance, its m2 / N inlined, whose origins hold the split's FX
+        # node: of 1024 outputs, and of 8192, the split's first kernel's shape.
+        def chained(x, z):
+            var, mean = self.statistics(x)
+            scale = var[:, None] if z.dim() == 2 else var[None, :, None]
+            return (mean, *torch.var_mean(z * scale, -1, correction=0))
+
+        x = cuda_tensor(8, 1024, 14, 14, dtype=torch.float64)
+        for shape in ((1024, 196), (8, 1024, 196)):
+            with self.subTest(consumer=shape):
+                z = cuda_tensor(*shape, dtype=torch.float64)
+                first, _, later = helion_sources(chained, x, z, backend="triton")
+                self.assertRegex(first, self.SCALED_SUM)
+                self.assertNotIn("0.00390625", later)
+
+    @skipUnlessCuteAvailable("the CuTe backend's layout split")
+    def test_a_persistent_first_kernel_scales_its_mean_under_cute(self):
+        # The CuTe backend splits a [16, 1024, 14, 14] (layout_split_pays()).
+        x = cuda_tensor(16, 1024, 14, 14, dtype=torch.float64)
+        first, *_ = helion_sources(self.statistics, x, backend="cute")
+        self.assertRegex(first, self.SCALED_SUM)
+
     def test_memory_order(self):
         # The dims of a C-order contiguous layout by stride, outermost first:
         # 100352*y + c + 64*r over y of 1024, c of 64 and r of 1568. None for

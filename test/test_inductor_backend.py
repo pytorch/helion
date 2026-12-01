@@ -4101,6 +4101,35 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("for tile_z, tile_y, tile_x in hl.tile([8, 4, 151]):", first)
         self.assertNotIn("//", first)
 
+    def test_layout_split_in_a_subgraph_scales_its_mean(self):
+        # The first kernel of a layout split in a cond's branch takes the
+        # scaled mean where a run's sum overflows, as the enclosing graph's
+        # does (first_kernel_of_layout_split()), also where the branch reads
+        # an unrealized output of the enclosing graph's split of the same
+        # shape: the IR nodes of a branch list the cond's origins first, that
+        # split's FX node among them, before the branch's own.
+        def branch(z, scale):
+            return torch.var_mean(
+                z * scale[None, :, None, None], [0, 2, 3], correction=0
+            )
+
+        def other_branch(z, scale):
+            return branch(-z, scale)
+
+        def fn(x, z, pred):
+            var, _ = torch.var_mean(x, [0, 2, 3], correction=0)
+            return torch.cond(pred, branch, other_branch, (z, var))
+
+        x, z = (
+            torch.randn(8, 1024, 14, 14, device=DEVICE, dtype=torch.float64)
+            for _ in range(2)
+        )
+        pred = torch.tensor(True, device=DEVICE)
+        sources = self.compile(fn, x, z, pred, tol=1e-9)
+        # The enclosing graph's first kernel and each branch's.
+        guarded = [s for s in sources if "0.00390625" in s and "torch.isinf(" in s]
+        self.assertEqual(len(guarded), 3)
+
     @parametrize("case", ["persistent", "looped"])
     def test_outer_reductions(self, case):
         # Reductions over the outer dim of [1000, 100] (Inductor's hint OUTER),
@@ -5019,6 +5048,46 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         for path, module in modules.items():
             self.assertIs(module.kernel.settings, own_settings[path])
             self.assertEqual(module.kernel._bound_kernels, {})
+
+    @skipIfRefEager("reference mode searches no config")
+    def test_tuner_process_module_global(self):
+        # A kernel that reads a global of its module, whose generated code
+        # imports the module by name: the tuner process's side, run here on
+        # a PyCodeCache of its own, loads the module again under that name.
+        module = PyCodeCache.load(
+            "import torch, helion, helion.inductor.tuner, helion.language as hl\n"
+            "SCALE = 2.0\n"
+            "@helion.kernel(static_shapes=True, autotune_effort='quick',\n"
+            "               autotuner_fn=helion.inductor.tuner.autotuner_fn)\n"
+            "def kernel(x: torch.Tensor) -> torch.Tensor:\n"
+            "    out = torch.empty_like(x)\n"
+            "    for tile in hl.tile(x.size(0)):\n"
+            "        out[tile] = x[tile] * SCALE\n"
+            "    return out\n"
+        )
+
+        def stand_in(bound_kernel, args, **kwargs):
+            self.assertIsNot(bound_kernel.kernel, module.kernel)
+            config = bound_kernel.config_spec.default_config()
+            self.assertIn("as _source_module\n", bound_kernel.to_triton_code(config))
+            bound_kernel.compile_config(config)
+            return SimpleNamespace(autotune=lambda skip_cache: config)
+
+        def request(process, request, name):
+            try:
+                with (
+                    patch.object(tuner, "_in_tuner", True),
+                    patch.object(tuner, "default_autotuner_fn", stand_in),
+                    patch.object(PyCodeCache, "modules_no_attr", {}),
+                ):
+                    return tuner._reply(pickle.loads(request))
+            finally:
+                sys.modules[module.__name__] = module
+
+        self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
+        self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
+        x = torch.randn(1000, device=DEVICE)
+        torch.testing.assert_close(module.kernel(x), x * 2.0)
 
     @skipIfRefEager("reference mode searches no config")
     def test_tuner_process_declined(self):
