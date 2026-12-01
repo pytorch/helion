@@ -14,10 +14,12 @@ from helion import exc
 from helion._compiler.metal.backend import MetalBackend
 from helion._compiler.metal.backend import _lane_floor
 from helion._compiler.metal.lane_fold import unroll_lane_folds
+from helion._compiler.metal.mpp_matmul import _jam_lane_loop
 from helion._compiler.metal.mpp_matmul import names_read
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.metal import render_msl
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -318,3 +320,52 @@ def test_rolled_reduction_under_an_if_rejected() -> None:
         with pytest.raises(exc.BackendUnsupported, match=match):
             bound.to_code(config)
     scalar.to_code(helion.Config(block_sizes=[16], reduction_loops=[None]))
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over a ':' dim, and the row's positive elements stored
+    under an if on each element of that dim."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        row = x[tile_m, :]
+        out[tile_m] = row.float().sum(-1)
+        if row > 0:
+            kept[tile_m, :] = row
+    return out
+
+
+def test_lane_fold_beside_a_lane_dependent_if_rejected() -> None:
+    """A row walked in lanes (1024 elements on 32 threads) sums through a
+    jam of its lane loop, which can't copy an if on the row's elements per
+    lane: refused, rather than an internal assertion."""
+    x = torch.empty(15, 1024, dtype=torch.float16)
+    config = helion.Config(block_sizes=[4], num_warps=4)
+    with pytest.raises(
+        exc.BackendUnsupported, match="has control flow on a lane-dependent value"
+    ):
+        render_msl(row_sums_and_positives, (x, torch.empty_like(x)), config)
+
+
+def test_lane_loops_the_jam_cant_copy_rejected() -> None:
+    """The jam copies each lane-dependent statement per lane: a ``while``
+    that reads a lane-dependent value in a folded lane loop, and an ``if``
+    on one in a lane loop around an MPP op, are refused."""
+    body = ast.parse(
+        "for slice_lane_0 in range(2):\n"
+        "    v = tl.load(x + slice_lane_0)\n"
+        "    while v:\n"
+        "        v = v - 1\n"
+        "    s = _metal_lane_fold('sum', v, slice_lane_0, 'float')\n"
+    ).body
+    with pytest.raises(exc.BackendUnsupported, match=r"\(while v:\)"):
+        unroll_lane_folds(body, names_read)
+    (loop,) = ast.parse(
+        "for lane_0 in range(2):\n"
+        "    v = tl.load(x + lane_0)\n"
+        "    if v:\n"
+        "        tl.store(x + lane_0, v)\n"
+    ).body
+    assert isinstance(loop, ast.For)
+    with pytest.raises(exc.BackendUnsupported, match=r"lane-dependent value \(v\)"):
+        _jam_lane_loop(loop, set())
