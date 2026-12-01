@@ -15,6 +15,7 @@ import sympy
 import torch
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.convert_frame import compile_lock
+from torch.utils._pytree import tree_leaves
 
 from .. import exc
 from .. import language as language_module
@@ -927,6 +928,19 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.NestedKernelCallsNotSupported
 
         if (
+            self.device_loop_depth == 0
+            and isinstance(func, CallableType)
+            and is_api_func(func.value)
+            and any(keyword.arg is None for keyword in node.keywords)
+        ):
+            # Host code generation binds an API call's keywords by name; device
+            # code (WalkDeviceAST.visit_Call) expands ``**`` itself.
+            raise exc.InvalidAPIUsage(
+                f"hl.{func.value.__name__}() does not accept ** keyword unpacking "
+                "in host code: pass its arguments directly in the call instead."
+            )
+
+        if (
             isinstance(func, CallableType)
             and self.origin().is_device()
             and (replacement := get_device_func_replacement(func.value))
@@ -1351,6 +1365,8 @@ class TypePropagation(ast.NodeVisitor):
                 self.device_loop_count += 1
                 if len(ExtendedAST.current()) != 1:
                     raise exc.NestedGridLoop
+                assert isinstance(call_node, ast.Call)
+                self._check_root_tensor_bounds(call_node, fn.__name__)
 
         env = CompileEnvironment.current()
         outer_root_id = env.typing_root_id
@@ -1375,6 +1391,43 @@ class TypePropagation(ast.NodeVisitor):
         self.device_loop_depth -= device_loop
         env.typing_root_id = outer_root_id
         return NoType(origin=self.origin())
+
+    def _check_root_tensor_bounds(self, call: ast.Call, api_name: str) -> None:
+        """Refuse a tensor in a root loop's range that no host name holds.
+
+        The kernel loads a root loop's tensor bound (or ``hl.grid`` step) from
+        a kernel argument, which the launch passes by the host name that holds
+        the tensor: a kernel argument, a global, a host variable or an element
+        of one.  Call this once ``set_local_types`` has named the host
+        variables.  A tensor computed inside the loop call, as in
+        ``hl.tile(b[0])``, has no such name, and code generation would fail.
+        """
+        tensor_to_origin = self.func.tensor_to_origin
+        for arg in [*call.args, *(keyword.value for keyword in call.keywords)]:
+            if isinstance(arg, ast.Starred):
+                arg = arg.value
+            assert isinstance(arg, ExtendedAST) and arg._type_info is not None
+            for value in tree_leaves(arg._type_info.proxy()):
+                if not isinstance(value, torch.Tensor) or value in tensor_to_origin:
+                    continue
+                source = next(
+                    (
+                        node
+                        for node in ast.walk(arg)
+                        if isinstance(node, ExtendedAST)
+                        and isinstance(node._type_info, TensorType)
+                        and node._type_info.fake_value is value
+                    ),
+                    arg,
+                )
+                kind = "grid bound or step" if api_name == "grid" else "tile bound"
+                raise exc.InvalidAPIUsage(
+                    f"hl.{api_name} argument `{ast.unparse(source)}` is a tensor "
+                    f"computed in host code, inside the loop call. A {kind} must be "
+                    "an int, a SymInt or a 0-dim tensor argument (or a host "
+                    "variable that holds one): pass it to the kernel as a 0-dim "
+                    "tensor argument."
+                )
 
     def visit_While(self, node: ast.While) -> TypeInfo:
         self.visit(node.test)
