@@ -2953,7 +2953,10 @@ class SubscriptIndexing(NamedTuple):
                 if k < 0:
                     k += fake_value.size(len(index_values))
                 block_dims.append(False)
-                index_values.append(state.device_function.literal_expr(k))
+                literal = state.device_function.literal_expr(k)
+                # Counted back from a symbolic size, the index is a sum, which
+                # the offset multiplies by the dim's stride.
+                index_values.append(literal if isinstance(k, int) else f"({literal})")
             elif (group is None or not isinstance(k, torch.Tensor)) and (
                 tile_info := _get_tile_with_offset_info(k, state.fx_node, n)
             ) is not None:
