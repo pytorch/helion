@@ -29,6 +29,7 @@ from benchmarks.metal.manifest import PROVIDERS
 from benchmarks.metal.manifest import Case
 from benchmarks.metal.manifest import Kernel
 from benchmarks.metal.providers import mlx_available
+from benchmarks.metal.providers import runtime_of
 import pytest
 import torch
 from torch.testing._internal.common_utils import instantiate_parametrized_tests
@@ -152,6 +153,15 @@ class TestManifest(unittest.TestCase):
         strict = manifest.tolerance(welford, "helion", "bfloat16")
         self.assertEqual(strict, welford.tolerance["bfloat16"])
         self.assertGreater(manifest.tolerance(welford, "mlx", "bfloat16")[1], strict[1])
+
+    def test_mlx_compile_takes_mlx_tolerance(self) -> None:
+        welford = manifest.kernel("welford")
+        self.assertEqual(
+            manifest.tolerance(welford, "mlx_compile", "bfloat16"),
+            manifest.tolerance(welford, "mlx", "bfloat16"),
+        )
+        self.assertEqual(runtime_of("mlx_compile"), "mlx")
+        self.assertIn("mlx_compile", BASELINES)
 
     def test_flash_attention_takes_the_dashboard_tolerance(self) -> None:
         self.assertEqual(
@@ -882,7 +892,7 @@ class TestHarness(unittest.TestCase):
         """Every provider, Helion at each kernel's default config."""
         providers = ("torch_eager", "helion")
         if mlx_available():
-            providers += ("mlx",)
+            providers += ("mlx", "mlx_compile")
         rows = _TINY_ROWS[name]
         base = manifest.kernel(name)
         kernel = dataclasses.replace(

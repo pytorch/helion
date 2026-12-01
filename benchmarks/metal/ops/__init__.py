@@ -10,7 +10,8 @@ positionally in the order ``inputs`` returns them:
 - ``eager(*inputs)``: the PyTorch baseline the kernel's example in
   ``examples/`` checks Helion against; also what ``torch_compile`` compiles.
 - ``helion(*inputs)``: the Helion example the dashboard runs.
-- ``mlx(*inputs)``: the strongest idiomatic MLX formulation, run uncompiled.
+- ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
+  provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
 ``MODE`` is ``"fwd"`` or ``"bwd"``.  A backward operator's ``eager``,
 ``helion`` and ``mlx`` are forwards; the harness differentiates them with

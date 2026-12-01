@@ -207,8 +207,9 @@ def summarize(results: Results) -> str:
         (
             "Speedup = baseline latency / Helion latency (> 1 means Helion is "
             "faster), the median of per-block paired ratios.  Latency is a warm "
-            "single call plus synchronize.  MLX runs uncompiled (no mx.compile), "
-            "so its composed formulations are unfused."
+            "single call plus synchronize.  mlx runs MLX's formulation "
+            "uncompiled, so its composed formulations are unfused; mlx_compile "
+            "runs the same function under mx.compile."
         ),
         "",
         "## Aggregates",

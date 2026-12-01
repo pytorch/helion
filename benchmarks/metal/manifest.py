@@ -23,11 +23,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-VERSION = "nightly-17-v4"
+VERSION = "nightly-17-v4+mlx-compile"
 TRITONBENCH_PIN = "8ef88931aec1700d9937dfbefd8fbe5e556c0361"
 MAX_NUM_INPUTS = 20  # benchmarks/run.py
-PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx")
-BASELINES = ("torch_eager", "torch_compile", "mlx")
+PROVIDERS = ("torch_eager", "torch_compile", "helion", "mlx", "mlx_compile")
+BASELINES = ("torch_eager", "torch_compile", "mlx", "mlx_compile")
 
 
 @dataclass(frozen=True)
@@ -338,8 +338,13 @@ def sentinel() -> tuple[Kernel, Case]:
 
 
 def tolerance(kernel: Kernel, provider: str, dtype: str) -> tuple[float, float]:
-    """The strict (rtol, atol) for ``provider``'s output on ``kernel``."""
-    return kernel.baseline_tolerance.get(provider, kernel.tolerance)[dtype]
+    """The strict (rtol, atol) for ``provider``'s output on ``kernel``.
+    ``mlx_compile`` runs MLX's formulation, so it takes MLX's tolerance
+    unless the kernel names one for it."""
+    tolerances = kernel.baseline_tolerance
+    if provider == "mlx_compile" and provider not in tolerances:
+        provider = "mlx"
+    return tolerances.get(provider, kernel.tolerance)[dtype]
 
 
 def manifest_hash() -> str:
