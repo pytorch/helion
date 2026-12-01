@@ -1068,9 +1068,10 @@ def register_run_thread_slots(
     }
     for block_id in sorted((reduced & grid_ids) - num_thread_blocks):
         info = env.block_sizes[block_id]
-        source = info.block_size_source
-        if info.reduction or not isinstance(source, FixedBlockSizeSource):
-            continue
+        # A grid block is no reduction dim, and every one without a
+        # num_threads slot of its own (num_thread_blocks), registered block
+        # sizes included, has a fixed size.
+        source = cast("FixedBlockSizeSource", info.block_size_source)
         size = _static_int(env, source.value)
         begin = root_tile_begin(device_ir, block_id)
         runs = (
@@ -1092,15 +1093,13 @@ def register_run_thread_slots(
 
 
 def _static_int(env: CompileEnvironment, value: object) -> int | None:
-    """``value`` (an int, a SymInt or a sympy expression) as an int, when
-    the specialization fixes it."""
+    """``value`` (an int, a SymInt or a sympy expression: its callers pass
+    nothing else) as an int, when the specialization fixes it."""
     if isinstance(value, int):
         return value
     if isinstance(value, torch.SymInt):
         value = value._sympy_()
-    if not isinstance(value, sympy.Expr):
-        return None
-    value = env.specialize_expr(value)
+    value = env.specialize_expr(cast("sympy.Expr", value))
     return int(value) if isinstance(value, (int, sympy.Integer)) else None
 
 

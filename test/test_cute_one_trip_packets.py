@@ -13,6 +13,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.cute.one_trip_packets import _trips
 from helion._compiler.cute.one_trip_packets import issue_packets_first
 from helion._testing import cpu_render_target
 from helion._testing.cute_batch_norm import batch_norm_inputs
@@ -535,3 +536,14 @@ def test_a_lane_loop_no_shared_packet_reads_keeps_its_runtime_loop() -> None:
     out = _run_with(_STORED + third)
     assert "q = _one_trip_packets_0[lane_2]" in out
     assert "for lane_3 in range(2)" in out
+
+
+def test_trips_count_a_loop_that_steps_down() -> None:
+    # The trips of range(start, stop, step): a step down counts too, a zero
+    # step none.
+    assert _trips((0, 8, 2)) == 4
+    assert _trips((0, 9, 2)) == 5
+    assert _trips((8, 0, -1)) == 8
+    assert _trips((8, 0, -3)) == 3
+    assert _trips((0, 8, -1)) == 0
+    assert _trips((0, 8, 0)) == 0
