@@ -586,6 +586,9 @@ class MppPlan:
     #: threadgroup tiles (``metal_fragment_stage``,
     #: ``fragment_mma.tile_side``).
     stage: bool = False
+    #: Whether the plan's fragment runs take the M5's 16x16 atom, decided
+    #: at codegen's first fragment group (``fragment_mma.plan_atom``).
+    nax: bool | None = None
 
     def groups(self) -> list[MppGroup]:
         """Every group that holds a cooperative tensor: each matmul's, and

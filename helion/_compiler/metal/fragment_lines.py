@@ -3,11 +3,13 @@
 A fragment group's accumulator (``fragment_mma``) is a grid of 8x8 float
 fragments in which lane ``l`` holds row ``fm`` of every fragment (``fm =
 ((l / 4) & 4) + ((l / 2) % 4)``), so the lanes holding one row differ only in
-bits 0 and 3 of ``l``.  A value over the accumulator's rows, with no column,
-is then naturally per lane: slot ``r`` of a lane holds row ``8 r + fm`` of
-the tile, the same in the four lanes of the row.  This module keeps such
-values, *lines*, in registers (``float x[R]``, ``R`` the grid's rows),
-where the Scalar layout would need the result materialized:
+bits 0 and 3 of ``l``; the M5's 16x16 atom holds the same rows, ``fm`` and
+``fm + 8`` of every 16-row block (``fragment_mma.FragmentAtom``).  A value
+over the accumulator's rows, with no column, is then naturally per lane:
+slot ``r`` of a lane holds row ``8 r + fm`` of the tile, the same in the
+four lanes of the row.  This module keeps such values, *lines*, in
+registers (``float x[R]``, ``R`` the grid's 8-row units), where the Scalar
+layout would need the result materialized:
 
 - a reduction over the N block of a cooperative value (sum, max, min,
   prod) is a line: each lane folds the elements it holds of the row, then
@@ -62,6 +64,8 @@ from ..inductor_lowering import ReductionLowering
 from . import positional_rebind
 from .fragment_mma import fragment_elements
 from .fragment_mma import fragment_grid
+from .fragment_mma import plan_atom
+from .fragment_mma import state_atom
 from .fragment_mma import transposed
 from .mpp_matmul import HOLD
 from .mpp_matmul import LINE_FILL
@@ -574,7 +578,7 @@ def line_rows(cg: GenerateAST, block: int) -> int:
                 "computed rhs, whose fragment rows hold N"
             )
         m, n, k = static_tile(cg, (g.m_block, g.n_block, g.k_block))
-        rows, _, _ = fragment_grid(g, *op_dims(g, m, n), k)
+        rows, _, _ = fragment_grid(g, *op_dims(g, m, n), k, plan_atom(cg))
         counts.add(rows)
     if len(counts) != 1:
         raise metal_unsupported(
@@ -747,7 +751,7 @@ def element_reads(state: EmitState, root: str, loop: ast.AST) -> dict[str, str]:
     reads = {n.id for n in ast.walk(loop) if isinstance(n, ast.Name)}
     lines = {
         name: sub
-        for name, sub in line_subs(state, f"((_fi >> 1) / {cols})").items()
+        for name, sub in line_subs(state, state_atom(state).row_unit(cols)).items()
         if name in reads
     }
     # The planner keeps a transposed accumulator, whose fragment rows hold
@@ -871,7 +875,8 @@ def emit_line_reduce(
 ) -> None:
     """A line reduction's loop (``mpp_matmul.elementize``):
     ``_helion_mpp_line_red(root, op, target)``.  Per row slot, the lane
-    folds its elements of the row, ``2 * cols`` of them, each re-run by the
+    folds its elements of the row, ``2 * cols`` of them
+    (``FragmentAtom.row_elements``), each re-run by the
     body (whose ``_helion_mpp_line_acc`` folds the element's value into the
     slot's partial), then folds the row's four lanes, which differ in lane
     bits 0 and 3, by ``simd_shuffle_xor``, a max or a min by
@@ -889,7 +894,8 @@ def emit_line_reduce(
     rounded = root in state.coop_rounded
     parts.append(f"{pad}float {target}[{rows}];")
     combine = COMBINE[op]
-    element = f"{root_arg.id}[_fi >> 1].thread_elements()[_fi & 1]"
+    atom = state_atom(state)
+    element = atom.element(root_arg.id)
     for r in range(rows):
         lines = [
             f"{pad}{{",
@@ -902,30 +908,28 @@ def emit_line_reduce(
             **{n: f"{n}[_fi]" for n, rt in state.held.items() if rt == root},
             **{name: "_fv" for name, rt in state.coop.items() if rt == root},
         }
-        for c in range(cols):
-            for e in range(2):
-                fi = 2 * (r * cols + c) + e
+        for fi, col in atom.row_elements(r, cols):
+            lines += [
+                f"{inner}{{",
+                f"{inner}    constexpr short _fi = {fi};",
+                f"{inner}    int _e_m = 8 * {r} + _fm{state.row_base};",
+                f"{inner}    int _e_n = {col};",
+            ]
+            body: list[str] = []
+            with state.isolated_scope():
+                state.declare("_e_m")
+                state.declare("_e_n")
+                emit_body(stmt.body, body, indent + 8, subs)
+            if rounded:
                 lines += [
-                    f"{inner}{{",
-                    f"{inner}    constexpr short _fi = {fi};",
-                    f"{inner}    int _e_m = 8 * {r} + _fm{state.row_base};",
-                    f"{inner}    int _e_n = 8 * {c} + _fn + {e};",
+                    f"{inner}    if (_e_m < {block_m} && _e_n < {block_n}) {{",
+                    f"{inner}        float _fv = {element};",
+                    *("    " + b for b in body),
+                    f"{inner}    }}",
                 ]
-                body: list[str] = []
-                with state.isolated_scope():
-                    state.declare("_e_m")
-                    state.declare("_e_n")
-                    emit_body(stmt.body, body, indent + 8, subs)
-                if rounded:
-                    lines += [
-                        f"{inner}    if (_e_m < {block_m} && _e_n < {block_n}) {{",
-                        f"{inner}        float _fv = {element};",
-                        *("    " + b for b in body),
-                        f"{inner}    }}",
-                    ]
-                else:
-                    lines += [f"{inner}    float _fv = {element};", *body]
-                lines.append(f"{inner}}}")
+            else:
+                lines += [f"{inner}    float _fv = {element};", *body]
+            lines.append(f"{inner}}}")
         state.line_acc = saved
         tie = LANE_COMBINE.get(op)
         if tie is not None:
