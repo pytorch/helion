@@ -170,8 +170,27 @@ def _run(
 _FRAGMENT = fragment_config([32, 32])
 
 
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def shifted_tile_argmax(x: torch.Tensor) -> torch.Tensor:
+    """The position of each 8-wide tile's largest element of ``x[1:]``, its
+    tiles starting one past a multiple of 8."""
+    out = torch.zeros([(x.size(0) - 1) // 8, 1], dtype=torch.int64, device=x.device)
+    for tile in hl.tile(1, x.size(0), block_size=8):
+        out[tile.id, :] = torch.argmax(x[tile], dim=-1, keepdim=True)
+    return out
+
+
 @_requires_mps
 class TestMetalTileIndex(unittest.TestCase):
+    def test_argmax_of_a_tile_past_a_shifted_begin(self) -> None:
+        """A tile's positions count from its first element, the range's
+        begin plus a multiple of the block size, on a grid with a thread
+        per element (no lane loop records the tile's base)."""
+        x = torch.arange(17, dtype=torch.float32).to("mps")
+        out = shifted_tile_argmax(x)
+        expected = x[1:].cpu().view(2, 8).argmax(-1, keepdim=True)
+        torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
     def test_causal_mask(self) -> None:
         """``tm.index[:, None] >= tn.index[None, :]`` selects the lower
         triangle at the default config; it was refused ("arange index")."""
