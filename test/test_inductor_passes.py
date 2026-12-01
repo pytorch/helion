@@ -787,6 +787,15 @@ class TestZeroPadLowering(TestCase):
         torch.testing.assert_close(pad, expected, equal_nan=True, rtol=0, atol=0)
         self.assertFalse(torch.signbit(pad.nan_to_num(1.0)).any())
 
+    def assert_product_close(self, result, expected):
+        # A compile that pads the product's output multiplies the unpadded operands,
+        # eager the padded ones: a CPU BLAS may round the two products differently
+        # (MKL does under the MKL_CBWR=AVX2 that test.yml exports), past fp32's
+        # default tolerance where a sum cancels. The pads are compared exactly.
+        torch.testing.assert_close(
+            result, expected, equal_nan=True, rtol=1e-4, atol=1e-4
+        )
+
     @skip_on_tpu
     def test_returned_slice(self):
         # The caller of a returned slice can view past it, into pad columns that hold
@@ -810,7 +819,7 @@ class TestZeroPadLowering(TestCase):
                 result = torch.compile(n_pad)(a, b).detach()
             expected = n_pad(a, b).detach()
             self.assertEqual(decisions, [(True, True)])
-            torch.testing.assert_close(result, expected, equal_nan=True)
+            self.assert_product_close(result, expected)
             self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
             self.assertTrue(result.as_strided(*past)[3].isnan().all())
 
@@ -820,7 +829,7 @@ class TestZeroPadLowering(TestCase):
             result = torch.compile(m_pad)(a, b)
         expected = m_pad(a, b)
         self.assertEqual(decisions, [(True, True)])
-        torch.testing.assert_close(result, expected, equal_nan=True)
+        self.assert_product_close(result, expected)
         past = ((7, 64), (64, 1), 1001 * 64)
         self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
 
@@ -876,7 +885,7 @@ class TestZeroPadLowering(TestCase):
             result = torch.compile(fn)(a, b)
         expected = fn(a, b)
         self.assertEqual(decisions, [(True, True)])
-        torch.testing.assert_close(result[:, :1001], expected[:, :1001], equal_nan=True)
+        self.assert_product_close(result[:, :1001], expected[:, :1001])
         self.assert_pad(result[:, 1001:], expected[:, 1001:])
         self.assertTrue(result[3, 1001:].isnan().all())
 
@@ -895,11 +904,12 @@ class TestZeroPadLowering(TestCase):
             self.tcgen05_path() as decisions,
         ):
             result = torch.compile(fn)(a, b)
+        expected = fn(a, b)
         self.assertEqual(decisions, [(True, True)])
-        # (a CPU BLAS may round the unpadded product differently)
-        torch.testing.assert_close(
-            result, fn(a, b), equal_nan=True, rtol=1e-4, atol=1e-4
-        )
+        self.assert_product_close(result[:, :1031], expected[:, :1031])
+        # The view reads the pad columns, which hold eager's (NaN in row 3)
+        self.assert_pad(result[:, 1031:], expected[:, 1031:])
+        self.assertTrue(result[3, 1031:].isnan().all())
 
     @skip_on_tpu
     def test_slice_read_inside(self):
@@ -913,7 +923,7 @@ class TestZeroPadLowering(TestCase):
         with self.tcgen05_path() as decisions:
             result = torch.compile(fn)(a, b)
         self.assertEqual(decisions, [(False, True)])
-        torch.testing.assert_close(result, fn(a, b), equal_nan=True)
+        self.assert_product_close(result, fn(a, b))
 
     @skip_on_tpu
     def test_source_written_before_the_product(self):
@@ -961,7 +971,7 @@ class TestZeroPadLowering(TestCase):
             with config.patch(patches), self.tcgen05_path() as decisions:
                 result = torch.compile(f)(a.clone(), *rest)
             self.assertEqual(decisions, expected)
-            torch.testing.assert_close(result, f(a.clone(), *rest))
+            self.assert_product_close(result, f(a.clone(), *rest))
 
     @skip_on_tpu
     def test_exact_pad_cost(self):
