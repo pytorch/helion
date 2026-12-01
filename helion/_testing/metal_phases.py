@@ -275,3 +275,210 @@ def two_phase_matmuls(
             acc2 = torch.addmm(acc2, x[tm2, tk2], z[tk2, tn2])
         b[tm2, tn2] = acc2
     return a, b
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_rows_then_sum(
+    x: torch.Tensor, out: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """Split-K row sums: phase 0 sums each of ``chunks`` column chunks of a
+    row tile into ``part``, phase 1 adds a row tile's chunks into ``out``.
+    The row tiles share one registered block size, so each phase-1 tile reads
+    only what its own row tile's phase-0 tasks wrote."""
+    m, n = x.size()
+    bm = hl.register_block_size(m)
+    span = (n + chunks - 1) // chunks
+    part = torch.empty([chunks, m], dtype=torch.float32, device=x.device)
+    for tc, tm in hl.tile([chunks, m], block_size=[1, bm]):
+        acc = hl.zeros([tm], dtype=torch.float32)
+        begin = tc.begin * span
+        for tn in hl.tile(begin, min(begin + span, n)):
+            acc = acc + torch.sum(x[tm, tn].to(torch.float32), -1)
+        part[tc.begin, tm] = acc
+    hl.barrier()
+    for tm2 in hl.tile(m, block_size=bm):
+        total = hl.zeros([tm2], dtype=torch.float32)
+        for tc2 in hl.tile(chunks, block_size=1):
+            total = total + part[tc2.begin, tm2]
+        out[tm2] = total
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_rows_then_flip(x: torch.Tensor, chunks: int) -> torch.Tensor:
+    """``split_rows_then_sum`` whose phase 1 reads the partials of the row
+    tile mirrored across ``m``: another tile's, so it waits for all of phase
+    0."""
+    m, n = x.size()
+    bm = hl.register_block_size(m)
+    span = (n + chunks - 1) // chunks
+    part = torch.empty([chunks, m], dtype=torch.float32, device=x.device)
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tc, tm in hl.tile([chunks, m], block_size=[1, bm]):
+        acc = hl.zeros([tm], dtype=torch.float32)
+        begin = tc.begin * span
+        for tn in hl.tile(begin, min(begin + span, n)):
+            acc = acc + torch.sum(x[tm, tn].to(torch.float32), -1)
+        part[tc.begin, tm] = acc
+    hl.barrier()
+    for tm2 in hl.tile(m, block_size=bm):
+        total = hl.zeros([tm2], dtype=torch.float32)
+        for tc2 in hl.tile(chunks, block_size=1):
+            total = total + part[tc2.begin, m - 1 - tm2.index]
+        out[tm2] = total
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_k_mm(a: torch.Tensor, b: torch.Tensor, chunks: int) -> torch.Tensor:
+    """Split-K matmul: phase 0 multiplies each K chunk of an output tile
+    into ``part`` (an MPP matmul whose result phase 1 reads), phase 1 adds
+    an output tile's chunks.  The output tiles share registered block
+    sizes."""
+    m, k = a.size()
+    n = b.size(1)
+    bm = hl.register_block_size(m)
+    bn = hl.register_block_size(n)
+    span = (k + chunks - 1) // chunks
+    part = torch.empty([chunks, m, n], dtype=torch.float32, device=a.device)
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tc, tm, tn in hl.tile([chunks, m, n], block_size=[1, bm, bn]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        begin = tc.begin * span
+        for tk in hl.tile(begin, min(begin + span, k)):
+            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+        part[tc.begin, tm, tn] = acc
+    hl.barrier()
+    for tm2, tn2 in hl.tile([m, n], block_size=[bm, bn]):
+        total = hl.zeros([tm2, tn2], dtype=torch.float32)
+        for tc2 in hl.tile(chunks, block_size=1):
+            total = total + part[tc2.begin, tm2, tn2]
+        out[tm2, tn2] = total
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o: torch.Tensor
+) -> torch.Tensor:
+    """Split-key attention: phase 0 attends each row tile of ``q`` to each
+    of the ``o.size(0)`` key chunks, writing a normalized partial into ``o``
+    and its log-sum-exp; phase 1 merges a row tile's chunks, D tiled on
+    threads of its own.  The row tiles share one registered block size, and
+    the merge's D is one tile."""
+    m, d = q.size()
+    n = k.size(0)
+    chunks = o.size(0)
+    hl.specialize(d)
+    bm = hl.register_block_size(m)
+    bd = hl.register_block_size(d, d)
+    span = (n + chunks - 1) // chunks
+    lse = torch.empty([chunks, m], dtype=torch.float32, device=q.device)
+    out = torch.empty([m, d], dtype=torch.float32, device=q.device)
+    for tc, tm in hl.tile([chunks, m], block_size=[1, bm]):
+        begin = tc.begin * span
+        m_i = hl.full([tm], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tm], dtype=torch.float32)
+        acc = hl.zeros([tm, d], dtype=torch.float32)
+        for tn in hl.tile(begin, min(begin + span, n)):
+            s = torch.matmul(q[tm, :], k[tn, :].T)
+            m_ij = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp(s - m_ij[:, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, None] + torch.matmul(p, v[tn, :])
+            m_i = m_ij
+        o[tc.begin, tm, :] = acc / l_i[:, None]
+        lse[tc.begin, tm] = m_i + torch.log(l_i)
+    hl.barrier()
+    for td, tm2 in hl.tile([d, m], block_size=[bd, bm]):
+        mx = hl.full([tm2], float("-inf"), dtype=torch.float32)
+        wsum = hl.zeros([tm2], dtype=torch.float32)
+        merged = hl.zeros([tm2, td], dtype=torch.float32)
+        for tc2 in hl.tile(chunks, block_size=1):
+            ls = lse[tc2.begin, tm2]
+            m_new = torch.maximum(mx, ls)
+            keep = torch.exp(mx - m_new)
+            w = torch.exp(ls - m_new)
+            merged = merged * keep[:, None] + w[:, None] * o[tc2.begin, tm2, td]
+            wsum = wsum * keep + w
+            mx = m_new
+        out[tm2, td] = merged / wsum[:, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def shift_through(x: torch.Tensor, scratch: torch.Tensor) -> torch.Tensor:
+    """Phase 0 writes ``x`` into column 0 of ``scratch``, phase 1 reads
+    column 1 back, both over one registered block size of rows: per tile
+    when ``scratch``'s columns are apart, but through a view whose rows
+    overlap (``scratch[i, 1]`` is ``scratch[i + 1, 0]``) phase 1 reads the
+    next tile's writes."""
+    (n,) = x.size()
+    bn = hl.register_block_size(n)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=bn):
+        scratch[t, 0] = x[t]
+    hl.barrier()
+    for t2 in hl.tile(n, block_size=bn):
+        out[t2] = scratch[t2, 1]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def rows_through_new_axis(x: torch.Tensor) -> torch.Tensor:
+    """Phase 0 writes ``x`` into ``scratch`` in tiles of rows and columns,
+    phase 1 reads whole rows back through ``scratch[None, rows, :]``.  A
+    proof that numbered the subscripts by position would pair phase 1's row
+    tiles with phase 0's column tiles."""
+    m, n = x.size()
+    scratch = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tr, tc in hl.tile([m, n]):
+        scratch[tr, tc] = x[tr, tc] * 2.0
+    hl.barrier()
+    for tr2 in hl.tile(m):
+        out[tr2, :] = scratch[None, tr2, :].sum(0)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def copy_through_one(x: torch.Tensor, scratch: torch.Tensor) -> torch.Tensor:
+    """Phase 0 stores ``x``'s tiles into a ``scratch`` of one element, phase
+    1 reads them back, over one registered block size: codegen drops the
+    subscript of the size-1 dimension, so every tile names element 0."""
+    (n,) = x.size()
+    bn = hl.register_block_size(n)
+    out = torch.empty_like(x)
+    for t in hl.tile(n, block_size=bn):
+        scratch[t] = x[t]
+    hl.barrier()
+    for t2 in hl.tile(n, block_size=bn):
+        out[t2] = scratch[t2]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_rows_then_top(
+    x: torch.Tensor, out: torch.Tensor, chunks: int
+) -> torch.Tensor:
+    """``split_rows_then_sum`` whose phase 1 also adds each row's largest
+    element (a ``torch.topk``), with a chunk count that may be 0."""
+    m, n = x.size()
+    bm = hl.register_block_size(m)
+    span = (n + chunks - 1) // chunks
+    part = torch.empty([chunks, m], dtype=torch.float32, device=x.device)
+    for tc, tm in hl.tile([chunks, m], block_size=[1, bm]):
+        acc = hl.zeros([tm], dtype=torch.float32)
+        begin = tc.begin * span
+        for tn in hl.tile(begin, min(begin + span, n)):
+            acc = acc + torch.sum(x[tm, tn].to(torch.float32), -1)
+        part[tc.begin, tm] = acc
+    hl.barrier()
+    for tm2 in hl.tile(m, block_size=bm):
+        total = hl.zeros([tm2], dtype=torch.float32)
+        for tc2 in hl.tile(chunks, block_size=1):
+            total = total + part[tc2.begin, tm2]
+        top, _ = torch.topk(x[tm2, :], 1, dim=-1)
+        out[tm2] = total + top.sum(-1)
+    return out

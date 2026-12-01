@@ -95,9 +95,11 @@ from .msl_phases import PHASE_PREAMBLE
 from .msl_phases import PHASE_STATE_GLOBAL
 from .msl_phases import REPEATED_READS_GLOBAL
 from .msl_phases import SITE_DIMS_GLOBAL
+from .msl_phases import coherent_alias_types
 from .msl_phases import coherent_buffers
 from .msl_phases import coherent_param_prologue
 from .msl_phases import uses_phases
+from .msl_phases import vector_coherent_loads
 from .msl_reduction import GROUP_PATHS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .msl_reduction import REDUCTION_PREAMBLE
@@ -111,6 +113,8 @@ from .reduction import RED_SITE_GLOBAL_PREFIX
 from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
+from .ticketed_phases import serialize_tiles
+from .tile_completion import TILE_COMPLETION_GLOBAL
 from .tile_sharing import share_tiles
 from .topk import TOPK_PREAMBLE
 from .topk import TOPK_SITE_GLOBAL_PREFIX
@@ -147,6 +151,10 @@ class _MetalKernel:
             tuple[object, ...], tuple[Callable[..., object], tuple[int, ...]]
         ] = {}
         self._keys_overlaps: bool | None = None
+        self._keys_tiles: bool | None = None
+        #: The persistent counters of a per-tile phased launch, by device
+        #: and MPS stream (``metal_launcher.tile_counters``).
+        self.tile_counters: dict[tuple[str, int | None], torch.Tensor] = {}
 
     def capture(
         self,
@@ -169,6 +177,15 @@ class _MetalKernel:
         # A phased launch's ticket counters are written, through atomics,
         # and their contents read only as the zeros each call starts from.
         counters = self._fn.__globals__.get(PHASE_STATE_GLOBAL)
+        # A per-tile launch's counters are the kernel's own, kept for its
+        # later launches (``metal_launcher.tile_counters``): a capture gets
+        # zeros of its own, which nothing it does can carry back.
+        args = tuple(
+            torch.zeros_like(arg)
+            if name == counters and isinstance(arg, torch.Tensor)
+            else arg
+            for name, arg in zip(names, args, strict=True)
+        )
         return MetalLaunch(
             name=self._name,
             source=msl.render(),
@@ -208,6 +225,8 @@ class _MetalKernel:
         """
         gx, gy, gz = _grid_dims(grid)
         key = self._plan_key(block_dims, args, by_value, self._overlaps_matter())
+        if self._completes_tiles():
+            key = (*key, tuple(_overlaps_itself(arg) for arg in args))
         plan = self._plans.get(key)
         if plan is None:
             plan = self._plans[key] = self._plan(block_dims, args, by_value)
@@ -228,6 +247,14 @@ class _MetalKernel:
         if self._keys_overlaps is None:
             self._keys_overlaps = REPEATED_READS_GLOBAL in self._fn.__globals__
         return self._keys_overlaps
+
+    def _completes_tiles(self) -> bool:
+        """Whether the kernel's barrier completes per tile
+        (``TILE_COMPLETION_GLOBAL``): its shader then depends on whether an
+        argument's view overlaps itself too (:func:`_shares_tile_buffers`)."""
+        if self._keys_tiles is None:
+            self._keys_tiles = TILE_COMPLETION_GLOBAL in self._fn.__globals__
+        return self._keys_tiles
 
     @staticmethod
     def _plan_key(
@@ -704,11 +731,25 @@ def _generate_msl_kernel(
             storages,
         )
         _reject_coherent_views(body_stmts, coherent)
+        tiles = fn_globals.get(TILE_COMPLETION_GLOBAL)
+        if isinstance(tiles, dict) and _shares_tile_buffers(
+            tiles["kept_apart"],
+            storages,
+            {
+                name
+                for name, arg in zip(param_names, args, strict=True)
+                if _overlaps_itself(arg)
+            },
+        ):
+            body_stmts = serialize_tiles(body_stmts, tiles)
+        metal_dtypes = {
+            name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()
+        }
         body_stmts, phase_aliases = coherent_param_prologue(
-            body_stmts,
-            coherent,
-            {name: DTYPE_TO_METAL[dtype] for name, dtype in tensor_dtypes.items()},
-            param_names,
+            body_stmts, coherent, metal_dtypes, param_names
+        )
+        body_stmts = vector_coherent_loads(
+            body_stmts, coherent_alias_types(phase_aliases), fn_globals
         )
     # A register run writes its bfloat operands' elements through BF16_CAST
     # (``msl_ast_walker``'s put).
@@ -899,6 +940,43 @@ def _float_literal(value: float) -> str:
     if value in (float("inf"), float("-inf")):
         return "INFINITY" if value > 0 else "-INFINITY"
     return repr(value)
+
+
+def _shares_tile_buffers(
+    kept_apart: list[str], storages: dict[str, int], self_overlapping: set[str]
+) -> bool:
+    """Whether a call breaks what a per-tile phased launch proved
+    (``tile_completion.py``) about the allocations codegen was bound with:
+    an argument either phase writes shares its storage with another
+    argument, or its view overlaps itself.  Through such a view a group's
+    phase 1 could meet another group's phase 0."""
+    return any(
+        name in self_overlapping
+        or (
+            name in storages
+            and any(
+                other != name and storage == storages[name]
+                for other, storage in storages.items()
+            )
+        )
+        for name in kept_apart
+    )
+
+
+def _overlaps_itself(arg: object) -> bool:
+    """Whether two indices of tensor ``arg`` may name one element: unless
+    its dims of size above 1, by increasing stride, each step past the
+    span of the ones before."""
+    if not isinstance(arg, torch.Tensor):
+        return False
+    span = 1
+    for stride, size in sorted(
+        (abs(st), sz) for st, sz in zip(arg.stride(), arg.shape, strict=True) if sz > 1
+    ):
+        if stride < span:
+            return True
+        span = stride * size
+    return False
 
 
 def _reject_coherent_views(body_stmts: list[ast.stmt], coherent: set[str]) -> None:
