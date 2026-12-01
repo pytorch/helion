@@ -12,7 +12,9 @@ import unittest
 import pytest
 import torch
 
+import helion
 from helion._compiler.metal.c10_helpers import C10_INCLUDES
+from helion._compiler.metal.c10_helpers import FAST_HELPERS
 from helion._compiler.metal.c10_helpers import HELPERS
 from helion._compiler.metal.c10_helpers import c10_names
 from helion._compiler.metal.c10_helpers import helpers_source
@@ -47,6 +49,12 @@ def _closure(names: set[str]) -> set[str]:
     }
 
 
+#: :func:`row_sums` under ``fast_math``.
+fast_row_sums = helion.kernel(
+    row_sums.fn, backend="metal", static_shapes=True, fast_math=True
+)
+
+
 class TestC10Helpers(unittest.TestCase):
     def test_copied(self) -> None:
         """An affine matmul (index math: floor_divide, remainder) and a row
@@ -72,6 +80,22 @@ class TestC10Helpers(unittest.TestCase):
         x = torch.randn(1024, dtype=torch.bfloat16)
         msl = _render(bfloat_mul_add, (x, x))
         self.assertNotIn("c10", msl)
+
+    def test_fast_math(self) -> None:
+        """A kernel compiled under ``fast_math`` carries ``FAST_HELPERS``'
+        copies of the helpers it names (the reduction preamble's max, min
+        and SIMD-group max and min), with no NaN test or vote, and the
+        others as before."""
+        x = torch.randn(64, 256)
+        msl = _render(fast_row_sums, (x,))
+        for name, source in FAST_HELPERS.items():
+            with self.subTest(name=name):
+                self.assertIn(source, msl)
+                self.assertNotIn(HELPERS[name][0], msl)
+        self.assertNotIn("isunordered", msl)
+        self.assertNotIn("simd_any(::metal::isnan", msl)
+        self.assertEqual(_carried(msl) | set(FAST_HELPERS), _closure(REDUCTION_C10))
+        self.assertIn(HELPERS["max"][0], _render(row_sums, (x,)))
 
     def test_headers(self) -> None:
         """erf, which Helion has no copy of, and a sum of int64 values (c10's
@@ -117,6 +141,7 @@ class TestC10Helpers(unittest.TestCase):
         reduction preamble names only ``REDUCTION_C10``, all in the table:
         its macros paste ``simd_##NAME`` for the reductions they're invoked
         with."""
+        self.assertLessEqual(FAST_HELPERS.keys(), HELPERS.keys())
         order = list(HELPERS)
         for name, (_, uses) in HELPERS.items():
             for used in uses:

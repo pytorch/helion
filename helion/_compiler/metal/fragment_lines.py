@@ -130,6 +130,10 @@ LANE_COMBINE = {
     "min": "({a} == {b} ? as_type<float>(as_type<uint>({a}) | as_type<uint>({b})) "
     ": ::c10::metal::min({a}, {b}))",
 }
+#: ``COMBINE``'s max and min under the kernel's ``fast_math``
+#: (``EmitState.fast_folds``), which may change NaN behavior: MSL's own,
+#: which ignore a NaN, folding a row's lanes with no tie-break.
+FAST_COMBINE = {"max": "::metal::max({a}, {b})", "min": "::metal::min({a}, {b})"}
 #: Views that move a line's values as they are, adding or dropping size-1
 #: dims (a subscript with ``None`` is ``mpp_matmul._pointwise``).
 _LINE_MOVES = (
@@ -973,7 +977,9 @@ def emit_line_reduce(
     body (whose ``_helion_mpp_line_acc`` folds the element's value into the
     slot's partial), then folds the row's four lanes, which differ in lane
     bits 0 and 3, by ``simd_shuffle_xor``, a max or a min by
-    ``LANE_COMBINE``: every lane of the row ends with the same bits."""
+    ``LANE_COMBINE``: every lane of the row ends with the same bits.  Under
+    ``fast_math`` (``EmitState.fast_folds``) a max or a min folds with
+    ``FAST_COMBINE``, elements and lanes alike."""
     pad = " " * indent
     inner = pad + "    "
     assert isinstance(stmt.iter, ast.Call)
@@ -989,7 +995,8 @@ def emit_line_reduce(
     block_m, block_n = state.coop_tile[root]
     rounded = root in state.coop_rounded
     parts.append(f"{pad}float {target}[{rows}];")
-    combine = COMBINE[op]
+    fast = state.fast_folds and op in FAST_COMBINE
+    combine = FAST_COMBINE[op] if fast else COMBINE[op]
     atom = state_atom(state)
     element = atom.element(root_arg.id)
     for r in range(rows):
@@ -1027,7 +1034,7 @@ def emit_line_reduce(
                 lines += [f"{inner}    float _fv = {element};", *body]
             lines.append(f"{inner}}}")
         state.line_acc = saved
-        tie = LANE_COMBINE.get(op)
+        tie = None if fast else LANE_COMBINE.get(op)
         if tie is not None:
             lines.append(f"{inner}float _lx;")
         for xor in (1, 8):

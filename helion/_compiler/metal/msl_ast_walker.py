@@ -225,8 +225,9 @@ class EmitState:
     mpp_rows: dict[int, tuple[int, RowElements]] = dataclasses.field(
         default_factory=dict
     )
-    #: Whether max and min lines fold with MSL's ``max`` and ``min``, under
-    #: the kernel's ``fast_math`` (``mpp_lines.fast_folds``).
+    #: Whether max and min lines fold with MSL's ``max`` and ``min``, with
+    #: no NaN tests and no tie-break between lanes: a kernel compiled under
+    #: its ``fast_math`` setting (``_constants.FAST_MATH_GLOBAL``).
     fast_folds: bool = False
     #: The float slots the MPP line reductions' exchanges take so far
     #: (``mpp_lines.LINE_EXCHANGE``).

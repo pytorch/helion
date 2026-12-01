@@ -470,6 +470,12 @@ def matmul_softmax(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+#: :func:`matmul_softmax` under ``fast_math``.
+matmul_softmax_fast = helion.kernel(
+    matmul_softmax.fn, backend="metal", static_shapes=True, fast_math=True
+)
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def row_lse(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """logsumexp(x @ y, dim=1), online over N tiles: a ':' K matmul per N

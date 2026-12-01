@@ -352,6 +352,11 @@ def log1p_expm1_kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return a, b
 
 
+fast_log1p_expm1_kernel = helion.kernel(
+    log1p_expm1_kernel.fn, backend="metal", fast_math=True, configs=_DEFAULT_CONFIG
+)
+
+
 @helion.kernel(backend="metal", configs=_DEFAULT_CONFIG)
 def floordiv_kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """Inductor lowers float ``//`` with logical ops and ``where``."""
@@ -813,6 +818,13 @@ class TestMetalMathOps(unittest.TestCase):
                     )
                 # torch's MPS log1p runs the same c10 function.
                 torch.testing.assert_close(log1p, torch.log1p(x), atol=0, rtol=0)
+        # Under fast_math too: expm1's formula cancels its fast exp's error
+        # with the precise log.
+        x = x64.float().to(DEVICE)
+        _, expm1 = fast_log1p_expm1_kernel(x)
+        torch.testing.assert_close(
+            expm1.cpu().double(), torch.expm1(x.cpu().double()), rtol=1.3e-6, atol=0
+        )
         # The special values: infinities, NaN, signed zero, the pole, the
         # domain's edge, the largest finite results and overflow.
         edges = [float("inf"), float("-inf"), float("nan"), -0.0, 0.0]
@@ -13532,6 +13544,19 @@ fast_exp2_kernel = helion.kernel(
 )
 
 
+@helion.kernel(backend="metal", configs=_DEFAULT_CONFIG)
+def log_max(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = torch.maximum(torch.log2(x[tile]), torch.log(y[tile]))
+    return out
+
+
+fast_log_max = helion.kernel(
+    log_max.fn, backend="metal", fast_math=True, configs=_DEFAULT_CONFIG
+)
+
+
 @helion.kernel(backend="metal", fast_math=True, configs=_DEFAULT_CONFIG)
 def fast_int_true_div(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=torch.float32, device=x.device)
@@ -13637,6 +13662,28 @@ class TestMetalFastMath(unittest.TestCase):
                     torch.exp2(x.double()).float().double(),
                     rtol=tol,
                     atol=0,
+                )
+
+    def test_log2_takes_fast_form(self) -> None:
+        """``log2`` lowers to Metal's fast form under ``fast_math``
+        (otherwise to the precise ``log`` times 1 / log(2)); ``log`` stays
+        precise, as ``expm1`` needs; ``maximum`` stays right on finite
+        values."""
+        gen = torch.Generator().manual_seed(0)
+        x = torch.rand(300, generator=gen) * 100 + 1e-3
+        y = torch.rand(300, generator=gen) * 100 + 1e-3
+        args = (x.to(DEVICE), y.to(DEVICE))
+        expected = torch.maximum(torch.log2(x.double()), torch.log(y.double()))
+        for kernel, fast_log2, precise_logs, tol in (
+            (log_max, 0, 2, 1e-6),
+            (fast_log_max, 1, 1, 1e-5),
+        ):
+            with self.subTest(fast_math=bool(fast_log2)):
+                code = kernel.bind(args).to_code()
+                self.assertEqual(code.count("metal.fast.log2("), fast_log2)
+                self.assertEqual(code.count("metal.precise.log("), precise_logs)
+                torch.testing.assert_close(
+                    kernel(*args).cpu().double(), expected, rtol=tol, atol=tol
                 )
 
     def test_without_fast_math_keeps_precise_forms(self) -> None:

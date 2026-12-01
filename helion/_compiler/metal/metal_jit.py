@@ -48,6 +48,7 @@ import torch
 
 from ... import exc
 from ._constants import DTYPE_TO_METAL
+from ._constants import FAST_MATH_GLOBAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from .c10_helpers import c10_source
 from .deferred_reduction import defer_group_sums
@@ -72,7 +73,6 @@ from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
 from .masked_branch import branch_masked_steps
 from .mpp_lines import LINE_EXCHANGE
-from .mpp_lines import fast_folds
 from .mpp_lines import read_globals as read_line_globals
 from .mpp_matmul import ACC
 from .mpp_matmul import REG_RUN
@@ -639,6 +639,9 @@ def _generate_msl_kernel(
     # An MPP plan's line layouts (``mpp_lines``); its line code reads the
     # lane and SIMD group indices.
     mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
+    # A kernel compiled under its fast_math setting folds row values and
+    # takes max and min as MSL's own (``c10_helpers.FAST_HELPERS``).
+    fast_math = fn_globals.get(FAST_MATH_GLOBAL) is True
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
     if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
@@ -715,7 +718,7 @@ def _generate_msl_kernel(
         ),
         mpp_lines=mpp_line_layouts,
         mpp_rows=mpp_line_rows,
-        fast_folds=fast_folds(fn_globals),
+        fast_folds=fast_math,
     )
 
     body: list[str] = []
@@ -768,7 +771,7 @@ def _generate_msl_kernel(
         body=tuple(body),
         device_views=frozenset(state.device_views),
     )
-    c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions)
+    c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions, fast_math)
     filled: list[str | None] = [*preamble]
     filled[c10_at] = "\n".join(c10_lines) if c10_lines else None
     if reduction_at is not None:
