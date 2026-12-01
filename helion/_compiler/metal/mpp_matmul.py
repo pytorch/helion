@@ -44,8 +44,9 @@ its batch tile's one index:
   (``acc * alpha``) runs in place on the cooperative tensor in an element
   loop (``_mpp_upd``); so does a carry that each K tile's product updates
   element-wise (``acc = acc + d * scale``, ``d`` a per-K-tile product), held
-  as a second destination tensor of the product's op and type, whose loop
-  reads the product at the same index (:func:`_plan_fold`); an operand of
+  as a second destination tensor of the product's op and type (a float32
+  carry of an int8 product as its bits), whose loop reads the product at
+  the same index (:func:`_plan_fold`); an operand of
   it that no element can recompute, or such a row or column vector read by
   a stored epilogue (``acc / l_i``), is staged into a threadgroup tile
   (``_mpp_vec``);
@@ -535,6 +536,11 @@ class MppGroup:
     #: A fold's product group, whose op's layout it takes and whose result
     #: its update reads at each element.
     product: MppGroup | None = None
+    #: A fold's carry dtype where the product's op has no destination tensor
+    #: of it: a float32 carry of an int8 product, which a destination tensor
+    #: of the op's own type, int32, holds as its bits (:func:`_plan_fold`).
+    #: None for a carry of the op's destination type.
+    bits_of: torch.dtype | None = None
     #: The groups of this group's layout class that element-wise ops read
     #: together with it (:func:`_classify_partner_uses`), whose results the
     #: first one's element loops read at their own index.
@@ -555,8 +561,14 @@ class MppGroup:
     @property
     def acc_dtype(self) -> torch.dtype:
         """The cooperative tensor's dtype: float32, or int32 for int8 operands
-        (a fold's too: its carry has its product's dtype)."""
+        (a fold's too: its tensor has its product's type)."""
         return acc_dtype(self.lhs.dtype)
+
+    @property
+    def value_dtype(self) -> torch.dtype:
+        """The dtype of the values the cooperative tensor holds: its own, or a
+        fold's carry dtype that it holds as bits (``bits_of``)."""
+        return self.bits_of or self.acc_dtype
 
 
 @dataclasses.dataclass
@@ -2077,18 +2089,24 @@ def _plan_fold(
     destination tensor of the same op and type, which an element loop over
     it updates after each op, reading the product at the same index.  Two
     destination tensors of one op, descriptor, scope and element type hold
-    the same element at each index.  Without it the product is read in the
-    Scalar layout, through a materialization per K tile, as a carry of
-    another dtype is: MPP's layout is implementation defined and depends on
-    the destination type (``MPPTensorOpsMatMul2d.h``), and it has no
-    float32 destination for int8 operands.
+    the same element at each index; MPP's layout is implementation defined
+    and depends on the destination type (``MPPTensorOpsMatMul2d.h``).  A
+    float32 carry of an int8 product (grouped quantization: each K tile's
+    int32 product scaled into a float accumulator) has no such tensor, as
+    MPP has no float32 destination for int8 operands: an int32 tensor of
+    the product's op holds the carry's bits (``bits_of``), which its
+    element loops read and write as float32.  Without a fold the product is
+    read in the Scalar layout, through a materialization per K tile: a
+    round trip through threadgroup memory, which also takes a tile of it.
 
     Returns the fold's group, or None, with the graph untouched, when:
 
     - the product is batched;
     - it updates no carry so, or more than one;
-    - the carry's dtype is not the op's (float32, or int32 for int8
-      operands), or the carry is not over the product's M and N;
+    - the carry's dtype is neither the op's (float32, or int32 for int8
+      operands) nor float32 over an int8 product where the GPU keeps its
+      bits in an int32 tensor (``coop_layout.int_destination_keeps_bits``),
+      or the carry is not over the product's M and N;
     - the carry's levels don't resolve (``_levels``: it is not given back
       by the loop, or has no merge after it), or its seed is not a constant
       fill;
@@ -2127,15 +2145,30 @@ def _plan_fold(
         return None
     ((placeholder, carry, new, chain),) = found
     val = placeholder.meta["val"]
-    # Two destination tensors of one op share a layout when their element
-    # types are one; MPP's layout is implementation defined, and depends on
-    # the destination type too.
     if not (
         isinstance(val, torch.Tensor)
-        and val.dtype == product.acc_dtype
         and tuple(block_id_of(s) for s in val.size())
         == (product.m_block, product.n_block)
     ):
+        return None
+    # coop_layout imports this module (through affine_fold).
+    from .coop_layout import int_destination_keeps_bits
+
+    # Two destination tensors of one op share a layout when their element
+    # types are one; MPP's layout is implementation defined, and depends on
+    # the destination type too.  So the fold's tensor takes the product's
+    # type, which holds a float32 carry of an int8 product as its bits.
+    if val.dtype == product.acc_dtype:
+        bits_of = None
+    elif (
+        val.dtype == torch.float32
+        and product.acc_dtype == torch.int32
+        and int_destination_keeps_bits(
+            CompileEnvironment.current().device.type == "mps"
+        )
+    ):
+        bits_of = torch.float32
+    else:
         return None
     try:
         levels = _levels(placeholder, loop, carry, new, graphs)
@@ -2156,6 +2189,7 @@ def _plan_fold(
         product.rhs,
         levels=levels,
         product=product,
+        bits_of=bits_of,
     )
     storage = {
         *_aliases(placeholder),
@@ -3832,7 +3866,7 @@ def _(state: CodegenState) -> ast.AST:
     cg = state.codegen
     blocks = (group.m_block, group.n_block)
     rows, cols = static_tile(cg, blocks)
-    dtype = group.acc_dtype
+    dtype = group.value_dtype
     buf = alloc_threadgroup_buffer(
         CompileEnvironment.current().backend.dtype_str(dtype),
         rows * cols,
@@ -3980,6 +4014,9 @@ def _acc_expr(
     if group.product is not None:
         # A fold's tensor: the walker reads its product's at the same index.
         keywords += ", fold=True"
+    if group.bits_of is not None:
+        # The tensor holds float32 values as their bits (:func:`_plan_fold`).
+        keywords += f", bits={dtype_str(group.bits_of)!r}"
     return expr_from_string(
         f"{ACC}({group.gid}, {m}, {n}, {k}, {dtypes!r}, "
         f"{int(_transposed(group.lhs))}, {int(_transposed(group.rhs))}, "
