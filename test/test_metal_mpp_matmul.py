@@ -37,6 +37,8 @@ from helion._compiler.metal import tile_sharing
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.staged_matmul_heuristic import MetalStagedMatmulHeuristic
 from helion._testing import import_example
+from helion._testing.metal import Q_VIEW
+from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import mpp_only
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import fragment_atom
@@ -9245,6 +9247,34 @@ _STAGED_IN = r"for \(int offset_[\s\S]*\{ _mpp_tile\w*\["
 
 #: N on 128 threads, no slice lanes.
 N_THREADS = helion.Config(block_sizes=[16, 64], num_threads=[1, 4], num_warps=32)
+
+
+@_requires_mps
+class TestMppInvariantViews(unittest.TestCase):
+    """``attention_q_before_loop`` with its q tile read at the op (32 x 128,
+    where staging it before the key loop leaves too little threadgroup
+    memory) and staged before the loop (32 x 64), against float64, with
+    tails in M and N."""
+
+    def test_attention(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        q = torch.randn(2, 40, 128, dtype=h)
+        k, v = torch.randn(2, 200, 128, dtype=h), torch.randn(2, 200, 128, dtype=h)
+        scores = q.double() @ k.double().transpose(1, 2)
+        ref = torch.softmax(scores, -1) @ v.double()
+        args = tuple(t.to(DEVICE) for t in (q, k, v))
+        for block_sizes, at_op in (([32, 128], True), ([32, 64], False)):
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, msl = _run(attention_q_before_loop, args, config)
+                _close(out, ref)
+                if at_op:
+                    self.assertRegex(msl, Q_VIEW)
+                else:
+                    self.assertNotRegex(msl, Q_VIEW)
 
 
 @_requires_mps

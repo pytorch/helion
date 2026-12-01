@@ -75,6 +75,7 @@ from .lane_fold import widen_bfloat_lane_arrays
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
 from .mpp_matmul import ACC
+from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
 from .mpp_matmul import MARKER_PREFIX
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
@@ -127,6 +128,8 @@ from .topk import site_scratch_slots as topk_scratch_slots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
@@ -719,6 +722,16 @@ def _generate_msl_kernel(
                 if isinstance(arg, torch.Tensor) and arg.numel() > 0
             },
         )
+    if INVARIANT_VIEWS_GLOBAL in fn_globals:
+        _reject_aliased_invariant_views(
+            fn_globals[INVARIANT_VIEWS_GLOBAL],  # type: ignore[arg-type]
+            _buffer_access(body_stmts, param_names)[0],
+            {
+                name: arg.untyped_storage().data_ptr()
+                for name, arg in zip(param_names, args, strict=True)
+                if isinstance(arg, torch.Tensor) and arg.numel() > 0
+            },
+        )
     if uses_phases(body_stmts):
         msl_parts.append(PHASE_PREAMBLE)
         storages = {
@@ -1032,6 +1045,38 @@ def _byte_span(t: torch.Tensor) -> tuple[int, int, int]:
     return t.untyped_storage().data_ptr(), first, first + (last + 1) * size
 
 
+def _reject_aliased_invariant_views(
+    views: tuple[str, ...], written: set[str], storages: dict[str, int]
+) -> None:
+    """Refuse a call where a tensor whose load before its loop MPP ops read
+    at the op (``views``, ``mpp_matmul.INVARIANT_VIEWS_GLOBAL``) shares its
+    storage with another argument the kernel writes (``written``, from
+    :func:`_buffer_access`, which counts an MPP tile store's ``tl.store``):
+    the ops would read what the writes leave, where the load before the
+    loop read the tensor once.  Codegen stages the view of a tensor it sees
+    written (``mpp_matmul._order_memory``), but it tells tensors apart by
+    name, and two arguments can share a storage only at the call.  Views of
+    one buffer that the kernel only reads (a fused QKV projection's q, k
+    and v) keep the view.  The plan key holds which arguments share a
+    storage (:func:`_shared_storage`), so a call that shares one where an
+    earlier one didn't makes a new plan, and this check runs."""
+    for name in views:
+        if name not in storages:
+            continue
+        shared = sorted(
+            other
+            for other in written
+            if other != name and storages.get(other) == storages[name]
+        )
+        if shared:
+            raise exc.BackendUnsupported(
+                "metal",
+                f"an MPP matmul operand that reads {name}, loaded before its "
+                f"loop, at the op, while {shared[0]}, which shares its "
+                "storage, is written; pass a separate tensor",
+            )
+
+
 def _reject_aliased_updates(
     repeated_reads: dict[str, tuple[str, ...]],
     spans: dict[str, tuple[int, int, int]],
@@ -1275,13 +1320,14 @@ def _threadgroup_buffers(
     ``masked`` path (updating ``reduction_sites``), whose slots are one per
     SIMD group.  Kernels whose scratch still exceeds it are unsupported.
     """
-    declared: list[tuple[str, str, int | str]] = []
-    for name in sorted(fn_globals):
-        if not name.startswith(TG_BUFFER_GLOBAL_PREFIX):
-            continue
-        buf_name, buf_dtype, buf_slots = fn_globals[name]  # type: ignore[misc]
-        if buf_name in referenced:
-            declared.append((str(buf_name), str(buf_dtype), buf_slots))  # type: ignore[arg-type]
+    declared = _referenced_buffers(
+        [
+            cast("tuple[str, str, int | str]", fn_globals[name])
+            for name in sorted(fn_globals)
+            if name.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        ],
+        referenced,
+    )
     body_stmts, declared = share_tiles(body_stmts, declared)
 
     def slots(buf_slots: int | str) -> int:
@@ -1325,6 +1371,75 @@ def _threadgroup_buffers(
             ),
         )
     return body_stmts, buffers()
+
+
+def least_threadgroup_buffers(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> list[tuple[str, str, int]]:
+    """The fewest threadgroup buffers :func:`_threadgroup_buffers` can declare
+    for a generated kernel, read at codegen from its device body and module
+    statements: the buffers the body names, MPP tiles merged as
+    :func:`tile_sharing.share_tiles` merges them, and each group reduction's
+    buffer at one slot, the least any path takes.  Grid runs' tiles and the
+    split buffer, sized at MSL assembly, are left out.  The buffers in
+    ``drop`` are left out before the tiles merge: what the kernel would
+    declare without them.  The count holds as long as the passes that run
+    before :func:`_threadgroup_buffers` (online-softmax fusion, deferred
+    sums, element loops, lane passes) drop no buffer's reference and
+    shorten no tile's live range."""
+    # Unparsed and parsed again: the source the kernel's MSL is read from.
+    body = ast.parse(
+        ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    ).body
+    entries = [
+        entry
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        and (entry := ast.literal_eval(stmt.value))[0] not in drop
+    ]
+    referenced = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    _, declared = share_tiles(body, _referenced_buffers(entries, referenced))
+    return [
+        (name, dtype, slots if isinstance(slots, int) else 1)
+        for name, dtype, slots in declared
+    ]
+
+
+def least_threadgroup_bytes(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> int:
+    """The bytes of :func:`least_threadgroup_buffers`."""
+    return sum(
+        MSL_SCALAR_BYTES[dtype] * slots
+        for _, dtype, slots in least_threadgroup_buffers(
+            body_stmts, module_statements, drop
+        )
+    )
+
+
+def _referenced_buffers(
+    entries: Iterable[tuple[str, str, int | str]], referenced: set[str]
+) -> list[tuple[str, str, int | str]]:
+    """The ``(name, dtype, slots)`` buffer declarations whose names the body
+    reads (``referenced``): a global left behind by discarded codegen
+    declares nothing."""
+    return [
+        (str(name), str(dtype), slots)
+        for name, dtype, slots in entries
+        if name in referenced
+    ]
 
 
 def _raise_if_mpp_unsupported_device() -> None:
