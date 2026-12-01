@@ -17,7 +17,9 @@ import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-pytestmark = skipUnlessBackends(["cute"])
+# Source checks bind on CPU and run in the CPU lane; the tests that launch
+# kernels are marked ``cuda``.
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
 
 def gemv(w: Tensor, x: Tensor) -> Tensor:
@@ -249,24 +251,45 @@ def test_fp32_dot_has_no_fragment_knob() -> None:
     assert "cute_dot_fragment_mma" not in spec._flat_fields()
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
-    reason="mma.sync m16n8k16 needs compute capability 8.0",
-)
+def _needs_capability(major: int, minor: int, what: str) -> pytest.MarkDecorator:
+    """Skip without a CUDA device of compute capability ``major.minor``."""
+    return pytest.mark.skipif(
+        not torch.cuda.is_available()
+        or torch.cuda.get_device_capability() < (major, minor),
+        reason=f"{what} needs compute capability {major}.{minor}",
+    )
+
+
+_needs_mma = _needs_capability(8, 0, "mma.sync m16n8k16")
+# A K packet of 16 half-precision elements is 32 bytes, which a tile lane
+# loads from sm_100 on; below it the operands stay on scalar loads and the
+# kernel is generated again without the knob.
+_needs_32_byte_packets = _needs_capability(10, 0, "a 32-byte tile packet")
+
+
+def _fragment_case(rows: int, k: int, chunk: int, width: int, unroll: int) -> object:
+    """A case of ``test_gemv_fragments_match_torch``, gated on what its K
+    packets of ``width`` half-precision elements need."""
+    marks = [_needs_32_byte_packets] if width > 8 else []
+    return pytest.param(rows, k, chunk, width, unroll, marks=marks)
+
+
+@pytest.mark.cuda
+@_needs_mma
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     ("rows", "k", "chunk", "width", "unroll"),
     [
-        (256, 4096, 1024, 16, 1),
-        (256, 4096, 1024, 16, 4),
-        (256, 4096, 256, 16, 1),
-        (256, 4096, 128, 16, 1),
-        (256, 4096, 128, 8, 1),
-        (256, 4096, 64, 16, 1),
-        (256, 4096, 4096, 16, 1),
-        (256, 256, 256, 16, 1),
-        (256, 512, 512, 16, 1),
-        (250, 4000, 1024, 16, 1),
+        _fragment_case(256, 4096, 1024, 16, 1),
+        _fragment_case(256, 4096, 1024, 16, 4),
+        _fragment_case(256, 4096, 256, 16, 1),
+        _fragment_case(256, 4096, 128, 16, 1),
+        _fragment_case(256, 4096, 128, 8, 1),
+        _fragment_case(256, 4096, 64, 16, 1),
+        _fragment_case(256, 4096, 4096, 16, 1),
+        _fragment_case(256, 256, 256, 16, 1),
+        _fragment_case(256, 512, 512, 16, 1),
+        _fragment_case(250, 4000, 1024, 16, 1),
     ],
 )
 def test_gemv_fragments_match_torch(
@@ -291,10 +314,8 @@ def test_gemv_fragments_match_torch(
     torch.testing.assert_close(out.float(), expected.float(), rtol=1e-2, atol=1e-1)
 
 
-@pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (8, 0),
-    reason="mma.sync m16n8k16 needs compute capability 8.0",
-)
+@pytest.mark.cuda
+@_needs_32_byte_packets
 def test_gather_gemv_fragments_match_torch() -> None:
     torch.manual_seed(0)
     w = torch.randn(8, 2048, 2048, device=DEVICE, dtype=torch.float16)
