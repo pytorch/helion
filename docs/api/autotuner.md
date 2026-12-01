@@ -35,7 +35,10 @@ which re-imports your entry module. If the top-level kernel call is not under an
 `if __name__ == "__main__":` guard, the worker re-runs it on import and
 autotuning aborts with `NoConfigFound` (often with `failed to send job to
 worker`). Either add the guard, or set `HELION_AUTOTUNE_BENCHMARK_SUBPROCESS=0`
-to benchmark in-process.
+to benchmark in-process. The kernels that `torch.compile(backend="helion")`
+generates need no guard: they search in a tuner process of their own, whose
+workers re-run nothing of your script (`options={"helion.tune_in_subprocess":
+False}` searches in your process instead).
 ```
 
 ```{eval-rst}

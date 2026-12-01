@@ -107,6 +107,7 @@ from .ref_mode import RefModeContext
 from .ref_mode import is_ref_mode_enabled
 from .settings import Settings
 from .settings import default_autotuner_fn
+from .settings import runs_default_search
 from .structural_policy import SelectedConfig
 from .structural_policy import StructuralConfig
 from .structural_policy import StructuralPolicyError
@@ -4057,7 +4058,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # The original AOT bundler cannot preserve every backend schedule.
         # Carry this binding's actual deployment format into its search surface.
         self._env.config_spec.unversioned_aot_bundle = (
-            kernel.settings.autotuner_fn is default_autotuner_fn
+            runs_default_search(kernel.settings.autotuner_fn)
             and kernel.settings.autotune_cache == "AOTAutotuneCache"
             and kernel.cute_structural_policy is None
         )

@@ -12,6 +12,7 @@ import sys
 import typing
 from typing import Literal
 
+from torch._environment import is_fbcode
 from torch.utils._config_module import install_config_module
 
 from .._compiler.backend_registry import get_backend
@@ -56,6 +57,15 @@ fast_math: bool = False
 # Tune each kernel of a graph behind the kernel that runs before it, in the
 # state of L2 it runs in (helion.inductor.kernel_sequence).
 tune_in_sequence: bool = True
+# Search each kernel's config in a tuner process of helion.inductor's own
+# (helion.inductor.tuner), not in the process that runs the graph, whose
+# benchmark worker would rerun the user's script first: a script that calls
+# its compiled function at its top level, with no
+# `if __name__ == "__main__":` guard, then fails every kernel's search
+# (NoConfigFound). Off on Windows, where subprocess.Popen cannot hand the
+# tuner process its connection (pass_fds), and in fbcode, whose
+# sys.executable runs no `-m helion.inductor.tuner`.
+tune_in_subprocess: bool = sys.platform != "win32" and not is_fbcode()
 
 
 def _source_files() -> list[pathlib.Path]:

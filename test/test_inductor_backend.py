@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import functools
 import importlib
+import importlib.util
 import inspect
 import os
+import pathlib
+import pickle
 import re
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -69,13 +76,19 @@ from helion._compiler.cute.tcgen05.search_plan import tcgen05_transposes_skinny_
 from helion._compiler.cute.tcgen05.search_plan import (
     tcgen05_transposes_wide_tf32_product,
 )
+from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.benchmark_prelude import PreludeSearchFailed
+from helion.autotuner.benchmark_prelude import active_prelude
 import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import dynamo as helion_dynamo
 from helion.inductor import kernel_sequence
+from helion.inductor import tuner
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.lowering.mm import register_mm
 import helion.language as hl
+from helion.runtime.kernel import Kernel
+from helion.runtime.structural_policy import StructuralPolicyError
 
 SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
 DOT_RE = re.compile(r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
@@ -2668,6 +2681,169 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             self.compile(lambda x: x.sum(0), x, tol=1e-3)
         self.assertNotIn("helion_in_sequence", self.code)
 
+    @skipIfRefEager("reference mode searches no config")
+    def test_tuner_process(self):
+        # A kernel that searches names the tuner process's autotuner_fn
+        # (helion.inductor.tuner), whose search gets the kernel's arguments
+        # and the call it is timed behind through a file. The tuner process's
+        # side runs here, with a stand-in for its search that returns the
+        # default config, and fails behind a kernel call: the second kernel,
+        # whose search runs behind the first kernel's call, is then tuned
+        # alone (kernel_sequence), as when its search fails in this process.
+        searches = []
+        seeds = []
+        # The tuner process's side loads each kernel's module again, as the
+        # tuner process does (not the module the graph runs), and keeps it
+        # for the next search of that kernel (the second kernel's two).
+        modules = {}
+        own_settings = {}
+
+        def load_by_key_path(key, path):
+            if path not in modules:
+                spec = importlib.util.spec_from_file_location(f"_tuner_{key}", path)
+                modules[path] = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(modules[path])
+                own_settings[path] = modules[path].kernel.settings
+            return modules[path]
+
+        def stand_in(bound_kernel, args, **kwargs):
+            seeds.append(bound_kernel.settings.autotune_random_seed)
+            # A binding made for this search, on the tuner side's kernel: its
+            # code is generated with this search's settings.
+            self.assertIn(
+                bound_kernel.kernel, [module.kernel for module in modules.values()]
+            )
+            self.assertIs(bound_kernel.env.settings, bound_kernel.settings)
+            # (the tuner process unloads the prelude's functions after the
+            # search, which leaves the prelude no fingerprint)
+            prelude = active_prelude()
+            searches.append(
+                None if prelude is None else (len(prelude.steps), prelude.fingerprint())
+            )
+            if prelude is not None:
+                raise PreludeSearchFailed
+            config = bound_kernel.config_spec.default_config()
+            return SimpleNamespace(autotune=lambda skip_cache: config)
+
+        # The search runs with the parent's settings, here a seed of its own.
+        settings_data = tuner._settings_data
+        self.enterContext(
+            patch.object(
+                tuner,
+                "_settings_data",
+                lambda settings: {
+                    **settings_data(settings),
+                    "autotune_random_seed": 12345,
+                },
+            )
+        )
+
+        def request(process, request, name):
+            with (
+                patch.object(tuner, "_in_tuner", True),
+                patch.object(tuner, "default_autotuner_fn", stand_in),
+                patch.object(tuner.PyCodeCache, "load_by_key_path", load_by_key_path),
+            ):
+                return tuner._reply(pickle.loads(request))
+
+        preludes = []
+        timed_behind = kernel_sequence.timed_behind
+        self.enterContext(
+            patch.object(
+                kernel_sequence,
+                "timed_behind",
+                lambda prelude: preludes.append(prelude) or timed_behind(prelude),
+            )
+        )
+        self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
+        # (no autotune cache entry answers in its place)
+        self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
+        # Triton's searches read CUDA events and tune alone
+        # (test_kernels_tuned_in_sequence): taken as CuTe's, which read the trace.
+        self.enterContext(
+            patch.object(kernel_sequence, "times_short_kernels", lambda bound: True)
+        )
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        x = torch.randn(100000, 96, device=DEVICE)
+        for source in self.compile(lambda x: x.sum(0), x, tol=1e-3):
+            self.assertIn("import helion.inductor.tuner\n", source)
+            self.assertIn("autotuner_fn=helion.inductor.tuner.autotuner_fn)", source)
+        # The first kernel searched alone; the second behind the first's call,
+        # whose fingerprint, which keys the winner in the autotune cache, the
+        # tuner process's prelude has as this process's has it; then alone.
+        first, behind, alone = searches
+        self.assertIsNone(first)
+        self.assertIsNotNone(preludes[1].fingerprint())
+        self.assertEqual(behind, (1, preludes[1].fingerprint()))
+        self.assertIsNone(alone)
+        self.assertEqual(seeds, [12345] * 3)
+        # The tuner side's kernels hold their own settings again, and no
+        # binding of a search's.
+        self.assertEqual(len(modules), 2)
+        for path, module in modules.items():
+            self.assertIs(module.kernel.settings, own_settings[path])
+            self.assertEqual(module.kernel._bound_kernels, {})
+
+    @skipIfRefEager("reference mode searches no config")
+    def test_tuner_process_declined(self):
+        # A kernel whose config space or autotune cache key differs in the
+        # tuner process (a space built for another current GPU, a key part the
+        # tuner process derives otherwise), or whose kernel there cannot take
+        # this process's settings, is searched in this process instead. The
+        # tuner process's side runs here; the search here is a stand-in.
+        searched_here = []
+
+        def search_here(cache, *, skip_cache=False):
+            searched_here.append(cache.kernel.kernel.name)
+            return cache.kernel.config_spec.default_config()
+
+        def request(process, request, name):
+            with patch.object(tuner, "_in_tuner", True):
+                return tuner._reply(pickle.loads(request))
+
+        def differs(_):
+            return "tuner" if tuner._in_tuner else "parent"
+
+        # (a kernel bound to a structural policy that the parent's CuTe
+        # structural settings contradict)
+        bind = Kernel.bind
+
+        def refusing_bind(kernel, args):
+            if tuner._in_tuner:
+                raise StructuralPolicyError("Kernel settings: another policy")
+            return bind(kernel, args)
+
+        self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
+        self.enterContext(patch.object(AutotuneCacheBase, "autotune", search_here))
+        self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
+        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        x = torch.randn(64, 128, device=DEVICE)
+        for patcher, fn, reason in (
+            (
+                patch.object(tuner, "_config_space", differs),
+                lambda x: x * 2,
+                "its config space in the tuner process differs",
+            ),
+            (
+                patch.object(tuner, "_cache_key", differs),
+                lambda x: x + 3,
+                "its autotune cache key in the tuner process differs",
+            ),
+            (
+                patch.object(Kernel, "bind", refusing_bind),
+                lambda x: x - 1,
+                "its kernel in the tuner process cannot take the settings",
+            ),
+        ):
+            with (
+                patcher,
+                self.assertLogs("helion.inductor.tuner", "WARNING") as logs,
+            ):
+                self.compile(fn, x)
+            self.assertIn(reason, logs.output[0])
+        self.assertEqual(searched_here, ["kernel"] * 3)
+
     def test_split_reduction_chunks(self):
         # Inductor cuts x.sum(0), an rdim of 100000, into chunks by a
         # factor of the GPU (782 chunks of 128 on a B200 or an H100), the last
@@ -3481,6 +3657,83 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         fn = torch.nn.functional.gelu
         (source,) = self.compile(fn, torch.randn(64, 100, device=DEVICE), tol=1e-4)
         self.assertIn("fast_math=True", source)
+
+
+# A script that calls its compiled function at its top level, with no
+# `if __name__ == "__main__":` guard. On {device}, with a cache of its own
+# ({cache}); the split sum over y is two kernels, the second's first call timed
+# behind the first's on CuTe (test_kernels_tuned_in_sequence).
+_UNGUARDED_SCRIPT = """\
+import torch
+
+print("top level")
+options = {{"helion.backend": {backend!r}, "triton.mix_order_reduction": True}}
+f = torch.compile(lambda x: x.sum(0), backend="helion", options=options)
+x = torch.randn(100000, 96, device={device!r})
+torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
+"""
+
+
+@pytest.mark.slow
+# (two runs of a script that searches two CuTe kernels: about 160 s alone)
+@pytest.mark.timeout(900)
+@skipIfRefEager("reference mode searches no config")
+class TestTunerProcessScript(TestCase):
+    """Scripts that compile with backend="helion" in an interpreter of their
+    own, whose kernels search in the tuner process (helion.inductor.tuner)."""
+
+    def run_script(self, device: str) -> list[str]:
+        """The tuner process's log lines of two runs of _UNGUARDED_SCRIPT on
+        ``device``, which share the autotune cache."""
+        backend = "cute" if _get_backend() == "cute" else "triton"
+        logs = []
+        with tempfile.TemporaryDirectory() as directory:
+            script = pathlib.Path(directory) / "script.py"
+            script.write_text(_UNGUARDED_SCRIPT.format(backend=backend, device=device))
+            env = {
+                **os.environ,
+                "TORCHINDUCTOR_CACHE_DIR": str(pathlib.Path(directory) / "cache"),
+                "HELION_AUTOTUNE_EFFORT": "quick",
+                # (a short search: the test is of where it runs)
+                "HELION_AUTOTUNE_MAX_GENERATIONS": "1",
+                "HELION_LOGS": "+helion.inductor.tuner",
+            }
+            env.pop("HELION_CACHE_DIR", None)
+            env.pop("HELION_FORCE_AUTOTUNE", None)
+            for _ in range(2):
+                result = subprocess.run(
+                    [sys.executable, script], capture_output=True, text=True, env=env
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # The benchmark workers ran nothing of the script.
+                self.assertEqual(result.stdout.count("top level"), 1, result.stdout)
+                logs.append(
+                    "\n".join(
+                        line
+                        for line in result.stderr.splitlines()
+                        if "[helion.inductor.tuner]" in line
+                    )
+                )
+        return logs
+
+    def test_unguarded_script(self):
+        # The script's kernels search in the tuner process, which a search in
+        # this process's benchmark worker would fail (NoConfigFound): it
+        # reruns the script first. The second run finds both winners in the
+        # autotune cache, the second kernel's under the fingerprint of the
+        # first's call on CuTe, and starts no tuner process.
+        first, second = self.run_script("cuda")
+        self.assertIn("Started helion.inductor's tuner process", first)
+        self.assertEqual(first.count("Searching kernel on cuda:0"), 2, first)
+        if _get_backend() == "cute":
+            self.assertIn("behind 1 kernel call(s), in pid", first)
+        self.assertEqual(second, "")
+
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two CUDA devices")
+    def test_unguarded_script_on_another_device(self):
+        # On cuda:1 the tuner process searches on cuda:1 too, the same GPU.
+        first, _second = self.run_script("cuda:1")
+        self.assertEqual(first.count("Searching kernel on cuda:1"), 2, first)
 
 
 if __name__ == "__main__":
