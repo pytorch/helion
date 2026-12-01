@@ -631,12 +631,30 @@ def _flagged_rows_of_two(table: torch.Tensor, flags: torch.Tensor) -> torch.Tens
     return out
 
 
+def _sorted_flagged_rows(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """``_flagged_rows`` with each tile of a row sorted: a sort takes the
+    load's packet from its anchor."""
+    K = hl.specialize(table.size(0))
+    N = flags.size(0)
+    out = torch.empty([N, K], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
 _LANES_OF_FOUR: dict[str, object] = {
     "block_sizes": [1, 64],
     "num_threads": [0, 4],
     "cute_vector_widths": [1, 4],
 }
 _LANES_OF_EIGHT: dict[str, object] = {**_LANES_OF_FOUR, "cute_vector_widths": [1, 8]}
+_SORTED_LANES_OF_SIXTEEN: dict[str, object] = {
+    "block_sizes": [4, 64],
+    "num_threads": [4, 4],
+    "cute_vector_widths": [1, 16],
+}
 
 
 @pytest.mark.parametrize(
@@ -683,6 +701,111 @@ def test_a_specialized_extent_holds_no_packet_without_dispatch_guards(
     assert anchored(own) == 1, own
     assert anchored(unguarded) == 0, unguarded
     assert ".load() if v_1 else cutlass." in unguarded, unguarded
+
+
+@pytest.mark.parametrize("static_shapes", [True, False], ids=["static", "dynamic"])
+def test_sixteen_bytes_under_an_extra_mask_load_behind_it(static_shapes: bool) -> None:
+    # A sort takes its load's packet from the anchor: where the mask fails,
+    # the packet is read at the table's first element.  Sixteen bytes loaded
+    # one at a time behind the mask before the packet of four words, and
+    # under an ``extra_mask`` they still do, with static shapes and without:
+    # the word packet adds no read at a first element.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                _sorted_flagged_rows,
+                backend="cute",
+                static_shapes=static_shapes,
+                autotune_effort="none",
+            ),
+            (torch.zeros(64, dtype=torch.int8), torch.zeros(8, dtype=torch.int32)),
+        )
+        config = helion.Config.from_dict(_SORTED_LANES_OF_SIXTEEN)
+        own = bound.to_code(config)
+        with bound.env.without_dispatch_guards():
+            unguarded = bound.to_code(config)
+
+    for code in (own, unguarded):
+        assert " else table.iterator + cutlass.Int32(0) * " not in code, code
+        assert "cutlass.Uint32.mlir_type" not in code, code
+        assert ".load() if v_1 else cutlass." in code, code
+
+
+def _sorted_rows_of_a_table_sized_by_a_number(
+    flags: torch.Tensor, n: int
+) -> torch.Tensor:
+    """``_sorted_flagged_rows`` over a table that the wrapper sizes by a
+    number argument: ``min(n, 64)`` is the literal 64 in the trace of a
+    larger ``n``."""
+    table = torch.zeros([min(n, 64)], dtype=torch.int8, device=flags.device)
+    N = flags.size(0)
+    out = torch.empty([N, 64], dtype=torch.int8, device=flags.device)
+    for tile_n, tile_k in hl.tile([N, 64]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
+def _sorted_rows_of_a_table_sized_by_an_offset(flags: torch.Tensor) -> torch.Tensor:
+    """``_sorted_flagged_rows`` over a table that the wrapper sizes by the
+    storage offset of its input, which the trace has as the constant 0."""
+    table = torch.zeros(
+        [64 - flags.storage_offset()], dtype=torch.int8, device=flags.device
+    )
+    N = flags.size(0)
+    out = torch.empty([N, 64], dtype=torch.int8, device=flags.device)
+    for tile_n, tile_k in hl.tile([N, 64]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
+@pytest.mark.parametrize("sized_by", ["number", "number-under-profiler", "offset"])
+def test_sixteen_masked_bytes_read_nothing_where_a_literal_extent_is_not_the_tables(
+    sized_by: str,
+) -> None:
+    # What shows that a tensor holds a packet goes by the extents of the
+    # trace, and with static shapes too those are not the tensor's in every
+    # call that the binding serves.  The table has the literal extent 64 in
+    # the trace of a call that sizes it by the number 128 (under a guard on
+    # the number, or under none where a profiler runs: the trace then
+    # suppresses its guards) and in the trace of a view at offset 0 of its
+    # storage.  The key holds a plain number by its type and an offset not
+    # at all, so the call that makes the table empty shares the binding
+    # (KNOWN_GAPS.md, dispatch-does-not-key-guarded-values).  Sixteen bytes
+    # under an ``extra_mask`` load behind the mask whatever the trace
+    # recorded, so that call reads nothing of its table.
+    backing = torch.zeros(128, dtype=torch.int32)
+    args: tuple[object, ...]
+    empty_table: tuple[object, ...]
+    if sized_by == "offset":
+        fn = _sorted_rows_of_a_table_sized_by_an_offset
+        args, empty_table = (backing[:8],), (backing[64:72],)
+    else:
+        fn = _sorted_rows_of_a_table_sized_by_a_number
+        args, empty_table = (backing[:8], 128), (backing[:8], 0)
+    kernel = helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    with cpu_render_target():
+        if sized_by == "number-under-profiler":
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            with torch.profiler.profile(activities=activities):
+                bound = kernel.bind(args)
+        else:
+            bound = kernel.bind(args)
+        assert kernel.bind(empty_table) is bound
+        own = bound.to_code(helion.Config.from_dict(_SORTED_LANES_OF_SIXTEEN))
+
+    assert " else table.iterator + cutlass.Int32(0) * " not in own, own
+    assert "cutlass.Uint32.mlir_type" not in own, own
+    assert ".load() if v_1 else cutlass." in own, own
 
 
 def _flagged_rows_of_one_row(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:

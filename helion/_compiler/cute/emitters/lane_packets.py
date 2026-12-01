@@ -102,7 +102,9 @@ _CUTE_VECTOR_UNROLL_CARRIER: dict[torch.dtype, str] = {
 # integer (``Uint32`` for V=4, ``Uint64`` for V=8) — one LDG.32 / LDG.64 —
 # and each lane byte is extracted with a shift+mask. FP8 keeps its Uint8
 # payload for downstream decoding; INT8 bitcasts back before signed arithmetic;
-# a bool byte is compared against zero, as its scalar load is.
+# a bool byte is compared against zero, as its scalar load is.  A tile lane's
+# 16-byte chunk loads as four 32-bit words instead
+# (``_CUTE_BYTE_WORD_PACKET_WIDTHS``).
 _CUTE_VECTOR_UNROLL_BYTE_DTYPES: frozenset[torch.dtype] = frozenset(
     {torch.float8_e4m3fn, torch.int8, torch.bool}
 )
@@ -118,10 +120,30 @@ _CUTE_BYTE_PACK_TYPE: dict[int, str] = {
 # The vector widths of a byte packet: one packed integer of 2, 4 or 8 bytes
 # (``_CUTE_BYTE_PACK_TYPE`` past its one-byte entry).
 _CUTE_BYTE_PACKET_WIDTHS: frozenset[int] = frozenset(_CUTE_BYTE_PACK_TYPE) - {1}
+# The vector widths of a byte packet that loads as 32-bit words
+# (``VectorType([V // 4], Uint32)``, one LDG.128 for 16 bytes): byte ``i`` of
+# the packet is byte ``i % 4`` of word ``i // 4``.  No packed integer holds
+# 16 bytes, and words keep the byte extraction in 32-bit instructions.  Words
+# are also what a predicated load returns (``masked_packet_load``), so a
+# guarded packet of these widths loads predicated and reads as zeros where
+# its guard fails: a tile lane's packets only
+# (``_CUTE_TILE_BYTE_PACKET_WIDTHS``).
+_CUTE_BYTE_WORD_PACKET_WIDTHS: frozenset[int] = frozenset({16})
+# Every width of a tile lane's byte packet.
+_CUTE_TILE_BYTE_PACKET_WIDTHS: frozenset[int] = (
+    _CUTE_BYTE_PACKET_WIDTHS | _CUTE_BYTE_WORD_PACKET_WIDTHS
+)
+_CUTE_BYTE_WORD_CARRIER = "cutlass.Uint32"
 
 
 def _cute_is_byte_packed(dtype: torch.dtype) -> bool:
     return dtype in _CUTE_VECTOR_UNROLL_BYTE_DTYPES
+
+
+def cute_is_byte_word_packet(dtype: torch.dtype, vec_width: int) -> bool:
+    """Whether a ``vec_width``-element packet of ``dtype`` is a byte packet
+    that loads as 32-bit words (``_CUTE_BYTE_WORD_PACKET_WIDTHS``)."""
+    return _cute_is_byte_packed(dtype) and vec_width in _CUTE_BYTE_WORD_PACKET_WIDTHS
 
 
 def _cute_is_unroll_dtype(dtype: torch.dtype) -> bool:
@@ -137,14 +159,25 @@ def _cute_unroll_vec_elem_type(dtype: torch.dtype, vec_width: int = 1) -> str:
     """Cutlass load type for an ``unroll``-mode hoisted vec load.
 
     The byte dtypes (fp8, int8 and bool) load ``vec_width`` bytes as a
-    single packed integer; bf16/fp16/fp32 load a same-width integer vector
-    element (the ``VectorType`` width is applied by callers).
+    single packed integer, or as the 32-bit words of a word packet
+    (``cute_is_byte_word_packet``); bf16/fp16/fp32 load a same-width integer
+    vector element (the ``VectorType`` width is applied by callers).
     """
+    if cute_is_byte_word_packet(dtype, vec_width):
+        return _CUTE_BYTE_WORD_CARRIER
     if _cute_is_byte_packed(dtype):
         pack = _CUTE_BYTE_PACK_TYPE.get(vec_width)
         assert pack is not None, f"unsupported byte packet vec_width {vec_width}"
         return pack
     return _CUTE_VECTOR_UNROLL_CARRIER[dtype]
+
+
+def _cute_unroll_vec_lanes(dtype: torch.dtype, vec_width: int) -> int:
+    """The ``VectorType`` width of a ``vec_width``-element packet's carrier:
+    the element count, or the word count of a byte word packet."""
+    if cute_is_byte_word_packet(dtype, vec_width):
+        return vec_width // 4
+    return vec_width
 
 
 def _cute_unroll_vec_load_expr(
@@ -161,17 +194,18 @@ def _cute_unroll_vec_load_expr(
     ``cute.arch.load`` kwarg (it has no L2 policy support): a 16-, 8- or
     4-byte hoist load (a 32-byte one under ``wide_packets``, see
     ``hint_wide_packets``) goes through the inline-PTX
-    ``createpolicy.fractional`` helper of its width; byte-packed dtypes and
-    2-byte scalars silently drop the hint.
+    ``createpolicy.fractional`` helper of its width; dtypes packed in one
+    integer and 2-byte scalars silently drop the hint.  A byte word packet
+    is a vector of 32-bit words and keeps it.
     """
     policy = CachePolicy.from_suffix(eviction_suffix)
-    if _cute_is_byte_packed(dtype):
+    if _cute_is_byte_packed(dtype) and not cute_is_byte_word_packet(dtype, vec_width):
         pack = _cute_unroll_vec_elem_type(dtype, vec_width)
         return f"cute.arch.load({ptr_expr}, {pack}{policy.load_kwargs})"
     return render_packet_load(
         ptr_expr,
-        vec_width,
-        _cute_unroll_vec_elem_type(dtype),
+        _cute_unroll_vec_lanes(dtype, vec_width),
+        _cute_unroll_vec_elem_type(dtype, vec_width),
         helper=policy.vector_helper(
             vec_width * dtype.itemsize, wide_packets=wide_packets
         ),
@@ -209,7 +243,7 @@ def masked_packet_load_expr(
 ) -> str:
     """``_cute_load_vNb_if(ptr, guard, vec_type[, priority])``: the packet when
     ``guard`` holds, zeros otherwise (``masked_packet_load``), for a packet
-    of 4 to 64 bytes of an integer-carrier dtype.
+    of 4 to 64 bytes of an integer-carrier dtype or a byte word packet.
 
     The cache hint of the site is kept: its L1 eviction priority
     (``'evict_first'`` / ``'evict_last'``), the streaming ``cop='cs'``, or its
@@ -221,24 +255,33 @@ def masked_packet_load_expr(
         MASKED_PACKET_LOAD_HELPERS[vec_width * dtype.itemsize],
         pointer,
         guard,
-        vec_width,
-        _cute_unroll_vec_elem_type(dtype),
+        _cute_unroll_vec_lanes(dtype, vec_width),
+        _cute_unroll_vec_elem_type(dtype, vec_width),
         CachePolicy.from_suffix(eviction_suffix).masked_priority,
     )
 
 
-def _cute_unroll_vec_extract(hoist_var: str, idx: str, dtype: torch.dtype) -> str:
-    """Per-lane extract expr from a hoisted ``unroll``-mode vec load.
+def _cute_unroll_vec_extract(
+    hoist_var: str, idx: str, dtype: torch.dtype, vec_width: int
+) -> str:
+    """Per-lane extract expr from a hoisted ``unroll``-mode vec load of
+    ``vec_width`` elements.
 
     fp8, int8 and bool: ``hoist_var`` is a packed integer (Uint16 to
-    Uint64); byte ``idx`` is extracted with a shift+mask and returned as a
-    ``Uint8`` (an fp8 byte is decoded downstream, a bool byte compared against
-    zero). INT8 bytes bitcast back to Int8 before arithmetic.
+    Uint64), or the ``Uint32`` words of a byte word packet
+    (``cute_is_byte_word_packet``), whose word the trace-time lane index
+    ``idx`` selects; byte ``idx`` is extracted with a shift+mask and returned
+    as a ``Uint8`` (an fp8 byte is decoded downstream, a bool byte compared
+    against zero). INT8 bytes bitcast back to Int8 before arithmetic.
     bf16/fp16: ``hoist_var`` is a ``Uint16`` vector; lane ``idx``
     is bitcast back to the original dtype.
     """
     if dtype in _CUTE_VECTOR_UNROLL_BYTE_DTYPES:
-        value = f"cutlass.Uint8(({hoist_var} >> (8 * ({idx}))) & 0xFF)"
+        if cute_is_byte_word_packet(dtype, vec_width):
+            word = f"{_CUTE_BYTE_WORD_CARRIER}({hoist_var}[({idx}) // 4])"
+            value = f"cutlass.Uint8(({word} >> (8 * (({idx}) % 4))) & 0xFF)"
+        else:
+            value = f"cutlass.Uint8(({hoist_var} >> (8 * ({idx}))) & 0xFF)"
         return f"{value}.bitcast(cutlass.Int8)" if dtype is torch.int8 else value
     elem_dtype = _CUTE_VECTOR_UNROLL_DTYPES[dtype]
     carrier = _CUTE_VECTOR_UNROLL_CARRIER[dtype]
@@ -928,8 +971,9 @@ def _cute_register_tile_unroll_vec_hoist(
     ``predicated`` packet with a guard, ``LanePacketEmitter.hoist_load``:
     its lanes then need no select against the mask).  bf16/fp16 load as
     ``Uint16`` and bitcast; the byte dtypes load ``vec_width`` bytes as one
-    packed integer, whose bytes an fp8 consumer decodes downstream, int8
-    bitcasts back and bool compares against zero.
+    packed integer, or 16 bytes as four 32-bit words
+    (``cute_is_byte_word_packet``), whose bytes an fp8 consumer decodes
+    downstream, int8 bitcasts back and bool compares against zero.
 
     ``uniform_mask`` carries the mask terms other than the lane mask (an
     outer tile mask, the bound of a gathered row coordinate, an
@@ -1007,6 +1051,6 @@ def _cute_register_tile_unroll_vec_hoist(
         hoist_var in state.device_function.cute_state.lanes.zero_filled_packets
     )
     return (
-        _cute_unroll_vec_extract(hoist_var, vec_lane_var, tensor.dtype),
+        _cute_unroll_vec_extract(hoist_var, vec_lane_var, tensor.dtype, vec_width),
         zero_filled,
     )

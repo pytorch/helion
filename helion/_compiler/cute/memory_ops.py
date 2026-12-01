@@ -84,6 +84,7 @@ from .cute_reshape import run_deferred_rebound_checks
 from .cute_reshape import store_rebound_dims
 from .cute_reshape import tcgen05_rebound_store_error
 from .emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
+from .emitters.lane_packets import _CUTE_TILE_BYTE_PACKET_WIDTHS
 from .emitters.lane_packets import _CUTE_VECTOR_DTYPES
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .emitters.lane_packets import _FLAT_GATHER_SINK_MAX_BYTES
@@ -98,6 +99,7 @@ from .emitters.lane_packets import _cute_register_tile_component_store
 from .emitters.lane_packets import _cute_register_tile_unroll_vec_hoist
 from .emitters.lane_packets import _cute_register_tile_unroll_vec_store
 from .emitters.lane_packets import _cute_unroll_vec_extract
+from .emitters.lane_packets import cute_is_byte_word_packet
 from .emitters.memory_access import AccessSite
 from .emitters.memory_access import _cute_access_regions
 from .emitters.memory_access import _cute_active_index_var
@@ -1165,7 +1167,7 @@ def _cute_register_unroll_vec_hoist(
     assert isinstance(constexpr_loop, ast.For)
     assert isinstance(constexpr_loop.target, ast.Name)
     vec_lane_var = constexpr_loop.target.id
-    extract = _cute_unroll_vec_extract(hoist_var, vec_lane_var, tensor.dtype)
+    extract = _cute_unroll_vec_extract(hoist_var, vec_lane_var, tensor.dtype, vec_width)
     chunk_full_var = context.chunk_full_var
     if strategy._mask_var is not None and chunk_full_var is not None:
         # The straddling tail chunk holds anchor bytes: its in-bounds lanes
@@ -4194,7 +4196,7 @@ def _(state: CodegenState) -> ast.AST:
 
 
 def _cute_tile_packet_loads_predicated(
-    state: CodegenState, tensor: torch.Tensor
+    state: CodegenState, tensor: torch.Tensor, vec_width: int
 ) -> bool:
     """Whether a masked tile packet of ``tensor`` loads predicated, reading
     nothing where its mask fails, rather than from its anchor.
@@ -4202,19 +4204,30 @@ def _cute_tile_packet_loads_predicated(
     Under ``cute_guarded_lanes`` a packet whose fill is observed (a padding
     ``extra_mask``, a gathered coordinate) does: its lanes then take no
     select, which is what lets the arithmetic that consumes them fuse its
-    half-precision widening.  The byte dtypes load packed integers and keep
-    the anchored form, and so does fp16, whose select-free lanes ptxas
+    half-precision widening.  The byte dtypes that load one packed integer
+    keep the anchored form, and so does fp16, whose select-free lanes ptxas
     widens from the wrong half of the loaded word
     (``PREDICATED_LANE_DTYPES``).  So does a load that feeds a sort or a
     top-k, whose lowering takes the load's masked value as the load lowering
     records it (``CuteSortableLoad``), which a whole-value return would skip,
     and a load whose fill no store observes (``load_fill_is_dead``), which
     goes without the select.
+
+    A byte packet of 32-bit words (``cute_is_byte_word_packet``) loads
+    predicated with or without the knob: the predicated load returns the
+    words it is made of, and the anchored form would select its address per
+    packet and every byte per lane (a gathered row's bound costs one select
+    per byte of the row).
     """
     return (
-        state.config.config.get("cute_guarded_lanes") is True
-        and not load_fill_is_dead(state.fx_node)
-        and tensor.dtype in PREDICATED_LANE_DTYPES
+        not load_fill_is_dead(state.fx_node)
+        and (
+            cute_is_byte_word_packet(tensor.dtype, vec_width)
+            or (
+                state.config.config.get("cute_guarded_lanes") is True
+                and tensor.dtype in PREDICATED_LANE_DTYPES
+            )
+        )
         and not _cute_load_feeds_sort_or_scan(state.fx_node)
     )
 
@@ -6480,14 +6493,26 @@ def _cute_tile_packet_is_aligned(
     only the base.  A 132-wide bf16 row or a view four elements into its
     storage faults the 16-byte access, so an unprovable site stays on scalar
     loads.  The lane axis must be the unit-stride dim, and byte packets ride
-    a packed integer carrier of at most eight bytes.
+    a packed integer carrier of at most eight bytes or the four words of a
+    16-byte packet (``_CUTE_TILE_BYTE_PACKET_WIDTHS``).
+
+    The word packet is not formed for a binding whose code an unversioned
+    AOT bundle may hold (``ConfigSpec.unversioned_aot_code``): the bundle
+    launches a binding's code for inputs at any base residue, and its
+    configs of that width loaded a byte at a time, at any address, before
+    the word packet.
     """
     vector_bytes = vec_width * tensor.dtype.itemsize
     capability = env.config_spec.target_device_capability
     max_bytes = 32 if capability is not None and capability >= (10, 0) else 16
     if vec_width < 2 or max_bytes % vector_bytes:
         return False
-    if tensor.dtype.itemsize == 1 and vec_width not in _CUTE_BYTE_PACKET_WIDTHS:
+    if tensor.dtype.itemsize == 1 and vec_width not in _CUTE_TILE_BYTE_PACKET_WIDTHS:
+        return False
+    if (
+        cute_is_byte_word_packet(tensor.dtype, vec_width)
+        and env.config_spec.unversioned_aot_code
+    ):
         return False
     if flat:
         return cute_tensor_base_is_aligned(env, tensor, vector_bytes)
@@ -7088,17 +7113,25 @@ def _cute_vector_load_ctx(
             # The pairing check walks the kernel's graphs, so it runs last,
             # for a row packet every other check admits.
             return None
-        if (
-            user_masked
-            and not _cute_tile_packet_loads_predicated(state, tensor)
-            and not cute_tensor_holds_first_packet(
-                env, tensor, stride1_tensor_dim, vec_width
-            )
+        if user_masked and not _cute_tile_packet_loads_predicated(
+            state, tensor, vec_width
         ):
             # Where its mask fails, the packet reads the tensor's first
             # element (``TilePacketGuard``), unless it loads predicated and
             # reads nothing there.
-            return None
+            if cute_is_byte_word_packet(tensor.dtype, vec_width):
+                # The word packet would be the one form of that read which
+                # the bytes of this width did not have before it.  They
+                # loaded one at a time behind the mask and still do: what
+                # shows that a tensor holds a packet goes by the extents of
+                # the trace, which are not the tensor's in every call that
+                # the binding serves (KNOWN_GAPS.md,
+                # dispatch-does-not-key-guarded-values).
+                return None
+            if not cute_tensor_holds_first_packet(
+                env, tensor, stride1_tensor_dim, vec_width
+            ):
+                return None
         # Record the index_exprs position of the stride-1 lane axis so the
         # hoist substitutes the per-lane base there.  Row-major lhs loads
         # use the last position; a column-major rhs (K-major ``y``) uses
@@ -8293,7 +8326,7 @@ def _(state: CodegenState) -> object:
             # integer 0 are all-zero bits).
             predicated = (
                 site.mask_expr is not None
-                and _cute_tile_packet_loads_predicated(state, tensor)
+                and _cute_tile_packet_loads_predicated(state, tensor, vec_width)
             )
             # The packet lane replaces the whole masked value.
             whole_value = fill_is_dead or predicated

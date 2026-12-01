@@ -13,6 +13,7 @@ from torch._dynamo.source import LocalSource
 import helion
 from helion._compiler.cute.emitters.lane_packets import _cute_unroll_vec_extract
 from helion._compiler.cute.emitters.lane_packets import _cute_unroll_vec_load_expr
+from helion._compiler.cute.emitters.lane_packets import masked_packet_load_expr
 from helion._compiler.cute.memory_ops import (
     _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
 )
@@ -46,24 +47,48 @@ class _Uint16(int):
 
 class _Uint32(int):
     byte_width = 4
+    # ``ir.VectorType.get([N], cutlass.Uint32.mlir_type)`` names the element.
+    mlir_type = "Uint32"
 
 
 class _Uint64(int):
     byte_width = 8
 
 
-def _transport(values: bytes, dtype: torch.dtype) -> tuple[list[int], list[int]]:
+def _transport(
+    values: bytes, dtype: torch.dtype, *, predicate: bool | None = None
+) -> tuple[list[int], list[int]]:
+    """The bytes that the lanes of one packet of ``values`` extract, and the
+    addresses that its load reads: a packed integer, or the 32-bit words of
+    a 16-byte packet, which loads under ``predicate`` when one is given."""
     reads = []
 
-    def load(pointer: int, scalar_type: type[int]) -> int:
-        width = scalar_type.byte_width
+    def words(pointer: int, vector_type: tuple[int, str]) -> list[_Uint32]:
+        count, element = vector_type
+        assert pointer == 0 and element == "Uint32" and 4 * count == len(values)
+        reads.extend(range(pointer, pointer + 4 * count))
+        return [
+            _Uint32(int.from_bytes(values[4 * word : 4 * word + 4], "little"))
+            for word in range(count)
+        ]
+
+    def load(pointer: int, load_type: object) -> object:
+        if isinstance(load_type, tuple):
+            return words(pointer, load_type)
+        assert isinstance(load_type, type)
+        width = load_type.byte_width
         assert pointer == 0 and width == len(values)
         reads.extend(range(pointer, pointer + width))
-        return scalar_type(int.from_bytes(values[pointer : pointer + width], "little"))
+        return load_type(int.from_bytes(values[pointer : pointer + width], "little"))
+
+    def load_if(pointer: int, guard: bool, vector_type: tuple[int, str]) -> object:
+        # ``masked_packet_load``: the packet, or zeros and no read.
+        return words(pointer, vector_type) if guard else [_Uint32(0)] * vector_type[0]
 
     namespace = {
         "__builtins__": {},
         "pointer": 0,
+        "guard": predicate,
         "cutlass": SimpleNamespace(
             Int8=_Int8,
             Uint8=_Uint8,
@@ -72,18 +97,28 @@ def _transport(values: bytes, dtype: torch.dtype) -> tuple[list[int], list[int]]
             Uint64=_Uint64,
         ),
         "cute": SimpleNamespace(arch=SimpleNamespace(load=load)),
+        "ir": SimpleNamespace(
+            VectorType=SimpleNamespace(get=lambda dims, element: (dims[0], element))
+        ),
+        "_cute_load_v16b_if": load_if,
     }
-    namespace["packet"] = eval(
-        _cute_unroll_vec_load_expr("pointer", dtype, len(values)), namespace
+    load_expr = (
+        _cute_unroll_vec_load_expr("pointer", dtype, len(values))
+        if predicate is None
+        else masked_packet_load_expr("pointer", "guard", dtype, len(values), "")
     )
+    namespace["packet"] = eval(load_expr, namespace)
     actual = [
-        eval(_cute_unroll_vec_extract("packet", str(lane), dtype), namespace)
+        eval(
+            _cute_unroll_vec_extract("packet", str(lane), dtype, len(values)),
+            namespace,
+        )
         for lane in range(len(values))
     ]
     return actual, reads
 
 
-@pytest.mark.parametrize("width", (2, 4, 8))
+@pytest.mark.parametrize("width", (2, 4, 8, 16))
 def test_all_byte_values_in_every_lane_preserve_signed_nibbles(width: int) -> None:
     # Every lane visits all 256 bit patterns; lanes also differ within a packet.
     for phase in range(256):
@@ -115,7 +150,7 @@ def test_unsigned_extraction_would_fail_negative_high_nibbles() -> None:
     assert [value >> 4 for value in unsigned] != [value >> 4 for value in signed]
 
 
-@pytest.mark.parametrize("width", (2, 4, 8))
+@pytest.mark.parametrize("width", (2, 4, 8, 16))
 def test_existing_fp8_transport_keeps_exact_unsigned_payload(width: int) -> None:
     for phase in range(256):
         packet = bytes((phase + 29 * lane) % 256 for lane in range(width))
@@ -125,12 +160,38 @@ def test_existing_fp8_transport_keeps_exact_unsigned_payload(width: int) -> None
         assert reads == list(range(width))
 
 
+def test_sixteen_bytes_load_as_four_words() -> None:
+    """No packed integer holds 16 bytes: the packet is a vector of four
+    32-bit words (one 16-byte load), and under a guard one predicated load
+    that reads nothing and leaves zero bytes where the guard fails."""
+    assert (
+        _cute_unroll_vec_load_expr("pointer", torch.int8, 16)
+        == "cute.arch.load(pointer, ir.VectorType.get([4], cutlass.Uint32.mlir_type))"
+    )
+    assert _cute_unroll_vec_load_expr("pointer", torch.int8, 8) == (
+        "cute.arch.load(pointer, cutlass.Uint64)"
+    )
+    assert masked_packet_load_expr("pointer", "guard", torch.bool, 16, "") == (
+        "_cute_load_v16b_if(pointer, guard, "
+        "ir.VectorType.get([4], cutlass.Uint32.mlir_type))"
+    )
+    packet = bytes(range(0x80, 0x90))
+    expected = torch.tensor(list(packet), dtype=torch.uint8).view(torch.int8).tolist()
+    assert _transport(packet, torch.int8, predicate=True) == (
+        expected,
+        list(range(16)),
+    )
+    assert _transport(packet, torch.int8, predicate=False) == ([0] * 16, [])
+
+
 class _BindingFacts:
     def __init__(self, tensor: torch.Tensor) -> None:
         self.tensor = tensor
         self.input_sources = [tensor]
         self.source = LocalSource("argument")
-        self.config_spec = SimpleNamespace(target_device_capability=None)
+        self.config_spec = SimpleNamespace(
+            target_device_capability=None, unversioned_aot_code=False
+        )
         # The binding's own launches: dispatch checks every bound residue.
         with_binding_state(self)
         self.runtime_input_specializations: dict[str, Any] = {}
@@ -167,7 +228,16 @@ def _view(offset: int, outer_stride: int, lane_stride: int = 1) -> torch.Tensor:
 
 @pytest.mark.parametrize(
     ("width", "offset", "stride"),
-    ((2, 0, 128), (2, 2, 130), (4, 0, 128), (4, 4, 132), (8, 0, 128), (8, 8, 136)),
+    (
+        (2, 0, 128),
+        (2, 2, 130),
+        (4, 0, 128),
+        (4, 4, 132),
+        (8, 0, 128),
+        (8, 8, 136),
+        (16, 0, 128),
+        (16, 16, 144),
+    ),
 )
 def test_bound_residues_admit_exact_packet_alignment(
     width: int, offset: int, stride: int
@@ -190,7 +260,9 @@ def test_bound_residues_admit_exact_packet_alignment(
         (2, 0, 129, 1),
         (8, 0, 128, 2),
         (1, 0, 128, 1),
-        (16, 0, 128, 1),
+        (16, 8, 128, 1),
+        (16, 0, 136, 1),
+        (16, 0, 128, 2),
     ),
 )
 def test_unproved_alignment_and_unsupported_widths_decline(
@@ -200,6 +272,20 @@ def test_unproved_alignment_and_unsupported_widths_decline(
     env = _BindingFacts(tensor)
     env.snapshot()
     assert not _cute_tile_packet_is_aligned(env, tensor, 1, width, flat=False)
+
+
+def test_an_unversioned_aot_bundle_takes_no_word_packet() -> None:
+    # Such a bundle launches a binding's code for inputs at any base
+    # residue.  A lane of 16 bytes loaded a byte at a time before the word
+    # packet, at any address, and keeps doing so there; the packed integers
+    # of the narrower widths are what they were.
+    tensor = _view(0, 128)
+    env = _BindingFacts(tensor)
+    env.snapshot()
+    assert _cute_tile_packet_is_aligned(env, tensor, 1, 16, flat=False)
+    env.config_spec.unversioned_aot_code = True
+    assert not _cute_tile_packet_is_aligned(env, tensor, 1, 16, flat=False)
+    assert _cute_tile_packet_is_aligned(env, tensor, 1, 8, flat=False)
 
 
 @pytest.mark.parametrize(

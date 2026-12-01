@@ -111,6 +111,7 @@ from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .cache_policy_loads import MASKED_PACKET_LOAD_HELPER_NAMES
 from .fuse_two_pass_loads import _range_bounds
 from .fuse_two_pass_loads import _trip_count_for
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
@@ -291,15 +292,19 @@ def _is_load_call(call: ast.Call) -> bool:
     if isinstance(func, ast.Attribute) and func.attr == "load":
         return True
     name = ast.unparse(func)
-    return name == "cute.arch.load" or name in _CUTE_CACHE_LOAD_HELPER_NAMES
+    return (
+        name == "cute.arch.load"
+        or name in _CUTE_CACHE_LOAD_HELPER_NAMES
+        or name in MASKED_PACKET_LOAD_HELPER_NAMES
+    )
 
 
 def _is_packet_load(stmt: ast.AST) -> bool:
     """Whether the hoisted statement loads a vector packet (not a scalar):
-    a plain or L2-hinted ``cute.arch.load`` packet form."""
+    a plain, L2-hinted or predicated packet form."""
     return any(
         (access := match_packet_access(call)) is not None
-        and access.kind in ("packet", "hinted_packet")
+        and access.kind in ("packet", "hinted_packet", "masked_packet")
         for call in _calls(stmt)
     )
 
