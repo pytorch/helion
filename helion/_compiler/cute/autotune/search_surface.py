@@ -3425,23 +3425,16 @@ def _cute_dot_ring_valid(config_spec: ConfigSpec) -> bool:
     )
 
 
-def _cute_dot_ring_row_reason(config_spec: ConfigSpec, fact: MatmulFact) -> str | None:
-    """Why the ring cannot stream the dot's row operand (None: it can): the
-    rows must be of the vector's dtype."""
-    if cute_dot_row_dtype(config_spec, fact) == fact.lhs_dtype:
-        return None
-    return "needs rows of the vector's dtype"
-
-
 def _cute_dot_ring_searchable(config_spec: ConfigSpec) -> bool:
     """Whether the ring-MMA knobs (``cute_dot_ring_mma`` and its stage and
     split knobs) are offered to the search and seeded: where the knob is
-    valid and the ring streams the row operand."""
+    valid and the ring streams the row operand on the target
+    (``_cute_dot_row_reason``)."""
     fact = cute_fragment_mma_fact(config_spec)
     return (
         fact is not None
         and _cute_dot_ring_valid(config_spec)
-        and _cute_dot_ring_row_reason(config_spec, fact) is None
+        and _cute_dot_row_reason(config_spec, fact) is None
     )
 
 
@@ -3450,8 +3443,10 @@ def _cute_dot_ring_mma_reason(
 ) -> str | None:
     """Why ``config`` cannot run the GEMV dot through the cp.async ring
     (None: it can): the rows must be a rolled lane loop (one thread on the
-    dot's M block), the K threads whole warps, and the geometry
-    ``ring_mma_geometry_reason`` accepts (``cute/ring_mma_dot.py``)."""
+    dot's M block) of the vector's dtype or of signed bytes converted to it
+    (``_cute_dot_row_config_reason``), the K threads whole warps with a K packet
+    the device loads, and the geometry ``ring_mma_geometry_reason`` accepts
+    for the size of a row element (``cute/ring_mma_dot.py``)."""
     fact = cute_fragment_mma_fact(config_spec)
     if (
         fact is None
@@ -3463,7 +3458,7 @@ def _cute_dot_ring_mma_reason(
     capability = config_spec.target_device_capability
     if capability is None or capability < (8, 0):
         return "needs mma.sync and cp.async (compute capability >= 8.0)"
-    row_reason = _cute_dot_ring_row_reason(config_spec, fact)
+    row_reason = _cute_dot_row_config_reason(config_spec, fact)
     if row_reason is not None:
         return row_reason
     threads = _as_sequence(config.get("num_threads"))
@@ -3478,6 +3473,15 @@ def _cute_dot_ring_mma_reason(
         return "needs static M and K blocks"
     widths = _as_sequence(config.get("cute_vector_widths"))
     k_width = config_spec.cute_vector_widths.config_get(widths, fact.k_block_id, 1)
+    if int(cast("int", k_width)) * fact.rhs_dtype.itemsize > widest_packet_bytes(
+        capability
+    ):
+        # The matcher rewrites tile packets of the two operands: 16 elements
+        # of the vector are 32 bytes, which a lane loads from sm_100 on.
+        return (
+            f"needs K packets of {k_width} vector elements, which a tile lane "
+            "of this device does not load"
+        )
     stages = config.get(RING_STAGES_KEY, RING_DEFAULT_STAGES)
     split = config.get(RING_SPLIT_KEY, RING_DEFAULT_SPLIT)
     return ring_mma_geometry_reason(
@@ -3486,7 +3490,7 @@ def _cute_dot_ring_mma_reason(
         threads=int(cast("int", k_threads)),
         stages=cast("int", stages),
         split=cast("str", split),
-        elem_bytes=fact.lhs_dtype.itemsize,
+        elem_bytes=cute_dot_row_dtype(config_spec, fact).itemsize,
         k_width=int(cast("int", k_width)),
         smem_budget=ring_mma_smem_budget(config_spec.device, capability),
     )
