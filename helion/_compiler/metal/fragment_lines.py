@@ -48,6 +48,7 @@ from typing import cast
 
 import torch
 from torch.fx import map_arg
+from torch.fx.node import Node
 
 from ...language import _decorators
 from ...language import _tracing_ops
@@ -61,12 +62,14 @@ from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..indexing_strategy import SubscriptIndexing
 from ..inductor_lowering import ReductionLowering
+from . import mpp_lines
 from . import positional_rebind
 from .fragment_mma import fragment_elements
 from .fragment_mma import fragment_grid
 from .fragment_mma import plan_atom
 from .fragment_mma import state_atom
 from .fragment_mma import transposed
+from .mpp_matmul import _MATMULS
 from .mpp_matmul import HOLD
 from .mpp_matmul import LINE_FILL
 from .mpp_matmul import LINE_REDUCE
@@ -93,12 +96,13 @@ from .operand_elements import tile_mask
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Sequence
 
-    from torch.fx.node import Node
     from torch.multiprocessing.reductions import StorageWeakRef
 
     from ..aten_lowering import LoweringContext
+    from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
     from ..inductor_lowering import GraphInterpreter
@@ -479,9 +483,9 @@ class _LinePlanner:
 
 
 def plan_lines(plan: MppPlan, graphs: Graphs) -> None:
-    """Find the fragment plan's lines (module docstring), seed its carried
-    lines, and stage each update operand that isn't one
-    (``mpp_matmul.stage_update_vecs``)."""
+    """Find the plan's lines (module docstring; a fragment plan's, or an MPP
+    plan's through :class:`MppLines`), seed its carried lines, and stage each
+    update operand that isn't one (``mpp_matmul.stage_update_vecs``)."""
     by_block: dict[int, list[MppGroup]] = {}
     for g in plan.by_matmul.values():
         by_block.setdefault(g.m_block, []).append(g)
@@ -527,17 +531,22 @@ def _from_carry(group: MppGroup) -> set[Node]:
     return out
 
 
-def plan_holds(plan: MppPlan, graphs: Graphs) -> None:
-    """Compute once each element value of a fragment group that two
-    element-level consumers read (element loops, line reductions, operands
-    built from the group's fragments): a ``_frag_hold`` node after it holds
-    it in registers, a lane's elements of the group's accumulator, as the
-    source program computes it once.  Re-running it in each consumer's
-    element loop would repeat its work, an exponential in attention's
-    softmax.  A value computed from the K loop's carry before the op writes
-    it is left alone: its consumers run where the carry holds its old
-    value."""
+def plan_holds(
+    plan: MppPlan, graphs: Graphs, blocks: Collection[int] | None = None
+) -> None:
+    """Compute once each element value of a group (a fragment group's, or an
+    MPP group's over lines) that two element-level consumers read (element
+    loops, line reductions, operands built from the group's fragments): a
+    ``_frag_hold`` node after it holds it in registers, a lane's elements of
+    the group's accumulator, as the source program computes it once; only
+    in the groups over ``blocks``, M blocks, when given.  Re-running it in
+    each consumer's element loop would repeat its work, an exponential in
+    attention's softmax.  A value computed from the K loop's carry before
+    the op writes it is left alone: its consumers run where the carry holds
+    its old value."""
     for g in plan.by_matmul.values():
+        if blocks is not None and g.m_block not in blocks:
+            continue
         consumers = g.derived | g.line_reds | set(g.stores)
         early = _from_carry(g)
         for d in sorted(g.derived, key=lambda n: n.name):
@@ -549,6 +558,76 @@ def plan_holds(plan: MppPlan, graphs: Graphs) -> None:
                 u.replace_input_with(d, hold)
             g.derived.add(hold)
             plan.holds[hold] = g
+
+
+def has_row_reductions(graphs: Sequence[GraphInfo]) -> bool:
+    """Whether a reduction over a matmul result's last dim, through
+    element-wise ops and the loops that carry the result out, may be a line
+    (``_line_reduction``): the kernels an MPP plan keeps lines for
+    (:data:`MPP_LINES`).  A plan of any other kernel takes the planner's
+    path without lines, unchanged."""
+    by_id = {info.graph_id: info for info in graphs}
+    for info in graphs:
+        for node in info.graph.nodes:
+            lowering = node.meta.get("lowering")
+            if not (
+                isinstance(lowering, ReductionLowering)
+                and lowering.reduction_type in _REDUCTIONS
+            ):
+                continue
+            work = list(node.all_input_nodes)
+            seen: set[Node] = set()
+            while work:
+                n = work.pop()
+                if n in seen:
+                    continue
+                seen.add(n)
+                if n.target in _MATMULS:
+                    val = n.meta.get("val")
+                    if (
+                        isinstance(val, torch.Tensor)
+                        and block_id_of(val.size(-1)) == lowering.block_index
+                    ):
+                        return True
+                elif (
+                    n.target is operator.getitem
+                    and isinstance(loop := n.args[0], Node)
+                    and _tracing_ops.is_for_loop_target(loop.target)
+                    and isinstance(index := n.args[1], int)
+                ):
+                    # A loop's result: its body's value at the output.
+                    body = by_id[cast("int", loop.args[0])].graph
+                    (output,) = [x for x in body.nodes if x.op == "output"]
+                    value = output.args[0][index]  # pyrefly: ignore[bad-index]
+                    if isinstance(value, Node):
+                        work.append(value)
+                elif (
+                    _pointwise(n)
+                    or n.target in _LINE_MOVES
+                    or n.target in (_tracing_ops._mask_to, _tracing_ops._phi)
+                ):
+                    work += n.all_input_nodes
+    return False
+
+
+class MppLines:
+    """What ``mpp_matmul`` calls to keep an MPP plan's row values in
+    registers (``mpp_lines``): this module's planner, which a fragment plan
+    runs as ``fragment_mma.FragmentLowering``'s.  ``MetalBackend.pre_codegen``
+    gives it to the planner for kernels with row reductions
+    (:func:`has_row_reductions`)."""
+
+    plan_lines = staticmethod(plan_lines)
+
+    @staticmethod
+    def plan_holds(plan: MppPlan, graphs: Graphs) -> None:
+        """:func:`plan_holds` over the M blocks whose rows hold lines: a held
+        value's loops run at the layout ``mpp_lines.publish_lines`` checks
+        for such a block, so another group's values stay re-run."""
+        plan_holds(plan, graphs, {*plan.lines.values(), *plan.line_seeds.values()})
+
+
+MPP_LINES = MppLines()
 
 
 # Codegen.
@@ -590,13 +669,19 @@ def line_rows(cg: GenerateAST, block: int) -> int:
 
 def _line_layout(cg: GenerateAST, block: int) -> str:
     """A line marker's last arguments, ``rows, block_m, binds``: the
-    fragment rows a lane holds the line in (:func:`line_rows`), the M
-    block's size (a block of 1 grows to an 8-row fragment, whose rows past
-    the block hold no row), and the bindings that make a lane act as the
-    thread holding a row in the Scalar layout."""
+    fragment rows a lane holds the line in (:func:`line_rows`), or
+    ``("mpp", block)`` for an MPP plan's block, the M block's size (a block
+    of 1 grows to an 8-row fragment, whose rows past the block hold no row),
+    and the bindings that make a lane act as the thread holding a row in
+    the Scalar layout."""
     (block_m,) = static_tile(cg, (block,))
     binds = ", ".join(virtual_thread(cg, ((block, "_e_m"),)))
-    return f"{line_rows(cg, block)}, {block_m}, [{binds}]"
+    # An MPP plan's rows lie as its ops' layouts give them, read where the
+    # kernel's launch is known (``mpp_lines.publish_lines``).
+    rows = (
+        line_rows(cg, block) if current_plan().fragment is not None else ("mpp", block)
+    )
+    return f"{rows!r}, {block_m}, [{binds}]"
 
 
 @_decorators.codegen(_frag_line_seed, "metal")
@@ -780,6 +865,9 @@ def emit_hold_loop(
     assert isinstance(root_arg, ast.Name)
     target = ast.literal_eval(target_arg)
     root = state.coop[root_arg.id]
+    if root not in state.fragments:
+        mpp_lines.emit_hold_loop(stmt, parts, indent, state, emit_body)
+        return
     rows, cols, _ = state.fragments[root]
     pad = " " * indent
     parts.append(f"{pad}{state.slot_types[target]} {target}[{2 * rows * cols}];")
@@ -825,6 +913,11 @@ def emit_line_loop(
     inner = pad + "    "
     assert isinstance(stmt.iter, ast.Call)
     rows, block_m, targets, is_store = (ast.literal_eval(a) for a in stmt.iter.args)
+    if isinstance(rows, tuple):
+        # An MPP block's rows (:func:`_line_layout`).
+        _, block = rows
+        mpp_lines.emit_line_loop(stmt, parts, indent, state, emit_body, block)
+        return
     writer = "_fn == 0"
     if 8 * rows * state.row_split > block_m:
         writer += f" && _e_m < {block_m}"
@@ -888,6 +981,9 @@ def emit_line_reduce(
     assert isinstance(root_arg, ast.Name)
     op, target = ast.literal_eval(op_arg), ast.literal_eval(target_arg)
     root = state.coop[root_arg.id]
+    if root not in state.fragments:
+        mpp_lines.emit_line_reduce(stmt, parts, indent, state, emit_body)
+        return
     rows, cols, flipped = state.fragments[root]
     assert not flipped
     block_m, block_n = state.coop_tile[root]

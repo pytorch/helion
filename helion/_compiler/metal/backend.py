@@ -33,6 +33,7 @@ from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
 from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
+from .mask_elision import MppLinesUnavailable
 from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
@@ -496,6 +497,10 @@ class MetalBackend(Backend):
         #: take as device views at the ops (``MetalRetry``, set after a pass
         #: that staged them needed too much threadgroup memory).
         self.invariant_views = False
+        #: Whether this pass keeps an MPP plan's row values in the Scalar
+        #: layout (``MetalRetry``, set after a pass whose ops' layouts keep
+        #: none in registers: ``mpp_lines.publish_lines``).
+        self.mpp_lines_off = False
         self._tid_axes: set[int] = set()
         # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
         # cleared by ``create_loop_strategy`` because strategies of the next
@@ -1220,9 +1225,13 @@ class MetalBackend(Backend):
         so (``InvariantStagingOverBudget``) when its threadgroup buffers
         can't fit the threadgroup memory and would without those tiles: a
         tile kept for the whole loop should not be what keeps larger tiles
-        from fitting.  A pass that reads them so names their tensors
+        from fitting.  One whose row values in registers take exchanges
+        that leave too little asks for a pass without them
+        (``MppLinesUnavailable``), as before they were kept so.  A pass that
+        reads loads at the op names their tensors
         (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
         shares its storage with a tensor the kernel writes."""
+        from .metal_jit import assembled_buffers_fit
         from .metal_jit import least_threadgroup_bytes
         from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
 
@@ -1244,17 +1253,36 @@ class MetalBackend(Backend):
                     )
                 )
         tiles = set() if self.invariant_views else plan.invariant_tiles()
-        if not tiles:
+        # The line reductions' exchanges, which MSL emission declares, count
+        # too (``mpp_lines.publish_lines``).
+        exchange = plan.line_exchange_bytes
+        if not tiles and not exchange:
             return []
-        staged = least_threadgroup_bytes(fn_def.body, statements)
+        staged = least_threadgroup_bytes(fn_def.body, statements) + exchange
         if (
-            staged
+            tiles
+            and staged
             > MAX_THREADGROUP_MEMORY_BYTES
-            >= least_threadgroup_bytes(fn_def.body, statements, tiles)
+            >= least_threadgroup_bytes(fn_def.body, statements, tiles) + exchange
         ):
             raise InvariantStagingOverBudget(
                 f"MPP staging with loads staged before their loops needs {staged} "
                 f"bytes of threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            )
+        # ``metal_jit`` sizes the scratch at MSL assembly, past any retry:
+        # beside an exchange, size it as it will, at this launch.
+        if exchange and staged > MAX_THREADGROUP_MEMORY_BYTES:
+            raise MppLinesUnavailable(
+                f"MPP staging and row exchanges need {staged} bytes of threadgroup "
+                f"memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            )
+        if exchange and not assembled_buffers_fit(
+            fn_def.body, statements, self._launch_dims(), exchange
+        ):
+            raise MppLinesUnavailable(
+                f"the threadgroup buffers MSL assembly sizes, beside {exchange} "
+                "bytes of row exchanges, may not fit the threadgroup memory "
+                f"(max {MAX_THREADGROUP_MEMORY_BYTES})"
             )
         return []
 
@@ -1267,6 +1295,8 @@ class MetalBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..host_function import HostFunction
+        from .fragment_lines import MPP_LINES
+        from .fragment_lines import has_row_reductions
         from .fragment_mma import FragmentLowering
         from .fragment_mma import row_split_refusal
         from .free_arange import check_free_lanes
@@ -1323,6 +1353,13 @@ class MetalBackend(Backend):
                 REGISTER_LOWERING if metal_matmul(config) == "mpp" else None,
                 self.invariant_views,
                 functools.partial(_nibble_k, config),
+                # Row values over MPP ops' rows in registers (``mpp_lines``),
+                # unless a pass found their layout keeps none.
+                MPP_LINES
+                if metal_matmul(config) == "mpp"
+                and not self.mpp_lines_off
+                and has_row_reductions(graphs)
+                else None,
             )
             self.mpp_plan_refused = False
         if metal_matmul(config) == "mpp":
@@ -1979,6 +2016,17 @@ class MetalBackend(Backend):
         if self.mpp_plan is not None:
             check_mpp_launch(self.mpp_plan, dims)
             simdgroups = self.mpp_plan.split * self.mpp_plan.row_split
+            if self.mpp_plan.fragment is None and (
+                self.mpp_plan.lines or self.mpp_plan.line_seeds
+            ):
+                from ..compile_environment import CompileEnvironment
+                from .mpp_lines import publish_lines
+
+                publish_lines(
+                    self.mpp_plan,
+                    dims,
+                    CompileEnvironment.current().device.type == "mps",
+                )
         # The SIMD groups that split fragment or register runs' K loops, or
         # fragment grid rows, each run the tiles' threads: the launch stacks
         # them along z.
