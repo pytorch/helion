@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import struct as _standalone_struct
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -81,6 +82,10 @@ helion = types.SimpleNamespace(
 )
 
 
+def _standalone_float_key(value: float) -> object:
+    return _standalone_struct.pack("!d", value) if value != value else value.hex()
+
+
 def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
     kind = entry[0]
     if kind == "tensor":
@@ -97,10 +102,13 @@ def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
     elif kind in ("constant", "scalar_constexpr"):
         expected = entry[-1]
         # Bools and floats match exactly, type included, like the launcher's
-        # constexpr keys: floats by ``hex``, to the sign of zero, with every
-        # NaN equal to every NaN.
+        # keys: floats by ``hex``, to the sign of zero, and a NaN, of which
+        # ``hex`` has neither the sign nor the payload, by its bits.  (A
+        # pinned NaN is ``float("nan")``: the export refuses any other.)
         if type(expected) is float:
-            mismatch = type(arg) is not float or arg.hex() != expected.hex()
+            mismatch = type(arg) is not float or _standalone_float_key(
+                arg
+            ) != _standalone_float_key(expected)
         elif type(expected) is bool:
             mismatch = type(arg) is not bool or arg != expected
         else:

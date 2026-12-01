@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import inspect
+import struct
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -20,8 +21,9 @@ from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion.runtime.cute import launcher
 
 # Not a cpu_only module: test_fast_relaunch_capi_executor_raises_cuda_errors
-# raises the DSL's real CUDA error, whose name lookup loads libcuda, and the
-# CPU-lane runners have no driver library.
+# and test_fast_relaunch_reads_the_status_of_its_own_launch raise the DSL's
+# real CUDA error, whose name lookup loads the CUDA runtime library, and the
+# CPU-lane runners have no CUDA library.
 
 
 @dataclasses.dataclass
@@ -461,10 +463,14 @@ def test_fast_relaunch_enters_capi_executor_with_owned_packed_args(
         _require_probe_visible_cells(fake_runtime)
     assert fastpath is not None
     assert fastpath.packed_args is not None
-    # The owned copy ends with the executor's cuda-result slot and holds the
-    # by-value stream handle in the slot the probe found.
+    # The owned copy ends with the status slot, which names a cell of the
+    # relaunch's own and not the executor's (every other launch of the
+    # executor writes that one), and holds the by-value stream handle in the
+    # slot the probe found.
     assert len(fastpath.packed_args) == len(fastpath.exe_args) + 1
-    assert fastpath.packed_args[len(fastpath.exe_args)] == executor._cuda_result_addr
+    status_slot = fastpath.packed_args[len(fastpath.exe_args)]
+    assert status_slot == ctypes.addressof(fastpath.cuda_result)
+    assert status_slot != executor._cuda_result_addr
     assert executor.calls == []
 
     assert fastpath.try_launch(
@@ -485,12 +491,10 @@ def test_fast_relaunch_enters_capi_executor_with_owned_packed_args(
     assert len(executor.calls) == 2
 
 
-@skipUnlessCuteAvailable("requires the supported CuTe DSL")
-def test_fast_relaunch_capi_executor_raises_cuda_errors(
-    fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    executor = _capi_executor_class()(False, error_code=1)
-    common = pytest.importorskip("cutlass.base_dsl.common")
+def _capi_fastpath(
+    monkeypatch: pytest.MonkeyPatch, executor: Any
+) -> launcher._CuteFastRelaunch:
+    """The relaunch state of a one-tensor launch through ``executor``."""
     _mock_cuda_driver(monkeypatch)
     kernel = SimpleNamespace()
     original = _cuda_tensor(0x1000)
@@ -505,7 +509,86 @@ def test_fast_relaunch_capi_executor_raises_cuda_errors(
         _compiled(executor, False),
     )
     assert fastpath is not None
-    with pytest.raises(common.DSLCudaRuntimeError, match="CUDA_ERROR_INVALID_VALUE"):
+    return fastpath
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+def test_fast_relaunch_reads_the_status_of_its_own_launch(
+    fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The executor has one status cell for all of its launches, and only the
+    # relaunch takes the relaunch's lock: a launch of the same executor on
+    # another thread, through ``run_compiled_program``, can write the cell
+    # between the relaunch's entry and its read.  The entry here ends with
+    # such a write, of a launch that succeeded.
+    executor = _capi_executor_class()(False, error_code=9)
+    common = pytest.importorskip("cutlass.base_dsl.common")
+    entry = executor.capi_func
+
+    def entry_then_another_launch(packed: ctypes.Array[ctypes.c_void_p]) -> None:
+        entry(packed)
+        executor.cuda_result.value = 0
+
+    executor.capi_func = entry_then_another_launch
+    fastpath = _capi_fastpath(monkeypatch, executor)
+    assert fastpath.packed_args is not None
+    with pytest.raises(common.DSLCudaRuntimeError, match="error code: 9"):
+        fastpath.try_launch((_cuda_tensor(0x2000),), (1, 1, 1), (32, 1, 1), None)
+    assert executor.calls == [(0x2000, 0xD00)]
+    # And the other way around: the relaunch succeeds while the executor's
+    # cell holds the status of a launch that failed, which it leaves there.
+    executor.error_code = 0
+    executor.capi_func = entry
+    fastpath = _capi_fastpath(monkeypatch, executor)
+    executor.cuda_result.value = 9
+    assert fastpath.try_launch(
+        (_cuda_tensor(0x3000),), (1, 1, 1), (32, 1, 1), None
+    ) == (True, 0)
+    assert executor.cuda_result.value == 9
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+def test_fast_relaunch_keeps_the_executor_launch_without_a_status_slot(
+    fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The packed copy takes the slot behind the arguments for the status
+    # cell only where the executor packed its own cell's address.  Anything
+    # else there is a packing that this module does not know: the relaunch
+    # keeps the executor's own launch.
+    executor = _capi_executor_class()(False)
+    elsewhere = ctypes.c_int32(0)
+    executor._cuda_result_addr = ctypes.addressof(elsewhere)
+    fastpath = _capi_fastpath(monkeypatch, executor)
+    assert fastpath.packed_args is None
+    assert fastpath.try_launch(
+        (_cuda_tensor(0x2000),), (1, 1, 1), (32, 1, 1), None
+    ) == (True, 0)
+    assert executor.run_compiled_program_calls == 1
+    assert executor.calls == []
+
+
+@skipUnlessCuteAvailable("requires the supported CuTe DSL")
+@pytest.mark.parametrize(
+    "error_code,name",
+    [
+        (1, "cudaErrorInvalidValue"),
+        # (A status that the driver's enumeration, the default of the DSL's
+        # helper, has no name for.)
+        (9, "cudaErrorInvalidConfiguration"),
+    ],
+)
+def test_fast_relaunch_capi_executor_raises_cuda_errors(
+    fake_runtime: list[_Pointer],
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: int,
+    name: str,
+) -> None:
+    # The entry's status is the CUDA runtime API's (``cudaError_t``), and it
+    # is named as ``JitExecutor.run_compiled_program`` names it.
+    executor = _capi_executor_class()(False, error_code=error_code)
+    common = pytest.importorskip("cutlass.base_dsl.common")
+    fastpath = _capi_fastpath(monkeypatch, executor)
+    with pytest.raises(common.DSLCudaRuntimeError, match=name):
         fastpath.try_launch((_cuda_tensor(0x2000),), (1, 1, 1), (32, 1, 1), None)
     assert executor.calls == [(0x2000, 0xD00)]
 
@@ -750,7 +833,8 @@ def test_fast_relaunch_scalar_guards_match_type_and_value(
     fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Scalars compare as (type, value) first; a value the exact compare
-    # cannot settle (NaN) falls back to the normalizing guard.
+    # cannot settle (NaN) falls back to the normalizing guard, which compares
+    # a NaN bit for bit.
     _mock_cuda_driver(monkeypatch)
     kernel = SimpleNamespace()
     args = (3, _cuda_tensor(0x1000), 0.5, float("nan"))
@@ -778,8 +862,13 @@ def test_fast_relaunch_scalar_guards_match_type_and_value(
     assert relaunch(True, 0.5, float("nan")) == (False, None)
     assert relaunch(3, 0.25, float("nan")) == (False, None)
     assert relaunch(3, 0.5, 1.0) == (False, None)
-    # NaNs compare equal through the normalizing guard (as they always did).
-    assert relaunch(3, 0.5, -float("nan")) == (True, "launched")
+    # A NaN of another sign or payload is another argument: the float travels
+    # by value and is pinned in the relaunch's argument array, so a hit would
+    # launch with the pinned NaN in place of the caller's.
+    assert relaunch(3, 0.5, -float("nan")) == (False, None)
+    payload = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
+    assert relaunch(3, 0.5, payload) == (False, None)
+    assert relaunch(3, 0.5, float("nan")) == (True, "launched")
     assert executor.calls == [(0x2000, 0xD00), (0x2000, 0xD00)]
 
 

@@ -303,7 +303,10 @@ A CuTe export also changes the entry point's signature and scalars:
   with `GuardOnDataDependentSymNode` when the host code branches on one or a
   launch needs one as a compile-time constant. With
   `HELION_CUTE_EXPORT_HARDCODE_SCALARS=1`, export instead hard-codes those
-  arguments as constants; a call with another value raises `ValueError`. The
+  arguments as constants; a call with another value raises `ValueError`. A
+  NaN is another value unless its sign and payload match. Export refuses a
+  constant that the file cannot hold: a NaN other than `float("nan")`, and an
+  infinity or a NaN that a launch needs as a compile-time constant. The
   hard-coded values are those the `BoundKernel` was created with (a hand-off
   uses each case's values). Bool and float arguments do not key bound kernels
   by value, so `kernel.bind(args)` can return a `BoundKernel` created by an

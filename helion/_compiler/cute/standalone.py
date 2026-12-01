@@ -13,6 +13,7 @@ from itertools import starmap
 import math
 import os
 from pathlib import Path
+import struct
 import symtable
 from typing import TYPE_CHECKING
 from typing import Any
@@ -28,6 +29,7 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.utils._pytree import tree_leaves
 
 from ...runtime.cute.arg_signature import normalize_scalar
+from ...runtime.cute.arg_signature import scalar_cache_value
 from ...runtime.cute.launch_descriptor import STAGED_OPERAND_ALIGNMENT
 from ...runtime.cute.launcher import _create_cute_wrapper
 from ...runtime.cute.launcher import _cute_kernel_param_is_constexpr
@@ -467,12 +469,45 @@ def _argument_schema(
     raise NotImplementedError(f"Unsupported standalone CuTe argument type: {type(arg)}")
 
 
+def _constexpr_schema(arg: object) -> tuple[Any, ...]:
+    """The schema entry of a launch's Constexpr scalar, whose value the
+    launch wrapper holds: the launcher's own entry
+    (``ScalarArgFact.schema_entry``), with the scalar's cache value before
+    the value.  Two launches of one device function must have one schema
+    (``_capture_launches``), and the values alone do not tell ``0.0`` from
+    ``-0.0``, which are equal: the cache value does.
+
+    A float that no literal spells (an infinity, a NaN) is refused: the
+    launcher's wrapper reads such a value from its module's globals
+    (``_create_cute_wrapper``), and an export holds the wrapper's source
+    alone."""
+    kind, value = normalize_scalar(arg)
+    if kind == "float" and not math.isfinite(cast("float", value)):
+        raise NotImplementedError(
+            "Standalone CuTe export cannot write a non-finite Constexpr scalar"
+        )
+    return ("scalar_constexpr", kind, scalar_cache_value(kind, value), value)
+
+
+_NAN_BITS = struct.pack("!d", float("nan"))
+
+
 def _schema_repr(value: object) -> str:
-    """Render nested schemas as Python expressions, including non-finite floats."""
+    """Render nested schemas as Python expressions, including non-finite floats.
+
+    A NaN is written as ``float("nan")``, which is one NaN: a constant that
+    is a NaN of another sign or payload is refused, since the file would hold
+    another value than the one the kernel was exported with (the exported
+    launcher compares a call's NaN with the constant by its bits)."""
     if isinstance(value, tuple):
         items = ", ".join(_schema_repr(item) for item in value)
         return f"({items}{',' if len(value) == 1 else ''})"
     if isinstance(value, float):
+        if value != value and struct.pack("!d", value) != _NAN_BITS:
+            raise NotImplementedError(
+                "Standalone CuTe export cannot write the sign and payload of "
+                "a NaN constant"
+            )
         return constant_repr(value)
     return repr(value)
 
@@ -652,8 +687,7 @@ def _capture_launches(
         schema: list[tuple[Any, ...]] = []
         for index, arg in enumerate(args):
             if index < len(flags) and flags[index]:
-                kind, value = normalize_scalar(arg)
-                schema.append(("scalar_constexpr", kind, value, value))
+                schema.append(_constexpr_schema(arg))
             else:
                 schema.append(_argument_schema(arg, pointer_residues))
         _check_staged_operand_alignment(_cute_staged_plan_operands(kernel), schema)
