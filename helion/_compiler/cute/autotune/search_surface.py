@@ -3350,7 +3350,7 @@ def _cute_dot_ring_mma_reason(
         split=cast("str", split),
         elem_bytes=fact.lhs_dtype.itemsize,
         k_width=int(cast("int", k_width)),
-        smem_budget=ring_mma_smem_budget(config_spec.device),
+        smem_budget=ring_mma_smem_budget(config_spec.device, capability),
     )
 
 

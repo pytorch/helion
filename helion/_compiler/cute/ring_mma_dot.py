@@ -61,6 +61,8 @@ import logging
 import textwrap
 from typing import TYPE_CHECKING
 
+import torch
+
 from ... import exc
 from ...runtime.config import Config
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
@@ -84,8 +86,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
 
-    import torch
-
 
 RING_MMA_KEY = "cute_dot_ring_mma"
 RING_STAGES_KEY = "cute_dot_ring_stages"
@@ -98,8 +98,9 @@ RING_MIN_ROWS = 16
 RING_MAX_ROWS = 256
 RING_MIN_THREADS = 32
 RING_MAX_THREADS = 512
-# Shared memory a CTA may stage when the device cannot be queried (the B200's
-# 227 KB opt-in limit); ``ring_mma_smem_budget`` reads the real device.
+# Shared memory a CTA may stage on a B200 (its 227 KB opt-in limit): the
+# budget of a caller that names none.  ``ring_mma_smem_budget`` is the
+# target's.
 RING_SMEM_BUDGET = 227 * 1024
 # The K lane loop must load 16-bit packets (a width of 1 is a scalar load).
 RING_MIN_K_WIDTH = 2
@@ -131,13 +132,20 @@ def ring_mma_off_config(config: Config) -> Config:
     return Config.from_dict({**config.config, RING_MMA_KEY: False})
 
 
-def ring_mma_smem_budget(device: torch.device | None) -> int:
-    """Shared memory one CTA may stage on ``device``: the opt-in per-block
-    capacity (the B200's 227 KB), the B200 figure when the device cannot be
-    queried (CPU code generation)."""
-    if device is None:
-        return RING_SMEM_BUDGET
-    return target_facts.per_cta_smem_capacity_bytes(device) or RING_SMEM_BUDGET
+def ring_mma_smem_budget(
+    device: torch.device | None, capability: tuple[int, int] | None
+) -> int:
+    """Shared memory one CTA may stage on ``device`` for a target of
+    ``capability``: what one block may allocate statically, which the ring's
+    stages are (``target_facts.max_smem_per_block``: the opt-in per-block
+    capacity, or the maximum of the capability's parts when the device
+    cannot be queried, as in CPU code generation, and no more than the
+    48 KiB libNVVM compiles below sm_90).  The final check of a kernel's
+    shared memory reads the same figure (``smem_footprint.check_smem_budget``),
+    so a ring the search admits is one the kernel compiles."""
+    return target_facts.max_smem_per_block(
+        torch.device("cpu") if device is None else device, capability
+    )
 
 
 def ring_mma_smem_bytes(
