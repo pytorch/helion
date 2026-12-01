@@ -335,6 +335,17 @@ def macos_major() -> int:
     return int(release.split(".")[0]) if release else 0
 
 
+def mpp_4bit_formats(on_gpu: bool) -> bool:
+    """Whether the Metal compiler that builds the kernel has MPP's
+    ``int4b_format`` and ``uint4b_format`` (``mpp_matmul._nibble_view``):
+    macOS 27's does (MPP's headers gate them on
+    ``__TENSOR_OPS_SUPPORT_DEPLOYMENT_TARGET_27_0``), macOS 26's, CI's M2
+    job's, doesn't, and the codes stay a computed operand there.  Where no
+    GPU runs the kernel (codegen bound on CPU tensors), they are taken to
+    exist, so the generated code is deterministic there."""
+    return not on_gpu or macos_major() >= 27
+
+
 _INT_BITS_PROBE = r"""
 #include <metal_stdlib>
 #include <metal_tensor>
@@ -389,14 +400,18 @@ def int_destination_keeps_bits(on_gpu: bool) -> bool:
     on an M4 Pro and an M5 keeps it exactly; whether the OS or the M2
     changes the bits is not established, so both macOS 27 and a probe on
     the GPU that runs the kernel are required (:func:`_probe_int_bits`,
-    over int8 by int8 ops on one and four SIMD groups).  Where no GPU runs
+    over the ops a fold takes: int8 by int8 on one and four SIMD groups,
+    and int8 by 4-bit codes where the formats exist).  Where no GPU runs
     the kernel (codegen bound on CPU tensors), the bits are taken to be
     kept, so the generated code is deterministic there."""
     if not on_gpu:
         return True
     if macos_major() < 27:
         return False
-    return all(_probe_int_bits("int8_t", simdgroups) for simdgroups in (1, 4))
+    rights = ["int8_t", *(["int4b_format"] if mpp_4bit_formats(True) else [])]
+    return all(
+        _probe_int_bits(right, simdgroups) for right in rights for simdgroups in (1, 4)
+    )
 
 
 @functools.cache
