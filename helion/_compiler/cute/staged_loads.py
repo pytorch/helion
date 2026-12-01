@@ -356,9 +356,9 @@ def _effects_allow(
             if isinstance(node, ast.Call):
                 if id(node) in calls or id(node) in loop_calls:
                     continue
+                # The caller stages no tensor the body stores, so a store
+                # here writes another tensor.
                 if id(node) in stores:
-                    if stores[id(node)][0] == tensor:
-                        return False
                     continue
                 if (
                     isinstance(node.func, ast.Attribute)
