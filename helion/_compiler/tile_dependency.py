@@ -5744,6 +5744,7 @@ def _rectangular_overlap_sources(
     owner: CoordinateRelation,
     query: CoordinateRelation,
     over_approximate: bool = False,
+    whole_query_axes: bool = False,
 ) -> CoordinateRelation | None:
     if (
         owner.target_domain != query.target_domain
@@ -5771,6 +5772,12 @@ def _rectangular_overlap_sources(
             if (
                 sympy.simplify(owner_begin) == 0
                 and sympy.simplify(owner_end - allocation_counts[allocation_axis]) == 0
+            ) or (
+                # A query reading the whole axis meets every owner range on it,
+                # whatever owner coordinates move that range (e.g. a row s * 8 + t).
+                whole_query_axes
+                and sympy.simplify(query_begin) == 0
+                and sympy.simplify(query_end - allocation_counts[allocation_axis]) == 0
             ):
                 continue
             fixed = _constant_range(owner_begin, owner_end)
@@ -6001,16 +6008,27 @@ def _access_incidence(
         # keys must be its converse to agree with it.
         items = _rectangular_overlap_sources(owner_relation, query_relation, True)
     else:
-        items = _rectangular_overlap_sources(
-            owner_relation, query_relation
-        ) or _dense_overlap_sources(owner, query_relation, prove_nonnegative)
+        # The exact forms; the last takes a query reading a whole axis as
+        # meeting every owner on it, after the forms that may keep a finer
+        # relation (a whole-axis query may be a conservative map).
+        items = (
+            _rectangular_overlap_sources(owner_relation, query_relation)
+            or _dense_overlap_sources(owner, query_relation, prove_nonnegative)
+            or _rectangular_overlap_sources(
+                owner_relation, query_relation, whole_query_axes=True
+            )
+        )
     if items is None:
         return None
     keys = items.converse()
     if keys is None and not over_approximate:
-        keys = _rectangular_overlap_sources(
-            query_relation, owner_relation
-        ) or _dense_overlap_sources(query, owner_relation, prove_nonnegative)
+        keys = (
+            _rectangular_overlap_sources(query_relation, owner_relation)
+            or _dense_overlap_sources(query, owner_relation, prove_nonnegative)
+            or _rectangular_overlap_sources(
+                query_relation, owner_relation, whole_query_axes=True
+            )
+        )
     return Incidence.from_fibers(
         items, keys_by_item=keys, prove_nonnegative=prove_nonnegative
     )
