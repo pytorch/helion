@@ -252,6 +252,27 @@ class TestMppTileStore(unittest.TestCase):
                 self.assertIn("out[", msl)
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def grouped_int8_products(
+    xq: torch.Tensor, q: torch.Tensor, sx: torch.Tensor, sw: torch.Tensor
+) -> torch.Tensor:
+    """W4A8's step: each 32-deep K tile's int32 product of int8 activations
+    and 4-bit codes shifted to int8 (a staged operand), scaled by its row's
+    and column's group scales into a float carry."""
+    m, k = xq.size()
+    n = q.size(1)
+    out = torch.empty([m, n], dtype=torch.float16, device=xq.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k, block_size=32):
+            g = tile_k.begin // 32
+            w = (q[tile_k, tile_n].to(I32) - 8).to(torch.int8)
+            d = hl.dot(xq[tile_m, tile_k], w, out_dtype=I32)
+            acc = acc + d.to(F32) * sx[tile_m, g][:, None] * sw[g, tile_n][None, :]
+        out[tile_m, tile_n] = acc.to(torch.float16)
+    return out
+
+
 class TestMppCodegen(unittest.TestCase):
     def test_dot_the_planner_skips_keeps_every_dot_scalar(self) -> None:
         """An hl.dot without an acc argument outside its K loop's body is no
@@ -283,6 +304,31 @@ class TestMppCodegen(unittest.TestCase):
             msl = render_msl(kernel, _float_args(), config)
             self.assertIn("matmul2d_descriptor", msl)
             self.assertIn("_mpp_mat", msl)
+
+    def test_float_carry_of_int8_products_in_registers(self) -> None:
+        """W4A8's float carry of int8 products is a fold held as int32 bits:
+        no materialization of the product per K tile, so the threadgroup
+        holds only the staged operand, and a 128 x 128 tile, which a
+        materialization (64 KiB of int32) would not fit, renders."""
+        args = (
+            torch.randint(-127, 128, (256, 128), dtype=torch.int8),
+            torch.randint(0, 16, (128, 256), dtype=torch.uint8),
+            torch.rand(256, 4),
+            torch.rand(4, 256),
+        )
+        for block, warps in (([64, 64], 4), ([128, 128], 8)):
+            with self.subTest(block=block):
+                config = helion.Config(
+                    block_sizes=block, num_warps=warps, metal_matmul="mpp"
+                )
+                msl = render_msl(grouped_int8_products, args, config)
+                self.assertIn("acc[_e] = as_type<int>(0.0f);", msl)
+                self.assertIn("*_it = as_type<int>(static_cast<float>(", msl)
+                self.assertNotIn("_mpp_mat", msl)
+                # The staged rhs: 32 rows of K by the N block, as int8.
+                self.assertRegex(
+                    msl, rf"threadgroup char _mpp_tile\w*\[{32 * block[1]}\]"
+                )
 
     def test_per_tile_dot(self) -> None:
         """A per-K-tile hl.dot takes MPP from float and int8 operands alike;

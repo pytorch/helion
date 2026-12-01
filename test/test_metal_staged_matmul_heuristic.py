@@ -45,9 +45,9 @@ def dequant_lhs(wq: torch.Tensor, s: torch.Tensor, y: torch.Tensor) -> torch.Ten
 def w4a8_group_products(
     xq: torch.Tensor, wq: torch.Tensor, s: torch.Tensor
 ) -> torch.Tensor:
-    """W4A8's per-K-tile int8 products, each scaled into a float carry
-    (int32 products, so read through their materialization, no fold), with
-    the 4-bit weights unpacked into a staged int8 rhs."""
+    """W4A8's per-K-tile int8 products, each scaled into a float carry (a
+    fold, held as int32 bits), with the 4-bit weights unpacked into a staged
+    int8 rhs."""
     m, k = xq.size()
     n = wq.size(1)
     out = torch.empty([m, n], dtype=F32, device=xq.device)
@@ -143,8 +143,8 @@ class TestStagedMatmulSeeds(unittest.TestCase):
 
     def test_per_tile_product(self) -> None:
         """A per-K-tile product stages its operand per K tile as an
-        accumulator's op does, whether or not a fold keeps its carry: W4A8's
-        float carry of int32 products has none."""
+        accumulator's op does, whether or not a fold keeps its carry (W4A8's
+        float carry of int32 products is one, held as int32 bits)."""
         args = (
             torch.randint(-127, 128, (64, 256), dtype=torch.int8),
             torch.randint(0, 256, (128, 512), dtype=torch.uint8),

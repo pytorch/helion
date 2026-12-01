@@ -117,6 +117,12 @@ class EmitState:
     #: The folds' roots (``mpp_matmul._plan_fold``): their update loops read
     #: the product's tensor, of the same group, at the same index.
     coop_fold: set[str] = dataclasses.field(default_factory=set)
+    #: The roots whose elements hold another type's bits, to that type and
+    #: the tensor's own: a float32 fold of an int8 product, in an int32
+    #: tensor of the product's op (``mpp_matmul.MppGroup.bits_of``).  Their
+    #: element loops read each element as that type and write it back as its
+    #: bits.
+    coop_bits: dict[str, tuple[str, str]] = dataclasses.field(default_factory=dict)
     #: Each MPP root's op M and N, which bound its elements per thread.
     coop_dims: dict[str, tuple[int, int]] = dataclasses.field(default_factory=dict)
     #: Each fragment group's accumulator root to its fragment grid ``(rows,
@@ -159,6 +165,9 @@ class EmitState:
     #: type it converts the value to first, if any.
     put: str = "*_it"
     put_type: str | None = None
+    #: The value and storage types of the element it writes as bits, if it
+    #: does (``coop_bits``).
+    put_bits: tuple[str, str] | None = None
     #: Each grid run's group to its tile's type, rows and K positions
     #: (``mpp_registers._emit_grid``).
     grid_runs: dict[int, tuple[str, int, int]] = dataclasses.field(default_factory=dict)
@@ -385,7 +394,11 @@ def _emit_stmts(
                 # _helion_mpp_update).
                 assert isinstance(call, ast.Call)
                 value = _ast_expr_to_msl(call.args[0], subs=subs)
-                if state.put_type == "bfloat":
+                if state.put_bits is not None:
+                    # An element held as its bits (EmitState.coop_bits).
+                    kind, storage = state.put_bits
+                    value = f"as_type<{storage}>(static_cast<{kind}>({value}))"
+                elif state.put_type == "bfloat":
                     # MSL converts float to bfloat only explicitly, and its
                     # cast flushes bfloat subnormals, which the staged
                     # path's rounding keeps (mpp_matmul.ROUND).
@@ -532,8 +545,23 @@ def _emit_coop_acc(
                 ),
             ]
         )
+    bits = next(
+        (ast.literal_eval(k.value) for k in call.keywords if k.arg == "bits"), None
+    )
+    if bits is not None:
+        # A float32 carry held in an int32 tensor (``mpp_matmul._plan_fold``):
+        # a fold, seeded by a fill, of an op no SIMD groups split.
+        assert (bits, acc_dtype, seed, state.split) == ("float", "int", None, 1), (
+            bits,
+            acc_dtype,
+            seed,
+            state.split,
+        )
+        state.coop_bits[name] = (bits, acc_dtype)
     if seed is None:
         value = f"{float(fill)!r}f" if acc_dtype == "float" else repr(int(fill))
+        if bits is not None:
+            value = f"as_type<{acc_dtype}>({float(fill)!r}f)"
         if float(fill) and state.split > 1:
             # SIMD groups split its K loop (``mpp_registers.register_split``):
             # the others add their tiles to 0.
@@ -584,6 +612,8 @@ def _emit_coop_materialize(
     cols = ast.literal_eval(call.args[2])
     root = state.coop[coop]
     assert state.coop_tile[root][1] == cols
+    bits = state.coop_bits.get(root)
+    element = "*_it" if bits is None else f"as_type<{bits[0]}>(*_it)"
     parts.append(f"{pad}threadgroup_barrier(mem_flags::mem_threadgroup);")
     parts.extend(
         _unrolled_elements(
@@ -591,7 +621,7 @@ def _emit_coop_materialize(
             root,
             pad,
             state,
-            lambda ind: [f"{' ' * ind}{buf}[_e_m * {cols} + _e_n] = *_it;"],
+            lambda ind: [f"{' ' * ind}{buf}[_e_m * {cols} + _e_n] = {element};"],
             clip=True,
         )
     )
@@ -816,7 +846,8 @@ def _emit_for(
     - ``_helion_mpp_elements(coop, ...)``
       → a loop over a cooperative tensor's elements unrolled over the
       thread's slots (:func:`_unrolled_elements`), with the tensor's names
-      substituted by ``(*_it)`` in the body, or a fragment group's unrolled
+      substituted by ``(*_it)`` in the body (``as_type<float>(*_it)`` for a
+      tensor holding a float's bits), or a fragment group's unrolled
       loop over the elements each lane holds
       (``fragment_mma.fragment_elements``).  A loop that ends in a tile
       store puts its values into a cooperative tensor, then stores that
@@ -902,7 +933,7 @@ def _emit_for(
         root = state.coop[coop]
         # A fragment element is read once, as ``_fv``, and written through
         # ``state.put``.
-        element = "_fv" if root in state.fragments else "(*_it)"
+        element = "_fv" if root in state.fragments else _element_value(root, state)
         element_subs = {
             **(subs or {}),
             **{name: element for name, r in state.coop.items() if r == root},
@@ -949,10 +980,13 @@ def _emit_for(
 
         def body(ind: int) -> list[str]:
             lines: list[str] = []
+            # The update's write puts the value back as its bits.
+            saved, state.put_bits = state.put_bits, state.coop_bits.get(root)
             with state.isolated_scope():
                 _emit_stmts(stmts, lines, indent=ind, state=state, subs=element_subs)
                 if tile_store is not None:
                     lines.append(tile_store.put(" " * ind, element_subs))
+            state.put_bits = saved
             return lines
 
         if root in state.fragments:
@@ -1147,6 +1181,14 @@ def _coop_tile_store(stmt: ast.For, root: str, state: EmitState) -> _TileStore |
         (ast.literal_eval(block_m), ast.literal_eval(block_n)),
         call.args[1],
     )
+
+
+def _element_value(root: str, state: EmitState) -> str:
+    """An element loop's current element of ``root``, as the value it holds:
+    ``(*_it)``, or for a tensor holding another type's bits, that type's
+    value of them."""
+    bits = state.coop_bits.get(root)
+    return "(*_it)" if bits is None else f"as_type<{bits[0]}>(*_it)"
 
 
 def _element_head(
