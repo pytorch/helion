@@ -50,12 +50,25 @@ class MaskElisionRefuted(exc.Base):
         return str(self)
 
 
+class InvariantStagingOverBudget(exc.Base):
+    """A pass that stages loads before their loops
+    (``mpp_matmul._hoist_invariant``) needs more threadgroup memory than
+    there is: generated again, its MPP ops read those loads as device views
+    (``plan_mpp_matmuls``' ``invariant_views``).  An ``exc.Base``, so
+    codegen's visitors pass it to ``generate_ast`` unwrapped."""
+
+    def report(self) -> str:
+        return str(self)
+
+
 class MetalRetry(RetryPolicy):
     """Metal's regeneration: a pass whose launch refutes its masks is
-    generated again under the uniform rule; ``MatmulFallback`` handles the
-    rest."""
+    generated again under the uniform rule, and one whose loads staged
+    before their loops need too much threadgroup memory with those loads
+    read as device views (``MetalBackend.finalize_kernel_def``);
+    ``MatmulFallback`` handles the rest."""
 
-    signals = (MaskElisionRefuted, BackendUnsupported)
+    signals = (MaskElisionRefuted, InvariantStagingOverBudget, BackendUnsupported)
 
     def __init__(self) -> None:
         # Imported here: search_surface imports the compiler, which imports
@@ -70,11 +83,13 @@ class MetalRetry(RetryPolicy):
 
         backend = _metal_backend()
         backend.uniform_masks = False
+        backend.invariant_views = False
         try:
             with self._matmul.scope():
                 yield
         finally:
             backend.uniform_masks = False
+            backend.invariant_views = False
 
     def repair(
         self, signal: BaseException, config: Config, *, caller_graphs: bool
@@ -86,5 +101,14 @@ class MetalRetry(RetryPolicy):
             if backend.uniform_masks:
                 return None
             backend.uniform_masks = True
+            return config
+        if isinstance(signal, InvariantStagingOverBudget):
+            from .search_surface import _metal_backend
+
+            backend = _metal_backend()
+            # A caller's graphs keep the first pass's planning.
+            if caller_graphs or backend.invariant_views:
+                return None
+            backend.invariant_views = True
             return config
         return self._matmul.repair(signal, config, caller_graphs=caller_graphs)

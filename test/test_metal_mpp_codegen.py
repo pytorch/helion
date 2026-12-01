@@ -4,13 +4,26 @@ module ``test_metal_mpp_matmul.py`` compiles and runs MPP kernels."""
 
 from __future__ import annotations
 
+import ast
+import functools
+import re
+import textwrap
 import unittest
 
 import pytest
 import torch
 
 import helion
+from helion import exc
+from helion._compiler.metal.lane_fold import MSL_SCALAR_BYTES
+from helion._compiler.metal.metal_jit import least_threadgroup_buffers
+from helion._compiler.metal.metal_jit import least_threadgroup_bytes
+from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import Q_VIEW
+from helion._testing.metal import attention_q_before_loop
+from helion._testing.metal import attention_q_before_loop_into
+from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 import helion.language as hl
 
@@ -296,6 +309,129 @@ class TestMppCodegen(unittest.TestCase):
         deep = (torch.randn(32, 1024), torch.randn(1024, 32))
         msl = render_msl(per_tile_dot, deep, helion.Config(block_sizes=[16, 16, 512]))
         self.assertNotIn("matmul2d_descriptor", msl)
+
+
+@functools.cache
+def _q_before_loop(block_sizes: tuple[int, ...]) -> tuple[str, str]:
+    """``attention_q_before_loop``'s generated module and MSL at
+    ``block_sizes``, generated once for the module's tests."""
+    h = torch.float16
+    args = (
+        torch.randn(2, 64, 128, dtype=h),
+        torch.randn(2, 256, 128, dtype=h),
+        torch.randn(2, 256, 128, dtype=h),
+    )
+    config = helion.Config(
+        block_sizes=list(block_sizes), num_warps=4, metal_matmul="mpp"
+    )
+    return render_code_and_msl(attention_q_before_loop, args, config)
+
+
+class TestMppInvariantViews(unittest.TestCase):
+    """A load before its loop that an MPP op takes is staged once, before
+    the loop, unless that tile is what leaves too little threadgroup memory:
+    then the op reads it as its device view (``mpp_matmul._invariant_view``,
+    ``MetalRetry``)."""
+
+    def test_read_at_the_op_when_staging_leaves_too_little(self) -> None:
+        """32 x 128: q's tile (8 KB) beside S's materialization (16 KB) and
+        P's tile (8 KB) needs 32904 bytes; read at the op, 24712."""
+        _, msl = _q_before_loop((32, 128))
+        self.assertRegex(msl, Q_VIEW)
+        self.assertEqual(len(re.findall(r"threadgroup half _mpp_tile\w*\[", msl)), 1)
+
+    def test_shared_storage_with_a_written_argument_refused(self) -> None:
+        """At 32 x 128, where the op reads q at the op, a call whose out
+        shares q's storage is refused: codegen saw separate tensors, and
+        out's writes would reach the op's reads of q.  q sharing the storage
+        of k, which the kernel only reads, keeps the view."""
+        h = torch.float16
+        q = torch.randn(2, 64, 128, dtype=h)
+        k = torch.randn(2, 256, 128, dtype=h)
+        v = torch.randn(2, 256, 128, dtype=h)
+        out = torch.empty_like(q)
+        config = helion.Config(block_sizes=[32, 128], num_warps=4, metal_matmul="mpp")
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "reads q, loaded before its loop, at the op"
+        ):
+            render_code_and_msl(
+                attention_q_before_loop_into,
+                (q, k, v, out),
+                config,
+                run_args=(q, k, v, q.view_as(out)),
+            )
+        _, msl = render_code_and_msl(
+            attention_q_before_loop_into,
+            (q, k, v, out),
+            config,
+            run_args=(k.view(-1)[: q.numel()].view_as(q), k, v, out),
+        )
+        self.assertRegex(msl, Q_VIEW)
+
+    def test_staged_before_the_loop_when_it_fits(self) -> None:
+        """32 x 64 fits with q staged once before the loop, as before."""
+        _, msl = _q_before_loop((32, 64))
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+        self.assertRegex(msl, r"\{ _mpp_tile\w*\[[\s\S]*for \(int offset_")
+
+    def test_still_too_large(self) -> None:
+        """64 x 128: S's materialization alone takes the threadgroup memory,
+        so q stays staged before the loop (its 16 KB in the count): reading
+        it at the op can't help, and no second pass is generated for it."""
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "need 65800 bytes of threadgroup memory"
+        ):
+            _q_before_loop((64, 128))
+
+    def test_least_buffers_bound_the_declared(self) -> None:
+        """``least_threadgroup_buffers``, read from the generated module at
+        codegen, counts no more bytes than the MSL declares, with q staged
+        before the loop and read at the op."""
+        for block_sizes in ((32, 64), (32, 128)):
+            with self.subTest(block_sizes=block_sizes):
+                code, msl = _q_before_loop(block_sizes)
+                module = ast.parse(code)
+                (kernel,) = [
+                    n
+                    for n in module.body
+                    if isinstance(n, ast.FunctionDef)
+                    and [ast.unparse(d) for d in n.decorator_list] == ["metal_jit"]
+                ]
+                least = least_threadgroup_bytes(kernel.body, module.body)
+                declared = sum(
+                    MSL_SCALAR_BYTES[dtype] * int(slots)
+                    for dtype, slots in re.findall(
+                        r"threadgroup (\w+) \w+\[(\d+)\];", msl
+                    )
+                )
+                self.assertLessEqual(least, declared)
+
+    def test_dropped_tile_merged_into_an_earlier_one(self) -> None:
+        """A dropped tile that ``share_tiles`` would merge into an earlier one
+        of its dtype leaves that tile at its own size: the count without it
+        is taken by merging again, not from the merged storage's name."""
+        body = ast.parse(
+            textwrap.dedent(
+                """
+                _helion_mpp_stage(A, i, s, True, ())
+                acc = _helion_mpp_run(acc, A, v, spaces=[1, 0])
+                _helion_mpp_stage(Q, i, s, True, ())
+                acc = _helion_mpp_run(acc, Q, v, spaces=[1, 0])
+                """
+            )
+        ).body
+        declarations = ast.parse(
+            f"{TG_BUFFER_GLOBAL_PREFIX}A = ('A', 'half', 512)\n"
+            f"{TG_BUFFER_GLOBAL_PREFIX}Q = ('Q', 'half', 4096)\n"
+        ).body
+        self.assertEqual(
+            least_threadgroup_buffers(body, declarations), [("A", "half", 4096)]
+        )
+        self.assertEqual(
+            least_threadgroup_buffers(body, declarations, {"Q"}),
+            [("A", "half", 512)],
+        )
 
 
 if __name__ == "__main__":
