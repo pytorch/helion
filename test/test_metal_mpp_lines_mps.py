@@ -117,24 +117,43 @@ class TestMppLinesMps(unittest.TestCase):
                 self._lines_as_on_m5(msl, lines)
 
     def test_attention_fast_math(self) -> None:
-        """Under ``fast_math`` (MSL's max and its fast exp), 32 x 128 on 4
-        SIMD groups and 64 x 64 on 8, over a key tail."""
+        """Under ``fast_math`` (MSL's max, the lanes keeping their tie-break,
+        its fast exp and division), 32 x
+        128 on 4 SIMD groups and 64 x 64 on 8, over a key tail; 32 x 64 on
+        4, whose rows the M5 Max keeps in the Scalar layout (its threadgroup
+        reductions); and the fragment lowering's lines, which every GPU
+        keeps."""
         torch.manual_seed(2)
         args = tuple(
             torch.randn(2, rows, 128, device=DEVICE, dtype=H) for rows in (64, 200, 200)
         )
         ref = _attention_ref(*args)
-        for block_sizes, num_warps in (([32, 128], 4), ([64, 64], 8)):
+        for block_sizes, num_warps, lowering, lines in (
+            ([32, 128], 4, "mpp", True),
+            ([64, 64], 8, "mpp", True),
+            ([32, 64], 4, "mpp", False),
+            ([16, 64], 1, "fragment", True),
+        ):
             with self.subTest(block_sizes=block_sizes, num_warps=num_warps):
+                config = helion.Config(
+                    block_sizes=block_sizes, num_warps=num_warps, metal_matmul=lowering
+                )
                 out, _, msl = run_with_msl(
                     attention_q_before_loop_fast,
                     args,
-                    _config(block_sizes, num_warps),
-                    f"lines_fast_{block_sizes[0]}_{num_warps}",
+                    config,
+                    f"lines_fast_{lowering}_{block_sizes[0]}_{block_sizes[1]}",
                 )
                 self._close(out, ref, atol=2e-2)
-                self._lines_as_on_m5(msl)
-                self.assertNotIn("isunordered(", msl.split("kernel void")[-1])
+                if lowering == "fragment":
+                    # Fragment lines keep every GPU's rows, as the atom lays
+                    # them out.
+                    self.assertEqual(_lines(msl), lines)
+                else:
+                    self._lines_as_on_m5(msl, lines)
+                self.assertNotIn("isunordered(", msl)
+                # A max over a row's lanes keeps the tie-break of +0 and -0.
+                self.assertNotRegex(msl, r"max\(_lr, simd_shuffle_xor")
 
     def test_int_terms(self) -> None:
         """A line reduction's terms keep the accumulator's int32 type until

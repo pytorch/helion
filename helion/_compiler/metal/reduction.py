@@ -423,7 +423,8 @@ def combine_expr(reduction_type: str, lhs: str, rhs: str) -> str:
         return f"({lhs} + {rhs})"
     if reduction_type == "prod":
         return f"({lhs} * {rhs})"
-    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does not.
+    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does
+    # not, nor do the copies a fast_math kernel carries (c10_helpers.FAST_HELPERS).
     return f"c10.metal.{reduction_type}({lhs}, {rhs})"
 
 

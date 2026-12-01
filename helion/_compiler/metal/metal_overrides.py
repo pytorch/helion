@@ -17,6 +17,9 @@ Overrides:
   ``exp(x * log(2))``: a multiply more per element (online-softmax
   attention takes one per score), and the rounding of ``x * log(2)``
   scaled by ``x`` into the result.
+- ``log2``: under ``fast_math``, ``metal::fast::log2`` (otherwise
+  Inductor's precise ``log(x)`` times ``1 / log(2)``).  ``log`` stays
+  precise: ``expm1``'s formula below needs an accurate log.
 - ``log1p`` / ``expm1``: Inductor's MPS overrides before pytorch#201580 have
   neither, so they would fall back to ``log(1 + x)`` and ``exp(x) - 1``, which
   lose every digit of a small ``x`` (``log1p(1e-8)`` is 0); later ones still
@@ -59,6 +62,13 @@ class MetalOverrides(_InductorMetalOverrides):
         if CompileEnvironment.current().settings.fast_math:
             return f"metal::fast::exp({x})"
         return _InductorMetalOverrides.exp(x)
+
+    # log2 takes str, as Inductor's decomposition it overrides declares.
+    @staticmethod
+    def log2(x: str) -> str:
+        if CompileEnvironment.current().settings.fast_math:
+            return f"metal::fast::log2({x})"
+        return _InductorMetalOverrides.log2(x)
 
     @staticmethod
     def exp2(x: CSEVariable | str) -> str:

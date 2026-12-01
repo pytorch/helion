@@ -217,13 +217,16 @@ class TestMppLinesCodegen(unittest.TestCase):
 
     def test_fast_math_folds(self) -> None:
         """Under ``fast_math`` the row max folds with MSL's ``max``: no NaN
-        tests and no tie-break of +0 against -0 between lanes, over the
-        lanes and over the exchange."""
+        tests, over the lanes, which keep the tie-break of +0 against -0,
+        and over the exchange."""
         msl = _attention((32, 128), kernel=attention_q_before_loop_fast)
         body = msl[msl.index("kernel void") :]
         self.assertNotIn("isunordered(", body)
-        self.assertNotIn("as_type<uint>(_lr)", body)
-        self.assertIn("_lr = metal::max(_lr, simd_shuffle_xor(_lr, 1));", body)
+        self.assertIn(
+            "_lr = (_lr == _lx ? as_type<float>(as_type<uint>(_lr) & "
+            "as_type<uint>(_lx)) : ::metal::max(_lr, _lx));",
+            body,
+        )
         self.assertIn("_lr = metal::max(_lr, _lxb[", body)
 
     def test_rows_split_between_simdgroups_on_the_cpu(self) -> None:

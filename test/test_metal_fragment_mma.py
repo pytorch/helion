@@ -47,6 +47,7 @@ from helion._testing.metal_fragment import jagged_args
 from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import matmul_softmax
+from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
@@ -343,6 +344,11 @@ def signed_zero_rows(
         hi[tile_m, tile_n] = acc + torch.reciprocal(torch.amax(s, dim=1))[:, None]
         lo[tile_m, tile_n] = acc + torch.reciprocal(torch.amin(s, dim=1))[:, None]
     return hi, lo
+
+
+#: :func:`signed_zero_rows` under ``fast_math``, whose lanes' folds keep
+#: the tie-break of +0 and -0 (``fragment_lines.FAST_LANE_COMBINE``).
+signed_zero_rows_fast = helion.kernel(signed_zero_rows.fn, **S, fast_math=True)
 
 
 @_requires_mps
@@ -658,9 +664,11 @@ class TestFragmentMma(unittest.TestCase):
         running row max before each N tile's op."""
         x = torch.randn(13, 32, device=DEVICE, dtype=torch.float16)
         y = torch.randn(32, 32, device=DEVICE, dtype=torch.float16)
-        out, msl = _run(matmul_softmax, (x, y), fragment_config([16, 16]))
-        self._close(out, torch.softmax(x.cpu().double() @ y.cpu().double(), 1))
-        self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
+        ref = torch.softmax(x.cpu().double() @ y.cpu().double(), 1)
+        for kernel in (matmul_softmax, matmul_softmax_fast):
+            out, msl = _run(kernel, (x, y), fragment_config([16, 16]))
+            self._close(out, ref)
+            self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
         xf = torch.randn(13, 32, device=DEVICE) * 0.3
         yf = torch.randn(32, 40, device=DEVICE) * 0.3
         out, msl = _run(row_lse, (xf, yf), fragment_config([16, 16]))
@@ -1131,14 +1139,23 @@ class TestFragmentMma(unittest.TestCase):
         accumulator with its column 0 negated) give every element of the
         row one value: the reciprocal of the row value is the same infinity
         across the row, +inf for the max and -inf for the min, the zeros of
-        IEEE's maximum and minimum.  ``num_threads=[16, 2]`` gives the 16 x
-        16 tile its SIMD group."""
+        IEEE's maximum and minimum.  Under ``fast_math``, whose element
+        folds may take either zero, every element of a row still gets one
+        value, the lanes' folds keeping the tie-break (on the M4 Pro the
+        rows agree without it too, so the MSL check is what pins it).
+        ``num_threads=[16, 2]`` gives the 16 x 16 tile its SIMD group."""
         z = torch.zeros(16, 16, device=DEVICE)
         config = fragment_config([16, 16, 16], num_threads=[16, 2])
         (hi, lo), msl = _run(signed_zero_rows, (z, z), config)
         for out, inf in ((hi, math.inf), (lo, -math.inf)):
             torch.testing.assert_close(out.cpu(), torch.full((16, 16), inf))
         self.assertIn("as_type<uint>(_lr) & as_type<uint>(_lx)", msl)
+        (hi, lo), msl = _run(signed_zero_rows_fast, (z, z), config)
+        for out in (hi, lo):
+            out = out.cpu()
+            torch.testing.assert_close(out, out[:, :1].expand_as(out))
+        self.assertIn("as_type<uint>(_lr) & as_type<uint>(_lx)", msl)
+        self.assertIn("as_type<uint>(_lr) | as_type<uint>(_lx)", msl)
 
 
 def _seeds(spec: ConfigSpec) -> list[helion.Config]:
