@@ -210,8 +210,13 @@ def _(state: CodegenState) -> ast.AST | None:
                 state, tensor, [*subscript], value, extra_mask, lanes, masks
             )
         strategy = device_fn.get_indexing_strategy(indexing_idx)
-        return strategy.codegen_store(
-            state, tensor, [*subscript], value, extra_mask, None
+        # A store of an MPP group's tile carries the tile's view
+        # (``mpp_matmul.tile_store_keyword``).
+        return mpp_matmul.tile_store_keyword(
+            state,
+            strategy.codegen_store(
+                state, tensor, [*subscript], value, extra_mask, None
+            ),
         )
     raise exc.BackendUnsupported("metal", f"store target type: {type(tensor)}")
 

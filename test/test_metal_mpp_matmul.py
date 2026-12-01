@@ -11,6 +11,7 @@ References are float64 on the CPU.
 from __future__ import annotations
 
 import ast
+import functools
 import math
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import coop_layout
 from helion._compiler.metal import mpp_matmul
 from helion._compiler.metal import msl_ast_walker
 from helion._compiler.metal import tile_sharing
@@ -5739,10 +5741,11 @@ class TestMppFloatStagingRejects(_FloatStagingCase):
 
 def _layouts(msl: str) -> tuple[int, int, int]:
     """``(element-loop stores, materializations, staged seeds)`` in ``msl``:
-    each is one loop over a cooperative tensor's elements."""
+    each is one loop over a cooperative tensor's elements, unrolled over its
+    slots (``_mpp_slots``)."""
     mats = len(re.findall(r"threadgroup float _mpp_mat\w*\[", msl))
     seeds = len(re.findall(r"threadgroup float _mpp_seed\w*\[", msl))
-    return msl.count("is_valid_element") - mats - seeds, mats, seeds
+    return msl.count("constexpr ushort _mpp_slots") - mats - seeds, mats, seeds
 
 
 def _fenced(msl: str, tensor: str) -> bool:
@@ -5757,17 +5760,31 @@ def _fenced(msl: str, tensor: str) -> bool:
 def _tile_copies_ordered(msl: str) -> bool:
     """Whether every copy between a cooperative tensor and a threadgroup tile
     sits between two threadgroup barriers and skips the elements past its
-    block, a rounded descriptor's padding."""
+    block, a rounded descriptor's padding.  The copy's element loop is
+    unrolled over the thread's slots, with a loop over any slots past them,
+    in a block of its own."""
     lines = [line.strip() for line in msl.splitlines()]
     barrier = "threadgroup_barrier(mem_flags::mem_threadgroup);"
     for i, line in enumerate(lines):
         if re.search(r"\b_mpp_(?:mat|seed)\w*\[_e_m \* ", line):
+            head = lines[i - 7]
             if not (
                 lines[i - 1].startswith("if (_e_m >= ")
-                and lines[i - 6].startswith("for (auto _it = ")
-                and lines[i - 7] == barrier
                 and lines[i + 1] == "}"
-                and lines[i + 2] == barrier
+                and (
+                    (
+                        head == "for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {"
+                        and lines[i - 8] == "#pragma unroll"
+                        and lines[i - 9].startswith("constexpr ushort _mpp_slots = ")
+                        and lines[i - 10] == "{"
+                        and lines[i - 11] == barrier
+                    )
+                    or (
+                        head.startswith("for (ushort _ei = _mpp_slots; ")
+                        and lines[i + 2] == "}"
+                        and lines[i + 3] == barrier
+                    )
+                )
             ):
                 return False
     return True
@@ -7583,7 +7600,11 @@ LANES = helion.Config(block_sizes=[32, 32, 32], num_threads=[8, 8, 0])
 
 
 def _device_views(msl: str) -> int:
-    return len(re.findall(r"tensor<device \w+, dextents", msl))
+    """How many device views the ops read: every device tensor handle but
+    the views tile stores write (``_mpp_store<n>_view``)."""
+    return len(
+        re.findall(r"auto (?!_mpp_store\d+_view)\w+ = tensor<device \w+, dextents", msl)
+    )
 
 
 def _transposes(msl: str) -> tuple[bool, bool]:
@@ -10107,11 +10128,291 @@ _BATCH_VIEW = (
     r"_mpp_[ab]_x0 \* \d+\)",
 )
 #: A matmul with no acc fills its cooperative tensor with zeros at the op.
-_ZERO_FILL = r"_mpp_c_\d+\.end\(\); _it\+\+\) \*_it = 0\.0f;"
+_ZERO_FILL = r"_mpp_c_\d+\.get_capacity\(\); _e\+\+\) _mpp_c_\d+\[_e\] = 0\.0f;"
 
 
 def _bmm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return torch.matmul(x.cpu().double(), y.cpu().double())
+
+
+@helion.kernel(**S)
+def tile_store_mm(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator, plus a per-column bias, stored into ``out``."""
+    m, k = x.size()
+    n = y.size(1)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + y[0, tile_n].to(torch.float32)).to(out.dtype)
+    return out
+
+
+@helion.kernel(**S)
+def tile_store_masked(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored under a mask of its own."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.zeros([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        keep = (tile_n.index < 40)[None, :]
+        hl.store(out, [tile_m, tile_n], acc.to(x.dtype), extra_mask=keep)
+    return out
+
+
+@helion.kernel(**S)
+def tile_store_staged(
+    x: torch.Tensor, y: torch.Tensor, d: torch.Tensor
+) -> torch.Tensor:
+    """kloop_bcast's product, whose bfloat left operand is staged in float
+    (``mpp_matmul._stage_in_float``), stored in bfloat."""
+    m, k = x.shape
+    _, n = y.shape
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        dt = d[tm]
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            a = (dt[:, None] + hl.zeros([tm, tk], dtype=torch.float32)).to(x.dtype)
+            acc = torch.addmm(acc, a, y[tk, tn])
+        out[tm, tn] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def tile_store_last(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored into the last of ``z.size(0)``
+    matrices: a negative literal index into a dim of symbolic size, beside
+    tile dims of static strides."""
+    m = hl.specialize(x.size(0))
+    k = hl.specialize(x.size(1))
+    n = hl.specialize(y.size(1))
+    hl.specialize(x.stride(0))
+    hl.specialize(x.stride(1))
+    hl.specialize(y.stride(0))
+    hl.specialize(y.stride(1))
+    out = torch.zeros([z.size(0), m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[-1, tile_m, tile_n] = acc
+    return out
+
+
+#: An MSL tensor type, with one level of nested template arguments.
+_TENSOR_TYPE = r"tensor<[^<>]*(?:<[^<>]*>[^<>]*)*>"
+
+#: Each thread's capacity, and its slots as ``row * N + col`` (-1 for a slot
+#: it doesn't hold), of a ``matmul2d`` op's destination of one element type.
+_SLOTS = r"""
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+#define DESTINATION                                                          \
+    constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr},     \
+        false, matmul2d_descriptor::mode::multiply_accumulate);              \
+    matmul2d<desc, execution_simdgroups<{groups}>> op;                       \
+    auto c = op.get_destination_cooperative_tensor<{left}, {right}, {dtype}>();
+kernel void capacity(device int* out [[buffer(0)]],
+                     uint t [[thread_index_in_threadgroup]]) {{
+    DESTINATION
+    out[t] = c.get_capacity();
+}}
+kernel void slots(device int* out [[buffer(0)]],
+                  device const int* counts [[buffer(1)]],
+                  uint t [[thread_index_in_threadgroup]]) {{
+    DESTINATION
+    int count = counts[0];
+    for (int i = 0; i < count; i++) {{
+        int v = -1;
+        if (i < c.get_capacity() && c.is_valid_element(i)) {{
+            auto md = c.get_multidimensional_index(i);
+            v = md[1] * {n} + md[0];
+        }}
+        out[t * count + i] = v;
+    }}
+}}
+"""
+
+#: The MSL types of the 16-bit float dtypes a tile store may take.
+_MSL_TYPES = {torch.float16: "half", torch.bfloat16: "bfloat"}
+
+
+@functools.cache
+def _slots_agree(op: coop_layout.DestinationOp, dtype: str, groups: int) -> bool:
+    """Whether this GPU's ``dtype`` destination of ``op`` at ``groups`` SIMD
+    groups holds each element at the slot of its accumulator's, read slot by
+    slot on every thread and compared on the host (``coop_layout``'s probe
+    compares them on the GPU)."""
+    threads = groups * 32
+    libs = [
+        torch.mps.compile_shader(
+            _SLOTS.format(
+                m=op.m,
+                n=op.n,
+                k=op.k,
+                tl=str(op.transpose_left).lower(),
+                tr=str(op.transpose_right).lower(),
+                groups=groups,
+                left=op.left,
+                right=op.right,
+                dtype=t,
+            )
+        )
+        for t in (op.acc, dtype)
+    ]
+    capacities = []
+    for lib in libs:
+        out = torch.empty(threads, dtype=torch.int32, device=DEVICE)
+        lib.capacity(out, threads=threads, group_size=threads)
+        capacities.append(out.cpu())
+    if not torch.equal(*capacities):
+        return False
+    count = int(capacities[0].max())
+    counts = torch.tensor([count], dtype=torch.int32, device=DEVICE)
+    maps = []
+    for lib in libs:
+        out = torch.empty(threads * count, dtype=torch.int32, device=DEVICE)
+        lib.slots(out, counts, threads=threads, group_size=threads)
+        maps.append(out.cpu())
+    return torch.equal(*maps)
+
+
+def _destination_agrees(msl: str, dtype: str) -> bool:
+    """:func:`_slots_agree` for the first op of a kernel's MSL."""
+    ((m, n, k, tl, tr),) = re.findall(
+        r"matmul2d_descriptor\((\d+), (\d+), (\d+), (true|false), (true|false)", msl
+    )
+    ((left, right),) = re.findall(
+        rf"_mpp_op_0\.get_destination_cooperative_tensor<({_TENSOR_TYPE}), "
+        rf"({_TENSOR_TYPE}), float>\(\);",
+        msl,
+    )
+    threads = math.prod(
+        int(t) for t in re.findall(r"constexpr uint _TG_SIZE_[XYZ] = (\d+);", msl)
+    )
+    op = coop_layout.DestinationOp(
+        int(m), int(n), int(k), tl == "true", tr == "true", left, right, "float"
+    )
+    return _slots_agree(op, dtype, threads // 32)
+
+
+@_requires_mps
+class TestMppTileStore(unittest.TestCase):
+    """A store of an MPP group's whole tile into a tensor whose N dim has
+    unit stride goes through a cooperative tensor of the tensor's dtype and
+    one ``cooperative_tensor::store`` to a view of the tile; the view clips
+    the edge tiles.  A half or bfloat store does so where the GPU's
+    destination of that type holds each element at its float accumulator's
+    slot.  Any other store keeps its element-wise form."""
+
+    def setUp(self) -> None:
+        torch.manual_seed(0)
+
+    def _check(
+        self, args: tuple[torch.Tensor, ...], config: helion.Config | None, coop: bool
+    ) -> None:
+        """Run tile_store_mm into ``args[2]``; with ``coop``, expect the tile
+        store where this GPU's layouts allow it."""
+        x, y, out = args
+        res, _, msl = _run(tile_store_mm, args, config)
+        ref = _mm(x, y) + y[0].cpu().double()
+        _close(res, ref)
+        self.assertIs(res, out)
+        if coop and out.dtype in _MSL_TYPES:
+            coop = _destination_agrees(msl, _MSL_TYPES[out.dtype])
+        self.assertEqual("_mpp_store0.store(" in msl, coop, msl)
+
+    def test_tile_store(self) -> None:
+        """fp16, bf16 and fp32 operands, each stored in its own dtype, at
+        whole and partial edge tiles and at tiles of 16 to 64 rows."""
+        # Each dtype at an aligned and an unaligned shape, at three tiles: edge
+        # clipping depends on the shape and the tile together, and the layout
+        # probe on the dtype and the op's size together.
+        for dtype in (torch.float16, torch.bfloat16, torch.float32):
+            for m, k, n in ((64, 64, 128), (80, 96, 72)):
+                for config in (
+                    helion.Config(block_sizes=[32, 64, 32], num_warps=4),
+                    helion.Config(block_sizes=[64, 32, 64], num_warps=4),
+                    helion.Config(block_sizes=[16, 32, 32], num_warps=1),
+                ):
+                    x, y = _randn(m, k, dtype=dtype), _randn(k, n, dtype=dtype)
+                    out = torch.empty(m, n, dtype=dtype, device=DEVICE)
+                    with self.subTest(dtype=dtype, shape=(m, k, n), config=config):
+                        self._check((x, y, out), config, coop=True)
+
+    def test_element_stores(self) -> None:
+        """A column-major output, a bfloat output of half operands, a masked
+        store, a bfloat output of an op whose left operand is staged in
+        float and a store to the last matrix of a dim of symbolic size keep
+        their element-wise stores, and compute the same."""
+        config = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
+        x, y = _randn(80, 96), _randn(96, 72)
+        for out in (
+            torch.empty(72, 80, dtype=torch.float16, device=DEVICE).T,
+            torch.empty(80, 72, dtype=torch.bfloat16, device=DEVICE),
+        ):
+            with self.subTest(strides=out.stride(), dtype=out.dtype):
+                self._check((x, y, out), config, coop=False)
+        res, _, msl = _run(tile_store_masked, (x, y), config)
+        ref = _mm(x, y)
+        ref[:, 40:] = 0
+        _close(res, ref)
+        self.assertNotIn("_mpp_store", msl)
+        xb, yb = (
+            _randn(48, 72, dtype=torch.bfloat16),
+            _randn(72, 40, dtype=torch.bfloat16),
+        )
+        d = torch.randn(48, device=DEVICE)
+        res, _, msl = _run(tile_store_staged, (xb, yb, d), None)
+        a = d.cpu().double()[:, None].expand(48, 72).to(torch.bfloat16).double()
+        _close(res, a @ yb.cpu().double())
+        self.assertRegex(
+            msl, r"get_destination_cooperative_tensor<tensor<threadgroup float"
+        )
+        self.assertNotIn("_mpp_store", msl)
+        xf = _randn(64, 32, dtype=torch.float32)
+        yf = _randn(32, 64, dtype=torch.float32)
+        z = torch.empty(3, 1, 1, device=DEVICE)
+        last = helion.Config(block_sizes=[32, 32, 32], metal_matmul="mpp")
+        res, _, msl = _run(tile_store_last, (xf, yf, z), last)
+        ref = torch.zeros(3, 64, 64, dtype=torch.float64)
+        ref[-1] = _mm(xf, yf)
+        _close(res, ref)
+        self.assertIn("matmul2d_descriptor", msl)
+        self.assertNotIn("_mpp_store", msl)
+
+    def test_destination_probe(self) -> None:
+        """The probe the tile store asks (``coop_layout``) agrees with each
+        thread's slots read back to the host, for half and bfloat
+        destinations at one, four and eight SIMD groups."""
+        for dtype in ("half", "bfloat"):
+            for m, n, k, groups in (
+                (32, 128, 256, 4),
+                (64, 128, 256, 8),
+                (16, 32, 32, 1),
+            ):
+                op = coop_layout.DestinationOp(
+                    m,
+                    n,
+                    k,
+                    False,
+                    True,
+                    f"tensor<device {dtype}, extents<int32_t, {k}, {m}>, tensor_inline>",
+                    f"tensor<device {dtype}, extents<int32_t, {k}, {n}>, tensor_inline>",
+                    "float",
+                )
+                with self.subTest(dtype=dtype, op=(m, n, k), groups=groups):
+                    self.assertEqual(
+                        coop_layout.same_destination_layout(op, dtype, groups, True),
+                        _slots_agree(op, dtype, groups),
+                    )
 
 
 @_requires_mps
@@ -12493,7 +12794,9 @@ def _vec_stores(msl: str) -> int:
     """How many element loops store a value read from a staged vector (an
     update's loop writes its element back instead)."""
     count = 0
-    for match in re.finditer(r"for \(auto _it = \w+\.begin\(\)[^{]*\{", msl):
+    for match in re.finditer(
+        r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{", msl
+    ):
         depth, end = 1, match.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(msl[end], 0)
@@ -15266,7 +15569,7 @@ def _element_loops_with(msl: str, pattern: str) -> list[int]:
     """Where each element loop over a cooperative tensor whose body matches
     ``pattern`` starts in ``msl``."""
     starts = []
-    head = r"for \(auto _it = (\w+)\.begin\(\); _it != \1\.end\(\); _it\+\+\) \{"
+    head = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
     for loop in re.finditer(head, msl):
         depth, end = 1, loop.end()
         while depth:
@@ -15369,7 +15672,18 @@ class TestMppElementStaging(_WholeKDotCase):
         ref = torch.stack([xd[:, :c] @ yd[:c] for c in range(0, 64, 16)])
         code, msl = self._mpp(carry_stored_each_step, (x, y), None, ref)
         self.assertNotIn("_helion_mpp_materialize", code)
-        self.assertTrue(_element_loops_with(msl, r"\bsnap\["))
+        # Stored element by element, or as the loop's tile store.
+        self.assertTrue(
+            _element_loops_with(msl, r"\bsnap\[")
+            or (
+                re.search(
+                    r"_mpp_store\d+_view = tensor<device \w+, \w+<[^>]*>, "
+                    r"tensor_inline>\(snap \+",
+                    msl,
+                )
+                and _element_loops_with(msl, r"\b_mpp_store\d+\[_ei\] = ")
+            )
+        )
 
     def test_threads_only_on_the_ops_blocks(self) -> None:
         """At configs whose threads around each op lie on its own blocks:
