@@ -50,9 +50,11 @@ its batch tile's one index:
   a stored epilogue (``acc / l_i``), is staged into a threadgroup tile
   (``_mpp_vec``);
 - a staged operand its outermost loop doesn't change is staged once, before
-  that loop (``_mpp_hoist``); a bfloat operand staged inside a loop from
-  values the loop doesn't reload goes into a float32 tile, each float ->
-  bfloat conversion on its way rounded in integer arithmetic
+  that loop (``_mpp_hoist``), unless that tile leaves too little
+  threadgroup memory: then a load before the loop is read as its device
+  view at the op (:func:`_invariant_view`); a bfloat operand staged inside
+  a loop from values the loop doesn't reload goes into a float32 tile, each
+  float -> bfloat conversion on its way rounded in integer arithmetic
   (``_mpp_round``).
 
 MPP chooses which thread holds each element, so the element loop's threads
@@ -427,6 +429,9 @@ class _Operand:
     #: threadgroup tile whose fragment loads widen them
     #: (``fragment_mma.can_stage``).
     widened: View | None = None
+    #: A staged operand that is a load before its loop: the view a pass that
+    #: reads invariant loads at the op takes instead (:func:`_invariant_view`).
+    invariant: View | None = None
 
     @property
     def staged(self) -> bool:
@@ -605,6 +610,18 @@ class MppPlan:
             if group.fold is not None:
                 out.append(group.fold)
         return out
+
+    def invariant_tiles(self) -> set[str]:
+        """The tiles that operands staged before their loops
+        (:func:`_hoist_invariant`) are staged into, of the operands that are
+        loads there, which their ops could read as device views instead
+        (:func:`_invariant_view`); set by the hoists' codegen."""
+        return {
+            operand.tile
+            for group, side in self.by_hoist.values()
+            for operand in [(group.lhs, group.rhs)[side]]
+            if operand.invariant is not None and operand.tile is not None
+        }
 
 
 def _node(value: object) -> Node:
@@ -998,6 +1015,7 @@ def _operand(
     batch: int | None,
     graphs: Graphs,
     widen: bool = False,
+    invariant_views: bool = False,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
@@ -1009,7 +1027,9 @@ def _operand(
     ``widen`` (:func:`_widen`), an lhs of float32 that widens a 16-bit view
     (:func:`_widened_view`) of at most :data:`_WIDENED_ROWS` rows, as a
     decode's activation does, is that view, read and widened at each
-    element (``few_rows``)."""
+    element (``few_rows``).  A load before the operand's loop is its device
+    view under ``invariant_views``, and records the view otherwise
+    (:func:`_invariant_view`)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView:
@@ -1020,11 +1040,43 @@ def _operand(
             return _Operand(val.dtype, widened, few_rows=True)
         if val.dtype not in _OPERAND_DTYPES:
             raise metal_unsupported(f"an MPP operand of dtype {val.dtype}") from None
+        invariant = _invariant_view(node, dims, batch, graphs)
+        if invariant is not None and invariant_views:
+            return _Operand(invariant.tensor.dtype, invariant)
         positional_rebind.check_positional_merges(
             _producers(node, graphs), _STAGE_REBIND
         )
-        return _Operand(val.dtype, widened=widened)
+        return _Operand(val.dtype, widened=widened, invariant=invariant)
     return _Operand(view.tensor.dtype, view)
+
+
+def _invariant_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The device view of a value its K loop takes from before the loop, a
+    load there indexed by tiles and ``:`` alone, which reads at the op what
+    the load read: every index is a tile's offset or a literal, the same in
+    every iteration.  A pass reads it so (:func:`_operand`'s
+    ``invariant_views``) when staging it before the loop would leave too
+    little threadgroup memory (``MetalBackend.finalize_kernel_def``); a view
+    of a tensor the kernel writes is staged again (:func:`_order_memory`)."""
+    origin = graphs.origin(node)
+    loop = _enclosing_loop(node.graph, graphs)
+    if loop is None or not graphs.within(loop.graph, origin.graph):
+        return None
+    try:
+        view = _view(origin, dims, batch, graphs)
+    except (_NotAView, exc.BackendUnsupported):
+        return None
+    if any(not isinstance(x, int) for _, x in view.outer) or any(
+        d.iota is not None or d.base is not None or d.bound is not None or d.factor != 1
+        for d in view.dims
+    ):
+        return None
+    return view
 
 
 #: The most rows a fragment group's activation may have to be read as the
@@ -1155,6 +1207,7 @@ def plan_mpp_matmuls(
     fragment: FragmentLowering | None = None,
     widen_k: Callable[[int], bool] | None = None,
     registers: RegisterLowering | None = None,
+    invariant_views: bool = False,
 ) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
@@ -1170,7 +1223,9 @@ def plan_mpp_matmuls(
     they are); ``registers`` (``mpp_registers.REGISTER_LOWERING`` under
     the config's ``metal_matmul="mpp"``) marks the computed operands it can
     build in registers, which codegen does where the launch is one SIMD
-    group, instead of staging them.
+    group, instead of staging them; ``invariant_views`` reads each operand
+    that is a load before its loop as its device view at the op instead of
+    staging it there (:func:`_invariant_view`).
 
     Each use of a group's cooperative value is decided from the FX graph: an
     element-wise use or a store that an element loop can evaluate at any
@@ -1199,7 +1254,9 @@ def plan_mpp_matmuls(
         and all(_dot_admissible(m, dot_ks) for m in dots)
         and _takes_dots(graphs, threaded, fragment, widen_k)
     )
-    return _plan_matmuls(graphs, take_dots, fragment, widen_k, registers)
+    return _plan_matmuls(
+        graphs, take_dots, fragment, widen_k, registers, invariant_views
+    )
 
 
 def has_matmuls(graphs: list[GraphInfo]) -> bool:
@@ -1220,6 +1277,7 @@ def _plan_matmuls(
     fragment: FragmentLowering | None = None,
     widen_k: Callable[[int], bool] | None = None,
     registers: RegisterLowering | None = None,
+    invariant_views: bool = False,
 ) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
@@ -1288,9 +1346,12 @@ def _plan_matmuls(
                 known,
                 widen,
                 defer_vecs=fragment is not None,
+                invariant_views=invariant_views,
             )
         else:
-            group = _plan_full_k(len(plan.by_matmul), matmul, k_block, known, widen)
+            group = _plan_full_k(
+                len(plan.by_matmul), matmul, k_block, known, widen, invariant_views
+            )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
         storage = group.old | group.cur
@@ -1607,13 +1668,15 @@ def _plan_group(
     graphs: Graphs,
     widen: bool = False,
     defer_vecs: bool = False,
+    invariant_views: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
     ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
     activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
     (a fragment plan) leaves the update's operands that no element
     recomputes unstaged, in ``pending_vecs``: they may be row values
-    ``fragment_lines`` keeps in registers."""
+    ``fragment_lines`` keeps in registers.  ``invariant_views``: see
+    :func:`plan_mpp_matmuls`."""
     acc, lhs, rhs = matmul_operands(matmul)
     assert acc is not None
     placeholder = acc
@@ -1656,8 +1719,15 @@ def _plan_group(
         m,
         n,
         kdim[0],
-        _operand(lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs)),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs),
+        _operand(
+            lhs,
+            ((m, 1), kdim),
+            batch,
+            graphs,
+            _widen(widen, rhs, graphs),
+            invariant_views,
+        ),
+        _operand(rhs, (kdim, (n, 1)), batch, graphs, invariant_views=invariant_views),
         k_factor=kdim[1],
         levels=levels,
         batch_block=batch,
@@ -1884,12 +1954,18 @@ def _full_k(matmul: Node) -> int | None:
 
 
 def _plan_full_k(
-    gid: int, matmul: Node, k_block: int, graphs: Graphs, widen: bool = False
+    gid: int,
+    matmul: Node,
+    k_block: int,
+    graphs: Graphs,
+    widen: bool = False,
+    invariant_views: bool = False,
 ) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
     the op emits itself.  Also a matmul with no acc in the loop over its
-    tiled K (:func:`_tile_product_k`): one op per K tile, from zeros."""
+    tiled K (:func:`_tile_product_k`): one op per K tile, from zeros.
+    ``invariant_views``: see :func:`plan_mpp_matmuls`."""
     acc, lhs, rhs = matmul_operands(matmul)
     m, n, kdim, batch = _mnk(matmul, k_block)
     seed = acc
@@ -1918,8 +1994,15 @@ def _plan_full_k(
         m,
         n,
         kdim[0],
-        _operand(lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs)),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs),
+        _operand(
+            lhs,
+            ((m, 1), kdim),
+            batch,
+            graphs,
+            _widen(widen, rhs, graphs),
+            invariant_views,
+        ),
+        _operand(rhs, (kdim, (n, 1)), batch, graphs, invariant_views=invariant_views),
         batch_block=batch,
     )
     if group.lhs.dtype != group.rhs.dtype:
@@ -2117,7 +2200,8 @@ def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     and the operand computed element-wise, in the loop, from values passed
     in from before it (no carry, no load in the loop, nothing over the
     loop's own block), constants and constant fills.  A view is a load at
-    the op, so it is never hoisted."""
+    the op, so it is never hoisted, nor is a load before the loop that its
+    op reads as a view (:func:`_invariant_view`)."""
     from ..device_ir import ForLoopGraphInfo
 
     loop = _enclosing_loop(group.matmul.graph, graphs)
@@ -2131,6 +2215,9 @@ def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     assert isinstance(info, ForLoopGraphInfo)
     _, lhs, rhs = matmul_operands(group.matmul)
     for side, (node, operand) in enumerate(((lhs, group.lhs), (rhs, group.rhs))):
+        if not operand.staged:
+            # A view of a load before the loop (:func:`_invariant_view`).
+            continue
         cone = _invariant_cone(node, loop, info.graph, set(info.block_ids), graphs)
         if cone is None:
             continue

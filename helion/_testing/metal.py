@@ -79,10 +79,21 @@ def render_msl(
     cache, so a render under a patched heuristic sees the code the patch
     generates.  Each launch renders its MSL again, so one module serves
     every core count."""
-    module, _, args = _load(kernel, args, config, "render_msl")
+    return render_code_and_msl(kernel, args, config, num_sm)[1]
+
+
+def render_code_and_msl(
+    kernel: helion.Kernel,
+    args: tuple[object, ...],
+    config: helion.Config,
+    num_sm: int = 16,
+) -> tuple[str, str]:
+    """The Python module ``kernel`` generates for ``args`` at ``config`` and
+    the MSL its launch renders, from one generation (:func:`render_msl`)."""
+    module, code, args = _load(kernel, args, config, "render_msl")
     entry = getattr(module, kernel.fn.__name__)
     (launch,) = record_launches(entry, args, num_sm=num_sm)
-    return launch.source
+    return code, launch.source
 
 
 def run_with_msl(
@@ -132,6 +143,42 @@ def scores_softmax(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
             )
             p = torch.exp(s - torch.amax(s, -1, keepdim=True))
             out[tile_m, tile_n] = p / p.sum(-1, keepdim=True)
+    return out
+
+
+#: An MPP op's lhs read at the op from ``q``: the device view of a q tile
+#: loaded before the op's loop (``attention_q_before_loop``).
+Q_VIEW = r"_mpp_a = tensor<device half, dextents<int32_t, 2>, tensor_inline>\(q \+"
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_q_before_loop(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """Online-softmax attention over [B, M, D] whose q tile, loaded before
+    the key loop, is the QK op's lhs itself, as in the benchmark's
+    ``gqa_attention_partial`` (``examples/attention.py`` scales it in the
+    loop first)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty_like(q)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
     return out
 
 

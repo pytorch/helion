@@ -100,6 +100,8 @@ from .tile_sharing import share_tiles
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
 #: The MSL type each runtime scalar's Python type binds as.  torch binds a
@@ -924,13 +926,14 @@ def _threadgroup_buffers(
     ``masked`` path (updating ``reduction_sites``), whose slots are one per
     SIMD group.  Kernels whose scratch still exceeds it are unsupported.
     """
-    declared: list[tuple[str, str, int | str]] = []
-    for name in sorted(fn_globals):
-        if not name.startswith(TG_BUFFER_GLOBAL_PREFIX):
-            continue
-        buf_name, buf_dtype, buf_slots = fn_globals[name]  # type: ignore[misc]
-        if buf_name in referenced:
-            declared.append((str(buf_name), str(buf_dtype), buf_slots))  # type: ignore[arg-type]
+    declared = _referenced_buffers(
+        [
+            cast("tuple[str, str, int | str]", fn_globals[name])
+            for name in sorted(fn_globals)
+            if name.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        ],
+        referenced,
+    )
     body_stmts, declared = share_tiles(body_stmts, declared)
 
     def slots(buf_slots: int | str) -> int:
@@ -965,6 +968,75 @@ def _threadgroup_buffers(
             f"threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})",
         )
     return body_stmts, buffers()
+
+
+def least_threadgroup_buffers(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> list[tuple[str, str, int]]:
+    """The fewest threadgroup buffers :func:`_threadgroup_buffers` can declare
+    for a generated kernel, read at codegen from its device body and module
+    statements: the buffers the body names, MPP tiles merged as
+    :func:`tile_sharing.share_tiles` merges them, and each group reduction's
+    buffer at one slot, the least any path takes.  Grid runs' tiles and the
+    split buffer, sized at MSL assembly, are left out.  The buffers in
+    ``drop`` are left out before the tiles merge: what the kernel would
+    declare without them.  The count holds as long as the passes that run
+    before :func:`_threadgroup_buffers` (online-softmax fusion, deferred
+    sums, element loops, lane passes) drop no buffer's reference and
+    shorten no tile's live range."""
+    # Unparsed and parsed again: the source the kernel's MSL is read from.
+    body = ast.parse(
+        ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    ).body
+    entries = [
+        entry
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(TG_BUFFER_GLOBAL_PREFIX)
+        and (entry := ast.literal_eval(stmt.value))[0] not in drop
+    ]
+    referenced = {
+        node.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    }
+    _, declared = share_tiles(body, _referenced_buffers(entries, referenced))
+    return [
+        (name, dtype, slots if isinstance(slots, int) else 1)
+        for name, dtype, slots in declared
+    ]
+
+
+def least_threadgroup_bytes(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    drop: Collection[str] = (),
+) -> int:
+    """The bytes of :func:`least_threadgroup_buffers`."""
+    return sum(
+        MSL_SCALAR_BYTES[dtype] * slots
+        for _, dtype, slots in least_threadgroup_buffers(
+            body_stmts, module_statements, drop
+        )
+    )
+
+
+def _referenced_buffers(
+    entries: Iterable[tuple[str, str, int | str]], referenced: set[str]
+) -> list[tuple[str, str, int | str]]:
+    """The ``(name, dtype, slots)`` buffer declarations whose names the body
+    reads (``referenced``): a global left behind by discarded codegen
+    declares nothing."""
+    return [
+        (str(name), str(dtype), slots)
+        for name, dtype, slots in entries
+        if name in referenced
+    ]
 
 
 def _raise_if_mpp_unsupported_device() -> None:
