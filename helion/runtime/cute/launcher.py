@@ -2130,7 +2130,14 @@ def _tcgen05_grouped_runtime_nm_tile_records(
     source_tile_n: int,
     l2_swizzle_size: int,
 ) -> torch.Tensor:
-    """Expand runtime per-group worklist rows into logical N,M tile records."""
+    """Expand runtime per-group worklist rows into logical N,M tile records.
+
+    On the host, whatever the default device is: the caller moves the table
+    to the device with a blocking copy and keeps it for every eager stream,
+    which may read it at once.  A factory without a device follows
+    ``torch.set_default_device``; a table built on a GPU that way would be
+    filled by work queued on the building stream alone.
+    """
     metadata: list[tuple[int, ...]] = []
     tile_counts: list[int] = []
     for row, problem_size in zip(worklist_rows, problem_sizes, strict=True):
@@ -2159,13 +2166,15 @@ def _tcgen05_grouped_runtime_nm_tile_records(
         tile_counts.append(m_tiles * n_tiles)
 
     total_tiles = sum(tile_counts)
-    metadata_tensor = torch.tensor(metadata, dtype=torch.int32)
-    counts = torch.tensor(tile_counts, dtype=torch.int64)
+    metadata_tensor = torch.tensor(metadata, dtype=torch.int32, device="cpu")
+    counts = torch.tensor(tile_counts, dtype=torch.int64, device="cpu")
     metadata_idx = torch.repeat_interleave(
-        torch.arange(len(metadata), dtype=torch.int64), counts
+        torch.arange(len(metadata), dtype=torch.int64, device="cpu"), counts
     )
     group_starts = torch.repeat_interleave(counts.cumsum(0) - counts, counts)
-    local_idx = torch.arange(total_tiles, dtype=torch.int64) - group_starts
+    local_idx = (
+        torch.arange(total_tiles, dtype=torch.int64, device="cpu") - group_starts
+    )
     selected = metadata_tensor[metadata_idx]
     (
         real_group,
