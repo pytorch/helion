@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import torch
+
 from ... import exc
 
 if TYPE_CHECKING:
@@ -36,3 +38,28 @@ def check_launcher_kwargs(kwargs: dict[str, object]) -> None:
         raise exc.BackendUnsupported(
             "metal", f"unexpected launcher kwargs: {sorted(kwargs)}"
         )
+
+
+def tile_counters(
+    metal_kernel: _MetalKernel, groups: int, device: torch.device
+) -> torch.Tensor:
+    """The counters of a per-tile ``hl.barrier()`` launch of
+    ``metal_kernel`` (``ticketed_phases._complete_per_tile``): ``groups``
+    ``int32`` zeroed once per kernel, device, stream and size, and kept
+    there.  The last arriver of each group resets its counter, so a launch
+    that completes leaves them all zero for the next; launches of one kernel
+    on one stream run in order, and another stream gets counters of its
+    own."""
+    # torch.mps grew streams after the oldest torch Helion supports; without
+    # them every launch is on the one stream.
+    stream = (
+        torch.mps.current_stream().stream_id
+        if device.type == "mps" and hasattr(torch.mps, "current_stream")
+        else None
+    )
+    key = (str(device), stream, groups)
+    counters = metal_kernel.tile_counters.get(key)
+    if counters is None:
+        counters = torch.zeros((groups,), device=device, dtype=torch.int32)
+        metal_kernel.tile_counters[key] = counters
+    return counters

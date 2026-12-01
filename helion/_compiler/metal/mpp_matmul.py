@@ -626,6 +626,11 @@ class MppPlan:
     #: loop writes the values into a cooperative tensor of the tensor's
     #: dtype, which one ``cooperative_tensor::store`` writes to the view.
     tile_stores: dict[Node, View] = dataclasses.field(default_factory=dict)
+    #: The element-loop stores to a tensor a later ``hl.barrier()`` phase
+    #: reads (:func:`_order_memory`): that phase reaches it through a
+    #: ``coherent(device)`` alias, which a cooperative tile store's tensor
+    #: view can't write through, so they keep the element loop.
+    handed_on: set[Node] = dataclasses.field(default_factory=set)
 
     def groups(self) -> list[MppGroup]:
         """Every group that holds a cooperative tensor: each matmul's, and
@@ -3145,10 +3150,15 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
     can't keep that takes the Scalar layout, where the thread that writes an
     element is the one the Scalar program names, and a view is staged by
     the threads that hold it.  Tensors are keyed by fake storage, so views of
-    one tensor fall together (as ``free_arange._check_write_once``)."""
+    one tensor fall together (as ``free_arange._check_write_once``).
+
+    Accesses in another ``hl.barrier()`` phase don't count against a store:
+    the barrier orders device memory between phases, whichever thread wrote
+    an element (``ticketed_phases.py``, ``tile_completion.py``)."""
 
     accesses: dict[StorageWeakRef, list[Node]] = {}
     written = plan.written
+    phase_of = _graph_phases(graphs)
     for g in live:
         for n in g.graph.nodes:
             if n.target is load or n.target in WRITES:
@@ -3183,10 +3193,13 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
                 + recomputable.nodes(st.args[3])
                 if n.target is load
             ]
-            if any(n is not st for n in accesses[storage_key(st)]) or any(
+            others = [n for n in accesses[storage_key(st)] if n is not st]
+            if any(phase_of(n) & phase_of(st) for n in others) or any(
                 storage_key(ld) in written for ld in reloads
             ):
                 continue
+            if others:
+                plan.handed_on.add(st)
             kept.append(st)
         group.stores = kept
         _prune_derived(group)
@@ -3215,6 +3228,38 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
                 for ld in _operand_loads(node, group.matmul.graph, graphs):
                     if storage_key(ld) in written:
                         _fence(plan, group, ld)
+
+
+def _graph_phases(graphs: Graphs) -> Callable[[Node], frozenset[int]]:
+    """The ``hl.barrier()`` phase each node runs in: its root graph's,
+    found through the control-flow nodes that own the graphs between them;
+    every phase for a node whose root can't be found."""
+    from ..device_ir import RootGraphInfo
+
+    device_ir = HostFunction.current().device_ir
+    everywhere = frozenset(range(max(len(device_ir.phases), 1)))
+    if len(device_ir.phases) < 2:
+        return lambda node: everywhere
+
+    def phases(graph: Graph) -> frozenset[int]:
+        for _ in range(len(graphs.infos) + 1):
+            gid = graphs.graph_id.get(graph)
+            if gid is None:
+                return everywhere
+            info = graphs.infos[gid]
+            if isinstance(info, RootGraphInfo):
+                return frozenset({info.phase_index})
+            owner = graphs.owners.get(gid)
+            loop = graphs.whiles.get(gid)
+            if owner is not None:
+                graph = owner[0].graph
+            elif loop is not None:
+                graph = loop.graph
+            else:
+                return everywhere
+        return everywhere
+
+    return lambda node: phases(node.graph)
 
 
 def _operand_loads(node: Node, body: Graph, graphs: Graphs) -> list[Node]:
@@ -3313,8 +3358,11 @@ _TILE_STORE_DTYPES = (torch.float16, torch.bfloat16)
 
 def _plan_tile_stores(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Record each of ``group``'s stores that writes exactly its tile
-    (:func:`_tile_store_view`) in ``plan.tile_stores``."""
+    (:func:`_tile_store_view`) in ``plan.tile_stores``, but for those a later
+    phase reads (``plan.handed_on``)."""
     for st in group.stores:
+        if st in plan.handed_on:
+            continue
         view = _tile_store_view(group, st, graphs)
         if view is not None:
             plan.tile_stores[st] = view
