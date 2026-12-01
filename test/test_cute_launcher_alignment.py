@@ -254,6 +254,7 @@ def _cuda_tensor(pointer: int, dtype: torch.dtype = torch.float16) -> torch.Tens
     tensor.dtype = dtype
     tensor.ndim = 1
     tensor.data_ptr.return_value = pointer
+    tensor.is_neg.return_value = False
     tensor.shape = torch.Size((16,))
     tensor.size.side_effect = lambda dim=None: (16,) if dim is None else 16
     tensor.stride.side_effect = lambda dim=None: (1,) if dim is None else 1
@@ -416,6 +417,14 @@ def test_fast_relaunch_respects_compiled_alignment_before_patching(
     assert fastpath is not None
     expected_alignment = 16 if initial == 0x1000 else 2
     assert all(pointer.alignment == expected_alignment for pointer in fake_runtime)
+    # A lazily negated view misses the guard (the launcher then refuses it).
+    negative = _cuda_tensor(initial)
+    cast("MagicMock", negative).is_neg.return_value = True
+    assert fastpath.try_launch((negative,), (1, 1, 1), (32, 1, 1), None) == (
+        False,
+        None,
+    )
+    assert executor.calls == []
     result = fastpath.try_launch(
         (_cuda_tensor(replacement),), (1, 1, 1), (32, 1, 1), None
     )

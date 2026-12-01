@@ -279,6 +279,15 @@ def _default_cute_launcher(
         kind = entry[0]
         if kind == "tensor":
             assert isinstance(arg, torch.Tensor)
+            if arg.is_neg():
+                # The launch passes the data pointer, which holds the unnegated
+                # values (a tensor the host code reads only for its metadata
+                # never reaches here).
+                raise ValueError(
+                    "Argument is a negative view, whose data pointer holds the "
+                    "unnegated values: pass tensor.resolve_neg() (for a tensor the "
+                    "kernel writes, copy the result back into the view afterwards)"
+                )
             _, dtype, rank, shape, strides, alignment = entry
             devices.add(arg.device)
             launch_args.append(
