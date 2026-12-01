@@ -1,0 +1,333 @@
+"""Helion kernels for the benchmark's LLM-inference operators.
+
+They come from a study of LLM decoding on Apple GPUs, where they replaced
+nodes of an ExecuTorch (MLX backend) program: quantized matmuls straight from
+MLX's affine format and from raw GGUF Q6_K bytes, the RMSNorm -> add ->
+RMSNorm between decoder layers, the per-head q/k RMSNorm with its rotary
+embedding, and split-key (flash-decoding) attention for a few query rows
+against a KV cache.
+
+Each is plain Helion: nothing is fixed to a shape, a bit width or a lowering
+beyond what the inputs say, and the autotuner picks the tiles and the Metal
+lowering (MPP's cooperative matmul, simdgroup fragments or scalar loops) for
+each shape.  ``affine_qmv`` is the matrix-vector variant of ``affine_qmm``
+for decoding one or a few rows.
+"""
+
+from __future__ import annotations
+
+import torch
+
+import helion
+import helion.language as hl
+
+F32 = torch.float32
+
+#: Bytes of one GGUF Q6_K super-block of 256 weights: ql[128], qh[64],
+#: int8 scales[16], fp16 d.
+Q6K_BLOCK_BYTES = 210
+QK_K = 256
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def affine_qmm(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
+) -> torch.Tensor:
+    """x @ W.T for W in MLX's affine format: W[n, k] = scales[n, g] * q +
+    biases[n, g], g = k // group, the codes q packed little-endian into MLX's
+    uint32 words, passed viewed as int16 words w [N, K * bits / 16]; scales
+    and biases [N, K / group].  The bit width and the group size follow from
+    the shapes.  A width that divides 16 reads one int16 word per code; any
+    other width reads two for every code, which covers the codes that
+    straddle a word boundary (3 bits: 2 of every 16; 5 bits: 4 of every 16;
+    6 bits: 2 of every 8).  The product runs on fp32 operands and accumulates
+    in fp32."""
+    m, k = x.size()
+    n, kw = w.size()
+    bits = 16 * kw // k
+    group = k // scales.size(1)
+    mask = (1 << bits) - 1
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            bit = tile_k.index * bits
+            lo = w[tile_n, bit // 16].to(torch.int32) & 0xFFFF
+            if 16 % bits == 0:
+                q = (lo >> (bit % 16)[None, :]) & mask
+            else:
+                nxt = torch.clamp(bit // 16 + 1, max=kw - 1)
+                hi = w[tile_n, nxt].to(torch.int32) & 0xFFFF
+                q = ((lo | (hi << 16)) >> (bit % 16)[None, :]) & mask
+            grp = tile_k.index // group
+            deq = q.to(F32) * scales[tile_n, grp].to(F32) + biases[tile_n, grp].to(F32)
+            # fp32 operands: the weight is not rounded to x's dtype.  MLX's
+            # mat-vec kernels keep it in float too; its mat-mat kernels round
+            # it to x's dtype in threadgroup memory.
+            acc = torch.addmm(acc, x[tile_m, tile_k].to(F32), deq.T)
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def q6k_qmm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """x @ W.T for W held as raw GGUF Q6_K bytes, weight [N, K / 256 * 210]
+    (uint8).  Weight k of row n lies in super-block k // 256 at position
+    p = k % 256: half h = p // 128, quarter g = (p % 128) // 32, lane
+    l = p % 32.  Its 6-bit code is nibble g // 2 of ql[64 h + 32 (g % 2) + l]
+    below bits 2 g of qh[32 h + l], and its value
+    d * scales[8 h + 2 g + l // 16] * (code - 32) (llama.cpp's
+    dequantize_row_q6_K)."""
+    m, k = x.size()
+    n = weight.size(0)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            kk = tile_k.index
+            # The format's sizes as literals (QK_K = 256, Q6K_BLOCK_BYTES =
+            # 210): Helion lifts module-level names into kernel arguments, so
+            # dividing by QK_K would divide by a runtime value per element
+            # (1.4-3.4x slower on an M4 Max at 1 and 8 rows).
+            base = (kk // 256) * 210
+            p = kk % 256
+            h = p // 128
+            g = (p % 128) // 32
+            lane = p % 32
+            ql = weight[tile_n, base + 64 * h + 32 * (g % 2) + lane].to(torch.int32)
+            qh = weight[tile_n, base + 128 + 32 * h + lane].to(torch.int32)
+            sc = weight[tile_n, base + 192 + 8 * h + 2 * g + lane // 16]
+            d_lo = weight[tile_n, base + 208].to(torch.int32)
+            d_hi = weight[tile_n, base + 209].to(torch.int32)
+            code = ((ql >> (4 * (g // 2))[None, :]) & 0xF) | (
+                ((qh >> (2 * g)[None, :]) & 3) << 4
+            )
+            d = (d_lo | (d_hi << 8)).to(torch.int16).view(torch.float16).to(F32)
+            deq = d * sc.view(torch.int8).to(F32) * (code - 32).to(F32)
+            acc = torch.addmm(acc, x[tile_m, tile_k], deq.T.to(x.dtype))
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+def _rms_round(xf: torch.Tensor, inv: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    return (xf * inv).to(dtype).to(F32)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def rms_norm_add_rms_norm(
+    x: torch.Tensor,
+    res: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    eps1: float,
+    eps2: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """h = res + rms_norm(x) * w1 and rms_norm(h) * w2 in one pass over the
+    rows: x, res [M, H] (fp16 or bf16).  Each value is rounded to x's dtype
+    where MLX's RMSNorm and add round it."""
+    m, hd = x.size()
+    dt = x.dtype
+    h_out = torch.empty_like(res)
+    n_out = torch.empty_like(res)
+    for tile_m in hl.tile(m):
+        xf = x[tile_m, :].to(F32)
+        inv = torch.rsqrt(torch.sum(xf * xf, -1) / hd + eps1)
+        normed = (w1[None, :].to(F32) * _rms_round(xf, inv[:, None], dt)).to(dt)
+        hb = (res[tile_m, :].to(F32) + normed.to(F32)).to(dt)
+        h_out[tile_m, :] = hb
+        hf = hb.to(F32)
+        inv2 = torch.rsqrt(torch.sum(hf * hf, -1) / hd + eps2)
+        n_out[tile_m, :] = (w2[None, :].to(F32) * _rms_round(hf, inv2[:, None], dt)).to(
+            dt
+        )
+    return h_out, n_out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def head_rmsnorm_rope(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    pos: torch.Tensor,
+    inv_freq: torch.Tensor,
+    eps: float,
+) -> torch.Tensor:
+    """Per-head RMSNorm (with weight) and half-split (NeoX) rotary embedding
+    of an attention input, written head-major for the attention: x
+    [R, H, 2, D/2] (a q or k projection's [R, H * D], each head's halves),
+    w [2, D/2], pos [R] (int64), inv_freq [D/2] (fp32) -> [H, R, 2, D/2].
+
+    Per row and head: n = w * round(x * rsqrt(mean(x^2) + eps)) (MLX's
+    RMSNorm: the normalized value rounded to x's dtype, then the weight
+    multiplied in that dtype); then with x1, x2 = n's halves and angle =
+    pos * inv_freq: (x1 cos - x2 sin | x1 sin + x2 cos), rounded to x's
+    dtype."""
+    r, h, two, half = x.size()
+    hl.specialize(two)
+    hl.specialize(half)
+    out = torch.empty([h, r, two, half], dtype=x.dtype, device=x.device)
+    for tile_r, tile_h in hl.tile([r, h]):
+        a = x[tile_r, tile_h, 0, :].to(F32)
+        b = x[tile_r, tile_h, 1, :].to(F32)
+        ss = torch.sum(a * a, dim=-1) + torch.sum(b * b, dim=-1)
+        rstd = torch.rsqrt(ss / (2 * half) + eps)
+        x1 = ((a * rstd[:, :, None]).to(x.dtype) * w[0, :][None, None, :]).to(F32)
+        x2 = ((b * rstd[:, :, None]).to(x.dtype) * w[1, :][None, None, :]).to(F32)
+        ang = pos[tile_r].to(F32)[:, None] * inv_freq[None, :]
+        c = torch.cos(ang)[:, None, :]
+        s = torch.sin(ang)[:, None, :]
+        out[tile_h, tile_r, 0, :] = (x1 * c - x2 * s).permute(1, 0, 2).to(x.dtype)
+        out[tile_h, tile_r, 1, :] = (x1 * s + x2 * c).permute(1, 0, 2).to(x.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def gqa_attention_partial(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    mask: torch.Tensor,
+    scale: float,
+    chunks: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Attention of a few query rows against a KV cache, split over key
+    chunks (flash decoding).  q [G, R, D] holds the query rows of each KV
+    head's group of query heads, k and v [G, L, D], mask [Tm, L] (bool,
+    True = attend; row r uses mask row r % Tm).  Each of the ``chunks``
+    covers ceil(L / chunks) keys and writes its normalized partial output
+    o [chunks, G, R, D] (fp32) and base-2 log-sum-exp [chunks, G, R];
+    ``gqa_attention_combine`` merges them.  The split gives one threadgroup
+    per (chunk, KV head, row tile) instead of per (KV head, row tile)."""
+    g, r, d = q.size()
+    n = k.size(1)
+    t = mask.size(0)
+    hl.specialize(d)
+    hl.specialize(t)
+    span = (n + chunks - 1) // chunks
+    o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
+    lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
+    qk_scale = scale * 1.44269504  # exp2
+    for tile_c, tile_g, tile_r in hl.tile([chunks, g, r], block_size=[1, None, None]):
+        begin = tile_c.begin * span
+        end = min(begin + span, n)
+        m_i = hl.full([tile_g, tile_r], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_g, tile_r], dtype=F32)
+        acc = hl.zeros([tile_g, tile_r, d], dtype=F32)
+        qt = q[tile_g, tile_r, :]
+        for tile_n in hl.tile(begin, end):
+            kt = k[tile_g, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=F32)
+            allowed = mask[tile_r.index % t, tile_n]
+            qk = torch.where(allowed[None, :, :], qk * qk_scale, float("-inf"))
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            # While every key so far is masked the max is -inf: subtract 0
+            # instead, so exp2 gives 0 rather than exp2(-inf - -inf) = nan.
+            m_sub = torch.where(m_ij == float("-inf"), 0.0, m_ij)
+            p = torch.exp2(qk - m_sub[:, :, None])
+            alpha = torch.exp2(m_i - m_sub)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_g, tile_n, :])
+            m_i = m_ij
+        o[tile_c.begin, tile_g, tile_r, :] = (
+            acc / torch.where(l_i > 0, l_i, 1.0)[:, :, None]
+        )
+        lse[tile_c.begin, tile_g, tile_r] = m_i + torch.log2(l_i)
+    return o, lse
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def gqa_attention_combine(
+    o: torch.Tensor, lse: torch.Tensor, like: torch.Tensor
+) -> torch.Tensor:
+    """Merge gqa_attention_partial's chunks in one pass over them: out =
+    sum_c w_c o_c / sum_c w_c, w_c = 2^(lse_c - running max); a chunk whose
+    keys are all masked has lse -inf and weight 0.  Written in like's dtype
+    and shape [G, R, D]."""
+    chunks, g, r, d = o.size()
+    hl.specialize(d)
+    out = torch.empty_like(like)
+    for tile_g, tile_r in hl.tile([g, r]):
+        m = hl.full([tile_g, tile_r], float("-inf"), dtype=F32)
+        wsum = hl.zeros([tile_g, tile_r], dtype=F32)
+        acc = hl.zeros([tile_g, tile_r, d], dtype=F32)
+        for tile_c in hl.tile(chunks, block_size=1):
+            ls = lse[tile_c.begin, tile_g, tile_r]
+            m_new = torch.maximum(m, ls)
+            m_sub = torch.where(m_new == float("-inf"), 0.0, m_new)
+            keep = torch.exp2(m - m_sub)
+            w = torch.exp2(ls - m_sub)
+            acc = (
+                acc * keep[:, :, None]
+                + w[:, :, None] * o[tile_c.begin, tile_g, tile_r, :]
+            )
+            wsum = wsum * keep + w
+            m = m_new
+        out[tile_g, tile_r, :] = (
+            acc / torch.where(wsum > 0, wsum, 1.0)[:, :, None]
+        ).to(out.dtype)
+    return out
+
+
+def _codes(
+    w: torch.Tensor, tile_n: hl.Tile, tile_k: hl.Tile, bits: int, words: int, vals: int
+) -> list[tuple[torch.Tensor, int]]:
+    """The ``vals`` codes of each pack in [tile_n, tile_k] as int32 and the
+    power of two each carries, from the pack's ``words`` int16 words,
+    little-endian: code v sits at bit v * bits of the pack.  A code inside
+    one word is masked in place (q * 2^s for its bit s in the word); one that
+    straddles two words reads both and is shifted down (q * 2^0)."""
+    mask = (1 << bits) - 1
+    first = tile_k.index * words
+    loaded = [w[tile_n, first + j].to(torch.int32) for j in hl.static_range(words)]
+    codes = []
+    for v in hl.static_range(vals):
+        j, s = divmod(v * bits, 16)
+        if s + bits <= 16:
+            codes.append((loaded[j] & (mask << s), s))
+        else:
+            lo = (loaded[j] & 0xFFFF) >> s
+            hi = loaded[j + 1] << (16 - s)
+            codes.append(((lo | hi) & mask, 0))
+    return codes
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def affine_qmv(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
+) -> torch.Tensor:
+    """x @ W.T for W in MLX's affine format, the arguments as affine_qmm takes
+    them, without matrix units: K is walked in packs of 16 codes, ``bits``
+    int16 words each, one pack per thread and K step; each thread keeps a
+    partial dot per row and the reduction over K after the loop sums them.
+    A code at bit s of its word is masked in place, q * 2^s, against x
+    pre-scaled by 2^-s (MLX's qdot), and a group's scale and bias apply once
+    per pack and row: sum(q * x) * scale + sum(x) * bias."""
+    m, k = x.size()
+    n, kw = w.size()
+    bits = 16 * kw // k
+    group = k // scales.size(1)
+    vals = 16
+    words = bits
+    packs = k // vals
+    per_group = group // vals
+    bk = hl.register_block_size(1, packs)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n, bk], dtype=F32)
+        for tile_k in hl.tile(packs, block_size=bk):
+            codes = _codes(w, tile_n, tile_k, bits, words, vals)
+            dot = hl.zeros([tile_m, tile_n, bk], dtype=F32)
+            xs = hl.zeros([tile_m, bk], dtype=F32)
+            first = tile_k.index * vals
+            for v in hl.static_range(vals):
+                q, s = codes[v]
+                xi = x[tile_m, first + v].to(F32)
+                xs = xs + xi
+                xq = xi * (1.0 / (1 << s)) if s else xi
+                dot = dot + q.to(F32).unsqueeze(0) * xq.unsqueeze(1)
+            grp = tile_k.index // per_group
+            sc = scales[tile_n, grp].to(F32)
+            bi = biases[tile_n, grp].to(F32)
+            acc = acc + dot * sc.unsqueeze(0) + xs.unsqueeze(1) * bi.unsqueeze(0)
+        out[tile_m, tile_n] = acc.sum(2).to(x.dtype)
+    return out

@@ -1,4 +1,5 @@
-"""One module per dashboard kernel.
+"""One module per operator: the dashboard's nightly kernels and the
+operators of LLM inference (``manifest.LLM_KERNELS``).
 
 Each module defines the same math four ways, all taking the cell's inputs
 positionally in the order ``inputs`` returns them:
@@ -7,9 +8,11 @@ positionally in the order ``inputs`` returns them:
   operator runs at.
 - ``reference(*inputs)``: the oracle, from the host inputs.  It computes in
   float64 on the CPU unless its docstring says otherwise.
-- ``eager(*inputs)``: the PyTorch baseline the kernel's example in
-  ``examples/`` checks Helion against; also what ``torch_compile`` compiles.
-- ``helion(*inputs)``: the Helion example the dashboard runs.
+- ``eager(*inputs)``: the PyTorch baseline, for a nightly kernel the one
+  its example in ``examples/`` checks Helion against; also what
+  ``torch_compile`` compiles.
+- ``helion(*inputs)``: for a nightly kernel, the Helion example the
+  dashboard runs; for an LLM operator, kernels of ``_llm_kernels.py``.
 - ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
   provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
