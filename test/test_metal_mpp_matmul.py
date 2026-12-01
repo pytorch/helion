@@ -11608,6 +11608,35 @@ class TestMppNibbles(_MppCase):
 
 
 @helion.kernel(**S)
+def dot_k_of(x: torch.Tensor, y: torch.Tensor, k: hl.constexpr) -> torch.Tensor:
+    """An accumulated matmul over a K of ``k``, which either operand's K dim
+    may broadcast from size 1."""
+    m = x.size(0)
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
+def dot_last_column(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """An accumulated matmul into column 3 of four, over a tile of N that
+    begins at 3."""
+    m, k = x.size()
+    out = torch.zeros([m, 4], dtype=torch.float32, device=x.device)
+    for tm, tn in hl.tile([0, 3], [m, 4]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = hl.dot(x[tm, tk], y[tk, tn], acc=acc)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(**S)
 def mixed_acc(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """A float32 accumulation of operands of two float dtypes."""
     m, k = x.size()
@@ -11691,6 +11720,78 @@ def mixed_zero_point(
             zp = hl.dot(xs[tm, tg], bw[tg, tn], acc=zp)
         out[tm, tn] = acc * sx[tm][:, None] + zp
     return out
+
+
+@_requires_mps
+class TestMppBroadcastViews(_MppCase):
+    """A size-1 operand dim that a tile indexes over a larger extent
+    broadcasts: every load reads its one element.  A device view, whose
+    extent is the dim's size, would read it once, so such an operand is
+    staged."""
+
+    def test_k_dim_of_size_one(self) -> None:
+        torch.manual_seed(0)
+        config = helion.Config(block_sizes=[16, 16, 32], metal_matmul="mpp")
+        for x, y in (
+            (
+                torch.randn(16, 32, device=DEVICE).half(),
+                torch.randn(1, 24, device=DEVICE).half(),
+            ),
+            (
+                torch.randn(16, 1, device=DEVICE).half(),
+                torch.randn(32, 24, device=DEVICE).half(),
+            ),
+        ):
+            with self.subTest(x=tuple(x.shape), y=tuple(y.shape)):
+                out, code, _ = _run(dot_k_of, (x, y, 32), config)
+                self.assertIn("_helion_mpp_run(", code)
+                _close(out, _d(x).expand(16, 32) @ _d(y).expand(32, 24))
+
+    def test_batch_of_one(self) -> None:
+        """A [1, K, N] right operand beside a batch of 2: every batch reads
+        its one matrix."""
+        torch.manual_seed(0)
+        x = torch.randn(2, 32, 32, device=DEVICE).half()
+        y = torch.randn(1, 32, 32, device=DEVICE).half()
+        out, code, _ = _run(
+            bmm_kloop,
+            (x, y),
+            helion.Config(block_sizes=[1, 32, 32, 32], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        _close(out, _d(x) @ _d(y).expand(2, 32, 32))
+
+    def test_one_column_past_its_begin(self) -> None:
+        """A [K, 1] right operand under an N tile that begins at 3: the load
+        drops the column dim and reads column 0, so the view's origin is 0,
+        not the tile's offset."""
+        torch.manual_seed(0)
+        x = torch.randn(16, 32, device=DEVICE).half()
+        y = torch.randn(32, 1, device=DEVICE).half()
+        out, code, _ = _run(
+            dot_last_column,
+            (x, y),
+            helion.Config(block_sizes=[16, 1, 32], metal_matmul="mpp"),
+        )
+        self.assertIn("_helion_mpp_run(", code)
+        ref = torch.zeros(16, 4, dtype=torch.float64)
+        ref[:, 3:] = _d(x) @ _d(y)
+        _close(out, ref)
+
+    def test_one_row_beside_a_base(self) -> None:
+        """``x[tile_m.index + 4, tk]`` over a one-row x: the load drops the
+        row dim and reads row 0, which a view from row 4 would miss.  The
+        cooperative op stages no operand over a size-1 M, so the config falls
+        back to another lowering."""
+        x = torch.ones(1, 32, device=DEVICE).half()
+        y = torch.ones(32, 16, device=DEVICE).half()
+        config = helion.Config(block_sizes=[1, 16, 32])
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "a staged MPP operand over a size-1 M or N"
+        ):
+            _run(literal_base_rows, (x, y), mpp_only(literal_base_rows, (x, y), config))
+        out, _, _ = _run(literal_base_rows, (x, y), config)
+        _close(out, torch.full((1, 16), 32.0, dtype=torch.float64))
 
 
 @_requires_mps
