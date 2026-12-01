@@ -1,6 +1,7 @@
 """The Metal matmul heuristics' seed builder (``mpp_matmul_heuristic``,
-``staged_matmul_heuristic``, ``fragment_matmul_heuristic``): configs that
-set a few blocks of the default config, and keys over it."""
+``staged_matmul_heuristic``, ``fragment_matmul_heuristic``,
+``nax_matmul_heuristic``): configs that set a few blocks of the default
+config, and keys over it."""
 
 from __future__ import annotations
 

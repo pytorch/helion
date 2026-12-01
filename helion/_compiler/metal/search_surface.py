@@ -122,6 +122,10 @@ class MetalKernelFacts:
     #: ``metal_fragment_stage`` can load from a threadgroup tile
     #: (``fragment_mma.can_stage``).
     fragment_staging: bool = False
+    #: Whether the matmuls' fragment runs can take the M5's 16x16 atom
+    #: (``fragment_mma.nax_refusal``): the GPU runs it and each group's
+    #: operands are both half or both bfloat, so the tiles decide.
+    fragment_nax: bool = False
     #: The tunable tiles of each device loop, the grid's first (empty when it
     #: has none), when the kernel's matmuls lower on MPP's cooperative ops or
     #: on fragments, whose launches take whole SIMD groups (:func:`fit_threads`),
@@ -147,6 +151,10 @@ class MetalKernelFacts:
     #: The K-loop matmuls the fragment lowering takes: ``(m, n, k)`` blocks
     #: of each (``fragment_matmul_heuristic``).
     fragment_blocks: tuple[tuple[int, int, int], ...] = ()
+    #: The loops whose indices set those matmuls' output columns
+    #: (``fragment_mma.column_loops``), which ``nax_matmul_heuristic``'s seed
+    #: runs before the loop it is nested in.
+    fragment_column_loops: frozenset[int] = frozenset()
 
 
 def op_dim(size: int, extent: int | None) -> int:
@@ -342,6 +350,27 @@ SPLIT_SEED = 4
 #: whose search from four alone did not reach it); the search moves them.
 ROW_SPLIT_SEEDS = (4, 8)
 
+#: The least tile of the row-split seeds' other matmul blocks where the
+#: fragment runs can take the M5's 16x16 atom (``fragment_mma.nax_refusal``):
+#: two 16-wide blocks of N, one 32-deep step of K.  The atom takes no
+#: smaller tile, and the search steps one knob at a time: from the default
+#: tiles and the 8x8 seeds it reached no 16x16-atom config on attention
+#: (bf16, 48 heads of 2048 x 128 on a 40-core M5 Max: 9.1 ms at 128 rows
+#: over 8 SIMD groups, 32-wide key tiles, q built before the key loop, the
+#: query block fastest; 28 ms on the best 8x8 config; torch's SDPA 8.5 ms).
+NAX_SEED_TILE = 32
+
+#: The row split of the one 16x16-atom seed that stages its device-view
+#: operands, loading each K tile one ahead (``range_num_stages`` 2).  The
+#: SIMD groups that load their own elements re-read the tiles every other
+#: SIMD group reads, with no load ahead: on bf16 attention (48 heads of
+#: S x 128, 40-core M5 Max, held at temperature) that ran 47 TFLOP/s at
+#: S = 1024 but 30 at 4096 and 28 at 8192, where torch's SDPA ran 35 and 36;
+#: staged with the load ahead over 8 SIMD groups, 45, 37 and 38 (1.05x
+#: torch's).  Staged without the load ahead it ran 2x slower, and staged
+#: over 4 SIMD groups, slower still at 8192 (347 ms against 174).
+NAX_STAGE_SPLIT = 8
+
 #: The ``range_num_stages`` a loop over fragment runs takes: 0 and 1 load
 #: each K tile's operands in its iteration, 2 one tile ahead
 #: (``fragment_mma.prefetch_loads``).
@@ -516,6 +545,20 @@ def fits_row_split(facts: MetalKernelFacts, block: int, split: int) -> bool:
     return rows > 0 and rows % split == 0
 
 
+def _rows_fastest(config_spec: ConfigSpec, block: int) -> list[list[int]] | None:
+    """The default ``loop_orders`` with ``block``'s dim of its loop first,
+    the dim its tiles' program ids run fastest over, or None when no
+    searched loop order holds it."""
+    orders = [[*range(len(item.block_ids))] for item in config_spec.loop_orders]
+    for order, item in zip(orders, config_spec.loop_orders, strict=True):
+        if block in item.block_ids:
+            first = item.block_ids.index(block)
+            order.remove(first)
+            order.insert(0, first)
+            return orders
+    return None
+
+
 def _fit_row_split(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     """Lower a searched config's ``metal_fragment_row_split`` to the most
     SIMD groups that take whole 8-row fragments of its rows
@@ -626,42 +669,75 @@ class MetalSearchSurface(BackendSearchSurface):
         (:func:`fits_row_split`), else, where none does or the kernel has no
         row block, one on one SIMD group where an operand stages; each
         staging device-view operands, loading their tiles a tile ahead and
-        building invariant ones before their loops, each where it can."""
+        building invariant ones before their loops, each where it can.
+
+        Where the runs can take the M5's 16x16 atom (``fragment_nax``), each
+        row-split seed is one the atom takes instead, where the rows give
+        each SIMD group 16: a 16-row block for each, the matmuls' other
+        blocks :data:`NAX_SEED_TILE` at least, invariant operands built
+        before their loops, and the row block's loop dim fastest, so
+        neighbouring threadgroups read the same tiles of the other operands
+        (attention's k and v; 11.2 ms with the batch-head dim fastest).
+        Device-view operands stage (:data:`NAX_STAGE_SPLIT`) only on the
+        most SIMD groups and where a K loop loads a tile ahead; elsewhere
+        each lane loads its own elements."""
         seeds: list[Config] = []
         facts = kernel_facts(config_spec)
         slots = len(config_spec.range_num_stages)
         spec = config_spec.block_sizes
         block = facts.fragment_row_block
-        # Each seed's row split and block sizes (None: the default's).
-        splits: list[tuple[int, list[int] | None]] = []
+        tunable = spec.valid_block_ids()
+        nax_kernel = facts.fragment_nax and block is not None and block in tunable
+        # Each seed's row split, block sizes (None: the default's) and
+        # whether the 16x16 atom takes it.
+        splits: list[tuple[int, list[int] | None, bool]] = []
         if block is not None:
             for row_split in ROW_SPLIT_SEEDS[::-1]:
-                if block not in spec.valid_block_ids():
+                if block not in tunable:
                     # A literal-size tile (a fixed ``block_size=``) has no
                     # block to raise; codegen checks its rows.
-                    splits.append((row_split, None))
+                    splits.append((row_split, None, False))
                     continue
-                blocks = list(
-                    cast("list[int]", config_spec.default_config()["block_sizes"])
-                )
                 index = spec.block_id_to_index(block)
-                blocks[index] = max(blocks[index], 8 * row_split)
-                if fits_row_split(facts, blocks[index], row_split):
-                    splits.append((row_split, blocks))
+                # The 16x16 atom's seed first, else (rows too few for 16
+                # a SIMD group) the 8x8 atom's.
+                for nax in (True, False) if nax_kernel else (False,):
+                    blocks = list(
+                        cast("list[int]", config_spec.default_config()["block_sizes"])
+                    )
+                    blocks[index] = max(blocks[index], (16 if nax else 8) * row_split)
+                    rows = op_dim(blocks[index], facts.fragment_row_extent)
+                    if nax:
+                        if rows % (16 * row_split):
+                            continue
+                        for other in {b for g in facts.fragment_blocks for b in g}:
+                            if other != block and other in tunable:
+                                at = spec.block_id_to_index(other)
+                                blocks[at] = max(blocks[at], NAX_SEED_TILE)
+                    if fits_row_split(facts, blocks[index], row_split):
+                        splits.append((row_split, blocks, nax))
+                        break
         if not splits and facts.fragment_staging:
-            splits.append((1, None))
-        for row_split, blocks in splits:
+            splits.append((1, None, False))
+        for row_split, blocks, nax in splits:
             seed = Config(metal_matmul="fragment", num_warps=1)
             if row_split > 1:
                 seed.config[METAL_FRAGMENT_ROW_SPLIT] = row_split
             if blocks is not None:
                 seed.config["block_sizes"] = blocks
-            if facts.fragment_staging:
+            if facts.fragment_staging and (
+                not nax or (slots and row_split == NAX_STAGE_SPLIT)
+            ):
                 seed.config[METAL_FRAGMENT_STAGE] = True
                 if slots:
                     seed.config["range_num_stages"] = [2] * slots
             if facts.fragment_hoists:
                 seed.config[METAL_FRAGMENT_HOIST] = True
+            if nax:
+                assert block is not None
+                orders = _rows_fastest(config_spec, block)
+                if orders is not None:
+                    seed.config["loop_orders"] = orders
             seeds.append(seed)
         return seeds
 
