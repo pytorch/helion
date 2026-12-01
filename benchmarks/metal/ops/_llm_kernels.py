@@ -41,7 +41,12 @@ def affine_qmm(
     other width reads two for every code, which covers the codes that
     straddle a word boundary (3 bits: 2 of every 16; 5 bits: 4 of every 16;
     6 bits: 2 of every 8).  The product runs on fp32 operands and accumulates
-    in fp32."""
+    in fp32.
+
+    This is the kernel as the study's ExecuTorch program runs it.  The
+    benchmark's qmm_affine4 runs ``affine_qmm_rounded``
+    (``_affine_qmm_rounded.py``), a copy of it that rounds the weight to x's
+    dtype past 32 rows."""
     m, k = x.size()
     n, kw = w.size()
     bits = 16 * kw // k
