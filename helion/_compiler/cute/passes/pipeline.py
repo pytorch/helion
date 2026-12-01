@@ -985,6 +985,7 @@ def _fragment_mma_dot(s: _DeviceBodyState) -> None:
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
         new_var=s.ctx.new_var,
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not fragment_fired:
         raise FragmentMmaNotApplied

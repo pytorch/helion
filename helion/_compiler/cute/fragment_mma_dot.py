@@ -45,8 +45,15 @@ same for A and B (both packets come from the same ``lane_base``), so the
 contraction is exact: products are exact in fp32 and accumulated in fp32,
 as Triton's ``tl.dot`` does for the same kernel.
 
-The pass fires only on the complete pattern (two 16-bit packet loads, the
-element loop made of the two extractions and the fp32 fold, the grouped sum
+Rows of signed bytes that the kernel converts to the vector's 16-bit dtype
+(``w[m, k].to(x.dtype)``) take the same instructions.  Their packet is the
+four 32-bit words of 16 bytes, plain or predicated, and one exact packed
+conversion makes the two fragment words of each word of four bytes
+(``_BYTE_ROW_CONVERSIONS``).
+
+The pass fires only on the complete pattern (the two packet loads, of
+16-bit elements or the row's of signed bytes, the element loop made of the
+two extractions, a byte's conversion and the fp32 fold, the grouped sum
 over the K threads right after the lane loop, no other cross-lane primitive
 in the kernel) and reports whether it did so the caller can regenerate with
 the knob off (``FragmentMmaNotApplied``): the knob alone never changes the
@@ -60,6 +67,8 @@ import dataclasses
 from typing import TYPE_CHECKING
 from typing import cast
 
+import torch
+
 from ... import exc
 from ...runtime.config import Config
 from ..ast_extension import expr_from_string
@@ -67,6 +76,8 @@ from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_LANE_LOOP_VAR_ATTR
 from ..ast_read_writes import ReadWrites
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .dtypes import CUTLASS_DTYPE_NAME
+from .emitters.lane_packets import _cute_unroll_vec_extract
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -82,6 +93,30 @@ _MMA_HELPERS = {
     "cutlass.Float16": "_cute_mma_f16",
     "cutlass.BFloat16": "_cute_mma_bf16",
 }
+# A row of signed one-byte elements that the kernel converts to the 16-bit
+# element type (``w[m, k].to(x.dtype)``): the 16-bit element type -> the exact
+# packed conversion of a word of four bytes to two fragment words
+# (``vec_utils.signed_bytes_to_*_words``) and the compute capability its
+# instructions need (``sub.bf16x2``: sm_90).
+_BYTE_ROW_CONVERSIONS = {
+    "cutlass.Float16": ("_cute_signed_bytes_to_f16_words", (8, 0)),
+    "cutlass.BFloat16": ("_cute_signed_bytes_to_bf16_words", (9, 0)),
+}
+
+
+def byte_row_conversion_capability(dtype: torch.dtype) -> tuple[int, int]:
+    """The compute capability that the packed conversion of signed byte rows
+    to the 16-bit ``dtype`` needs: the search offers the MMA knobs for such
+    rows where the device has it."""
+    return _BYTE_ROW_CONVERSIONS[CUTLASS_DTYPE_NAME[dtype]][1]
+
+
+# Elements of a byte word packet (``emitters/lane_packets.py``,
+# ``cute_is_byte_word_packet``): four 32-bit words.
+_BYTE_PACKET_ELEMENTS = 16
+# The predicated load of such a packet: ``(ptr, predicate, vector type[,
+# cache hint])``, zeros where the predicate fails.
+_PREDICATED_BYTE_PACKET_LOAD = "_cute_load_v16b_if"
 _GROUPED_REDUCE = "_cute_grouped_reduce_warp"
 # Names of calls that communicate across lanes; a body holding one after the
 # rewrite cannot have its lanes permuted.
@@ -161,51 +196,91 @@ def _is_load_call(call: ast.Call) -> bool:
 
 @dataclasses.dataclass
 class _Packet:
-    """One 16-bit packet load of the lane body."""
+    """One packet load of the lane body: ``width`` 16-bit elements, or the
+    four words of 16 one-byte elements (``byte_words``)."""
 
     stmt: ast.Assign
     name: str
-    vector_type: ast.Call  # ``ir.VectorType.get([V], cutlass.Uint16.mlir_type)``
+    # ``ir.VectorType.get([V], cutlass.Uint16.mlir_type)``, or
+    # ``ir.VectorType.get([4], cutlass.Uint32.mlir_type)`` for byte words.
+    vector_type: ast.Call
     width: int
+    byte_words: bool = False
 
 
 def _packet_load(stmt: ast.AST) -> _Packet | None:
-    """``NAME = <load>(ptr, ir.VectorType.get([V], cutlass.Uint16.mlir_type))``."""
+    """``NAME = <load>(ptr, ir.VectorType.get([V], cutlass.Uint16.mlir_type))``,
+    or a byte word packet: the same load of ``[4]`` ``cutlass.Uint32`` words,
+    or its predicated form ``_cute_load_v16b_if(ptr, predicate, <type>[,
+    hint])`` (zeros where the predicate fails)."""
     if not (
         isinstance(stmt, ast.Assign)
         and len(stmt.targets) == 1
         and isinstance(stmt.targets[0], ast.Name)
         and isinstance(stmt.value, ast.Call)
-        and _is_load_call(stmt.value)
-        and len(stmt.value.args) == 2
         and not stmt.value.keywords
     ):
         return None
-    vector_type = stmt.value.args[1]
+    call = stmt.value
+    predicated = ast.unparse(call.func) == _PREDICATED_BYTE_PACKET_LOAD
+    if predicated and len(call.args) in (3, 4):
+        vector_type = call.args[2]
+    elif _is_load_call(call) and len(call.args) == 2:
+        vector_type = call.args[1]
+    else:
+        return None
     if not (
         isinstance(vector_type, ast.Call)
         and ast.unparse(vector_type.func) == "ir.VectorType.get"
         and len(vector_type.args) == 2
-        and ast.unparse(vector_type.args[1]) == "cutlass.Uint16.mlir_type"
         and isinstance(vector_type.args[0], ast.List)
         and len(vector_type.args[0].elts) == 1
         and isinstance(vector_type.args[0].elts[0], ast.Constant)
     ):
         return None
-    width = vector_type.args[0].elts[0].value
-    if width not in (8, 16):
+    count = vector_type.args[0].elts[0].value
+    carrier = ast.unparse(vector_type.args[1])
+    name = stmt.targets[0].id
+    if carrier == "cutlass.Uint32.mlir_type" and count == _BYTE_PACKET_ELEMENTS // 4:
+        return _Packet(stmt, name, vector_type, _BYTE_PACKET_ELEMENTS, True)
+    if predicated or carrier != "cutlass.Uint16.mlir_type" or count not in (8, 16):
         return None
-    return _Packet(stmt, stmt.targets[0].id, vector_type, width)
+    return _Packet(stmt, name, vector_type, count)
 
 
 @dataclasses.dataclass
 class _Extraction:
-    """``NAME = cutlass.Uint16(PKT[VEC]).bitcast(ELEM) [if PRED else ELEM(0)]``."""
+    """``NAME = cutlass.Uint16(PKT[VEC]).bitcast(ELEM) [if PRED else ELEM(0)]``,
+    or the signed byte ``VEC`` of a byte word packet (``element`` is
+    ``cutlass.Int8``, no predicate: the packet's load carries it)."""
 
     name: str
     packet: str
     element: str
     predicate: ast.expr | None
+
+
+_BYTE_ELEMENT = "cutlass.Int8"
+
+
+def _byte_extraction(stmt: ast.Assign, vec_var: str) -> _Extraction | None:
+    """``NAME = <signed byte VEC of the byte word packet PKT>``, spelled as
+    the lane emitter spells it (``_cute_unroll_vec_extract``)."""
+    packets = {
+        node.value.id
+        for node in ast.walk(stmt.value)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+    }
+    if len(packets) != 1:
+        return None
+    (packet,) = packets
+    spelled = _cute_unroll_vec_extract(
+        packet, vec_var, torch.int8, _BYTE_PACKET_ELEMENTS
+    )
+    if ast.unparse(stmt.value) != ast.unparse(expr_from_string(spelled)):
+        return None
+    assert isinstance(stmt.targets[0], ast.Name)
+    return _Extraction(stmt.targets[0].id, packet, _BYTE_ELEMENT, None)
 
 
 def _extraction(stmt: ast.AST, vec_var: str) -> _Extraction | None:
@@ -215,6 +290,9 @@ def _extraction(stmt: ast.AST, vec_var: str) -> _Extraction | None:
         and isinstance(stmt.targets[0], ast.Name)
     ):
         return None
+    byte = _byte_extraction(stmt, vec_var)
+    if byte is not None:
+        return byte
     value = stmt.value
     predicate: ast.expr | None = None
     if isinstance(value, ast.IfExp):
@@ -335,7 +413,7 @@ class _Match:
     vec_packet: _Packet
     row_predicate: ast.expr | None
     vec_predicate: ast.expr | None
-    element: str
+    element: str  # the 16-bit element type of the MMA
     vec_loop: ast.For
     acc: str
     init: ast.Assign  # ``ACC = Float32(0)``, in this or an enclosing list
@@ -497,11 +575,39 @@ def _packet_predicate(
     return lifted, True
 
 
+def _converted_byte(
+    name: str,
+    definitions: dict[str, ast.expr],
+    extractions: dict[str, _Extraction],
+) -> tuple[_Extraction, str] | None:
+    """``NAME = ELEM(BYTE)`` in the element loop, ``BYTE`` the signed byte of
+    a byte word packet and ``ELEM`` a 16-bit element type the conversion is
+    exact in -> ``(BYTE's extraction, ELEM)``."""
+    value = definitions.get(name)
+    if not (
+        isinstance(value, ast.Call)
+        and len(value.args) == 1
+        and not value.keywords
+        and isinstance(value.args[0], ast.Name)
+    ):
+        return None
+    element = ast.unparse(value.func)
+    byte = extractions.get(value.args[0].id)
+    if (
+        byte is None
+        or byte.element != _BYTE_ELEMENT
+        or element not in _BYTE_ROW_CONVERSIONS
+    ):
+        return None
+    return byte, element
+
+
 def _match_lane_loop(
     statements: list[ast.stmt],
     index: int,
     stack: list[list[ast.stmt]],
     root: list[ast.stmt],
+    capability: tuple[int, int] | None,
 ) -> _Match | None:
     row_names = _row_prologue_names(stack)
     loop = statements[index]
@@ -566,7 +672,22 @@ def _match_lane_loop(
             if name in ReadWrites.from_ast(stmt).reads:
                 return None
     lhs_name, rhs_name = fold
+    # A row of signed bytes reaches the fold through its conversion to the
+    # vector's 16-bit element type (``w[m, k].to(x.dtype)``): the fragments
+    # take the packed conversion of the row packet's words instead.
+    row_element: str | None = None
+    converted = _converted_byte(lhs_name, definitions, extractions)
+    if converted is not None:
+        byte, row_element = converted
+        minimum = _BYTE_ROW_CONVERSIONS[row_element][1]
+        if capability is None or capability < minimum:
+            return None
+        lhs_name = byte.name
     if lhs_name not in extractions or rhs_name not in extractions:
+        return None
+    if extractions[rhs_name].element == _BYTE_ELEMENT or (
+        extractions[lhs_name].element == _BYTE_ELEMENT and row_element is None
+    ):
         return None
     # The extraction predicates may read the element loop's K bound (a K
     # tail); at packet level it becomes the lane-base bound.  Any other
@@ -589,7 +710,11 @@ def _match_lane_loop(
         or lhs.packet == rhs.packet
     ):
         return None
-    if lhs.element != rhs.element:
+    if (row_element or lhs.element) != rhs.element:
+        return None
+    if by_name[lhs.packet].byte_words != (row_element is not None) or (
+        by_name[rhs.packet].byte_words
+    ):
         return None
     # The accumulator is zeroed once before the lane loop (in this list or an
     # enclosing one), folded in the element loop, reduced over the K threads
@@ -668,7 +793,7 @@ def _match_lane_loop(
         vec_packet=vec_packet,
         row_predicate=lifted[lhs_name],
         vec_predicate=vec_predicate,
-        element=lhs.element,
+        element=rhs.element,
         vec_loop=vec_loop,
         acc=acc,
         init=init,
@@ -740,6 +865,8 @@ def _rewrite(
     both read 108 registers for four packets each; the vector packets are
     L2-resident and cost nothing to re-read)."""
     helper = _MMA_HELPERS[match.element]
+    # 32-bit fragment words of one packet's elements (two 16-bit elements
+    # each) and the bytes of the vector packet, which holds them as they are.
     words = match.row_packet.width // 2
     packet_bytes = words * 4
     chunk_bytes = match.lane_extent * FRAGMENT_MMA_K_THREADS * packet_bytes
@@ -753,6 +880,8 @@ def _rewrite(
         and chunk_bytes % (32 * packet_bytes) == 0
     )
     for packet in (match.row_packet, match.vec_packet):
+        if packet.byte_words:
+            continue
         packet.vector_type.args = [
             ast.List(elts=[ast.Constant(words)], ctx=ast.Load()),
             cast("ast.expr", expr_from_string("cutlass.Uint32.mlir_type")),
@@ -894,6 +1023,21 @@ def _rewrite(
             else:
                 roles.append(("b", match.vec_packet, match.vec_predicate, b_words))
             for role, packet, predicate, names in roles:
+                if packet.byte_words:
+                    # Each word of four signed bytes converts to two
+                    # fragment words, exactly (a byte the packet's load
+                    # masked is zero and converts to zero).
+                    convert = _BYTE_ROW_CONVERSIONS[match.element][0]
+                    for i in range(words // 2):
+                        pair = [new_var(f"_fmma_{role}{2 * i + j}") for j in (0, 1)]
+                        names.extend(pair)
+                        body.append(
+                            statement_from_string(
+                                f"{', '.join(pair)} = "
+                                f"{convert}(cutlass.Uint32({packet.name}[{i}]))"
+                            )
+                        )
+                    continue
                 for i in range(words):
                     name = new_var(f"_fmma_{role}{i}")
                     names.append(name)
@@ -991,6 +1135,7 @@ def _apply(
     new_var: Callable[[str], str],
     root: list[ast.stmt],
     prologue: list[ast.stmt],
+    capability: tuple[int, int] | None,
 ) -> tuple[list[ast.stmt], int]:
     fired = 0
     result: list[ast.stmt] = []
@@ -998,7 +1143,7 @@ def _apply(
     while index < len(statements):
         stmt = statements[index]
         if _is_lane_loop(stmt):
-            match = _match_lane_loop(statements, index, stack, root)
+            match = _match_lane_loop(statements, index, stack, root, capability)
             if match is not None:
                 # The smem fill of the vector chunk runs right before the lane
                 # loop (once per K chunk).
@@ -1023,6 +1168,7 @@ def _apply(
                         new_var,
                         root,
                         prologue,
+                        capability,
                     )
                     setattr(stmt, field, rewritten)
                     fired += count
@@ -1036,6 +1182,7 @@ def fragment_mma_dot(
     *,
     thread_block_dims: tuple[int, int, int] | None,
     new_var: Callable[[str], str],
+    target_device_capability: tuple[int, int] | None = None,
 ) -> tuple[list[ast.stmt], bool]:
     """Rewrite every matching scalar-dot lane loop of ``body`` onto MMA
     fragments; ``(body, fired)``.  Declines (``fired`` False, body unchanged)
@@ -1055,7 +1202,9 @@ def fragment_mma_dot(
                     return body, False
     body = list(body)
     prologue: list[ast.stmt] = []
-    rewritten, fired = _apply(body, [], new_var, body, prologue)
+    rewritten, fired = _apply(
+        body, [], new_var, body, prologue, target_device_capability
+    )
     if not fired:
         return body, False
     rewritten = [*prologue, *rewritten]

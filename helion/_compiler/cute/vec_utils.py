@@ -249,3 +249,42 @@ def signed_bitfield_to_bf16_packed(
                 ]
             )
     return values
+
+
+def signed_bytes_to_bf16_words(word: object) -> tuple:
+    """Exactly convert the four signed bytes of a 32-bit word to BF16: bytes
+    0 and 1 in the first returned word, bytes 2 and 3 in the second.
+
+    The conversion of ``signed_bitfield_to_bf16_packed`` for whole bytes,
+    with the two packed words left whole: a tensor-core fragment takes them
+    as they are.  A zero byte converts to positive zero.
+    """
+    return cute.arch.inline_ptx(
+        "{ .reg .b32 l<3>; .reg .b32 h<3>; "
+        "prmt.b32 l0, {$r0}, 0x43, 0x4140; prmt.b32 h0, {$r0}, 0x43, 0x4342; "
+        "and.b32 l1, l0, 0xff7fff7f; and.b32 h1, h0, 0xff7fff7f; "
+        "and.b32 l2, l0, 0xff80ff80; and.b32 h2, h0, 0xff80ff80; "
+        "sub.bf16x2 {$w0}, l1, l2; sub.bf16x2 {$w1}, h1, h2; }",
+        write_only_types=[cutlass.Uint32, cutlass.Uint32],
+        read_only_args=[cutlass.Uint32(word)],
+    )
+
+
+def signed_bytes_to_f16_words(word: object) -> tuple:
+    """``signed_bytes_to_bf16_words`` for ``cutlass.Float16`` lanes.
+
+    Each byte lands under the exponent of 128 with its low seven bits as
+    the top of the mantissa (``128 + m``); its sign bit, one position
+    higher, is the exponent's lowest bit of the subtrahend (128 or 256).
+    Both are exact in FP16, and so is their difference, the byte's value.
+    """
+    return cute.arch.inline_ptx(
+        "{ .reg .b32 l<3>; .reg .b32 h<3>; "
+        "prmt.b32 l0, {$r0}, 0x0b, 0x4140; prmt.b32 h0, {$r0}, 0x0b, 0x4342; "
+        "shl.b32 l0, l0, 3; shl.b32 h0, h0, 3; "
+        "and.b32 l1, l0, 0x5bf85bf8; and.b32 h1, h0, 0x5bf85bf8; "
+        "and.b32 l2, l0, 0x5c005c00; and.b32 h2, h0, 0x5c005c00; "
+        "sub.f16x2 {$w0}, l1, l2; sub.f16x2 {$w1}, h1, h2; }",
+        write_only_types=[cutlass.Uint32, cutlass.Uint32],
+        read_only_args=[cutlass.Uint32(word)],
+    )
