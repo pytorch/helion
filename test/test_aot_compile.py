@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 from pathlib import Path
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from helion._testing import onlyOn
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfCute
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfNotTriton
+from helion._testing import skipIfTileIR
 from helion.autotuner.aot_cache import _config_uses_tensor_descriptor
 from helion.autotuner.aot_compile import generate_standalone_file
 import helion.language as hl
@@ -110,6 +113,306 @@ def _aot_add_one(x: torch.Tensor) -> torch.Tensor:
     for tile in hl.tile(x.size(0)):
         out[tile] = x[tile] + 1
     return out
+
+
+def _shared_names_code(name: str, high: int) -> str:
+    """A module as a config's generated code is laid out, with more names at
+    module level than the kernel's own: ``LOW`` and ``HIGH`` (one statement
+    binds both), ``leaf`` and ``_<name>`` depend on the config, by themselves
+    or through what they read; ``BLOCK``, ``scaled`` and ``own`` do not.
+    ``own`` has a variable ``HIGH`` of its own, as the host wrapper of a CuTe
+    module has its block sizes."""
+    return f"""import torch
+
+LOW, HIGH = 1, {high}
+BLOCK = 32
+
+def scaled(x, BLOCK):
+    return x * BLOCK
+
+def leaf(x):
+    return ("é", x + HIGH)[1]
+
+def own(x):
+    HIGH = 10
+    return x + HIGH
+
+def _{name}(x):
+    return leaf(x) + LOW + own(0) - 10
+
+def _helion_{name}():
+    pass
+
+def {name}(x):
+    return scaled(_{name}(x), BLOCK=BLOCK)
+"""
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["triton", "cute"])
+class TestAOTConfigNames(TestCase):
+    def test_names_that_configs_bind_differently(self) -> None:
+        """In one file the configs' modules share a namespace. A name that
+        they bind differently at module level gets a name per config, with
+        the code that reads it, or every variant reads the last config's. A
+        function's own variable of that spelling stays, and so does a name
+        that the configs bind alike, where a parameter or a keyword argument
+        has the same spelling too."""
+        heuristic = "def key_pick(*args):\n    return 0\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file(
+                "pick",
+                [_shared_names_code("pick", 2), _shared_names_code("pick", 3)],
+                heuristic,
+                Path(tmp),
+            )
+            text = path.read_text()
+            module = import_path(path)
+        self.assertEqual(vars(module)["_pick_c0"](1), ((1 + 2) + 1) * 32)
+        self.assertEqual(vars(module)["_pick_c1"](1), ((1 + 3) + 1) * 32)
+        self.assertEqual(text.count("def scaled(x, BLOCK):"), 2)
+        self.assertEqual(text.count("BLOCK = 32"), 2)
+        # The helper ``_pick`` gets a name beside the wrapper's ``_pick_c0``.
+        self.assertIn("scaled(_pick_c0_(x), BLOCK=BLOCK)", text)
+        self.assertIn("LOW_c1, HIGH_c1 = 1, 3", text)
+        self.assertEqual(text.count("    HIGH = 10\n    return x + HIGH\n"), 2)
+
+    def test_one_config_keeps_its_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file(
+                "pick_one", [_shared_names_code("pick_one", 2)], "", Path(tmp)
+            )
+            text = path.read_text()
+            self.assertEqual(import_path(path).pick_one(1), ((1 + 2) + 1) * 32)
+        self.assertIn("LOW, HIGH = 1, 2", text)
+        self.assertIn("def leaf(x):", text)
+
+    def test_name_that_an_f_string_reads(self) -> None:
+        """The syntax tree places the parts of an f-string since Python 3.12;
+        before, a name that one reads cannot be renamed."""
+        codes = [
+            _shared_names_code("pick_text", high)
+            + '\ndef show():\n    return f"{HIGH}"\n'
+            for high in (2, 3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            if sys.version_info < (3, 12):
+                with self.assertRaisesRegex(ValueError, "an f-string reads it"):
+                    generate_standalone_file("pick_text", codes, "", Path(tmp))
+                return
+            module = import_path(
+                generate_standalone_file("pick_text", codes, "", Path(tmp))
+            )
+        self.assertEqual(module.show_c0(), "2")
+        self.assertEqual(module.show_c1(), "3")
+
+    def test_name_that_a_parameter_and_a_keyword_spell(self) -> None:
+        """A parameter and a keyword argument are not the module's name, also
+        where they are spelled as a name that the configs bind differently."""
+        codes = [
+            _shared_names_code("pick_spelled", high)
+            + "\ndef lifted(x, HIGH=None):\n"
+            + "    return x if HIGH is None else x + HIGH\n"
+            + "\ndef through(x):\n    return lifted(x, HIGH=HIGH)\n"
+            for high in (2, 3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("pick_spelled", codes, "", Path(tmp))
+            text = path.read_text()
+            module = import_path(path)
+        self.assertEqual(module.through_c0(1), 3)
+        self.assertEqual(module.through_c1(1), 4)
+        self.assertEqual(text.count("def lifted(x, HIGH=None):"), 2)
+        self.assertIn("lifted(x, HIGH=HIGH_c1)", text)
+
+    def test_name_that_an_annotation_spells(self) -> None:
+        """The file postpones the evaluation of annotations, so an annotation
+        is text there. Whoever evaluates it (CuTe DSL does, for the functions
+        that it compiles) reads its names from the module, whatever scope the
+        function is in: it is renamed with the code beside it."""
+        codes = [
+            _shared_names_code("pick_noted", high)
+            + "\ndef noted(x: HIGH, more: HIGH = HIGH) -> HIGH:\n"
+            + "    total: HIGH = x + more\n    return total\n"
+            + "\ndef inner():\n    HIGH = 7\n\n"
+            + "    def typed(x: HIGH, y: (lambda HIGH: HIGH) = None):\n"
+            + "        return x + HIGH\n\n    return typed\n"
+            for high in (2, 3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("pick_noted", codes, "", Path(tmp))
+            text = path.read_text()
+            module = import_path(path)
+        self.assertEqual(module.noted_c0(1), 3)
+        self.assertEqual(module.noted_c1(1), 4)
+        self.assertIn("(x: HIGH_c1, more: HIGH_c1 = HIGH_c1) -> HIGH_c1:", text)
+        self.assertIn("    total: HIGH_c1 = x + more\n", text)
+        signature = inspect.signature(module.noted_c1, eval_str=True)
+        self.assertEqual(signature.return_annotation, 3)
+        self.assertEqual(signature.parameters["x"].annotation, 3)
+        # The annotation of a nested function reads the module's name too,
+        # beside code that reads the variable of the function around it; a
+        # parameter of a lambda in an annotation is the lambda's own.
+        typed = module.inner_c0()
+        self.assertEqual(typed(1), 8)
+        self.assertIn("def typed(x: HIGH_c0, y: (lambda HIGH: HIGH) = None):", text)
+        self.assertEqual(
+            inspect.signature(typed, eval_str=True).parameters["x"].annotation, 2
+        )
+
+    def test_name_that_only_an_annotation_has_is_not_taken(self) -> None:
+        """A fresh name is one that no module has. An annotation is text in
+        the file, but its names count: the parameter of a lambda in one would
+        capture the name that the pass writes into it."""
+        codes = [
+            _shared_names_code("pick_taken", high)
+            + "\ndef taken(x: (lambda HIGH_c0, HIGH_c1: HIGH)(4, 5)):\n"
+            + "    return x\n"
+            for high in (2, 3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("pick_taken", codes, "", Path(tmp))
+            text = path.read_text()
+            module = import_path(path)
+        self.assertIn("LOW_c0, HIGH_c0_ = 1, 2", text)
+        for index, high in enumerate((2, 3)):
+            signature = inspect.signature(
+                vars(module)[f"taken_c{index}"], eval_str=True
+            )
+            self.assertEqual(signature.parameters["x"].annotation, high)
+
+    def test_name_that_a_function_binds_as_global(self) -> None:
+        """A function binds a name of the module under a ``global``
+        declaration, and the configs must not share that name either. The
+        statement holds its names as text, one of which can start with the
+        other. A function that only reads a name under the declaration binds
+        nothing: a builtin keeps its name."""
+        codes = [
+            _shared_names_code("pick_global", high)
+            + "\ndef remember():\n    global KEPT, KEPTé\n"
+            + "    KEPT = HIGH\n    KEPTé = HIGH + 1\n"
+            + "\nremember()\n"
+            + "\ndef kept():\n    return KEPT, KEPTé\n"
+            + "\ndef count(x):\n    global len\n    return len(x) + HIGH\n"
+            for high in (2, 3)
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            module = import_path(
+                generate_standalone_file("pick_global", codes, "", Path(tmp))
+            )
+        self.assertEqual(module.kept_c0(), (2, 3))
+        self.assertEqual(module.kept_c1(), (3, 4))
+        self.assertEqual(module.count_c0("ab"), 4)
+
+    def test_name_that_an_import_binds_is_refused(self) -> None:
+        """An import holds the name that it binds as text, which the pass does
+        not rewrite. The configs would share the name, so the file is
+        refused."""
+        codes = [
+            _shared_names_code("pick_import", 2)
+            + f"\nfrom math import {function} as ROUND\n"
+            for function in ("floor", "ceil")
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            self.assertRaisesRegex(
+                ValueError, "'ROUND'.*a statement binds it without an identifier"
+            ),
+        ):
+            generate_standalone_file("pick_import", codes, "", Path(tmp))
+
+    def test_name_that_a_class_binds_too_is_refused(self) -> None:
+        """A class body reads a name from the module while it has not bound
+        the name itself, so there the identifier can be either."""
+        codes = [
+            _shared_names_code("pick_refused", high) + "\nclass Holder:\n    HIGH = 0\n"
+            for high in (2, 3)
+        ]
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            self.assertRaisesRegex(
+                ValueError, "the class 'Holder' has an attribute of that name"
+            ),
+        ):
+            generate_standalone_file("pick_refused", codes, "", Path(tmp))
+
+
+@helion.kernel(autotune_effort="none")
+def _aot_add_pair(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + y[tile]
+    return out
+
+
+@helion.kernel(static_shapes=True, autotune_effort="none")
+def _aot_chain(x: torch.Tensor) -> torch.Tensor:
+    batch, width = x.size()
+    tmp = torch.empty_like(x)
+    out = torch.empty_like(x)
+    for tile_batch, tile_width in hl.tile([batch, width]):
+        tmp[tile_batch, tile_width] = x[tile_batch, tile_width] + 1
+    for tile_batch, tile_width in hl.tile([batch, width]):
+        out[tile_batch, tile_width] = tmp[tile_batch, tile_width] * 2
+    return out
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfNotCUDA()
+class TestAOTStandaloneConfigs(RefEagerTestDisabled, TestCase):
+    def test_each_config_computes_with_its_block_sizes(self) -> None:
+        """A config's module has its block sizes at module level
+        (``_BLOCK_SIZE_0 = tl.constexpr(32)``; a CuTe module writes the
+        literal), and its device function reads them when it is compiled,
+        which is at its first launch: in one file each config needs names of
+        its own for them, or every variant computes with the last config's.
+        The host wrapper of a CuTe module with dynamic shapes has variables
+        of the same names for its grid, which are its own."""
+        x = torch.randn(256, 512, device=DEVICE)
+        y = torch.randn(256, 512, device=DEVICE)
+        bound = _aot_add_pair.bind((x, y))
+        default = bound.config_spec.default_config()
+        other = helion.Config(**{**dict(default), "block_sizes": [64, 16]})
+        self.assertNotEqual(list(default["block_sizes"]), [64, 16])
+        sources = [bound.to_triton_code(config) for config in (default, other)]
+        with tempfile.TemporaryDirectory() as tmp:
+            module = import_path(
+                generate_standalone_file("_aot_add_pair", sources, "", Path(tmp))
+            )
+            for index in range(2):
+                variant = vars(module)[f"__aot_add_pair_c{index}"]
+                torch.testing.assert_close(variant(x, y), x + y, atol=0, rtol=0)
+
+    @skipIfNotTriton("static/dynamic cross-loop pipelines are Triton-only codegen")
+    @skipIfTileIR("implicit tile-dependency lowering is unavailable on TileIR")
+    def test_each_config_calls_its_outlined_loop_helpers(self) -> None:
+        """The ``dynamic`` cross-loop pipeline outlines each loop into
+        helpers at module level (``tile_dependency_root_0``), written for
+        the config's block sizes, and the device function calls them by
+        name: in one file each config needs its own."""
+        x = torch.randn(64, 256, device=DEVICE)
+        bound = _aot_chain.bind((x,))
+        default = dict(bound.config_spec.default_config())
+        sources = [
+            bound.to_triton_code(
+                helion.Config(
+                    **{
+                        **default,
+                        "cross_loop_pipeline": "dynamic",
+                        "block_sizes": block_sizes,
+                    }
+                )
+            )
+            for block_sizes in ([2, 2, 4, 2], [4, 4, 8, 4])
+        ]
+        self.assertIn("def tile_dependency_root_0(", sources[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            module = import_path(
+                generate_standalone_file("_aot_chain", sources, "", Path(tmp))
+            )
+            for index in range(2):
+                variant = vars(module)[f"__aot_chain_c{index}"]
+                torch.testing.assert_close(variant(x), (x + 1) * 2, atol=0, rtol=0)
 
 
 @helion.kernel(
