@@ -16,8 +16,10 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import coop_layout
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import no_mpp_lines
 from helion._testing.metal_fragment import fragment_config
 import helion.language as hl
 
@@ -260,13 +262,33 @@ class TestMetalTileIndex(unittest.TestCase):
             rtol=2e-2,
         )
 
-    def test_causal_mm_attention_default_refuses(self) -> None:
-        """At its default config the ``torch.mm`` form needs more lane-loop
-        copies around its MPP ops than Metal allows, and says so; it used to
-        fail in codegen of the subscripted index (InductorLoweringError)."""
+    def test_causal_mm_attention_default(self) -> None:
+        """At its default config the ``torch.mm`` form keeps S's rows in
+        registers where the op's layout allows, as the M5 Max's does
+        (``metal/mpp_lines.py``), and runs, over tails in M and N; with them
+        in the Scalar layout (``no_mpp_lines``) it needs more lane-loop
+        copies around its MPP ops than Metal allows, and says so.  It used
+        to fail in codegen of the subscripted index (InductorLoweringError)."""
         q, k, v = _inputs((33, 64), (161, 64), (161, 64), dtype=torch.float32)
-        with self.assertRaisesRegex(exc.BackendUnsupported, "lane loop"):
-            _run(causal_mm_attention, [q, k, v], None)
+        if coop_layout.gpu_family() == "M5":
+            torch.testing.assert_close(
+                _run(causal_mm_attention, [q, k, v], None),
+                _attention_reference(q, k, v),
+                atol=2e-3,
+                rtol=2e-3,
+            )
+        # A kernel of its own: the bound kernel above keeps its compiled code.
+        scalar_rows = helion.kernel(
+            causal_mm_attention.fn,
+            backend="metal",
+            static_shapes=True,
+            autotune_effort="none",
+        )
+        with (
+            no_mpp_lines(),
+            self.assertRaisesRegex(exc.BackendUnsupported, "lane loop"),
+        ):
+            _run(scalar_rows, [q, k, v], None)
 
 
 if __name__ == "__main__":

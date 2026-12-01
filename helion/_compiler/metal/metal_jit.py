@@ -74,6 +74,10 @@ from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
+from .mpp_lines import EXCHANGE_BYTES_GLOBAL
+from .mpp_lines import LINE_EXCHANGE
+from .mpp_lines import fast_folds
+from .mpp_lines import read_globals as read_line_globals
 from .mpp_matmul import ACC
 from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
 from .mpp_matmul import MARKER_PREFIX
@@ -643,7 +647,13 @@ def _generate_msl_kernel(
     topk_sites = _topk_sites(fn_globals, referenced, layout)
     _check_selections_run_once(body_stmts, topk_inits)
     body_stmts, threadgroup_buffers = _threadgroup_buffers(
-        body_stmts, fn_globals, referenced, reduction_sites, layout, topk_sites
+        body_stmts,
+        fn_globals,
+        referenced,
+        reduction_sites,
+        layout,
+        topk_sites,
+        reserved=cast("int", fn_globals.get(EXCHANGE_BYTES_GLOBAL, 0)),
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
     body_stmts = fuse_multiply_adds(
@@ -800,14 +810,17 @@ def _generate_msl_kernel(
             MSLParam("device", DTYPE_TO_METAL[arg.dtype], name, by_value=False)
         )
 
+    # An MPP plan's line layouts (``mpp_lines``); its line code reads the
+    # lane and SIMD group indices.
+    mpp_line_layouts, mpp_line_rows = read_line_globals(fn_globals)
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
     if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
-    if uses_registers:
+    if uses_registers or mpp_line_layouts:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if simdgroups > 1 or grid:
+    if simdgroups > 1 or grid or mpp_line_layouts:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
@@ -874,21 +887,31 @@ def _generate_msl_kernel(
             if required_threads_per_threadgroup is None
             else math.prod(required_threads_per_threadgroup)
         ),
+        mpp_lines=mpp_line_layouts,
+        mpp_rows=mpp_line_rows,
+        fast_folds=fast_folds(fn_globals),
     )
 
     body: list[str] = []
     _emit_stmts(body_stmts, body, indent=4, state=state)
-    # The grid runs' tiles share the threadgroup memory with the planned
-    # buffers; the tiles' leading dimensions and the lane bases of the
-    # register operands' layouts open the body.
+    # The grid runs' tiles and the line reductions' exchanges share the
+    # threadgroup memory with the planned buffers; the tiles' leading
+    # dimensions and the lane bases of the register operands' layouts open
+    # the body.
     planned = sum(MSL_SCALAR_BYTES[d] * n for _, d, n in threadgroup_buffers)
+    planned += MSL_SCALAR_BYTES["float"] * state.line_exchange
     tiles, lds, used = grid_tiles(state.grid_runs, planned)
-    if tiles and used > MAX_THREADGROUP_MEMORY_BYTES:
+    if (tiles or state.line_exchange) and used > MAX_THREADGROUP_MEMORY_BYTES:
+        users = "MPP staging and grid runs' tiles"
+        if state.line_exchange:
+            users = "MPP staging, grid runs' tiles and row exchanges"
         raise exc.BackendUnsupported(
             "metal",
-            f"MPP staging and grid runs' tiles need {used} bytes of threadgroup "
-            f"memory (max {MAX_THREADGROUP_MEMORY_BYTES})",
+            f"{users} need {used} bytes of threadgroup memory "
+            f"(max {MAX_THREADGROUP_MEMORY_BYTES})",
         )
+    if state.line_exchange:
+        scratch.append(("float", LINE_EXCHANGE, state.line_exchange))
     scratch += [(t, f"{GRID_TILE}_{t}", n) for t, n in tiles.items()]
     decls = [
         *(f"constexpr int _mst{gid}_ld = {ld};" for gid, ld in lds.items()),
@@ -1303,6 +1326,7 @@ def _threadgroup_buffers(
     reduction_sites: dict[str, tuple[str, int]],
     threads_per_threadgroup: tuple[int, int, int] | None,
     topk_sites: dict[str, tuple[TopkSite, TopkLayout]],
+    reserved: int = 0,
 ) -> tuple[list[ast.stmt], list[tuple[str, str, int]]]:
     """Collect ``(name, metal_dtype, slots)`` scratch declarations to hoist,
     with MPP tiles that are never live together sharing one
@@ -1319,6 +1343,8 @@ def _threadgroup_buffers(
     exceeds the threadgroup memory the largest such site falls back to the
     ``masked`` path (updating ``reduction_sites``), whose slots are one per
     SIMD group.  Kernels whose scratch still exceeds it are unsupported.
+    ``reserved`` bytes, the line reductions' exchanges declared at MSL
+    emission (``mpp_lines.EXCHANGE_BYTES_GLOBAL``), count against it too.
     """
     declared = _referenced_buffers(
         [
@@ -1352,7 +1378,7 @@ def _threadgroup_buffers(
         return [(name, dtype, slots(buf_slots)) for name, dtype, buf_slots in declared]
 
     def used() -> int:
-        return sum(MSL_SCALAR_BYTES[dtype] * n for _, dtype, n in buffers())
+        return reserved + sum(MSL_SCALAR_BYTES[dtype] * n for _, dtype, n in buffers())
 
     strided = sorted(s for s, (path, _) in reduction_sites.items() if path == "strided")
     while used() > MAX_THREADGROUP_MEMORY_BYTES and strided:
@@ -1362,7 +1388,12 @@ def _threadgroup_buffers(
     if used() > MAX_THREADGROUP_MEMORY_BYTES:
         raise exc.BackendUnsupported(
             "metal",
-            f"reduction scratch and MPP staging need {used()} bytes of "
+            (
+                "reduction scratch, MPP staging and row exchanges"
+                if reserved
+                else "reduction scratch and MPP staging"
+            )
+            + f" need {used()} bytes of "
             f"threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
             + (
                 f", the scratch of {len(topk_sites)} torch.topk selection(s) included"
@@ -1413,6 +1444,55 @@ def least_threadgroup_buffers(
         (name, dtype, slots if isinstance(slots, int) else 1)
         for name, dtype, slots in declared
     ]
+
+
+def assembled_buffers_fit(
+    body_stmts: list[ast.stmt],
+    module_statements: list[ast.stmt],
+    launch: tuple[int, int, int],
+    reserved: int,
+) -> bool:
+    """Whether :func:`_threadgroup_buffers` fits a generated kernel's
+    buffers, sized as it sizes them at ``launch`` (each reduction site on
+    the path it picks, each ``torch.topk`` site's scratch), beside
+    ``reserved`` bytes: read at codegen, as :func:`least_threadgroup_buffers`
+    reads them, so that a pass whose line exchanges leave too little can
+    retry without them before MSL assembly refuses it.  The tiles of grid
+    runs (``mpp_registers.grid_tiles``) are sized only as the body is
+    emitted, so a body with any is taken not to fit."""
+    if _grid_runs(body_stmts):
+        return False
+    body = ast.parse(
+        ast.unparse(ast.Module(body=list(body_stmts), type_ignores=[]))
+    ).body
+    prefixes = (
+        TG_BUFFER_GLOBAL_PREFIX,
+        RED_SITE_GLOBAL_PREFIX,
+        TOPK_SITE_GLOBAL_PREFIX,
+        SITE_DIMS_GLOBAL,
+    )
+    fn_globals: dict[str, object] = {
+        target.id: ast.literal_eval(stmt.value)
+        for stmt in module_statements
+        if isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(target := stmt.targets[0], ast.Name)
+        and target.id.startswith(prefixes)
+    }
+    referenced = names_in(body)
+    try:
+        _threadgroup_buffers(
+            body,
+            fn_globals,
+            referenced,
+            _reduction_sites(fn_globals, referenced, launch),
+            launch,
+            _topk_sites(fn_globals, referenced, launch),
+            reserved=reserved,
+        )
+    except exc.BackendUnsupported:
+        return False
+    return True
 
 
 def least_threadgroup_bytes(
