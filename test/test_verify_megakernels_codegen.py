@@ -48,6 +48,14 @@ pytestmark = [
     skipIfRefEagerMark("inspects generated code, which ref mode does not build"),
 ]
 
+# test_layer_megakernel_generates_code and test_inkling_generates_code bind
+# whole megakernels (their bind times are in the comments at _LAYER_IMAGES and
+# _INKLING_BUILDS). The Triton jobs with a 60 s pytest-timeout (four workers on
+# H100, eight on B200) can take them past it, and its thread method ends the
+# worker (xdist reports a crashed worker, no traceback), so every case of both
+# gets the headroom the CuTe and A10G jobs give their slow tests.
+_LAYER_BIND_TIMEOUT = pytest.mark.timeout(180)
+
 _needs_gluon = pytest.mark.skipif(
     not gluon_api_available(), reason="the kernel is a native Gluon kernel"
 )
@@ -343,6 +351,7 @@ def _layer_ring_tensors(world: int, image: str) -> list[str]:
     ],
 )
 @pytest.mark.parametrize("world", [4, 8])
+@_LAYER_BIND_TIMEOUT
 def test_layer_megakernel_generates_code(world: int, image: str) -> None:
     from pretuned_kernels.megakernels.muse_spark import layer
 
@@ -444,6 +453,7 @@ _INKLING_RING_TENSORS = {
         for build in _INKLING_BUILDS
     ],
 )
+@_LAYER_BIND_TIMEOUT
 def test_inkling_generates_code(build: str | tuple[str, int]) -> None:
     from pretuned_kernels.megakernels.inkling2_small._config import variant_kernel
     from pretuned_kernels.megakernels.inkling2_small._synthetic import served_builds
