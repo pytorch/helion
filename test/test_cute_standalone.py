@@ -310,6 +310,26 @@ def test_constant_guard(tmp_path: Path, scale: float) -> None:
         exported._constant(x, 3.0)
 
 
+def test_repro_caller_of_a_hard_coded_parameter_named_float(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repro caller's variables have the parameters' names, and the
+    export passes a scalar that it hard-codes its value there: an infinity
+    is written without the name ``float``, which is the caller's variable."""
+    monkeypatch.setenv("HELION_CUTE_EXPORT_HARDCODE_SCALARS", "1")
+    x = torch.randn(128, device=DEVICE)
+    bound = _host_branch_on_float.bind((x, math.inf))
+    path = tmp_path / "native_float_repro.py"
+    path.write_text(
+        bound.to_code(
+            bound.config_spec.default_config(),
+            emit_repro_caller=True,
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+    )
+    _load(path).call()
+
+
 @pytest.mark.usefixtures("hinted_packets_render")
 def test_sass_checked_kernels_are_not_exported() -> None:
     # The exported launcher has no SASS verification step

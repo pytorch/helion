@@ -33,6 +33,7 @@ from ...runtime.cute.launcher import _create_cute_wrapper
 from ...runtime.cute.launcher import _cute_kernel_param_is_constexpr
 from ...runtime.cute.launcher import _cute_staged_plan_operands
 from ..compile_environment import _replay_tensor_input_source
+from ..host_function import ReproValues
 from ..output_code_utils import _check_kernel_name_not_shadowed
 from ..output_code_utils import _GlobalToNonlocal
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
@@ -831,7 +832,21 @@ def _fit_repro_call(
 ) -> None:
     """Fit the repro caller (``emit_repro_caller``) to the entry point: drop
     the arguments it omits and pass the hard-coded scalars their values
-    instead of placeholders."""
+    instead of placeholders, written as the caller writes its other values
+    (``ReproValues``: its variables have the parameters' names, which may be
+    ``float``)."""
+    values = ReproValues(
+        {
+            kernel_name,
+            *(
+                target.id
+                for statement in call.body
+                if isinstance(statement, ast.Assign)
+                for target in statement.targets
+                if isinstance(target, ast.Name)
+            ),
+        }
+    )
     body: list[ast.stmt] = []
     for statement in call.body:
         if (
@@ -842,7 +857,9 @@ def _fit_repro_call(
             if target.id in dropped:
                 continue
             if target.id in pinned:
-                statement.value = _constant_expr(pinned[target.id])
+                statement.value = ast.parse(
+                    values.render(pinned[target.id], repr), mode="eval"
+                ).body
         elif (
             isinstance(statement, ast.Expr)
             and isinstance(statement.value, ast.Call)
@@ -855,6 +872,10 @@ def _fit_repro_call(
                 if not (isinstance(arg, ast.Name) and arg.id in dropped)
             ]
         body.append(statement)
+    if values.import_line is not None:
+        unpack = ast.parse(values.import_line).body[0]
+        if not any(ast.dump(statement) == ast.dump(unpack) for statement in body):
+            body.insert(0, unpack)
     call.body = body
 
 
