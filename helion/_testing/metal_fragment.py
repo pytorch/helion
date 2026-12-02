@@ -456,6 +456,65 @@ matmul_softmax_fast = helion.kernel(
 )
 
 
+@helion.kernel(backend="metal", static_shapes=True, fast_math=True)
+def two_range_attention(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+) -> torch.Tensor:
+    """Attention per batch over keys in two ranges read in turn, ``k`` then
+    ``kb`` (and ``v`` then ``vb``), as the DFlash drafter reads its
+    context's keys and then its block's: the output accumulator, row max
+    and row sum the first range's loop gives back start the second's.
+    Scores in base 2: softmax(ln 2 * q [k; kb]^T) [v; vb]
+    (:func:`two_range_reference`)."""
+    b, m, d = q.size()
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=F32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=F32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=F32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(k.size(1)):
+            s = torch.bmm(qt, k[tile_b, tile_n, :].transpose(1, 2), out_dtype=F32)
+            m_new = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp2(s - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(v.dtype), v[tile_b, tile_n, :])
+            m_i = m_new
+        for tile_c in hl.tile(kb.size(1)):
+            s = torch.bmm(qt, kb[tile_b, tile_c, :].transpose(1, 2), out_dtype=F32)
+            m_new = torch.maximum(m_i, torch.amax(s, -1))
+            p = torch.exp2(s - m_new[:, :, None])
+            alpha = torch.exp2(m_i - m_new)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            acc = torch.baddbmm(acc, p.to(vb.dtype), vb[tile_b, tile_c, :])
+            m_i = m_new
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+def two_range_reference(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+) -> torch.Tensor:
+    """:func:`two_range_attention`'s result in float64 on the CPU."""
+    qd = q.cpu().double()
+    keys = torch.cat([k.cpu().double(), kb.cpu().double()], 1)
+    values = torch.cat([v.cpu().double(), vb.cpu().double()], 1)
+    w = torch.softmax(qd @ keys.transpose(1, 2) * 0.6931471805599453, -1)
+    return w @ values
+
+
 @helion.kernel(backend="metal", static_shapes=True)
 def row_lse(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     """logsumexp(x @ y, dim=1), online over N tiles: a ':' K matmul per N

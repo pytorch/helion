@@ -609,6 +609,17 @@ class _Level:
 class MppPlan:
     by_matmul: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     by_seed: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
+    #: Seeds that start a fragment group's K loop from another fragment
+    #: group's result, which each lane copies from that group's elements in
+    #: its registers (:func:`_carry_seeds`): the seed, to its source group.
+    carried: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
+    #: Fragment tile sides' threadgroup tiles (``fragment_mma.tile_buffer``),
+    #: each with the loops whose runs copy into it.
+    frag_tiles: dict[str, tuple[tuple[str, int], list[Node]]] = dataclasses.field(
+        default_factory=dict
+    )
+    #: The kernel's graphs as the planner read them.
+    graphs: Graphs | None = None
     by_mat: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     by_vec: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     #: Each ``_mpp_hoist`` node's group and operand side (0 lhs, 1 rhs).
@@ -1653,6 +1664,7 @@ def _plan_matmuls(
     products: list[MppGroup] = []
     live = live_graphs(graphs)
     known = Graphs(graphs)
+    plan.graphs = known
     plan.written = {
         storage_key(n) for gi in live for n in gi.graph.nodes if n.target in WRITES
     }
@@ -1756,6 +1768,8 @@ def _plan_matmuls(
             taken |= fold.old | fold.cur
             assert fold.seed is not None
             plan.by_seed[fold.seed] = fold
+    if fragment is not None:
+        _carry_seeds(plan)
     if plan.by_matmul:
         if fragment is None:
             if lines is not None:
@@ -1787,6 +1801,34 @@ def _plan_matmuls(
             if registers is not None:
                 registers.check_group(group, plan, known)
     return plan
+
+
+def _carry_seeds(plan: MppPlan) -> None:
+    """Start a fragment group's K loop from another fragment group's result
+    in registers: a seed (``_mpp_coop``) of a value in which the other
+    group's storage is current (``MppGroup.cur``: its op's result, a
+    level's exit or its merge), as an earlier K loop gives it back (an
+    attention over two key ranges in turn, as the DFlash drafter's over its
+    context's keys and then its block's), each lane copies from the
+    source's elements (``fragment_mma.emit_fragment_acc``) instead of
+    staging it from the Scalar layout, which a fragment group can't
+    (``fragment_mma.check_fragment_group``).  Both accumulators lie over
+    the same M and N blocks and batch block and hold one dtype; the walker
+    checks that their fragment grids are one."""
+    groups = list(plan.by_matmul.values())
+    for group in groups:
+        seed = group.seed
+        if seed is None or seed.target is not _mpp_coop:
+            continue
+        arg = _node(seed.args[0])
+        source = next((g for g in groups if g is not group and arg in g.cur), None)
+        if source is not None and (
+            source.m_block,
+            source.n_block,
+            source.batch_block,
+            source.acc_dtype,
+        ) == (group.m_block, group.n_block, group.batch_block, group.acc_dtype):
+            plan.carried[seed] = source
 
 
 def _link_element_staging(plan: MppPlan) -> None:
@@ -3842,6 +3884,9 @@ def _finalize(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     keep = coop | set(group.stores) | set(group.update) | group.line_reds
     if group.fold is not None:
         keep |= set(group.fold.update)
+    # A seed this group's result carries into a later K loop reads its
+    # elements in registers (:func:`_carry_seeds`).
+    keep |= {seed for seed, source in plan.carried.items() if source is group}
     # A partner's element loop reads this group's result at its own index
     # (:func:`_classify_partner_uses`), after the op: a value the op updates
     # in place, such as its seed, reaches it through a snapshot.
@@ -4235,6 +4280,10 @@ def _(state: CodegenState) -> ast.AST:
     assert node is not None
     group = current_plan().by_seed[node]
     cg = state.codegen
+    if node in current_plan().carried:
+        source = state.ast_arg(0)
+        assert isinstance(source, ast.Name)
+        return _acc_expr(cg, group, "0.0", None, carry=source.id)
     blocks = (group.m_block, group.n_block)
     rows, cols = static_tile(cg, blocks)
     dtype = group.acc_dtype
@@ -4340,12 +4389,18 @@ def _(state: CodegenState) -> ast.AST:
 
 
 def _acc_expr(
-    cg: GenerateAST, group: MppGroup, fill: str | None, seed: str | None
+    cg: GenerateAST,
+    group: MppGroup,
+    fill: str | None,
+    seed: str | None,
+    carry: str | None = None,
 ) -> ast.AST:
     """``_helion_mpp_acc(...)``: the group's op and cooperative accumulator, filled
     with the constant ``fill`` or from the staged tile ``seed``; a fragment
     group's carries its fragment grid as ``fragment=(rows, cols,
-    transposed)`` (``FragmentLowering.acc_keywords``)."""
+    transposed)`` (``FragmentLowering.acc_keywords``), and one that starts
+    from another fragment group's result names that group's cooperative
+    value as ``carry`` (:func:`_carry_seeds`)."""
     lowering = current_plan().fragment
     registers = current_plan().registers
     spec = None if registers is None else _class_spec(cg, group, registers)
@@ -4422,6 +4477,8 @@ def _acc_expr(
     if group.bits_of is not None:
         # The tensor holds float32 values as their bits (:func:`_plan_fold`).
         keywords += f", bits={dtype_str(group.bits_of)!r}"
+    if carry is not None:
+        keywords += f", carry={carry!r}"
     return expr_from_string(
         f"{ACC}({group.gid}, {m}, {n}, {k}, {dtypes!r}, "
         f"{int(_transposed(group.lhs))}, {int(_transposed(group.rhs))}, "

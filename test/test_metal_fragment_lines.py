@@ -18,11 +18,13 @@ from helion import exc
 from helion._testing import TestCase
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import row_lse
+from helion._testing.metal_fragment import two_range_attention
 import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
@@ -43,6 +45,29 @@ def row_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
             acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
         out[tile_m] = acc.sum(1)
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def two_range_max_half(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A running row max over the columns of x @ y, then of x @ z, its
+    value between the two loops also stored as half, a use no line may
+    have."""
+    m = x.size(0)
+    hl.specialize(x.size(1))
+    mid = torch.empty([m], dtype=torch.float16, device=x.device)
+    out = torch.empty([m], dtype=F32, device=x.device)
+    for tile_m in hl.tile(m):
+        m_i = hl.full([tile_m], float("-inf"), dtype=F32)
+        q = x[tile_m, :]
+        for tile_n in hl.tile(y.size(1)):
+            m_i = torch.maximum(m_i, torch.amax(torch.mm(q, y[:, tile_n]), 1))
+        mid[tile_m] = m_i.to(torch.float16)
+        for tile_c in hl.tile(z.size(1)):
+            m_i = torch.maximum(m_i, torch.amax(torch.mm(q, z[:, tile_c]), 1))
+        out[tile_m] = m_i
+    return out, mid
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -349,6 +374,68 @@ class TestFragmentLines(TestCase):
                 ),
             ):
                 render_msl(kernel, (x, y), fragment_config([16, 16]))
+
+    def test_two_ranges(self) -> None:
+        """Attention over two key ranges in turn (``two_range_attention``,
+        both atoms): the second range's loop starts from the first's
+        accumulator, each lane copying its elements, and from its row max
+        and sum, copied per row slot, with no materialization and no seed
+        tile; staged (``metal_fragment_stage``), the two loops' k and v
+        tiles share storage, two tiles in all, and loaded a tile ahead
+        (``range_num_stages=2``) each loop names its registers apart."""
+        f16 = torch.float16
+        args = tuple(
+            torch.randn(*shape, dtype=f16)
+            for shape in (
+                (2, 32, 64),
+                (2, 80, 64),
+                (2, 80, 64),
+                (2, 48, 64),
+                (2, 48, 64),
+            )
+        )
+        for nax in (False, True):
+            for knobs in (
+                {},
+                {"metal_fragment_stage": True},
+                {"metal_fragment_stage": True, "range_num_stages": [2, 2]},
+            ):
+                with self.subTest(nax=nax, **knobs), fragment_atom(nax):
+                    msl = render_msl(
+                        two_range_attention,
+                        args,
+                        fragment_config([32, 32, 32], **knobs),
+                    )
+                    op = "_nax_op.run(" if nax else "simdgroup_multiply_accumulate("
+                    self.assertIn(op, msl)
+                    self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
+                    self.assertEqual("threadgroup_barrier" in msl, bool(knobs))
+                    self.assertRegex(msl, r"\n\s*(\w+)\[0\] = acc\[0\];")
+                    self.assertRegex(msl, r"_line_\d+\[_ri\] = _line_\d+\[_ri\];")
+                    self.assertNotIn("_mpp_mat", msl)
+                    self.assertNotIn("_mpp_seed", msl)
+                    tiles = re.findall(r"threadgroup half (_frag_tile\w*)\[", msl)
+                    self.assertEqual(len(tiles), 2 if knobs else 0)
+                    decls = re.findall(
+                        r"\b(?:packed_\w+|ushort|uint) (_pipe\w+_next) = ", msl
+                    )
+                    self.assertEqual(len(decls), len(set(decls)))
+                    self.assertEqual(bool(decls), "range_num_stages" in knobs)
+
+    def test_two_ranges_rejected(self) -> None:
+        """A row value the first range's loop gives back that is no line
+        (stored as half between the loops) seeds no line in the second's:
+        both loops' carries fall back to the Scalar layout, which the
+        fragment lowering refuses."""
+        x = torch.randn(16, 32)
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "a matmul whose result is read in the Scalar layout"
+        ):
+            render_msl(
+                two_range_max_half,
+                (x, torch.randn(32, 32), torch.randn(32, 48)),
+                fragment_config([16, 16, 16]),
+            )
 
     def test_carry_value_reduced_after_op(self) -> None:
         """A row sum of a value computed from the K loop's carry, taken
