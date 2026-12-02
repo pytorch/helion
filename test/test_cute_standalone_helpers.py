@@ -140,6 +140,47 @@ def test_shared_dependency_initializes_before_its_consumers(
         assert exported[right].value() == 7
 
 
+def test_a_name_that_a_try_statement_binds_is_exported_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As ``reduce_helpers`` imports an optional part of the CuTe DSL.
+    sources = {
+        "helion._standalone_test_optional": """
+            try:
+                from math import no_such_function as fast
+            except ImportError:
+                fast = None
+
+            try:
+                from math import fsum as total
+            except ImportError:
+                from builtins import sum as total
+
+            FAST_AVAILABLE = fast is not None
+
+            # A default, and a ``try`` statement that binds the name only
+            # when its import succeeds: both statements are the name's.
+            exact = None
+            try:
+                from math import no_such_function as exact
+            except ImportError:
+                pass
+
+            def add(values):
+                if exact is not None:
+                    return exact(values)
+                return fast(values) if FAST_AVAILABLE else total(values)
+        """,
+    }
+    _load_helper_modules(sources, tmp_path, monkeypatch)
+    helpers = _Helpers()
+    optional = helpers.require("helion._standalone_test_optional", {"add"})
+
+    with _standalone_helpers(helpers, sources, monkeypatch) as exported:
+        assert exported[optional].FAST_AVAILABLE is False
+        assert exported[optional].add([0.5, 1.5]) == 2.0
+
+
 def test_dataclass_field_types_are_not_strings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
