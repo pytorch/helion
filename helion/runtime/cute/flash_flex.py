@@ -44,8 +44,10 @@ _FLEX_LAST_LOOKUP: list[
 
 # Split-KV workspaces per (device, stream, items, splits, head dim): the
 # partial buffers are never cleared (every split writes its rows before any
-# merge reads them) and the counters reset themselves (the last arriver
-# zeroes its counter), so one allocation serves every launch on a stream.
+# merge reads them), the arrival counters reset themselves (the last arriver
+# zeroes its counter) and the tail split's other banks keep what a launch
+# wrote (generations that only count up, ranks that carry their generation),
+# so one allocation serves every launch on a stream.
 _FLEX_SPLIT_WORKSPACE_CACHE: dict[tuple[object, ...], torch.Tensor] = {}
 
 # The 2-CTA flex backward's walk scratch per (device, stream, CTAs, stride):
@@ -135,8 +137,10 @@ def flex_split_workspace(
     unnormalized (128, head_dim_v) output tiles, then as many (128, 2)
     row-statistics tiles (row max, row sum), then ``items * 2 * 4`` arrival
     counters (per item, 128-row stage and 32-row warp group; int32 bits in
-    fp32 slots, the device recasts them), zero between launches. One tensor,
-    so a launch pays one host lookup and one kernel argument.
+    fp32 slots, the device recasts them), zero between launches, and the
+    tail split's ``banks - 1`` further banks of that size (its generation
+    words and arrival ranks, which are not). One tensor, so a launch pays
+    one host lookup and one kernel argument.
 
     Re-entrancy: the buffer is cached per device and CUDA stream, so
     launches on one stream (ordered) share it and launches on different
@@ -148,7 +152,9 @@ def flex_split_workspace(
     holds no state across launches (uninitialized memory is only ever read
     after the writing split's release), the counters do (each returns to
     zero before its launch ends; the tail split's generation words, a
-    second bank, only ever count up and are compared for a change).
+    second bank, only ever count up and are compared for a change, and its
+    arrival ranks, the banks after that, are never reset: a rank carries
+    the generation of the launch that wrote it and is read under that one).
     """
     partial_elems, stat_elems, counter_elems = flex_split_workspace_elems(
         items, splits, head_dim_v, banks

@@ -3064,22 +3064,30 @@ def test_tail_split_renders_the_last_waves_items_as_split_units() -> None:
     assert corr.count("fa4_split_partial_store(") == 2
     assert corr.count("fa4_correction_epilogue_to_smem_scoped(") == 2
     # One arrival after both stores; the generations read ahead of it; the
-    # bumps and the ranks plain stores behind one gpu-scope fence.
+    # bumps and the ranks relaxed gpu-scope stores (strong writes) behind one
+    # gpu-scope fence, and the counter's reset the one plain store left.
     assert corr.count("= cutlass.Int32(cute.arch.atomic_add(") == 3  # 2 gens, 1 arrival
     assert corr.index(
         "fa4_split_partial_store(", corr.index("fa4_split_partial_store(") + 1
     ) < corr.index("flash_split_old = cutlass.Int32(cute.arch.atomic_add(")
     assert corr.count("cute.arch.fence_acq_rel_gpu()") == 1
     assert corr.count("if flash_split_old == cutlass.Int32(3):") == 3
-    assert (
-        "= flash_corr_gen0_0 + cutlass.Int32(1) << cutlass.Int32(12) | flash_split_sid"
-        " << cutlass.Int32(8)"
-    ) in corr
-    assert (
-        "= flash_corr_gen0_1 + cutlass.Int32(1) << cutlass.Int32(12) | flash_split_sid"
-        " << cutlass.Int32(8)"
-    ) in corr
-    assert corr.count("] = flash_split_old + cutlass.Int32(1)") == 2
+    # A rank carries the generation that the bump of its launch writes.
+    for word_stage in ("0", "1"):
+        assert (
+            f", cutlass.Int32(flash_corr_gen0_{word_stage} + cutlass.Int32(1)"
+            " << cutlass.Int32(12) | flash_split_sid << cutlass.Int32(8)),"
+            " sem='relaxed', scope='gpu')"
+        ) in corr
+        assert (
+            f", cutlass.Int32(flash_corr_gen0_{word_stage} + cutlass.Int32(1)"
+            " << cutlass.Int32(12) | flash_split_old + cutlass.Int32(1)),"
+            " sem='relaxed', scope='gpu')"
+        ) in corr
+    assert corr.count("cute.arch.store(_flash_mSplitCnt.iterator + ") == 4
+    assert corr.count("cute.arch.store(") == 4
+    assert corr.count("_flash_mSplitCnt[") == 1
+    assert corr.count("] = cutlass.Int32(0)") == 1
     assert "atomic_exch(" not in corr
     assert corr.count("flash_corr_gen0_0 = cutlass.Int32(cute.arch.atomic_add(") == 1
     assert (
@@ -3119,7 +3127,11 @@ def test_tail_split_renders_the_last_waves_items_as_split_units() -> None:
         ) in block
         assert block.count("if flash_sm_tail_unit < cutlass.Int32(0):") == 1
         assert block.index("_flash_mLSE[") < block.index("fa4_split_merge_rows(")
-        assert block.count("while flash_split_rank == 0:") == 1
+        rank_wait = (
+            "while flash_split_rank & cutlass.Int32(-4096)"
+            " != flash_split_gen0 + cutlass.Int32(1) << cutlass.Int32(12):"
+        )
+        assert block.count(rank_wait) == 1
         assert (
             "flash_split_last = cute.arch.vote_ballot_sync(flash_split_lastu != 0) != 0"
             in block
@@ -3132,13 +3144,20 @@ def test_tail_split_renders_the_last_waves_items_as_split_units() -> None:
             "while (flash_split_word >> cutlass.Int32(12) == flash_split_gen0)"
             " & (flash_split_polls < cutlass.Int32(1024)):"
         ) in block
-        assert "if flash_split_rank == 4:" in block
+        # The last arriver polls until it reads its own bump: the poll of
+        # the bounded loop, this one and the sweep.
+        last_poll = (
+            "if flash_split_rank & cutlass.Int32(4095) == 4:\n"
+            "            while flash_split_word >> cutlass.Int32(12) == flash_split_gen0:\n"
+            "                flash_split_word = cutlass.Int32(cute.arch.atomic_or("
+        )
+        assert " ".join(last_poll.split()) in " ".join(block.split())
         assert block.count("cute.arch.atomic_or(") == 3
         assert block.count("sem='acq_rel'") == 2
         assert block.count("sem='acquire'") == 3  # the rank reads and the sweep
-        assert block.index("while (flash_split_word") < block.index(
-            "while flash_split_rank == 0:"
-        )
+        assert block.index("while (flash_split_word") < block.index(rank_wait)
+        # No warp resets the rank word: its generation tells a stale one.
+        assert "_flash_mSplitCntS[" not in block
         assert "sem='relaxed', scope='gpu')) >> cutlass.Int32(12)" in block
         assert "cutlass.Int32(15)," in block
         assert "while flash_split_free != 0:" in block
