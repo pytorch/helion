@@ -367,6 +367,24 @@ def skipIfFbTriton(reason: str) -> Callable[[Callable], Callable]:
     return skipIfFn(lambda: _get_backend() == "triton" and _has_fbtriton(), reason)
 
 
+@functools.cache
+def _has_package_metadata() -> bool:
+    # helion's distribution metadata holds the torch_dynamo_backends entry point
+    # that torch.compile(backend="helion") finds the name through; helion's
+    # sources on the path without it have none.
+    try:
+        importlib.metadata.distribution("helion")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+def skipUnlessPackageMetadata(reason: str) -> Callable[[Callable], Callable]:
+    """Skip test unless helion's package metadata, with its entry points, is
+    installed."""
+    return unittest.skipUnless(_has_package_metadata(), reason)
+
+
 def skipIfTileIR(reason: str) -> Callable[[Callable], Callable]:
     """Skip test if running with tileir"""
     # Defers check to test execution time to avoid CUDA init during pytest-xdist collection.

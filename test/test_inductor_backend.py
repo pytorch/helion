@@ -43,6 +43,7 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessPackageMetadata
 from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
@@ -311,6 +312,17 @@ def scale_kernel(x: torch.Tensor) -> torch.Tensor:
 
 
 class InductorBackendTestCase(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # torch.compile(backend="helion") finds the name through helion's
+        # torch_dynamo_backends entry point (pyproject.toml), which its sources
+        # on the path without its package metadata do not have.
+        if "helion" not in torch._dynamo.list_backends():
+            torch._dynamo.register_backend(
+                helion.inductor.dynamo_backend, name="helion"
+            )
+
     def setUp(self):
         super().setUp()
         settings = {
@@ -920,6 +932,10 @@ def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> N
     reads and writes each part as a tile of its own parameter, with no
     select between them, where the whole axis of 64 read y flat behind a
     mask: hl.load(in1, [(-32) + tile_x.index + ...], extra_mask=...)."""
+    # The cat fuses into the mean's kernel only once Inductor orders its loops
+    # as the mean's (config.loop_ordering_after_fusion, whose default some
+    # builds of torch turn off): without it they are two kernels.
+    test.enterContext(config.patch(loop_ordering_after_fusion=True))
     fn, args = channel_cat_case()
     (source,) = test.compile(fn, *args, tol=1e-4, backend=backend)
     test.assertIn("for tile_y, tile_x in hl.tile([64, 32]):", source)
@@ -2765,7 +2781,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             patch.object(kernel_sequence, "times_short_kernels", lambda bound: True)
         )
         self.enterContext(config.patch({"triton.mix_order_reduction": True}))
-        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        # (on even where tune_in_subprocess defaults to off: _request is
+        # patched, so the tuner process's side runs in this process, and no
+        # tuner process starts)
+        self.enterContext(
+            helion_config.patch(autotune_effort="quick", tune_in_subprocess=True)
+        )
         x = torch.randn(100000, 96, device=DEVICE)
         for source in self.compile(lambda x: x.sum(0), x, tol=1e-3):
             self.assertIn("import helion.inductor.tuner\n", source)
@@ -2818,7 +2839,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
         self.enterContext(patch.object(AutotuneCacheBase, "autotune", search_here))
         self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
-        self.enterContext(helion_config.patch(autotune_effort="quick"))
+        # (on even where tune_in_subprocess defaults to off: _request is
+        # patched, so the tuner process's side runs in this process, and no
+        # tuner process starts)
+        self.enterContext(
+            helion_config.patch(autotune_effort="quick", tune_in_subprocess=True)
+        )
         x = torch.randn(64, 128, device=DEVICE)
         for patcher, fn, reason in (
             (
@@ -3683,6 +3709,12 @@ torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
 # which the torch of the Pallas and Metal jobs does not have.
 @onlyBackends(["triton", "cute"])
 @skipIfFn(lambda: not torch.cuda.is_available(), "the script runs on a CUDA device")
+@skipIfFn(
+    lambda: not helion_config.tune_in_subprocess,
+    "no tuner process starts here (helion.inductor.config.tune_in_subprocess)",
+)
+# The script's interpreter finds backend="helion" through the entry point.
+@skipUnlessPackageMetadata("the entry point is in helion's package metadata")
 class TestTunerProcessScript(TestCase):
     """Scripts that compile with backend="helion" in an interpreter of their
     own, whose kernels search in the tuner process (helion.inductor.tuner)."""
