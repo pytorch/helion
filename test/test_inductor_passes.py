@@ -40,6 +40,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import skipIfPallasTpu
+from helion._testing import skipUnlessPackageMetadata
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
@@ -128,6 +129,7 @@ class TestSourceHash(TestCase):
 
 
 class TestDynamoBackend(TestCase):
+    @skipUnlessPackageMetadata("the entry point is in helion's package metadata")
     def test_entry_point(self):
         # pyproject.toml registers backend="helion" as a torch_dynamo_backends
         # entry point, which torch.compile loads by its name.
@@ -141,6 +143,7 @@ class TestDynamoBackend(TestCase):
         self.assertIs(lookup_backend("helion"), helion.inductor.dynamo_backend)
 
     @pytest.mark.slow
+    @skipUnlessPackageMetadata("the entry point is in helion's package metadata")
     def test_entry_point_without_import(self):
         # A fresh interpreter finds backend="helion" without importing helion:
         # torch.compile looks the name up through the entry point, which imports
