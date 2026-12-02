@@ -41,7 +41,9 @@ from helion._compiler.cute.state import cute_env_state
 from helion._testing import DEVICE
 from helion._testing import default_cute_mma_support
 from helion._testing import import_example
+from helion._testing import import_path
 from helion._testing import patch_target_facts
+from helion.autotuner.aot_compile import generate_standalone_file
 from helion.autotuner.benchmarking import _launches_several_kernels
 from helion.autotuner.benchmarking import _make_cudagraph_replay
 from helion.autotuner.config_fragment import PowerOfTwoFragment
@@ -458,6 +460,52 @@ def test_original_example_emits_only_two_source_hashed_launches(
     for stage in (producer, reducer):
         assert hashlib.sha256(stage.encode()).hexdigest() in source
     assert "_helion_cute_kernels" in source
+
+
+def test_aot_standalone_file_keeps_each_config_its_kernels(tmp_path: Path) -> None:
+    """The AOT standalone writer gives the host wrapper of each config a name
+    of its own and defines the public name behind them, as the dispatcher. The
+    statements that declare a config's kernels on its wrapper follow the
+    wrapper (left on the public name they fail when the file is imported),
+    and so do the module's names for its device modules, which another config
+    binds to other kernels: each wrapper launches the kernels that it
+    declares. Its host code can call ``helion``: the file keeps the import
+    beside its launcher's."""
+    name = _partitioned_matmul.name
+    args = _args()
+    bound = _bind(_partitioned_matmul, args)
+    sources = [
+        bound.to_code(config) for config in (_config(), _config(cute_split_k_stages=3))
+    ]
+    assert f"\n{name}._helion_cute_kernels = " in sources[0]
+    path = generate_standalone_file(name, sources, "", tmp_path)
+    # The sources of the device kernels, which a module holds as strings, are
+    # the text they were.
+    text = path.read_text()
+    loads = [
+        line.partition(" = ")[2]
+        for source in sources
+        for line in source.splitlines()
+        if "PyCodeCache.load(" in line
+    ]
+    assert len(loads) == 4
+    assert all(load in text for load in loads)
+    module = import_path(path)
+    variants = [module.__dict__[f"_{name}_c{index}"] for index in range(2)]
+    declared = [variant._helion_cute_kernels for variant in variants]
+    assert all(len(kernels) == 2 for kernels in declared)
+    # The configs differ in the producer; the reducer is one source for both.
+    assert declared[0][0] is not declared[1][0]
+    launched: list[object] = []
+
+    def record(*values: object, **kwargs: object) -> None:
+        launched.append(values[0])
+
+    for variant, kernels in zip(variants, declared, strict=True):
+        assert variant._helion_cute_launches == 2
+        launched.clear()
+        variant(*args, _launcher=record)
+        assert launched == list(kernels)
 
 
 @pytest.mark.parametrize("helper", ("_helion_split_k_native", "_helion_split_k_reduce"))
