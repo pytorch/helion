@@ -1181,6 +1181,15 @@ class TestCodeWindows(TestCase):
         # bit of a word: five words.
         m4 = {"_mrl0": Fact(1, 0, 7)}
         self.assertEqual(run(6, [0, 48], clamp=383, **m4), [])
+        # A lane's codes of both 16-wide halves of a 16x16 fragment row's K
+        # step, 96 bits apart: too wide for one window, a window per half.
+        first, second = run(6, [0, 6, 12, 18, 96, 102, 108, 114], clamp=383)
+        self.assertEqual((first.count, second.count), (2, 2))
+        self.assertEqual(
+            [[off for _, _, off in w.members] for w in (first, second)],
+            [[0, 6, 12, 18], [0, 6, 12, 18]],
+        )
+        self.assertEqual(second.first.bit.const, 96)
 
 
 class TestRolledSteps(TestCase):

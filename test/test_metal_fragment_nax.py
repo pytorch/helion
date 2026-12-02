@@ -248,6 +248,43 @@ class TestFragmentNax(TestCase):
         self.assertEqual(msl.count("_nax_op.run(_nax_a, _nax_b, _nax_c);"), 8)
         self.assertIn("float acc[16];", msl)
 
+    def test_code_windows(self) -> None:
+        """5- and 6-bit codes, which straddle words, beside x: a lane's four
+        adjacent K positions of each 16-wide half of a weight row's step
+        read their codes from one window of two words (``bit_windows``),
+        the two halves' windows apart, with no division, remainder or word
+        load left in the elements.  The 8x8 atom's runs keep their elements'
+        reads: their K order puts a lane's codes of a row ``n_steps``
+        positions apart."""
+        with fragment_atom(False):
+            loop = render_msl(
+                affine_mm_f16,
+                affine_args(6, 64, 8, 96, 1024),
+                fragment_config([16, 32, 32]),
+            )
+        self.assertNotIn("_mbw", loop)
+        self.assertIn("floor_divide", loop)
+        for bits in (5, 6):
+            with self.subTest(bits=bits):
+                args = affine_args(bits, 128, 8, 64, 1024)
+                msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
+                loop = msl[msl.index("for (int offset_2") :]
+                # Four steps, each a window per row and half of the lane's
+                # A fragment.
+                names = re.findall(r"const uint (_mbw\d+) = \(", loop)
+                self.assertEqual(len(names), 16)
+                codes = re.findall(
+                    r"static_cast<int>\(\(\((_mbw\d+) >> (\d+)\) & (\d+)\)\)", loop
+                )
+                self.assertEqual(len(codes), 64)
+                for name in names:
+                    self.assertEqual(
+                        [(int(o), int(m)) for n, o, m in codes if n == name],
+                        [(bits * j, (1 << bits) - 1) for j in range(4)],
+                    )
+                for absent in ("floor_divide", "remainder", "w["):
+                    self.assertNotIn(absent, loop)
+
     def test_padded_eight_by_eight(self) -> None:
         """A plan with row values or a chained operand keeps the 8x8 atom
         over a padded dim (``fragment_mma._padding_refusal``, conservative):
