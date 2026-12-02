@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import functools
 import logging
 import math
 import operator
@@ -26,6 +27,8 @@ from typing import NoReturn
 from typing import cast
 
 import torch
+
+from .arg_signature import scalar_of_cache_value
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,8 +71,9 @@ class CuteFastRelaunch:
     4. launches: a C-API ``JitExecutor`` is entered directly through its
        ``capi_func`` with a fastpath-owned copy of the packed ``void*``
        array it would build from ``exe_args`` on every call (the pointer
-       and stream slots are written into that copy in steps 2-3), and its
-       ``cuda_result`` is checked as ``run_compiled_program`` would; any
+       and stream slots are written into that copy in steps 2-3), and the
+       status that the entry leaves in the copy's own ``cuda_result`` cell
+       is checked as ``run_compiled_program`` checks the executor's; any
        other executor still goes through ``run_compiled_program``.
 
     Slot discovery is probe-verified at build time: tensor slots by
@@ -157,9 +161,7 @@ class CuteFastRelaunch:
             (
                 guard.index,
                 SCALAR_TYPES[guard.scalar_kind],
-                float.fromhex(cast("str", guard.scalar_value))
-                if guard.scalar_kind == "float"
-                else guard.scalar_value,
+                scalar_of_cache_value(guard.scalar_kind, guard.scalar_value),
             )
             for guard in scalar_guards
         )
@@ -416,6 +418,15 @@ class PackedLaunch:
     C entry point is invoked directly.  The copy is private: the executor's
     thread-local buffer is rewritten by any slow-path launch of the same
     kernel, which would otherwise clobber the cached scalar slots.
+
+    So is the cell that the entry writes the launch's CUDA status into
+    (``cuda_result``).  The executor has one cell for every thread, and the
+    relaunch reads the status after the entry has returned: a launch of the
+    same executor on another thread, which the relaunch's lock does not
+    hold back when it goes through ``run_compiled_program``, could write
+    its own status in between, and a failed launch would read as a
+    successful one.  ``cuda_error`` names a status as that method does, by
+    the runtime API's enumeration.
     """
 
     packed_args: object
@@ -435,18 +446,32 @@ def packed_launch(executor: object, exe_args: list[object]) -> object | None:
     if jit_executor is None or not isinstance(executor, jit_executor.JitExecutor):
         return None
     try:
-        create_cuda_runtime_error = sys.modules[
-            "cutlass.base_dsl.runtime.cuda"
-        ].create_cuda_runtime_error
+        runtime_cuda = sys.modules["cutlass.base_dsl.runtime.cuda"]
         source = executor._get_invoke_packed_args(list(exe_args))
         total = len(exe_args) + executor._num_extra_args
         packed_args = (ctypes.c_void_p * total)()
         ctypes.memmove(packed_args, source, ctypes.sizeof(ctypes.c_void_p) * total)
+        cuda_result = executor.cuda_result
+        if cuda_result is not None:
+            # The executor packs the address of its one status cell behind
+            # the arguments; the copy points that slot at a cell of its own.
+            slot = len(exe_args)
+            if packed_args[slot] != ctypes.addressof(cuda_result):
+                log.debug("CuTe direct C-API launch unavailable: no status slot")
+                return None
+            cuda_result = type(cuda_result)()
+            packed_args[slot] = ctypes.addressof(cuda_result)
         return PackedLaunch(
             packed_args=packed_args,
             capi_func=executor.capi_func,
-            cuda_result=executor.cuda_result,
-            cuda_error=create_cuda_runtime_error,
+            cuda_result=cuda_result,
+            # (As ``run_compiled_program`` raises it: the entry's status is
+            # the runtime API's, and the helper's default names the
+            # driver's.)
+            cuda_error=functools.partial(
+                runtime_cuda.create_cuda_runtime_error,
+                cuda_error_type=runtime_cuda.cudart.cudaError_t,
+            ),
         )
     except Exception:
         # A packing-internals change in cutlass gives up only the direct C

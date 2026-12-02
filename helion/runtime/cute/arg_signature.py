@@ -17,8 +17,9 @@ methods spell the three byte-pinned forms:
   :class:`_CuteLastScalarArgGuard`.
 
 ``test/test_cute_launcher_arg_signature.py`` pins all three against the
-values the launcher produced before the tiers shared this module.  Leaf
-module: imports torch and ``helion.exc`` only; ``cutlass`` lazily.
+values the launcher produced before the tiers shared this module (the cache
+value of a NaN apart, which has been its bits since: ``scalar_cache_value``).
+Leaf module: imports torch and ``helion.exc`` only; ``cutlass`` lazily.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from __future__ import annotations
 from contextlib import suppress
 from dataclasses import dataclass
 import inspect
+import struct
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -62,8 +64,27 @@ def scalar_annotation(kind: str) -> str:
 
 
 def scalar_cache_value(scalar_kind: str, scalar_value: object) -> object:
-    """A hashable, NaN- and sign-exact form of a scalar (floats by ``hex``)."""
-    return cast("float", scalar_value).hex() if scalar_kind == "float" else scalar_value
+    """A hashable, sign- and NaN-exact form of a scalar: a float by ``hex``,
+    and a NaN, for which ``hex`` gives "nan" whatever its sign and payload,
+    by its bits ("nan:7ff8000000000000").  A launch passes a runtime float
+    by value, so two NaNs of different bits are two arguments: the launch
+    that was packed for one of them must not be taken for the other."""
+    if scalar_kind != "float":
+        return scalar_value
+    value = cast("float", scalar_value)
+    if value != value:
+        return "nan:" + struct.pack("!d", value).hex()
+    return value.hex()
+
+
+def scalar_of_cache_value(scalar_kind: str, cache_value: object) -> object:
+    """The scalar whose ``scalar_cache_value`` is ``cache_value``."""
+    if scalar_kind != "float":
+        return cache_value
+    text = cast("str", cache_value)
+    if text.startswith("nan:"):
+        return struct.unpack("!d", bytes.fromhex(text[4:]))[0]
+    return float.fromhex(text)
 
 
 def kernel_param_is_constexpr(cute_kernel: object) -> tuple[bool, ...]:

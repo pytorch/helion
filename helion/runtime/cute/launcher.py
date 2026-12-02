@@ -17,6 +17,7 @@ import hashlib
 import importlib
 import linecache
 import logging
+import math
 import os
 from typing import TYPE_CHECKING
 from typing import Any
@@ -217,6 +218,8 @@ def _create_cute_wrapper(
     params: list[str] = []
     body: list[str] = []
     call_args: list[str] = []
+    # Values that the wrapper reads from its globals (see ``scalar_constexpr``).
+    constants: dict[str, object] = {}
 
     for i, entry in enumerate(schema_key):
         kind = entry[0]
@@ -342,7 +345,16 @@ def _create_cute_wrapper(
         if kind == "scalar_constexpr":
             (_, scalar_kind, _scalar_key_value, scalar_value) = entry
             assert isinstance(scalar_kind, str)
-            literal = repr(scalar_value)
+            if type(scalar_value) is float and not math.isfinite(scalar_value):
+                # ``repr`` spells an infinity and a NaN as names ("inf",
+                # "nan") that the wrapper does not define, and no literal
+                # has a NaN's sign and payload: the wrapper reads the value
+                # itself.  (The schema's cache value keeps the wrappers of
+                # two such values apart.)
+                literal = f"_helion_cute_constexpr{i}"
+                constants[literal] = scalar_value
+            else:
+                literal = repr(scalar_value)
             body.append(f"    arg{i} = {literal}")
             call_args.append(f"arg{i}")
             continue
@@ -517,6 +529,7 @@ def _create_cute_wrapper(
         "cute": cute,
         "CUstream": cuda_driver.CUstream,
         "_kernel": cute_kernel,
+        **constants,
     }
     for plan in wrapper_plans:
         emitter = HOST_WRAPPER_EMITTERS[cast("str", plan["kind"])]
@@ -572,6 +585,26 @@ def _cute_num_sm_from_arch_args(arch_args: tuple[object, ...] | None) -> int | N
         cached = get_num_sm(device)
         _CUTE_NUM_SM_CACHE[cache_key] = cached
     return cached
+
+
+def _cute_nan_schema_cache_key(
+    schema_key: tuple[tuple[object, ...], ...],
+) -> tuple[tuple[object, ...], ...] | None:
+    """The form of a schema with a NaN Constexpr scalar under which its
+    compiled wrapper is kept; None for every other schema, which is its own
+    key.
+
+    A NaN is equal to no NaN, so a key that holds one is found again only
+    with the same float object: a launch with an equal NaN that is another
+    object would compile the wrapper once more.  The form holds each
+    Constexpr scalar by its cache value (a NaN's bits), without the value."""
+    if not any(
+        entry[0] == "scalar_constexpr" and entry[3] != entry[3] for entry in schema_key
+    ):
+        return None
+    return tuple(
+        entry[:3] if entry[0] == "scalar_constexpr" else entry for entry in schema_key
+    )
 
 
 def _cute_compiled_launcher_discriminator(
@@ -635,6 +668,14 @@ def _get_compiled_cute_launcher(
     cached = cache.get(cache_key)
     if cached is not None:
         return cached
+    # Only a lookup that misses pays for this: the launch tiers compare the
+    # key above at every launch (``_cute_last_launch_cache_entry``).
+    nan_schema_key = _cute_nan_schema_cache_key(schema_key)
+    if nan_schema_key is not None:
+        cache_key = (nan_schema_key, *cache_key[1:])
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
 
     check_residency = getattr(
         cast("Any", cute_kernel), "_helion_cute_check_residency", False
