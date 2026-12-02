@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import ast
+import builtins
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 import dataclasses
@@ -102,6 +104,33 @@ def test_late_dependency_keeps_every_required_symbol(
     with _standalone_helpers(helpers, sources, monkeypatch) as exported:
         assert exported[shared].first() == 3
         assert exported[consumer].consume() == 14
+
+
+def test_a_stream_queue_names_no_builtin_in_an_export(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exported module defines its kernel after the copied helpers, under
+    the kernel's own name, which may be a builtin's.  The key of a stream's
+    queue (the Triton launcher's ``stream_queue``, which the host helpers of
+    the CuTe runtime import) is made without naming a builtin, in a thread's
+    first call as well."""
+    helpers = _Helpers()
+    launcher = helpers.require("helion.runtime.triton.launcher", {"stream_queue"})
+    with _standalone_helpers(helpers, {}, monkeypatch) as exported:
+        stream_queue = exported[launcher].stream_queue
+
+        def taken(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a copied helper named a builtin")
+
+        # Every builtin's name is the kernel's.
+        exported.update(
+            {name: taken for name in dir(builtins) if not name.startswith("_")}
+        )
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            mine = stream_queue(2)
+            theirs = worker.submit(stream_queue, 2).result()
+        assert stream_queue(2) == mine != theirs
+        assert stream_queue(7) == 7
 
 
 def test_shared_dependency_initializes_before_its_consumers(

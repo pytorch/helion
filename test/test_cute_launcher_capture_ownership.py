@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import gc
 import sys
@@ -15,6 +16,7 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import is_cuda
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion._testing.cute_zero_fill import COLUMN_SUM_CONFIG
 from helion._testing.cute_zero_fill import atomic_column_sum
 from helion.autotuner.benchmark_job import BenchmarkJob
@@ -25,6 +27,8 @@ import helion.language as hl
 from helion.runtime.cute import compile_cache
 from helion.runtime.cute import launch_caches
 from helion.runtime.cute import launcher
+from helion.runtime.cute import paged_partition
+from helion.runtime.triton.launcher import stream_queue
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -41,6 +45,131 @@ def _launch_entry(storage: torch.Tensor) -> launcher._CuteLaunchArgCacheEntry:
         grouped_static_metadata=(),
         owned_tensors=(storage,),
     )
+
+
+@skipIfNotCUDA()
+def test_the_per_thread_stream_keeps_launcher_state_per_thread() -> None:
+    """State that the launcher keeps per stream follows the stream's queue
+    (``stream_queue``): two host threads on CUDA's per-thread default stream
+    (handle 2) are two queues, with a stream context and a paged partition
+    workspace each, where two threads on one ordinary stream share them.  A
+    thread that starts after another has ended is a queue as well, and is
+    not handed what the ended thread kept."""
+    like = torch.zeros(1, device=DEVICE)
+
+    def take(stream: torch.cuda.Stream) -> tuple[object, torch.Tensor]:
+        with torch.cuda.stream(stream):
+            return (
+                launch_caches.cuda_stream_capture_context(like.device),
+                paged_partition.paged_partition_workspace(
+                    like, ctas=1, record_bytes=16
+                ),
+            )
+
+    per_thread = torch.cuda.ExternalStream(2, device=like.device)
+    shared = torch.cuda.Stream(device=like.device)
+    # One worker thread, alive beside this one for the whole test.
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        mine = take(per_thread)
+        theirs = worker.submit(take, per_thread).result()
+        mine_again = take(per_thread)
+        theirs_again = worker.submit(take, per_thread).result()
+        on_shared = take(shared)
+        their_shared = worker.submit(take, shared).result()
+    # The worker has ended: the next thread often gets its identifier.
+    with ThreadPoolExecutor(max_workers=1) as successor:
+        later = successor.submit(take, per_thread).result()
+    # The workspaces' fills are queued on each thread's stream: the device
+    # is done with them before the tensors are released.
+    torch.cuda.synchronize(like.device)
+    assert mine[0] == (stream_queue(2), None)
+    # (No capture is active in any of them.)
+    assert theirs[0][1] is None and later[0][1] is None
+    assert len({mine[0], theirs[0], later[0]}) == 3
+    assert mine_again[0] == mine[0] and theirs_again[0] == theirs[0]
+    assert on_shared[0] == their_shared[0] == (shared.cuda_stream, None)
+    assert mine[1] is not theirs[1]
+    assert mine_again[1] is mine[1] and theirs_again[1] is theirs[1]
+    assert their_shared[1] is on_shared[1] is not mine[1]
+    assert later[1] is not theirs[1] and later[1] is not mine[1]
+
+
+# The exchange workspaces that the launcher keeps per (stream, capture) and
+# whose pointer the launch arguments hold: a wrapper plan of each kind, and
+# a grid that it accepts.
+_STREAM_WORKSPACE_PLANS: dict[str, tuple[dict[str, object], tuple[int, int, int]]] = {
+    "split_k": (
+        {
+            "kind": "helion_tcgen05_split_k",
+            "splits": 2,
+            "tile_elems": 8,
+            "tiles": 3,
+            "param": "workspace",
+        },
+        (6, 1, 1),
+    ),
+    "mma_dag_fixup": (
+        {
+            "kind": "helion_mma_dag_fixup",
+            "tiles": 3,
+            "rounds": 2,
+            "slabs": 2,
+            "rows": 4,
+            "param": "workspace",
+        },
+        (6, 1, 1),
+    ),
+}
+
+
+@pytest.mark.parametrize("workspace_plan", sorted(_STREAM_WORKSPACE_PLANS))
+def test_cached_launch_arguments_stay_with_their_streams_workspace(
+    workspace_plan: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launch arguments of a kernel with an exchange workspace hold the
+    workspace's pointer, and the workspace is its (stream, capture)'s: the
+    launches of two streams would mix their partials and counters in one.
+    The launch-argument cache and the last-launch guard serve the arguments
+    to the context that built them, and miss on another stream, on another
+    thread of CUDA's per-thread stream and under a capture, whose launches
+    get arguments with a workspace of their own."""
+    plan, grid = _STREAM_WORKSPACE_PLANS[workspace_plan]
+    kernel = SimpleNamespace(_helion_cute_wrapper_plans=[plan])
+    args = (torch.zeros(4),)
+    context: list[tuple[object, int | None]] = [(7, None)]
+    mock_cute_launcher_runtime(
+        monkeypatch, lambda dtype, address, space, *, assumed_align: address
+    )
+    monkeypatch.setattr(
+        launcher, "_cuda_stream_capture_context", lambda device: context[0]
+    )
+
+    def launch() -> tuple[launcher._CuteLaunchArgCacheEntry, torch.Tensor]:
+        entry = launcher._build_cached_cute_schema_and_args(kernel, args, grid)
+        (workspace,) = entry.owned_tensors
+        assert workspace.data_ptr() in entry.launch_args
+        return entry, workspace
+
+    first, workspace = launch()
+    key = launcher._cute_launch_arg_cache_key(kernel, args, grid)
+    guard = launcher._cute_last_launch_arg_guard(kernel, args, grid)
+    assert launch()[0] is first
+    assert guard.matches(kernel, args, grid)
+    workspaces = [workspace]
+    # Another stream, two threads of the per-thread stream, a capture.
+    for other in ((9, None), ((2, object()), None), ((2, object()), None), (7, 3)):
+        context[0] = other
+        assert launcher._cute_launch_arg_cache_key(kernel, args, grid) != key
+        assert not guard.matches(kernel, args, grid)
+        entry, workspace = launch()
+        assert entry is not first
+        assert all(workspace is not earlier for earlier in workspaces)
+        assert launch()[0] is entry
+        workspaces.append(workspace)
+    context[0] = (7, None)
+    assert launcher._cute_launch_arg_cache_key(kernel, args, grid) == key
+    assert guard.matches(kernel, args, grid)
+    assert launch() == (first, workspaces[0])
 
 
 def test_managed_capture_retains_ungrouped_descriptor_through_lru_eviction() -> None:

@@ -792,6 +792,55 @@ def _get_remote_barrier_signal(
     return signal_pad.narrow(0, capacity - required_slots, required_slots)
 
 
+# CUDA's per-thread default stream (``cudaStreamPerThread`` in
+# ``driver_types.h``), which a program selects with
+# ``torch.cuda.ExternalStream(2)``.
+PER_THREAD_STREAM = 2
+
+
+class _ThreadQueue:
+    """The queue of one host thread on CUDA's per-thread default stream."""
+
+
+class _ThreadQueues(threading.local):
+    """``queue`` is an object of the host thread that reads it, and of no
+    other thread, before or after it.  (``threading.get_ident()`` is a number
+    that a thread started after this one has ended can get.)
+
+    The object is of a class of this module, so that making it names no
+    builtin: exported code inlines this module into a module that defines
+    its kernel under the kernel's own name, which may be a builtin's.
+    """
+
+    def __init__(self) -> None:
+        self.queue = _ThreadQueue()
+
+
+_THREAD_QUEUES = _ThreadQueues()
+
+
+def stream_queue(stream: int | None) -> object:
+    """What launcher state kept per CUDA stream is keyed by, for the calling
+    thread and the raw handle ``stream`` of its current stream (None where
+    there is no stream).
+
+    Such state (a workspace that one launch leaves for the next, a table
+    that a launch reads, counters) rests on the stream's order: the device
+    work of a launch runs behind the work of the launch before it.  A raw
+    handle names one such queue, except that of CUDA's per-thread default
+    stream, which is a queue of its own in every host thread: its key is
+    the handle with an object of the thread.  A thread that starts after
+    another has ended is another queue as well (the device may still be
+    working through what the ended thread left), so the state of an ended
+    thread is not handed on.  It stays in the caches keyed this way, as the
+    state of a stream that a program no longer uses does: a cache with a
+    limit drops it in its turn.
+    """
+    if stream != PER_THREAD_STREAM:
+        return stream
+    return (stream, _THREAD_QUEUES.queue)
+
+
 def _get_remote_copy_scratch(
     triton_kernel: object,
     like: torch.Tensor,
@@ -803,7 +852,7 @@ def _get_remote_copy_scratch(
         raise RuntimeError("NVSHMEM remote-copy scratch requires a CUDA tensor")
     stream = torch.cuda.current_stream(like.device)
     cache = vars(triton_kernel).setdefault("_helion_remote_copy_scratch_cache", {})
-    key = (like.device, like.dtype, stream.cuda_stream, slot)
+    key = (like.device, like.dtype, stream_queue(stream.cuda_stream), slot)
     scratch = cache.get(key)
     if scratch is None or scratch.numel() < required_numel:
         scratch = torch.empty(
@@ -828,7 +877,7 @@ def _get_persistent_state(
         raise RuntimeError("persistent Triton state requires a CUDA tensor")
     stream = torch.cuda.current_stream(like.device)
     cache = vars(triton_kernel).setdefault("_helion_persistent_state_cache", {})
-    key = (like.device, dtype, stream.cuda_stream, namespace, slot)
+    key = (like.device, dtype, stream_queue(stream.cuda_stream), namespace, slot)
     state = cache.get(key)
     if state is None or state.numel() < required_numel:
         state = torch.zeros(required_numel, dtype=dtype, device=like.device)
