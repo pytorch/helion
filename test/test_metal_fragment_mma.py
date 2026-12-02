@@ -16,11 +16,13 @@ import sys
 from typing import TYPE_CHECKING
 from typing import cast
 import unittest
+from unittest import mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.metal import bit_windows
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
@@ -1324,6 +1326,30 @@ class TestFragmentNax(unittest.TestCase):
         self._close(out, wd @ (xd @ yd).to(torch.bfloat16).double(), tol=3e-2)
         self.assertIn("simdgroup_multiply_accumulate(", msl)
         self.assertNotIn("matmul2d", msl)
+
+    def test_code_windows(self) -> None:
+        """5- and 6-bit codes, which straddle words, read from windows of
+        words (``bit_windows``) at 8 and 16 rows under a K split, and from
+        16-bit words a row holds one more of (the next word unclamped): the
+        elements' own reads' outputs exactly, and float64's with the weight
+        rounded to half."""
+        cases = [(5, 128, 8, False), (5, 128, 16, False), (6, 64, 8, False)]
+        cases += [(6, 128, 16, False), (5, 64, 8, True)]
+        for bits, group, rows, padded in cases:
+            with self.subTest(bits=bits, group=group, rows=rows, padded=padded):
+                args = affine_args(bits, group, rows, 96, 1024, DEVICE, padded=padded)
+                config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
+                out, msl = _run(affine_mm_f16, args, config)
+                with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
+                    plain, _, plain_msl = run_with_msl(
+                        affine_mm_f16, args, config, module_key=f"plain {config!r}"
+                    )
+                # The elements' own reads give the same output, bit for bit.
+                self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
+                self.assertNotIn("_mbw", plain_msl)
+                self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+                self._assert_nax(msl)
+                self.assertIn("const uint _mbw0 = (", msl)
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
