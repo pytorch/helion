@@ -61,7 +61,10 @@ This installs Helion in "editable" mode so that changes to the source code take 
 
 ### 1. Create and Activate a uv Virtual Environment
 
-We recommend using uv to manage dependencies:
+We recommend [uv](https://docs.astral.sh/uv/getting-started/installation/) for
+creating an isolated environment and installing dependencies. Since `uv venv`
+creates an environment without `pip` by default, this guide uses `uv pip` to
+install packages in the active environment.
 
 ```bash
 # Create a new virtual environment in .venv (one-time)
@@ -77,10 +80,10 @@ Helion supports PyTorch 2.9 or later. To install the current stable release:
 
 ```bash
 # CUDA 13.0
-pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/cu130
+uv pip install "torch==2.13.*" --default-index https://download.pytorch.org/whl/cu130
 
 # ROCm 7.2
-pip install "torch==2.13.*" --index-url https://download.pytorch.org/whl/rocm7.2
+uv pip install "torch==2.13.*" --default-index https://download.pytorch.org/whl/rocm7.2
 ```
 see [PyTorch installation instructions](https://pytorch.org/get-started/locally/) for other options.
 
@@ -92,7 +95,7 @@ Install Triton 3.5 or later using one of the options below.
 
 ```bash
 # Install Triton from PyPI (will pick the right wheel for your platform if available)
-pip install "triton>=3.5"
+uv pip install "triton>=3.5"
 
 # Verify
 python -c "import triton; print('Triton version:', triton.__version__)"
@@ -114,8 +117,8 @@ export CXX=clang++-14
 # Clone and install Triton
 git clone https://github.com/triton-lang/triton.git
 cd triton
-pip install -r python/requirements.txt
-MAX_JOBS=$(nproc) TRITON_PARALLEL_LINK_JOBS=2 pip install .
+uv pip install -r python/requirements.txt
+MAX_JOBS=$(nproc) TRITON_PARALLEL_LINK_JOBS=2 uv pip install .
 
 # Verify and clean up
 python -c "import triton; print('Triton version:', triton.__version__)"
@@ -124,16 +127,16 @@ cd ..
 
 ### 4. Install Helion
 
-Choose one of the installation methods above:
+Choose a PyPI or editable development install in the active environment.
 
 ```bash
 # From PyPI
-pip install helion
+uv pip install helion
 
 # Development installation
 git clone https://github.com/pytorch/helion.git
 cd helion
-pip install -e '.[dev]'
+uv pip install -e '.[dev]'
 ```
 
 ## Verification
