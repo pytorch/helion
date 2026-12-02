@@ -16934,10 +16934,13 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
 
     def test_register_plan_accepts_two_matmuls_with_different_aux(self) -> None:
         """End-to-end pin for the per-anchor descriptor design:
-        a kernel with two matmuls that share collective parameters
-        but reference different aux tensors must register both
-        plans without tripping the "mixed tcgen05 matmul collective
-        plans" guard in ``cute_state.register_tcgen05_matmul_plan``.
+        a flat kernel (no role-local persistent body) with two
+        matmuls in two K loops that share collective parameters but
+        reference different aux tensors must register both plans
+        without tripping the "mixed tcgen05 matmul collective plans"
+        guard in ``cute_state.register_tcgen05_matmul_plan``. (A
+        role-local persistent kernel runs the products of one K loop
+        only, and the same guard refuses a second loop's.)
 
         Hits the registration site directly with two real
         ``CuteTcgen05MatmulPlan`` instances rather than a
@@ -16958,17 +16961,21 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         # Real CuTe state registration site. The two plans below share every
         # collective parameter and differ only in their aux descriptors; the
         # guard must accept the second plan as compatible.
+        # The one-CTA geometry that the flat render of two products in two
+        # K loops registers (test_cute_role_local_renders.py); a cluster
+        # of two CTAs is refused for a pid type that is not persistent
+        # before any plan is registered.
         cute_state = CuteDeviceFunctionState()
         base_kwargs = {
-            "bm": 256,
-            "bn": 256,
-            "bk": 128,
+            "bm": 128,
+            "bn": 128,
+            "bk": 64,
             "k_tile_count": 16,
-            "cluster_m": 2,
-            "is_two_cta": True,
-            "uses_role_local_persistent_body": True,
+            "cluster_m": 1,
+            "is_two_cta": False,
+            "uses_role_local_persistent_body": False,
             "cta_thread_count": 256,
-            "physical_m_threads": 128,
+            "physical_m_threads": 32,
             "acc_stage_count": 2,
             "ab_stage_count": 2,
             "c_stage_count": 2,
@@ -17001,10 +17008,11 @@ class TestCuteTcgen05AuxTensorWalker(unittest.TestCase):
         plan_b = _CuteTcgen05MatmulPlan(
             **base_kwargs, aux_tensor_descriptors=(descriptor_b,)
         )
-        cute_state.register_tcgen05_matmul_plan(plan_a)
+        cute_state.register_tcgen05_matmul_plan(plan_a, graph=torch.fx.Graph())
         # Must not raise: the second matmul's distinct aux tensor
-        # is per-anchor data, not a collective-plan difference.
-        cute_state.register_tcgen05_matmul_plan(plan_b)
+        # is per-anchor data, not a collective-plan difference, and a
+        # flat kernel's second K loop is its own graph.
+        cute_state.register_tcgen05_matmul_plan(plan_b, graph=torch.fx.Graph())
         # The registered plan is the first one (the guard is
         # idempotent on equal plans), confirming the field is
         # excluded from equality.

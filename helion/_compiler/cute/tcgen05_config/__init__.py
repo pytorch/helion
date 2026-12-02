@@ -203,6 +203,7 @@ class CuteTcgen05Config:
         ) = None
         self.grouped_worklist_smem_facts: Tcgen05GroupedWorklistSmemFacts | None = None
         self.grouped_device_worklist_supported: bool = False
+        self.grouped_device_rhs_n_major: bool = False
         self.grouped_source128_search_enabled: bool = False
         self.grouped_ab_k_fusion_supported: bool = False
         self.grouped_d_shift_supported: bool = False

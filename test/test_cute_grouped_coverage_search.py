@@ -17,6 +17,7 @@ from helion._testing import skipUnlessBackends
 from helion.autotuner import LFBOTreeSearch
 from helion.autotuner.local_cache import LocalAutotuneCache
 from helion.autotuner.metrics import AutotuneMetrics
+from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 from helion.runtime.settings import default_autotuner_fn
 
@@ -33,6 +34,9 @@ if TYPE_CHECKING:
 
 
 KEY = "tcgen05_grouped_full_coverage"
+REGISTERS = "tcgen05_warp_register_reallocation"
+MODEL = "tcgen05_persistence_model"
+DIRECT = "tcgen05_grouped_runtime_direct"
 
 
 @pytest.fixture(autouse=True)
@@ -247,6 +251,216 @@ def test_explicit_off_and_disabled_sampling_keep_full_serializable_domain(
         explicit = group.witnesses[1].carrier
         explicit.config[KEY] = mode
         assert (KEY + " =") in bound.to_code(explicit)
+
+
+@pytest.mark.parametrize(
+    "overrides", [{}, {KEY: "off"}, {KEY: "off", REGISTERS: False}]
+)
+def test_register_policy_follows_final_worklist_geometry(
+    overrides: dict[str, object],
+) -> None:
+    bound, args = _bound(autotune_config_overrides=overrides)
+    generator = _search(bound, args).config_gen
+    sampled = {
+        "block_sizes": [256, 16, 32],
+        "pid_type": "flat",
+        "tcgen05_grouped_mode": "worklist_nm",
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_consumer_regs": 256,
+        REGISTERS: False,
+    }
+    with bound.env:
+        # The default source M224 projects this real flat choice onto two
+        # CTAs, while source M32 can keep both the one CTA and its policy.
+        for source, ctas in (
+            ({}, 2),
+            ({"tcgen05_grouped_worklist_source_m_tile": 32}, 1),
+        ):
+            flat = generator.flatten(helion.Config.from_dict(sampled | source))
+            if ctas == 2 and REGISTERS in overrides:
+                # An explicitly pinned policy must not be repaired away.
+                with pytest.raises(InvalidConfig, match=REGISTERS):
+                    generator.unflatten(flat)
+                continue
+            config = generator.unflatten(flat)
+            assert config["tcgen05_cluster_m"] == ctas
+            assert config.get(REGISTERS, True) is (ctas == 2)
+            assert config.get(KEY, "off") == "off"
+            assert bound.config_spec.normalized_config(config) == config
+            if ctas == 2:
+                explicit = helion.Config.from_dict(config.config | {REGISTERS: False})
+                with pytest.raises(InvalidConfig, match=REGISTERS):
+                    bound.config_spec.normalized_config(explicit)
+                with pytest.raises(InvalidConfig, match=REGISTERS):
+                    generator.strict_config_pair(explicit)
+
+
+def test_sampled_flat_worklist_runs_under_the_worklist_seeds_pid() -> None:
+    """A sampled worklist on a flat grid takes the persistent pid type of the
+    compiler's worklist seeds. The kernel's own pid types are flat here (the
+    two-CTA launch-grid contract vetoes the persistent ones for its dense
+    schedules), so the repair cannot take one of those, and codegen refuses a
+    worklist without a persistent worker: the sample was a dead candidate.
+    That holds whatever persistence model the sample carries. A device
+    worklist has the static-persistent worker alone: codegen admits
+    runtime-direct only on a kernel without device split sizes, and a grouped
+    CLC schedule only on the runtime-direct worklist. A sample takes the
+    static model, and loses a runtime-direct request, before the options that
+    depend on them are judged: a sample that carries CLC keeps what the
+    static one keeps, here the register policy, on the flat grid and on a
+    persistent pid type alike."""
+    bound, args = _bound(index_dtype=torch.int32)
+    spec = bound.config_spec
+    assert spec.allowed_pid_types == ("flat",)
+    seed_pids = {
+        seed["pid_type"]
+        for seed in spec.compiler_seed_configs
+        if seed.get("tcgen05_grouped_mode") == "worklist_nm"
+    }
+    assert seed_pids == {"persistent_interleaved"}
+    generator = _search(bound, args).config_gen
+    flat_worklist = {
+        "block_sizes": [256, 128, 64],
+        "pid_type": "flat",
+        "tcgen05_grouped_mode": "worklist_nm",
+        "tcgen05_grouped_worklist_source_m_tile": 128,
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": 3,
+        REGISTERS: False,
+    }
+    repaired = []
+    for model in (None, "non_persistent", "static_persistent", "clc_persistent"):
+        sampled = helion.Config.from_dict(
+            flat_worklist | ({} if model is None else {MODEL: model})
+        )
+        with bound.env:
+            config = generator.unflatten(generator.flatten(sampled))
+            assert config["pid_type"] == "persistent_interleaved", model
+            assert config[MODEL] == "static_persistent", model
+            assert config["tcgen05_grouped_mode"] == "worklist_nm"
+            assert config.block_sizes == [256, 128, 64]
+            assert config[REGISTERS] is False, model
+            assert spec.normalized_config(config) == config
+        repaired.append(config)
+        # A config that names the flat grid itself is not repaired.
+        with pytest.raises((InvalidConfig, BackendUnsupported)):
+            bound.to_code(sampled)
+    # Every sample is the one static-persistent worklist.
+    assert all(config == repaired[0] for config in repaired)
+    assert "'worklist_metadata': True" in bound.to_code(repaired[0])
+    with pytest.raises(BackendUnsupported, match="persistent_pid"):
+        bound.to_code(helion.Config.from_dict(flat_worklist))
+    # So is a CLC sample that sits on the persistent pid type already.
+    persistent_clc = helion.Config.from_dict(
+        flat_worklist | {"pid_type": "persistent_interleaved", MODEL: "clc_persistent"}
+    )
+    with bound.env:
+        assert generator.unflatten(generator.flatten(persistent_clc)) == repaired[0]
+    # This kernel has device split sizes: codegen refuses runtime-direct on
+    # any of its configs. Its flat fields hold no runtime-direct, so the
+    # request reaches the repair through ``normalize`` on a config that
+    # carries it, and such a sample is the same worklist again.
+    assert DIRECT not in spec._flat_fields()
+
+    def normalized(**options: object) -> dict[str, object]:
+        config = deepcopy(flat_worklist) | options
+        with bound.env:
+            spec.normalize(config, _fix_invalid=True)
+        return config
+
+    static = normalized(**{MODEL: "static_persistent"})
+    assert static["pid_type"] == "persistent_interleaved"
+    assert static[REGISTERS] is False and DIRECT not in static
+    for pid in ("flat", "persistent_interleaved"):
+        for model in ("static_persistent", "clc_persistent"):
+            direct = normalized(**{"pid_type": pid, MODEL: model, DIRECT: True})
+            assert direct == static, (pid, model)
+    # (the explicit request, without the register policy it also rules out)
+    explicit = {key: value for key, value in static.items() if key != REGISTERS}
+    with pytest.raises(BackendUnsupported, match="runtime-direct was explicitly"):
+        bound.to_code(helion.Config.from_dict(explicit | {DIRECT: True}))
+    # Under the persistent worker the one-CTA sample keeps the worklist's
+    # logical 256x128 tile and the ring it sampled, here six stages. (Left on
+    # the flat grid, it was cut to 128 rows and a three-stage ring.)
+    deep = helion.Config.from_dict(flat_worklist | {"tcgen05_ab_stages": 6})
+    with bound.env:
+        config = generator.unflatten(generator.flatten(deep))
+        assert config["pid_type"] == "persistent_interleaved"
+        assert config.block_sizes == [256, 128, 64]
+        assert config["tcgen05_ab_stages"] == 6
+        assert spec.normalized_config(config) == config
+
+
+def test_sampled_nm_worklist_drops_epilogue_rounds() -> None:
+    """Epilogue rounds are searched where the transposed row-union profile is
+    reachable, and an N,M worklist without the output shift cannot store in
+    rounds (its store bounds each segment's rows): the sample keeps its
+    worklist and loses the rounds, and the explicit config is refused with
+    the reason instead of reaching the store lowering."""
+    bound, args = _bound(1)
+    spec = bound.config_spec
+    generator = _search(bound, args).config_gen
+    rounds = "tcgen05_epi_round_subtiles"
+    assert rounds in spec._flat_fields()
+    seed = next(
+        seed
+        for seed in spec.compiler_seed_configs
+        if seed.get("tcgen05_grouped_mode") == "worklist_nm"
+        and seed.get("tcgen05_grouped_d_shift") is not True
+        and seed.get("tcgen05_c_stages", 2) == 2
+    )
+    sampled = helion.Config.from_dict(seed.config | {rounds: 2})
+    with bound.env:
+        config = generator.unflatten(generator.flatten(sampled))
+        assert rounds not in config.config
+        assert config == generator.unflatten(generator.flatten(seed))
+        with pytest.raises(InvalidConfig, match="tcgen05_grouped_d_shift=True"):
+            spec.normalized_config(sampled)
+
+
+@pytest.mark.parametrize("shape", (0, 1))
+def test_each_class_of_initial_rows_renders(shape: int) -> None:
+    """The search's initial population (seeds and random samples) spends no
+    candidate on a class of configs that codegen refuses: one row of every
+    combination of grouped mode, pid type, CTA pair, source tile, orientation,
+    output shift and epilogue rounds renders. The draw is seeded, as a search
+    seeds it (``BaseSearch._prepare``): its 107 rows hold 63 worklists at the
+    smaller shape and 66 at the larger one. Without the search's repairs 38
+    and 39 of those were worklists on a flat grid, 22 of the 39 with epilogue
+    rounds on an unshifted N,M worklist as well; codegen refuses them all."""
+    bound, args = _bound(shape, index_dtype=torch.int32)
+    search = _search(bound, args)
+    rng_state = random.getstate()
+    try:
+        random.seed(2026091459)
+        with bound.env:
+            rows = search._generate_initial_population_flat()
+            configs = [search.config_gen.unflatten(row) for row in rows]
+    finally:
+        random.setstate(rng_state)
+    assert len(configs) >= 100
+    classes: dict[tuple[object, ...], helion.Config] = {}
+    for config in configs:
+        key = tuple(
+            config.get(name)
+            for name in (
+                "tcgen05_grouped_mode",
+                "pid_type",
+                "tcgen05_cluster_m",
+                "tcgen05_grouped_worklist_source_m_tile",
+                "tcgen05_grouped_worklist_orientation",
+                "tcgen05_grouped_d_shift",
+                "tcgen05_epi_round_subtiles",
+            )
+        )
+        classes.setdefault(key, config)
+    modes = {key[0] for key in classes}
+    assert modes == {None, "worklist_nm"}
+    assert not any(key[:2] == ("worklist_nm", "flat") for key in classes)
+    for config in classes.values():
+        bound.to_code(config)
 
 
 def test_bad_mode_and_repaired_geometry_do_not_count_as_coverage() -> None:

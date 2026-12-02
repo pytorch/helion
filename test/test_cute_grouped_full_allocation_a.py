@@ -397,7 +397,9 @@ def test_two_immutable_inputs_live_experts_and_cuda_graph_replay(
     def expected(routing: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         result = torch.full((rows, columns), float("nan"), dtype=torch.float64)
         covered = torch.zeros(rows, dtype=torch.bool)
-        logical_rows = torch.arange(rows, dtype=offset_dtype)
+        # The source's row indices, which a start and an extent meet in the
+        # indices' type.
+        logical_rows = torch.arange(rows, dtype=bound.env.index_dtype)
         for expert, (raw_start, raw_end) in enumerate(itertools.pairwise(routing)):
             start = torch.tensor(raw_start, dtype=offset_dtype)
             extent = torch.tensor(raw_end, dtype=offset_dtype) - start
@@ -426,12 +428,21 @@ def test_two_immutable_inputs_live_experts_and_cuda_graph_replay(
         ([-17, 1, 128, 128, 257, 512, rows, rows + 37, rows + 37], 0),
     ]
     if offset_dtype == torch.int64:
-        # The frontend visits only `rows` logical rows per expert. These wide
-        # negative intervals therefore leave the prefix unwritten. Their low
-        # Int32 bits are positive, exposing any narrowing before clipping.
+        # The frontend visits only `rows` logical rows per expert, at the
+        # bind's row indices. Under 32-bit row indices these wide negative
+        # entries meet them as their low 32 bits, rows 17 and 145: the first
+        # two experts store rows 17 to 255 and leave the prefix in front of
+        # row 17 unwritten. Under 64-bit row indices
+        # (``HELION_INDEX_DTYPE=int64``) the entries are the rows they hold,
+        # in front of row 0: the first two experts store nothing, and the
+        # prefix in front of row 256 stays unwritten.
         limit = (1 << 35) - 17
+        covered_start = 256 if bound.env.index_dtype == torch.int64 else 17
         routing_cases.append(
-            ([-limit, -limit + 128, 256, 256, 320, 400, 480, rows, rows], 256)
+            (
+                [-limit, -limit + 128, 256, 256, 320, 400, 480, rows, rows],
+                covered_start,
+            )
         )
     routing_cases.append((original, 0))
     for routing, covered_start in routing_cases:

@@ -1732,17 +1732,32 @@ def _tcgen05_grouped_external_direct_cache_key(
     )
 
 
+def _tcgen05_d_tma_plans(cute_kernel: object) -> list[dict[str, object]]:
+    """The kernel's D TensorMap wrapper plans."""
+    return [
+        plan
+        for plan in cute_launch_descriptor(cute_kernel).plans
+        if plan.get("kind") == "tcgen05_d_tma"
+    ]
+
+
+def _tcgen05_ab_tma_plans(cute_kernel: object) -> list[dict[str, object]]:
+    """The kernel's A and B TensorMap wrapper plans."""
+    return [
+        plan
+        for plan in cute_launch_descriptor(cute_kernel).plans
+        if plan.get("kind") == "tcgen05_ab_tma"
+    ]
+
+
 def _tcgen05_grouped_direct_d_idx(
     cute_kernel: object,
     _plan: dict[str, object],
 ) -> int:
     d_plans = [
-        cast("dict[str, object]", candidate)
-        for candidate in getattr(
-            cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ()
-        )
-        if cast("dict[str, object]", candidate).get("kind") == "tcgen05_d_tma"
-        and bool(cast("dict[str, object]", candidate).get("rank3_mnl_tensor"))
+        d_plan
+        for d_plan in _tcgen05_d_tma_plans(cute_kernel)
+        if bool(d_plan.get("rank3_mnl_tensor"))
     ]
     if len(d_plans) != 1:
         raise exc.BackendUnsupported(
@@ -1903,6 +1918,17 @@ class _Tcgen05GroupedWorklistCompatibilityClassifier:
 def _validate_tcgen05_grouped_direct_d_tensormap(
     tensor: torch.Tensor,
 ) -> None:
+    """Check the destination that the host builds direct pointer metadata
+    from.
+
+    The host takes each group's base and both strides of its table from
+    this tensor, and checks the groups' extents beside the tables
+    (``_build_tcgen05_grouped_static_metadata``). Tables that a caller
+    supplies (``external_direct_pointer_metadata``) are the caller's
+    contract: the device reads their pointers and strides, this tensor is
+    then a placeholder, and the launcher checks the tables' device, shapes,
+    dtypes and ranks, not their entries.
+    """
     if tensor.ndim != 2:
         raise exc.BackendUnsupported(
             "cute",
@@ -1917,6 +1943,13 @@ def _validate_tcgen05_grouped_direct_d_tensormap(
             "tcgen05 grouped direct pointer metadata requires non-negative "
             "int32 D strides",
         )
+    # The device builds each group's map from the two strides of the table:
+    # columns that lie apart would be mapped as contiguous ones.
+    if int(tensor.stride(1)) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped direct pointer metadata requires N-contiguous D",
+        )
     alignment = 16
     if int(tensor.data_ptr()) % alignment != 0:
         raise exc.BackendUnsupported(
@@ -1928,6 +1961,256 @@ def _validate_tcgen05_grouped_direct_d_tensormap(
             "cute",
             "tcgen05 grouped direct pointer metadata requires 16-byte-aligned "
             "D row starts",
+        )
+
+
+def _tcgen05_grouped_row_span_fits_index_type(
+    cute_kernel: object, rows: int, row_stride: int
+) -> bool:
+    """Whether the kernel's index type holds the offset of the last of
+    ``rows`` rows that lie ``row_stride`` elements apart.
+
+    A grouped store reaches a group's rows at ``tensor.iterator + start *
+    tensor.layout.stride[0]``, a product in the type that the kernel
+    computes its indices in: the caller passes the rows up to the last row
+    at which a group may start. The bind chooses that type from the element
+    counts of its own tensors (32 bits unless one of them needs more, or
+    the kernel's ``index_dtype`` setting says otherwise), so a launch with
+    another tensor can pass it: a group that starts at row 128 of rows
+    2**25 elements apart wraps a 32-bit product to zero. The device adds
+    the product to the pointer as a signed number whatever the sign of the
+    type, so an unsigned index type holds the same offsets as the signed
+    type of its width: half its range. The generated module states the
+    width of the type on the kernel object (``_helion_cute_index_bits``,
+    ``host_metadata.post_kernel_metadata_statements``), for every kernel
+    with a plan whose D TensorMap the device builds or whose A and B maps
+    the device rewrites, and in every render: the module that the bound
+    kernel compiles, the text of ``to_code`` that a caller executes, and the
+    module that the Inductor lowering renders. A kernel without the record
+    is not judged.
+    """
+    bits = getattr(cast("Any", cute_kernel), "_helion_cute_index_bits", None)
+    if not isinstance(bits, int):
+        return True
+    return (rows - 1) * row_stride < 1 << (bits - 1)
+
+
+def _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+    cute_kernel: object,
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    last_start: int,
+    last_group: int,
+) -> None:
+    """Hold the bases of the A and weight maps that the device builds to the
+    kernel's index type.
+
+    A kernel that rewrites its maps starts each group's A map at
+    ``A.iterator + start * A.layout.stride[0]`` and its weight map at
+    ``weights.iterator + group * weights.layout.stride[0]``: two products in
+    the type that the kernel computes its indices in, as the base of the
+    group's D map is (``_tcgen05_grouped_row_span_fits_index_type``, which
+    says how a launch passes that type). Rows of A that lie 2**26 elements
+    apart wrap a 32-bit product to zero for a group that starts at row 64,
+    and the kernel reads row 0; weights whose groups lie 2**31 elements
+    apart wrap the same way. ``last_start`` is the first row of the last
+    group that has rows and ``last_group`` the largest index of such a group
+    among the weights' groups, of a schedule that the host builds; a device
+    layout is not read here, its groups may start at any of the plan's rows
+    and be any of its groups, and the caller passes the last of each.
+
+    Not asked, because the device forms no product for them: tables of
+    direct pointers (each base is a 64-bit address that the host writes),
+    the immutable maps of the bounded output shift, and an operand of which
+    the plans say that it keeps the one descriptor that the host builds.
+    They say it of the device's first map where the weights are shared (the
+    grouped plan's ``shared_rhs``) or the map covers its allocation (the
+    A/B plan's ``full_allocation_a``), and of its second by the A/B plan's
+    ``full_allocation_b``; under the N,M orientation the first map is the
+    weights' and the second A's.
+
+    The plans do not say it of every map that is kept: an A/B plan records
+    ``full_allocation_b`` under the M,N orientation alone. So no N,M plan
+    says that A keeps its map, and some keep it: the one-CTA device
+    worklist and the two-CTA profiles that take its proof reach A through
+    one map of its allocation (``cute.domain_offset``), as a worklist with
+    a full-allocation A does, whose two maps both stay. A is asked for
+    these plans all the same, and the question refuses no launch that the
+    checks before this one admit. A keeps its map only under a proof that
+    takes maps of rank 2 over a device layout and bounds rows times K by
+    ``2**31 - 1`` (``_tcgen05_full_allocation_b_index_domain`` in
+    ``cute_mma.py``); a plan with maps of rank 2 launches on a compact A
+    alone and a device worklist on an A of the shape it was compiled for
+    (``_validate_tcgen05_grouped_dynamic_ab_tensormaps``), so the product
+    asked about is at most ``(rows - 1) * K``."""
+    if (
+        not bool(plan.get("dynamic_ab_tensormaps"))
+        or bool(plan.get("direct_pointer_metadata"))
+        or plan.get("bounded_output_shift") is True
+    ):
+        return
+    ab_plans = _tcgen05_ab_tma_plans(cute_kernel)
+    first_kept = bool(plan.get("shared_rhs")) or any(
+        bool(ab_plan.get("full_allocation_a")) for ab_plan in ab_plans
+    )
+    second_kept = any(bool(ab_plan.get("full_allocation_b")) for ab_plan in ab_plans)
+    weights_first = _tcgen05_plan_orientation(plan) == "nm"
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    a_kept, weights_kept = (
+        (second_kept, first_kept) if weights_first else (first_kept, second_kept)
+    )
+    if (
+        not a_kept
+        and not _tcgen05_grouped_row_span_fits_index_type(
+            cute_kernel, last_start + 1, int(lhs.stride(0))
+        )
+    ) or (
+        not weights_kept
+        and not _tcgen05_grouped_row_span_fits_index_type(
+            cute_kernel, last_group + 1, int(rhs.stride(0))
+        )
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic A/B TensorMaps require row and group "
+            "offsets that the kernel's index type holds",
+        )
+
+
+def _validate_tcgen05_grouped_dynamic_d_tensormap(
+    cute_kernel: object,
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    schedule: tuple[int, int, int] | None = None,
+) -> None:
+    """Hold the destination of a device-built D TensorMap to what the
+    compiled kernel addresses.
+
+    A grouped plan with ``dynamic_d_tensormap`` builds each group's D
+    TensorMap on the device, from the destination's pointer and the strides
+    of the layout that the launch passes. A TensorMap addresses a base on a
+    16-byte boundary, outer strides that are multiples of 16 bytes and an
+    innermost dimension that is contiguous, and the device builds the
+    descriptor without asking. The bind judges the destination it traced,
+    and not completely: a kernel bound on a destination stored along M has
+    the N,M worklist for a default and maps columns that lie a row apart as
+    contiguous ones. So every launch is held to the requirements here, the
+    kernel's own destination and any other that its guards do not cover
+    (the launcher of a compiled config called with another destination, a
+    kernel that the Inductor lowering renders for a graph that keeps a
+    stride of the destination symbolic), beside the validation of A and the
+    weights (``_validate_tcgen05_grouped_dynamic_ab_tensormaps``):
+
+    - the columns are contiguous, and the row stride and the base are
+      multiples of 16 bytes. A D plan that stages the destination
+      column-major (``d_column_major``) is refused as not validated: each
+      group's map starts at a row of the destination, and rows one element
+      apart put it off a boundary;
+    - the destination has the rows and columns that the schedule reaches:
+      the device sizes each group's map by the schedule, not by the
+      destination. ``schedule`` is that reach where the host builds the
+      schedule (the largest ``start + size`` of its groups, its widest
+      group and the first row of its last group that has rows,
+      ``_build_tcgen05_grouped_static_metadata``). A device layout is not
+      read here: the plan's ``m_size`` and ``n_size`` stand for its reach;
+    - the kernel's index type holds the offset of the first row of every
+      group, the product that the device forms
+      (``_tcgen05_grouped_row_span_fits_index_type``): of the last start of
+      a schedule that the host builds, and of the last of the plan's rows
+      under a device layout, whose groups may start at any of them.
+
+    The refusal comes before the grouped kernel launches and before any
+    write to the destination (the tensors of a host-built schedule are made
+    first).
+
+    A plan with direct pointer metadata takes each group's base and strides
+    from tables. Tables that the host builds are checked where they are
+    built (``_validate_tcgen05_grouped_direct_d_tensormap``, the groups'
+    extents beside the tables); tables that the caller supplies
+    (``external_direct_pointer_metadata``) are the caller's contract, and
+    the launcher checks their device, shapes, dtypes and ranks, not their
+    entries. The D plans of one kernel may be several maps of one
+    destination (the full tiles' and the edge tiles'); D plans of more than
+    one destination do not say which of them the grouped plan stores
+    through, and are left as they are, as is a destination that is no
+    tensor argument.
+
+    A destination of another rank than two is refused. The device builds
+    the map from the first two dimensions of whatever tensor the launch
+    passes, their sizes and strides (``host_wrappers/tcgen05.py``), and
+    starts each group's map at the group's first row times the stride of
+    the first: launched with ``backing[:128].unsqueeze(-1)``, a kernel
+    compiled for 256 rows would store behind the view as it does for
+    ``backing[:128]``, and a ``[1, N, 1]`` tensor would be stored far past
+    its end.
+    """
+    if not bool(plan.get("dynamic_d_tensormap")) or bool(
+        plan.get("direct_pointer_metadata")
+    ):
+        return
+    d_plans = _tcgen05_d_tma_plans(cute_kernel)
+    indices = {d_plan.get("d_idx") for d_plan in d_plans}
+    if len(indices) != 1:
+        return
+    (d_idx,) = indices
+    if not isinstance(d_idx, int) or d_idx >= len(args):
+        return
+    output = args[d_idx]
+    if not isinstance(output, torch.Tensor):
+        return
+    if output.ndim != 2:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a grouped kernel starts each group's descriptor at a row of its "
+            "output: it launches on an output of two dimensions",
+        )
+    if any(bool(d_plan.get("d_column_major")) for d_plan in d_plans):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap is not validated for a "
+            "column-major D plan",
+        )
+    if int(output.stride(1)) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires N-contiguous D",
+        )
+    alignment = 16
+    if (
+        int(output.data_ptr()) % alignment != 0
+        or int(output.stride(0)) * output.element_size() % alignment != 0
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires a 16-byte-aligned D "
+            "base and row stride",
+        )
+    if schedule is None:
+        m_size, n_size = plan.get("m_size"), plan.get("n_size")
+        rows = m_size if isinstance(m_size, int) else None
+        columns = n_size if isinstance(n_size, int) else None
+        # (a group of a device layout may start at any of the rows)
+        last_start = (int(output.size(0)) if rows is None else rows) - 1
+        reach = "the kernel was compiled for"
+    else:
+        rows, columns, last_start = schedule
+        reach = "the schedule of this launch reaches"
+    if (rows is not None and int(output.size(0)) < rows) or (
+        columns is not None and int(output.size(1)) < columns
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires a D of at least the "
+            f"rows and columns that {reach}",
+        )
+    if not _tcgen05_grouped_row_span_fits_index_type(
+        cute_kernel, last_start + 1, int(output.stride(0))
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic D TensorMap requires row offsets that the "
+            "kernel's index type holds",
         )
 
 
@@ -1984,6 +2267,21 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             "cute",
             "tcgen05 grouped dynamic A/B TensorMaps require rank-3 grouped B",
         )
+    if _tcgen05_grouped_device_split_sizes(plan):
+        k = _plan_int_value(plan, "k_total_size")
+        if (lhs.shape, rhs.shape) != (
+            (_plan_int_value(plan, "m_size"), k),
+            (
+                _plan_int_value(plan, "group_count"),
+                _plan_int_value(plan, "n_size"),
+                k,
+            ),
+        ):
+            raise exc.BackendUnsupported(
+                "cute",
+                "a device worklist launches on A and weights of the shapes it "
+                "was compiled for",
+            )
     if lhs.stride(1) != 1:
         raise exc.BackendUnsupported(
             "cute",
@@ -2006,6 +2304,44 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
             "tcgen05 grouped dynamic A/B TensorMaps require contiguous K-major "
             "or MN-major grouped B",
         )
+    # A kernel that rewrites its maps builds each group's maps with the
+    # extents of the schedule (of either rank), at the strides of the launch.
+    # A device worklist is held to its four sizes above: its layout is on the
+    # device, where the host does not read it, so that a launch on fewer rows
+    # of A under a layout that ends inside them, or on more rows or groups,
+    # which computed the right rows, is refused with the launches that read
+    # behind a view, from which the host cannot tell it. The fixed
+    # full-allocation maps hold their own. This holds the schedules the host
+    # builds. Where such a schedule gives every group the N or the K the
+    # kernel was compiled for (a caller's worklist, whose schedule takes no
+    # sizes a group; a static layout without ``n_sizes``), the launch is held
+    # to that N or K, in both directions: rows of a smaller K are read past
+    # their end and weights of fewer rows a group into the next group, the
+    # last of either past its operand; larger operands are read to the
+    # compiled N and K, the bind's part of them, which is not the product of
+    # the operands that were passed. Where the schedule sizes each group (a
+    # static layout's ``k_sizes``, and its ``n_sizes``), the kernel reads a
+    # group's own N and K: operands of another K or N that every group fits
+    # compute each group's product, and the launch is held to the schedule's
+    # largest K and N where the schedule is known
+    # (``_validate_tcgen05_grouped_static_layout_operands``; a table of
+    # direct pointers segment by segment, where it is built). An ordinary
+    # call binds anew for operands of other sizes: only a compiled function,
+    # or a binding made outside the kernel's cache, is handed them.
+    if bool(plan.get("dynamic_ab_tensormaps")):
+        k = _plan_int_value(plan, "k_total_size")
+        other_k = plan.get("k_sizes_idx") is None and (
+            int(lhs.size(1)) != k or int(rhs.size(2)) != k
+        )
+        other_n = plan.get("n_sizes_idx") is None and int(
+            rhs.size(1)
+        ) != _plan_int_value(plan, "n_size")
+        if other_k or other_n:
+            raise exc.BackendUnsupported(
+                "cute",
+                "tcgen05 grouped dynamic A/B TensorMaps require A[M,K] and "
+                "B[G,N,K] of the N and K the kernel was compiled for",
+            )
     if rank == 2:
         if lhs.stride(0) != lhs.size(1):
             raise exc.BackendUnsupported(
@@ -2092,12 +2428,9 @@ def _validate_tcgen05_grouped_fixed_tensormaps(
         )
 
     d_plans = [
-        cast("dict[str, object]", candidate)
-        for candidate in getattr(
-            cast("Any", cute_kernel), "_helion_cute_wrapper_plans", ()
-        )
-        if cast("dict[str, object]", candidate).get("kind") == "tcgen05_d_tma"
-        and bool(cast("dict[str, object]", candidate).get("fixed_tensormap"))
+        d_plan
+        for d_plan in _tcgen05_d_tma_plans(cute_kernel)
+        if bool(d_plan.get("fixed_tensormap"))
     ]
     if len(d_plans) != 1:
         raise exc.BackendUnsupported(
@@ -2157,6 +2490,57 @@ def _validate_tcgen05_grouped_worklist_nm(
             "cute",
             str(error),
         ) from None
+
+
+def _validate_tcgen05_grouped_static_layout_operands(
+    plan: dict[str, object],
+    args: tuple[object, ...],
+    rows: int,
+    columns: int,
+    reduction: int,
+) -> None:
+    """Hold A and the weights of a launch to the reach of a static layout.
+
+    A kernel that builds each group's maps itself starts them at the
+    group's first row of A and at the group's weights, with the extents of
+    the schedule that the host builds from the layout and the sizes of the
+    launch: an A of fewer rows than that schedule reaches (``rows``, the
+    largest ``start + size`` of its groups) or of a smaller K than its
+    largest group's (``reduction``), or weights of fewer groups than the
+    layout names (the plan's count), of fewer rows a group than its widest
+    group (``columns``) or of a smaller K, would be read behind their view.
+    The schedule is cached by the layout tensors alone, so every launch is
+    asked, as its destination is
+    (``_validate_tcgen05_grouped_dynamic_d_tensormap``). More rows, groups,
+    columns or K than the schedule reaches are launched and not read: each
+    group's maps have the group's own extents, so the launch computes each
+    group's product whatever lies beyond them.
+
+    A caller's worklist is held row by row where its schedule is built
+    (``_build_tcgen05_grouped_static_metadata``) and cached with A's rows
+    and the weights' groups; a table of direct pointers is held segment by
+    segment there, and cached with the operands that it points into."""
+    if (
+        not bool(plan.get("dynamic_ab_tensormaps"))
+        or bool(plan.get("worklist_metadata"))
+        or bool(plan.get("direct_pointer_metadata"))
+    ):
+        return
+    lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
+    rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
+    if (
+        int(lhs.size(0)) < rows
+        or int(lhs.size(1)) < reduction
+        or int(rhs.size(0)) < _plan_int_value(plan, "group_count")
+        or int(rhs.size(1)) < columns
+        or int(rhs.size(2)) < reduction
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            "a static layout launches on an A of the rows and K, and on "
+            "weights of the groups, N and K, that the schedule of this "
+            "launch reaches",
+        )
 
 
 def _validate_tcgen05_grouped_runtime_direct_clc_grid(total_clusters: int) -> None:
@@ -2716,6 +3100,17 @@ def _build_tcgen05_grouped_static_metadata(
     problem_sizes = []
     total_clusters = 0
     has_n_tail = False
+    # The largest index, among the weights' groups, of the groups that have
+    # rows (the device multiplies it by the weights' group stride).
+    source_last_group = 0
+    # The rows and columns of D that the schedule reaches (the device sizes
+    # each group's D TensorMap by the group, not by the destination), and
+    # the last row at which a group starts (the device multiplies a group's
+    # first row by D's row stride).
+    destination_rows = destination_columns = destination_last_start = 0
+    # The largest K of those groups: with the widest group, what the
+    # schedule reaches of each row of A and of each group's weights.
+    source_k = 0
     for group_idx, actual_m in enumerate(sizes):
         group_n = n_size if n_sizes_values is None else n_sizes_values[group_idx]
         group_k = k_total_size if k_sizes_values is None else k_sizes_values[group_idx]
@@ -2760,6 +3155,15 @@ def _build_tcgen05_grouped_static_metadata(
                 "tcgen05 grouped scheduler requires each per-group K size to be "
                 "divisible by the CTA K tile",
             )
+        if actual_m > 0:
+            source_last_group = max(
+                source_last_group,
+                group_idx if real_groups is None else real_groups[group_idx],
+            )
+            destination_rows = max(destination_rows, starts[group_idx] + actual_m)
+            destination_columns = max(destination_columns, group_n)
+            destination_last_start = max(destination_last_start, starts[group_idx])
+            source_k = max(source_k, group_k)
         if worklist_nm:
             problem_sizes.append((group_n, actual_m, group_k, 1))
             total_clusters += ((group_n + scheduler_bm - 1) // scheduler_bm) * (
@@ -2859,7 +3263,9 @@ def _build_tcgen05_grouped_static_metadata(
                     if k_sizes_values is None
                     else k_sizes_values[metadata_idx]
                 )
-                if start + actual_m > int(direct_lhs.size(0)):
+                if start + actual_m > int(direct_lhs.size(0)) or group_k > int(
+                    direct_lhs.size(1)
+                ):
                     raise exc.BackendUnsupported(
                         "cute",
                         "tcgen05 grouped direct pointer metadata A segment exceeds "
@@ -2960,6 +3366,11 @@ def _build_tcgen05_grouped_static_metadata(
         runtime_tile_records=runtime_tile_records_tensor,
         direct_pointers=direct_pointers_tensor,
         direct_strides=direct_strides_tensor,
+        source_last_group=source_last_group,
+        destination_rows=destination_rows,
+        destination_columns=destination_columns,
+        destination_last_start=destination_last_start,
+        source_k=source_k,
     )
     entry = _Tcgen05GroupedStaticMetadataCacheEntry(
         layout_ref=weakref.ref(layout),
@@ -3257,6 +3668,7 @@ def _build_cute_schema_and_args(
     def append_grouped_tensormap_workspace(
         plan: dict[str, object],
         layout: torch.Tensor,
+        schedule: tuple[int, int, int] | None = None,
     ) -> None:
         workspace_name: str | None = None
         tensormap_count = 0
@@ -3270,6 +3682,7 @@ def _build_cute_schema_and_args(
         elif bool(plan.get("dynamic_d_tensormap")):
             workspace_name = _plan_str_value(plan, "d_tensormaps_arg")
             tensormap_count = 1
+        _validate_tcgen05_grouped_dynamic_d_tensormap(cute_kernel, plan, args, schedule)
         if workspace_name is not None:
             workspace = _tcgen05_grouped_dynamic_tensormap_workspace(
                 cute_kernel,
@@ -3285,6 +3698,15 @@ def _build_cute_schema_and_args(
             _validate_tcgen05_grouped_tensor_devices(layout, args)
             _validate_tcgen05_grouped_device_split_sizes(plan, layout)
             append_grouped_tensormap_workspace(plan, layout)
+            # (a group of a device layout may start at any of the plan's rows
+            # and be any of its groups)
+            _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+                cute_kernel,
+                plan,
+                args,
+                _plan_int_value(plan, "m_size") - 1,
+                _plan_int_value(plan, "group_count") - 1,
+            )
             total_name = _plan_str_value(plan, "total_clusters_arg")
             schema.append(("wrapper_host_scalar", total_name, "int"))
             launch_args.append(_tcgen05_grouped_device_split_total_clusters(plan))
@@ -3315,7 +3737,25 @@ def _build_cute_schema_and_args(
                 runtime_tile_records_tensor,
                 runtime_leading_extent=True,
             )
-        append_grouped_tensormap_workspace(plan, layout)
+        # The metadata is cached by the layout tensors, D is not part of its
+        # key: every launch's D is held to the rows and columns it reaches.
+        append_grouped_tensormap_workspace(
+            plan,
+            layout,
+            (
+                metadata_result.destination_rows,
+                metadata_result.destination_columns,
+                metadata_result.destination_last_start,
+            ),
+        )
+        # Nor are A and the weights of a static layout part of that key.
+        _validate_tcgen05_grouped_static_layout_operands(
+            plan,
+            args,
+            metadata_result.destination_rows,
+            metadata_result.destination_columns,
+            metadata_result.source_k,
+        )
         if direct_pointers_tensor is not None and direct_strides_tensor is not None:
             append_wrapper_tensor(
                 _plan_str_value(plan, "direct_pointers_arg"),
@@ -3325,6 +3765,13 @@ def _build_cute_schema_and_args(
                 _plan_str_value(plan, "direct_strides_arg"),
                 direct_strides_tensor,
             )
+        _validate_tcgen05_grouped_dynamic_ab_base_offsets(
+            cute_kernel,
+            plan,
+            args,
+            metadata_result.destination_last_start,
+            metadata_result.source_last_group,
+        )
         total_name = _plan_str_value(plan, "total_clusters_arg")
         schema.append(("wrapper_host_scalar", total_name, "int"))
         launch_args.append(total_clusters)

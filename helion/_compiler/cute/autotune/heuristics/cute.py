@@ -124,6 +124,7 @@ from ...sweep_values import MIN_SAVED_COST
 from ...sweep_values import _pure_asm_instructions
 from ...tcgen05_config import TCGEN05_GROUPED_DYNAMIC_AB4_STAGE
 from ...tcgen05_config import facts
+from ...tcgen05_config import repair
 from ...tcgen05_config import seeds
 from ...tcgen05_config import smem
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
@@ -9637,7 +9638,14 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                 value for value in (2, 3, 4) if value == 2 or subtiles % value == 0
             )
             for cluster_n in (1, 2):
-                if cluster_n == 2 and n % (column_tile * cluster_n):
+                # Two N peers only where codegen runs them: whole clusters of
+                # two physical tiles over an even count of the seed's logical
+                # 128-column tiles. The repair gives any other pair one peer,
+                # the seed above, but the seeds are also read as they are:
+                # the search takes its choices of N peers from them.
+                if cluster_n == 2 and not repair.mn_worklist_n_pair_is_whole(
+                    n, column_tile, 128
+                ):
                     continue
                 for c_stages in (2, 3, 4):
                     if c_stages != 2 and subtiles % c_stages:
@@ -10014,6 +10022,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         spec._cute_tcgen05_config.grouped_device_worklist_supported = (
             seed_facts.device_split_sizes
+        )
+        spec._cute_tcgen05_config.grouped_device_rhs_n_major = (
+            seed_facts.device_split_sizes and seed_facts.b_major == "n"
         )
         spec._cute_tcgen05_config.grouped_ab_k_fusion_supported = (
             analysis.ab_k_fusion_supported

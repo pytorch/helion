@@ -941,14 +941,31 @@ class CuteDeviceFunctionState:
         emitted.add(store_node)
         return is_secondary, len(emitted) == len(expected)
 
-    def register_tcgen05_matmul_plan(self, plan: CuteTcgen05MatmulPlan) -> None:
-        if self.tcgen05.matmul_plan is not None:
-            if self.tcgen05.matmul_plan != plan:
+    def register_tcgen05_matmul_plan(
+        self, plan: CuteTcgen05MatmulPlan, *, graph: torch.fx.Graph
+    ) -> None:
+        """Record the kernel-wide plan of a tcgen05 product of the K loop
+        ``graph``: every product of the kernel shares one plan."""
+        tcgen05 = self.tcgen05
+        if tcgen05.matmul_plan is not None:
+            if tcgen05.matmul_plan != plan:
                 raise exc.BackendUnsupported(
                     "cute", "mixed tcgen05 matmul collective plans in one kernel"
                 )
+            if plan.uses_role_local_persistent_body and graph is not (
+                tcgen05.matmul_plan_graph
+            ):
+                # The warp roles walk the tiles once, the MMA warp issuing
+                # one K loop's products and the epilogue role storing them;
+                # a second loop's products would need a second walk.
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a role-local persistent tcgen05 kernel runs the products "
+                    "of one K loop; this kernel has them in two",
+                )
             return
-        self.tcgen05.matmul_plan = plan
+        tcgen05.matmul_plan = plan
+        tcgen05.matmul_plan_graph = graph
 
     def register_paired_fanout_store(
         self, store: FanoutStore, post_loop_stmts: Sequence[ast.AST]

@@ -1840,6 +1840,162 @@ these labelled lines.
   `test_cleanup_drains_late_adopted_generations` pins the grace arithmetic
   on a simulated one.
 
+## cute-tcgen05-allocation-after-relinquish
+
+- Area: the CuTe backend's plain tcgen05 matmul path
+  (`cute_mma._emit_mma_pipeline`), for kernels whose CTA allocates TMEM
+  more than once: products in two K loops under a flat config, or one
+  product in a loop the CTA runs again.
+- What is wrong: a CTA on the plain path allocates TMEM
+  (`TmemAllocator.allocate`) once for each product loop it runs, so these
+  kernels allocate more than once. Two plain products in two K loops over
+  one registered block,
+
+  ```python
+  for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+      acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+      for tile_k in hl.tile(k, block_size=block_k):
+          acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+      out[tile_m, tile_n] = acc.to(out.dtype)
+      second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+      for tile_k in hl.tile(k, block_size=block_k):
+          second = torch.addmm(second, c[tile_m, tile_k], d[tile_k, tile_n])
+      other[tile_m, tile_n] = second
+  ```
+
+  and one product inside `while i < count[0]:` (a counter on the device)
+  or `for _ in range(reps):`, which holds its allocation in the loop's
+  body. Three effects:
+  - An allocation after the permit is given up. On the TMA pipeline path
+    (the merged pipeline init, `tcgen05_relinquish_permit_early`) the
+    CTA gives up the TMEM allocation permit
+    (`relinquish_alloc_permit`, PTX `tcgen05.relinquish_alloc_permit`)
+    right after each allocation, and the DSL forbids a later one
+    (`Tcgen05RelinquishAllocPermitOp`: "it is illegal for a CTA to
+    perform `tcgen05.alloc` after any of its constituent threads execute
+    `tcgen05.relinquish_alloc_permit`"). The two products render
+    allocate, relinquish, allocate, relinquish under a flat config
+    ([128, 32] x [32, 16] bf16: the default [64, 16, 16], and [64, 16, 32]
+    and [128, 16, 32]), and the loop's body holds allocate, relinquish.
+    With operands the TMA path does not take (scalar producers) the
+    permit is given up only after both allocations: allocate, allocate,
+    relinquish, relinquish.
+  - Hangs with two allocations in one CTA, whether or not the permit is
+    kept. On a GB300, each launch in a process of its own under a time
+    limit:
+    - K=32 (TMA path, the permit given up after each allocation), the
+      two products under [128, 128, 16]: right on 128 CTAs ([2048, 32] x
+      [32, 1024]), fewer than the 152 SMs; no return within 60 s on 1024
+      CTAs ([4096, 32] x [32, 4096]) or on 8192 ([16384, 32] x
+      [32, 8192]). One product on the 8192 CTAs: right. The three flat
+      configs at [128, 32] x [32, 16] above: right.
+    - K=36 (72-byte rows: scalar producers, the permit kept until both
+      allocations), the same products and config: no return within 30 s
+      on 128 CTAs or on 1024; not run on 8192. One product on 128 CTAs:
+      right.
+    Neither cause is established. For K=32 the renders suggest one
+    (inferred, not shown by a run): each allocation asks 256 columns (a
+    128 x 128 fp32 accumulator in two stages), 512 a CTA, which is all
+    of an SM's TMEM, and a CTA of 192 threads and 65,672 bytes of static
+    shared memory leaves room for up to 3 CTAs an SM by shared memory
+    (228 KiB an SM, 1 KiB reserved a CTA; registers not counted). Two
+    CTAs on one SM that each hold their first 256 columns fill the 512,
+    and each then waits for its second 256. That fits right on 128 CTAs
+    and no return on 1024 and 8192; no run forced one CTA an SM. For K=36
+    the same count (256 an allocation, 32,856 bytes of shared memory, up
+    to 6 CTAs an SM) gives no reason for a hang on 128 CTAs when each CTA
+    has an SM of its own; that cause is unknown.
+  - Wrong values when a product runs twice. One product inside the
+    `while` above, under [128, 128, 64] (K=64): with `count[0]` 2,
+    values off by up to 160 on 128 CTAs and on 1024; with `count[0]` 1,
+    exact. The second pass allocates after the permit was given up (the
+    first effect), but no run tells that apart from other state the pass
+    reuses, so the cause is unknown.
+- Since: on `main` when the entry was added.
+- Why deferred: a fix that stops all three effects gives each CTA one
+  TMEM allocation, shared by its products and by every pass of a loop,
+  or declines a second allocation. One shared allocation is a design of
+  the TMEM lifecycle: its size has to cover every product the CTA runs,
+  each product's accumulator needs a place in it, and the allocation,
+  the release of the permit, the teardown and the epilogue's free are
+  emitted for every tcgen05 kernel by shared code, so it changes the
+  generated code of kernels that run today. Declining a second
+  allocation was built as a refusal, and each look at it found more
+  that it had to read: which loop's graph decides that an allocation
+  runs again, where the allocation is emitted (around the K loop, not at
+  the product, when the product sits in a branch inside the loop), and
+  which conditions count as differing between the threads of a CTA.
+  Each of those changes which programs compile, and the kernels it
+  refuses compile at no tcgen05 config.
+- Pinned by: `test_tmem_allocations_after_the_permit_is_given_up` in
+  `test/test_cute_role_local_renders.py` (the render order of both
+  shapes).
+
+## cute-segmented-matmul-clamps-wide-offsets
+
+- Area: the CuTe backend's segmented-matmul normalization
+  (`segmented_matmul.normalize_segmented_matmuls`, which runs under
+  `cute_segmented_matmul_tiling=True` alone; the setting is off by
+  default): a kernel of one of its two source shapes whose offsets are
+  wider than its row indices, int64 offsets under the default 32-bit index
+  type, and hold a start below zero whose low 32 bits are a row. Every CuTe
+  config of such a kernel compiles the rewritten host function, the generic
+  lowering and the device worklist alike.
+- What is wrong: the source adds a group's start to the indices of its row
+  tile, in the indices' type, so a 64-bit start meets 32-bit row indices as
+  its low 32 bits.
+
+  ```python
+  for group in hl.grid(offsets.size(0) - 1):
+      start = offsets[group]
+      end = offsets[group + 1]
+      count = end - start
+      if count != 0:
+          for row, column in hl.tile([count, n]):
+              acc = hl.zeros([row, column], dtype=torch.float32)
+              for reduction in hl.tile(k):
+                  x = a[start + row.index, reduction]
+                  acc = torch.addmm(acc, x, b[reduction, column])
+              out[start + row.index, column] = acc.to(out.dtype)
+  ```
+
+  The normalization replaces the tile loop of a group by masked rows of the
+  whole matrix and drops the rows in front of row 0 by clamps of the start
+  and of the extent, which it writes in the offsets' type, before either
+  meets a row index (`torch.clamp_min(start, 0)`, and
+  `torch.clamp_min(torch.clamp_min(count, 0) + torch.clamp_max(start, 0), 0)`
+  for the extent). A start that is negative in 64 bits and a row of `a` in
+  32 loses its rows there. With the int64 offsets
+  `[-2**32, -2**32 + 1, -2**32 + 1, -2**32 + 1, -2**32 + 1]` the first
+  group has one row, row 0 by the source, and reference mode stores it. The
+  rewritten function clamps the extent to `max(1 - 2**32, 0)`, no row: run
+  in reference mode on a CPU it stores none, and the device worklist's
+  table, which reads the rewritten clamps as its source, holds none. A
+  start beyond the row indices' type that is not negative keeps its rows,
+  since the rewritten function narrows it behind the clamp as the source
+  narrows it (`2**32 + 5` is row 5 in both), and for offsets inside the row
+  indices' type the two name the same rows.
+- Since: on `main` when this entry was added.
+- Why deferred: narrowing in front of the clamps is no change of the
+  normalization alone. The device worklist proves its layout by matching
+  the two clamps on the offsets' loads
+  (`cute_mma._rank3_rhs_packed_offsets_lhs_info`), so with a cast between a
+  load and its clamp the kernel has no grouped plan (tried: the worklist
+  config of the kernel above is then refused as that of a kernel without a
+  tcgen05 plan). A fix reaches that proof, the order in which the
+  worklist's prologue narrows and clamps
+  (`_emit_tcgen05_device_segments_setup` reads a source that writes its own
+  clamps in the layout's type, and has to go on doing so), the rewrite of
+  the row statements' scalars and the other readers of the clamped start,
+  and it changes the generated code of every kernel that the normalization
+  rewrites with int64 offsets under 32-bit row indices.
+- Pinned by: `test_rewrite_clamps_a_wide_start_that_the_source_narrows`
+  (the source and the rewritten function in reference mode on a CPU, side
+  by side) and
+  `test_emitted_device_metadata_preserves_clipped_signed_ranges` (the
+  worklist's table for the rewritten clamps), both in
+  `test/test_cute_shared_rhs_grouped.py`.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

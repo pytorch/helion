@@ -116,12 +116,14 @@ from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
 from ..tcgen05_constants import TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_DYNAMIC_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_MODES
 from ..tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_OFF
+from ..tcgen05_constants import TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_DIRECT
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_DYNAMIC
@@ -138,6 +140,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CH
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CHOICES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
@@ -611,9 +614,108 @@ def split_k_tiles_supported(
     )
 
 
+def _grouped_worklist_search_pid(state: CuteTcgen05Config) -> str | None:
+    """The persistent pid type a sampled grouped worklist runs under.
+
+    The kernel's preferred persistent pid type. Where its own pid types leave
+    the persistent ones out (the two-CTA launch-grid contract of a dense
+    schedule, which a worklist does not run), the pid type its compiler
+    worklist seeds carry: the pid fragment encodes that one as a seed value.
+    """
+    pid = facts._preferred_persistent_pid_type(state)
+    if pid is not None:
+        return pid
+    for seed in state.config_spec.compiler_seed_configs:
+        pid = seed.get("pid_type")
+        if (
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+            == TCGEN05_GROUPED_MODE_WORKLIST_NM
+            and isinstance(pid, str)
+            and pid.startswith("persistent_")
+        ):
+            return pid
+    return None
+
+
 def prepare_normalization(
     state: CuteTcgen05Config, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    # Grouped worklists enumerate device-provided tiles in a persistent
+    # worker. A sampled flat grid has no worker body: codegen refuses it
+    # (``persistent_pid``). The sample keeps its worklist and MMA choices
+    # under the persistent pid type its family runs under. A neighbor that
+    # moved only the pid type of a static-persistent worklist keeps its
+    # model, and a sample without a persistent model takes the
+    # static-persistent one.
+    device_worklist_sample = (
+        fix_invalid
+        and state.search_enabled
+        and state.grouped_device_worklist_supported
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+    )
+    if (
+        device_worklist_sample
+        and config.get("pid_type") == "flat"
+        and (pid := _grouped_worklist_search_pid(state)) is not None
+    ):
+        config["pid_type"] = pid
+        if config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY) in (
+            None,
+            Tcgen05PersistenceModel.NON_PERSISTENT.value,
+        ):
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            )
+    # The static-persistent worker is the only one a device worklist has:
+    # codegen admits runtime-direct (the host's tile table) only on a kernel
+    # without device split sizes, and a grouped CLC schedule only on the
+    # runtime-direct worklist. A sample that asks for runtime-direct loses
+    # the request, and one that carries CLC takes the static-persistent
+    # model, on a flat grid and on a persistent pid type alike: here, before
+    # the options below are judged (they refuse CLC and runtime-direct).
+    if device_worklist_sample:
+        if config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY) is True:
+            config.pop(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY)
+        if repair._is_grouped_clc_config(config):
+            # (the scheduler role goes with the model, as in the grouped CLC
+            # check below)
+            config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            )
+            config[TCGEN05_STRATEGY_CONFIG_KEY] = (
+                Tcgen05Strategy.ROLE_LOCAL_MONOLITHIC.value
+            )
+            config[TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY] = 0
+    # A sampled M,N worklist is projected onto its physical profile first:
+    # the full-allocation, ring and panel options below are judged on the
+    # CTA pair, row tile and width that codegen will see.
+    if fix_invalid:
+        repair._fix_grouped_mn_worklist_search_config(state, config)
+        # A row tile that names no device row tile (``None``, the default of
+        # the row-tile fragment, or a value outside the choices) goes here
+        # and not in the row-tile check below: the worklist runs on the
+        # default row tile, and the passes in between judge it on that tile
+        # (the worklist projection reads no profile off the unknown one).
+        row_tile_key = TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
+        row_tile = config.get(row_tile_key)
+        if row_tile_key in config and (
+            type(row_tile) is not int
+            or row_tile not in TCGEN05_GROUPED_WORKLIST_DEVICE_SOURCE_M_TILE_CHOICES
+        ):
+            config.pop(row_tile_key)
+    # Only an M,N worklist can multicast across N. Repair the sampled cluster
+    # before judging its full-allocation and pipeline options. Otherwise the
+    # dense-cluster projection later widens the worklist's logical N to 256.
+    if (
+        fix_invalid
+        and state.search_enabled
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+        and config.get("tcgen05_cluster_n", 1) == 2
+    ):
+        config["tcgen05_cluster_n"] = 1
     repair._normalize_dense_aligned_n(state, config, fix_invalid=fix_invalid)
     repair._normalize_warp_mma_family(state, config, fix_invalid=fix_invalid)
     repair._normalize_batch_raster(state, config, fix_invalid=fix_invalid)
@@ -628,6 +730,23 @@ def prepare_normalization(
     )
     repair._normalize_grouped_full_coverage(state, config, fix_invalid=fix_invalid)
     repair._normalize_grouped_ab_tile_k(state, config, fix_invalid=fix_invalid)
+    # In N,M orientation physical A is the grouped weight. The typed
+    # contraction can disprove the mapping of its immutable descriptor,
+    # independently of output aliasing: the sample keeps its schedule and
+    # the dynamic descriptor before the options below are judged. It is
+    # judged on the tile, block K and cluster the search's worklist
+    # projection will give the sample (a one-CTA sample on a 224 or 256 row
+    # tile runs on the pair, whose physical M tile is 256): the output shift,
+    # the ring and the epilogue rounds below depend on the descriptor the
+    # sample ends on.
+    if fix_invalid:
+        repair._fix_grouped_nm_weight_descriptor_search_config(state, config)
+        if (
+            config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+            and TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+            not in repair._grouped_worklist_search_projection(state, config)
+        ):
+            config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
     repair._normalize_grouped_d_shift(state, config, fix_invalid=fix_invalid)
     repair._normalize_grouped_balanced_workers(state, config, fix_invalid=fix_invalid)
     repair._normalize_grouped_prefix_adaptive_n(state, config, fix_invalid=fix_invalid)
@@ -681,17 +800,8 @@ def prepare_normalization(
                 raise InvalidConfig(
                     f"{full_a_key}=True requires an independent device N,M worklist"
                 )
+    repair._normalize_grouped_grid_multiplier(config, fix_invalid=fix_invalid)
     grouped_mode = config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
-    if grouped_mode in TCGEN05_GROUPED_MODES and not (
-        repair._grouped_grid_multiplier_supported(config)
-    ):
-        if fix_invalid:
-            config.pop("num_sm_multiplier", None)
-        else:
-            raise InvalidConfig(
-                "tcgen05 grouped grid multipliers require an independent "
-                "single-CTA N,M worklist without a static execution signature"
-            )
     grouped_clc = repair._is_grouped_clc_config(config)
     if grouped_clc and not repair._is_grouped_runtime_direct_clc_config(config):
         if fix_invalid:
@@ -1063,6 +1173,12 @@ def flatten_missing_field_default(
     key: str,
     config: dict[str, object],
 ) -> tuple[bool, object]:
+    if (
+        key == TCGEN05_CONSUMER_REGS_CONFIG_KEY
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) in TCGEN05_GROUPED_MODES
+    ):
+        # The grouped lowering reserves a different register budget than dense.
+        return True, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
     if key in (TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY, TILE_N_KEY):
         return True, 0
     if key == TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY:
@@ -1663,8 +1779,8 @@ def optional_fragments(
         )
     if not for_search:
         fragments["tcgen05_grouped_worklist_orientation"] = EnumFragment(("nm", "mn"))
-        fragments["tcgen05_grouped_worklist_mma_n"] = EnumFragment(
-            (None, 128, 192, 224, 256)
+        fragments[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = EnumFragment(
+            (None, *TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES)
         )
         fragments[TCGEN05_GROUPED_MODE_CONFIG_KEY] = EnumFragment(TCGEN05_GROUPED_MODES)
         fragments[TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY] = BooleanFragment()
@@ -1871,6 +1987,11 @@ def consumer_regs_autotune_fragments(
     if not _aux_tma_edge_search_enabled(state):
         if not any(choice != TCGEN05_CONSUMER_REGS_DEFAULT for choice in seed_choices):
             return {}
+        if any(
+            seed.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) in TCGEN05_GROUPED_MODES
+            for seed in state.config_spec.compiler_seed_configs
+        ):
+            seed_choices = (*seed_choices, TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT)
         return {
             TCGEN05_CONSUMER_REGS_CONFIG_KEY: _enum_fragment_with_seed_values(
                 (TCGEN05_CONSUMER_REGS_DEFAULT,),
@@ -2180,6 +2301,16 @@ def repair_search_proposal(
     return returned
 
 
+def grouped_mn_search_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The M,N worklist widths the compiler seeded on this bind."""
+    return _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES,
+    )
+
+
 def flat_fields(
     state: CuteTcgen05Config,
 ) -> dict[str, BlockIdSequence[Any] | ConfigSpecFragment]:
@@ -2276,14 +2407,11 @@ def flat_fields(
                     ("nm",), mn_orientations, search_choices=("nm", "mn")
                 )
             )
-            widths = _compiler_seed_values(
-                seeds,
-                "tcgen05_grouped_worklist_mma_n",
-                int,
-                lambda value: value in (128, 192, 224, 256),
-            )
-            fields["tcgen05_grouped_worklist_mma_n"] = _enum_fragment_with_seed_values(
-                (None,), widths, search_choices=(None, *widths)
+            widths = grouped_mn_search_widths(state)
+            fields[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY] = (
+                _enum_fragment_with_seed_values(
+                    (None,), widths, search_choices=(None, *widths)
+                )
             )
             cluster_n = fields["tcgen05_cluster_n"]
             assert isinstance(cluster_n, EnumFragment)

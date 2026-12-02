@@ -197,6 +197,7 @@ from .tcgen05_constants import TCGEN05_FLAT_L2_PREFETCH_MIN_K_BLOCKS
 from .tcgen05_constants import TCGEN05_FLAT_L2_PREFETCH_WARPS
 from .tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE
 from .tcgen05_constants import TCGEN05_GROUPED_FULL_COVERAGE_DENSE_LOCAL
@@ -9258,15 +9259,51 @@ def _emit_tcgen05_device_segments_setup(
     n_size: int,
     k_size: int,
     layout_dtype: torch.dtype,
+    row_dtype: torch.dtype,
 ) -> None:
-    """Materialize clipped source intervals from a compact device layout."""
+    """Materialize clipped source intervals from a compact device layout.
+
+    The table holds the rows that the source names, clipped to the rows of
+    the packed input.  The source adds a group's start to the indices of its
+    row tile and compares those indices with the group's size, both in the
+    type of the indices, ``row_dtype``: a 0-dim value of a wider layout is
+    narrowed where it meets them, so a 64-bit start of ``2**32 + 5`` names
+    row 5 under 32-bit indices, which is what reference mode and the
+    kernel's generic lowering compute.  The prologue reads the layout as
+    the source's arithmetic does:
+
+    * offsets: the start and the difference of the two entries are narrowed
+      (the difference wraps to the same value from the narrowed entries);
+    * split sizes: each size is narrowed, and the running start after each
+      addition (the source's sum in the layout's type, narrowed, is the sum
+      of the narrowed sizes that wraps at the narrow type);
+    * a clamped start (``clipped_negative_start``): the source clamps start
+      and size in the layout's type before they meet the indices, so the
+      clamped values are narrowed, and a narrowed start may again lie in
+      front of row 0 or behind the last row: its rows are clipped like those
+      of an unclamped start.
+
+    Narrowed values are sign-extended back to the layout's type, in which the
+    clipping statements stay as they are.  Row indices no narrower than the
+    layout narrow nothing: a group's start and size are the layout's values.
+    """
     assert grouped.device_split_sizes
     assert grouped.m_size is not None
     assert grouped.device_layout_kind in ("split_sizes", "offsets")
     assert layout_dtype in (torch.int32, torch.int64)
+    assert row_dtype in (torch.int32, torch.int64)
     layout_int_type = (
         "cutlass.Int64" if layout_dtype is torch.int64 else "cutlass.Int32"
     )
+    # Only 32-bit row indices under a 64-bit layout narrow anything.
+    narrow = row_dtype.itemsize < layout_dtype.itemsize
+
+    def at_rows(value: str) -> str:
+        """``value``, of the layout's type or an entry of the layout, as the
+        row indices read it: its low 32 bits, sign-extended to the layout's
+        type.  ``value`` itself where nothing is narrowed."""
+        return f"{layout_int_type}(cutlass.Int32({value}))" if narrow else value
+
     group_count = int(grouped.count)
     problem_sizes_ptr = df.new_var("tcgen05_grouped_problem_sizes_smem_ptr")
     starts_ptr = df.new_var("tcgen05_grouped_starts_smem_ptr")
@@ -9281,6 +9318,11 @@ def _emit_tcgen05_device_segments_setup(
         raw_start = None
         raw_extent = None
     raw_end = df.new_var("tcgen05_grouped_raw_end")
+    if narrow and grouped.clipped_negative_start:
+        source_start = df.new_var("tcgen05_grouped_source_start")
+        source_extent = df.new_var("tcgen05_grouped_source_extent")
+    else:
+        source_start = source_extent = None
     source_end = df.new_var("tcgen05_grouped_source_end")
     visible_start = df.new_var("tcgen05_grouped_visible_start")
     visible_end = df.new_var("tcgen05_grouped_visible_end")
@@ -9357,17 +9399,60 @@ def _emit_tcgen05_device_segments_setup(
                 f"({grouped.layout}.iterator + cutlass.Int64({next_group_idx}) * "
                 f"cutlass.Int64({grouped.layout}.layout.stride[0])).load()"
             )
+            # A clamped start's entries meet the clamps first, in the layout's
+            # type; the others meet the row indices.
+            entries = [
+                f"{layout_int_type}({layout_load})",
+                f"{layout_int_type}({next_layout_load})",
+            ]
+            difference = f"{raw_end} - {raw_start}"
+            if narrow and not grouped.clipped_negative_start:
+                entries = [at_rows(layout_load), at_rows(next_layout_load)]
+                difference = at_rows(difference)
             setup_lines.extend(
                 [
-                    f"    {raw_start} = {layout_int_type}({layout_load})",
-                    f"    {raw_end} = {layout_int_type}({next_layout_load})",
-                    (
-                        f"    {raw_extent} = max({raw_end} - {raw_start}, "
-                        f"{layout_int_type}(0))"
-                    ),
+                    f"    {raw_start} = {entries[0]}",
+                    f"    {raw_end} = {entries[1]}",
+                    f"    {raw_extent} = max({difference}, {layout_int_type}(0))",
                 ]
             )
-            if grouped.clipped_negative_start:
+            if source_start is not None and source_extent is not None:
+                # The source's clamped start and size where they meet the row
+                # indices, then the rows of an unclamped start: the narrowed
+                # start can be negative or behind the last row.
+                clamped_start = f"max({raw_start}, {layout_int_type}(0))"
+                clamped_extent = (
+                    f"max({raw_extent} + min({raw_start}, {layout_int_type}(0)), "
+                    f"{layout_int_type}(0))"
+                )
+                setup_lines.extend(
+                    [
+                        f"    {source_start} = {at_rows(clamped_start)}",
+                        f"    {source_extent} = {at_rows(clamped_extent)}",
+                        (
+                            f"    {source_end} = {source_start} + min(max("
+                            f"{source_extent}, {layout_int_type}(0)), "
+                            f"{layout_int_type}({grouped.m_size}))"
+                        ),
+                        (
+                            f"    {visible_start} = min(max({source_start}, "
+                            f"{layout_int_type}(0)), "
+                            f"{layout_int_type}({grouped.m_size}))"
+                        ),
+                        (
+                            f"    {visible_end} = min(max({source_end}, "
+                            f"{layout_int_type}(0)), "
+                            f"{layout_int_type}({grouped.m_size}))"
+                        ),
+                        (
+                            f"    {visible_extent} = max({visible_end} - "
+                            f"{visible_start}, {layout_int_type}(0)) if "
+                            f"{source_extent} > {layout_int_type}(0) else "
+                            f"{layout_int_type}(0)"
+                        ),
+                    ]
+                )
+            elif grouped.clipped_negative_start:
                 setup_lines.extend(
                     [
                         (
@@ -9410,10 +9495,15 @@ def _emit_tcgen05_device_segments_setup(
                 )
         else:
             assert running_start is not None and raw_split_value is not None
+            # The narrowed running start wraps where the rows' type does.
+            split_value = (
+                at_rows(layout_load) if narrow else f"{layout_int_type}({layout_load})"
+            )
+            running_end = at_rows(f"{running_start} + {raw_split_value}")
             setup_lines.extend(
                 [
-                    f"    {raw_split_value} = {layout_int_type}({layout_load})",
-                    f"    {raw_end} = {running_start} + {raw_split_value}",
+                    f"    {raw_split_value} = {split_value}",
+                    f"    {raw_end} = {running_end}",
                     (
                         f"    {source_end} = {running_start} + min(max("
                         f"{raw_split_value}, {layout_int_type}(0)), "
@@ -13871,6 +13961,9 @@ def _emit_mma_pipeline(
             plan.rhs_rank3_grouped_proof is not None
             and plan.rhs_rank3_grouped_proof.packed_split is not None
         )
+        # The prologue reads the layout as the source's row indices do.
+        worklist_lhs = plan.rhs_rank3_grouped_proof.worklist_lhs
+        assert worklist_lhs is not None
         _emit_tcgen05_device_segments_setup(
             prefix,
             df,
@@ -13878,6 +13971,7 @@ def _emit_mma_pipeline(
             n_size=plan.n_size,
             k_size=plan.k_total_size,
             layout_dtype=plan.rhs_rank3_grouped_proof.packed_split.layout_tensor.dtype,
+            row_dtype=worklist_lhs.row_index.meta["val"].dtype,
         )
     emitted = Tcgen05EmittedKernel(prefix=prefix)
 
@@ -15808,7 +15902,9 @@ def _emit_mma_pipeline(
             cluster_n=plan.tcgen05_cluster_n,
         )
         candidate_block_shape = tcgen05_matmul_plan.block_shape
-        df.cute_state.register_tcgen05_matmul_plan(tcgen05_matmul_plan)
+        df.cute_state.register_tcgen05_matmul_plan(
+            tcgen05_matmul_plan, graph=fx_node.graph
+        )
         if plan.tcgen05_fallback_cluster:
             fallback_refusal = _fallback_cluster_refusal(plan, tcgen05_matmul_plan)
             if fallback_refusal is not None:
@@ -21229,7 +21325,11 @@ def _tcgen05_consumer_regs_from_config(config: object) -> int:
     default-without-knob configuration.
     """
     grouped_static = _tcgen05_grouped_mode(cast("_ConfigLike", config)) is not None
-    default = 240 if grouped_static else TCGEN05_CONSUMER_REGS_DEFAULT
+    default = (
+        TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT
+        if grouped_static
+        else TCGEN05_CONSUMER_REGS_DEFAULT
+    )
     value = cast("_ConfigLike", config).get(TCGEN05_CONSUMER_REGS_CONFIG_KEY, default)
     if not isinstance(value, int):
         return default

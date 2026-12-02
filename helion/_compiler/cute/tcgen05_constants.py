@@ -1624,6 +1624,7 @@ TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES = tuple(
 # matches the default-without-knob emission byte-for-byte.
 TCGEN05_CONSUMER_REGS_CONFIG_KEY = "tcgen05_consumer_regs"
 TCGEN05_CONSUMER_REGS_DEFAULT = 256
+TCGEN05_GROUPED_CONSUMER_REGS_DEFAULT = 240
 TCGEN05_CONSUMER_REGS_CHOICES = (224, 232, 240, 256)
 
 # Independent single-CTA grouped worklists can use ptxas's static register
@@ -1760,6 +1761,13 @@ TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE = 128
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT = 224
 TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE = 256
 TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES = (64, 128)
+# An M,N worklist issues the packed rows as the physical MMA M tile and its
+# own N width; the N,M tiles above (32, 224) are not M,N row tiles.
+TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES = (
+    TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE,
+    TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
+)
+TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES = (128, 192, 224, 256)
 TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES = (
     TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE,
     TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT,
@@ -1924,9 +1932,9 @@ def resolve_tcgen05_grouped_worklist_mma_profile(
         mma_n = config.get(TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY, 256)
         if (
             type(source_m) is int
-            and source_m in (128, 256)
+            and source_m in TCGEN05_GROUPED_MN_WORKLIST_SOURCE_M_TILE_CHOICES
             and type(mma_n) is int
-            and mma_n in (128, 192, 224, 256)
+            and mma_n in TCGEN05_GROUPED_MN_WORKLIST_MMA_N_CHOICES
             and config.get("tcgen05_cluster_m", 1) == 2
             and config.get("tcgen05_cluster_n", 1) in (1, 2)
             and block_k in (64, 128)

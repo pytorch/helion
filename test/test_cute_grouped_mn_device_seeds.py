@@ -12,6 +12,7 @@ import pytest
 import torch
 
 import helion
+from helion import exc
 from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from helion._testing.cute_codegen import cpu_bind
@@ -33,6 +34,14 @@ if TYPE_CHECKING:
     from helion.runtime.kernel import BoundKernel
 
 pytestmark = pytest.mark.cpu_only
+
+ORIENTATION = "tcgen05_grouped_worklist_orientation"
+ROW_TILE = "tcgen05_grouped_worklist_source_m_tile"
+WIDTH = "tcgen05_grouped_worklist_mma_n"
+FUSED_K = "tcgen05_grouped_ab_tile_k"
+PANEL_ALTERNATE = "tcgen05_grouped_l2_swizzle_alternate"
+PANEL_RATIO = "tcgen05_grouped_l2_swizzle_mn_ratio"
+NATIVE_WORKLIST = "'kind': 'tcgen05_grouped_static_persistent'"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -218,6 +227,139 @@ def test_resource_and_complete_cluster_bounds_apply_to_each_proposal() -> None:
             )
 
 
+def _n_pair(width: int | None = 224) -> dict[str, object]:
+    """An M,N worklist on a CTA pair with two N peers of ``width``-column
+    tiles; ``None`` names no width. A new config for every use: ``normalize``
+    writes into its ``block_sizes``."""
+    config: dict[str, object] = {
+        "block_sizes": [256, 128, 64],
+        "pid_type": "persistent_interleaved",
+        "tcgen05_grouped_mode": "worklist_nm",
+        "tcgen05_grouped_worklist_orientation": "mn",
+        "tcgen05_grouped_worklist_source_m_tile": 256,
+        "tcgen05_cluster_m": 2,
+        "tcgen05_cluster_n": 2,
+        "tcgen05_ab_stages": 2,
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "tcgen05_num_epi_warps": 4,
+    }
+    if width is not None:
+        config["tcgen05_grouped_worklist_mma_n"] = width
+    return config
+
+
+def test_repair_keeps_the_n_pair_codegen_accepts_on_a_partial_logical_tile() -> None:
+    """Two N peers of an M,N worklist split the physical tile of its width:
+    224-column tiles on N=448 are two whole peers a cluster, although the
+    logical 128-column tile leaves a partial last one. Codegen exempts
+    grouped schedules from the dense N-edge refusal, and the repair's
+    post-pass over a projected sample keeps the pair codegen runs: the
+    repaired config is the kernel the explicit one renders."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args(512, 4, 448, 256))
+        code = bound.to_code(helion.Config.from_dict(_n_pair()))
+        assert "._helion_cute_cluster_shape = (2, 2, 1)" in code
+        repaired = _n_pair()
+        with bound.env:
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["tcgen05_cluster_n"] == 2
+        assert repaired["tcgen05_grouped_worklist_mma_n"] == 224
+        assert bound.to_code(helion.Config.from_dict(repaired)) == code
+
+
+@pytest.mark.parametrize(
+    "columns,width,refusal",
+    [
+        # 448 columns are no whole cluster of two 128-column tiles, nor of
+        # two 256-column ones, the width of a config that names none
+        (448, 128, "mn_complete_n_clusters"),
+        (448, None, "mn_complete_n_clusters"),
+        # six 224-column tiles are three whole clusters, and eleven logical
+        # 128-column tiles: the scheduler's grid would pad a cluster
+        (1344, 224, "N tile count"),
+        # the same two refusals on whole logical tiles: 512 columns are no
+        # whole cluster of two 192-column tiles, and four 224-column tiles
+        # are two whole clusters over seven logical tiles
+        (512, 192, "mn_complete_n_clusters"),
+        (896, 224, "N tile count"),
+    ],
+)
+def test_repair_drops_the_n_pair_codegen_refuses(
+    columns: int, width: int | None, refusal: str
+) -> None:
+    """The post-pass keeps an M,N worklist's pair only where codegen runs it:
+    whole clusters of two physical tiles over an even count of logical ones.
+    Any other pair takes one N peer, and the repaired config renders. On a
+    partial last logical tile the pass did that before it knew the
+    worklist's own tile; on whole logical tiles it left the refused pair."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args(512, 4, columns, 256))
+        with pytest.raises(exc.BackendUnsupported, match=refusal):
+            bound.to_code(helion.Config.from_dict(_n_pair(width)))
+        repaired = _n_pair(width)
+        with bound.env:
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["tcgen05_cluster_n"] == 1
+        code = bound.to_code(helion.Config.from_dict(repaired))
+        assert "._helion_cute_cluster_shape = (2, 1, 1)" in code
+
+
+@pytest.mark.parametrize(
+    "columns,width,peers",
+    [
+        # the two pairs codegen refuses on whole logical tiles,
+        (512, 192, 1),
+        (896, 224, 1),
+        # and the pair it runs
+        (448, 224, 2),
+    ],
+)
+def test_repair_judges_the_n_pair_under_a_dynamic_row_count(
+    columns: int, width: int, peers: int
+) -> None:
+    """The worklist's rule reads N and the tile, not M or K: the post-pass
+    judges the pair of a worklist whose row count is no compile-time constant
+    as well. The dense rule's guard on three static extents used to return
+    before the worklist was looked at, and left the refused pair."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(), _args(512, 4, columns, 256))
+        state = bound.config_spec._cute_tcgen05_config
+        assert state.matmul_compile_time_static_extents == (512, columns, 256)
+        # what the preflight plan records for a dynamic M
+        state.matmul_compile_time_static_extents = (None, columns, 256)
+        repaired = _n_pair(width)
+        with bound.env:
+            bound.config_spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["tcgen05_cluster_n"] == peers
+        assert repaired["tcgen05_grouped_worklist_mma_n"] == width
+
+
+def test_raw_seeds_name_no_n_pair_codegen_refuses() -> None:
+    """The compiler's seeds are also read as they are (the autotuner's LLM
+    prompt lists them, the search takes its choices of N peers from them), so
+    the builder names two N peers only where codegen runs them. On 896
+    columns the one width whose clusters are whole is 224, two clusters over
+    seven logical tiles, a pair codegen refuses: no seed names two peers
+    there, every width keeps its one-peer seeds, and the search has no second
+    peer to sample, which the repair would only turn into the first."""
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        spec = cpu_bind(_kernel(), _args(512, 4, 896, 256)).config_spec
+        mn = [
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+        ]
+        assert {seed["tcgen05_grouped_worklist_mma_n"] for seed in mn} == {
+            128,
+            192,
+            224,
+            256,
+        }
+        assert all(seed["tcgen05_cluster_n"] == 1 for seed in mn)
+        assert spec._flat_fields()["tcgen05_cluster_n"].choices == (1,)
+
+
 @pytest.mark.parametrize(
     "updates",
     [
@@ -319,6 +461,125 @@ def test_mn_seed_configs_are_in_a_fresh_full_search_population() -> None:
                 assert bound.to_code(raw) == bound.to_code(transferred)
         finally:
             random.setstate(rng_state)
+
+
+def test_sampled_orientation_crossings_project_onto_a_physical_mn_worklist() -> None:
+    """The two worklist orientations share the flat search coordinates.
+
+    A neighbor that crosses over carries the other orientation's row tile,
+    CTA group, fused K tile or inactive width; codegen refuses each of them.
+    The search projects such a sample onto a worklist it can render.
+    """
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        # 512 rows are whole 256-row tiles, and 512 columns complete clusters
+        # of two 256-wide peers
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args(512, 4, 512, 256))
+        spec = bound.config_spec
+        gen = spec.create_config_generation()
+
+        def seed(**values: object) -> helion.Config:
+            return next(
+                config
+                for config in spec.compiler_seed_configs
+                if all(config.get(key) == value for key, value in values.items())
+            )
+
+        mn = seed(
+            **{ORIENTATION: "mn", ROW_TILE: 128, WIDTH: 224, PANEL_ALTERNATE: None},
+            tcgen05_cluster_n=1,
+        )
+        nm_fused = seed(**{ORIENTATION: None, ROW_TILE: 224, FUSED_K: 128})
+        nm_one_cta = seed(
+            **{ORIENTATION: None, ROW_TILE: 128, FUSED_K: None}, tcgen05_cluster_m=1
+        )
+        # (start, the sampled coordinates, the projected coordinates)
+        cases: list[tuple[helion.Config, dict[str, object], dict[str, object]]] = [
+            # Only the N,M worklist issues a row tile from one CTA.
+            (mn, {"tcgen05_cluster_m": 1}, {"tcgen05_cluster_m": 2, WIDTH: 224}),
+            # ``None`` is the N,M orientation's inactive width.
+            (mn, {WIDTH: None}, {WIDTH: 256, "tcgen05_cluster_n": 1}),
+            # Only N,M fuses two logical K tiles.
+            (mn, {FUSED_K: 128}, {FUSED_K: None, WIDTH: 224}),
+            # 512 columns are not complete clusters of two 224-wide peers,
+            (mn, {"tcgen05_cluster_n": 2}, {"tcgen05_cluster_n": 1, WIDTH: 224}),
+            # but they are of two 256-wide ones: the sampled pair survives.
+            (
+                mn,
+                {WIDTH: None, "tcgen05_cluster_n": 2},
+                {WIDTH: 256, "tcgen05_cluster_n": 2},
+            ),
+            # 224 rows are an N,M tile; the nearest M,N tile is seeded here.
+            (mn, {ROW_TILE: 224}, {ROW_TILE: 256, WIDTH: 224}),
+            (
+                nm_fused,
+                {ORIENTATION: "mn"},
+                {ROW_TILE: 256, FUSED_K: None, "tcgen05_cluster_m": 2, WIDTH: 256},
+            ),
+            (
+                nm_one_cta,
+                {ORIENTATION: "mn"},
+                {ROW_TILE: 128, "tcgen05_cluster_m": 2, WIDTH: 256},
+            ),
+        ]
+        for start, sampled, projected in cases:
+            candidate = helion.Config.from_dict(start.config | sampled)
+            # An explicit config keeps the strict refusal.
+            with pytest.raises((exc.InvalidConfig, exc.BackendUnsupported)):
+                bound.to_code(candidate)
+            repaired = gen.unflatten(gen.flatten(candidate))
+            assert repaired[ORIENTATION] == "mn", sampled
+            assert {key: repaired.get(key) for key in projected} == projected, sampled
+            assert gen.unflatten(gen.flatten(repaired)) == repaired, sampled
+            assert NATIVE_WORKLIST in bound.to_code(repaired), sampled
+        with pytest.raises(exc.InvalidConfig, match="requires an N,M worklist"):
+            spec.normalized_config(helion.Config.from_dict(mn.config | {FUSED_K: 128}))
+
+
+def test_sampled_n_pair_walks_whole_clusters_of_an_even_tile_count() -> None:
+    """Two N peers of an M,N worklist walk complete clusters of the physical
+    width over an even count of the worklist's logical 128-column tiles.
+
+    384 columns are one cluster of two 192-wide peers but three logical tiles,
+    and codegen refuses the pair (the persistent scheduler would pad a partial
+    cluster): the search drops the sampled peer. A width outside the choices
+    is left to the validation, which skips the seed, instead of being divided
+    by.
+    """
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args(512, 4, 384, 256))
+        spec = bound.config_spec
+        gen = spec.create_config_generation()
+        single = next(
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.get(ORIENTATION) == "mn"
+            and seed.get(WIDTH) == 192
+            and seed.get("tcgen05_cluster_n") == 1
+        )
+        pair = helion.Config.from_dict(single.config | {"tcgen05_cluster_n": 2})
+        # An explicit config keeps the refusal.
+        with pytest.raises(exc.BackendUnsupported, match="N tile count"):
+            bound.to_code(pair)
+        repaired = gen.unflatten(gen.flatten(pair))
+        assert repaired == gen.unflatten(gen.flatten(single))
+        assert (repaired[WIDTH], repaired["tcgen05_cluster_n"]) == (192, 1)
+        assert NATIVE_WORKLIST in bound.to_code(repaired)
+        # No seeded width pairs here, so the inactive width keeps no pair.
+        crossed = gen.unflatten(
+            gen.flatten(helion.Config.from_dict(pair.config | {WIDTH: None}))
+        )
+        assert crossed["tcgen05_cluster_n"] == 1
+        assert gen.unflatten(gen.flatten(crossed)) == crossed
+        assert NATIVE_WORKLIST in bound.to_code(crossed)
+        assert all(
+            config["tcgen05_cluster_n"] == 1
+            for _, config in gen.seed_flat_config_pairs()
+            if config.get(ORIENTATION) == "mn"
+        )
+        malformed = helion.Config.from_dict(pair.config | {WIDTH: 0})
+        with pytest.raises(exc.InvalidConfig, match=WIDTH):
+            gen.unflatten(gen.flatten(malformed))
+        assert gen.user_seed_flat_config_pairs([malformed]) == []
 
 
 def test_noncanonical_reduction_does_not_receive_immutable_mn_proposals() -> None:

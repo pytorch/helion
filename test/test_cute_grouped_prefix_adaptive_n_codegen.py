@@ -696,10 +696,20 @@ def test_general_prefix_recipe_live_branch_changes_and_graph_input_preservation(
         graph.replay()
         expected = torch.full((rows, columns), float("nan"), dtype=torch.bfloat16)
         covered = torch.zeros(rows, dtype=torch.bool)
-        logical = torch.arange(rows, dtype=offset_dtype)
+        # The schedule reads its layout as the kernel's row indices do
+        # (``bound.env.index_dtype``): under 32-bit row indices the wide
+        # routing's starts of -2**35 and -2**35 + 128 are rows 0 and 128, and
+        # its second extent, 2**35 + 128, is 128 rows. Under 64-bit row
+        # indices (``HELION_INDEX_DTYPE=int64``) they are the values they
+        # hold: the two groups lie in front of row 0 and store nothing.
+        index_dtype = bound.env.index_dtype
+        logical = torch.arange(rows, dtype=index_dtype)
         for group, (raw_start, raw_end) in enumerate(pairwise(routing)):
-            start = torch.tensor(raw_start, dtype=offset_dtype)
-            length = torch.tensor(raw_end, dtype=offset_dtype) - start
+            wide_start = torch.tensor(raw_start, dtype=offset_dtype)
+            start = wide_start.to(index_dtype)
+            length = (torch.tensor(raw_end, dtype=offset_dtype) - wide_start).to(
+                index_dtype
+            )
             indices = start + logical
             valid = (logical < length) & (indices >= 0) & (indices < rows)
             selected = indices[valid].long()

@@ -1,11 +1,13 @@
 """CPU render pins for the tcgen05 role-local persistent-loop families of a
 plain GEMM (the grouped families are in ``test_cute_role_local_grouped_renders``).
 
-Each test binds one kernel on the fake sm100 target the DeepGEMM-selected
-tests use, renders one explicit ``helion.Config``, checks the marker that
-proves the render reached its builder in
+Each family test binds one kernel on the fake sm100 target the
+DeepGEMM-selected tests use, renders one explicit ``helion.Config``, checks
+the marker that proves the render reached its builder in
 ``helion/_compiler/cute/tcgen05/scheduler_pids.py``, and journals the whole
-render in ``test_cute_role_local_renders.expected_cute``:
+render in ``test_cute_role_local_renders.expected_cute`` (the refusal of a
+kernel with products in two K loops, and the order of the TMEM permit
+calls, journal nothing):
 
 * F1 ``_build_role_local_while``: per-role ``StaticPersistentTileScheduler``
   (cluster_m 1 / 2, without the PDL wait) and the one-shot form.
@@ -21,6 +23,7 @@ render in ``test_cute_role_local_renders.expected_cute``:
 from __future__ import annotations
 
 import ast
+import functools
 from types import SimpleNamespace
 
 import numpy as np
@@ -30,6 +33,7 @@ import torch
 from test.cute_population_contracts import tcgen05_mma_support
 
 import helion
+from helion import exc
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_ACC_WAIT_PLACEMENT_BEFORE_SUBTILE_LOOP,
 )
@@ -101,6 +105,83 @@ def _residual_matmul(
     return out
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _two_k_loop_matmuls(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two plain products in two K loops over one registered block."""
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    other = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            second = torch.addmm(second, c[tile_m, tile_k], d[tile_k, tile_n])
+        other[tile_m, tile_n] = second.to(other.dtype)
+    return out, other
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _one_k_loop_matmuls(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor, d: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two plain products in one K loop."""
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    other = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        second = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            second = torch.addmm(second, c[tile_m, tile_k], d[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        other[tile_m, tile_n] = second.to(other.dtype)
+    return out, other
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _repeated_matmul(
+    a: torch.Tensor, b: torch.Tensor, count: torch.Tensor
+) -> torch.Tensor:
+    """One plain product, run again while a counter on the device asks."""
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.zeros((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        i = hl.zeros([], dtype=torch.int32)
+        while i < count[0]:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = out[tile_m, tile_n] + acc.to(out.dtype)
+            i = i + 1
+    return out
+
+
+def _tmem_permit_calls(tree: ast.AST) -> list[str]:
+    """The TMEM ``allocate`` and ``relinquish_alloc_permit`` calls under
+    ``tree``, in the order of the source."""
+    calls = [
+        (node.lineno, node.col_offset, node.func.attr)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in ("allocate", "relinquish_alloc_permit")
+        and "tmem_allocator" in ast.unparse(node.func.value)
+    ]
+    return [name for _line, _column, name in sorted(calls)]
+
+
 def _gemm_args(m: int, n: int, k: int) -> tuple[torch.Tensor, ...]:
     return (
         torch.empty((m, k), dtype=torch.bfloat16),
@@ -132,6 +213,13 @@ _SCHEDULER_WARP: dict[str, object] = {
     "tcgen05_warp_spec_scheduler_warps": 1,
 }
 _TWO_CTA: dict[str, object] = {"block_sizes": [256, 256, 128], "tcgen05_cluster_m": 2}
+
+
+@functools.cache
+def _flat_two_k_loop_render() -> str:
+    """The flat render of ``_two_k_loop_matmuls``, which two tests read."""
+    args = (*_gemm_args(128, 128, 64), *_gemm_args(128, 128, 64))
+    return _render(_two_k_loop_matmuls, args, _config(pid_type="flat"))
 
 
 def _render(
@@ -438,3 +526,51 @@ class TestRoleLocalRenders(RenderPins):
             ),
         )
         self._pin(code, CLC_BIDX, CLC_PEER_BROADCAST, CLC_PEER_N)
+
+    def test_products_of_two_k_loops_take_no_role_local_body(self) -> None:
+        # The warp roles walk the tiles of one K loop. A second loop's
+        # products asserted in codegen under a TMA store and hung on the
+        # device under a direct one; both are refused by name. A flat
+        # config runs both products on tcgen05.
+        args = (*_gemm_args(128, 128, 64), *_gemm_args(128, 128, 64))
+        for store in ({}, {"tcgen05_c_store_mode": "direct"}):
+            with self.assertRaisesRegex(
+                exc.BackendUnsupported, "runs the products of one K loop"
+            ):
+                _render(_two_k_loop_matmuls, args, _config(**store))
+        code = _flat_two_k_loop_render()
+        self.assertIn("nvgpu.tcgen05", code)
+        self.assertEqual(code.count("cute.gemm("), 2)
+        self.assertNotIn(F1_TILE_SCHEDULER, code)
+        # Two products of one K loop take no tcgen05 (the loop is no MMA
+        # candidate) and still compile under the persistent config; a
+        # second registration from one loop is test_cute_device_state.py's.
+        code = _render(_one_k_loop_matmuls, args, _config())
+        self.assertNotIn("nvgpu.tcgen05", code)
+
+    def test_tmem_allocations_after_the_permit_is_given_up(self) -> None:
+        # KNOWN_GAPS.md, cute-tcgen05-allocation-after-relinquish: the plain
+        # path gives up the TMEM allocation permit right after each
+        # allocation. The flat products of two K loops allocate again after
+        # it, and so does one product in a loop the CTA runs again.
+        self.assertEqual(
+            _tmem_permit_calls(ast.parse(_flat_two_k_loop_render())),
+            ["allocate", "relinquish_alloc_permit"] * 2,
+        )
+        tree = ast.parse(
+            _render(
+                _repeated_matmul,
+                (*_gemm_args(128, 128, 64), torch.full([1], 2, dtype=torch.int32)),
+                _config(pid_type="flat"),
+            )
+        )
+        # The device counter's loop is the render's one `while`; both calls
+        # are in its body.
+        (loop,) = [node for node in ast.walk(tree) if isinstance(node, ast.While)]
+        self.assertEqual(
+            _tmem_permit_calls(ast.Module(body=loop.body, type_ignores=[])),
+            ["allocate", "relinquish_alloc_permit"],
+        )
+        self.assertEqual(
+            _tmem_permit_calls(tree), ["allocate", "relinquish_alloc_permit"]
+        )
