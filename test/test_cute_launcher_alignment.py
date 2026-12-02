@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import gc
 import inspect
 import struct
 import threading
@@ -18,7 +19,9 @@ import torch
 
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_launcher import mock_cute_launcher_runtime
+from helion.runtime.cute import fast_relaunch
 from helion.runtime.cute import launcher
+from helion.runtime.cute.arg_signature import _CuteLastScalarArgGuard
 
 # Not a cpu_only module: test_fast_relaunch_capi_executor_raises_cuda_errors
 # and test_fast_relaunch_reads_the_status_of_its_own_launch raise the DSL's
@@ -1052,6 +1055,334 @@ def test_cxx_tensor_guards_take_a_parameter_as_its_own_type() -> None:
 
     for other in (weight.detach().as_subclass(Subclass), Derived(torch.empty((8,)))):
         assert launcher._cute_cxx_tensor_guards((other,), tensor_guards) is None
+
+
+_GENERAL = fast_relaunch.CuteFastRelaunch.launch_general
+
+
+class _RecordingEntry:
+    """A C entry of a packed launch: records the pointer behind the cell of
+    its first argument, the second argument's by-value pointer and the
+    stream, and answers the launch with ``error_code``."""
+
+    def __init__(self, cell: ctypes.c_uint64, result: ctypes.c_int32) -> None:
+        self.cell = cell
+        self.result = result
+        self.error_code = 0
+        self.failure: Exception | None = None
+        self.calls: list[tuple[int, int | None, int | None]] = []
+
+    def __call__(self, packed: ctypes.Array[ctypes.c_void_p]) -> None:
+        if self.failure is not None:
+            raise self.failure
+        self.calls.append((self.cell.value, packed[1], packed[2]))
+        self.result.value = self.error_code
+
+
+class _MarshallingExecutor:
+    """An executor that is no ``JitExecutor``: the launch packs its own
+    arguments."""
+
+    def run_compiled_program(self, exe_args: list[object]) -> str:
+        return "launched"
+
+
+def _hand_built_fastpath(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    packed: bool = True,
+    alias_guard: object | None = None,
+    cuda_result: bool = True,
+) -> tuple[Any, _RecordingEntry]:
+    """The relaunch state of the launch ``(a, 3, b, 0.0)`` over real CPU
+    tensors, which the C++ guard takes: ``a`` of 64 FP32 elements at a
+    16-byte boundary, behind a by-reference cell, and ``b`` of 8 int64
+    elements in a by-value slot beside the stream's."""
+    pytest.importorskip("torch._C._dynamo.guards")
+    _mock_cuda_driver(monkeypatch)
+    a = torch.empty(64)
+    b = torch.empty(8, dtype=torch.int64)
+    args = (a, 3, b, 0.0)
+    tensor_guards = (
+        (0, "cpu", None, a.dtype, (64,), (1,), 16),
+        (2, "cpu", None, b.dtype, (8,), (1,), 1),
+    )
+    cell = ctypes.c_uint64(0)
+    result = ctypes.c_int32(0)
+    packed_args = (ctypes.c_void_p * 3)()
+    packed_args[0] = ctypes.addressof(cell)
+    packed_args[2] = 0xD00
+    entry = _RecordingEntry(cell, result)
+    fastpath = fast_relaunch.CuteFastRelaunch(
+        executor=_MarshallingExecutor(),
+        exe_args=[None, None, None],
+        tensor_guards=tensor_guards,
+        scalar_guards=(
+            _CuteLastScalarArgGuard(1, False, "int", 3),
+            _CuteLastScalarArgGuard(3, False, "float", (0.0).hex()),
+        ),
+        constexpr_flags=(False, False, False, False),
+        tensor_slots=((0, None, cell), (2, 1, None)),
+        by_ref_writers=[],
+        by_val_slots=[2],
+        arg_count=4,
+        grid=(1, 1, 1),
+        block=(32, 1, 1),
+        compile_options=None,
+        device_index=0,
+        last_raw=0xD00,
+        keepalive=(),
+        packed_launch=(
+            fast_relaunch.PackedLaunch(
+                packed_args=packed_args,
+                capi_func=entry,
+                cuda_result=result if cuda_result else None,
+                cuda_error=lambda code: RuntimeError(f"CUDA error {code}"),
+            )
+            if packed
+            else None
+        ),
+        alias_guard=cast("Any", alias_guard),
+        cxx_guards=fast_relaunch.cxx_tensor_guards(args, tensor_guards),
+    )
+    assert fastpath.cxx_check is not None
+    return fastpath, entry
+
+
+def _fresh_launch(
+    a: torch.Tensor | None = None,
+    scalar: object = 3,
+    b: torch.Tensor | None = None,
+    zero: object = 0.0,
+) -> tuple[object, ...]:
+    return (
+        torch.empty(64) if a is None else a,
+        scalar,
+        torch.empty(8, dtype=torch.int64) if b is None else b,
+        zero,
+    )
+
+
+def test_a_packed_relaunch_is_written_out_as_straight_line_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A launch that the C++ guard checks and a C-API entry takes gets its
+    guards and pokes as code of its own (``fast_relaunch.compile_relaunch``):
+    the pointers reach the cell and the slot that the general method writes,
+    and what its exact tests do not accept goes to the general method."""
+    fastpath, entry = _hand_built_fastpath(monkeypatch)
+    assert fastpath.relaunch is not _GENERAL
+    assert fastpath.relaunch.__name__ == "relaunch"
+    args = _fresh_launch()
+    assert fastpath.launch(args) == (True, 0)
+    assert entry.calls == [(args[0].data_ptr(), args[2].data_ptr(), 0xD00)]
+    # The compiled alignment of ``a`` (16 bytes) is tested on its pointer;
+    # ``b`` has none to keep.
+    entry.calls.clear()
+    assert fastpath.launch(_fresh_launch(a=torch.empty(65)[1:])) == (False, None)
+    odd = torch.empty(9, dtype=torch.int64)[1:]
+    assert fastpath.launch(_fresh_launch(b=odd)) == (True, 0)
+    assert [call[1] for call in entry.calls] == [odd.data_ptr()]
+    # A scalar of another value, of another type, or a zero of the other
+    # sign: the general method's normalizing guard declines each.
+    entry.calls.clear()
+    for other in (
+        _fresh_launch(scalar=4),
+        _fresh_launch(scalar=3.0),
+        _fresh_launch(scalar=True),
+        _fresh_launch(zero=-0.0),
+        _fresh_launch(zero=0),
+        _fresh_launch(zero=float("nan")),
+    ):
+        assert fastpath.launch(other) == (False, None)
+    # Metadata that the C++ guard does not accept: the Python guard of the
+    # general method decides.  It declines another dtype and takes a tensor
+    # that differs in ``requires_grad`` alone, which only the C++ guard pins.
+    assert fastpath.launch(_fresh_launch(a=torch.empty(64, dtype=torch.float64))) == (
+        False,
+        None,
+    )
+    assert not entry.calls
+    tracked = torch.empty(64, requires_grad=True)
+    assert fastpath.launch(_fresh_launch(a=tracked)) == (True, 0)
+    assert [call[0] for call in entry.calls] == [tracked.data_ptr()]
+    # What a caller replaces on the state after construction is read at the
+    # call: the C++ check, and through ``torch._C`` the current stream, which
+    # lands in the stream's slot.
+    entry.calls.clear()
+    seen: list[tuple[object, ...]] = []
+    check = fastpath.cxx_check
+
+    def spying_check(*tensors: object) -> bool:
+        seen.append(tensors)
+        return check(*tensors)
+
+    fastpath.cxx_check = spying_check
+    args = _fresh_launch()
+    assert fastpath.launch(args) == (True, 0)
+    assert seen == [(args[0], args[2])]
+    # A launch asks it once, also where the general method goes on to
+    # decide: after it declined, and after a scalar's exact test did.
+    for declined in (
+        _fresh_launch(a=torch.empty(64, requires_grad=True)),
+        _fresh_launch(scalar=4),
+    ):
+        seen.clear()
+        fastpath.launch(declined)
+        assert seen == [(declined[0], declined[2])]
+    # A changed stream lands in the stream's slot, by the written-out code:
+    # the C++ check is asked and accepts.
+    entry.calls.clear()
+    seen.clear()
+    monkeypatch.setattr(torch._C, "_cuda_getCurrentRawStream", lambda device: 0xE00)
+    args = _fresh_launch()
+    assert fastpath.launch(args) == (True, 0)
+    assert seen == [(args[0], args[2])]
+    assert [call[2] for call in entry.calls] == [0xE00]
+    assert fastpath.last_raw == 0xE00
+    # Without the C++ check the general method launches.
+    fastpath.cxx_check = None
+    assert fastpath.launch(_fresh_launch()) == (True, 0)
+    assert [call[2] for call in entry.calls] == [0xE00, 0xE00]
+
+
+def _relaunch_outcome(
+    entry: _RecordingEntry, launch: Any, args: tuple[object, ...]
+) -> tuple[object, ...]:
+    """What a relaunch answers or raises, and what reached the entry."""
+    entry.calls.clear()
+    try:
+        answer: object = launch(args)
+    except Exception as error:
+        answer = (type(error).__name__, str(error))
+    return (answer, *entry.calls)
+
+
+def test_the_straight_line_relaunch_answers_as_the_general_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Argument by argument: the same answer or error, the same arguments at
+    the entry."""
+    fastpath, entry = _hand_built_fastpath(monkeypatch)
+    assert fastpath.relaunch is not _GENERAL
+
+    def outcome(launch: Any, args: tuple[object, ...]) -> tuple[object, ...]:
+        return _relaunch_outcome(entry, launch, args)
+
+    a = torch.empty(64)
+    b = torch.empty(8, dtype=torch.int64)
+    launches = [
+        (a, 3, b, 0.0),
+        (torch.empty(65)[1:], 3, b, 0.0),
+        (a, 3, torch.empty(9, dtype=torch.int64)[1:], 0.0),
+        (a, 4, b, 0.0),
+        (a, True, b, 0.0),
+        (a, 3, b, -0.0),
+        (a, 3, b, float("nan")),
+        (a.double(), 3, b, 0.0),
+        (a[:32], 3, b, 0.0),
+        (torch.empty(64, requires_grad=True), 3, b, 0.0),
+        (torch.nn.Parameter(torch.empty(64)), 3, b, 0.0),
+        (a, 3, a, 0.0),
+        (3, a, b, 0.0),
+    ]
+    for args in launches:
+        assert outcome(fastpath.launch, args) == outcome(fastpath.launch_general, args)
+    # A stream that changes between the launches of each: both write it into
+    # the stream's slot and remember it.
+    for raw, launch in (
+        (0xE00, fastpath.launch),
+        (0xF00, fastpath.launch_general),
+        (0xE00, fastpath.launch_general),
+        (0xF00, fastpath.launch),
+    ):
+        monkeypatch.setattr(
+            torch._C, "_cuda_getCurrentRawStream", lambda device, raw=raw: raw
+        )
+        answer, call = outcome(launch, launches[0])
+        assert answer == (True, 0) and cast("tuple[int, ...]", call)[2] == raw
+        assert fastpath.last_raw == raw
+    # An error code of the launch.
+    entry.error_code = 7
+    assert outcome(fastpath.launch, launches[0]) == outcome(
+        fastpath.launch_general, launches[0]
+    )
+    assert outcome(fastpath.launch, launches[0])[0] == ("RuntimeError", "CUDA error 7")
+
+
+def test_the_straight_line_relaunch_wraps_an_entry_failure_as_the_general_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # (Before the launcher's import seam is mocked: the wrapper is the DSL's.)
+    pytest.importorskip("cutlass.base_dsl.common")
+    fastpath, entry = _hand_built_fastpath(monkeypatch)
+    assert fastpath.relaunch is not _GENERAL
+    entry.failure = OSError("the entry failed")
+    args = _fresh_launch()
+    crashed = _relaunch_outcome(entry, fastpath.launch, args)
+    assert crashed == _relaunch_outcome(entry, fastpath.launch_general, args)
+    assert cast("tuple[str, str]", crashed[0])[0] == "DSLRuntimeError"
+
+
+def test_a_relaunch_of_another_shape_keeps_the_general_method(
+    monkeypatch: pytest.MonkeyPatch, fake_runtime: list[_Pointer]
+) -> None:
+    """Without the packed arguments of a C-API entry, with an alias guard,
+    or without the C++ guard (a tensor of another type): the general
+    method, which reads those branches from the state."""
+    begins: list[tuple[int, ...]] = []
+    alias_guard = SimpleNamespace(indices=(0, 2), check_begins=begins.append)
+    for options in ({"packed": False}, {"alias_guard": alias_guard}):
+        fastpath, _entry = _hand_built_fastpath(monkeypatch, **options)
+        assert fastpath.relaunch is _GENERAL
+    args = _fresh_launch()
+    assert fastpath.launch(args) == (True, 0)
+    assert begins == [(args[0].data_ptr(), args[2].data_ptr())]
+    # A launch without a result to read has its own return.
+    fastpath, entry = _hand_built_fastpath(monkeypatch, cuda_result=False)
+    assert fastpath.relaunch is not _GENERAL
+    assert fastpath.launch(_fresh_launch()) == (True, None)
+    assert fastpath.launch_general(_fresh_launch()) == (True, None)
+    assert len(entry.calls) == 2
+    kernel = SimpleNamespace()
+    original = _cuda_tensor(0x1000)
+    launch = launcher._build_cute_schema_and_args(kernel, (original,), (1, 1, 1))
+    mocked = launcher._cute_build_fast_relaunch(
+        kernel,
+        (original,),
+        (1, 1, 1),
+        (32, 1, 1),
+        None,
+        launch,
+        _compiled(_Executor(False), False),
+    )
+    assert mocked is not None and mocked.cxx_check is None
+    assert mocked.relaunch is _GENERAL
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_a_dropped_relaunch_state_is_freed_at_once(
+    monkeypatch: pytest.MonkeyPatch, packed: bool
+) -> None:
+    """Neither the written-out relaunch nor the general method holds the
+    state that holds it: dropping the state
+    (``launch_caches.drop_relaunch_state``) frees its executor and its
+    packed arguments without the cyclic collector."""
+    fastpath, entry = _hand_built_fastpath(monkeypatch, packed=packed)
+    assert (fastpath.relaunch is _GENERAL) is not packed
+    assert fastpath.launch(_fresh_launch()) == (True, 0 if packed else "launched")
+    # (The state has slots and takes no weak reference: what it holds does.)
+    held = [weakref.ref(fastpath.executor), weakref.ref(entry)]
+    if packed:
+        held.append(weakref.ref(fastpath.relaunch))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        del fastpath, entry
+        assert [reference() for reference in held] == [None] * len(held)
+    finally:
+        if enabled:
+            gc.enable()
 
 
 def test_standalone_alignment_guard_uses_the_classifiers_32_byte_residue() -> None:
