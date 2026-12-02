@@ -54,6 +54,8 @@ from helion._testing.metal_fragment import online_rescale_ref
 from helion._testing.metal_fragment import row_lse
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import two_groups
+from helion._testing.metal_fragment import two_range_attention
+from helion._testing.metal_fragment import two_range_reference
 from helion._testing.metal_fragment import views_epilogue
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.finite_search import FiniteSearch
@@ -109,6 +111,33 @@ def _run(
     """Compile and run ``kernel`` at ``config``; its output and its MSL."""
     out, _, msl = run_with_msl(kernel, args, config)
     return cast("torch.Tensor", out), msl
+
+
+#: ``two_range_attention``'s configs on the GPU: over 1 and 2 SIMD groups,
+#: and staged, loaded a tile ahead or not.
+_TWO_RANGE_KNOBS: tuple[dict[str, object], ...] = (
+    {},
+    {"metal_fragment_row_split": 2},
+    {"metal_fragment_stage": True},
+    {"metal_fragment_stage": True, "range_num_stages": [2, 2]},
+)
+
+
+def _two_ranges(test: unittest.TestCase, knobs: tuple[dict[str, object], ...]) -> None:
+    """``two_range_attention`` on the GPU at tiles of 32 under each of
+    ``knobs``, half inputs, against its float64 reference: the second
+    loop's accumulator copied from the first's in registers."""
+    args = tuple(
+        torch.randn(*shape, device=DEVICE, dtype=torch.float16)
+        for shape in ((2, 32, 64), (2, 80, 64), (2, 80, 64), (2, 48, 64), (2, 48, 64))
+    )
+    ref = two_range_reference(*args)
+    for extra in knobs:
+        with test.subTest(**extra):
+            config = fragment_config([32, 32, 32], **extra)
+            out, msl = _run(two_range_attention, args, config)
+            torch.testing.assert_close(out.cpu().double(), ref, atol=1e-2, rtol=1e-2)
+            test.assertRegex(msl, r"\n\s*(\w+)\[0\] = acc\[0\];")
 
 
 @helion.kernel(backend="metal", static_shapes=False)
@@ -373,6 +402,14 @@ class TestFragmentMma(unittest.TestCase):
 
     def _close(self, out: torch.Tensor, ref: torch.Tensor, tol: float = 1e-2) -> None:
         torch.testing.assert_close(out.cpu().double(), ref.double(), atol=tol, rtol=tol)
+
+    def test_two_ranges(self) -> None:
+        """Attention over two key ranges in turn (``two_range_attention``):
+        the second range's loop starts from the first's accumulator, row
+        max and sum, both ranges with a tail (80 and 48 keys in tiles of
+        32), over 1 and 2 SIMD groups, and with k and v from threadgroup
+        tiles that the two loops share, loaded a tile ahead or not."""
+        _two_ranges(self, _TWO_RANGE_KNOBS)
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``): groups of 37, 0, 64 and
@@ -1312,6 +1349,11 @@ class TestFragmentNax(unittest.TestCase):
                 self._close(cast("torch.Tensor", out), ref, tol=2e-2)
                 self._close(cast("torch.Tensor", lse), ref_lse, tol=2e-2)
                 self._assert_nax(msl)
+
+    def test_two_ranges(self) -> None:
+        """Attention over two key ranges in turn (``two_range_attention``)
+        on the 16x16 atom, as on the 8x8 one."""
+        _two_ranges(self, _TWO_RANGE_KNOBS)
 
     def test_causal_attention(self) -> None:
         """``examples/attention.py``'s causal_attention (bfloat), whose mask

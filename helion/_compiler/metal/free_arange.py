@@ -713,8 +713,13 @@ def check_free_lanes(
             owned.update((a, b))
         for level in group.levels:
             owned.update((level.arg, level.placeholder, level.exit, level.phi))
-        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread.
-        if group.seed is not None and group.seed.target is _mpp_coop:
+        # A ``_mpp_coop`` seed is staged from the Scalar layout, by thread,
+        # unless it carries another group's result in registers.
+        if (
+            group.seed is not None
+            and group.seed.target is _mpp_coop
+            and group.seed not in mpp_plan.carried
+        ):
             owned.discard(group.seed)
     for block_id in laned:
         why = (
