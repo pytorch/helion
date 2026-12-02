@@ -236,6 +236,8 @@ class HelionCSEProxy(CSEProxy):
             args = (*args[:first], kernel.as_tensor(args[first]), *args[first + 1 :])
         args = kernel.align_args(args)
         result = super()._default(name, args, kwargs)
+        if name == "where" and isinstance(result, CSEVariable):
+            kernel.note_exact_select(result, args[1], args[2])
         if (
             isinstance(result, CSEVariable)
             and name == "constant"
@@ -390,6 +392,17 @@ def significand_bits(dtype: torch.dtype) -> int:
     """The significand bits of float `dtype`, the implicit one included: 8 for
     bfloat16, 11 for float16, 24 for float32 (eps is 2**(1 - bits))."""
     return 1 - int(math.log2(torch.finfo(dtype).eps))
+
+
+def binade_sums_exact(dtype: torch.dtype, rdim: int) -> bool:
+    """Whether values of float `dtype` that share an exponent, a constant rdim
+    among them, sum exactly over an rdim of `rdim` values in float32 in any
+    order: a float16 or bfloat16 whose significand bits and
+    ceil(log2(rdim)) fit float32's 24. A BatchNorm over a bf16
+    [4, 448, 28, 28] reads channels of 3136 values, 8 + 12 bits."""
+    return dtype in (torch.float16, torch.bfloat16) and significand_bits(dtype) + (
+        rdim - 1
+    ).bit_length() <= significand_bits(torch.float32)
 
 
 def exact_cast(src: torch.dtype | None, dst: torch.dtype | None) -> bool:
@@ -724,8 +737,14 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # (HelionCSEProxy.to_dtype()).
         self.cast_sources: dict[str, CSEVariable] = {}
         # The 16-bit float of each load upcast to the compute type, by the
-        # load's name (load()).
+        # load's name (load()), and of each select whose values all are such
+        # loads (note_exact_select(), masked()): a cat's parts, each behind
+        # its channel range.
         self.upcast_loads: dict[str, torch.dtype] = {}
+        # Whether every sum the kernel reduces over its rdim adds 16-bit
+        # values (exact_binade_sums()), its Welford reductions' means too
+        # (reduction(), rdim_reads_sum_exactly()).
+        self.rdim_sums_exact = True
         self.accumulator_count = 0
         self.has_fp32_dot = False
         # The 16-bit dtypes of the dots' operands (split_k_reduction).
@@ -3091,7 +3110,17 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             # Proven false, as cat's mask for the sink over those tiles: the
             # value is `other`, and Helion drops the body's unused loads.
             return V.ops.constant(other, result.dtype)
-        return V.ops.where(mask, result, V.ops.constant(other, result.dtype))
+        selected = V.ops.where(mask, result, V.ops.constant(other, result.dtype))
+        # A masked 16-bit load whose `other` (a cat's 0.0) the 16-bit dtype
+        # holds selects 16-bit values (exact_binade_sums()).
+        half = self.upcast_loads.get(result.name)
+        if (
+            half is not None
+            and isinstance(selected, CSEVariable)
+            and float(torch.tensor(float(other), dtype=half)) == float(other)
+        ):
+            self.upcast_loads[selected.name] = half
+        return selected
 
     def check_bounds(
         self, expr: sympy.Expr, size: sympy.Expr, lower: bool, upper: bool
@@ -3262,6 +3291,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         cache_key = (src_dtype, reduction_type, value)
         if cache_key in self.cse.reduction_cache:
             return self.cse.reduction_cache[cache_key]
+        # A sum or Welford mean of 16-bit values is exact within a binade in
+        # any order (exact_binade_sums()); a Welford reduction's centered
+        # squares then are 0 over a constant rdim, whose mean is exact. Any
+        # other value, and any other reduction whose rounding depends on the
+        # order of its terms, may round differently in another order
+        # (rdim_reads_sum_exactly()).
+        if reduction_type in ("sum", "welford_reduce"):
+            self.rdim_sums_exact &= not isinstance(value, tuple) and (
+                self.exact_binade_sums(value)
+            )
+        elif reduction_type not in ("max", "min", "argmax", "argmin", "any"):
+            self.rdim_sums_exact = False
         values = [
             self.over_tile_r(upcast(v))
             for v in (value if isinstance(value, tuple) else (value,))
@@ -3923,19 +3964,48 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             self.cooperative_reduction,
         )
 
+    def note_exact_select(self, result: CSEVariable, a: object, b: object) -> None:
+        """Keep `result`, a where() of `a` and `b`, among the 16-bit loads
+        upcast to float32 (upcast_loads) where both are of one 16-bit dtype:
+        the select of a cat's parts by channel,
+            tmp23 = torch.where(tmp7, tmp8, tmp22)
+        whose values are the parts' (exact_binade_sums())."""
+        halves = {
+            self.upcast_loads.get(value.name)
+            if isinstance(value, CSEVariable)
+            else None
+            for value in (a, b)
+        }
+        if len(halves) == 1 and (half := halves.pop()) is not None:
+            self.upcast_loads[result.name] = half
+
     def exact_binade_sums(self, value: CSEVariable) -> bool:
         """Whether values of `value` that share an exponent, a constant rdim
         among them, sum exactly over the rdim in float32 in any order: `value`
-        is a float16 or bfloat16 load upcast to float32 (load()), and its
-        significand bits and ceil(log2(rdim)) fit float32's 24. A BatchNorm
-        over a bf16 [4, 448, 28, 28] reads channels of 3136 values, 8 + 12
-        bits. Values spread over more binades can round (welford())."""
+        is a float16 or bfloat16 load upcast to float32 (load()) whose sums
+        binade_sums_exact() says are exact. Values spread over more binades
+        can round (welford())."""
         dtype = self.upcast_loads.get(value.name)
         rdim = static_int(self.numels["r0_"])
-        if dtype is None or rdim is None:
-            return False
-        bits = significand_bits(dtype) + (rdim - 1).bit_length()
-        return bits <= significand_bits(torch.float32)
+        return dtype is not None and rdim is not None and binade_sums_exact(dtype, rdim)
+
+    def rdim_reads_sum_exactly(self) -> bool:
+        """Whether every tensor the kernel loads along its rdim (rdim_reads)
+        holds values whose sums over the rdim are exact within a binade in
+        float32 in any order (binade_sums_exact()): float16 or bfloat16, as
+        the inputs of a bf16 model's BatchNorms are; and whether the values
+        its sums and Welford means add are those values (rdim_sums_exact,
+        reduction()). A product of them would not be: in a BatchNorm of
+        x.float() * 0.7 over a bf16 x, a constant channel's values carry
+        float32 significands, and a chain of their adds rounds."""
+        rdim = static_int(self.numels["r0_"])
+        names = OrderedSet(name for reads in self.rdim_reads.values() for name in reads)
+        return (
+            rdim is not None
+            and bool(names)
+            and all(binade_sums_exact(V.graph.get_dtype(name), rdim) for name in names)
+            and self.rdim_sums_exact
+        )
 
     def first_kernel_of_layout_split(self) -> bool:
         """Whether the node being generated is the first kernel of a layout

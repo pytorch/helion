@@ -1924,6 +1924,45 @@ class TestLayoutSplit(TestCase):
                 )
                 self.assertEqual(len(sources), kernels)
 
+    def test_batch_norm_over_a_cat_holds_a_power_of_two_rdim_in_one_block(self):
+        # A training BatchNorm over a cat of channels of 128 images of 8 x 8
+        # (rdim 8192, a power of two, which no reduction loop rolls) is one
+        # block where stock compiles it persistent and the backend holds its
+        # masked rdim whole (HelionScheduling.rolls_factory_rdim()): the form
+        # of stock's persistent kernel, each part loaded behind its channel
+        # range over the flat rdim. It looped over tile_r before.
+        def cat_bn(a, b, weight, bias, mean, var):
+            x = torch.cat([a, b], 1)
+            return torch.relu(F.batch_norm(x, mean, var, weight, bias, True, 0.1))
+
+        a = cuda_tensor(128, 16, 8, 8, dtype=torch.bfloat16)
+        b = cuda_tensor(128, 96, 8, 8, dtype=torch.bfloat16)
+        params = [cuda_tensor(112) for _ in range(4)]
+        (source,) = helion_sources(cat_bn, a, b, *params)
+        self.assertIn("rdim = hl.zeros([tile_x, 8192]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
+        self.assertEqual(source.count("extra_mask="), 2)
+        # A float32 input keeps the loop: the block's sums would fold a
+        # thread's lanes in one chain (HelionKernel.rdim_reads_sum_exactly()).
+        a = cuda_tensor(128, 16, 8, 8)
+        b = cuda_tensor(128, 96, 8, 8)
+        (source,) = helion_sources(cat_bn, a, b, *params)
+        self.assertIn("for tile_r in hl.tile(8192):", source)
+
+        # So does a bf16 input scaled in float32 before its BatchNorm: its
+        # sums add float32 products, not the loads' 16-bit values
+        # (HelionKernel.rdim_sums_exact); the unscaled one is one block.
+        def scaled_bn(x):
+            return F.batch_norm(x.float() * 0.7, None, None, training=True)
+
+        x = cuda_tensor(16, 64, 8, 16, dtype=torch.bfloat16)
+        (source,) = helion_sources(scaled_bn, x)
+        self.assertIn("for tile_r in hl.tile(2048):", source)
+        (source,) = helion_sources(
+            lambda x: F.batch_norm(x.float(), None, None, training=True), x
+        )
+        self.assertNotIn("for tile_r", source)
+
     def test_rdim_operand_bytes(self):
         # The bytes of an element of each tensor a bf16 BatchNorm's own
         # kernel reads along its rdim. A ResNet block's reads x and its
