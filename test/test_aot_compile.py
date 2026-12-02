@@ -8,12 +8,14 @@ import sys
 import tempfile
 from unittest.mock import patch
 
+import pytest
 import torch
 
 import helion
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
+from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfCudaCapabilityLessThan
@@ -46,6 +48,7 @@ _TRITON_RUNTIME_EMBEDDING = (
 )
 
 
+@pytest.mark.cpu_only
 @onlyBackends(["triton", "cute"])
 @skipIfCute(_TRITON_RUNTIME_EMBEDDING)
 class TestAOTRuntimeEmbedding(TestCase):
@@ -77,6 +80,25 @@ class TestAOTRuntimeEmbedding(TestCase):
                     "",
                     Path(tmp),
                 )
+
+    def test_host_code_calls_functions_of_helion(self) -> None:
+        """A kernel's host code may call ``helion.cdiv`` and
+        ``helion.next_power_of_2``. The file is written without the package,
+        so its ``helion`` namespace carries the two functions; a file whose
+        host code calls neither has the namespace as before."""
+        code = (
+            "import helion\n\n"
+            "def _helion_chunk():\n"
+            "    pass\n\n"
+            "def chunk(k, parts):\n"
+            "    return helion.next_power_of_2(helion.cdiv(k, parts))\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file("chunk", [code], "", Path(tmp))
+            self.assertNotIn("import helion", path.read_text())
+            self.assertEqual(import_path(path).chunk(100, 3), 64)
+            plain = generate_standalone_file("add", [_synthetic_code()], "", Path(tmp))
+            self.assertNotIn("_make_helion_functions", plain.read_text())
 
 
 @helion.kernel(

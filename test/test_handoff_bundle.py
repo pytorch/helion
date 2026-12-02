@@ -578,10 +578,17 @@ def test_cute_handoff_with_callable_bool_and_float_arguments(
     assert "check: bool=True, scale: float=1.0, shift: float=0.0" in ast.unparse(
         entry.args
     )
-    validate = ast.unparse(entry.body[0])
-    assert validate.startswith("_standalone_validate_args((x, y, check, scale, shift),")
-    assert validate.endswith(
-        "('constant', True), ('constant', 1.0), ('scalar', 'float')))"
+    assert ast.unparse(entry.body[0]) == (
+        "_standalone_validate_args((x, y, check, scale, shift), _STANDALONE_ARGUMENTS)"
+    )
+    schema = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "_STANDALONE_ARGUMENTS"
+    )
+    assert ast.unparse(schema.value).endswith(
+        "('constant', True), ('constant', 1.0), ('scalar', 'float'))"
     )
     assert "_source_module" not in source
     result = bundle.run_agent(lambda workspace: dict(workspace.sources), repetitions=1)

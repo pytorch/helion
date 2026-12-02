@@ -23,10 +23,13 @@ from helion._compiler.cute.standalone import _concretize_needed_scalars
 from helion._compiler.cute.standalone import _drop_parameters
 from helion._compiler.cute.standalone import _fit_repro_call
 from helion._compiler.cute.standalone import _Helpers
+from helion._compiler.cute.standalone import _module_identifiers
 from helion._compiler.cute.standalone import _pin_defaults
+from helion._compiler.output_code_utils import _HOST_FUNCTIONS
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
+from helion.runtime.cute import standalone_launcher
 from helion.runtime.cute.arg_signature import normalize_scalar
 from helion.runtime.cute.standalone_launcher import _standalone_validate
 
@@ -353,6 +356,59 @@ def test_unaliased_dotted_helion_import_is_rejected(
 
     with pytest.raises(NotImplementedError, match="helper imports require an alias"):
         helpers.emit()
+
+
+def test_standalone_launcher_holds_the_host_functions_of_helion() -> None:
+    """A kernel's host code may call ``helion.cdiv`` and
+    ``helion.next_power_of_2``, and an export keeps the calls as written. The
+    standalone launcher is Helion-free: its ``helion`` namespace holds copies
+    of the functions, which compute what the package's do."""
+    assert {fn.__name__ for fn in _HOST_FUNCTIONS} == {"cdiv", "next_power_of_2"}
+    exported = standalone_launcher.helion
+    for numerator in range(-3, 70):
+        assert exported.next_power_of_2(numerator) == helion.next_power_of_2(numerator)
+        for denominator in range(1, 9):
+            assert exported.cdiv(numerator, denominator) == helion.cdiv(
+                numerator, denominator
+            )
+
+
+def test_module_identifiers_include_names_held_as_text() -> None:
+    """The export puts the schema of its arguments under a name that nothing
+    in the module has. The syntax tree holds some names as text; one of them
+    in a host function would make the schema's name a variable of it."""
+    module = ast.parse(
+        "import os.path as located\n"
+        "def host(x, *rest, flag=None):\n"
+        "    global counted\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError as caught:\n"
+        "        pass\n"
+        "    match x:\n"
+        "        case [first, *others]:\n"
+        "            pass\n"
+        "        case {'key': value, **more}:\n"
+        "            pass\n"
+        "        case whole:\n"
+        "            pass\n"
+        "    return [item for item in rest]\n"
+    )
+    assert _module_identifiers(module.body) >= {
+        "located",
+        "host",
+        "x",
+        "rest",
+        "flag",
+        "counted",
+        "caught",
+        "first",
+        "others",
+        "value",
+        "more",
+        "whole",
+        "item",
+    }
 
 
 def test_under_aligned_staged_operands_are_refused() -> None:

@@ -62,8 +62,22 @@ def _standalone_num_sm(device: torch.device, *, reserved_sms: int = 0) -> int:
     )
 
 
+# Frozen copies of ``helion.cdiv`` and ``helion.next_power_of_2``, which the
+# host code of a kernel may call (a test keeps them equal).
+def _standalone_cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _standalone_next_power_of_2(n: int) -> int:
+    if n <= 0:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
 helion = types.SimpleNamespace(
-    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm)
+    cdiv=_standalone_cdiv,
+    next_power_of_2=_standalone_next_power_of_2,
+    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm),
 )
 
 

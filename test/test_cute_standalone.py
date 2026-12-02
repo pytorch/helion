@@ -195,6 +195,65 @@ def test_only_host_branched_floats_are_hard_coded(
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _host_branch_on_float(x: torch.Tensor, float: float) -> torch.Tensor:  # noqa: A002
+    assert float > 0
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * float
+    return out
+
+
+def test_hard_coded_parameter_named_float(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The export checks a call's arguments against a schema that holds the
+    scalars it hard-codes. The schema is a value of the module: written into
+    the entry point, an infinity's ``float('inf')`` would call the parameter
+    of a kernel that names one ``float``."""
+    monkeypatch.setenv("HELION_CUTE_EXPORT_HARDCODE_SCALARS", "1")
+    x = torch.randn(128, device=DEVICE)
+    bound = _host_branch_on_float.bind((x, math.inf))
+    path = tmp_path / "native_float.py"
+    path.write_text(
+        bound.to_code(
+            bound.config_spec.default_config(),
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+    )
+    exported = _load(path)
+    torch.testing.assert_close(
+        exported._host_branch_on_float(x, math.inf), x * math.inf, equal_nan=True
+    )
+    with pytest.raises(ValueError, match="constant"):
+        exported._host_branch_on_float(x, 2.0)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _first_chunk(x: torch.Tensor) -> torch.Tensor:
+    n = helion.next_power_of_2(helion.cdiv(x.size(0), 3))
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(n):
+        out[tile] = x[tile]
+    return out
+
+
+def test_host_code_calls_functions_of_helion(tmp_path: Path) -> None:
+    """A kernel's host code may call ``helion.cdiv`` and
+    ``helion.next_power_of_2``. The export keeps the calls as written, and
+    the ``helion`` namespace of its launcher holds the two functions."""
+    x = torch.randn(100, device=DEVICE)
+    bound = _first_chunk.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    assert "helion.next_power_of_2(helion.cdiv(" in code
+    path = tmp_path / "native_first_chunk.py"
+    path.write_text(code)
+    torch.testing.assert_close(_load(path)._first_chunk(x), x[:64])
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
 def _constant(x: torch.Tensor, scale: float) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size()):
@@ -618,7 +677,14 @@ def test_flex_attention_backward(
     assert not {"score_mod", "score_mod_bwd", "block_mask_mask_mod"} & set(names)
     validate = entry.body[0]
     assert isinstance(validate, ast.Expr) and isinstance(validate.value, ast.Call)
-    specs = dict(zip(names, ast.literal_eval(validate.value.args[1]), strict=True))
+    # The entry point names the schema, which is a value of the module.
+    schema = next(
+        node.value
+        for node in ast.parse(code).body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == ast.unparse(validate.value.args[1])
+    )
+    specs = dict(zip(names, ast.literal_eval(schema), strict=True))
     assert specs["enable_gqa"] == ("constant", False)
     assert specs["scale"] == ("scalar", "float")
     (tmp_path / "native_flex_bwd.py").write_text(code)

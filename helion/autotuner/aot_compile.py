@@ -41,6 +41,7 @@ from .._compiler.compile_environment import (
 from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
+from .._compiler.output_code_utils import host_functions_read
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
 from ..runtime.kernel import _tensor_index_class
@@ -515,6 +516,11 @@ def generate_standalone_file(
         all_imports.add("import inspect")
         all_imports.add("import torch")
 
+    if not has_helion_deps and host_functions_read(ast.parse("\n".join(bodies))):
+        # The host code of a kernel may call functions of the package
+        # (``helion.cdiv``). A file without the package gets them from the
+        # shim's namespace, so it has the shim.
+        needs_runtime = True
     if needs_runtime:
         launcher_info = TritonBackend().dependency_free_launcher_info
         if unknown := runtime_references.difference(
@@ -524,7 +530,9 @@ def generate_standalone_file(
                 "unsupported Helion runtime helper in standalone AOT input: "
                 f"{', '.join(sorted(unknown))}"
             )
-        runtime_source = dependency_free_runtime_source(launcher_info)
+        runtime_source = dependency_free_runtime_source(
+            launcher_info, ast.parse("\n".join(bodies))
+        )
         all_imports.add("import types")
     embedded = TritonBackend().embedded_helper_source("\n".join(bodies))
     if embedded:
