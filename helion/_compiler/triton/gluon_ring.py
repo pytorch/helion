@@ -8,7 +8,6 @@ body stays the single source of what is loaded, when, and into which slot.
 from __future__ import annotations
 
 import ast
-import collections
 import contextlib
 import dataclasses
 import functools
@@ -52,6 +51,7 @@ from ..ast_extension import statement_from_string
 from ..ast_read_writes import ast_rename
 from ..ast_read_writes import dead_assignment_elimination
 from ..autotuner_heuristics.triton import TritonB200FormulaMatmulHeuristic as _B200
+from ..autotuner_heuristics.triton import tmem_columns as _tmem_columns
 from ..compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import warn_dropped
@@ -79,6 +79,7 @@ from ..device_function import RingFallback
 from ..device_function import RingFillFallback
 from ..device_ir import ForLoopGraphInfo
 from ..device_ir import ReductionLoopGraphInfo
+from ..device_ir import WhileLoopGraphInfo
 from ..device_ir import control_flow_parent_entries
 from ..device_ir import control_flow_parent_ids
 from ..device_ir_analysis import matmul_operand_positions
@@ -673,13 +674,42 @@ _TAGGED_POLLERS = 2
 _TMEM_COLUMNS = cast("int", _B200.TMEM_COLUMN_BUDGET)
 
 
-def _tmem_columns(tiles: list[tuple[int, int]]) -> int:
-    """Tensor-memory columns of allocations live together (``(rows, columns)``
-    each), as Triton's allocator packs them: two 64-row ones of a width share
-    its columns (the lanes' halves)."""
-    halves = collections.Counter(c for r, c in tiles if r <= 64)
-    return sum(c * -(-r // 128) for r, c in tiles if r > 64) + sum(
-        -(-n // 2) * c for c, n in halves.items()
+@dataclasses.dataclass(frozen=True)
+class _Nested:
+    """Tensor memory a dot allocates in its root's code (``tile``: rows and
+    32-bit columns), which Triton's allocator holds only while it is live:
+    across the loop it is allocated around (``loop``, a graph id), else at its
+    ``dot`` alone; ``chain`` is the dot's graph and those around it, innermost
+    first.  ``mma``: the MMA partition's (it runs beside the body's)."""
+
+    tile: tuple[int, int]
+    dot: torch.fx.Node
+    chain: tuple[int, ...]
+    loop: int | None
+    mma: bool = False
+
+
+def _tmem_peak(captures: list[tuple[int, int]], nested: Iterable[_Nested]) -> int:
+    """Tensor-memory columns of ``captures`` (live for the whole kernel) and the
+    most of ``nested`` live at once: in a partition, those live at a dot (the
+    ones allocated around a loop holding it, and the dot's own); the body's and
+    the MMA partition's at once (concurrent partitions)."""
+
+    def live(entries: list[_Nested]) -> list[list[_Nested]]:
+        return [
+            [
+                e
+                for e in entries
+                if e.dot is at.dot or (e.loop is not None and e.loop in at.chain)
+            ]
+            for at in entries
+        ] or [[]]
+
+    entries = list(nested)
+    return max(
+        _tmem_columns([*captures, *(e.tile for e in (*body, *mma))])
+        for body in live([e for e in entries if not e.mma])
+        for mma in live([e for e in entries if e.mma])
     )
 
 
@@ -960,14 +990,14 @@ class _ScaleSlots:
     """The block-scale buffers a channel's scaled dots share by channel step
     (``gluon_ops.slot_scales``): their name, the first shape's rows and columns'
     bytes (a shape of the same storage views them), the channel's depth link (a
-    dot reads it: ``depth`` slots) and each dot's (root, the tensor memory of
-    scales it would allocate itself)."""
+    dot reads it: ``depth`` slots) and each dot's (the dot, the tensor memory
+    of scales it would allocate itself)."""
 
     name: str
     rows: int
     cols: int
     depth: str
-    dots: list[tuple[int | None, tuple[int, int]]] = dataclasses.field(
+    dots: list[tuple[torch.fx.Node, tuple[int, int]]] = dataclasses.field(
         default_factory=list
     )
 
@@ -996,13 +1026,12 @@ class RingLowering:
         self.acc_keys: dict[torch.fx.Node, tuple[tuple[int, ...], int]] = {}
         # The MMA partition stores scales from registers (4-warp layouts).
         self.mma_tensors = False
-        # Tensor memory of the dots outside the ring, (rows, columns) each, and at
-        # most what the block scales take (``_tmem_left`` counts both), by root
-        # (``tmem_root``): each root's allocations live in its own code only, so
-        # Triton's liveness-based allocator gives one root's columns to another's,
-        # beside the accumulator rings every root keeps.
-        self.tmem: dict[int | None, list[tuple[int, int]]] = {}
-        self.scale_tmem: dict[int | None, list[tuple[int, int]]] = {}
+        # Tensor memory the dots allocate in their roots' code (``nested_tmem``):
+        # the dots outside the ring, and the block scales of those without a
+        # channel's buffers.  Triton's liveness-based allocator gives columns to
+        # each only while it is live, beside the accumulator rings every root
+        # keeps (``_tmem_peak``).
+        self.nested: list[_Nested] = []
         # The block-scale buffers a channel's scaled dots share by channel step,
         # by (issuing partition = channel, scale position, dtype,
         # ``gluon_ops.scale_storage``).  The ring allocates them for the whole
@@ -1520,12 +1549,7 @@ class RingLowering:
                     f"_helion_scales{len(self.scale_slots)}", rows, cols, depth
                 ),
             )
-            buffers.dots.append(
-                (
-                    self.tmem_root(cast("GenerateAST", interp.cg)),
-                    (128, gluon_ops.scale_columns(rows, cols)),
-                )
-            )
+            buffers.dots.append((node, (128, gluon_ops.scale_columns(rows, cols))))
             slots.append(buffers.name)
         return gluon_ops.codegen_tmem_dot(
             interp,
@@ -1724,22 +1748,12 @@ class RingLowering:
         rings = sorted(key for key in self.acc_rings if key[0] == shape)
         if not rings:
             raise RingFallback("the ring: no tensor memory for an accumulator ring")
-        parents = control_flow_parent_ids(self.device_function.graph_infos())
-
-        def graphs(dot: torch.fx.Node) -> list[int]:
-            graph: int | None = self.device_function.graph_info(dot.graph).graph_id
-            chain = []
-            while graph is not None:
-                chain.append(graph)
-                graph = parents.get(graph)
-            return chain
-
-        mine = graphs(node)
+        mine = self._chain(node)
         live = {
             key
             for dot, key in self.acc_keys.items()
             if key[0] == shape
-            and (mine[0] in (theirs := graphs(dot)) or theirs[0] in mine)
+            and (mine[0] in (theirs := self._chain(dot)) or theirs[0] in mine)
         }
         for key in rings:
             if key not in live:
@@ -1822,10 +1836,40 @@ class RingLowering:
 
     @staticmethod
     def tmem_root(cg: GenerateAST) -> int | None:
-        """The root whose code ``cg`` generates (its graph): the key of the
-        tensor-memory ledgers (``tmem``, ``scale_tmem``)."""
+        """The root whose code ``cg`` generates (its graph)."""
         root = cg.current_root_graph_info
         return None if root is None else root.graph_id
+
+    def _chain(self, dot: torch.fx.Node) -> tuple[int, ...]:
+        """The graph of ``dot`` and those around it (its loops' and branches'),
+        innermost first, up to its root's."""
+        parents = control_flow_parent_ids(self.device_function.graph_infos())
+        graph: int | None = self.device_function.graph_info(dot.graph).graph_id
+        chain = []
+        while graph is not None:
+            chain.append(graph)
+            graph = parents.get(graph)
+        return tuple(chain)
+
+    def nested_tmem(
+        self,
+        dot: torch.fx.Node,
+        tile: tuple[int, int],
+        around_loop: bool,
+        mma: bool = False,
+    ) -> None:
+        """Record tensor memory ``dot`` allocates in its root's code (``mma``: in
+        the MMA partition): around its innermost loop (``around_loop``: live
+        through that loop), else at the dot only."""
+        chain = self._chain(dot)
+        infos = {info.graph_id: info for info in self.device_function.graph_infos()}
+        loops = (ForLoopGraphInfo, WhileLoopGraphInfo)
+        loop = (
+            next((g for g in chain if isinstance(infos[g], loops)), chain[-1])
+            if around_loop
+            else None
+        )
+        self.nested.append(_Nested(tile, dot, chain, loop, mma))
 
     def _tmem_left(self, *rings: tuple[int, ...]) -> int:
         """Tensor-memory columns of a CTA (``_tmem_share``) the accumulator rings
@@ -1841,16 +1885,7 @@ class RingLowering:
                 for _ in range(self.scale_buffers)
             ),
         ]
-        roots = self.tmem.keys() | self.scale_tmem.keys()
-        return self._tmem_share() - max(
-            (
-                _tmem_columns(
-                    [*acc, *self.tmem.get(root, ()), *self.scale_tmem.get(root, ())]
-                )
-                for root in roots
-            ),
-            default=_tmem_columns(acc),
-        )
+        return self._tmem_share() - _tmem_peak(acc, self.nested)
 
     def _take_deferred(
         self, interp: GraphInterpreter, node: torch.fx.Node
@@ -1916,9 +1951,9 @@ class RingLowering:
         if self._tmem_left() >= 0:
             return
         self.scale_buffers = 0
-        for slots in self.scale_slots.values():
-            for root, tile in slots.dots:
-                self.scale_tmem.setdefault(root, []).append(tile)
+        for (mma, *_), slots in self.scale_slots.items():
+            for dot, tile in slots.dots:
+                self.nested_tmem(dot, tile, False, mma)
         log.info(
             "gluon ring: no tensor memory for a block-scale buffer per slot; "
             "scaled dots allocate their own and wait for their MMAs"
