@@ -60,7 +60,6 @@ from __future__ import annotations
 import ast
 import dataclasses
 import itertools
-import math
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -112,6 +111,7 @@ from .mpp_matmul import block_id_of
 from .mpp_matmul import call_name
 from .mpp_matmul import current_plan
 from .mpp_matmul import group_sides
+from .mpp_matmul import launch_thread_count
 from .mpp_matmul import matmul_operands
 from .mpp_matmul import names_read
 from .mpp_matmul import op_dims
@@ -433,7 +433,7 @@ def register_run_spec(
     a word of packed codes per element of a row in K order.  ``affine``
     False keeps the op off the affine split."""
     plan = current_plan()
-    threads = math.prod(cg.launch_thread_axis_sizes().values())
+    threads = launch_thread_count(cg)
     if threads != SIMD_WIDTH:
         assert plan.split == 1
         if (
