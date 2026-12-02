@@ -1818,3 +1818,42 @@ these labelled lines.
   That is a redesign of the queue's accounting of its children and a new
   behavior of the search, which is the user's decision.
 - Pinned by: none.
+
+## cute-persistent-lane-sums-chain
+
+- Area: the CuTe backend's persistent reductions (`lane_loops/split.py`'s
+  accumulate pass), float32 sums, at configs that leave a thread many lanes:
+  a persistent rdim without packets stays on one warp (the 32-thread cap of
+  `CutePersistentReductionEmitter`), so at the default config (32 rdims per
+  CTA) an rdim of 8192 gives each thread 256 lanes.
+- What is wrong: a thread adds its lanes into one accumulator in lane
+  order, `acc = acc + v` across the lane loop, where stock Inductor's
+  Triton kernel of the same graph folds a thread's elements in a tree. A
+  chain of k adds of one value rounds from the third add on (3c needs more
+  bits than c), and a tree of a power-of-two count does not, so a constant
+  rdim's sum is inexact where stock's is exact. welford_vs_stock on GB300
+  with main's lane fold (a5e5b3a09's; default config, float32, 10 seeds): a
+  LayerNorm over
+  [64, 8192] whose rdims are constant gives y 255 float32 spacings off the bias
+  and a variance that is not exactly 0, where stock's persistent kernel
+  and eager are exact; a BatchNorm over [32, 512, 7, 7] of 1000 + 0.01x
+  gives y 22829 spacings against stock's 21243. 16-bit values hide the
+  constant rdim: they sum exactly within a binade in float32 in any order
+  (`binade_sums_exact()`), so its mean is exact and its centered squares are
+  0, and the sweep's bf16 cases pass. A rdim that is not constant still
+  rounds its sums in the chain where stock rounds them in a tree, the
+  variance's float32 squared deviations too.
+- Since: on `main` (a5e5b3a09) when this entry was added. helion.inductor's
+  rule that makes a power-of-two rdim one block
+  (`HelionScheduling.rolls_factory_rdim()`) takes only sums of 16-bit
+  values (`HelionKernel.rdim_reads_sum_exactly()`: the loads' dtypes and the
+  values its sums and Welford means add), so the constant rdims above do
+  not reach it through that rule.
+- Why deferred: the fix folds a thread's lanes in a tree (trees over the
+  lanes of a trip, then per-lane partials across trips), which changes the
+  generated code and the timing of every persistent reduction. The
+  bbhc-g05-tf prototype measured +1.1% median at 8 lanes and +0.5% to
+  +4.1% at 16 to 32 lanes on persistent LayerNorms, and per-lane partials
+  across rolled chunks +0.5% geomean; it needs its own measurement over
+  every persistent kernel.
+- Pinned by: none.

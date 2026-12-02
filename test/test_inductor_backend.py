@@ -2821,8 +2821,10 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # (HelionScheduling.rolls_factory_rdim()): its factory's dim is no
         # power of two, which Helion rolls, and stock Inductor compiles the
         # kernel persistent too. So is one over a channel slice of a wider
-        # float16 tensor (32 of 48 channels). An rdim of 32 runs of 64 (2048),
-        # a power of two that Helion cannot roll, keeps the loop.
+        # float16 tensor (32 of 48 channels), and one over 32 runs of 64
+        # (2048), a power of two that Helion cannot roll, which one block holds
+        # whole (Backend.prefers_persistent_padded_reduction()), as stock's
+        # persistent kernel does.
         x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
         w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
         (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
@@ -2833,7 +2835,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertNotIn("for tile_r", source)
         x = torch.randn(32, 64, 8, 8, device=DEVICE, dtype=torch.bfloat16)
         (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
-        self.assertIn("for tile_r in hl.tile(2048):", source)
+        self.assertIn("rdim = hl.zeros([tile_x, 2048]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
         # Past a padded block of 2048 too, up to stock's persistent bound: 96
         # runs of 49 (4704) and 4 runs of 784 (3136, whole 16-byte packets of
         # bf16) are one block each; 16 runs of 784 (12544), past the one
