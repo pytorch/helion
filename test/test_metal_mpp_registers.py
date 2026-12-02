@@ -1190,6 +1190,18 @@ class TestCodeWindows(TestCase):
             [[0, 6, 12, 18], [0, 6, 12, 18]],
         )
         self.assertEqual(second.first.bit.const, 96)
+        # A lane's run of 32 5-bit codes whose first bit the facts fix at bit
+        # 0 of a 32-bit word: an array window of the 5 words that hold it;
+        # none where the last code's bits may pass the row's end, or the
+        # offset isn't fixed.
+        lanes = {"_mrl0": Fact(32, 0, 96)}
+        (window,) = run(5, [5 * c for c in range(32)], **lanes)
+        self.assertEqual((window.words, window.residue, window.count), (5, 0, 0))
+        self.assertEqual(
+            run(5, [5 * c for c in range(32)], offset_2=Fact(128, 0, 1024), **lanes),
+            [],
+        )
+        self.assertEqual(run(5, [5 * c for c in range(32)]), [])
 
 
 class TestRolledSteps(TestCase):
