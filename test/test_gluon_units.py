@@ -310,26 +310,51 @@ class TestAccumulatorRings(TestCase):
         self.assertIn("holds an accumulator live with this one", "\n".join(logs.output))
         self.assertNotIn("warp_specialize", code)
 
-    def test_tensor_memory_ledgers_by_root(self) -> None:
-        """Roots' tensor memory, block scales included, is not live together: the
-        tails get the columns the root taking the most leaves."""
+    def test_tensor_memory_live_at_once(self) -> None:
+        """Tensor memory the dots allocate in their roots' code takes columns
+        only while live, as Triton's allocator gives them: the tails get what
+        the accumulator rings, the block-scale buffers and the most allocations
+        live at once leave."""
+        Nested = gluon_ring._Nested
+        d1, d2, d3, d4, d5, d6, d7 = (object() for _ in range(7))
         ring = SimpleNamespace(
-            acc_rings={((128, 64), 1): 0},
-            tmem={1: [(128, 128)], 2: [(128, 64)]},
-            scale_tmem={2: [(128, 64)], 3: [(128, 32)]},
+            acc_rings={((128, 64), 1): 0},  # 2 x 64 columns
+            nested=[
+                # Root 1 (graph 10): an accumulator around its loop (graph 11).
+                Nested((128, 128), d1, (11, 10), 11),
+                # Root 2 (graph 20): a dot's accumulator and block scales.
+                Nested((128, 64), d2, (20,), None),
+                Nested((128, 64), d2, (20,), None),
+            ],
             scale_slots={},
             scale_buffers=0,
             _tmem_share=lambda: 512,
         )
         tmem_left = gluon_ring.RingLowering._tmem_left
-        # Accumulator rings: 2 x 64 columns; root 1 takes 128, root 2 64 + 64 of
-        # scales, root 3 32 of scales.
+        # Roots run one after another: root 1's 128 or root 2's 64 + 64.
         self.assertEqual(tmem_left(ring), 512 - 128 - 128)
-        ring.scale_tmem[1] = [(128, 32)]
-        self.assertEqual(tmem_left(ring), 512 - 128 - 160)
-        # A channel's block-scale buffers live for the whole kernel: every root's
-        # charge, ``scale_buffers`` each.  Triton gives a [128, 16] buffer of
-        # 8-bit scales 16 columns, a [32, 32] one 16 too.
+        # Root 3 (graph 30): three dots one after another (none around a loop)
+        # are never live together: 64 columns, not 96.
+        ring.nested += [
+            Nested((128, 16), d3, (30,), None),
+            Nested((128, 16), d4, (30,), None),
+            Nested((512, 16), d5, (30,), None),
+        ]
+        self.assertEqual(tmem_left(ring), 512 - 128 - 128)
+        # An accumulator around root 3's loop (graph 31) is live with a dot's
+        # in that loop (and with nothing outside it): 160 + 64.
+        ring.nested += [
+            Nested((128, 160), d6, (31, 30), 31),
+            Nested((128, 64), d7, (31, 30), None),
+        ]
+        self.assertEqual(tmem_left(ring), 512 - 128 - 224)
+        # The MMA partition's (block scales without buffers) are live beside the
+        # body's whatever runs where: its 32 more.
+        ring.nested.append(Nested((128, 32), d1, (11, 10), None, mma=True))
+        self.assertEqual(tmem_left(ring), 512 - 128 - 256)
+        # A channel's block-scale buffers live for the whole kernel,
+        # ``scale_buffers`` each: a [128, 16] buffer of 8-bit scales takes 16
+        # columns, a [32, 32] one 16 too.
         e4m3 = torch.float8_e4m3fn
         ring.scale_slots = {
             (True, 0, e4m3, 2048): gluon_ring._ScaleSlots(
@@ -339,12 +364,16 @@ class TestAccumulatorRings(TestCase):
                 "_helion_scales1", 32, 32, "S"
             ),
         }
-        self.assertEqual(tmem_left(ring), 512 - 128 - 160)
         ring.scale_buffers = 4
-        self.assertEqual(tmem_left(ring), 512 - 128 - 128 - 160)
+        self.assertEqual(tmem_left(ring), 512 - 128 - 128 - 256)
         # Two CTAs a SM: each has half.
         ring._tmem_share = lambda: 256
-        self.assertEqual(tmem_left(ring), 256 - 128 - 128 - 160)
+        self.assertEqual(tmem_left(ring), 256 - 128 - 128 - 256)
+        # A 64-row allocation takes half the lanes (row offset 0 or 16), first
+        # fit: one beside a 64-row one, or in the half a 128-row one left.
+        columns = gluon_ring._tmem_columns
+        self.assertEqual(columns([(64, 16), (64, 64)]), 64)
+        self.assertEqual(columns([(64, 32), (128, 32), (64, 16)]), 64)
 
 
 @helion.kernel(static_shapes=True, backend="gluon")

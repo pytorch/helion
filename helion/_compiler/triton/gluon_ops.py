@@ -2200,16 +2200,14 @@ def codegen_tmem_dot(
                 own if lazy else (),
             )
     if device_function.ring is not None:
-        # Beside the ring's accumulators: its ledgers, by root.
-        root = device_function.ring.tmem_root(cg)
+        # Beside the ring's accumulators: what the dot allocates itself, its
+        # accumulator around its loop (else at the dot) and its block scales at
+        # the dot (the ring charges its channels' ``slot_scales``).
         if ring is None:
-            device_function.ring.tmem.setdefault(root, []).append((M, N))
+            device_function.ring.nested_tmem(node, (M, N), bool(loops))
         if scale_slots is None:
-            # The dot allocates its block scales itself: live with its root's
-            # code (the ring charges its channels' ``slot_scales``).
-            device_function.ring.scale_tmem.setdefault(root, []).extend(
-                _scale_tmem(node)
-            )
+            for tile in _scale_tmem(node):
+                device_function.ring.nested_tmem(node, tile, False)
     # Else an operand staged from registers waits for its MMA right away.
     sync = not lazy and not (in_smem[a_pos] and in_smem[b_pos])
     acc_node = _accumulator(node)
