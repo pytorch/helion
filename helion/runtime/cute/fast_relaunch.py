@@ -257,8 +257,12 @@ class CuteFastRelaunch:
         """Guards, then the relaunch, for a launch whose grid / block /
         options and argument count already matched."""
         # One C++ check of every tensor (``cxx_tensor_guards``); when it
-        # is absent or misses, the compiled metadata guard (dtype, shape,
-        # stride, device, compiled pointer alignment) decides.
+        # is absent or misses (a negative view misses it, unless the caller
+        # excluded the Negative dispatch key, under which eager PyTorch reads
+        # the raw storage too; it is absent for a relaunch built while the key
+        # was included), the compiled metadata guard (dtype, shape,
+        # stride, device, not a negative view, compiled pointer alignment)
+        # decides.
         cxx_check = self.cxx_check
         if (
             cxx_check is None or not cxx_check(*self.pick_tensors(args))
@@ -365,6 +369,13 @@ def cxx_tensor_guards(
     (a module's weight passed to a kernel) is guarded as one: it reads its
     metadata as a plain tensor does.  Any other subclass may answer for its
     metadata itself and stays with the Python guards, which ask it.
+
+    None, too, while the Negative dispatch key is included in thread-local
+    state: the guard records the keys after that state applies, so every
+    tensor's keys would carry Negative and a lazily negated view would pass
+    it on any later launch.  The Python guards check ``is_neg()`` instead.
+    (A guard built without the key misses every tensor under a later
+    inclusion, so the build is the only point to check.)
     """
     try:
         from torch._C._dynamo.guards import TensorGuards
@@ -372,6 +383,8 @@ def cxx_tensor_guards(
         return None
     tensors = [args[guard[0]] for guard in tensor_guards]
     if not tensors or not all(type(t) in CXX_GUARDED_TYPES for t in tensors):
+        return None
+    if torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.Negative):
         return None
     try:
         # (The stub types the per-tensor lists as flat; the binding takes
@@ -448,8 +461,11 @@ def compile_fastpath_tensor_guard(
     """Fold the per-tensor metadata checks into one straight-line expression.
 
     Same facts as the tuple form (dtype, shape, stride, device, compiled
-    pointer alignment); evaluating them as a single generated lambda avoids
-    the per-tensor loop and tuple unpacking on every relaunch.
+    pointer alignment), and that the tensor is not a lazily negated view,
+    whose data pointer holds its unnegated values (the slow path refuses one:
+    ``launcher._cute_refuse_negative_views``); evaluating them as a single
+    generated lambda avoids the per-tensor loop and tuple unpacking on every
+    relaunch.
     """
     namespace: dict[str, object] = {"Tensor": torch.Tensor}
     checks: list[str] = []
@@ -477,6 +493,7 @@ def compile_fastpath_tensor_guard(
             f"{tensor}.size() == shape_{index}",
             f"{tensor}.stride() == stride_{index}",
             f"{tensor}.device == device_{index}",
+            f"not {tensor}.is_neg()",
         ]
         if alignment > 1:
             item.append(f"{tensor}.data_ptr() % {int(alignment)} == 0")

@@ -99,10 +99,38 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
         exported._pointwise(x[:1], 2.0)
     with pytest.raises(ValueError, match="scalar type"):
         exported._pointwise(x, 2)
+    with pytest.raises(ValueError, match="negative view"):
+        exported._pointwise(torch._neg_view(x), 2.0)
     if layout == "contiguous":
         with pytest.raises(ValueError, match="tensor layout"):
             exported._pointwise(torch.randn(129, device=DEVICE)[1:], 2.0)
         _check_new_thread_relaunch(exported, x)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _fill(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 1.0
+    return out
+
+
+def test_negative_view_read_only_for_its_metadata(tmp_path: Path) -> None:
+    """An export refuses a negative view it launches (``test_pointwise``), as
+    the Helion launcher does, but not one whose metadata alone the host code
+    reads: ``_fill`` launches no pointer of ``x``."""
+    x = torch.randn(128, device=DEVICE)
+    bound = _fill.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    path = tmp_path / "native_fill.py"
+    path.write_text(code)
+    exported = _load(path)
+    negative = torch._neg_view(x)
+    torch.testing.assert_close(exported._fill(negative), torch.ones_like(x))
+    torch.testing.assert_close(_fill(negative), torch.ones_like(x))
 
 
 def _check_new_thread_relaunch(exported: ModuleType, x: torch.Tensor) -> None:

@@ -832,6 +832,27 @@ def _cute_staged_plan_operands(
     return cute_launch_descriptor(cute_kernel).staged_operands
 
 
+def _cute_refuse_negative_views(args: tuple[object, ...]) -> None:
+    """Refuse a lazily negated view among the launch's tensors.
+
+    ``Tensor.is_neg()``: ``torch._neg_view``, or the ``.imag`` of a
+    conjugated complex view.  The launch passes each tensor's data pointer,
+    so a kernel would read, or write, the unnegated storage; the binding and
+    launch caches key on dtype, sizes and strides, which do not tell the two
+    apart either.
+    """
+    for index, arg in enumerate(args):
+        if isinstance(arg, torch.Tensor) and arg.is_neg():
+            raise exc.BackendUnsupported(
+                "cute",
+                f"a negative view (argument {index} of the kernel launch, "
+                f"{arg.dtype} of shape {tuple(arg.shape)}): a CuTe "
+                "launch passes the tensor's data pointer, which holds the unnegated "
+                "values. Pass tensor.resolve_neg() (for a tensor the kernel writes, "
+                "copy the result back into the view afterwards)",
+            )
+
+
 def _aligned_copy(tensor: torch.Tensor) -> torch.Tensor:
     """``tensor`` in a fresh allocation (at least 16-byte aligned) with its
     strides, which the kernel may have been compiled for (a non-dense view's
@@ -3906,6 +3927,9 @@ def _default_cute_launcher_normalized(
                 cute_kernel, grid, raw_kwargs, grid_xyz, block_xyz, cute_compile_options
             )
             return result
+    # Negative views never reach the compiled wrapper either: the fast path's
+    # tensor guard rejected them above (``compile_fastpath_tensor_guard``).
+    _cute_refuse_negative_views(args_tuple)
     # Under-aligned TMA/vector operands of the staged plan kinds never reach
     # the compiled wrapper: the fast path's alignment guard rejected them
     # above, and the copies below are what the slower paths see and cache.
