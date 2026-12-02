@@ -73,7 +73,6 @@ from ..cross_loop_dsmem import CLUSTER_FLAG
 from ..cross_loop_dsmem import DsmemFallback
 from ..cross_loop_dsmem import cluster_entry
 from ..cross_loop_dsmem import cluster_exit
-from ..cross_loop_dsmem import cluster_smem_bytes
 from ..cross_loop_dsmem import config_fallback
 from ..cross_loop_dsmem import dsmem_transports
 from ..device_function import RingFallback
@@ -662,14 +661,7 @@ def task_pace(empty, step, S: gl.constexpr, idle):
 
 # ---- the lowering ------------------------------------------------------------
 
-_DEPTH_NAME = "S"  # a channel's depth: _channel(_DEPTH_NAME, c)
-# A channel whose steps the body only reads into registers frees each slot as soon
-# as the read lands (no asynchronous MMA holds it): it gives up slots first when
-# the ring outgrows the shared memory (``_channel_depths``), down to two, which
-# keep its next copy in flight.
-_MIN_REGISTER_DEPTH = 2
-# A slot's full and empty mbarriers.
-_SLOT_BARRIER_BYTES = 16
+_DEPTH_NAME = "S"  # a channel's depth (num_stages): _channel(_DEPTH_NAME, c)
 _TAIL_KEY = "cross_loop_tmem_prefetch"
 # Gating groups, one producer each: weights stream ungated; activations earlier
 # roots write stream after the body's waits.
@@ -689,29 +681,6 @@ def _tmem_columns(tiles: list[tuple[int, int]]) -> int:
     return sum(c * -(-r // 128) for r, c in tiles if r > 64) + sum(
         -(-n // 2) * c for c, n in halves.items()
     )
-
-
-def _channel_depths(
-    depth: int, slots: dict[int, int], dotted: set[int], budget: int
-) -> dict[int, int]:
-    """Each channel's depth: ``depth`` (``num_stages``) unless the ring (``slots``
-    bytes a slot of each channel, and its barriers) would exceed ``budget`` bytes.
-    A channel a dot reads keeps ``depth``: its MMA holds each slot until it
-    completes.  One the body only reads into registers frees each slot once the
-    read lands: while the ring exceeds the budget, the widest of them gives up a
-    slot, down to ``_MIN_REGISTER_DEPTH``.  Past that the ring is what the config
-    asks for (Triton then rejects it as out of resources)."""
-    depths = dict.fromkeys(slots, depth)
-    floor = min(depth, _MIN_REGISTER_DEPTH)
-
-    def ring() -> int:
-        return sum(d * (slots[c] + _SLOT_BARRIER_BYTES) for c, d in depths.items())
-
-    while ring() > budget and (
-        shrinkable := [c for c in depths if c not in dotted and depths[c] > floor]
-    ):
-        depths[max(shrinkable, key=lambda c: (slots[c], -c))] -= 1
-    return depths
 
 
 # Calls of a dot's MMA side: on its channels, and on its accumulator ring.
@@ -1883,33 +1852,6 @@ class RingLowering:
             default=_tmem_columns(acc),
         )
 
-    def _shared_budget(self, slots: dict[int, int], dotted: set[int]) -> int:
-        """Shared-memory bytes a CTA's ring may take: the CTA's share (the opt-in
-        limit; with ``num_sm_multiplier`` CTAs a SM, their share of the SM less the
-        1 KB the driver reserves each) less its dsmem slabs (static shared memory
-        Triton does not count, ``cluster_smem_bytes``) and what Triton stages
-        beside it for the body's layout conversions: at most an fp32 accumulator
-        tile (the epilogue term of the Triton heuristics' shared-memory model,
-        ``_smem_bytes``) or a slot of a channel the body reads into registers."""
-        props = torch.cuda.get_device_properties(CompileEnvironment.current().device)
-        ctas = self.device_function.config.num_sm_multiplier
-        share = min(
-            props.shared_memory_per_block_optin,  # pyrefly: ignore [missing-attribute]
-            props.shared_memory_per_multiprocessor // ctas - 1024,
-        )
-        if transports := dsmem_transports(self.device_function):
-            share -= cluster_smem_bytes(transports)
-        tiles = [
-            *(shape for shape, _ in self.acc_rings),
-            *(tile for tiles in self.tmem.values() for tile in tiles),
-        ]
-        reserve = max(
-            [_B200.EPILOGUE_ACC_ITEMSIZE * m * n for m, n in tiles]
-            + [nbytes for c, nbytes in slots.items() if c not in dotted],
-            default=0,
-        )
-        return share - reserve
-
     def _take_deferred(
         self, interp: GraphInterpreter, node: torch.fx.Node
     ) -> dict[torch.fx.Node, object]:
@@ -2354,31 +2296,10 @@ class RingLowering:
                 )
             )
         body.body = _with_skips(body.body, skips)
+        # Every channel streams at num_stages: a ring the CTA's shared memory
+        # cannot hold is the config's to fix (Triton rejects it as out of
+        # resources).
         buffers, views, box = self._lanes(channels.values(), steps, rename)
-        # A channel a dot reads (whichever partition issues it) streams at the
-        # configured depth; one the body only reads into registers gives up slots
-        # while the ring outgrows the CTA's shared memory (``_channel_depths``).
-        nodes = {index: node for node, index in self.dots.items()}
-        dotted = {
-            c
-            for c, step in steps
-            if isinstance(node := nodes[step], _Tail)
-            or (gluon_ops.is_dot(node) and node not in self.register_dots)
-        }
-        slots = dict.fromkeys(channels.values(), 0)
-        for *_, c, nbytes in buffers:
-            slots[c] += nbytes
-        budget = self._shared_budget(slots, dotted)
-        depths = _channel_depths(self.depth, slots, dotted, budget)
-        if any(d < self.depth for d in depths.values()):
-            log.info(
-                "gluon ring: register-read channels shallower to fit %d B: "
-                "depths %s (slots %s B, %s read by dots)",
-                budget,
-                depths,
-                slots,
-                sorted(dotted),
-            )
         ast_rename(body, rename)
         # The completing put reads each tagged operand's slot (after renames).
         for boxes in group_boxes.values():
@@ -2403,16 +2324,9 @@ class RingLowering:
         slices = [(f"producer{group}", s) for group, s in producers.items()]
         pollers = 1
         if tagged and _GATED in producers:
-            # More pollers of the gated group's tagged steps (at most one a slot
-            # of their channels); each arrives on every step.
-            pollers = min(
-                _TAGGED_POLLERS,
-                *(
-                    depths[channels[i]]
-                    for i, g in channel_groups.items()
-                    if _GATED in g
-                ),
-            )
+            # More pollers of the gated group's tagged steps (at most one a
+            # slot); each arrives on every step.
+            pollers = min(_TAGGED_POLLERS, self.depth)
             producers[_GATED].owner = (0, pollers)
             slices += [
                 (
@@ -2709,7 +2623,7 @@ class RingLowering:
         df.codegen.module_statements.extend(
             statement_from_string(f"{constant} = tl.constexpr({value})")
             for constant, value in [
-                *((_channel(_DEPTH_NAME, c), depth) for c, depth in depths.items()),
+                *((_channel(_DEPTH_NAME, c), self.depth) for c in ids),
                 *([(_TASK_DEPTH, task_depth)] if claims else []),
                 *((_link(*step, "bytes"), n) for step, n in expects.items()),
                 *box.items(),

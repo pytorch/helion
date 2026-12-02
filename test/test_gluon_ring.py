@@ -943,22 +943,20 @@ class TestGluonRing(TestCase):
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
-    def test_register_channel_gives_up_slots_to_fit(self) -> None:
-        """A channel a dot reads streams at num_stages, whichever partition issues
-        the dot; one the body only reads into registers streams at num_stages too
-        unless the ring would outgrow the shared memory (less an fp32
-        accumulator tile Triton stages beside it), then gives up slots."""
+    def test_every_channel_streams_at_num_stages(self) -> None:
+        """Every channel streams at num_stages, a dot's or one the body only
+        reads into registers, whichever partition issues the dot: a ring the
+        shared memory cannot hold is the config's to change (out of
+        resources), never a depth the compiler shrinks."""
         x = torch.randn([512, 1024], device=DEVICE, dtype=torch.bfloat16)
         y = torch.randn([1024, 256], device=DEVICE, dtype=torch.bfloat16)
         w = torch.randn([512, 1024], device=DEVICE, dtype=torch.bfloat16)
         # The body issues the dot: its register read shares the dot's channel.
-        # Warp-specialized, the MMA partition issues it on a channel of its own:
-        # 32 KB slots, 64 KB of accumulator staging beside the ring; a BF16
-        # [128, 64] read (16 KB slots) fits two, an FP8 one (8 KB) all four.
-        for dtype, specialize, want in (
-            (torch.bfloat16, None, [4]),
-            (torch.bfloat16, True, [2, 4]),
-            (torch.float8_e4m3fn, True, [4, 4]),
+        # Warp-specialized, the MMA partition issues it on a channel of its own.
+        for dtype, specialize, channels in (
+            (torch.bfloat16, None, 1),
+            (torch.bfloat16, True, 2),
+            (torch.float8_e4m3fn, True, 2),
         ):
             with self.subTest(dtype=dtype, range_warp_specializes=specialize):
                 wd = w.to(dtype)
@@ -968,18 +966,11 @@ class TestGluonRing(TestCase):
                     (x, y, wd),
                     block_sizes=[128, 128, 64],
                     range_warp_specializes=[None, specialize],
-                    **{**RING, "num_stages": 4},
+                    **{**RING, "num_stages": 2},
                 )
                 torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
-                depths = {
-                    int(c): int(d)
-                    for c, d in re.findall(
-                        r"_helion_ring_S(\d) = tl.constexpr\((\d+)\)", code
-                    )
-                }
-                self.assertEqual(sorted(depths.values()), want)
-                (read,) = set(re.findall(r"ring_read\([^)]*_helion_ring_S(\d),", code))
-                self.assertEqual(depths[int(read)], min(want))
+                depths = re.findall(r"_helion_ring_S\d = tl.constexpr\((\d+)\)", code)
+                self.assertEqual(depths, ["2"] * channels)
 
     @skipUnlessGluon()
     @skipIfRefEager("checks generated code")
