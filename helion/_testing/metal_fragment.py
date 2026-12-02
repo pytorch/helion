@@ -597,3 +597,22 @@ def chained_rhs(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tens
             acc = torch.addmm(acc, w[:, tile_m], torch.exp(s))
         out[:, tile_n] = acc
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_half(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``w @ (x @ y)`` over M tiles on 16-bit operands: each tile's product,
+    accumulated in float and rounded to x's dtype, is the rhs of the
+    accumulating matmul, whose K is its M (:func:`chained_rhs`'s chain)."""
+    m = x.size(0)
+    hl.specialize(x.size(1))
+    n = y.size(1)
+    d = hl.specialize(w.size(0))
+    out = torch.empty([d, n], dtype=F32, device=x.device)
+    for tile_n in hl.tile(n):
+        acc = hl.zeros([d, tile_n], dtype=F32)
+        for tile_m in hl.tile(m):
+            s = hl.dot(x[tile_m, :], y[:, tile_n], out_dtype=F32)
+            acc = torch.addmm(acc, w[:, tile_m], s.to(x.dtype))
+        out[:, tile_n] = acc
+    return out

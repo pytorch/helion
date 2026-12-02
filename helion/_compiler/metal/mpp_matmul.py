@@ -4424,7 +4424,7 @@ def _acc_expr(
         # element loops skip the rows and columns past it.
         if size == 1 and staged and lowering is None:
             raise metal_unsupported("a staged MPP operand over a size-1 M or N")
-    m, n = op_dims(group, m, n)
+    m, n = op_dims(group, m, n, cg)
     keywords = ""
     if lowering is not None:
         keywords = lowering.acc_keywords(cg, group, m, n, k)
@@ -4518,9 +4518,17 @@ def _class_spec(
     return None
 
 
-def op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
+def op_dims(
+    group: MppGroup,
+    block_m: int,
+    block_n: int,
+    cg: GenerateAST | None = None,
+    edge: int | None = None,
+) -> tuple[int, int]:
     """The op's M and N: each block, cut to its loop's static extent rounded
-    up to 8 when one tile covers the loop.
+    up to 8 when one tile covers the loop; to ``edge`` when given, else to
+    the 16x16 fragment atom's 16 for a fragment plan that takes it
+    (``fragment_mma.plan_atom``, decided here first, at ``cg``).
 
     MPP computes every row and column of its descriptor, so a block past its
     loop's extent (M = 4 under ``hl.dot``'s 16-row minimum block) multiplies
@@ -4540,6 +4548,14 @@ def op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
     so does one of a partner's (:func:`_classify_partner_uses`).
     """
     env = CompileEnvironment.current()
+    plan = current_plan()
+    if edge is None:
+        edge = 8
+        if plan.fragment is not None:
+            if plan.nax is None:
+                assert cg is not None, "a fragment op's dims before its atom"
+                plan.fragment.atom(cg)
+            edge = 16 if plan.nax else 8
     product = group.product or group
     mats = (
         product.mats
@@ -4550,10 +4566,10 @@ def op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
     for block, size in ((group.m_block, block_m), (group.n_block, block_n)):
         extent = env.block_sizes[block].size
         dims.append(
-            op_dim(size, extent if isinstance(extent, int) and not mats else None)
+            op_dim(size, extent if isinstance(extent, int) and not mats else None, edge)
         )
     m, n = dims
-    if m % 16 and n % 16 and current_plan().fragment is None:
+    if m % 16 and n % 16 and plan.fragment is None:
         if m != block_m:
             m += 8
         elif n != block_n:
@@ -5344,8 +5360,10 @@ def _check_source(
     must not exceed the source's."""
     (h,) = [x for x in current_plan().by_matmul.values() if x.gid == source]
     assert _elementwise_of(value, h), value
-    hm, hn = op_dims(h, *static_tile(cg, (h.m_block, h.n_block)))
-    gm, gn = op_dims(group, *static_tile(cg, (group.m_block, group.n_block)))
+    h_m, h_n = static_tile(cg, (h.m_block, h.n_block))
+    hm, hn = op_dims(h, h_m, h_n, cg)
+    g_m, g_n = static_tile(cg, (group.m_block, group.n_block))
+    gm, gn = op_dims(group, g_m, g_n, cg)
     side = blocks[1 - k_pos]
     written = {h.m_block: hm, h.n_block: hn}[side]
     read = gm if k_pos == 1 else gn

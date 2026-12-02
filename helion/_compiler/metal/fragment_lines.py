@@ -699,7 +699,7 @@ def line_rows(cg: GenerateAST, block: int) -> int:
                 "computed rhs, whose fragment rows hold N"
             )
         m, n, k = static_tile(cg, (g.m_block, g.n_block, g.k_block))
-        rows, _, _ = fragment_grid(g, *op_dims(g, m, n), k, plan_atom(cg))
+        rows, _, _ = fragment_grid(g, *op_dims(g, m, n, cg), k, plan_atom(cg))
         counts.add(rows)
     if len(counts) != 1:
         raise metal_unsupported(

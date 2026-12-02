@@ -171,17 +171,18 @@ class MetalKernelFacts:
     fragment_column_loops: frozenset[int] = frozenset()
 
 
-def op_dim(size: int, extent: int | None) -> int:
+def op_dim(size: int, extent: int | None, edge: int = 8) -> int:
     """An op's M or N over a block of ``size`` whose loop has the static
     ``extent`` (``mpp_matmul.op_dims``; None for one known only at runtime,
     or an op that keeps its block): 8 for a block of 1, else the block cut
-    to the extent rounded up to 8."""
+    to the extent rounded up to ``edge``, the rows and columns of the op's
+    fragments (16 on the M5's 16x16 fragment atom)."""
     if size == 1:
         return 8
     if extent is None:
         return size
     # A zero-trip loop still gets an op MPP accepts.
-    return min(size, -(-max(extent, 1) // 8) * 8)
+    return min(size, -(-max(extent, 1) // edge) * edge)
 
 
 def kernel_facts(config_spec: ConfigSpec) -> MetalKernelFacts:
