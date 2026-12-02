@@ -1,5 +1,5 @@
 """The rewrite of reductions and slices over a concatenated dim, which
-HelionPostGradPass applies. Softmax with attention sinks (GPT-OSS) appends
+HelionPostGradPrePass applies. Softmax with attention sinks (GPT-OSS) appends
 one sink to the scores' last dim, the rdim, normalizes rdims of 1001 and
 drops the sink:
 
@@ -427,13 +427,15 @@ class CatRegion:
                     # A part of the cat itself, which can be an input, a view
                     # of one or another output, or an op of a part that is not
                     # contiguous: the slice of the cat is new storage, which a
-                    # contiguous copy is (one that Inductor fuses). Any view of
-                    # the slice is one of a contiguous tensor (is_exit() takes
-                    # only a slice of a contiguous value), where it need not be
-                    # one of the part: the slice of
-                    # cat([a.permute(1, 0, 2), b], -1) to a's part of the last
-                    # dim, reshaped to merge its first two dims, would be no
-                    # view of a's permuted copy.
+                    # contiguous copy is (one that Inductor fuses, or that its
+                    # remove_noop_ops drops where the part has the copy's
+                    # layout already and needs_cat_storage() has ruled out
+                    # writes and outputs). Any view of the slice is one of a
+                    # contiguous tensor (is_exit() takes only a slice of a
+                    # contiguous value), where it need not be one of the part:
+                    # the slice of cat([a.permute(1, 0, 2), b], -1) to a's part
+                    # of the last dim, reshaped to merge its first two dims,
+                    # would be no view of a's permuted copy.
                     result = self.call(node, aten.clone.default, kept[0], **contiguous)
                 node.replace_all_uses_with(result)
                 continue

@@ -24,11 +24,11 @@ Inductor of torch 2.16 (nightly), and for matmuls
 InductorChoices.use_native_matmul (pytorch/pytorch#204025).
 
 The package follows Inductor's stages: dynamo.py hands Dynamo's graphs to
-Inductor, fx_passes/ rewrites the post-grad FX graph (HelionPostGradPass),
-lowering/ holds the lowerings it adds to user_lowerings, choices.py holds the
-heuristics Inductor asks while lowering, fusing and generating code
-(HelionChoices), and codegen/ turns the fused nodes into Helion kernels
-(HelionScheduling, HelionKernel, HelionOverrides)."""
+Inductor, fx_passes/ rewrites the post-grad FX graph (HelionPostGradPrePass,
+HelionPostGradPass), lowering/ holds the lowerings it adds to user_lowerings,
+choices.py holds the heuristics Inductor asks while lowering, fusing and
+generating code (HelionChoices), and codegen/ turns the fused nodes into Helion
+kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
 from .dynamo import dynamo_backend
 from .fx_passes.post_grad import HelionPostGradPass
+from .fx_passes.post_grad import HelionPostGradPrePass
+from .fx_passes.post_grad import register_pre_pass
 from .lowering import register_bmm
 from .lowering import register_lowerings
 from .lowering import register_mm
@@ -68,6 +70,7 @@ __all__ = [
     "HelionKernel",
     "HelionOverrides",
     "HelionPostGradPass",
+    "HelionPostGradPrePass",
     "HelionPrinter",
     "HelionScheduling",
     "Unsupported",
@@ -87,12 +90,14 @@ def _register() -> None:
     this one. Also registers HelionChoices, helion.inductor.config as the
     options' "helion." namespace, which puts it in the FX graph cache key,
     HelionPostGradPass as the CUDA custom backend pass, after any registered
-    before it, and the user lowerings of helion.inductor.lowering (inert
+    before it, HelionPostGradPrePass as a post-grad custom pre-pass, after any
+    set before it, and the user lowerings of helion.inductor.lowering (inert
     outside the compiles helion.inductor serves; see there)."""
     register_inductor_choices("helion", HelionChoices)
     register_mm()
     register_bmm()
     register_lowerings()
+    register_pre_pass()
     common.custom_backend_codegen_configs["helion"] = cast("ConfigModule", config)
     common.init_backend_registration()
     default = common.device_codegens["cuda"]
