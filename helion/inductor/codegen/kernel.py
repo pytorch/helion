@@ -397,6 +397,15 @@ def binade_sums_exact(dtype: torch.dtype, rdim: int) -> bool:
     ).bit_length() <= significand_bits(torch.float32)
 
 
+def kept_whole(node: SchedulerNode) -> bool:
+    """Whether scheduler node `node` lowers a BatchNorm over a cat of channels
+    that HelionChoices.parts_stay_persistent() kept as one kernel: an FX node
+    among its origins carries PARTS_KEPT_WHOLE."""
+    return node.node is not None and any(
+        origin.meta.get(PARTS_KEPT_WHOLE) for origin in node.node.get_origins()
+    )
+
+
 def exact_cast(src: torch.dtype | None, dst: torch.dtype | None) -> bool:
     """Whether a cast from the bool or integer dtype `src` to `dst` and back is
     the identity: bool to any dtype but float8_e8m0fnu (whose values are the
@@ -438,6 +447,10 @@ SPAN_ALIGNMENT = 16
 # it is persistent, its Welford takes the loop's scaled mean where the sum of a
 # run overflows (welford(), first_kernel_of_layout_split()).
 SPLIT_LAYOUT = "helion_split_layout"
+# The FX node meta key of a BatchNorm over a cat of channels that
+# HelionChoices.parts_stay_persistent() kept as one kernel on the condition
+# that its rdim is one block (HelionKernel.parts_kept_whole()).
+PARTS_KEPT_WHOLE = "helion_parts_kept_whole"
 # The most segments of a pointwise axis a reduction kernel emits as top-level
 # loops of their own (HelionKernel.codegen_segment_loops()): DenseNet's cats of a
 # block's inputs along channels, 64 + 5 * 32 channels before a BatchNorm,
@@ -3997,6 +4010,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             and bool(names)
             and all(binade_sums_exact(V.graph.get_dtype(name), rdim) for name in names)
             and self.rdim_sums_exact
+        )
+
+    def parts_kept_whole(self) -> bool:
+        """Whether a node of the kernel lowers a BatchNorm over a cat of
+        channels that HelionChoices.parts_stay_persistent() kept as one kernel
+        (PARTS_KEPT_WHOLE): the lowering judged that its rdim is one
+        persistent block, and HelionScheduling.rolls_factory_rdim() holds it
+        so."""
+        return any(
+            kept_whole(node)
+            for node in self.features.node_schedule
+            if isinstance(node, SchedulerNode)
         )
 
     def first_kernel_of_layout_split(self) -> bool:

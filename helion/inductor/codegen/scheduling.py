@@ -664,6 +664,17 @@ class HelionScheduling(SIMDScheduling):
         this rule."""
         # A HelionKernel's extents are constants (supports_tiling()).
         extent = int(kernel.extents["r0_"])
+        if kernel.parts_kept_whole():
+            # A BatchNorm over a cat that HelionChoices.parts_stay_persistent()
+            # kept as one kernel while lowering, judging the block from stock's
+            # bound for the split's hint, the cat's dtype and no late read: its
+            # rdim stays that one block. Asked again here with this kernel's
+            # tiling scores, stock's bound may differ, and the kernel would
+            # then loop over every part behind its mask, 25.4 us where the
+            # block took 4.27 and the layout split it replaced 7.12. Its sums
+            # still add only the cat's 16-bit values (rdim_sums_exact): a
+            # reduction of other values fused beside it keeps the loop.
+            return bool(kernel.rdim_reads) and kernel.rdim_sums_exact
         return (
             # A reduction of a value broadcast over the rdim, which no load
             # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block

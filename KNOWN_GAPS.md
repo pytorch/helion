@@ -1844,11 +1844,12 @@ these labelled lines.
   rounds its sums in the chain where stock rounds them in a tree, the
   variance's float32 squared deviations too.
 - Since: on `main` (a5e5b3a09) when this entry was added. helion.inductor's
-  rule that makes a power-of-two rdim one block
-  (`HelionScheduling.rolls_factory_rdim()`) takes only sums of 16-bit
-  values (`HelionKernel.rdim_reads_sum_exactly()`: the loads' dtypes and the
-  values its sums and Welford means add), so the constant rdims above do
-  not reach it through that rule.
+  rules that make power-of-two and BatchNorm-over-a-cat rdims one block
+  (`HelionScheduling.rolls_factory_rdim()`,
+  `HelionChoices.parts_stay_persistent()`) take only sums of 16-bit values
+  (`HelionKernel.rdim_reads_sum_exactly()`: the loads' dtypes and the
+  values its sums and Welford means add; a cat of 16-bit channels), so the
+  constant rdims above do not reach it through those rules.
 - Why deferred: the fix folds a thread's lanes in a tree (trees over the
   lanes of a trip, then per-lane partials across trips), which changes the
   generated code and the timing of every persistent reduction. The

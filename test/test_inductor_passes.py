@@ -1885,6 +1885,79 @@ class TestLayoutSplit(TestCase):
         )
         self.assertNotIn("for tile_r", source)
 
+    def test_batch_norm_over_a_cat_stays_one_persistent_kernel(self):
+        # A training BatchNorm over a cat of channels (DenseNet's) keeps one
+        # kernel where stock compiles it persistent and the backend holds the
+        # masked rdim in one block (HelionChoices.parts_stay_persistent()): the
+        # form of stock's persistent kernel, each part loaded behind its
+        # channel range over the flat rdim. 4 images of 56 x 56 (rdim 12544)
+        # took the layout split's three kernels before; 128 images of 16 x 16
+        # (32768), past stock's persistent bound, keep the split.
+        def cat_bn(a, b, weight, bias, mean, var):
+            x = torch.cat([a, b], 1)
+            return torch.relu(F.batch_norm(x, mean, var, weight, bias, True, 0.1))
+
+        # A float32 cat keeps the split as well: the one block's sums would
+        # fold a thread's lanes in one chain (binade_sums_exact()).
+        for images, hw, first, second, dtype, kernels in (
+            (4, 56, 64, 32, torch.bfloat16, 1),
+            (128, 16, 16, 96, torch.bfloat16, 3),
+            (4, 56, 64, 32, torch.float32, 3),
+        ):
+            with self.subTest(images=images, hw=hw, dtype=dtype):
+                a = cuda_tensor(images, first, hw, hw, dtype=dtype)
+                b = cuda_tensor(images, second, hw, hw, dtype=dtype)
+                params = [cuda_tensor(first + second) for _ in range(4)]
+                sources = helion_sources(cat_bn, a, b, *params)
+                self.assertEqual(len(sources), kernels)
+                if kernels == 1:
+                    (source,) = sources
+                    rdim = images * hw * hw
+                    self.assertIn(f"rdim = hl.zeros([tile_x, {rdim}]).size(1)", source)
+                    self.assertNotIn("for tile_r", source)
+                    self.assertEqual(source.count("extra_mask="), 2)
+
+    def test_batch_norm_over_a_cat_with_a_residual_keeps_its_split(self):
+        # A residual added after the normalize (relu(batch_norm(cat)) + r)
+        # would be read along the rdim only after the reductions, where the
+        # backend keeps a loop over every masked part (late_rdim_reads()):
+        # the BatchNorm keeps its layout split, three kernels as before
+        # parts_stay_persistent(); without the residual it is one block.
+        def cat_bn(a, b, weight, bias, mean, var):
+            x = torch.cat([a, b], 1)
+            return torch.relu(F.batch_norm(x, mean, var, weight, bias, True, 0.1))
+
+        a = cuda_tensor(4, 64, 56, 56, dtype=torch.bfloat16)
+        b = cuda_tensor(4, 32, 56, 56, dtype=torch.bfloat16)
+        r = cuda_tensor(4, 96, 56, 56, dtype=torch.bfloat16)
+        params = [cuda_tensor(96) for _ in range(4)]
+        sources = helion_sources(
+            lambda a, b, r, *p: cat_bn(a, b, *p) + r, a, b, r, *params
+        )
+        self.assertEqual(len(sources), 3)
+        (source,) = helion_sources(cat_bn, a, b, *params)
+        self.assertNotIn("for tile_r", source)
+
+    def test_a_reduction_beside_a_batch_norm_kept_whole_has_its_own_kernel(self):
+        # The sum of squares of the same cat, fused into the BatchNorm's one
+        # kernel, would add float32 squares there and make it loop over every
+        # masked part (rolls_factory_rdim()); it stays out
+        # (reduction_beside_parts_kept_whole()), and the BatchNorm's kernel
+        # holds its rdim in one block.
+        def cat_bn_and_squares(a, b, weight, bias, mean, var):
+            x = torch.cat([a, b], 1)
+            y = F.batch_norm(x, mean, var, weight, bias, True, 0.1)
+            return y, x.float().square().sum((0, 2, 3))
+
+        a = cuda_tensor(4, 64, 56, 56, dtype=torch.bfloat16)
+        b = cuda_tensor(4, 32, 56, 56, dtype=torch.bfloat16)
+        params = [cuda_tensor(96) for _ in range(4)]
+        sources = helion_sources(cat_bn_and_squares, a, b, *params)
+        (normalize,) = [source for source in sources if "torch.rsqrt" in source]
+        self.assertIn("rdim = hl.zeros([tile_x, 12544]).size(1)", normalize)
+        self.assertNotIn("for tile_r", normalize)
+        self.assertGreater(len(sources), 1)
+
     def test_rdim_operand_bytes(self):
         # The bytes of an element of each tensor a bf16 BatchNorm's own
         # kernel reads along its rdim. A ResNet block's reads x and its
