@@ -4296,7 +4296,8 @@ def _cute_reduction_plans(
       synthetic lanes (``synthetic_reduction_lanes``; a masked row only the
       lanes that hold an element, which the knob rounds up to its multiple),
       on one warp unless one vector per thread covers the row, whose lanes are
-      then the vector's elements.  It counts only with an even number of
+      then the vector's elements, or its threads hold the row as several
+      whole vectors that one warp would not (a constexpr loop).  It counts only with an even number of
       lanes, the ones an unroll factor divides (``_unrollable_lanes``).
 
     The fit multiplies the threads of every tile and reduction, where the
@@ -4386,7 +4387,8 @@ def _cute_reduction_plans(
             # through the helpers it calls: threads whose lanes do not tile
             # the padded row drop to a power of two (``tiled_row_threads``);
             # the row then runs on one warp unless one vector per thread
-            # covers it; lanes that are whole vectors form a constexpr loop
+            # covers it or its threads hold it as several whole vectors that
+            # one warp would not; lanes that are whole vectors form a constexpr loop
             # (``whole_vector_lanes``); and a masked row walks only its live
             # lanes, unless the knob rounds them up to its multiple
             # (``masked_row_lanes``).  The code also keeps every lane of a
@@ -4409,7 +4411,23 @@ def _cute_reduction_plans(
                 threads = tiled
                 lanes = cast("int", synthetic_reduction_lanes(threads, size))
             if not (vector and lanes == vec):
-                if threads > WARP_THREADS:
+                if threads > WARP_THREADS and not (
+                    # Several whole vectors a thread keep their warps where
+                    # one warp would not hold the row as whole vectors
+                    # (``multiwarp_chunked_row``).
+                    vector
+                    and threads % WARP_THREADS == 0
+                    and whole_vector_lanes(lanes, vec)
+                    and not whole_vector_lanes(
+                        synthetic_reduction_lanes(WARP_THREADS, size), vec
+                    )
+                    and block_id not in config_spec.cute_scanned_block_ids
+                    and fits_row_packets(
+                        config_spec.cute_row_itemsizes.get(block_id),
+                        vec,
+                        config_spec.target_device_capability,
+                    )
+                ):
                     threads = WARP_THREADS
                     lanes = cast("int", synthetic_reduction_lanes(threads, size))
                 if not (

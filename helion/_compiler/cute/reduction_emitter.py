@@ -1333,6 +1333,45 @@ class CutePersistentReductionEmitter(
             strategy._cute_register_tile_predicted
             and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
         )
+        # A row of several whole vectors per thread (``whole_vector_lanes``:
+        # the chunked rows below, ``threads * V`` elements apart) keeps its
+        # whole warps too where one warp would not hold it as whole
+        # vectors: its finalize is the vector row's, the per-thread folds
+        # of all its chunks combined by the cross-warp two-stage shared
+        # reduce.  Capped to one warp, 256 threads of two 16-wide chunks
+        # over a bf16 rdim of 8192 became 32 threads of 256 cyclic scalar
+        # lanes (46 us where the requested layout runs 4 us).  A row that
+        # one warp holds as whole vectors (at most ``32 *
+        # MAX_VECTOR_ROW_LANES`` elements) keeps the cap: that warp's
+        # chunks fold with shuffles alone, with no shared round trip, and
+        # ran a bf16 LayerNorm of 25088 x 512 in 14.3 us where its two
+        # warps of chunks ran 17.0.  A padded row's chunks are
+        # ``_plan_unrolled_masked_row``'s.
+        multiwarp_chunked_row = (
+            not vector_row
+            and mask_var is None
+            and not shared_axis
+            and requested_vec > 1
+            and strategy._thread_count % _CUTE_WARP_REDUCTION_THREADS == 0
+            and not strategy._unpadded_extent
+            and not strategy._cute_resident_reduction
+            and not strategy._cute_register_tile_predicted
+            and whole_vector_lanes(lane_extent, requested_vec)
+            and not whole_vector_lanes(
+                env.backend.create_synthetic_reduction_lanes(
+                    _CUTE_WARP_REDUCTION_THREADS, size_hint
+                ),
+                requested_vec,
+            )
+            and fits_row_packets(
+                env.config_spec.cute_row_itemsizes.get(
+                    env.canonical_block_id(block_index)
+                ),
+                requested_vec,
+                env.config_spec.target_device_capability,
+            )
+            and not _block_is_scanned(fn, block_index)
+        )
         if (
             lane_extent is not None
             and not shared_axis
@@ -1340,6 +1379,7 @@ class CutePersistentReductionEmitter(
             and not strategy._cute_resident_reduction
             and not multiwarp_vector_row
             and not multiwarp_register_tile
+            and not multiwarp_chunked_row
         ):
             strategy._thread_count = _CUTE_WARP_REDUCTION_THREADS
             lane_extent = env.backend.create_synthetic_reduction_lanes(
