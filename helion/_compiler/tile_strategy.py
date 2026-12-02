@@ -5080,6 +5080,10 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # ``begin + pid * BLOCK`` of the lane-looped grid: the flattened index
         # var aliases its offset var, so the tile base is recorded separately.
         self._cute_tile_base_expr: str | None = None
+        #: The start of a single block's root range, past zero, on a grid
+        #: without a lane loop, which records no tile base
+        #: (:meth:`tile_begin_var`).
+        self._root_begin_expr: str | None = None
         if self._lane_var is not None:
             env = CompileEnvironment.current()
             block_id = block_ids[-1]
@@ -5158,8 +5162,9 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # ``w[tile.begin]`` per element). A single lane-looped block records
         # its uniform ``begin + pid * BLOCK`` base; otherwise (multi-block flattened
         # tiles, grids without a lane loop) derive the tile start from the
-        # per-element index: tiles are aligned to their static block size, so
-        # ``index - index % BLOCK`` is the same value for every element of the
+        # per-element index: tiles start at the range's ``begin`` plus a
+        # multiple of their static block size, so ``begin + (index - begin) -
+        # (index - begin) % BLOCK`` is the same value for every element of the
         # tile even though it is rendered per element.
         base = self.cute_tile_base_expr(block_idx)
         if base is not None:
@@ -5179,7 +5184,11 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         index = self.index_var(block_idx)
         if extent == 1:
             return index
-        return f"(({index}) - (({index}) % {extent}))"
+        begin = self._root_begin_expr
+        if begin is None:
+            return f"(({index}) - (({index}) % {extent}))"
+        offset = f"(({index}) - ({begin}))"
+        return f"(({begin}) + {offset} - ({offset} % {extent}))"
 
     def cute_lane_axis(self, block_id: int) -> CuteLaneAxis | None:
         """Static thread / lane distribution of a single flattened block.
@@ -5249,7 +5258,14 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
 
     def codegen_grid(self, state: CodegenState) -> DeviceGridState:
         if self._lane_var is None:
-            return super().codegen_grid(state)
+            grid_state = super().codegen_grid(state)
+            if len(self.block_ids) == 1:
+                begin = self._extract_root_bounds(state)[0][0]
+                if not _known_zero_bound(begin):
+                    self._root_begin_expr = state.sympy_expr(
+                        _to_sympy(cast("int | torch.SymInt", begin))
+                    )
+            return grid_state
 
         offsets_var = self._offsets_var
         offsets_base_var = self.new_var("offsets_base", dce=True)
