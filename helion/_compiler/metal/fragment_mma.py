@@ -89,7 +89,10 @@ from .affine_fold import Fact
 from .affine_fold import evaluate
 from .affine_fold import render
 from .backend import static_extent
+from .bit_windows import Code
 from .bit_windows import code_windows
+from .bit_windows import find_codes
+from .bit_windows import plan_windows
 from .coop_layout import fast_half_inputs
 from .free_arange import live_graphs
 from .lane_fold import INSIDE_LOAD
@@ -309,6 +312,7 @@ class FragmentAtom:
         natural: bool,
         n_steps: int,
         b_trans: bool = False,
+        lanes: bool = False,
     ) -> tuple[str, str]:
         """The declarations of an operand element ``_fi`` at step ``_fs``:
         its A fragment's (``role`` 0) row in ``position`` (past
@@ -318,7 +322,23 @@ class FragmentAtom:
         at step ``s`` is ``n_steps * j + s`` (:func:`emit_fragment_run`).
         A 16x16 atom's B fragment held transposed (``b_trans``, N x K, the
         op's ``transpose_right``) is laid out as an A fragment: a lane's
-        four adjacent elements run along K, not N (:func:`b_transposed`)."""
+        four adjacent elements run along K, not N (:func:`b_transposed`).
+        In lane order (``lanes``, a 16x16 atom's run whose both sides are
+        so laid out, :func:`_lane_order`) step ``s`` gives the lanes of
+        column group ``g = fn / 2`` K positions ``8 n_steps g + 8 s`` to
+        ``8 n_steps g + 8 s + 7``, the element's ``4 ((_fi >> 3) & 1) +
+        (_fi & 3)``: a lane's elements of a row over the steps are its run
+        of ``8 n_steps`` adjacent K positions, as MLX's ``affine_qmv_nax``
+        gives a thread 32 of a weight row."""
+        if lanes:
+            assert self.nax and (role == 0 or b_trans), (role, b_trans)
+            k_decl = (
+                f"_e_k = {4 * n_steps} * _fn + 8 * _fs + 4 * ((_fi >> 3) & 1)"
+                " + (_fi & 3)"
+            )
+            pos = f"16 * (_fi >> 4) + 8 * ((_fi >> 2) & 1) + _fm{row_base}"
+            pos_decl = f"{position} = {pos}"
+            return (pos_decl, k_decl) if role == 0 else (k_decl, pos_decl)
         if self.nax:
             if role == 0 or b_trans:
                 k = "16 * ((_fi >> 3) & 1) + 2 * _fn + (_fi & 3)"
@@ -1655,15 +1675,19 @@ def emit_fragment_acc(
 
 def _run_setup(
     stmt: ast.For, state: EmitState, root: str
-) -> tuple[int, list[tuple[ast.For, str, int, tuple[str, str]]], dict[str, Fact], int]:
+) -> tuple[
+    int, list[tuple[ast.For, str, int, tuple[str, str]]], dict[str, Fact], int, bool
+]:
     """A fragment run's step count, its sides ``(loop, fragment array,
-    units, position declarations)``, the facts its elements fold over and
-    its table cap (``metal_tabulate_max_entries``); ``root`` is its
-    accumulator's.  A side's units are the grid's 8-row (A) or 8-column
-    (B) units its fragments cover.  A run in natural K order (a chained
-    side, :func:`_chain_refusal`) takes K positions ``depth * s`` to
-    ``depth * (s + 1) - 1`` at step ``s`` (:class:`FragmentAtom`); any
-    other the order :func:`emit_fragment_run` describes."""
+    units, position declarations)``, the facts its elements fold over, its
+    table cap (``metal_tabulate_max_entries``) and whether it takes lane
+    order (:func:`_lane_order`); ``root`` is its accumulator's.  A side's
+    units are the grid's 8-row (A) or 8-column (B) units its fragments
+    cover.  A run in natural K order (a chained side,
+    :func:`_chain_refusal`) takes K positions ``depth * s`` to ``depth * (s
+    + 1) - 1`` at step ``s`` (:class:`FragmentAtom`); one in lane order a
+    lane's run of K positions over the steps; any other the order
+    :func:`emit_fragment_run` describes."""
     assert isinstance(stmt.iter, ast.Call)
     _, steps, facts_arg, tables, _, _, natural, _, _, b_trans = stmt.iter.args
     rows, cols, flipped = _grid(state, root)
@@ -1676,23 +1700,94 @@ def _run_setup(
     n_steps = ast.literal_eval(steps)
     in_order = bool(ast.literal_eval(natural))
     atom = state_atom(state)
-    sides = [
-        (
-            a_loop,
-            "_frag_a",
-            rows,
-            atom.side_decls(0, row, state.row_base, in_order, n_steps),
-        ),
-        (
-            b_loop,
-            "_frag_b",
-            cols,
-            atom.side_decls(
-                1, col, "", in_order, n_steps, bool(ast.literal_eval(b_trans))
+    transposed = bool(ast.literal_eval(b_trans))
+    table_cap = ast.literal_eval(tables)
+
+    def make(lanes: bool) -> list[tuple[ast.For, str, int, tuple[str, str]]]:
+        return [
+            (
+                a_loop,
+                "_frag_a",
+                rows,
+                atom.side_decls(0, row, state.row_base, in_order, n_steps, lanes=lanes),
             ),
-        ),
-    ]
-    return n_steps, sides, facts, ast.literal_eval(tables)
+            (
+                b_loop,
+                "_frag_b",
+                cols,
+                atom.side_decls(1, col, "", in_order, n_steps, transposed, lanes),
+            ),
+        ]
+
+    sides = make(False)
+    # Not in a K loop that loads a tile ahead, whose elements read the
+    # registers loaded the iteration before and take no window.
+    lanes = (
+        atom.nax
+        and in_order
+        and transposed
+        and ast.literal_eval(stmt.iter.args[4]) is None
+        and _lane_order(sides, lambda: make(True), n_steps, facts, table_cap, state)
+    )
+    if lanes:
+        sides = make(True)
+    return n_steps, sides, facts, table_cap, lanes
+
+
+def _lane_order(
+    sides: list[tuple[ast.For, str, int, tuple[str, str]]],
+    lane_sides: Callable[[], list[tuple[ast.For, str, int, tuple[str, str]]]],
+    n_steps: int,
+    facts: dict[str, Fact],
+    tables: int,
+    state: EmitState,
+) -> bool:
+    """Whether a 16x16-atom run whose sides are both laid out as A
+    fragments takes lane order (:meth:`FragmentAtom.side_decls`, the sides
+    ``lane_sides`` builds) rather than natural order (``sides``): where a
+    side's elements read packed codes that straddle words, whose bit
+    positions the fold leaves to each element in natural order
+    (``bit_windows.find_codes``), and in lane order a lane's codes of a row
+    over the steps take an array window of 32-bit words with constant
+    shifts (``bit_windows._array_window``); and no side is chained,
+    hoisted or a tile, which read their fragments in natural order (nor,
+    :func:`_run_setup`, in a K loop that loads a tile ahead).  On an
+    M5 Max the 5-bit 202048 x 6656 projection at 8 rows ([16, 16, 128] over
+    8 SIMD groups) took 1568 us so, 1798 us in natural order with a window
+    per step."""
+    for loop, *_ in sides:
+        assert isinstance(loop.iter, ast.Call)
+        if (
+            ast.literal_eval(loop.iter.args[0]) is not None
+            or _hoisted(loop) is not None
+            or _side_tile(loop) is not None
+        ):
+            return False
+    straddling = []
+    for side, (loop, _, _, decls) in enumerate(sides):
+        if not loop.body:
+            continue
+        body, env, element_facts = element_body(loop, decls, 0, 0, facts, tables, state)
+        if find_codes(body, env, element_facts, state.tensor_types):
+            straddling.append(side)
+    atom = state_atom(state)
+    for side in straddling:
+        loop, _, count, decls = lane_sides()[side]
+        codes: list[list[Code]] = []
+        merged: dict[str, Fact] = {}
+        for step in range(n_steps):
+            for i in range(atom.side_elements(count)):
+                body, env, element_facts = element_body(
+                    loop, decls, step, i, facts, tables, state
+                )
+                # The finder adds the facts of the floor terms it resolves.
+                codes.append(
+                    find_codes(body, env, element_facts, state.tensor_types, True)
+                )
+                merged.update(element_facts)
+        if any(w.words for w in plan_windows(codes, merged, lambda: "_probe")):
+            return True
+    return False
 
 
 def emit_fragment_run(
@@ -1742,7 +1837,7 @@ def emit_fragment_run(
     # Its K loop, which it lies in, splits it (``split_range``).
     assert split is None or split[0] in state.split_loops, split
     rows, cols, flipped = _grid(state, state.coop[acc.id])
-    n_steps, sides, facts, tables = _run_setup(stmt, state, state.coop[acc.id])
+    n_steps, sides, facts, tables, lanes = _run_setup(stmt, state, state.coop[acc.id])
     copies = [_side_tile(loop) for loop, _, _, _ in sides]
     pending = [
         c
@@ -1783,15 +1878,23 @@ def emit_fragment_run(
     # elements read registers a prefetch loaded, or go fragment by fragment,
     # nor on the 8x8 atom, whose K order puts a lane's codes of a row
     # ``n_steps`` positions apart.
+    # In lane order (``_lane_order``) a lane's codes of a row over the
+    # steps are one run, whose window loads before the first step (step
+    # key -1).
     windows: dict[tuple[int, int], list[str]] = {}
     if atom.nax and not early and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
             if not loop.body:
                 continue
-            for step in range(n_steps):
-                keys = [(side, step, i) for i in range(atom.side_elements(count))]
+            per_step = range(atom.side_elements(count))
+            groups = (
+                [(-1, [(side, s, i) for s in range(n_steps) for i in per_step])]
+                if lanes
+                else [(s, [(side, s, i) for i in per_step]) for s in range(n_steps)]
+            )
+            for step, keys in groups:
                 bodies, lines = code_windows(
-                    [elements[key] for key in keys], state, expr
+                    [elements[key] for key in keys], state, expr, lanes
                 )
                 if lines:
                     windows[side, step] = lines
@@ -1893,7 +1996,8 @@ class _Run:
     atom: FragmentAtom
     b_trans: bool
     #: Each side's and step's windows of packed codes (``bit_windows``),
-    #: loaded at the step before its elements (the 16x16 atom's runs).
+    #: loaded at the step before its elements (the 16x16 atom's runs), or
+    #: before the first step (step -1, a run in lane order).
     windows: dict[tuple[int, int], list[str]]
 
 
@@ -1958,6 +2062,8 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
     pad = " " * indent
     inner = pad + "    "
     atom = run.atom
+    for side in range(len(run.sides)):
+        parts += [f"{pad}{line}" for line in run.windows.get((side, -1), [])]
     for step in range(run.n_steps):
         parts += [f"{pad}{{", f"{inner}constexpr short _fs = {step};"]
         for loop, array, count, _ in run.sides:
@@ -2745,7 +2851,7 @@ def prefetch_loads(
         if root not in state.coop:
             # An accumulator the loop body declares: a run per tile.
             continue
-        n_steps, sides, facts, tables = _run_setup(stmt, state, state.coop[root])
+        n_steps, sides, facts, tables, _ = _run_setup(stmt, state, state.coop[root])
         begin = facts[k].lo
         assert begin is not None
         early: dict[EarlyLoad, str] = {}
