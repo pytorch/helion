@@ -2320,13 +2320,120 @@ class TestAutotuneIgnoreErrors(TestCase):
         csv_path = base_path.with_suffix(".csv")
         self.assertTrue(csv_path.exists())
         rows = list(csv.reader(csv_path.read_text().splitlines()))
+        started, unfinished, untimed = self._pair_started_rows(rows)
+        self.assertGreater(started, 0, "Should log started entries")
+        self.assertEqual(unfinished, [], "Each started should have completion")
+        # (a config that was measured was started first)
+        self.assertNotIn("ok", untimed)
+
+    @staticmethod
+    def _pair_started_rows(
+        rows: Sequence[Sequence[str]],
+    ) -> tuple[int, list[str], list[str]]:
+        """Pair the ``started`` rows of an autotune CSV log (``rows``, its
+        header first) with the rows that complete them.
+
+        A benchmark attempt writes a ``started`` row and then the row of its
+        outcome (``ok``, ``error``, ``timeout`` or ``accuracy_error``), under
+        the same config id and in the same generation.  A config that is
+        settled without an attempt has a row alone, for example one whose
+        compile failed or ran out of time (``error``, ``timeout``) or whose
+        generated source repeats a settled one (``deduplicated``,
+        ``source_rejected``).  So the two kinds of row are not counted
+        against each other: a ``started`` row is completed by the next row
+        of its config and generation that holds the outcome of an attempt,
+        and a row that completes none stands alone.
+
+        Returns the number of ``started`` rows, the config ids of those that
+        no later row completes, and the statuses of the rows that stand
+        alone.
+        """
         status_idx = rows[0].index("status")  # look up by name; column order may change
-        statuses = [row[status_idx] for row in rows[1:]]  # skip header
-        started_count = sum(1 for s in statuses if s == "started")
-        completed_count = sum(1 for s in statuses if s in ("ok", "error", "timeout"))
-        self.assertGreater(started_count, 0, "Should log started entries")
+        config_idx = rows[0].index("config_id")
+        generation_idx = rows[0].index("generation")
+        outcomes = {"ok", "error", "timeout", "accuracy_error"}
+        open_starts: dict[tuple[str, str], int] = {}
+        started = 0
+        untimed: list[str] = []
+        for row in rows[1:]:  # skip header
+            attempt, status = (row[generation_idx], row[config_idx]), row[status_idx]
+            if status == "started":
+                started += 1
+                open_starts[attempt] = open_starts.get(attempt, 0) + 1
+            elif status in outcomes and open_starts.get(attempt):
+                open_starts[attempt] -= 1
+            else:
+                untimed.append(status)
+        unfinished = [
+            config_id
+            for (_, config_id), count in open_starts.items()
+            for _ in range(count)
+        ]
+        return started, unfinished, untimed
+
+    @pytest.mark.cpu_only
+    def test_started_rows_pair_with_the_rows_of_their_own_config(self):
+        """The pairing that the logging test below checks its CSV with, on
+        rows written by hand (the columns of the log, in its order)."""
+        header = (
+            "run_id",
+            "timestamp_s",
+            "config_id",
+            "generation",
+            "status",
+            "perf_ms",
+            "compile_time_s",
+            "config",
+        )
+
+        def row(config_id: str, status: str, generation: str = "1") -> tuple[str, ...]:
+            return ("run", "0.00", config_id, generation, status, "", "", "{}")
+
+        def pair(*events: tuple[str, ...]) -> tuple[int, list[str], list[str]]:
+            """The pairing of the rows ``(config id, status[, generation])``,
+            in generation 1 unless they name another."""
+            return self._pair_started_rows([header, *itertools.starmap(row, events)])
+
+        # A config whose precompile failed is settled without an attempt: its
+        # row completes no start, and leaves the start of another config open
+        # until that config's own row.
         self.assertEqual(
-            started_count, completed_count, "Each started should have completion"
+            pair(("a", "error"), ("b", "started"), ("b", "ok")), (1, [], ["error"])
+        )
+        self.assertEqual(
+            pair(("a", "started"), ("b", "timeout"), ("a", "error")),
+            (1, [], ["timeout"]),
+        )
+        # A start is completed by a row of its own config, once.
+        self.assertEqual(pair(("a", "started"), ("b", "ok")), (1, ["a"], ["ok"]))
+        self.assertEqual(
+            pair(("a", "started"), ("a", "ok"), ("a", "started")), (2, ["a"], [])
+        )
+        self.assertEqual(
+            pair(
+                ("a", "started"),
+                ("a", "timeout"),
+                ("a", "started"),
+                ("a", "ok"),
+                ("a", "deduplicated"),
+            ),
+            (2, [], ["deduplicated"]),
+        )
+        # Only the outcome of an attempt completes a start: the row of a
+        # config that was settled without one (here a repeated source) leaves
+        # it open, so a log that lost the outcome of an attempt does not pass.
+        self.assertEqual(
+            pair(("a", "started"), ("a", "deduplicated")),
+            (1, ["a"], ["deduplicated"]),
+        )
+        # An attempt ends in the generation it started in: a row of the
+        # config in another generation completes no start of this one.
+        self.assertEqual(
+            pair(("a", "started", "1"), ("a", "error", "2")), (1, ["a"], ["error"])
+        )
+        self.assertEqual(
+            pair(("a", "started", "1"), ("a", "started", "2"), ("a", "ok", "2")),
+            (2, ["a"], []),
         )
 
     # Four real searches (finite, random, pattern, differential evolution).

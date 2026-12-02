@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import ctypes
 import dataclasses
 import functools
 import itertools
 import json
+import mmap
 from pathlib import Path
 import runpy
 import shutil
 import sys
 import textwrap
 from types import SimpleNamespace
+from unittest import SkipTest
 from unittest.mock import patch
 
 import pytest
@@ -24,6 +27,7 @@ from helion._compiler.cute.autotune.search_surface import CuteSearchSurface
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.target_facts import B200
 from helion._testing import cpu_render_target
+from helion._testing import cuda_page_touch
 from helion._testing import import_path
 from helion._testing import onlyBackends
 from helion._testing import pairwise
@@ -590,3 +594,133 @@ def test_cpu_ref_mode_matmuls_follow_torch() -> None:
     assert plain.dtype is torch.bfloat16
     assert torch.equal(ignored, product)
     assert torch.equal(added, scaled)
+
+
+def _pagemap_opens() -> bool:
+    try:
+        with open("/proc/self/pagemap", "rb"):
+            return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _pagemap_opens(), reason="needs /proc/self/pagemap")
+def test_page_touch_probe_reads_the_pagemap_in_pages_of_the_host() -> None:
+    """``/proc/self/pagemap`` has one entry a page of the host, and that page
+    is not 4 KiB everywhere: an arm64 kernel may be built for 64 KiB. A probe
+    that counts 4 KiB pages there seeks sixteen times too far into the pagemap
+    and reads short, which it reports as a skip, so the page-touch tests
+    observed nothing on such a host."""
+    page = mmap.PAGESIZE
+    size = 8 * page
+
+    def resident(address: int) -> list[bool]:
+        try:
+            return cuda_page_touch.cpu_resident_pages(address, size).tolist()
+        except SkipTest as skip:  # the pagemap opens: the probe has to read it
+            pytest.fail(f"the probe does not see this host's pages: {skip}")
+
+    with mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE) as region:
+        address = ctypes.addressof(ctypes.c_char.from_buffer(region))
+        for index in range(8):
+            region[index * page] = 1  # a write maps the page
+        assert resident(address) == [True] * 8
+        # What a migration to the device does to a managed page: it is unmapped.
+        region.madvise(mmap.MADV_DONTNEED, 2 * page, 3 * page)
+        assert resident(address) == [True, True, False, False, False, True, True, True]
+
+
+class _HostDriver:
+    """``cuda.bindings.driver``'s managed allocator on the CPU's own memory: an
+    anonymous mapping, handed out ``offset`` bytes into a page."""
+
+    CUresult = SimpleNamespace(CUDA_SUCCESS=0)
+    CUmemAttach_flags = SimpleNamespace(CU_MEM_ATTACH_GLOBAL=SimpleNamespace(value=1))
+
+    def __init__(self, offset: int) -> None:
+        self.offset = offset
+        self.freed: list[int] = []
+        # Room for a small tensor's three blocks; no page of it until written.
+        room = 4 * cuda_page_touch.UVM_BLOCK_BYTES
+        self.mapping = mmap.mmap(-1, room, flags=mmap.MAP_PRIVATE)
+        self.start = ctypes.addressof(ctypes.c_char.from_buffer(self.mapping))
+
+    def cuMemAllocManaged(self, size: int, flags: int) -> tuple[int, int]:
+        assert self.offset + size <= len(self.mapping)
+        return 0, self.start + self.offset
+
+    def cuMemFree(self, pointer: int) -> tuple[int]:
+        self.freed.append(pointer)
+        return (0,)
+
+    def take(self, address: int, pages: int) -> None:
+        """What a device access does to managed pages: the CPU loses them."""
+        self.mapping.madvise(
+            mmap.MADV_DONTNEED, address - self.start, pages * mmap.PAGESIZE
+        )
+
+
+class _HostTorch:
+    """``torch`` for the probe, its three device calls kept on the CPU."""
+
+    cuda = SimpleNamespace(synchronize=lambda: None)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(torch, name)
+
+    @staticmethod
+    def zeros(*size: int, device: str) -> torch.Tensor:
+        return torch.zeros(*size)
+
+    @staticmethod
+    def as_tensor(probe: cuda_page_touch.BlockEndTensor, device: str) -> torch.Tensor:
+        return torch.from_numpy(probe._host)
+
+
+@pytest.mark.skipif(not _pagemap_opens(), reason="needs /proc/self/pagemap")
+def test_page_touch_probe_reports_the_pages_a_device_takes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The whole probe on the CPU's own memory: a stand-in driver allocates
+    from an anonymous mapping and takes pages as a device access takes managed
+    ones. The probe reports the pages taken, of the tensor and behind it, in
+    pages of the host."""
+    driver = _HostDriver(0)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+    page = mmap.PAGESIZE
+    untouched = cuda_page_touch.PageTouches(0, 0, 0)
+    try:
+        with cuda_page_touch.tensor_at_block_end((4, 128)) as probe:
+            assert probe.touches() == untouched
+            driver.take(probe.end - 2 * page, 1)  # before the tensor: not its page
+            driver.take(probe.end - page, 1)  # the page the tensor lies in
+            driver.take(probe.end + page, 2)  # the second and third behind it
+            assert probe.touches() == cuda_page_touch.PageTouches(
+                tensor_pages=1, past_end_pages=2, past_end_reach=3 * page
+            )
+            probe.reset()
+            assert probe.touches() == untouched
+    except SkipTest as skip:  # the pagemap opens: the probe has to read it
+        pytest.fail(f"the probe does not see this host's pages: {skip}")
+    finally:
+        driver.mapping.close()
+    assert driver.freed == [driver.start]
+
+
+def test_page_touch_probe_skips_and_frees_memory_off_a_host_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The driver promises managed memory aligned for any variable, not for a
+    page. The probe reads and counts pages from the allocation's start, so
+    memory that starts inside a page is one more thing it cannot observe: it
+    skips, and frees what it was given."""
+    driver = _HostDriver(256)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+    try:
+        with pytest.raises(SkipTest, match="does not start on a host page"):
+            cuda_page_touch.BlockEndTensor((4, 128), torch.float32)
+    finally:
+        driver.mapping.close()
+    assert driver.freed == [driver.start + 256]

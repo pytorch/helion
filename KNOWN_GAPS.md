@@ -1763,6 +1763,83 @@ these labelled lines.
   it.
 - Pinned by: none.
 
+## supervisor-cleanup-walks-all-of-proc
+
+- Area: `scripts/process_supervisor.py` on Linux: the cleanup of a stopped
+  command in `scripts/run_tests.py` and `scripts/autoreview.py`.
+- What is wrong: `_reap_children` finds the supervisor's children by reading
+  `/proc/<pid>/stat` of every process on the host, in every pass of a loop
+  that sleeps 10 ms (a kernel without `/proc/<pid>/task/<tid>/children`
+  leaves it no shorter list). A child's grace starts when a walk first lists
+  it and its KILL waits for the walk after its deadline, so slow walks spend
+  the budget the cleanup is given in seconds (2.0 s of TERM grace a child,
+  5.0 s for the cleanup, 0.5 s more to reap, 6.0 s in the parent): a command
+  that ignores TERM over a child that ignores it too takes both graces and
+  about five walks. Reproducer on any host: slow each walk in the supervisor
+  process, here through the `replace_supervisor` fixture of
+  `test/test_autoreview.py`,
+
+  ```python
+  replace_supervisor("""
+  import time
+  from pathlib import Path
+  walk = Path.iterdir
+  def slow(self):
+      time.sleep(1.5)
+      return walk(self)
+  Path.iterdir = slow
+  """)
+  ```
+
+  and cancel `run_subprocess` on a command that ignores TERM once its
+  worker, which ignores TERM too, runs in the command's group or detached
+  (the two TERM-ignoring cases of
+  `test_cancellation_gives_descendants_term_grace`, with these lines in
+  place of that test's clock and without its `finish_proc` limit; a try that
+  does not reproduce ends `[term grace] cancelled`, and the check stops
+  there, because without that clock nothing writes the signal log the test
+  reads next). Where the cancellation should be confirmed it ends
+  `supervisor cleanup exceeded its deadline; forcibly stopped its group,
+  detached-child cleanup is unconfirmed` (the parent's limit) or `supervisor
+  cleanup failed; detached-child cleanup is unconfirmed` (the supervisor's):
+  on a quiet host (load 42 to 112 on 144 CPUs) in 12 of 12 cases at 1.5 s a
+  walk, 6 of 6 at 1.0 s, 3 of 6 at 0.5 s and 1 of 12 at 0.25 s.
+  `run_tests.py` answers these errors by keeping its GPU claim. Without the
+  slowing, on a host with 3,246 to 3,452 processes one walk took 175 to
+  238 ms, the loop made 4 to 6 passes a second and was bound by the CPU; at
+  a load of 198 to 294 and niceness 19 the four cases of that test, then on
+  a real clock, failed in 6 of 20 runs (8 cases: six times the parent's
+  error, twice the supervisor's). The errors were seen again on 2026-11-29,
+  under memory pressure.
+- Since: on `main` when the entry was added.
+- Why deferred: the walk is how the loop learns which children exist, so
+  making it rare is a redesign of the cleanup, not a local correction: the
+  loop has to keep the children it knows between walks, signal them from
+  that list at their deadlines, walk only to discover adopted ones and take
+  its end from `waitpid`. That changes when signals are sent and children
+  reaped in the cleanup of every test lane and every review, which work
+  today, and judging it takes measurements on loaded hosts with thousands
+  of processes. It is also a change to the workflow's own tools, which
+  `AGENTS.md` leaves to the user (When a tool or these instructions are
+  wrong).
+- Pinned by: no test holds the budget under slow walks. Two run the real
+  loop on a real clock.
+  `test_runner_retires_children_before_successor_and_claim_release` in
+  `test/test_agent_scripts.py` (a child that ignores TERM, one grace, then
+  the claim's release) fails on a slow enough host with these two errors
+  (with each walk slowed by 1.5 s in two of its four modes, by 3.0 s in all
+  four). The no-abort cases of
+  `test_completion_or_abort_terminates_reviewer_descendants` in
+  `test/test_autoreview.py` hold a command and the cleanup after it inside
+  the command's limit (`timeout=5`; once the supervisor's exit is seen,
+  `finish_proc` skips its 6 s wait) and fail first on that limit, `timed
+  out after 5s` (any cleanup error follows after `; `): the detached case
+  at 3.0 s a walk.
+  `test_cancellation_gives_descendants_term_grace` runs real processes under
+  a supervisor whose clock the test owns, and
+  `test_cleanup_drains_late_adopted_generations` pins the grace arithmetic
+  on a simulated one.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The
