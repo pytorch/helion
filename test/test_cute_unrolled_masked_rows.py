@@ -1094,7 +1094,8 @@ def test_a_row_read_late_keeps_the_default_padded_block(
 
 def test_unmasked_rows_keep_their_layouts() -> None:
     # A power-of-two row is unmasked: several vectors per thread past one
-    # warp still fold to a warp, and one vector per thread keeps its warps.
+    # warp still fold to a warp where it holds them as whole vectors, and one
+    # vector per thread keeps its warps.
     bound, _args = _rms_bound(1024)
     folded = bound.to_code(_rms_config(bound, 64, 8))
     assert "block=(32, 1, 1)" in folded
