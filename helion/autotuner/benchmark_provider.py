@@ -790,6 +790,13 @@ class BenchmarkProvider(abc.ABC):
     # config compiled); kept for the search's batch summary and surfaced as
     # the no-viable-config error when a budget cut ends the batch early.
     batch_first_compile_error: Exception | None = None
+    # The configs of the last batch that the backend declined when it
+    # generated their code (``exc.InvalidConfig``, ``exc.BackendUnsupported``):
+    # the compiler never saw them and nothing was timed, so a search that
+    # counts its trials need not count them. Empty for a provider that does
+    # not tell them from other failures, and for a kernel of a process
+    # group, whose ranks must count alike and need not decline alike.
+    batch_declined_configs: Sequence[Config] = ()
 
     @abc.abstractmethod
     def __init__(
@@ -3266,6 +3273,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         self.batch_configs_started = 0
         self._batch_compiled_on_every_rank = False
         self.batch_first_compile_error = None
+        declined: list[Config] = []
+        self.batch_declined_configs = declined
         all_configs = configs
         compiled: dict[int, Callable[..., object]] = {}
         inline_compile_times: dict[int, float] = {}
@@ -3499,6 +3508,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     )
                     self._record_compile_failure(config, e)
                     record_compile_failure_row(i)
+                    if (
+                        isinstance(e, (exc.InvalidConfig, exc.BackendUnsupported))
+                        and self.kernel.env.process_group_name is None
+                    ):
+                        declined.append(config)
                     maybe_dump_triton_failure(
                         self.kernel, config, e, captured_output=captured[0] or None
                     )
