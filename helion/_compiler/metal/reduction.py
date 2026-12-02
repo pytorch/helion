@@ -105,9 +105,11 @@ def alloc_threadgroup_buffer(
 
     Every reduction site gets its own buffer.  Sharing one buffer between two
     reductions in the same kernel (LayerNorm's mean and variance, say) races on
-    Apple GPUs even with barriers in between.  *slots* is a count, or a group
-    reduction's site name, which ``metal_jit`` sizes with
-    :func:`group_scratch_slots` once the launch is known.
+    Apple GPUs even with barriers in between.  (MPP and fragment tiles, whose
+    users write the whole tile behind a barrier, share by
+    ``tile_sharing.share_tiles`` and ``fragment_mma.tile_buffer``.)  *slots*
+    is a count, or a group reduction's site name, which ``metal_jit`` sizes
+    with :func:`group_scratch_slots` once the launch is known.
     """
     from ..device_function import DeviceFunction
 
