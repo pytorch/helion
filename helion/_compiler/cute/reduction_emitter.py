@@ -455,6 +455,27 @@ def _block_is_scanned(fn: DeviceFunction, block_index: int) -> bool:
     )
 
 
+def _block_loads_under_a_mask(fn: DeviceFunction, block_index: int) -> bool:
+    """Whether a load whose value spans ``block_index`` carries an
+    ``extra_mask``: a part of a cat loaded under its channel range."""
+    env = CompileEnvironment.current()
+    canonical = env.canonical_block_id(block_index)
+    for node in _kernel_calls(fn, (memory_ops.load,)):
+        extra_mask = (
+            node.args[2] if len(node.args) > 2 else node.kwargs.get("extra_mask")
+        )
+        value = node.meta.get("val")
+        if extra_mask is None or not isinstance(value, torch.Tensor):
+            continue
+        for size in value.shape:
+            # A power-of-two rdim is a plain int (``padded_extent_dim``),
+            # which ``resolve_block_id`` matches to its reduction block.
+            block_id = None if env.known_equal(size, 1) else env.resolve_block_id(size)
+            if block_id is not None and env.canonical_block_id(block_id) == canonical:
+                return True
+    return False
+
+
 class CuteReductionEmitter(ReductionEmitter[S]):
     """The lane-loop reduction machinery every CuTe reduction strategy shares.
 
@@ -1389,6 +1410,18 @@ class CutePersistentReductionEmitter(
                 # elements per warp instruction instead of the whole row.
                 strategy._cute_reduction_vec_width = requested_vec
                 strategy._cute_reduction_vec_chunks = lane_extent // requested_vec
+            if (
+                strategy._cute_reduction_vec_width > 1
+                and mask_var is None
+                and _block_loads_under_a_mask(fn, block_index)
+            ):
+                # A row of packets that pads nothing and loads a part of a
+                # cat under its channel range: its flat accesses take the
+                # packets of an unrolled masked row's chunks, its guarded
+                # packets predicated (``memory_ops._masked_vector_row``).
+                fn.cute_state.lanes.vector_row_lanes[
+                    strategy._synthetic_cute_lane_var
+                ] = strategy.index_var(block_index)
         if (
             strategy._unpadded_extent
             # A resident row's lanes are its registers' (``_unpadded_lanes``).

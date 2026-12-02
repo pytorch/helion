@@ -1489,7 +1489,7 @@ def _persistent_vec_is_exact_aligned(
         preserve_lane_independent_aliases=True,
     )
     if rebased is None:
-        if _unrolled_masked_row(strategy):
+        if _unrolled_masked_row(strategy) or _masked_vector_row(state, strategy):
             return _unrolled_row_vec_is_exact_aligned(
                 state, strategy, index_exprs, tensor, vec_width
             )
@@ -1603,8 +1603,10 @@ def _unrolled_row_vec_is_exact_aligned(
     tensor: torch.Tensor,
     vec_width: int,
 ) -> bool:
-    """``_persistent_vec_is_exact_aligned`` for the flat index of a multi-warp
-    masked row (``_plan_unrolled_masked_row``) that is no unit-affine
+    """``_persistent_vec_is_exact_aligned`` for the flat index of a persistent
+    row whose chunks are packets, a multi-warp masked row
+    (``_plan_unrolled_masked_row``) or a masked vector row (``_masked_vector_row``),
+    that is no unit-affine
     function of the row's index: an NCHW tensor's channel row read as
     ``784 * c + 100352 * (r // 784) + r % 784``.  Each chunk of the row's
     layout is ``vec_width`` consecutive indices from a multiple of the
@@ -6786,12 +6788,30 @@ class CuteVectorAccess(NamedTuple):
     flat_rows: FlatRowPacket | None = None
 
 
+def _masked_vector_row(state: CodegenState, strategy: object) -> bool:
+    """Whether ``strategy`` is a persistent row of packets that pads nothing
+    and loads a part of a cat under its channel range
+    (``CuteLaneState.vector_row_lanes``): one V-wide chunk per thread, or
+    several ``threads * V`` elements apart, each from a multiple of V with
+    every lane live, as an unrolled masked row's live chunks are
+    (``_plan_unrolled_masked_row``).  So a flat index that steps by one over
+    a chunk's lanes (``chunk_lane_form``) reads one packet there."""
+    from ..reduction_strategy import PersistentReductionStrategy
+
+    return (
+        isinstance(strategy, PersistentReductionStrategy)
+        and strategy._synthetic_cute_lane_var
+        in state.device_function.cute_state.lanes.vector_row_lanes
+    )
+
+
 def _cute_unrolled_row_index_block(
     state: CodegenState, index: torch.Tensor
 ) -> int | None:
-    """The block of the unrolled masked row (``_plan_unrolled_masked_row``)
-    that one dim of the tensor ``index`` spans, when no other dim spans a
-    reduction block; None otherwise."""
+    """The block of the persistent row whose chunks are packets, an unrolled
+    masked row (``_plan_unrolled_masked_row``) or a masked vector row
+    (``_masked_vector_row``), that one dim of the tensor ``index`` spans,
+    when no other dim spans a reduction block; None otherwise."""
     env = CompileEnvironment.current()
     found: int | None = None
     for size in index.shape:
@@ -6800,7 +6820,8 @@ def _cute_unrolled_row_index_block(
         block_id = env.resolve_block_id(size)
         if block_id is None:
             continue
-        if _unrolled_masked_row(_cute_lane_strategy(state, block_id)):
+        strategy = _cute_lane_strategy(state, block_id)
+        if _unrolled_masked_row(strategy) or _masked_vector_row(state, strategy):
             if found is not None:
                 return None
             found = block_id
@@ -6964,9 +6985,9 @@ def _cute_vector_load_ctx(
             and tensor_dim == stride1_tensor_dim
             and (row_bid := _cute_unrolled_row_index_block(state, idx)) is not None
         ):
-            # The flat index of an unrolled masked row (an NCHW channel row
-            # ``784 * c + 100352 * (r // 784) + r % 784``, its tile dims beside
-            # the row's): the packet is contiguous where
+            # The flat index of a persistent row whose chunks are packets (an
+            # NCHW channel row ``784 * c + 100352 * (r // 784) + r % 784``, its
+            # tile dims beside the row's): the packet is contiguous where
             # ``_persistent_vec_is_exact_aligned`` proves the lowered index
             # steps by one inside each V-aligned chunk of the row.
             inner_block_id = row_bid
@@ -7124,12 +7145,14 @@ def _cute_vector_load_ctx(
                 # A packet store keeps a user mask only where the persistent
                 # vectorizer proves it uniform across the packet
                 # (``_uniform_guard``); other stores stay scalar.  So does
-                # every access of an unrolled masked row (a part of a cat
-                # loaded under its channel range): the vectorizer predicates
-                # the packet with the mask it proves uniform, or keeps the
-                # access scalar.
+                # every access of a persistent row whose chunks are packets,
+                # an unrolled masked row or a masked vector row (a part of a
+                # cat loaded under its channel range): the vectorizer
+                # predicates the packet with the mask it proves uniform, or
+                # keeps the access scalar.
                 and not packet_store
                 and not _unrolled_masked_row(strategy)
+                and not _masked_vector_row(state, strategy)
             )
         ):
             return None

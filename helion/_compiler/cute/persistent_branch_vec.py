@@ -2677,7 +2677,8 @@ def vectorize_branch_local_persistent_fragments(
     ``chunked_lanes`` names the lane loops of chunked persistent rows (lane
     variable -> V), which take one packet per V-wide chunk.  The packets of
     a guarded load in a lane loop of ``predicated_lanes`` (an unrolled
-    masked row's, lane variable -> the lane's index) load predicated, zeros
+    masked row's or a vector row's, lane variable -> the lane's index) load
+    predicated, zeros
     where the guard fails, instead of reading the tensor's first packet
     there, and their guards test a comparison that is one value for the
     chunk at its first lane (``_uniform_guard``)."""

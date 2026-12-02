@@ -566,6 +566,14 @@ class CuteLaneState:
     # variable: the lane's index variable.  The branch-local persistent
     # vectorizer loads their packets predicated, zeros past the row.
     unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The lane loops of persistent rows of packets that pad nothing
+    # (``cute_vector_widths`` above 1, no row mask) and load along the row
+    # under an ``extra_mask`` (the parts of a cat), by lane variable: the
+    # lane's index variable.  Their flat accesses take packets as an unrolled
+    # masked row's do, and the branch-local persistent vectorizer loads their
+    # guarded packets predicated, zeros where the guard fails: a part of a cat
+    # a channel does not read issues no load.
+    vector_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the
