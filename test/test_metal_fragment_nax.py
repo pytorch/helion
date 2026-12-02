@@ -11,11 +11,13 @@ forced (``helion._testing.metal_fragment.fragment_atom``), with no Apple GPU;
 from __future__ import annotations
 
 import re
+from unittest import mock
 
 import pytest
 import torch
 
 import helion
+from helion._compiler.metal import fragment_mma
 from helion._compiler.metal.search_surface import MetalSearchSurface
 from helion._testing import TestCase
 from helion._testing import import_example
@@ -249,13 +251,13 @@ class TestFragmentNax(TestCase):
         self.assertIn("float acc[16];", msl)
 
     def test_code_windows(self) -> None:
-        """5- and 6-bit codes, which straddle words, beside x: a lane's four
-        adjacent K positions of each 16-wide half of a weight row's step
-        read their codes from one window of two words (``bit_windows``),
-        the two halves' windows apart, with no division, remainder or word
-        load left in the elements.  The 8x8 atom's runs keep their elements'
-        reads: their K order puts a lane's codes of a row ``n_steps``
-        positions apart."""
+        """5- and 6-bit codes, which straddle words, beside x in natural
+        order (lane order off): a lane's four adjacent K positions of each
+        16-wide half of a weight row's step read their codes from one
+        window of two words (``bit_windows``), the two halves' windows
+        apart, with no division, remainder or word load left in the
+        elements.  The 8x8 atom's runs keep their elements' reads: their K
+        order puts a lane's codes of a row ``n_steps`` positions apart."""
         with fragment_atom(False):
             loop = render_msl(
                 affine_mm_f16,
@@ -267,7 +269,8 @@ class TestFragmentNax(TestCase):
         for bits in (5, 6):
             with self.subTest(bits=bits):
                 args = affine_args(bits, 128, 8, 64, 1024)
-                msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
+                with mock.patch.object(fragment_mma, "_lane_order", return_value=False):
+                    msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
                 loop = msl[msl.index("for (int offset_2") :]
                 # Four steps, each a window per row and half of the lane's
                 # A fragment.
@@ -281,6 +284,52 @@ class TestFragmentNax(TestCase):
                     self.assertEqual(
                         [(int(o), int(m)) for n, o, m in codes if n == name],
                         [(bits * j, (1 << bits) - 1) for j in range(4)],
+                    )
+                for absent in ("floor_divide", "remainder", "w["):
+                    self.assertNotIn(absent, loop)
+
+    def test_lane_order(self) -> None:
+        """3-, 5- and 6-bit codes beside x, whose bits in natural order the
+        fold leaves to each element, take lane order
+        (``fragment_mma._lane_order``) on both sides: a lane's codes of each
+        of its two weight rows over the K tile's four steps are 32 adjacent
+        ones, which one array window of ``bits`` 32-bit words holds, read
+        before the steps, each code at a constant word and shift, with no
+        division, remainder or word load left in the elements.  4-bit codes
+        don't straddle words and keep natural order."""
+        lanes = "16 * _fn + 8 * _fs + 4 * ((_fi >> 3) & 1) + (_fi & 3)"
+        for bits in (3, 4, 5, 6):
+            with self.subTest(bits=bits):
+                args = affine_args(bits, 128, 8, 64, 1024)
+                msl = _render(affine_mm_f16, args, fragment_config([16, 16, 128]))
+                loop = msl[msl.index("for (int offset_2") :]
+                forms = set(re.findall(r"int _e_k = ([^;]+);", loop))
+                if bits == 4:
+                    self.assertNotIn(lanes, forms)
+                    self.assertNotIn("_mbw", loop)
+                    continue
+                self.assertEqual(forms, {lanes})
+                # Each 32-bit word from its two 16-bit halves.
+                words = re.findall(
+                    r"const uint (_mbw\d+)_(\d+) = \(uint\(\1_r\[\1_w \+ (\d+)\]\) << 0\) \| "
+                    r"\(uint\(\1_r\[\1_w \+ (\d+)\]\) << 16\);",
+                    loop,
+                )
+                self.assertEqual(len(words), 2 * bits)
+                for _, i, lo, hi in words:
+                    self.assertEqual((int(lo), int(hi)), (2 * int(i), 2 * int(i) + 1))
+                self.assertLess(
+                    loop.index("_mbw0_r"), loop.index("constexpr short _fs")
+                )
+                # Each code from its word (and the next where it straddles)
+                # at its bit: code c of 32 at bit bits * c.
+                firsts = re.findall(
+                    r"static_cast<int>\(\(+(_mbw\d+)_(\d+) >> (\d+)\)", loop
+                )
+                for name in {n for n, *_ in words}:
+                    self.assertEqual(
+                        sorted((int(w), int(b)) for n, w, b in firsts if n == name),
+                        sorted(divmod(bits * c, 32) for c in range(32)),
                     )
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
