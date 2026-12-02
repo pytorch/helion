@@ -5682,10 +5682,10 @@ def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
         return names_read(s) if _is_coop_stmt(s, coop) else None
 
     jam = LaneJam(loop, run_once)
-    if carried := jam.carried():
+    if (why := jam.blocked()) is not None:
         raise metal_unsupported(
-            f"a lane loop around an MPP op carries {min(carried)} across lanes, "
-            "which a copy of it per lane can't hold"
+            f"a lane loop around an MPP op {why}, which a copy of it per lane "
+            "can't hold"
         )
     if reading := jam.lane_reading_units():
         raise metal_unsupported(

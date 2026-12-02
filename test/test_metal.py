@@ -10556,47 +10556,54 @@ class TestMetalLaneFoldRewrite(unittest.TestCase):
         self.assertEqual(LaneJam(loop).carried(), {"w"})
 
     def test_structural_invariants(self) -> None:
+        """A lane loop the jam can't copy per lane is refused
+        (``LaneJam.blocked``); a loop or fold out of place trips an
+        assertion."""
         fold = "    lane_fold = _metal_lane_fold('sum', v, lane, 'float')\n"
-        for name, source, message in (
+        refused = exc.BackendUnsupported
+        for name, source, error, message in (
             (
                 "dynamic extent",
                 "for lane in range(n):\n    v = load(x, lane)\n" + fold,
+                AssertionError,
                 "constant extent",
             ),
             (
                 "lane-dependent control flow",
                 "for lane in range(2):\n    v = load(x, lane)\n"
                 "    if v:\n        store(out, v)\n" + fold,
-                "control flow on a lane-dependent value",
+                refused,
+                r"control flow on a lane-dependent value \(v\)",
             ),
             (
                 "unsupported statement",
                 "for lane in range(2):\n    v = load(x, lane)\n    acc += v\n" + fold,
-                r"acc \+= v",
+                refused,
+                r"a statement the jam can't copy per lane \(acc \+= v\)",
             ),
             (
                 "value carried across lanes",
                 "for lane in range(2):\n    w = prev + 1\n    v = load(x, lane)\n"
                 "    prev = v\n" + fold,
-                r"read before assignment: \{'prev'\}",
+                refused,
+                "carries prev across lanes",
             ),
             (
                 "read after the lane loop",
                 "for lane in range(2):\n    v = load(x, lane)\n"
                 + fold
                 + "store(out, v)\n",
+                AssertionError,
                 r"used outside their lane loop: \{'v'\}",
             ),
             (
                 "fold outside its lane loop",
                 "v = load(x, lane)\n" + fold.strip(),
+                AssertionError,
                 "a lane fold outside its lane loop",
             ),
         ):
-            with (
-                self.subTest(name),
-                self.assertRaisesRegex(AssertionError, message),
-            ):
+            with self.subTest(name), self.assertRaisesRegex(error, message):
                 unroll_lane_folds(ast.parse(source).body, names_read)
 
     def test_lane_loop_jams_into_loop(self) -> None:
@@ -10637,6 +10644,35 @@ class TestMetalLaneFoldRewrite(unittest.TestCase):
             ast.unparse(ast.Module(body=jam_lanes_into_loops(body), type_ignores=[])),
             ast.unparse(ast.parse(textwrap.dedent(expected))),
         )
+
+    def test_lane_loop_the_jam_cant_copy_stays_rolled(self) -> None:
+        """A lane loop with a statement the jam can't copy per lane (an
+        augmented assignment, a ``while`` on a lane-dependent value) stays
+        rolled: the speed jam is an optimization, so it leaves the loop as it
+        is rather than refuse."""
+        loop = """
+            for lane_0 in range(2):
+                indices_0 = offset_0 + lane_0
+                acc = 0.0
+                for offset_1 in range(0, 64, 8):
+                    w = tl.load(wq, indices_0, offset_1)
+                    x = tl.load(xs, offset_1)
+                    acc = acc + w * x
+                {extra}
+                store(out, indices_0, acc)
+            """
+        for extra in ("acc += indices_0", "while acc > 1.0:\n    acc = acc - 1.0"):
+            with self.subTest(extra=extra):
+                source = textwrap.dedent(loop).replace(
+                    "{extra}", textwrap.indent(extra, "    ").lstrip()
+                )
+                body = ast.parse(source).body
+                self.assertEqual(
+                    ast.unparse(
+                        ast.Module(body=jam_lanes_into_loops(body), type_ignores=[])
+                    ),
+                    ast.unparse(ast.parse(source)),
+                )
 
     def test_lane_loop_jams_inside_a_loop(self) -> None:
         """A lane loop inside another loop jams too: what the outer loop's

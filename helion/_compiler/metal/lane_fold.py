@@ -47,6 +47,7 @@ from typing import TypeGuard
 from typing import TypeVar
 from typing import cast
 
+from ... import exc
 from .msl_expr import cast_source
 from .reduction import combine_expr
 
@@ -213,7 +214,7 @@ def _speed_jam(loop: ast.For, read_after: frozenset[str]) -> LaneJam | None:
     if (
         jam.carried(_writes(loop) | jam.dependent)
         or jam.dependent & read_after
-        or _branches_on(loop.body, jam.dependent)
+        or jam.lane_flow() is not None
         or not _every_loop_shares_a_load(loop.body, jam.dependent)
         or extent * _lane_array_bytes(loop.body, jam.dependent) > MAX_LANE_ARRAY_BYTES
     ):
@@ -252,17 +253,6 @@ def _copies_made(stmts: list[ast.stmt]) -> int:
                 copies = math.prod(int(i) + 1 for i in _LANE_COPY.findall(node.id))
                 best = max(best, copies)
     return best
-
-
-def _branches_on(stmts: list[ast.stmt], dependent: set[str]) -> bool:
-    for stmt in stmts:
-        if isinstance(stmt, (ast.For, ast.If)):
-            header = stmt.iter if isinstance(stmt, ast.For) else stmt.test
-            if _reads(header) & dependent or _branches_on(
-                stmt.body + stmt.orelse, dependent
-            ):
-                return True
-    return False
 
 
 def _every_loop_shares_a_load(stmts: list[ast.stmt], dependent: set[str]) -> bool:
@@ -731,6 +721,43 @@ class LaneJam:
         walk(self.loop.body)
         return found
 
+    def blocked(self) -> str | None:
+        """Why the jam can't take the loop, or None: it copies each
+        lane-dependent assignment and expression per lane, so a
+        lane-dependent name read before the body assigns it
+        (:meth:`carried`), a ``for`` or ``if`` whose header reads one, and
+        any other statement that touches one (an augmented assignment, a
+        ``while``) can't be jammed."""
+        if carried := self.carried():
+            return f"carries {min(carried)} across lanes"
+        return self.lane_flow()
+
+    def lane_flow(self, stmts: list[ast.stmt] | None = None) -> str | None:
+        """Why :meth:`_jam` can't copy a statement of *stmts* (the loop's
+        body by default) per lane, or None: :meth:`blocked` without the
+        carried check, for callers that have made a broader one."""
+        if stmts is None:
+            stmts = self.loop.body
+        for stmt in stmts:
+            if _is_fold_stmt(stmt) or self.run_once(stmt) is not None:
+                continue
+            if isinstance(stmt, (ast.For, ast.If)):
+                header = stmt.iter if isinstance(stmt, ast.For) else stmt.test
+                if _reads(header) & self.dependent:
+                    return (
+                        "has control flow on a lane-dependent value "
+                        f"({ast.unparse(header)})"
+                    )
+                found = self.lane_flow(stmt.body) or self.lane_flow(stmt.orelse)
+                if found is not None:
+                    return found
+            elif (_reads(stmt) | _writes(stmt)) & self.dependent and not isinstance(
+                stmt, (ast.Assign, ast.Expr)
+            ):
+                line = ast.unparse(stmt).split("\n", 1)[0]
+                return f"has a statement the jam can't copy per lane ({line})"
+        return None
+
     def jam(self) -> list[ast.stmt]:
         """The jammed body; the names it renamed are ``dependent``."""
         return self._jam(self.loop.body)
@@ -792,10 +819,15 @@ def _unroll(
             and stmt.target.id in lanes
         ):
             jam = LaneJam(stmt)
-            carried = jam.carried()
-            assert not carried, (
-                f"lane-dependent names read before assignment: {carried}"
-            )
+            if (why := jam.blocked()) is not None:
+                # The fold needs every lane's value at once, so the loop
+                # can't stay rolled.
+                raise exc.BackendUnsupported(
+                    "metal",
+                    f"a reduction over a dim walked in lanes whose lane loop {why}; "
+                    "give the dim more threads (num_warps) or move the control "
+                    "flow out of the tile",
+                )
             lane_names |= jam.dependent
             out.extend(jam.jam())
         elif isinstance(stmt, (ast.For, ast.If)):
