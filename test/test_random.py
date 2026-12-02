@@ -19,7 +19,6 @@ from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfMTIA
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 import helion.language as hl
 from helion.runtime.config import Config
@@ -571,7 +570,6 @@ class TestRandom(RefEagerTestBase, TestCase):
     # with no traceback, the signature of pytest-timeout's thread method killing
     # a test past 60s; the two cold TileIR compiles here are the likely cause.
     @pytest.mark.timeout(300)
-    @skipIfRocm("ROCm Triton worker crashes on rand with rolled reductions")
     @skipIfTileIR("TileIR job loses its xdist worker on rand with rolled reductions")
     def test_hl_rand_rolled_reductions(self):
         @helion.kernel(static_shapes=False)

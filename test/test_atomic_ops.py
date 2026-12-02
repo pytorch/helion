@@ -1013,7 +1013,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("tl.atomic_xor", code)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_xchg(self):
         x0 = torch.zeros(8, device=DEVICE, dtype=torch.int32)
         y = torch.arange(8, device=DEVICE, dtype=torch.int32)
@@ -1022,7 +1021,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         if _get_backend() == "triton":
             self.assertIn("tl.atomic_xchg", code)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_max(self):
         x = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         y = torch.tensor([4, 2, 9, 1], device=DEVICE, dtype=torch.int32)
@@ -1043,7 +1041,6 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         expected = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         torch.testing.assert_close(result, expected)
 
-    @skipIfRocm("ROCm backend currently lacks support for these atomics")
     def test_atomic_min(self):
         x = torch.tensor([1, 5, 3, 7], device=DEVICE, dtype=torch.int32)
         y = torch.tensor([4, 2, 9, 1], device=DEVICE, dtype=torch.int32)
