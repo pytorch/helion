@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import functools
 import importlib
+import importlib.util
 import inspect
 import os
+import pathlib
+import pickle
 import re
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -32,9 +39,12 @@ from helion._testing import _has_cute_dsl
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
 from helion._testing import skipIfFbTriton
+from helion._testing import skipIfFn
 from helion._testing import skipIfLowVRAM
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessPackageMetadata
+from helion.runtime.settings import _get_backend
 
 if not requires_torch_version("2.16"):
     # helion.inductor uses the Inductor of torch 2.16, e.g. config.strict_reduction.
@@ -68,12 +78,19 @@ from helion._compiler.cute.tcgen05.search_plan import tcgen05_transposes_skinny_
 from helion._compiler.cute.tcgen05.search_plan import (
     tcgen05_transposes_wide_tf32_product,
 )
+from helion.autotuner.base_cache import AutotuneCacheBase
+from helion.autotuner.benchmark_prelude import PreludeSearchFailed
+from helion.autotuner.benchmark_prelude import active_prelude
 import helion.inductor
 from helion.inductor import config as helion_config
+from helion.inductor import dynamo as helion_dynamo
 from helion.inductor import kernel_sequence
+from helion.inductor import tuner
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.lowering.mm import register_mm
 import helion.language as hl
+from helion.runtime.kernel import Kernel
+from helion.runtime.structural_policy import StructuralPolicyError
 
 SOURCE_RE = re.compile(r'helion_\w+_source = """\\\n(.*?)"""', re.DOTALL)
 DOT_RE = re.compile(r"torch\.(?:addmm|baddbmm|mm|bmm)\(")
@@ -295,11 +312,38 @@ def scale_kernel(x: torch.Tensor) -> torch.Tensor:
 
 
 class InductorBackendTestCase(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # torch.compile(backend="helion") finds the name through helion's
+        # torch_dynamo_backends entry point (pyproject.toml), which its sources
+        # on the path without its package metadata do not have.
+        if "helion" not in torch._dynamo.list_backends():
+            torch._dynamo.register_backend(
+                helion.inductor.dynamo_backend, name="helion"
+            )
+
     def setUp(self):
         super().setUp()
-        self.enterContext(config.patch(cuda_backend="helion"))
-        settings = {"native_matmul": True, "autotune_effort": "none"}
+        settings = {
+            "native_matmul": True,
+            "autotune_effort": "none",
+            # The lane's backend, which onlyBackends reads from HELION_BACKEND
+            # as @helion.kernel does (Triton when unset), where helion.inductor's
+            # own default is CuTe.
+            "backend": "cute" if _get_backend() == "cute" else "triton",
+        }
         self.enterContext(helion_config.patch(settings))
+
+    @staticmethod
+    def torch_compile(fn, **kwargs):
+        """torch.compile(fn, backend="helion"), with assert_indirect_indexing
+        as Inductor's config has it around this call. backend="helion" turns it
+        off (DEFAULT_OPTIONS), and options win over the config, so without it a
+        test's a[i] @ b would compile with no bounds check of i where
+        test_matmul_unsupported expects "Unsupported: check_bounds"."""
+        options = {"assert_indirect_indexing": config.assert_indirect_indexing}
+        return torch.compile(fn, backend="helion", options=options, **kwargs)
 
     def compile(
         self, fn, *args, expected=None, tol=None, backend="triton", expect_helion=True
@@ -312,7 +356,9 @@ class InductorBackendTestCase(TestCase):
             helion_config.patch(backend=backend),
             self.assertNoLogs("torch._inductor.scheduler", level="CRITICAL"),
         ):
-            result, codes = run_and_get_code(torch.compile(fn, fullgraph=True), *args)
+            result, codes = run_and_get_code(
+                self.torch_compile(fn, fullgraph=True), *args
+            )
         if expected is None:
             low = (torch.float16, torch.bfloat16)
             expected = fn(*(a.float() if a.dtype in low else a for a in args))
@@ -346,7 +392,7 @@ class InductorBackendTestCase(TestCase):
             helion_config.patch(backend=backend),
             self.assertRaisesRegex(Exception, f"Unsupported: {re.escape(names)}"),
         ):
-            torch.compile(fn, fullgraph=True)(*args)
+            self.torch_compile(fn, fullgraph=True)(*args)
 
     def check_bmm_epilogue(self, backend):
         (source,) = self.compile(
@@ -474,10 +520,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, out0: torch.
         ],
     )
     def test_backward(self, native_matmul):
-        # AOTAutograd compiles the backward graph at its first run, in the autograd
-        # thread, with the config of this thread: cuda_backend "helion" and
-        # autotune_effort="none" from setUp, and native_matmul. Its dot, relu's
-        # backward times b.T, is
+        # AOTAutograd compiles the backward graph at its first run, after
+        # backend="helion" returned, in the autograd thread: under cuda_backend
+        # "helion" from backend="helion"'s options, which Inductor patches around
+        # the backward's compile as around the forward's, and with the config of
+        # this thread, autotune_effort="none" from setUp and native_matmul. Its
+        # dot, relu's backward times b.T, is
         #   helion_fused_mm_threshold_backward_0(le, tangents_1, permute, buf0)
         # and with native_matmul=False
         #   extern_kernels.mm(buf0, permute, out=buf1)
@@ -499,7 +547,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, in2: torch.Tensor, out0: torch.
             setattr, matmul, "allow_bf16_reduced_precision_reduction", reduction
         )
         a, b = randn(40, 72).requires_grad_(), randn(72, 136)
-        out = torch.compile(lambda a, b: torch.relu(a @ b), fullgraph=True)(a, b)
+        out = self.torch_compile(lambda a, b: torch.relu(a @ b), fullgraph=True)(a, b)
         _, (code,) = run_and_get_code(lambda: out.sum().backward())
         (source,) = SOURCE_RE.findall(code)
         self.assertIn('autotune_effort="none"', source)
@@ -836,7 +884,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
         args = [randn(32, 64), randn(64, 48)]
         counters.clear()
         with config.patch({"triton.cudagraphs": True}):
-            compiled = torch.compile(fn, fullgraph=True)
+            compiled = self.torch_compile(fn, fullgraph=True)
             torch.compiler.cudagraph_mark_step_begin()
             result, (code,) = run_and_get_code(compiled, *args)
             self.assertEqual(result, fn(*args))
@@ -884,6 +932,10 @@ def check_channel_cat_segments(test: InductorBackendTestCase, backend: str) -> N
     reads and writes each part as a tile of its own parameter, with no
     select between them, where the whole axis of 64 read y flat behind a
     mask: hl.load(in1, [(-32) + tile_x.index + ...], extra_mask=...)."""
+    # The cat fuses into the mean's kernel only once Inductor orders its loops
+    # as the mean's (config.loop_ordering_after_fusion, whose default some
+    # builds of torch turn off): without it they are two kernels.
+    test.enterContext(config.patch(loop_ordering_after_fusion=True))
     fn, args = channel_cat_case()
     (source,) = test.compile(fn, *args, tol=1e-4, backend=backend)
     test.assertIn("for tile_y, tile_x in hl.tile([64, 32]):", source)
@@ -1712,7 +1764,8 @@ class TestInductorBackend(InductorBackendTestCase):
     def test_cuda_backend(self):
         # import helion.inductor makes "helion" a cuda_backend, and keeps the others.
         scheduling = common.get_scheduling_for_device("cuda")
-        self.assertIsInstance(scheduling(None), helion.inductor.HelionScheduling)
+        with config.patch(cuda_backend="helion"):
+            self.assertIsInstance(scheduling(None), helion.inductor.HelionScheduling)
         for backend in ("triton", "halide"):
             with config.patch(cuda_backend=backend):
                 self.assertNotIsInstance(
@@ -1776,7 +1829,8 @@ class TestInductorBackend(InductorBackendTestCase):
             self.assertIs(registered.inner, custom_pass)
 
     def test_options(self):
-        # The settings are torch.compile options with a "helion." prefix.
+        # The settings are torch.compile options with a "helion." prefix, also
+        # with Inductor's own backend under cuda_backend "helion".
         x = torch.randn(64, 100, device=DEVICE)
         options = {"cuda_backend": "helion", "helion.fast_math": True}
         with config.patch(cuda_backend="triton"):
@@ -1784,6 +1838,49 @@ class TestInductorBackend(InductorBackendTestCase):
             self.assertIn("fast_math=True", code)
             with self.assertRaisesRegex(RuntimeError, "helion.fast_mathh"):
                 torch.compile(torch.exp, options={"helion.fast_mathh": True})(x)
+
+    def test_dynamo_backend(self):
+        # backend="helion" alone makes every kernel Helion's: x[i] needs no
+        # option (DEFAULT_OPTIONS turns assert_indirect_indexing off), and its
+        # options take the "helion." settings. An unknown option raises.
+        x = torch.randn(64, 100, device=DEVICE)
+        i = torch.randint(0, 64, (32,), device=DEVICE)
+        fn = lambda x, i: x[i] * 2  # noqa: E731
+        options = {"helion.fast_math": True}
+        result, (code,) = run_and_get_code(
+            torch.compile(fn, backend="helion", options=options), x, i
+        )
+        self.assertEqual(result, fn(x, i))
+        self.assertIn("fast_math=True", code)
+        self.assertNotIn("async_compile.triton(", code)
+        with self.assertRaisesRegex(RuntimeError, "helion.fast_mathh"):
+            options = {"helion.fast_mathh": True}
+            torch.compile(torch.exp, backend="helion", options=options)(x)
+
+    def test_dynamo_backend_without_cute(self):
+        # Where CuTe cannot run, backend="helion" says so before Inductor
+        # compiles CUDA tensors into CuTe kernels, with the settings that give
+        # Triton kernels instead; it compiles Triton kernels, and CPU graphs
+        # into C++ kernels, as before.
+        x = torch.randn(64, device=DEVICE)
+        reason = "the CuTe DSL is not installed"
+        cute = {"helion.backend": "cute"}
+        with patch.object(
+            helion_dynamo, "_cute_backend_requirement_error", return_value=reason
+        ):
+            with self.assertRaisesRegex(RuntimeError, "HELION_BACKEND=triton or"):
+                torch.compile(torch.exp, backend="helion", options=cute)(x)
+            for options, arg in (
+                ({"helion.backend": "triton"}, x),
+                ({**cute, "cuda_backend": "triton"}, x),
+                ({**cute, "cuda-backend": "triton"}, x),
+                (cute, x.cpu()),
+            ):
+                torch._dynamo.reset()
+                result = torch.compile(torch.exp, backend="helion", options=options)(
+                    arg
+                )
+                self.assertEqual(result, arg.exp())
 
     @skipIfRefEager(
         "ref mode binds add_kernel without the host function Helion's Dynamo "
@@ -1803,8 +1900,10 @@ class TestInductorBackend(InductorBackendTestCase):
     )
     def test_helion_kernel_numerics(self):
         # Helion lowers a @helion.kernel through Inductor as for cuda_backend
-        # "triton", with the fp32 constant of x * 0.1 for a bf16 x.
-        code, _ = code_and_output(scale_kernel, (randn(64, 128),))
+        # "triton", also under cuda_backend "helion", with the fp32 constant of
+        # x * 0.1 for a bf16 x.
+        with config.patch(cuda_backend="helion"):
+            code, _ = code_and_output(scale_kernel, (randn(64, 128),))
         self.assertIn("tl.full([], 0.1, tl.float32)", code)
 
     @parametrize("case", ["online_softmax_off", "pattern_matcher_off", "integer"])
@@ -2255,7 +2354,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             for source_hash in ("a", "a", "b"):
                 torch._dynamo.reset()
                 with helion_config.patch(_source_hash=source_hash):
-                    torch.compile(lambda x: x.sum(-1))(x)
+                    self.torch_compile(lambda x: x.sum(-1))(x)
         self.assertEqual(counters["inductor"]["fxgraph_cache_miss"], 2)
         self.assertEqual(counters["inductor"]["fxgraph_cache_hit"], 1)
 
@@ -2374,7 +2473,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             # 1e37 with weights of thousands, whose product overflows. The mean
             # is finite and the variance overflows, as in eager.
             x[:, :32768], x[:, 32768:] = 1e37, -1e37
-            compiled = torch.compile(fn, fullgraph=True, dynamic=False)
+            compiled = self.torch_compile(fn, fullgraph=True, dynamic=False)
             var, mean = compiled(x)
             self.assertTrue(torch.isinf(var).all() and torch.isfinite(mean).all())
             # One value of 1e5 among randn(): the combine weighs the partials'
@@ -2392,7 +2491,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             # blocks' means, delta = -6e38, as Triton's welford_combine does.)
             x = torch.empty(8, 65536, device=DEVICE)
             x[:, :32768], x[:, 32768:] = 3e38, -3e38
-            var, mean = torch.compile(fn, fullgraph=True, dynamic=False)(x)
+            var, mean = self.torch_compile(fn, fullgraph=True, dynamic=False)(x)
             self.assertTrue(torch.isinf(var).all() and torch.isfinite(mean).all())
             return
         x = torch.randn(24, 4096, device=DEVICE)
@@ -2411,7 +2510,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # for the rdim of 100553424).
         x = torch.empty(2, 963, device=DEVICE)
         x[0], x[1] = 2e19, 100553424.0
-        var, mean = torch.compile(lambda x: torch.var_mean(x, -1), fullgraph=True)(x)
+        var, mean = self.torch_compile(lambda x: torch.var_mean(x, -1), fullgraph=True)(
+            x
+        )
         torch.testing.assert_close(mean, x[:, 0], rtol=0, atol=0)
         ulp = torch.tensor([2.0**41, 8.0], device=DEVICE)
         self.assertTrue(((var >= 0) & (var <= ulp * ulp)).all(), var)
@@ -2597,6 +2698,179 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             self.compile(lambda x: x.sum(0), x, tol=1e-3)
         self.assertNotIn("helion_in_sequence", self.code)
 
+    @skipIfRefEager("reference mode searches no config")
+    def test_tuner_process(self):
+        # A kernel that searches names the tuner process's autotuner_fn
+        # (helion.inductor.tuner), whose search gets the kernel's arguments
+        # and the call it is timed behind through a file. The tuner process's
+        # side runs here, with a stand-in for its search that returns the
+        # default config, and fails behind a kernel call: the second kernel,
+        # whose search runs behind the first kernel's call, is then tuned
+        # alone (kernel_sequence), as when its search fails in this process.
+        searches = []
+        seeds = []
+        # The tuner process's side loads each kernel's module again, as the
+        # tuner process does (not the module the graph runs), and keeps it
+        # for the next search of that kernel (the second kernel's two).
+        modules = {}
+        own_settings = {}
+
+        def load_by_key_path(key, path):
+            if path not in modules:
+                spec = importlib.util.spec_from_file_location(f"_tuner_{key}", path)
+                modules[path] = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(modules[path])
+                own_settings[path] = modules[path].kernel.settings
+            return modules[path]
+
+        def stand_in(bound_kernel, args, **kwargs):
+            seeds.append(bound_kernel.settings.autotune_random_seed)
+            # A binding made for this search, on the tuner side's kernel: its
+            # code is generated with this search's settings.
+            self.assertIn(
+                bound_kernel.kernel, [module.kernel for module in modules.values()]
+            )
+            self.assertIs(bound_kernel.env.settings, bound_kernel.settings)
+            # (the tuner process unloads the prelude's functions after the
+            # search, which leaves the prelude no fingerprint)
+            prelude = active_prelude()
+            searches.append(
+                None if prelude is None else (len(prelude.steps), prelude.fingerprint())
+            )
+            if prelude is not None:
+                raise PreludeSearchFailed
+            config = bound_kernel.config_spec.default_config()
+            return SimpleNamespace(autotune=lambda skip_cache: config)
+
+        # The search runs with the parent's settings, here a seed of its own.
+        settings_data = tuner._settings_data
+        self.enterContext(
+            patch.object(
+                tuner,
+                "_settings_data",
+                lambda settings: {
+                    **settings_data(settings),
+                    "autotune_random_seed": 12345,
+                },
+            )
+        )
+
+        def request(process, request, name):
+            with (
+                patch.object(tuner, "_in_tuner", True),
+                patch.object(tuner, "default_autotuner_fn", stand_in),
+                patch.object(tuner.PyCodeCache, "load_by_key_path", load_by_key_path),
+            ):
+                return tuner._reply(pickle.loads(request))
+
+        preludes = []
+        timed_behind = kernel_sequence.timed_behind
+        self.enterContext(
+            patch.object(
+                kernel_sequence,
+                "timed_behind",
+                lambda prelude: preludes.append(prelude) or timed_behind(prelude),
+            )
+        )
+        self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
+        # (no autotune cache entry answers in its place)
+        self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
+        # Triton's searches read CUDA events and tune alone
+        # (test_kernels_tuned_in_sequence): taken as CuTe's, which read the trace.
+        self.enterContext(
+            patch.object(kernel_sequence, "times_short_kernels", lambda bound: True)
+        )
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        # (on even where tune_in_subprocess defaults to off: _request is
+        # patched, so the tuner process's side runs in this process, and no
+        # tuner process starts)
+        self.enterContext(
+            helion_config.patch(autotune_effort="quick", tune_in_subprocess=True)
+        )
+        x = torch.randn(100000, 96, device=DEVICE)
+        for source in self.compile(lambda x: x.sum(0), x, tol=1e-3):
+            self.assertIn("import helion.inductor.tuner\n", source)
+            self.assertIn("autotuner_fn=helion.inductor.tuner.autotuner_fn)", source)
+        # The first kernel searched alone; the second behind the first's call,
+        # whose fingerprint, which keys the winner in the autotune cache, the
+        # tuner process's prelude has as this process's has it; then alone.
+        first, behind, alone = searches
+        self.assertIsNone(first)
+        self.assertIsNotNone(preludes[1].fingerprint())
+        self.assertEqual(behind, (1, preludes[1].fingerprint()))
+        self.assertIsNone(alone)
+        self.assertEqual(seeds, [12345] * 3)
+        # The tuner side's kernels hold their own settings again, and no
+        # binding of a search's.
+        self.assertEqual(len(modules), 2)
+        for path, module in modules.items():
+            self.assertIs(module.kernel.settings, own_settings[path])
+            self.assertEqual(module.kernel._bound_kernels, {})
+
+    @skipIfRefEager("reference mode searches no config")
+    def test_tuner_process_declined(self):
+        # A kernel whose config space or autotune cache key differs in the
+        # tuner process (a space built for another current GPU, a key part the
+        # tuner process derives otherwise), or whose kernel there cannot take
+        # this process's settings, is searched in this process instead. The
+        # tuner process's side runs here; the search here is a stand-in.
+        searched_here = []
+
+        def search_here(cache, *, skip_cache=False):
+            searched_here.append(cache.kernel.kernel.name)
+            return cache.kernel.config_spec.default_config()
+
+        def request(process, request, name):
+            with patch.object(tuner, "_in_tuner", True):
+                return tuner._reply(pickle.loads(request))
+
+        def differs(_):
+            return "tuner" if tuner._in_tuner else "parent"
+
+        # (a kernel bound to a structural policy that the parent's CuTe
+        # structural settings contradict)
+        bind = Kernel.bind
+
+        def refusing_bind(kernel, args):
+            if tuner._in_tuner:
+                raise StructuralPolicyError("Kernel settings: another policy")
+            return bind(kernel, args)
+
+        self.enterContext(patch.object(tuner._TunerProcess, "_request", request))
+        self.enterContext(patch.object(AutotuneCacheBase, "autotune", search_here))
+        self.enterContext(patch.dict(os.environ, {"HELION_SKIP_CACHE": "1"}))
+        # (on even where tune_in_subprocess defaults to off: _request is
+        # patched, so the tuner process's side runs in this process, and no
+        # tuner process starts)
+        self.enterContext(
+            helion_config.patch(autotune_effort="quick", tune_in_subprocess=True)
+        )
+        x = torch.randn(64, 128, device=DEVICE)
+        for patcher, fn, reason in (
+            (
+                patch.object(tuner, "_config_space", differs),
+                lambda x: x * 2,
+                "its config space in the tuner process differs",
+            ),
+            (
+                patch.object(tuner, "_cache_key", differs),
+                lambda x: x + 3,
+                "its autotune cache key in the tuner process differs",
+            ),
+            (
+                patch.object(Kernel, "bind", refusing_bind),
+                lambda x: x - 1,
+                "its kernel in the tuner process cannot take the settings",
+            ),
+        ):
+            with (
+                patcher,
+                self.assertLogs("helion.inductor.tuner", "WARNING") as logs,
+            ):
+                self.compile(fn, x)
+            self.assertIn(reason, logs.output[0])
+        self.assertEqual(searched_here, ["kernel"] * 3)
+
     def test_split_reduction_chunks(self):
         # Inductor cuts x.sum(0), an rdim of 100000, into chunks by a
         # factor of the GPU (782 chunks of 128 on a B200 or an H100), the last
@@ -2770,7 +3044,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # 13 bits (the mean 4.4e-5 off) or flushes to 0.
         x = torch.full((8, 65536), 1.0005e-36, device=DEVICE)
         with pin_blocks(64), looped, config.patch(split_reductions=False):
-            var, mean = torch.compile(torch.var_mean, fullgraph=True)(x, -1)
+            var, mean = self.torch_compile(torch.var_mean, fullgraph=True)(x, -1)
         torch.testing.assert_close(mean, x.mean(-1), rtol=1e-5, atol=0)
 
     @parametrize("case", ["persistent", "looped"])
@@ -3410,6 +3684,93 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         fn = torch.nn.functional.gelu
         (source,) = self.compile(fn, torch.randn(64, 100, device=DEVICE), tol=1e-4)
         self.assertIn("fast_math=True", source)
+
+
+# A script that calls its compiled function at its top level, with no
+# `if __name__ == "__main__":` guard. On {device}, with a cache of its own
+# ({cache}); the split sum over y is two kernels, the second's first call timed
+# behind the first's on CuTe (test_kernels_tuned_in_sequence).
+_UNGUARDED_SCRIPT = """\
+import torch
+
+print("top level")
+options = {{"helion.backend": {backend!r}, "triton.mix_order_reduction": True}}
+f = torch.compile(lambda x: x.sum(0), backend="helion", options=options)
+x = torch.randn(100000, 96, device={device!r})
+torch.testing.assert_close(f(x), x.sum(0), atol=1e-2, rtol=1e-3)
+"""
+
+
+@pytest.mark.slow
+# (two runs of a script that searches two CuTe kernels: about 160 s alone)
+@pytest.mark.timeout(900)
+@skipIfRefEager("reference mode searches no config")
+# The script compiles for Triton or CuTe and puts its input on a CUDA device,
+# which the torch of the Pallas and Metal jobs does not have.
+@onlyBackends(["triton", "cute"])
+@skipIfFn(lambda: not torch.cuda.is_available(), "the script runs on a CUDA device")
+@skipIfFn(
+    lambda: not helion_config.tune_in_subprocess,
+    "no tuner process starts here (helion.inductor.config.tune_in_subprocess)",
+)
+# The script's interpreter finds backend="helion" through the entry point.
+@skipUnlessPackageMetadata("the entry point is in helion's package metadata")
+class TestTunerProcessScript(TestCase):
+    """Scripts that compile with backend="helion" in an interpreter of their
+    own, whose kernels search in the tuner process (helion.inductor.tuner)."""
+
+    def run_script(self, device: str) -> list[str]:
+        """The tuner process's log lines of two runs of _UNGUARDED_SCRIPT on
+        ``device``, which share the autotune cache."""
+        backend = "cute" if _get_backend() == "cute" else "triton"
+        logs = []
+        with tempfile.TemporaryDirectory() as directory:
+            script = pathlib.Path(directory) / "script.py"
+            script.write_text(_UNGUARDED_SCRIPT.format(backend=backend, device=device))
+            env = {
+                **os.environ,
+                "TORCHINDUCTOR_CACHE_DIR": str(pathlib.Path(directory) / "cache"),
+                "HELION_AUTOTUNE_EFFORT": "quick",
+                # (a short search: the test is of where it runs)
+                "HELION_AUTOTUNE_MAX_GENERATIONS": "1",
+                "HELION_LOGS": "+helion.inductor.tuner",
+            }
+            env.pop("HELION_CACHE_DIR", None)
+            env.pop("HELION_FORCE_AUTOTUNE", None)
+            for _ in range(2):
+                result = subprocess.run(
+                    [sys.executable, script], capture_output=True, text=True, env=env
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                # The benchmark workers ran nothing of the script.
+                self.assertEqual(result.stdout.count("top level"), 1, result.stdout)
+                logs.append(
+                    "\n".join(
+                        line
+                        for line in result.stderr.splitlines()
+                        if "[helion.inductor.tuner]" in line
+                    )
+                )
+        return logs
+
+    def test_unguarded_script(self):
+        # The script's kernels search in the tuner process, which a search in
+        # this process's benchmark worker would fail (NoConfigFound): it
+        # reruns the script first. The second run finds both winners in the
+        # autotune cache, the second kernel's under the fingerprint of the
+        # first's call on CuTe, and starts no tuner process.
+        first, second = self.run_script("cuda")
+        self.assertIn("Started helion.inductor's tuner process", first)
+        self.assertEqual(first.count("Searching kernel on cuda:0"), 2, first)
+        if _get_backend() == "cute":
+            self.assertIn("behind 1 kernel call(s), in pid", first)
+        self.assertEqual(second, "")
+
+    @unittest.skipIf(torch.cuda.device_count() < 2, "needs two CUDA devices")
+    def test_unguarded_script_on_another_device(self):
+        # On cuda:1 the tuner process searches on cuda:1 too, the same GPU.
+        first, _second = self.run_script("cuda:1")
+        self.assertEqual(first.count("Searching kernel on cuda:1"), 2, first)
 
 
 if __name__ == "__main__":

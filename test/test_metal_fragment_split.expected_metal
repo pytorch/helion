@@ -751,13 +751,13 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((offset_0 + _e_m) * 32) + (offset_2 + _e_k))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((offset_0 + _e_m) * 32) + (offset_2 + _e_k))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
             }
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[0], _frag_a[0], _frag_b[0], _mpp_coop_copy_0[0]);
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[1], _frag_a[1], _frag_b[0], _mpp_coop_copy_0[1]);
@@ -846,13 +846,13 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((offset_0 + _e_m) * 32) + (offset_2 + _e_k))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_m = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[(((offset_0 + _e_m) * 32) + (offset_2 + _e_k))]);
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(x[((static_cast<int>((offset_0 + _e_m)) * 32) + static_cast<int>((offset_2 + _e_k)))]);
             }
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[0], _frag_a[0], _frag_b[0], _mpp_coop_copy_0[0]);
             simdgroup_multiply_accumulate(_mpp_coop_copy_0[1], _frag_a[1], _frag_b[0], _mpp_coop_copy_0[1]);
@@ -1026,49 +1026,49 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             simdgroup_multiply_accumulate(acc_copy_0[0], _frag_a[0], _frag_b[0], acc_copy_0[0]);
             simdgroup_multiply_accumulate(acc_copy_0[1], _frag_a[0], _frag_b[1], acc_copy_0[1]);
@@ -1083,49 +1083,49 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             simdgroup_multiply_accumulate(acc_copy_0[0], _frag_a[0], _frag_b[0], acc_copy_0[0]);
             simdgroup_multiply_accumulate(acc_copy_0[1], _frag_a[0], _frag_b[1], acc_copy_0[1]);
@@ -1400,49 +1400,49 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             simdgroup_multiply_accumulate(acc_copy_0[0], _frag_a[0], _frag_b[0], acc_copy_0[0]);
             simdgroup_multiply_accumulate(acc_copy_0[1], _frag_a[0], _frag_b[1], acc_copy_0[1]);
@@ -1457,49 +1457,49 @@ inline auto _helion_masked(T v, bool m, O other) {
                 constexpr short _fi = 0;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_m = 8 * (_fi >> 1) + _fm;
                 int _e_k = 2 * (_fn + (_fi & 1)) + _fs;
-                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[(((offset_2 + _e_k) < 40) ? (((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0) * 40) + (offset_2 + _e_k)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_a[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(x[((static_cast<int>((((offset_0 + _e_m) < 13) ? (offset_0 + _e_m) : offset_0)) * 40) + static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 0;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 1;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 2;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             {
                 constexpr short _fi = 3;
                 int _e_k = 2 * _fm + _fs;
                 int _e_n = 8 * (_fi >> 1) + _fn + (_fi & 1);
-                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[(((offset_2 + _e_k) < 40) ? (((offset_2 + _e_k) * 20) + (((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)) : 0)], ((offset_2 + _e_k) < 40), 0));
+                _frag_b[_fi >> 1].thread_elements()[_fi & 1] = static_cast<float>(_helion_masked(y[((static_cast<int>((((offset_2 + _e_k) < 0) ? 0 : (((offset_2 + _e_k) < 40) ? (offset_2 + _e_k) : (40 - 1)))) * 20) + static_cast<int>((((offset_1 + _e_n) < 20) ? (offset_1 + _e_n) : offset_1)))], ((offset_2 + _e_k) < 40), 0));
             }
             simdgroup_multiply_accumulate(acc_copy_0[0], _frag_a[0], _frag_b[0], acc_copy_0[0]);
             simdgroup_multiply_accumulate(acc_copy_0[1], _frag_a[0], _frag_b[1], acc_copy_0[1]);

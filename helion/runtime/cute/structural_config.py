@@ -288,7 +288,7 @@ def select_structural_policy(
     # Settings and reference mode import compiler/runtime modules themselves;
     # resolve these dependencies only after the public constructor is entered.
     from ..ref_mode import is_ref_mode_enabled
-    from ..settings import default_autotuner_fn
+    from ..settings import runs_default_search
 
     if not (
         requested is DEFAULT_STRUCTURAL_POLICY
@@ -329,7 +329,7 @@ def select_structural_policy(
     if type(overrides) is not dict or overrides:
         return settings, configs, None
     if (
-        settings.autotuner_fn is not default_autotuner_fn
+        not runs_default_search(settings.autotuner_fn)
         or settings.autotune_config_filter is not None
     ):
         return settings, configs, None

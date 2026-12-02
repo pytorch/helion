@@ -6,15 +6,18 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
+from torch._decomp import decompositions
 
 import helion
 from helion import exc
 from helion._compiler import per_thread_planning
+from helion._compiler.cute.autotune.config_keys import COMPACT_ROWS_KEY
 from helion._compiler.cute.pdl_ops import config_conflicts_with_required_owner
 from helion._compiler.cute.split_k_cluster import ClusterKFacts
 from helion._testing import DEVICE
@@ -95,7 +98,21 @@ def _check_captured_scalar(
     return out
 
 
+def _binary_cross_entropy_asserts_its_range() -> bool:
+    """Whether PyTorch's decomposition of ``binary_cross_entropy`` asserts
+    that its input lies in [0, 1], as the 2.16 nightlies do; in 2.15 and
+    before the check is a comment, and the decomposition returns a NaN."""
+    try:
+        decompositions.binary_cross_entropy(torch.tensor([2.0]), torch.tensor([0.0]))
+    except RuntimeError:
+        return True
+    return False
+
+
 def test_assertions_in_binary_cross_entropy_decomposition():
+    if not _binary_cross_entropy_asserts_its_range():
+        pytest.skip("this PyTorch's binary_cross_entropy decomposition asserts nothing")
+
     @helion.kernel(backend="cute", static_shapes=True)
     def loss(x: torch.Tensor, target: torch.Tensor):
         out = torch.empty_like(x)
@@ -467,7 +484,7 @@ def test_checked_scalar_grid_stride_is_not_a_tile_width() -> None:
 
     # Each CTA owns one scalar; the third operand advances its coordinate.
     with as_sm100():
-        x = torch.ones(16)
+        x = torch.arange(1, 17, dtype=torch.float32)
         bound = cpu_bind(copy, (x, torch.empty_like(x)))
         source = bound.to_code(helion.Config(block_sizes=[]), output_origin_lines=False)
     launch = re.search(
@@ -475,9 +492,25 @@ def test_checked_scalar_grid_stride_is_not_a_tile_width() -> None:
     )
     assert launch is not None and source.count("call __assertfail") == 1
     blocks, threads = map(int, launch.groups())
-    assert generated_output_address_coverage(
-        source, "out", blocks, threads
-    ) == dict.fromkeys(range(2, 16, 4), 1)
+    writes: list[tuple[int, float]] = []
+
+    class OutputPointer:
+        def __add__(self, offset: int) -> SimpleNamespace:
+            return SimpleNamespace(store=lambda value: writes.append((offset, value)))
+
+    predicates: list[bool] = []
+    for lane in range(threads):
+        simulate_independent_fragment(
+            source,
+            {"x": x},
+            {"out": SimpleNamespace(iterator=OutputPointer())},
+            blocks,
+            thread=(lane, 0, 0),
+            per_thread_stores=True,
+            inline_asm=lambda args, **kwargs: predicates.append(bool(args[0])),
+        )
+    assert predicates == [True] * blocks
+    assert sorted(writes) == [(i, x[i].item()) for i in range(2, 16, 4)]
 
 
 def test_packed_grid_tiles_cannot_skip_checked_rows() -> None:
@@ -582,8 +615,18 @@ def test_checked_search_does_not_offer_rejected_generator_families(monkeypatch):
                 "cute_split_k_cluster_facts",
                 ClusterKFacts(32, 64, 4096, (0, 1, 2), 512, 232448),
             )
+            monkeypatch.setattr(spec, "cute_shared_row_carry_structure", True)
             with bound.env:
                 fields = spec._flat_fields()
+                compact = fields[COMPACT_ROWS_KEY]
+                assert compact.search_values() == (
+                    [False] if checked else [False, True]
+                )
+                if checked:
+                    assert isinstance(compact, EnumFragment) and compact.choices == (
+                        False,
+                        True,
+                    )
                 for key in keys:
                     field = fields[key]
                     assert isinstance(field, EnumFragment)

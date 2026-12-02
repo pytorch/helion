@@ -27,6 +27,7 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.nn.attention.flex_attention import create_block_mask
+from torch.nn.attention.flex_attention import noop_mask
 
 import helion
 from helion._compiler.cute import cute_flash
@@ -50,6 +51,7 @@ from helion._testing.cute_aux import cpu_codegen
 from helion._testing.cute_flash import bind_flash_kernel
 from helion._testing.cute_flash import render_flash_config
 import helion.language as hl
+from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 from helion.runtime.kernel import Kernel
 
 pytestmark = pytest.mark.cpu_only
@@ -721,6 +723,42 @@ def _dense_attention(
     return out.view(q_in.size())
 
 
+@helion.kernel(backend="cute", static_shapes=True)
+def _biased_attention(
+    q_in: torch.Tensor, k_in: torch.Tensor, v_in: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    m_dim = q_in.size(-2)
+    n_dim = k_in.size(-2)
+    head_dim = hl.specialize(q_in.size(-1))
+    q_view = q_in.reshape([-1, m_dim, head_dim])
+    k_view = k_in.reshape([-1, n_dim, head_dim])
+    v_view = v_in.reshape([-1, n_dim, head_dim])
+    bias_view = bias.reshape([-1, m_dim, n_dim])
+    out = torch.empty_like(q_view)
+    qk_scale = 1.0 / math.sqrt(head_dim)
+    for tile_b, tile_m in hl.tile([q_view.size(0), m_dim]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = torch.full_like(m_i, 1.0)
+        acc = hl.zeros([tile_b, tile_m, head_dim], dtype=torch.float32)
+        qt = q_view[tile_b, tile_m, :]
+        for tile_n in hl.tile(v_view.size(1)):
+            kt = k_view[tile_b, tile_n, :]
+            qk = torch.bmm(qt * qk_scale, kt.transpose(1, 2), torch.float32)
+            qk = qk + bias_view[tile_b, tile_m, tile_n]
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            qk = qk - m_ij[:, :, None]
+            p = torch.exp(qk)
+            l_ij = torch.sum(p, -1)
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + l_ij
+            acc = acc * alpha[:, :, None]
+            vt = v_view[tile_b, tile_n, :]
+            acc = torch.baddbmm(acc, p.to(vt.dtype), vt)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
+    return out.view(q_in.size())
+
+
 def _dense_args(batch: int, heads: int, seq: int, head_dim: int) -> tuple[object, ...]:
     torch.manual_seed(0)
     return tuple(
@@ -1237,6 +1275,309 @@ def test_dense_surface_opens_above_128_on_the_single_tile_body(
         f"flash_shared_storage({head_dim}, 1, 2, cutlass.BFloat16, o_stage={o_stage}"
         in single
     )
+
+
+@pytest.mark.parametrize("head_dim", (192, 256))
+def test_tma_only_output_above_128_takes_the_generic_fallback(head_dim: int) -> None:
+    """An output of more than 2**31 elements needs the TMA epilogue, which
+    only the pair body has, and a value width above 128 runs on the
+    single-tile body alone. Such a kernel has no fused body: the detector
+    hands it to the generic lowering's search, as it does at an odd tile
+    count, where it used to build a surface without a legal family
+    (``InvalidConfig`` at bind). The pair's widths keep the fused surface at
+    that output size."""
+    num_bh = 8192 * 8
+
+    def bind(width: int, seq: int) -> Any:
+        assert cute_flash._flash_output_requires_tma(num_bh, seq, width)
+        kernel = helion.kernel(backend="cute", static_shapes=True)(_dense_attention.fn)
+        with cpu_codegen():
+            return kernel.bind(
+                tuple(
+                    torch.empty(
+                        8192,
+                        8,
+                        seq,
+                        width,
+                        dtype=torch.bfloat16,
+                        device="meta",  # @ignore-device-lint
+                    )
+                    for _ in range(3)
+                )
+            )
+
+    bound = bind(head_dim, 256)
+    spec = bound.config_spec
+    assert not spec.cute_flash_search_enabled
+    assert spec.cute_attention_generic_fallback_enabled
+    initial = spec.default_config()
+    assert initial.config["block_sizes"] == [1, 64, 64]
+    with cpu_codegen():
+        code = bound.to_code(initial)
+    assert "'kind': 'helion_flash'" not in code
+    pair = bind(128, 512).config_spec
+    assert pair.cute_flash_search_enabled
+    assert not pair.cute_attention_generic_fallback_enabled
+    pair_default = pair.default_config().config
+    assert pair_default[cute_flash.FLASH_PIPELINE_FAMILY_KEY] == "fa4"
+    assert pair_default[cute_flash.FLASH_EPI_TMA_KEY]
+
+
+@pytest.mark.parametrize(
+    ("mask", "batch", "head_dim", "seq"),
+    [
+        ("causal", 8192, 192, 256),
+        ("none", 8192, 192, 256),
+        ("none", 8192, 128, 384),
+        ("causal", 32769, 128, 64),
+    ],
+)
+def test_flex_tma_only_output_without_a_pair_body_takes_the_generic_fallback(
+    mask: str, batch: int, head_dim: int, seq: int
+) -> None:
+    """The FlexAttention envelope at an output of more than 2**31 elements:
+    a value width above the pair's, on the BlockMask list walk (a causal
+    mask over two 128-row blocks) and on the dense plan; the dense plan at
+    an odd tile count, which the collapsed detector hands over as well; and
+    a query shorter than one 128-row tile (a causal mask inside its one
+    block: a trivial walk with a mask region), where the TMA store has no
+    whole tile to write. None has a body with the TMA epilogue. The first
+    three used to raise ``InvalidConfig`` at bind (the surface held no legal
+    family), the last opened a surface whose every config codegen
+    declined."""
+    assert cute_flash._flash_output_requires_tma(batch * 8, seq, head_dim)
+    q, k, v = (
+        torch.empty(
+            batch,
+            8,
+            seq,
+            head_dim,
+            dtype=torch.bfloat16,
+            device="meta",  # @ignore-device-lint
+        )
+        for _ in range(3)
+    )
+    cpu = torch.device("cpu")
+    if mask == "causal":
+        block_mask = create_block_mask(
+            _causal, None, None, seq, seq, BLOCK_SIZE=128, device=cpu
+        )
+        full_num = block_mask.full_kv_num_blocks
+        full_idx = block_mask.full_kv_indices
+        assert full_num is not None and full_idx is not None
+    else:
+        # No mask: one block covers the sequence and the walk is trivial.
+        block_mask = create_block_mask(
+            noop_mask, None, None, seq, seq, BLOCK_SIZE=seq, device=cpu
+        )
+        full_num = torch.zeros_like(block_mask.kv_num_blocks)
+        full_idx = torch.zeros_like(block_mask.kv_indices)
+    # The tables' shapes and dtypes are what the bind reads; they sit beside
+    # the operands, which the generic lowering requires.
+    tables = (
+        torch.empty(
+            table.shape,
+            dtype=table.dtype,
+            device="meta",  # @ignore-device-lint
+        )
+        for table in (
+            block_mask.kv_num_blocks,
+            block_mask.kv_indices,
+            full_num,
+            full_idx,
+        )
+    )
+    args = (
+        q,
+        k,
+        v,
+        _identity,
+        *tables,
+        block_mask.mask_mod,
+        block_mask.BLOCK_SIZE[0],
+        block_mask.BLOCK_SIZE[1],
+        1.0 / math.sqrt(head_dim),
+        False,
+    )
+    with cpu_codegen():
+        bound = _flex_kernel().bind(args)
+    spec = bound.config_spec
+    assert not spec.cute_flash_search_enabled
+    assert spec.cute_attention_generic_fallback_enabled
+    initial = spec.default_config()
+    assert initial.config["block_sizes"] == [64, 64]
+    with cpu_codegen():
+        code = bound.to_code(initial)
+    assert "'kind': 'helion_flash'" not in code
+
+
+@pytest.mark.parametrize("transposed", (False, True), ids=("contiguous", "transposed"))
+def test_small_biased_body_reads_v_from_its_storage(transposed: bool) -> None:
+    """The small biased body (one KV tile at head dim 64 with a tensor bias)
+    addresses its operands by their strides. The tensor plan takes V as a
+    contiguous ``[batch heads, seq, head_dim]`` buffer or as the dense
+    transpose of a contiguous ``[batch heads, head_dim, seq]`` one, whose
+    key dim has the unit stride; the body used to read both with the
+    contiguous strides, and returned other elements of a transposed V."""
+    q, k, v = (torch.empty(2, 128, 64, dtype=torch.float16) for _ in range(3))
+    bias = torch.empty(2, 128, 128, dtype=torch.float16)
+    if transposed:
+        v = v.transpose(-1, -2).contiguous().transpose(-1, -2)
+        assert v.stride() == (8192, 1, 128)
+    kernel = helion.kernel(backend="cute", static_shapes=True)(_biased_attention.fn)
+    with cpu_codegen():
+        bound = kernel.bind((q, k, v, bias))
+        code = bound.to_code(bound.config_spec.default_config())
+    assert "helion_small_biased_attention" in code
+    key_stride, head_stride = (1, 128) if transposed else (64, 1)
+    (v_load,) = re.findall(r"small_v = \((\w+)\.iterator \+ (.*)\)\.load\(\)", code)
+    assert v_load[1] == (
+        "small_bh * cutlass.Int32(8192) "
+        f"+ small_kv * cutlass.Int32({key_stride}) "
+        f"+ small_col * cutlass.Int32({head_stride})"
+    )
+    # Q, K, the bias and the output are contiguous in every plan.
+    assert code.count("small_d * cutlass.Int32(1)") == 3
+    assert (
+        "small_row * cutlass.Int32(64) + small_col * cutlass.Int32(1)).store(" in code
+    )
+
+
+@pytest.mark.parametrize(
+    ("num_bh", "heads", "grid"),
+    [
+        (65535, 0, (4, 65535, 1)),
+        (65536, 0, (4 * 65536, 1, 1)),
+        (65536, 256, (4, 256, 256)),
+        (65537, 1, (4 * 65537, 1, 1)),
+    ],
+    ids=["heads_at_the_cap", "heads_above", "split_within", "batches_above"],
+)
+def test_clc_grid_above_the_cuda_cap_launches_flat(
+    num_bh: int, heads: int, grid: tuple[int, int, int]
+) -> None:
+    """CUDA rejects a launch grid whose y or z extent is above 65,535. The
+    CLC loop launches ``(Q pairs, heads, batches)``, and a kernel without a
+    batch dimension puts every batch head on y: at 65,536 of them the launch
+    used to be rejected, as was a split that leaves that many batches on z.
+    Such a grid launches the same CTAs flat in x, the plan says so, and the
+    body decodes its item from the linear index (pairs fastest, the order the
+    grid starts in); a split within the cap keeps its grid and its decode."""
+    kernel = helion.kernel(backend="cute", static_shapes=True)(_dense_attention.fn)
+    with cpu_codegen():
+        bound = kernel.bind(
+            tuple(
+                torch.empty(
+                    num_bh,
+                    1024,
+                    64,
+                    dtype=torch.bfloat16,
+                    device="meta",  # @ignore-device-lint
+                )
+                for _ in range(3)
+            )
+        )
+        config = dict(bound.config_spec.default_config().config)
+        config.update(
+            {
+                cute_flash.FLASH_PIPELINE_FAMILY_KEY: "fa4_clc",
+                cute_flash.FLASH_PERSISTENT_KEY: True,
+                cute_flash.FLASH_CLC_HEADS_PER_BATCH_KEY: heads,
+            }
+        )
+        code = bound.to_code(helion.Config(**config))
+    flat = grid[1:] == (1, 1)
+    assert cute_flash.flash_clc_grid_is_flat(num_bh, heads) is flat
+    assert f"problem_shape_ntile_mnl=({grid[0]}, {grid[1]}, {grid[2]})" in code
+    linear = "flash_bh = flash_clc_place // cutlass.Int32(4)"
+    assert (linear in code) is flat
+    assert ("flash_clc_work.tile_idx[2]" in code) is not flat
+    marker = "._helion_cute_wrapper_plans = "
+    payload = next(line for line in code.splitlines() if marker in line)
+    (plan,) = ast.literal_eval(payload.split(marker, 1)[1])
+    assert plan.get("clc_flat_grid", False) is flat
+    body: list[str] = []
+    _append_cute_wrapper_plan(body, [], plan, num_sm=148)
+    launched = tuple(
+        int(extent)
+        for extent in re.findall(
+            r"grid_[xyz] = cutlass\.Int32\((\d+)\)", "\n".join(body)
+        )
+    )
+    assert launched == grid
+    assert max(launched[1:]) <= 65535
+
+
+@pytest.mark.parametrize(
+    ("batch", "grid"),
+    [
+        (65535, (128, 65535, 1)),
+        (65536, (128 * 65536, 1, 1)),
+        (131073, (128 * 131073, 1, 1)),
+    ],
+    ids=["at_the_cap", "above", "bias_past_int32"],
+)
+def test_small_biased_grid_above_the_cuda_cap_launches_flat(
+    batch: int, grid: tuple[int, int, int]
+) -> None:
+    """The small biased body's grid is (rows, batch heads), the batch heads
+    on y: 65,536 of them used to be a launch CUDA rejects. Above the cap the
+    plan asks for the flat grid, the launcher builds it and the body takes
+    its row and batch head from the linear index, rows fastest. A flat
+    launch's batch heads pass what a 32-bit element offset holds (the bias
+    has 2**31 elements at 131,072 of them), so the body computes every
+    batch-head offset in 64 bits; the grid CUDA accepts keeps its 32-bit
+    offsets."""
+    kernel = helion.kernel(backend="cute", static_shapes=True)(_biased_attention.fn)
+    with cpu_codegen():
+        bound = kernel.bind(
+            (
+                *(
+                    torch.empty(
+                        batch,
+                        128,
+                        64,
+                        dtype=torch.float16,
+                        device="meta",  # @ignore-device-lint
+                    )
+                    for _ in range(3)
+                ),
+                torch.empty(
+                    batch,
+                    128,
+                    128,
+                    dtype=torch.float16,
+                    device="meta",  # @ignore-device-lint
+                ),
+            )
+        )
+        code = bound.to_code(bound.config_spec.default_config())
+    flat = grid[1:] == (1, 1)
+    assert cute_flash.flash_grid_yz_legal(batch) is not flat
+    marker = "._helion_cute_wrapper_plans = "
+    payload = next(line for line in code.splitlines() if marker in line)
+    (plan,) = ast.literal_eval(payload.split(marker, 1)[1])
+    assert plan["kind"] == "helion_small_biased_attention"
+    assert plan.get("flat_grid", False) is flat
+    body: list[str] = []
+    _append_cute_wrapper_plan(body, [], plan)
+    assert body == [
+        f"    grid_{axis} = cutlass.Int32({extent})"
+        for axis, extent in zip("xyz", grid, strict=True)
+    ]
+    linear = (
+        "small_row = small_place % cutlass.Int32(128)",
+        "small_bh = small_place // cutlass.Int32(128)",
+    )
+    for line in linear:
+        assert (line in code) is flat
+    assert ("small_bh = cutlass.Int32(cute.arch.block_idx()[1])" in code) is not flat
+    # Two Q/K loads, two bias loads, the V load and the output store: each
+    # moves its pointer by the batch head first.
+    wide = code.count("cutlass.Int64(small_bh) * cutlass.Int64(")
+    narrow = code.count("small_bh * cutlass.Int32(")
+    assert (wide, narrow) == ((7, 0) if flat else (0, 7))
+    assert ("cutlass.Int64(small_bh) * cutlass.Int64(16384)" in code) is flat
 
 
 @pytest.mark.parametrize("head_dim", (192, 256))
@@ -2468,7 +2809,6 @@ def test_extra_k_slot_sizes_the_host_k_layout() -> None:
     is slot 0), so a single-tile body at kv_stage 1 with the extra slot carries
     ``k_stage`` 2 in its plan and the wrapper builds its K layout two deep
     while V's stays one; with the slot off the plan has no such key."""
-    from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 
     def plan_of(code: str) -> dict[str, object]:
         marker = "._helion_cute_wrapper_plans = "

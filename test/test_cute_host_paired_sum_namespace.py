@@ -101,9 +101,14 @@ def test_helper_name_collisions_decline_before_search_and_execute_original_host(
     bound = cpu_bind(kernel, values)
     assert not bound.config_spec.cute_host_paired_sum_available
     population = _population(bound, values)
-    assert all(PAIRED_SUM_KEY not in config for config in population)
+    # The helper layouts decline.  The sum that the kernel computes itself
+    # calls none of the colliding names, so its choice stays.
     assert all(
-        PAIRED_SUM_KEY not in config
+        config.get(PAIRED_SUM_KEY, "off") in ("off", "epilogue")
+        for config in population
+    )
+    assert all(
+        config.get(PAIRED_SUM_KEY, "off") in ("off", "epilogue")
         for config in bound.config_spec.compiler_seed_configs
     )
     code = bound.to_code(_config(bound, "off"))
@@ -177,6 +182,7 @@ def test_no_collision_retains_typed_choice_and_initial_population() -> None:
     first = _population(bound, values)[:5]
     assert {config[PAIRED_SUM_KEY] for config in first} == {
         "off",
+        "epilogue",
         "mapped",
         "narrow",
     }

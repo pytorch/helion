@@ -842,6 +842,9 @@ class CompileEnvironment:
             f"helion_runtime_arg_values_{id(self)}",
             default=None,
         )
+        self._runtime_args: contextvars.ContextVar[tuple[object, ...] | None] = (
+            contextvars.ContextVar(f"helion_runtime_args_{id(self)}", default=None)
+        )
         # Set while ``generate_ast`` regenerates a kernel whose tagged peer
         # transport failed a late precondition (``TaggedPeerFallback``):
         # its cross-rank pushes keep keyed peer counters.
@@ -860,6 +863,21 @@ class CompileEnvironment:
                 default=True,
             )
         )
+        # Whether every call that this binding's code serves passed the
+        # binding's guard facts on input sizes (``keyed_size_equalities`` and
+        # the other relations that ``BoundKernel._guarded_input_facts`` keys).
+        # True for a bound kernel's own launches.  An AOT cache turns it off
+        # for good in a dynamic-shape binding that it takes
+        # (``AOTAutotuneCache._hold_to_exported_code``): the dispatcher of
+        # such a binding's export keys none of those facts, so the code is
+        # launched for inputs on either side of each, and the cache times
+        # the code that it exports.  The switch is for a lowering that would
+        # rest on such a fact: it reads the switch and does without.  It
+        # does not undo what the trace made of a fact: a size that a guard
+        # fixed is a constant in every shape computed after it, and the code
+        # keeps what was generated from those (KNOWN_GAPS.md,
+        # aot-export-serves-other-input-classes).
+        self.guard_facts_enforced: bool = True
         self._input_alignment_limit: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 f"helion_input_alignment_limit_{id(self)}",
@@ -897,6 +915,10 @@ class CompileEnvironment:
         # (``DeviceIR._record_legacy_reduction_loops``).
         self.subscript_extent_block_ids: set[int] = set()
         self.subscript_extent_reductions: dict[int, int] = {}
+        # The static extents whose factory tensors device IR types on the dim
+        # of the full slices of that extent
+        # (``renew_factory_pinned_extents``).
+        self.factory_joined_extents: set[int] = set()
         # The root device loop type propagation is typing
         # (``TypePropagation.visit_For``); for each subscript extent's dim, the
         # root loops whose subscripts typed it while its size was literal; the
@@ -1066,9 +1088,7 @@ class CompileEnvironment:
         # signal-pad clamp is symm-mem-specific and left to
         # restrict_pid_types_for_persistent().
         if settings.autotune_force_persistent:
-            self._disallow_nonpersistent_pid_types(
-                reason="autotune_force_persistent is set"
-            )
+            self.require_persistent(reason="autotune_force_persistent is set")
 
         # TODO(hinriksnaer): tracing flag, not env config. move to CompilerState?
         self.has_barrier: bool = False
@@ -1098,7 +1118,7 @@ class CompileEnvironment:
                 lineno=location.lineno or 0,
             )
 
-    def _disallow_nonpersistent_pid_types(self, reason: str | None = None) -> None:
+    def require_persistent(self, reason: str | None = None) -> None:
         """Restrict the search space to persistent kernels. Idempotent."""
         for pid_type in ("flat", "xyz"):
             self.config_spec.disallow_pid_type(pid_type, reason=reason)
@@ -1139,7 +1159,7 @@ class CompileEnvironment:
         if not uses_symm_mem and not self.has_barrier:
             return
 
-        self._disallow_nonpersistent_pid_types(
+        self.require_persistent(
             reason="a distributed process group is initialized (persistent "
             "kernels required)"
         )
@@ -1190,6 +1210,26 @@ class CompileEnvironment:
             yield
         finally:
             self._runtime_arg_values_by_name.reset(token)
+
+    @property
+    def runtime_args(self) -> tuple[object, ...] | None:
+        """The arguments of the call or the search that code is being
+        generated or compiled for, every one of them in the order of the
+        kernel's parameters, the defaults that a call leaves out included;
+        None outside one.  A late specialization is evaluated on them
+        (``BoundKernel._extend_descriptor_specializations``).
+        ``runtime_arg_values_by_name`` is what code generation reads: the
+        tensors among them, by parameter name
+        (``BoundKernel._compiling_for``)."""
+        return self._runtime_args.get()
+
+    @contextlib.contextmanager
+    def use_runtime_args(self, args: tuple[object, ...]) -> typing.Iterator[None]:
+        token = self._runtime_args.set(args)
+        try:
+            yield
+        finally:
+            self._runtime_args.reset(token)
 
     @property
     def dispatch_guards_enforced(self) -> bool:
@@ -3321,6 +3361,34 @@ class CompileEnvironment:
                 self.subscript_extent_block_ids.update(
                     range(count, len(self.block_sizes))
                 )
+
+    def renew_factory_pinned_extents(self) -> None:
+        """Replace each full slice's dim that a padded factory tensor pinned
+        to its power of two with a fresh dim of the same extent, for a
+        backend that asks (``Backend.joins_factory_extents``).
+
+        Type propagation pads ``weight.new_zeros(n)`` to the next power of
+        two of a static ``n`` (``tensor_utils._PadTensorFactoryMode``).  An
+        op between that tensor and ``x[tile, :]`` over ``n`` columns pins
+        the slice's dim to the power of two; the values of the axis then
+        carry the literal, and the reductions over them take a dim of that
+        size beside the slice's.  Device IR tracing types the slices again on
+        the fresh dim, and the factory tensors of an extent recorded here
+        with them (``factory_joined_extents``), so the axis has one dim and
+        nothing pins it, as when ``n`` is a power of two.
+        """
+        for info in list(self.block_sizes):
+            size = info.size
+            if (
+                info.reduction
+                and not info.literal_size
+                and isinstance(size, int)
+                and size != next_power_of_2(size)
+                and info.var._sympy_() == next_power_of_2(size)
+            ):
+                info.retire_reduction()
+                self.factory_joined_extents.add(size)
+                self.padded_extent_dim(size)
 
     def record_full_slice_dim(self, block_id: int) -> None:
         """Note that a full slice's dim is the reduction dim ``block_id``.

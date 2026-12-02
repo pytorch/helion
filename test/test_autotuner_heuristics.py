@@ -1138,6 +1138,49 @@ class TestAutotunerHeuristic(TestCase):
         self.assertEqual(len(messages), 1)
         self.assertIn("Failed to transfer compiler seed config 1", messages[0])
 
+    @pytest.mark.cpu_only
+    def test_compiler_and_user_seeds_share_one_transfer(self) -> None:
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
+        good = helion.Config(block_sizes=[64])
+        # A value normalization rejects, and the structure of another layout
+        # (``flatten`` checks the number of per-block values).
+        bad = [
+            helion.Config(block_sizes=["invalid"]),
+            helion.Config(block_sizes=[8, 8]),
+        ]
+        spec.compiler_seed_configs = [*bad, good]
+        config_gen = spec.create_config_generation()
+        for seed in bad:
+            self.assertIsNone(config_gen.transfer_seed(seed))
+        messages: list[str] = []
+        pairs = config_gen.seed_flat_config_pairs(messages.append)
+        self.assertEqual(pairs, [config_gen.transfer_seed(good)])
+        self.assertEqual(
+            [message.split(":")[0] for message in messages],
+            [f"Failed to transfer compiler seed config {i}" for i in (1, 2)],
+        )
+        # A user's seeds take the same transfer.
+        messages.clear()
+        user_pairs = config_gen.user_seed_flat_config_pairs(
+            [*bad, good], messages.append
+        )
+        self.assertEqual(user_pairs, pairs)
+        self.assertEqual(
+            [message.split(":")[0] for message in messages],
+            [f"Failed to transfer autotune seed config {i}" for i in (1, 2)],
+        )
+        # Whatever else the transfer raises for a seed skips that seed too,
+        # as both lists always did.
+        for error in (KeyError("slot"), TypeError("slot"), ValueError("slot")):
+            messages.clear()
+            with patch.object(config_gen, "flatten", side_effect=error):
+                self.assertEqual(config_gen.seed_flat_config_pairs(messages.append), [])
+                self.assertEqual(
+                    config_gen.user_seed_flat_config_pairs([good], messages.append), []
+                )
+            self.assertEqual(len(messages), 4)
+
     def test_execution_default_is_separate_from_autotune_reference(self) -> None:
         spec = ConfigSpec(backend=TritonBackend())
         spec.block_sizes.append(BlockSizeSpec(block_id=0, size_hint=1024))
@@ -4383,10 +4426,14 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_reduction_lane_jam_forwarding",
     "cute_delinearized_row_reduction",
     "cute_lane_carry_row",
+    "cute_gathered_bf16_mma",
+    "cute_fragment_row_carry",
 )
 
 
 class TestHeuristicRegistry(TestCase):
+    @pytest.mark.cpu_only
+    @onlyBackends(["cute"])
     def test_cute_registry_order_and_priorities_are_pinned(self) -> None:
         names = [heuristic.name for heuristic in get_heuristics("cute")]
         self.assertEqual(names, list(_CUTE_HEURISTIC_ORDER))
@@ -4446,6 +4493,8 @@ class TestHeuristicRegistry(TestCase):
                 "metal_row_reduction",
                 "metal_staged_matmul",
                 "metal_fragment_matmul",
+                "metal_nax_matmul",
+                "metal_mpp_matmul",
                 "metal_split_reduction",
             ),
         }
@@ -8731,6 +8780,9 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         sum(
                             candidate.config.get(FLASH_EXP2_PACKET_KEY) == "deg2_16x6"
                             and candidate.config.get(FLASH_KV_STAGE_KEY) == 2
+                            # (one item per CTA: the persistent pair's seed
+                            # repeats the body under its loop form)
+                            and not candidate.config.get(FLASH_PERSISTENT_KEY)
                             for candidate in ranked
                         ),
                         1,
@@ -9298,12 +9350,23 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     standard_causal_output=True,
                     fast_math=True,
                 )
+                # The one-item body; the persistent pair's seed repeats it
+                # under its loop form.
                 resident = [
                     seed
                     for seed in seeds
                     if seed.config.get(FLASH_EXP2_PACKET_KEY) == packet
+                    and not seed.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(resident), 1)
+                self.assertEqual(
+                    sum(
+                        seed.config.get(FLASH_EXP2_PACKET_KEY) == packet
+                        and seed.config.get(FLASH_PERSISTENT_KEY) is True
+                        for seed in seeds
+                    ),
+                    1,
+                )
                 fragments = flash_autotune_fragments(
                     128,
                     num_kv,
@@ -9796,6 +9859,8 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
             FLASH_DISC_PIPE_KEY: 1,
             FLASH_RESCALE_CHUNK_COLS_KEY: 16,
             FLASH_WAIT_HINT_KEY: 0,
+            # The first loads go out ahead of the setup sync.
+            FLASH_EARLY_PROLOGUE_LOADS_KEY: True,
         }
         # Threshold 16 where the dtype's largest pinned probability allows it.
         thresholds = {torch.bfloat16: 16.0, torch.float16: 12.0}
@@ -9831,6 +9896,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                         self.assertEqual(resolved.pipeline_family, "fa4_local_tma")
                         self.assertEqual(resolved.exp2_packet, packet)
                         self.assertTrue(resolved.persistent)
+                        self.assertTrue(resolved.early_prologue_loads)
                         # The seed resolves as written (no knob is coerced).
                         effective = flash_effective_config_values(resolved)
                         for key, value in measured.items():
@@ -10001,10 +10067,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                 standard_causal_output=True,
                 fast_math=True,
             )
+            # (One item per CTA: the persistent pair's seeds repeat both
+            # bodies under its loop form.)
             hybrid = [
                 seed
                 for seed in seeds
                 if seed.config[FLASH_EXP2_PACKET_KEY] == "hybrid_deg1_16x8"
+                and not seed.config.get(FLASH_PERSISTENT_KEY)
             ]
             # The packet-loop seed and the measured s4096 body (8-column
             # rescale chunks at threshold 8, TMA epilogue, K-then-V-then-Q
@@ -10371,10 +10440,13 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     standard_causal_output=True,
                     fast_math=True,
                 )
+                # (One item per CTA: the persistent pair's seed repeats the
+                # body under its loop form.)
                 degree2 = [
                     seed
                     for seed in seeds
                     if seed.config[FLASH_EXP2_PACKET_KEY] == "deg2_16x6"
+                    and not seed.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(degree2), 1)
                 config = degree2[0].config
@@ -10529,6 +10601,7 @@ class TestCuteTcgen05ClusterM2Heuristic(TestCase):
                     config
                     for _flat, config in seed_pairs
                     if config.config[FLASH_EXP2_PACKET_KEY] == "deg2_16x6"
+                    and not config.config.get(FLASH_PERSISTENT_KEY)
                 ]
                 self.assertEqual(len(degree2), 1)
                 expected = degree2[0]

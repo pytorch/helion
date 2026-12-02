@@ -7,9 +7,16 @@ captured kernel's default EARLY mode untouched.
 
 The before/after whole-graph snapshots establish which node this launch added,
 including concurrent submissions on other streams. Their aggregate capture-time
-cost is quadratic in graph size, bounded by MAX_GRAPH_NODES. This cost is
-paid only for opted-in capture launches, never during graph replay or eager
-execution; avoiding it requires another equally strong node-identity proof.
+cost is quadratic in graph size, bounded by MAX_GRAPH_NODES: a graph that holds
+more nodes is not snapshotted, and a launch captured into it keeps EARLY. The
+cost is paid by every capturing launch of a kernel with the capture contract,
+which a proved paired attention kernel has by default and not only by opting
+in, and never during graph replay or eager execution; avoiding it requires
+another equally strong node-identity proof.
+
+The driver class is also the loader of a lease on the captured graph
+(``graph_lease``): it carries the user-object entry points, and the lease
+reads the stream's capture through the snapshot's query (``stream_capture``).
 """
 
 from __future__ import annotations
@@ -24,6 +31,7 @@ from .capture_pdl import CaptureKey
 from .capture_pdl import Dependency
 from .capture_pdl import LaunchEffects
 from .capture_pdl import WaitMode
+from .capture_pdl import wait_mode_argument
 
 
 @dataclass(frozen=True)
@@ -38,8 +46,29 @@ class CaptureDriver(Protocol):
     def kernel_dependencies(self, node: int) -> tuple[Dependency, ...] | None: ...
 
     def set_wait_mode(
-        self, node: int, mode: WaitMode, parameter_sizes: tuple[int, ...]
+        self, node: int, mode: int, parameter_sizes: tuple[int, ...]
     ) -> bool: ...
+
+    def kernel_launch(self, node: int) -> tuple[int, int] | None: ...
+
+
+def head_start(driver: CaptureDriver, node: int, predecessor: int, sms: int) -> int:
+    """How many of ``node``'s first CTAs start beside ``predecessor``.
+
+    ``node`` overlaps ``predecessor``, the one launch it depends on. Its
+    kernel holds one SM per CTA and releases its dependents when every
+    loader is nearly done, so a launch of the same kernel ahead of it still
+    occupies one SM per CTA of its grid when this one starts: the SMs it
+    left idle, of the launch device's ``sms``, take this launch's first CTAs
+    at once, and every other CTA waits for an SM of the launch ahead. Any
+    other predecessor may hold its SMs differently or release earlier, and
+    gives no head start that could be told from here.
+    """
+    launched = driver.kernel_launch(node)
+    ahead = driver.kernel_launch(predecessor)
+    if launched is None or ahead is None or launched[0] != ahead[0]:
+        return 0
+    return max(0, sms - ahead[1])
 
 
 def finish_capture_launch(
@@ -48,6 +77,8 @@ def finish_capture_launch(
     before: CaptureSnapshot,
     effects: LaunchEffects,
     parameter_sizes: tuple[int, ...],
+    *,
+    head_start_sms: int = 0,
 ) -> WaitMode:
     """Patch only a uniquely identified new kernel; otherwise retain EARLY.
 
@@ -55,6 +86,10 @@ def finish_capture_launch(
     final dynamic Int32 wait-mode parameter initialized to zero. Comparing the
     whole graph's node sets also detects concurrent submissions to other streams
     in this capture. No decision relies on a pre-enqueue stream-tail snapshot.
+
+    ``head_start_sms`` is the launch device's SM count for a kernel that
+    reads its head start from the argument (``head_start``), else zero: the
+    argument is then the mode alone.
     """
     after = driver.snapshot(before.key.stream)
     if after is None or after.key != before.key or not before.nodes <= after.nodes:
@@ -67,11 +102,18 @@ def finish_capture_launch(
     if dependencies is None:
         return WaitMode.EARLY
     decision = guard.decide(before.key, node, dependencies, effects)
-    if decision.mode == WaitMode.BEFORE_WRITES and not driver.set_wait_mode(
-        node, decision.mode, parameter_sizes
-    ):
-        # Never install proof state for a failed or unavailable ABI patch.
-        return WaitMode.EARLY
+    if decision.mode == WaitMode.BEFORE_WRITES:
+        argument = wait_mode_argument(decision.mode)
+        if head_start_sms > 0:
+            # The proof took exactly one dependency, a tracked launch.
+            (dependency,) = dependencies
+            argument = wait_mode_argument(
+                decision.mode,
+                head_start(driver, node, dependency.node, head_start_sms),
+            )
+        if not driver.set_wait_mode(node, argument, parameter_sizes):
+            # Never install proof state for a failed or unavailable ABI patch.
+            return WaitMode.EARLY
     guard.record(before.key, node, decision)
     return decision.mode
 
@@ -148,16 +190,43 @@ class CudaCaptureDriver:
                 ctypes.POINTER(ctypes.c_size_t),
                 ctypes.POINTER(ctypes.c_size_t),
             ],
+            # A user object and its reference on a graph (``graph_lease``).
+            "cuUserObjectCreate": [
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_uint,
+            ],
+            "cuGraphRetainUserObject": [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_uint,
+                ctypes.c_uint,
+            ],
+            "cuUserObjectRelease": [ctypes.c_void_p, ctypes.c_uint],
+            # A stream outside PyTorch's pool, and the calling thread's
+            # capture interaction mode (``paged_partition``).
+            "cuStreamCreate": [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint],
+            "cuThreadExchangeStreamCaptureMode": [ctypes.POINTER(ctypes.c_int)],
         }
         for name, arguments in signatures.items():
             function = getattr(self.library, name)
             function.argtypes = arguments
             function.restype = ctypes.c_int
 
-    def snapshot(self, stream: int) -> CaptureSnapshot | None:
-        context = ctypes.c_void_p()
-        if self.library.cuCtxGetCurrent(ctypes.byref(context)) or not context.value:
-            return None
+    def stream_capture(
+        self, stream: int
+    ) -> tuple[int, int, tuple[Dependency, ...]] | None:
+        """The capture ``stream`` is in: its id, the graph it captures into
+        and what the next node captured on the stream will depend on. None
+        when the stream captures no graph.
+
+        The one capture query of the launch guard (``snapshot``) and of a
+        lease on the graph (``graph_lease``). It takes the edge data with
+        the dependencies, so it is not the lossy query the driver refuses
+        when a dependency carries edge data.
+        """
         status = ctypes.c_int()
         capture_id = ctypes.c_uint64()
         graph = ctypes.c_void_p()
@@ -175,19 +244,35 @@ class CudaCaptureDriver:
         )
         if result or status.value != 1 or not graph.value:
             return None
-        # CaptureInfo's borrowed arrays expire at the next stream API. Consume
-        # their edge restrictions immediately; actual-node edges are read anew
-        # after enqueue, so these borrowed addresses are never retained.
-        for index in range(count.value):
-            edge = edges[index]
-            if not Dependency(
-                dependencies[index],
-                edge.from_port,
-                edge.to_port,
-                edge.kind,
-                bytes(edge.reserved),
-            ).supported():
-                return None
+        # CaptureInfo's borrowed arrays expire at the next stream API. Copy
+        # them out immediately; actual-node edges are read anew after
+        # enqueue, so these borrowed addresses are never retained.
+        return (
+            capture_id.value,
+            graph.value,
+            tuple(
+                Dependency(
+                    dependencies[index],
+                    edges[index].from_port,
+                    edges[index].to_port,
+                    edges[index].kind,
+                    bytes(edges[index].reserved),
+                )
+                for index in range(count.value)
+            ),
+        )
+
+    def snapshot(self, stream: int) -> CaptureSnapshot | None:
+        context = ctypes.c_void_p()
+        if self.library.cuCtxGetCurrent(ctypes.byref(context)) or not context.value:
+            return None
+        capture = self.stream_capture(stream)
+        if capture is None:
+            return None
+        capture_id, graph, pending = capture
+        # The edge restrictions of the stream's pending dependencies.
+        if not all(dependency.supported() for dependency in pending):
+            return None
         count = ctypes.c_size_t()
         if self.library.cuGraphGetNodes(graph, None, ctypes.byref(count)):
             return None
@@ -205,8 +290,8 @@ class CudaCaptureDriver:
                 context.value,
                 threading.get_ident(),
                 stream,
-                capture_id.value,
-                graph.value,
+                capture_id,
+                graph,
             ),
             frozenset(node for node in nodes[: count.value] if node is not None),
         )
@@ -245,8 +330,21 @@ class CudaCaptureDriver:
             for index in range(count.value)
         )
 
+    def kernel_launch(self, node: int) -> tuple[int, int] | None:
+        """The function a kernel node launches and its grid's CTA count."""
+        kind = ctypes.c_int()
+        if self.library.cuGraphNodeGetType(node, ctypes.byref(kind)) or kind.value != 0:
+            return None
+        params = _KernelParams()
+        if self.library.cuGraphKernelNodeGetParams_v2(node, ctypes.byref(params)):
+            return None
+        function = params.func or params.kernel
+        if not function:
+            return None
+        return function, params.grid_x * params.grid_y * params.grid_z
+
     def set_wait_mode(
-        self, node: int, mode: WaitMode, parameter_sizes: tuple[int, ...]
+        self, node: int, mode: int, parameter_sizes: tuple[int, ...]
     ) -> bool:
         # The warmed wrapper schema and compiler's final argument contract
         # supply the exact ABI. Do not discover its length by intentionally

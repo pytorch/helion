@@ -124,6 +124,7 @@ from .flash_knobs import _FLASH_ROW_BOUND_TILINGS
 from .flash_knobs import _FLASH_SEARCHED_BIAS_FORMS
 from .flash_knobs import _FLASH_SOFTMAX_REGS_VALUES
 from .flash_knobs import FLASH_AUTOTUNE_PIPELINE_FAMILIES
+from .flash_knobs import FLASH_AUTOTUNE_VALUE_DEPENDENCIES
 from .flash_knobs import FLASH_BIAS_FORM_KEY
 from .flash_knobs import FLASH_BIAS_STAGE_KEY
 from .flash_knobs import FLASH_CAUSAL_HEAD_PAIR_KEY
@@ -222,6 +223,8 @@ from .flash_knobs import FLASH_SPLIT_P_ARRIVE_KEY
 from .flash_knobs import FLASH_STAT_TRANSPORT_CHOICES
 from .flash_knobs import FLASH_STAT_TRANSPORT_KEY
 from .flash_knobs import FLASH_TENSOR_4D_TMA_KEY
+from .flash_knobs import FLASH_TMEM_COLS_CHOICES
+from .flash_knobs import FLASH_TMEM_COLS_KEY
 from .flash_knobs import FLASH_TOPOLOGY_KEY
 from .flash_knobs import FLASH_UNEVEN_KV_RING_KEY
 from .flash_knobs import FLASH_USE_2CTA_KEY
@@ -270,6 +273,9 @@ from .flash_seed_templates import SEED_CAUSAL_HD64_BODIES
 from .flash_seed_templates import SEED_CAUSAL_HD64_FA4_PINS
 from .flash_seed_templates import SEED_CAUSAL_HD64_HYBRID_BODY
 from .flash_seed_templates import SEED_CAUSAL_HEAD_PAIR_STRUCTURE
+from .flash_seed_templates import SEED_CAUSAL_PERSISTENT_CLC
+from .flash_seed_templates import SEED_CAUSAL_PERSISTENT_STATIC
+from .flash_seed_templates import SEED_CAUSAL_PERSISTENT_STRUCTURE
 from .flash_seed_templates import SEED_CAUSAL_STAGGER_STRUCTURE
 from .flash_seed_templates import SEED_DENSE_HD64_LOCAL_TMA
 from .flash_seed_templates import SEED_DENSE_HD64_LOCAL_TMA_PACKETS
@@ -444,16 +450,21 @@ def _flash_flex_graph_output_plan_from_graphs(
 
 def _flash_supported_io_dtype(dtype: torch.dtype) -> bool:
     """Q/K/V/O dtypes every fused flash family lowers (the 16-bit operands);
-    fp8 runs on the plain fa4 pair body alone (``flash_operand_facts_lowered``
-    and the resolver's family pin)."""
+    fp8 runs on the plain fa4 pair body and, where the pair does not fit, on
+    the plain single-tile bodies (``flash_operand_facts_lowered`` and the
+    resolver's family pin)."""
     return dtype in (torch.float16, torch.bfloat16)
 
 
 # Operand dtypes the attention matcher records on its pattern: the 16-bit
 # pair every family hosts plus fp8 (e4m3), whose tcgen05 route
-# (``kind::f8f6f4``, MMA-K 32, an 8-bit TMEM P) the fa4 pair body hosts.
+# (``kind::f8f6f4``, MMA-K 32, an 8-bit TMEM P) the fa4 pair body and the
+# plain single-tile bodies host.
 # ``flash_operand_facts_lowered`` is the gate between the two sets.
 FLASH_MATCHED_IO_DTYPES = (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
+# The K step of the fp8 QK MMA: 32 elements where the 16-bit MMAs step 16
+# (``FLASH_HEAD_DIM_STEP``), so an fp8 Q/K width is a multiple of 32.
+FLASH_FP8_MMA_K = 32
 
 
 def flash_operand_facts_lowered(
@@ -462,6 +473,7 @@ def flash_operand_facts_lowered(
     v_k_major: bool = False,
     score_rank: int = 3,
     num_kv: int | None = None,
+    head_dim: int | None = None,
 ) -> bool:
     """Whether a fused flash body hosts the matched operand facts.
 
@@ -472,17 +484,53 @@ def flash_operand_facts_lowered(
     descriptor, from that) over the 3-D ``bmm`` root (``q[tile_b, tile_m,
     :]``) or the 2-D ``hl.dot`` root (a scalar batch-head index; the
     emitters index programs by root block, not FX node). fp8 (e4m3) operands
-    run on the fa4 pair body alone (``kind::f8f6f4`` MMAs, an 8-bit TMEM P,
-    byte-sized TMA boxes), so they need an even KV tile count (``num_kv``;
-    None declines). The search surface and the codegen detector consult
-    this gate together, so a fact without a body keeps the generic lowering
-    on both.
+    (``kind::f8f6f4`` MMAs, an 8-bit TMEM P, byte-sized TMA boxes) run on
+    the plain fa4 pair body where it fits and on the plain single-tile
+    bodies elsewhere (``flash_fp8_pipeline_family``, which reads the KV tile
+    count beside the value width and the score plan), so they need a static
+    KV tile count (``num_kv``; None declines) and a Q/K width the fp8 QK MMA
+    tiles (``head_dim``, a multiple of ``FLASH_FP8_MMA_K``; None declines):
+    the 16-bit MMAs step 16 elements, which is the step the head-dim check
+    (``attention_plan.flash_head_dim_supported``) admits. The search
+    surface and the codegen detector consult this gate together, so a fact
+    without a body keeps the generic lowering on both.
     """
     if _flash_supported_io_dtype(io_dtype):
         return True
     if io_dtype is torch.float8_e4m3fn:
-        return num_kv is not None and num_kv % 2 == 0
+        return (
+            num_kv is not None
+            and head_dim is not None
+            and head_dim % FLASH_FP8_MMA_K == 0
+        )
     return False
+
+
+def flash_fp8_pipeline_family(
+    num_kv: int,
+    head_dim: int,
+    head_dim_v: int | None = None,
+    *,
+    requires_ws_overlap: bool = False,
+) -> str:
+    """The one pipeline family that hosts fp8 (e4m3) operands at a geometry:
+    the plain fa4 pair where it fits (an even KV tile count for its two
+    128-row query tiles of the square sequence, a value width its two
+    output accumulators hold: ``flash_pair_head_dims_supported``, and a
+    score plan the pair body walks: a ``requires_ws_overlap`` plan prunes its
+    KV tiles by the single-tile body's per-tile predicate), else the plain
+    single-tile family, as for 16-bit operands. Every other family is
+    written and verified for 16-bit operands. The single-tile family takes
+    fp8 operands from a running max that starts at ``-inf``
+    (``attention_match._attention_fp8_sentinel_start``)."""
+    pair_fits = (
+        num_kv % 2 == 0
+        and not requires_ws_overlap
+        and flash_pair_head_dims_supported(
+            head_dim, head_dim if head_dim_v is None else head_dim_v
+        )
+    )
+    return "fa4" if pair_fits else "ws_overlap"
 
 
 def _flash_io_dtype_str(dtype: torch.dtype) -> str:
@@ -3032,9 +3080,12 @@ class FlashAttentionConfig:
     # The copies target the pipelines' full barriers directly; the load warp's
     # unchanged acquires post the arrive.expect_tx afterwards (an mbarrier
     # tx-count may run negative in between), so the ring state is unchanged
-    # and the outputs are bitwise identical. Plain one-CTA, non-persistent fa4
-    # ring only (no cluster, CLC, local/4-D TMA, segment tiling, uneven or
-    # separate rings, no staged first-load order).
+    # and the outputs are bitwise identical. A persistent CTA's first work
+    # item is its own block index: warp 0 decodes it and builds its views
+    # (the per-CTA partitions of ``local_tma_partition`` included), and the
+    # load warp issues the four copies itself from its second item on. Plain
+    # one-CTA fa4 ring only (no cluster, CLC, 4-D TMA, segment tiling, uneven
+    # or separate rings, no staged first-load order).
     early_prologue_loads: bool = False
     # TMEM P-store repetition for the FA4 softmax P path. Upstream FA4 exposes
     # this as a useful hd64 lever: 16 preserves the original 4-way staged-P
@@ -3435,6 +3486,16 @@ class FlashAttentionConfig:
     # that acquire from waiting on the QK that frees it), where the byte
     # model says it fits (230,400 B at the d256 pair).
     ws_k_stage_extra: int = 0
+    # Tensor-memory columns a CTA allocates. Every tcgen05 body takes all
+    # 512, so an SM runs one CTA at a time: a second resident CTA blocks in
+    # its allocation until the first frees its columns. The single-warpgroup
+    # single-tile body needs one 128-column score tile (P is stored over it)
+    # and a ``head_dim``-column output accumulator, which fit 256 columns up
+    # to head dim 128; with 256 it also gives up its allocation permit as
+    # soon as it has its columns, so a second CTA can allocate the other
+    # half and run beside it where the SM's shared memory holds both. A grid
+    # of up to twice as many tiles as SMs then takes one wave, not two.
+    tmem_cols: int = 512
     # ``row_mma`` family: warps per CTA (each owns an equal share of the keys)
     # and query rows per CTA (8 or 16: one or two octets sharing the warps'
     # K/V shared-memory slices).  Pinned to the defaults for every other
@@ -3560,6 +3621,35 @@ FLASH_KV_TILE_N_CHOICES = (128, 160)
 def _flash_kv_tile_n_fits_tmem(kv_tile_n: int, head_dim: int, s_stage: int) -> bool:
     """Return whether the score and output accumulators leave TMEM headroom."""
     return s_stage * kv_tile_n + 2 * head_dim < FLASH_TMEM_COLUMNS
+
+
+def _flash_tmem_cols_legal(
+    tmem_cols: int,
+    *,
+    topology: str,
+    s_stage: int,
+    small_biased: bool,
+    head_dim: int,
+) -> bool:
+    """Whether a CTA may allocate ``tmem_cols`` tensor-memory columns.
+
+    Every body runs in all ``FLASH_TMEM_COLUMNS``. The 256-column allocation
+    is the single-warpgroup single-tile body's alone (``ws_overlap`` with one
+    score stage; the small biased plan's SIMT body allocates none): its one
+    128-column score tile, which the P tile is stored over, and its
+    ``head_dim``-column output accumulator fit 256 columns up to head dim
+    128. The two-warpgroup body buffers two score tiles before its output
+    accumulator and the pair bodies hold two query tiles: they need more.
+    """
+    if tmem_cols == FLASH_TMEM_COLUMNS:
+        return True
+    return (
+        tmem_cols == 256
+        and topology == "ws_overlap"
+        and s_stage == 1
+        and not small_biased
+        and 128 + head_dim <= tmem_cols
+    )
 
 
 def _flash_kv_tile_n_supported(
@@ -4203,14 +4293,12 @@ def _flash_causal_mask_storeback_default(legal: bool) -> bool:
 def _flash_early_prologue_loads_legal(
     *,
     topology: str,
-    persistent: bool,
     has_kv_tile_pruning: bool,
     q_tile_count: int,
     use_2cta_instrs: bool,
     use_cga2_local_cta: bool,
     use_clc_scheduler: bool,
     separate_kv_rings: bool,
-    local_tma_partition: bool,
     tensor_4d_tma: bool,
     uneven_kv_ring: bool,
     asymmetric_head_dims: bool,
@@ -4218,6 +4306,7 @@ def _flash_early_prologue_loads_legal(
     alternating_warpgroups: bool,
     first_load_order: int,
     has_list_walk: bool = False,
+    persistent_causal: bool = False,
 ) -> bool:
     """Whether the pre-sync prologue loads apply: the plain one-CTA fa4 pair
     body with one aliased K/V ring, whose two Q tiles and first K/V tile are
@@ -4225,18 +4314,32 @@ def _flash_early_prologue_loads_legal(
     (sliding-window, prefix-LM, document masks) starts the load warp at the
     work item's own first/last active tile, which the pre-sync copies (issued
     from the ring's fixed first index) do not follow; a BlockMask list walk's
-    first tile is data dependent."""
+    first tile is data dependent.
+
+    The static persistent loop qualifies, with or without its per-CTA TMA
+    partitions (``local_tma_partition``): a CTA's first work item is its
+    block index, which warp 0 decodes before the sync (in the dense pair
+    order; the persistent causal loop's longest-first decode is its roles'
+    alone, ``persistent_causal``). The other schedulers stay out. A CLC
+    CTA's first item is known before any response (the scheduler's
+    ``initial_work_tile_info`` rasterizes the block index), but in the CLC
+    grid's own order (the pairs reversed and, on the factored grid, the
+    batch heads split over y and z), which warp 0's block-index decode does
+    not follow. In a cluster, copies that signal a peer CTA's barriers
+    would have to wait for the cluster's init sync
+    (``pipeline_init_arrive`` / ``pipeline_init_wait``, which follow each
+    CTA's own barrier initialization), so a cluster's CTA cannot issue them
+    ahead of its setup synchronization."""
     return (
         topology == "fa4"
-        and not persistent
         and not has_kv_tile_pruning
         and not has_list_walk
+        and not persistent_causal
         and q_tile_count == 2
         and not use_2cta_instrs
         and not use_cga2_local_cta
         and not use_clc_scheduler
         and not separate_kv_rings
-        and not local_tma_partition
         and not tensor_4d_tma
         and not uneven_kv_ring
         and not asymmetric_head_dims
@@ -4649,8 +4752,46 @@ def _flash_kv_split_seed(
 _FLASH_CAUSAL_STAGGER_SEED_KV_STAGE: dict[int, int] = {128: 5, 64: 4}
 
 
+def _flash_causal_persistent_legal(
+    *,
+    is_causal: bool,
+    has_kv_tile_pruning: bool,
+    has_list_walk: bool,
+    score_modifier_kinds: Sequence[str],
+    plain_fa4_family: bool,
+    softmax_lowering: str,
+    asymmetric_head_dims: bool,
+) -> bool:
+    """Where a causal plan may run the persistent work-item loop
+    (``cute_flash_persistent`` on a causal surface).
+
+    The plain causal mask on the plain fa4 pair: its roles decode each work
+    item's place in the longest-first order and its KV tile count at the top
+    of the item, as the list walk's roles re-read their tables. The pruned
+    masks and the other score modifiers bind per-item values the roles do
+    not re-derive (the plan holds the causal mask alone, once: a kernel that
+    masks twice keeps one item per CTA), the other fa4 families have
+    schedulers of their own, and the stateful whole-row lowering is verified
+    for one work item per CTA (the value graph is a dense lowering: the
+    resolver rejects it on a causal plan before this is asked). The
+    asymmetric pair (K and V of different widths, its own ring forms) has
+    been run with one item per CTA only.
+    """
+    return (
+        is_causal
+        and not has_kv_tile_pruning
+        and not has_list_walk
+        # The causal mask once (the device body asserts it), or no kinds at
+        # all: a surface built from the plan facts alone (``is_causal``).
+        and tuple(score_modifier_kinds) in ((), (CAUSAL_MASK_KIND,))
+        and plain_fa4_family
+        and softmax_lowering != "resident_stateful"
+        and not asymmetric_head_dims
+    )
+
+
 def _flash_causal_stagger_legal(
-    body: CausalBodyFacts, *, kv_stage: int, uneven_kv_ring: bool
+    body: CausalBodyFacts, *, kv_stage: int, uneven_kv_ring: bool, persistent: bool
 ) -> bool:
     """Where ``cute_flash_causal_stagger`` can offset the two query stages.
 
@@ -4664,12 +4805,16 @@ def _flash_causal_stagger_legal(
     leaves no look-ahead for the next tile's loads below four, and four
     measured level with five, so the knob is pinned off on shallower rings
     (``kv_stage`` is the resolved, budget-clamped depth). FA4's uneven
-    three-slot ring is excluded the same way.
+    three-slot ring is excluded the same way. The walk runs one work item
+    per CTA (its correction warps step one shared consume index a tile less
+    than stage 1's producer per item, which a second item would not line up
+    with), so the persistent loop keeps the plain walk.
     """
     return (
         body.descending_pair_body
         and not uneven_kv_ring
         and kv_stage >= FLASH_CAUSAL_STAGGER_MIN_KV_STAGE
+        and not persistent
     )
 
 
@@ -5004,10 +5149,18 @@ def flash_config_from_facts(
         # requested family, env override or legacy topology key.
         requested_family_flags = _flash_pipeline_family_flags("fa4")
     if dtype is torch.float8_e4m3fn:
-        # fp8 operands run on the plain fa4 pair body alone (``kind::f8f6f4``
-        # MMAs over an 8-bit TMEM P, byte-sized TMA boxes); every other
-        # family is written and verified for 16-bit operands.
-        requested_family_flags = _flash_pipeline_family_flags("fa4")
+        # fp8 operands (``kind::f8f6f4`` MMAs over an 8-bit TMEM P,
+        # byte-sized TMA boxes) run on one plain family per geometry
+        # whatever was requested: the fa4 pair, or the single-tile bodies
+        # where the pair does not fit.
+        requested_family_flags = _flash_pipeline_family_flags(
+            flash_fp8_pipeline_family(
+                num_kv,
+                head_dim,
+                head_dim_v,
+                requires_ws_overlap=requires_ws_overlap,
+            )
+        )
     if has_list_walk:
         # The BlockMask list walk is written for the plain fa4 pair body
         # (per-stage tile status over the union of two 128-row lists) and
@@ -5160,12 +5313,50 @@ def flash_config_from_facts(
     # over the longest-first item order (searched; on by default: every
     # list-walk winner of the 2026-10-12 attention-gym campaign, 54 of 54,
     # was persistent, and the pinned seeds without it trailed by 37-46% on
-    # flamingo and 10-13% on sta2d).
+    # flamingo and 10-13% on sta2d). The plain causal pair can run the
+    # strided loop as well when a config asks for it (the roles decode the
+    # item's place in the longest-first order and its KV count per item):
+    # off unless requested, so a config without the key keeps one work item
+    # per CTA.
+    causal_persistent_legal = (
+        topology == "fa4"
+        and bool(persistent_cfg)
+        and _flash_causal_persistent_legal(
+            is_causal=is_causal,
+            has_kv_tile_pruning=has_kv_tile_pruning,
+            has_list_walk=has_list_walk,
+            score_modifier_kinds=score_modifier_kinds,
+            plain_fa4_family=True,
+            softmax_lowering=softmax_lowering,
+            asymmetric_head_dims=asymmetric_head_dims,
+        )
+        # The plain family, asked for last (a second resolution): the one
+        # this config resolves to with one work item per CTA. That is the
+        # family the config or the environment names, or its legacy
+        # structural keys ask for, after the gates below, which clear every
+        # variant a causal plan does not take (the clusters, the dense CLC
+        # family, the per-CTA TMA partitions, the 4-D TMA maps) with or
+        # without persistence. Normalization writes that same family into a
+        # config that names none (``upgrade_legacy_flash_config``, the
+        # fragment default), so a config resolves here to what its
+        # normalized form resolves to.
+        and flash_config_from_facts(
+            facts,
+            {**({} if config is None else config), FLASH_PERSISTENT_KEY: False},
+            prefer_packed_reduce=prefer_packed_reduce,
+            row_mma_aligned=row_mma_aligned,
+            row_mma_aux_dtypes=row_mma_aux_dtypes,
+            target_device_capability=target_device_capability,
+        ).pipeline_family
+        == "fa4"
+    )
     interval_setup = is_causal or has_kv_tile_pruning
     if topology == "fa4":
         if persistent_cfg is not None:
             persistent = (
-                bool(persistent_cfg) and not interval_setup and not flex_trivial_walk
+                bool(persistent_cfg)
+                and (not interval_setup or causal_persistent_legal)
+                and not flex_trivial_walk
             )
         else:
             persistent = (
@@ -5937,6 +6128,26 @@ def flash_config_from_facts(
         or separate_kv_rings
     ):
         use_clc_scheduler = False
+    # The persistent causal pair names its scheduler by the loop form
+    # (``cute_flash_persistent_loop``): the static strided loop, or the CLC
+    # scheduler (``clc``), whose launch grid is the whole problem and whose
+    # CTAs take the next item that has not started when they finish one. It
+    # is the plain fa4 family's body either way (its packets and causal knobs
+    # are keyed on that family), so the family name stays ``fa4``.
+    persistent_loop_request = _cfg(FLASH_PERSISTENT_LOOP_KEY)
+    if persistent_loop_request is None:
+        persistent_loop_request = _flash_env_get(
+            "HELION_CUTE_FLASH_PERSISTENT_LOOP", "while"
+        )
+    causal_clc = (
+        topology == "fa4"
+        and is_causal
+        and persistent
+        and causal_persistent_legal
+        and persistent_loop_request == "clc"
+    )
+    if causal_clc:
+        use_clc_scheduler = True
     if use_clc_scheduler and rescale_chunk_cols == 64:
         # The 64-column chunk expands the CLC softmax body beyond what NVVM can
         # compile on Blackwell. Preserve legacy configs via the safe D64 form.
@@ -5951,6 +6162,9 @@ def flash_config_from_facts(
     if (
         clc_heads_per_batch < 0
         or not use_clc_scheduler
+        # (The causal pair decodes the stolen CTA's linear index, which no
+        # factoring of the grid changes: one identity per render.)
+        or is_causal
         or (
             num_bh is not None
             and clc_heads_per_batch > 0
@@ -5974,7 +6188,7 @@ def flash_config_from_facts(
         clc_stages = int(clc_stages_cfg)  # type: ignore[arg-type]
     if not use_clc_scheduler:
         clc_stages = 1
-    elif clc_stages not in (2, 3):
+    elif causal_clc or clc_stages not in (2, 3):
         # A one-stage CLC response pipeline can deadlock when several kernels
         # contend for the GPU. Two stages is performance-neutral and keeps the
         # producer from reusing the only response slot while roles retire it.
@@ -6005,6 +6219,9 @@ def flash_config_from_facts(
         local_tma_partition
         and topology == "fa4"
         and persistent
+        # (The persistent causal pair's roles decode each item's views
+        # themselves; it is the plain family's body.)
+        and not is_causal
         and not use_2cta_instrs
         and not use_cga2_local_cta
         and not separate_kv_rings
@@ -6170,7 +6387,10 @@ def flash_config_from_facts(
             and split_p_arrive
             and causal_kv_order == "descending"
             and causal_loop_split
-            and not use_clc_scheduler
+            # (The persistent causal pair's CLC loop form only replaces the
+            # item loop around the roles; the schedule inside a KV step is
+            # the one-item body's.)
+            and (not use_clc_scheduler or causal_clc)
             and not local_tma_partition
             and not tensor_4d_tma
             and exp2_packet in _FLASH_CAUSAL_HD128_RESIDENT_EXP2_PACKETS
@@ -6394,7 +6614,7 @@ def flash_config_from_facts(
     # 64-row query tiles: only the flat, staged, dense two-warpgroup ws_overlap
     # body has the two-rows-per-thread softmax/epilogue math, and only for
     # plain rows (score modifiers and fused row epilogues index rows by
-    # 128-row tiles, one row per thread).
+    # 128-row tiles, one row per thread) of 16-bit operands.
     q_tile_m = int(_flash_env_get("HELION_CUTE_FLASH_Q_TILE_M", "128"))
     q_tile_m_cfg = _cfg(FLASH_Q_TILE_M_KEY)
     if q_tile_m_cfg is not None:
@@ -6410,6 +6630,7 @@ def flash_config_from_facts(
         has_kv_tile_pruning=has_kv_tile_pruning,
         small_biased_candidate=small_biased_candidate,
         plain_row_body=plain_row_body,
+        dtype=dtype,
     ):
         q_tile_m = 128
     if topology == "ws_overlap" and num_kv >= 2 and not separate_kv_rings:
@@ -6512,6 +6733,26 @@ def flash_config_from_facts(
         <= FlashScheduleLimits().shared_memory_bytes
     ):
         ws_k_stage_extra = 1
+    # The single-warpgroup single-tile body's tensor-memory allocation: a
+    # request for 256 columns is honored where that body runs and its tiles
+    # fit; every other configuration keeps all the columns and one identity.
+    tmem_cols = FLASH_TMEM_COLUMNS
+    tmem_cols_cfg = _cfg(FLASH_TMEM_COLS_KEY)
+    if tmem_cols_cfg is not None:
+        tmem_cols = int(tmem_cols_cfg)  # type: ignore[arg-type]
+        if tmem_cols not in FLASH_TMEM_COLS_CHOICES:
+            raise InvalidConfig(
+                f"{FLASH_TMEM_COLS_KEY} must be one of {FLASH_TMEM_COLS_CHOICES}, "
+                f"got {tmem_cols_cfg!r}"
+            )
+    if not _flash_tmem_cols_legal(
+        tmem_cols,
+        topology=topology,
+        s_stage=s_stage,
+        small_biased=small_biased_candidate and small_biased,
+        head_dim=head_dim,
+    ):
+        tmem_cols = FLASH_TMEM_COLUMNS
 
     # FA4's overlap_sO_sQ: the staged output tiles live in the dead Q stages,
     # so the staged epilogue costs no shared memory.
@@ -6771,7 +7012,7 @@ def flash_config_from_facts(
         causal_two_cta=causal_two_cta,
         use_2cta_instrs=use_2cta_instrs,
         use_cga2_local_cta=use_cga2_local_cta,
-        use_clc_scheduler=use_clc_scheduler,
+        use_clc_scheduler=use_clc_scheduler and not causal_clc,
         local_tma_partition=local_tma_partition,
         tensor_4d_tma=tensor_4d_tma,
     )
@@ -6792,11 +7033,10 @@ def flash_config_from_facts(
     ):
         role_chain = False
 
-    persistent_loop = _flash_env_get("HELION_CUTE_FLASH_PERSISTENT_LOOP", "while")
-    persistent_loop_cfg = _cfg(FLASH_PERSISTENT_LOOP_KEY)
-    if persistent_loop_cfg is not None:
-        persistent_loop = str(persistent_loop_cfg)
-    if persistent_loop not in ("while", "counted") or not (
+    persistent_loop = str(persistent_loop_request)
+    if causal_clc:
+        persistent_loop = "clc"
+    elif persistent_loop not in ("while", "counted") or not (
         topology == "fa4" and persistent and not use_clc_scheduler
     ):
         persistent_loop = "while"
@@ -7150,7 +7390,10 @@ def flash_config_from_facts(
     # enough to hold each K/V slot across the two stages' steps; it has no
     # dead tile, so the skip is pinned off under it (one identity per render).
     causal_stagger_legal = _flash_causal_stagger_legal(
-        causal_body, kv_stage=kv_stage, uneven_kv_ring=uneven_kv_ring
+        causal_body,
+        kv_stage=kv_stage,
+        uneven_kv_ring=uneven_kv_ring,
+        persistent=persistent,
     )
     causal_stagger = _flash_causal_stagger_default(causal_stagger_legal)
     causal_stagger_cfg = _cfg(FLASH_CAUSAL_STAGGER_KEY)
@@ -7184,14 +7427,12 @@ def flash_config_from_facts(
         causal_stagger = False
     if not _flash_early_prologue_loads_legal(
         topology=topology,
-        persistent=persistent,
         has_kv_tile_pruning=has_kv_tile_pruning,
         q_tile_count=q_tile_count,
         use_2cta_instrs=use_2cta_instrs,
         use_cga2_local_cta=use_cga2_local_cta,
         use_clc_scheduler=use_clc_scheduler,
         separate_kv_rings=separate_kv_rings,
-        local_tma_partition=local_tma_partition,
         tensor_4d_tma=tensor_4d_tma,
         uneven_kv_ring=uneven_kv_ring,
         asymmetric_head_dims=asymmetric_head_dims,
@@ -7199,6 +7440,7 @@ def flash_config_from_facts(
         alternating_warpgroups=alternating_warpgroups,
         first_load_order=first_load_order,
         has_list_walk=has_list_walk,
+        persistent_causal=persistent and is_causal,
     ):
         early_prologue_loads = False
     # One softmax warpgroup region for both query stages
@@ -7358,6 +7600,7 @@ def flash_config_from_facts(
         ws_loader_warp=ws_loader_warp,
         ws_mask_phases=ws_mask_phases,
         ws_k_stage_extra=ws_k_stage_extra,
+        tmem_cols=tmem_cols,
         alternating_warpgroups=alternating_warpgroups,
         uneven_kv_ring=uneven_kv_ring,
         o_over_q=o_over_q,
@@ -7515,10 +7758,14 @@ def _flash_q_tile_m64_supported(
     has_kv_tile_pruning: bool,
     small_biased_candidate: bool,
     plain_row_body: bool,
+    dtype: torch.dtype,
 ) -> bool:
-    """Whether the 64-row query tile is legal for this schedule and body."""
+    """Whether the 64-row query tile is legal for this schedule and body.
+    Its P store hands each thread two rows of 16-bit elements, so fp8
+    operands keep the 128-row tile."""
     return (
         plain_row_body
+        and _flash_supported_io_dtype(dtype)
         and topology == "ws_overlap"
         and s_stage == 2
         and not persistent
@@ -7900,6 +8147,40 @@ def _flash_choices_with_default(default: _T, choices: Iterable[_T]) -> tuple[_T,
         if choice not in ordered:
             ordered.append(choice)
     return tuple(ordered)
+
+
+#: CUDA's cap on the y and z extents of a launch grid (x takes 2**31 - 1).
+_CUDA_GRID_YZ_MAX = 65535
+
+
+def flash_grid_yz_legal(*extents: int) -> bool:
+    """Whether CUDA accepts ``extents`` along y or z of a launch grid. A
+    launch above the cap is rejected, so a body whose grid has such an
+    extent launches the same CTAs flat in x and decodes its block index
+    from the linear one."""
+    return max(extents) <= _CUDA_GRID_YZ_MAX
+
+
+def flash_clc_grid_is_flat(num_bh: int, heads_per_batch: int) -> bool:
+    """Whether the CLC loop's CTAs launch flat in x.
+
+    The CLC grid is ``(Q pairs, heads, batches)``: a CTA's block index is
+    its work item, and ``heads_per_batch`` splits the ``num_bh`` batch heads
+    over y and z. A split that CUDA rejects (``flash_grid_yz_legal``: 65,536
+    batch heads of a kernel without a batch dimension, on y alone) launches
+    flat, and the body decodes the item from x, which is then the factored
+    grid's linear index (x fastest): every CTA keeps its item.
+
+    ``heads_per_batch`` is the resolved split, as codegen writes it into the
+    config before the plan and the body are built (a 4-D kernel's unset
+    split has become its head count by then): one that does not divide the
+    batch heads (0 included) puts them all on y, as the body and the
+    launcher read it. The plan builder and the body both ask here with the
+    plan's batch heads and that value, so the launcher's grid and the
+    body's decode cannot disagree."""
+    if heads_per_batch <= 0 or num_bh % heads_per_batch != 0:
+        heads_per_batch = num_bh
+    return not flash_grid_yz_legal(heads_per_batch, num_bh // heads_per_batch)
 
 
 def _flash_clc_heads_per_batch_candidates(num_bh: int | None) -> tuple[int, ...]:
@@ -9541,6 +9822,10 @@ def flash_seeds_from_facts(
             )
             if packet not in packets
         )
+    # The causal bodies measured on a compound packet's structure (the packet
+    # seeds below, hd64's bodies further down): the parents of the persistent
+    # pair's seeds.
+    causal_measured_bodies: list[dict[str, object]] = []
     for packet in (*packets, *withheld_packets):
         if packet == base_values[FLASH_EXP2_PACKET_KEY]:
             continue
@@ -9603,6 +9888,10 @@ def flash_seeds_from_facts(
                 )
             )
         seeds.append(_flash_config_with_values(block_sizes, values))
+        if is_causal and packet in _FLASH_MANUAL_EXP2_PACKET_PARAMS:
+            # (A withheld packet's body keeps its structure on the exact
+            # substitute, so it is a parent with and without fast_math.)
+            causal_measured_bodies.append(values)
 
     # The dense hd64 shapes are won by the ``fa4_local_tma`` family with a
     # wide packet (``SEED_DENSE_HD64_LOCAL_TMA``): seeded with each measured
@@ -9660,6 +9949,7 @@ def flash_seeds_from_facts(
             pair_seed = _flash_config_with_values(block_sizes, pair_values)
             if pair_seed not in seeds:
                 seeds.append(pair_seed)
+            causal_measured_bodies.append(pair_values)
         # The s4096 body (``SEED_CAUSAL_HD64_HYBRID_BODY``) on the hybrid
         # packet's structure. The packet is fast_math-only; without the
         # setting the same body is seeded on the surface's exact default
@@ -9717,6 +10007,42 @@ def flash_seeds_from_facts(
                 hybrid_seed = _flash_config_with_values(block_sizes, hybrid_values)
                 if hybrid_seed not in seeds:
                     seeds.append(hybrid_seed)
+                causal_measured_bodies.append(hybrid_values)
+
+    persistent_fragment = fragments[FLASH_PERSISTENT_KEY]
+    persistent_loop_fragment = fragments[FLASH_PERSISTENT_LOOP_KEY]
+    assert isinstance(persistent_fragment, EnumFragment)
+    assert isinstance(persistent_loop_fragment, EnumFragment)
+    if (
+        is_causal
+        and "fa4" in families
+        and True in (persistent_fragment.search_choices or ())
+        and "clc" in (persistent_loop_fragment.search_choices or ())
+    ):
+        # The persistent causal pair under both loop forms
+        # (``SEED_CAUSAL_PERSISTENT_STRUCTURE``), on the fragment defaults
+        # and on the shape's measured one-head bodies (the compound packets'
+        # seeds, hd64's bodies above; the staggered target seeds have no
+        # persistent form): the best body of one item per CTA is a two-knob
+        # step away from either loop form, and the static form at the
+        # default launch group is slower than one item per CTA.
+        persistent_schedulers: list[Mapping[str, object]] = [SEED_CAUSAL_PERSISTENT_CLC]
+        if num_bh is not None:
+            persistent_schedulers.append(
+                {**SEED_CAUSAL_PERSISTENT_STATIC, FLASH_CAUSAL_LPT_SWIZZLE_KEY: num_bh}
+            )
+        for parent in (base_values, *causal_measured_bodies):
+            for scheduler in persistent_schedulers:
+                values = dict(parent)
+                if not _flash_seed_set_all(
+                    values,
+                    fragments,
+                    {**SEED_CAUSAL_PERSISTENT_STRUCTURE, **scheduler},
+                ):
+                    continue
+                seed = _flash_config_with_values(block_sizes, values)
+                if seed not in seeds:
+                    seeds.append(seed)
 
     # The two-tile fa4 body of the dense hd128 shapes
     # (``SEED_DENSE_HD128_TWO_TILE``) with the softmax lowering the surface
@@ -9927,6 +10253,21 @@ def flash_seeds_from_facts(
         ):
             small_grid[FLASH_WS_ONE_PASS_KEY] = True
         source_variants += ((FLASH_Q_TILE_M_KEY, 64, small_grid),)
+    if device_sm_count > 0 and num_bh is not None and num_bh * num_kv > device_sm_count:
+        # A grid of more 128-row tiles than SMs: on 256 tensor-memory
+        # columns (``cute_flash_tmem_cols``) two CTAs of the single-warpgroup
+        # single-tile body can share an SM, which halves the waves of the
+        # grid where their shared memory fits twice. The seed is the knob's
+        # dependency witness, the body the resolver honors the allocation
+        # on; the variant loop below adds it only where the surface searches
+        # the allocation.
+        source_variants += (
+            (
+                FLASH_TMEM_COLS_KEY,
+                256,
+                FLASH_AUTOTUNE_VALUE_DEPENDENCIES[(FLASH_TMEM_COLS_KEY, 256)],
+            ),
+        )
     # The bodies that state the hooked PASS1's all-kept vote keep it below
     # (every seed carries the fragment default; the campaign bodies that do
     # not state it are switched on there).
@@ -10481,9 +10822,11 @@ def flash_fragments_from_facts(
         # instead of surviving as uncoverable structural rows.
         pipeline_family_override = "fa4"
     if dtype is torch.float8_e4m3fn:
-        # fp8 operands likewise run on the plain fa4 family alone (the
-        # resolver pins it); the surface is the pinned-fa4 surface.
-        pipeline_family_override = "fa4"
+        # fp8 operands likewise run on one plain family per geometry (the
+        # resolver pins it): the surface is that family's pinned surface.
+        pipeline_family_override = flash_fp8_pipeline_family(
+            num_kv, head_dim, head_dim_v, requires_ws_overlap=requires_ws_overlap
+        )
         topology_override = None
     valid_topology = (
         topology_override
@@ -10966,6 +11309,21 @@ def flash_fragments_from_facts(
     fixed_family_requires_persistence = valid_family_flags is not None and (
         valid_family_flags.use_clc_scheduler or valid_family_flags.local_tma_partition
     )
+    # The plain causal fa4 pair honors the persistent loop (the static
+    # strided form and the CLC scheduler); the other causal families
+    # normalize it away.
+    causal_persistent_searchable = (
+        "fa4" in active_families
+        and _flash_causal_persistent_legal(
+            is_causal=is_causal,
+            has_kv_tile_pruning=has_kv_tile_pruning,
+            has_list_walk=has_list_walk,
+            score_modifier_kinds=score_modifier_kinds,
+            plain_fa4_family=True,
+            softmax_lowering="standard",
+            asymmetric_head_dims=asymmetric_head_dims,
+        )
+    )
     if (
         valid_family_flags is not None
         and valid_family_flags.use_clc_scheduler
@@ -10993,10 +11351,15 @@ def flash_fragments_from_facts(
         persistent_ctas = enum(defaults.persistent_ctas_per_sm, (1,), (1,))
         recompute = enum(defaults.recompute_tile_coords, (False,), (False,))
     elif variable_trip_count or num_kv < 2:
+        # The cooperative single-tile pair and the plain causal fa4 pair
+        # honor the persistent loop on these surfaces; every other family
+        # normalizes it away.
         persistent = enum(
             defaults.persistent,
             (False, True),
-            (False, True) if "ws_2cta" in active_families else (False,),
+            (False, True)
+            if "ws_2cta" in active_families or causal_persistent_searchable
+            else (False,),
         )
         persistent_ctas = enum(defaults.persistent_ctas_per_sm, (1,), (1,))
         recompute = enum(defaults.recompute_tile_coords, (False,), (False,))
@@ -11366,11 +11729,12 @@ def flash_fragments_from_facts(
         (False, True) if causal_stagger_searchable else (defaults.causal_stagger,),
     )
     # The pre-sync prologue loads: searched where the plain fa4 family itself
-    # is in the search (a fixed fa4_* family's rings never take the knob, and
-    # the witness of its dependency entry would put the plain family on that
-    # surface), the KV interval is not pruned and the K/V rings are one
-    # aliased ring (the asymmetric pair's are not); the resolver clears the
-    # knob off the rest of that body.
+    # is in the search (of the fixed fa4_* families only the per-CTA TMA
+    # partitions' ring takes the knob, and the witness of its dependency
+    # entry would put the plain family on any of their surfaces), the KV
+    # interval is not pruned and the K/V rings are one aliased ring (the
+    # asymmetric pair's are not); the resolver clears the knob off the rest
+    # of that body.
     early_prologue_loads_searchable = (
         fa4_search_eligible
         and "fa4" in active_families
@@ -11816,8 +12180,13 @@ def flash_fragments_from_facts(
     )
     persistent_loop = enum(
         defaults.persistent_loop,
-        ("while", "counted"),
-        ("while", "counted") if persistent_loop_eligible else ("while",),
+        ("while", "counted", "clc"),
+        ("while", "counted")
+        if persistent_loop_eligible
+        # (The persistent causal pair: the static loop or the CLC scheduler.)
+        else ("while", "clc")
+        if causal_persistent_searchable
+        else ("while",),
     )
     # ``whole`` needs the whole-row body, which a fused row epilogue never gets.
     # The KV-tile-pruned masks run the chunked body (the resolver pins it), so
@@ -11920,10 +12289,12 @@ def flash_fragments_from_facts(
         value: object,
         family: str,
         pins: Mapping[str, object] | None = None,
+        *,
+        s_stage: int = 2,
     ) -> bool:
         request = {
             FLASH_PIPELINE_FAMILY_KEY: family,
-            FLASH_S_STAGE_KEY: 2,
+            FLASH_S_STAGE_KEY: s_stage,
             FLASH_SMALL_BIASED_KEY: False,
             **(pins or {}),
             key: value,
@@ -12015,6 +12386,24 @@ def flash_fragments_from_facts(
             for family in ws_families
         )
         else (defaults.ws_k_stage_extra,),
+    )
+    # The 256-column tensor-memory allocation is searched where every family
+    # of the surface is a single-tile body, the surface searches the
+    # single-warpgroup body (one score stage) and the resolver honors the
+    # value there for each of those families (the dependency witness pins
+    # that body for the design). The cooperative pair's surfaces search two
+    # score stages only, so they keep all the columns.
+    tmem_cols = enum(
+        defaults.tmem_cols,
+        FLASH_TMEM_COLS_CHOICES,
+        FLASH_TMEM_COLS_CHOICES
+        if ws_bodies_only
+        and 1 in _active_values(s_stage)
+        and all(
+            _ws_knob_honored(FLASH_TMEM_COLS_KEY, 256, family, s_stage=1)
+            for family in ws_families
+        )
+        else (defaults.tmem_cols,),
     )
     # The row-program knobs are searched only when the family itself is in
     # play (its structure is independent of the sequence length, so the
@@ -12128,6 +12517,7 @@ def flash_fragments_from_facts(
         FLASH_WS_LOADER_WARP_KEY: ws_loader_warp,
         FLASH_WS_MASK_PHASES_KEY: ws_mask_phases,
         FLASH_WS_K_STAGE_EXTRA_KEY: ws_k_stage_extra,
+        FLASH_TMEM_COLS_KEY: tmem_cols,
         FLASH_ROW_WARPS_KEY: row_warps,
         FLASH_ROW_TILE_M_KEY: row_tile_m,
         FLASH_P_CHUNK_ARRIVE_KEY: p_chunk,
@@ -12716,13 +13106,21 @@ def _small_biased_attention_gmem_expr(
     dim2: str,
     *,
     strides: tuple[int, int, int] | None = None,
+    wide_dim0: bool = False,
 ) -> str:
+    """The address of ``tensor[dim0, dim1, dim2]``. ``wide_dim0`` computes
+    the first term in 64 bits: the batch-head offset of a flat launch, whose
+    batch heads number more than a 32-bit element offset holds (the bias has
+    2**31 elements at 131,072 of them)."""
     stride0, stride1, stride2 = strides or (None, None, None)
+    int0 = "cutlass.Int64" if wide_dim0 else "cutlass.Int32"
     stride0_expr = (
-        f"cutlass.Int32({stride0})"
+        f"{int0}({stride0})"
         if stride0 is not None
-        else f"cutlass.Int32({tensor_name}.layout.stride[0])"
+        else f"{int0}({tensor_name}.layout.stride[0])"
     )
+    if wide_dim0:
+        dim0 = f"cutlass.Int64({dim0})"
     stride1_expr = (
         f"cutlass.Int32({stride1})"
         if stride1 is not None
@@ -12755,6 +13153,7 @@ def _small_biased_attention_score_pair_expr(
     *,
     seq: int,
     head_dim: int,
+    wide_batch: bool = False,
 ) -> str:
     qkv_strides = _small_biased_qkv_strides(seq, head_dim)
     bias_strides = _small_biased_bias_strides(seq)
@@ -12764,6 +13163,7 @@ def _small_biased_attention_score_pair_expr(
         "small_row",
         "small_d",
         strides=qkv_strides,
+        wide_dim0=wide_batch,
     )
     k0_load = _small_biased_attention_gmem_expr(
         k_name,
@@ -12771,6 +13171,7 @@ def _small_biased_attention_score_pair_expr(
         "small_col0",
         "small_d",
         strides=qkv_strides,
+        wide_dim0=wide_batch,
     )
     k1_load = _small_biased_attention_gmem_expr(
         k_name,
@@ -12778,6 +13179,7 @@ def _small_biased_attention_score_pair_expr(
         "small_col1",
         "small_d",
         strides=qkv_strides,
+        wide_dim0=wide_batch,
     )
     bias0_load = _small_biased_attention_gmem_expr(
         bias_name,
@@ -12785,6 +13187,7 @@ def _small_biased_attention_score_pair_expr(
         "small_row",
         "small_col0",
         strides=bias_strides,
+        wide_dim0=wide_batch,
     )
     bias1_load = _small_biased_attention_gmem_expr(
         bias_name,
@@ -12792,6 +13195,7 @@ def _small_biased_attention_score_pair_expr(
         "small_row",
         "small_col1",
         strides=bias_strides,
+        wide_dim0=wide_batch,
     )
     return f"""small_dot0 = cutlass.Float32(0.0)
 small_dot1 = cutlass.Float32(0.0)
@@ -12856,13 +13260,33 @@ def emit_small_biased_attention_simt_device_body(
     seq: int,
     head_dim: int,
     io_dtype: str,
+    v_storage_k_major: bool = False,
+    flat_grid: bool = False,
 ) -> list[ast.AST]:
+    """The SIMT body of the small biased plan, one CTA per (sequence row,
+    batch head): the grid is ``(seq, batch heads)``, or with ``flat_grid``
+    (more batch heads than CUDA takes on y, ``flash_grid_yz_legal``) the
+    same CTAs flat in x, rows fastest, with every batch-head offset in 64
+    bits. Q, K, the bias and the output are contiguous; V is read from the
+    storage its plan found (``FlashGraphOutputPlan.v_storage_k_major``):
+    the contiguous ``[batch heads, seq, head_dim]`` buffer, or the dense
+    transpose of a contiguous ``[batch heads, head_dim, seq]`` one, whose
+    key dim has the unit stride."""
+    block_decode = (
+        f"""small_place = cutlass.Int32(cute.arch.block_idx()[0])
+small_row = small_place % cutlass.Int32({seq})
+small_bh = small_place // cutlass.Int32({seq})"""
+        if flat_grid
+        else """small_row = cutlass.Int32(cute.arch.block_idx()[0])
+small_bh = cutlass.Int32(cute.arch.block_idx()[1])"""
+    )
     score_body = _small_biased_attention_score_pair_expr(
         q_name,
         k_name,
         bias_name,
         seq=seq,
         head_dim=head_dim,
+        wide_batch=flat_grid,
     )
     max_reduce = _small_biased_attention_reduce_block(
         "max",
@@ -12879,7 +13303,12 @@ def emit_small_biased_attention_simt_device_body(
         "small_bh",
         "small_kv",
         "small_col",
-        strides=_small_biased_qkv_strides(seq, head_dim),
+        strides=(
+            (seq * head_dim, 1, seq)
+            if v_storage_k_major
+            else _small_biased_qkv_strides(seq, head_dim)
+        ),
+        wide_dim0=flat_grid,
     )
     o_store = _small_biased_attention_gmem_expr(
         o_name,
@@ -12887,6 +13316,7 @@ def emit_small_biased_attention_simt_device_body(
         "small_row",
         "small_col",
         strides=_small_biased_qkv_strides(seq, head_dim),
+        wide_dim0=flat_grid,
     )
     qk_scale = 1.0 / math.sqrt(head_dim)
     body = f"""
@@ -12896,8 +13326,7 @@ small_col0 = small_col * cutlass.Int32(2)
 small_col1 = small_col0 + cutlass.Int32(1)
 small_warp = small_col // cutlass.Int32(32)
 small_lane = small_col - small_warp * cutlass.Int32(32)
-small_row = cutlass.Int32(cute.arch.block_idx()[0])
-small_bh = cutlass.Int32(cute.arch.block_idx()[1])
+{block_decode}
 small_qk_scale = cutlass.Float32({qk_scale!r})
 small_log2e = cutlass.Float32(1.4426950408889634)
 small_prob_ptr = cute.arch.alloc_smem(cutlass.Float32, {seq}, alignment=128)
@@ -12976,7 +13405,10 @@ def _flash_score_transform_block(
     ``range_suffix`` names the resident query tile whose range prelude
     (``_flash_contiguous_kv_tile_range``) and row bound the per-row KV lower
     bound reads; ``row_kv_begin_guard`` wraps that mask in its boundary-tile
-    predicate (the fa4 body decides per tile or per loop segment itself).
+    predicate, which reads the prelude's interior bound and holds only for a
+    loop that stops at the diagonal (the fa4 body decides per tile or per
+    loop segment itself; the single-warpgroup body walks every KV tile
+    without a range prelude and masks each one).
     ``bias_stage='tma'`` reads the tensor bias from the staged shared-memory
     box ``bias_box_expr`` (this query tile's (128, 64) box of the chunk's KV
     tile half) at column ``bias_col_expr`` instead of global memory.
@@ -13211,6 +13643,13 @@ def _flash_plain_causal_mask(score_plan: AttentionScorePlan) -> bool:
     return kinds == [CAUSAL_MASK_KIND]
 
 
+def _flash_row_kv_begin_batch_row(indent: str = "") -> str:
+    """The lower-bound table's row for the CTA's batch head (``indent``-indented,
+    newline-terminated): the ``[batch, seq]`` table has one row per batch
+    entry, which that entry's heads share."""
+    return f"{indent}flash_rkb_bh = flash_bh // _flash_rkb_heads_per_batch\n"
+
+
 def _flash_contiguous_kv_tile_range(
     score_plan: AttentionScorePlan,
     num_kv: int,
@@ -13301,8 +13740,8 @@ def _flash_contiguous_kv_tile_range(
         # tile, the slot index for the fa4 pair) so the boundary mask, the
         # softmax prelude and the split bounds of each slot read their own.
         prelude = (
-            f"{indent}flash_rkb_bh = flash_bh // _flash_rkb_heads_per_batch\n"
-            f"{indent}flash_rkb_lo{name_suffix}, flash_rkb_hi{name_suffix} = "
+            _flash_row_kv_begin_batch_row(indent)
+            + f"{indent}flash_rkb_lo{name_suffix}, flash_rkb_hi{name_suffix} = "
             "_helion_flash_rt.row_kv_begin_bounds_warp(\n"
             f"{indent}    _flash_mRowKvBegin, flash_rkb_bh, "
             f"{m_tile_expr} * cutlass.Int32(128))\n"
@@ -13427,10 +13866,10 @@ def _flash_row_kv_begin_softmax_prelude(
 
 
 def _flash_ws_inv_sum_source(score_plan: AttentionScorePlan) -> str:
-    """The consumer's ``flash_inv_sum`` line (8-space indented).  A per-row
-    KV lower bound or a BlockMask / mask region may leave a row with no
-    visible key (row sum 0): such rows produce 0 like FlexAttention/FA4
-    instead of ``0 * inf``."""
+    """The consumer's ``flash_inv_sum`` line (8-space indented; the
+    single-warpgroup body dedents it).  A per-row KV lower bound or a
+    BlockMask / mask region may leave a row with no visible key (row sum 0):
+    such rows produce 0 like FlexAttention/FA4 instead of ``0 * inf``."""
     if score_plan.row_kv_begin_masks or score_plan.flex_envelope:
         return (
             "        flash_inv_sum = cutlass.Float32(cutlass.select_(\n"
@@ -13955,6 +14394,11 @@ def _flash_kv_iteration(
         kv_tile_expr="flash_kv",
         causal_condition="flash_kv >= flash_m_tile",
         bias_form=bias_form,
+        # This loop walks every KV tile, the ones above the diagonal
+        # included, and runs no range prelude: the per-row KV lower bound
+        # masks every tile with the row's exact range (the boundary-tile
+        # predicate belongs to the bodies that stop at the diagonal).
+        row_kv_begin_guard=False,
     )
     if rescale_threshold > 0.0:
         alpha_pre = f"""    flash_acc_log = _flash_scale_log2 * (flash_old_row_max - flash_row_max_safe)
@@ -16787,6 +17231,21 @@ if warp_idx == {_FLASH_WS_TMEM_WARP}:
 emit_flash_ws_body = statements_adapter(emit_flash_ws_device_body)
 
 
+class FlashItemDecode(NamedTuple):
+    """A body's own decode of the persistent loop's work item
+    (``flash_tile_id``, or the item's CTA ``flash_clc_work.tile_idx`` under
+    the CLC scheduler) into ``flash_m_pair`` / ``flash_bh``, for every role
+    that decodes its item (``_flash_fa4_wrap``): ``setup`` lines before the
+    loop (state the decode carries), the per-item ``prelude`` (8-space
+    indented, newline-terminated) and the ``advance`` lines after the item.
+    The CLC loop runs the prelude alone, so a decode for it carries no
+    state."""
+
+    setup: tuple[str, ...]
+    prelude: str
+    advance: tuple[str, ...]
+
+
 def _flash_fa4_tile_prelude(
     indent: str,
     prelude: str = "full",
@@ -16869,6 +17328,139 @@ def _flash_power2_decode_exprs(value_expr: str, divisor: int) -> tuple[str, str]
     mask = divisor - 1
     shift = divisor.bit_length() - 1
     return f"({value_expr} & cutlass.Int32({mask}))", f"({value_expr} >> {shift})"
+
+
+def _flash_fa4_local_tma_views(
+    ctx: FlashBodyContext,
+    indent: str,
+    mq: str,
+    mk: str,
+    mv: str,
+    m_pair: str,
+    *,
+    early: bool = False,
+) -> str:
+    """One work item's TMA partitions built from its own operand slices
+    (``local_tma_partition``, the segment tiling): the item's ``(S, D)`` Q /
+    K and ``(D, S)`` V views ``mq`` / ``mk`` / ``mv``, the pair's two query
+    tiles at ``m_pair``, and every K/V tile.
+
+    ``early`` names them for warp 0's pre-sync loads of a persistent CTA's
+    first item (``flash_early_*``): the load warp builds its own, under its
+    own names, at the top of each item."""
+
+    def name(base: str) -> str:
+        return f"flash_early_{base.removeprefix('flash_')}" if early else base
+
+    return f"""{indent}{name("flash_mQ_cur")} = {mq}
+{indent}{name("flash_mK_cur")} = {mk}
+{indent}{name("flash_mV_cur")} = {mv}
+{indent}{name("flash_gQ_pair")} = cute.local_tile(
+{indent}    {name("flash_mQ_cur")}, ({ctx.mma_m * ctx.q_stage}, {ctx.hd}), ({m_pair}, 0))
+{indent}{name("flash_gQ_pair")} = _helion_flash_rt.select(
+{indent}    cute.flat_divide({name("flash_gQ_pair")}, ({ctx.mma_m},)), mode=[0, 2, 1])
+{indent}{name("flash_gK")} = cute.local_tile({name("flash_mK_cur")}, ({ctx.kv_n}, {ctx.hd}), (None, 0))
+{indent}{name("flash_gV")} = cute.local_tile({name("flash_mV_cur")}, ({ctx.hd_v}, {ctx.kv_n}), (0, None))
+{indent}{name("tSgQ")} = flash_qkt.partition_A({name("flash_gQ_pair")})
+{indent}{name("tSgK")} = flash_qkt.partition_B({name("flash_gK")})
+{indent}{name("tOgV")} = flash_pvt.partition_B({name("flash_gV")})
+{indent}{name("tQsQ")}, {name("tQgQ")} = cute_cpasync_flash.tma_partition(
+{indent}    _flash_tma_q, 0, cute.make_layout(1),
+{indent}    cute.group_modes(sQ, 0, 3), cute.group_modes({name("tSgQ")}, 0, 3))
+{indent}{name("tKsK")}, {name("tKgK")} = cute_cpasync_flash.tma_partition(
+{indent}    _flash_tma_k, 0, cute.make_layout(1),
+{indent}    cute.group_modes(sK, 0, 3), cute.group_modes({name("tSgK")}, 0, 3))
+{indent}{name("tVsV")}, {name("tVgV")} = cute_cpasync_flash.tma_partition(
+{indent}    _flash_tma_v, 0, cute.make_layout(1),
+{indent}    cute.group_modes(sV, 0, 3), cute.group_modes({name("tOgV")}, 0, 3))
+"""
+
+
+class _EarlyItemViews(NamedTuple):
+    """What warp 0's pre-sync copies of a CTA's first work item read
+    (``cute_flash_early_prologue_loads``): ``setup`` are the statements under
+    the warp guard that bind the item's views (the copies follow them);
+    ``q0`` / ``q1`` are the two query tiles' sources, ``k`` / ``v`` the
+    item's K / V views (indexed by the KV tile) and ``smem_*`` the
+    shared-memory partitions the copies fill."""
+
+    setup: str
+    q0: str
+    q1: str
+    k: str
+    v: str
+    smem_q: str
+    smem_k: str
+    smem_v: str
+
+
+def _flash_fa4_early_item_views(ctx: FlashBodyContext) -> _EarlyItemViews:
+    """The first work item's views for warp 0's pre-sync loads.
+
+    The one-item grid decoded its item and sliced its views in the setup
+    every warp runs: the copies read those.  A persistent CTA's roles decode
+    their items inside their own loops, so warp 0 decodes the first one here
+    (the CTA's block index, by the decode the loops start from) under its own
+    names: the views are tensors, and a name a role binds again later would
+    have to merge with this warp's.  Every CTA has a first item: the
+    launcher caps the persistent grid at the work item count."""
+    if not ctx.persistent:
+        return _EarlyItemViews(
+            setup="",
+            q0=f"{ctx.load_q0_view}[None, flash_q_mma_tile0]",
+            q1=f"{ctx.load_q1_view}[None, flash_q_mma_tile1]",
+            k="tKgK",
+            v="tVgV",
+            smem_q="tQsQ",
+            smem_k="tKsK",
+            smem_v="tVsV",
+        )
+    assert not ctx.causal_head_pair
+    m_pair_expr, bh_expr = _flash_power2_decode_exprs(
+        "flash_early_tile_id", ctx.num_m_pairs
+    ) or (
+        f"flash_early_tile_id % {ctx.num_m_pairs}",
+        f"flash_early_tile_id // {ctx.num_m_pairs}",
+    )
+    kv_bh = _flash_kv_bh_expr(ctx.kv_group, "flash_early_bh")
+    decode = f"""    flash_early_tile_id = cutlass.Int32(cute.arch.block_idx()[0])
+    flash_early_m_pair = {m_pair_expr}
+    flash_early_bh = {bh_expr}
+"""
+    if ctx.use_local_tma_partition:
+        return _EarlyItemViews(
+            setup=decode
+            + _flash_fa4_local_tma_views(
+                ctx,
+                "    ",
+                "_flash_mQt[None, None, flash_early_bh]",
+                f"_flash_mKt[None, None, {kv_bh}]",
+                f"_flash_mVt[None, None, {kv_bh}]",
+                "flash_early_m_pair",
+                early=True,
+            ),
+            q0="flash_early_tQgQ[None, 0]",
+            q1="flash_early_tQgQ[None, 1]",
+            k="flash_early_tKgK",
+            v="flash_early_tVgV",
+            smem_q="flash_early_tQsQ",
+            smem_k="flash_early_tKsK",
+            smem_v="flash_early_tVsV",
+        )
+    return _EarlyItemViews(
+        setup=decode
+        + f"""    flash_early_tQgQ = tQgQ_qdl[None, None, 0, flash_early_bh]
+    flash_early_tKgK = tKgK_kdl[None, None, 0, {kv_bh}]
+    flash_early_tVgV = tVgV_dkl[None, 0, None, {kv_bh}]
+""",
+        q0="flash_early_tQgQ[None, flash_early_m_pair * 2]",
+        q1="flash_early_tQgQ[None, flash_early_m_pair * 2 + 1]",
+        k="flash_early_tKgK",
+        v="flash_early_tVgV",
+        smem_q="tQsQ",
+        smem_k="tKsK",
+        smem_v="tVsV",
+    )
 
 
 def _flash_fa4_load_prologue_for_order(
@@ -16988,6 +17580,22 @@ def _flash_fa4_wrap_early_head(
     ).render()
 
 
+# The late claim of the CLC scheduler (the persistent causal pair): the load
+# warp asks for the next work tile once it has issued the current item's last
+# load, a ring depth before the item ends, so a CTA reserves no work while it
+# walks a long item (8-space indented; the load role's per-item tail).
+_FLASH_CLC_LATE_CLAIM = """
+        flash_clc_pipeline.producer_acquire(flash_clc_producer_state)
+        flash_clc_mbar = flash_clc_pipeline.producer_get_barrier(
+            flash_clc_producer_state)
+        flash_clc_query_ptr = (
+            flash_clc_response_base
+            + flash_clc_producer_state.index * cutlass.Int32(4)).align(16)
+        with cute.arch.elect_one():
+            cute.arch.issue_clc_query(flash_clc_mbar, flash_clc_query_ptr)
+        flash_clc_producer_state.advance()"""
+
+
 # The CLC scheduler's per-item advance: consume the next work tile from the
 # response ring.
 _FLASH_CLC_ITEM_ADVANCE = (
@@ -17016,12 +17624,14 @@ def _flash_fa4_wrap(
     use_cga2_local_cta: bool = False,
     use_clc_scheduler: bool = False,
     clc_heads_per_batch: int | None = None,
+    clc_flat_grid: bool = False,
     tensor_4d_heads: int = 0,
     recompute_tile_coords: bool = False,
     kv_group: int = 1,
     item_table: str | None = None,
     kv_split: int = 1,
     item_flags: str | None = None,
+    item_decode: FlashItemDecode | None = None,
 ) -> str:
     """Wrap an fa4 role body for the (non-)persistent scheduler.
 
@@ -17051,7 +17661,12 @@ def _flash_fa4_wrap(
     ``u`` is split ``u % kv_split`` of item ``item_table[u // kv_split]``
     (``flash_kv_split_id``).  ``item_flags`` names the tables' host flags
     (``flex_item_flags``): with the identity-order bit set the item is the
-    work-item id itself and the table is not read."""
+    work-item id itself and the table is not read.
+
+    ``item_decode`` (the persistent causal pair): the body's own decode of
+    the work item (``flash_tile_id``; under the CLC scheduler the item's CTA,
+    ``flash_clc_work.tile_idx``) into ``(m_pair, bh)``, in place of the
+    pair-major order every other strided loop carries or recomputes."""
     if not persistent:
         # Flat: head + inner sit directly under the guard at 4-space. ``inner`` is
         # written at 8-space (the persistent while-loop body level), so dedent it 4.
@@ -17086,9 +17701,23 @@ def _flash_fa4_wrap(
     if use_clc_scheduler:
         assert num_m_pairs is not None
         assert clc_heads_per_batch is not None and clc_heads_per_batch > 0
+        # The CLC loop carries no decode state of its own: a body's decode
+        # reads the item's CTA (``flash_clc_work.tile_idx``) in its prelude.
+        assert item_decode is None or not (item_decode.setup or item_decode.advance)
         clc_decode = (
             ""
             if prelude == "none"
+            else item_decode.prelude
+            if item_decode is not None
+            else (
+                # The flat grid (``flash_clc_grid_is_flat``): x is the linear
+                # index of the ``(Q pairs, batch heads)`` grid, pairs fastest.
+                "        flash_clc_place = cutlass.Int32(flash_clc_work.tile_idx[0])\n"
+                f"        flash_m_pair = cutlass.Int32({num_m_pairs} - 1) - "
+                f"flash_clc_place % cutlass.Int32({num_m_pairs})\n"
+                f"        flash_bh = flash_clc_place // cutlass.Int32({num_m_pairs})\n"
+            )
+            if clc_flat_grid
             else (
                 f"        flash_m_pair = cutlass.Int32({num_m_pairs} - 1) - "
                 "cutlass.Int32(flash_clc_work.tile_idx[0])\n"
@@ -17174,14 +17803,21 @@ def _flash_fa4_wrap(
             setup=(tile_id_setup,),
             advance=(f"flash_tile_id = flash_tile_id + {grid_dim_expr}",),
         ).render()
+    if item_decode is not None:
+        assert not use_cluster_scheduler and item_table is None
+        return strided(
+            setup=(*grid_setup, *item_decode.setup),
+            prelude=item_decode.prelude + prelude_block,
+            advance=(advance_tile_id, *item_decode.advance),
+        ).render()
     if item_table is not None:
         assert not use_cluster_scheduler
-        item_decode = (
+        table_decode = (
             _flash_power2_decode_exprs("flash_item", num_m_pairs)
             if num_m_pairs is not None
             else None
         )
-        m_pair_expr, bh_expr = item_decode or (
+        m_pair_expr, bh_expr = table_decode or (
             f"flash_item % {num_m_pairs_expr}",
             f"flash_item // {num_m_pairs_expr}",
         )
@@ -17465,9 +18101,11 @@ def _wrap_role(
         use_cga2_local_cta=ctx.use_cga2_local_cta,
         use_clc_scheduler=ctx.use_clc_scheduler,
         clc_heads_per_batch=ctx.clc_heads_per_batch,
+        clc_flat_grid=ctx.clc_flat_grid,
         tensor_4d_heads=ctx.tensor_4d_heads,
         kv_group=kv_group,
         recompute_tile_coords=ctx.cfg.recompute_tile_coords,
+        item_decode=ctx.fa4_item_decode,
     )
 
 
@@ -18663,8 +19301,11 @@ class FlashBodyContext:
     flex_cursor: bool = dataclasses.field(init=False)
     flex_cursor_kwargs: dict[str, Any] = dataclasses.field(init=False)
     flex_persistent: bool = dataclasses.field(init=False)
+    causal_persistent: bool = dataclasses.field(init=False)
+    clc_late_claim: bool = dataclasses.field(init=False)
     fa4_item_table: str | None = dataclasses.field(init=False)
     fa4_item_flags: str | None = dataclasses.field(init=False)
+    fa4_item_decode: FlashItemDecode | None = dataclasses.field(init=False)
     flex_walk: FlexKvWalk | None = dataclasses.field(init=False)
     flex_q_seq: int = dataclasses.field(init=False)
     ragged_m: bool = dataclasses.field(init=False)
@@ -18709,6 +19350,7 @@ class FlashBodyContext:
     early_prologue_loads: bool = dataclasses.field(init=False)
     segment_wrap: Callable[..., str] = dataclasses.field(init=False)
     clc_heads_per_batch: int = dataclasses.field(init=False)
+    clc_flat_grid: bool = dataclasses.field(init=False)
     split_p_arrive: bool = dataclasses.field(init=False)
     exp2_codegen: _FlashDiscExp2CodegenParams = dataclasses.field(init=False)
     sp_whole_row_sum: bool = dataclasses.field(init=False)
@@ -22526,8 +23168,9 @@ def _corr_epi(
 # (their inner is empty; the wrap supplies the prelude + barrier + stride).
 def emit_empty_role(ctx: FlashBodyContext) -> str:
     """Warp 15: no work (the CLC scheduler's query producer under
-    ``use_clc_scheduler``), paced through the per-work-item loop."""
-    if ctx.use_clc_scheduler:
+    ``use_clc_scheduler``, unless the load warp claims late), paced through
+    the per-work-item loop."""
+    if ctx.use_clc_scheduler and not ctx.clc_late_claim:
         return f"""
 if warp_idx == 15:
     cute.arch.setmaxregister_decrease({ctx.cfg.other_regs})
@@ -23043,28 +23686,9 @@ def emit_load_role(ctx: FlashBodyContext) -> str:
             load_mq_cur = "_flash_mQt[None, None, flash_bh]"
             load_mk_cur = f"_flash_mKt[None, None, {ctx.kv_bh}]"
             load_mv_cur = f"_flash_mVt[None, None, {ctx.kv_bh}]"
-        local_load_tma_block = f"""        flash_mQ_cur = {load_mq_cur}
-        flash_mK_cur = {load_mk_cur}
-        flash_mV_cur = {load_mv_cur}
-        flash_gQ_pair = cute.local_tile(
-            flash_mQ_cur, ({ctx.mma_m * ctx.q_stage}, {ctx.hd}), (flash_m_pair, 0))
-        flash_gQ_pair = _helion_flash_rt.select(
-            cute.flat_divide(flash_gQ_pair, ({ctx.mma_m},)), mode=[0, 2, 1])
-        flash_gK = cute.local_tile(flash_mK_cur, ({ctx.kv_n}, {ctx.hd}), (None, 0))
-        flash_gV = cute.local_tile(flash_mV_cur, ({ctx.hd_v}, {ctx.kv_n}), (0, None))
-        tSgQ = flash_qkt.partition_A(flash_gQ_pair)
-        tSgK = flash_qkt.partition_B(flash_gK)
-        tOgV = flash_pvt.partition_B(flash_gV)
-        tQsQ, tQgQ = cute_cpasync_flash.tma_partition(
-            _flash_tma_q, 0, cute.make_layout(1),
-            cute.group_modes(sQ, 0, 3), cute.group_modes(tSgQ, 0, 3))
-        tKsK, tKgK = cute_cpasync_flash.tma_partition(
-            _flash_tma_k, 0, cute.make_layout(1),
-            cute.group_modes(sK, 0, 3), cute.group_modes(tSgK, 0, 3))
-        tVsV, tVgV = cute_cpasync_flash.tma_partition(
-            _flash_tma_v, 0, cute.make_layout(1),
-            cute.group_modes(sV, 0, 3), cute.group_modes(tOgV, 0, 3))
-"""
+        local_load_tma_block = _flash_fa4_local_tma_views(
+            ctx, "        ", load_mq_cur, load_mk_cur, load_mv_cur, "flash_m_pair"
+        )
         load_prelude_mode = "decode"
     else:
         local_load_tma_block = ""
@@ -23123,15 +23747,36 @@ def emit_load_role(ctx: FlashBodyContext) -> str:
     load_v0 = f"""        flash_kve = {load_v_prod}.acquire_and_advance()
         cute.copy(_flash_tma_v, tVgV[None, {load_first_kv}], {v_load_slot},
                   tma_bar_ptr=flash_kve.barrier)"""
+    early_item_done = ""
     if ctx.early_prologue_loads:
         # Warp 0 issued these copies before the prologue sync; the load warp
         # only arms the barriers (acquire_and_advance posts arrive.expect_tx).
         assert load_first_kv == (
             f"{ctx.kv_loop_bound} - cutlass.Int32(1)" if ctx.desc_kv else "0"
         )
-        load_q0, load_q1, load_k0, load_v0 = (
-            text.split("\n")[0] for text in (load_q0, load_q1, load_k0, load_v0)
-        )
+        if ctx.persistent:
+            # ... for the CTA's first work item: the load warp issues the
+            # copies of every later item behind its acquire as usual.
+            load_head += "\n    flash_load_later = cutlass.Boolean(False)"
+            early_item_done = "\n        flash_load_later = cutlass.Boolean(True)"
+
+            def _later_items_only(text: str) -> str:
+                acquire, *copy = text.split("\n")
+                return "\n".join(
+                    [
+                        acquire,
+                        "        if flash_load_later:",
+                        *(f"    {line}" for line in copy),
+                    ]
+                )
+
+            load_q0, load_q1, load_k0, load_v0 = (
+                _later_items_only(text) for text in (load_q0, load_q1, load_k0, load_v0)
+            )
+        else:
+            load_q0, load_q1, load_k0, load_v0 = (
+                text.split("\n")[0] for text in (load_q0, load_q1, load_k0, load_v0)
+            )
     if ctx.staged_first_load:
         # First work item only: hold Q1/V0 (and the K/V ring behind them) until
         # the MMA warp has seen K0 and Q0 land, so the kernel-start HBM burst is
@@ -23144,8 +23789,11 @@ def emit_load_role(ctx: FlashBodyContext) -> str:
 """
     else:
         staged_wait = ""
-    load_prologue = _flash_fa4_load_prologue_for_order(
-        ctx.cfg.first_load_order, load_q0, load_k0, load_q1, load_v0, staged_wait
+    load_prologue = (
+        _flash_fa4_load_prologue_for_order(
+            ctx.cfg.first_load_order, load_q0, load_k0, load_q1, load_v0, staged_wait
+        )
+        + early_item_done
     )
     # The staged bias's boxes follow each step's K/V copies: the first tile's
     # after the prologue (behind the first score tile's bytes), the next
@@ -23167,6 +23815,12 @@ def emit_load_role(ctx: FlashBodyContext) -> str:
         else "    flash_kv_prod.tail()\n    flash_q_prod.tail()"
     )
     load_inner = ctx.flex_item_prelude + load_inner
+    if ctx.clc_late_claim:
+        load_head += f"""
+    flash_clc_producer_state = cutlass_pipeline_flash.make_pipeline_state(
+        cutlass_pipeline_flash.PipelineUserType.Producer, {ctx.cfg.clc_stages})"""
+        load_inner += _FLASH_CLC_LATE_CLAIM
+        load_tail += "\n    flash_clc_pipeline.producer_tail(flash_clc_producer_state)"
     return _wrap_role(
         ctx,
         f"{ctx.role_next} warp_idx == {ctx.load_warp}:",
@@ -23982,7 +24636,7 @@ def emit_mma_role(ctx: FlashBodyContext) -> str:
         f"{ctx.role_next} warp_idx == 12:",
         mma_head,
         mma_role_inner,
-        prelude="decode" if ctx.flex_persistent else "none",
+        prelude="decode" if ctx.flex_persistent or ctx.causal_persistent else "none",
         segment_prelude="range",
         tail=mma_tmem_teardown,
     )
@@ -24297,8 +24951,10 @@ def emit_softmax_shared_role(ctx: FlashBodyContext) -> str:
         use_cga2_local_cta=ctx.use_cga2_local_cta,
         use_clc_scheduler=ctx.use_clc_scheduler,
         clc_heads_per_batch=ctx.clc_heads_per_batch,
+        clc_flat_grid=ctx.clc_flat_grid,
         tensor_4d_heads=ctx.tensor_4d_heads,
         recompute_tile_coords=ctx.cfg.recompute_tile_coords,
+        item_decode=ctx.fa4_item_decode,
     )
 
 
@@ -24734,8 +25390,23 @@ def emit_flash_fa4_device_body(
         else 4,
     }
     interval_kv = ctx.is_causal or ctx.pruned_interval or ctx.flex_body
+    # The plain causal pair can run the persistent loop: every role decodes
+    # the item's place in the longest-first order and its KV count at the
+    # top of the item (``fa4_item_decode`` and the item prelude below). The
+    # pruned masks keep one work item per CTA.
+    ctx.causal_persistent = (
+        ctx.is_causal
+        and not ctx.pruned_interval
+        and not ctx.flex_body
+        and ctx.cfg.persistent
+    )
     if interval_kv and not ctx.flex_body:
-        assert not ctx.cfg.persistent
+        assert not ctx.cfg.persistent or ctx.causal_persistent
+    if ctx.causal_persistent:
+        # The per-item decode re-derives the causal range alone: a bias, an
+        # ALiBi slope or another mask binds per-item values in the CTA-wide
+        # setup (the resolver keeps those plans at one item per CTA).
+        assert ctx.score_plan.modifier_kinds == (CAUSAL_MASK_KIND,)
     # The persistent list walk re-reads its tables per work item in every
     # role (a per-role count prelude); the CTA-wide setup keeps only the
     # item-independent bindings.
@@ -24743,6 +25414,7 @@ def emit_flash_fa4_device_body(
     # Its work items run in the host-sorted longest-first order
     # (``flex_item_table``), read through ``_flash_mFlexItems``.
     ctx.fa4_item_table = "_flash_mFlexItems" if ctx.flex_persistent else None
+    ctx.fa4_item_decode = None
     # The tables' host flags (``flex_item_flags``, a runtime kernel scalar):
     # the item order's identity bit skips the item-table read, the all-full
     # bit the words loads.
@@ -24997,6 +25669,8 @@ def emit_flash_fa4_device_body(
         and causal_schedule_ok
         and ctx.use_tmem_row_reduce
         and ctx.is_causal
+        # (Verified for one work item per CTA.)
+        and not ctx.cfg.persistent
         and not ctx.has_lse
         and not ctx.cfg.use_2cta_instrs
         and not ctx.cfg.separate_kv_rings
@@ -25225,14 +25899,14 @@ def emit_flash_fa4_device_body(
     ctx.early_prologue_loads = ctx.cfg.early_prologue_loads
     if ctx.early_prologue_loads:
         assert not (
-            ctx.persistent
-            or ctx.pruned_interval
+            ctx.pruned_interval
             or ctx.list_walk
+            or ctx.flex_body
+            or ctx.causal_persistent
             or ctx.use_2cta_instrs
             or ctx.use_cga2_local_cta
             or ctx.use_clc_scheduler
             or ctx.separate_kv_rings
-            or ctx.use_local_tma_partition
             or ctx.use_tensor_4d_tma
             or ctx.segment_tiling
             or ctx.uneven_kv_ring
@@ -25259,9 +25933,13 @@ def emit_flash_fa4_device_body(
     )
     if ctx.use_clc_scheduler:
         assert ctx.persistent
-        assert not ctx.is_causal
+        assert not ctx.is_causal or ctx.causal_persistent
         assert not ctx.use_2cta_instrs
         assert not ctx.use_cga2_local_cta
+    # The causal pair's items differ in length by the diagonal: the scheduler
+    # warp's eager queries would reserve the next items while the CTA walks a
+    # long one, so the load warp claims after the current item's loads.
+    ctx.clc_late_claim = ctx.use_clc_scheduler and ctx.causal_persistent
     ctx.clc_heads_per_batch = (
         ctx.cfg.clc_heads_per_batch
         if ctx.use_clc_scheduler and ctx.cfg.clc_heads_per_batch > 0
@@ -25269,7 +25947,18 @@ def emit_flash_fa4_device_body(
     )
     if ctx.num_bh % ctx.clc_heads_per_batch != 0:
         ctx.clc_heads_per_batch = ctx.num_bh
-    clc_batch_count = ctx.num_bh // ctx.clc_heads_per_batch
+    ctx.clc_flat_grid = ctx.use_clc_scheduler and flash_clc_grid_is_flat(
+        ctx.num_bh, ctx.cfg.clc_heads_per_batch
+    )
+    clc_grid = (
+        (ctx.num_m_pairs * ctx.num_bh, 1, 1)
+        if ctx.clc_flat_grid
+        else (
+            ctx.num_m_pairs,
+            ctx.clc_heads_per_batch,
+            ctx.num_bh // ctx.clc_heads_per_batch,
+        )
+    )
     ctx.split_p_arrive = ctx.cfg.split_p_arrive
     ctx.exp2_codegen = _flash_disc_exp2_codegen_params(
         ctx.cfg.exp2_packet, ctx.cfg.e2e_freq, ctx.cfg.e2e_res
@@ -25470,7 +26159,7 @@ if warp_idx == 0:
     clc_setup = (
         f"""
 flash_clc_params = cutlass_utils_flash.ClcDynamicPersistentTileSchedulerParams(
-    problem_shape_ntile_mnl=({ctx.num_m_pairs}, {ctx.clc_heads_per_batch}, {clc_batch_count}),
+    problem_shape_ntile_mnl=({clc_grid[0]}, {clc_grid[1]}, {clc_grid[2]}),
     cluster_shape_mnk=(1, 1, 1))
 flash_clc_hw = cutlass_utils_flash.ClcDynamicPersistentTileScheduler.create(
     flash_clc_params,
@@ -25600,11 +26289,11 @@ tOtO1 = tOtO1_full
         if ctx.cfg.causal_lpt_swizzle > 0:
             lpt_swizzle = ctx.cfg.causal_lpt_swizzle
         else:
-            # FA4's L2-sized launch group; the flash io dtypes are two bytes.
+            # FA4's L2-sized launch group, of the operands' element size.
             lpt_swizzle = flash_causal_lpt_l2_swizzle(
                 head_dim,
                 ctx.num_kv,
-                elem_bytes=2,
+                elem_bytes=_flash_dtype_bytes(ctx.io_dtype),
                 kv_group=ctx.score_plan.kv_group,
                 num_bh=ctx.num_bh,
                 head_dim_v=ctx.hd_v,
@@ -25615,21 +26304,19 @@ tOtO1 = tOtO1_full
     lpt_quotient = ctx.num_bh // lpt_swizzle
     lpt_remainder = ctx.num_bh % lpt_swizzle
     lpt_residual = max(lpt_remainder, 1)
-    if lpt_remainder == 0:
-        causal_setup_pid = f"""
-flash_pid = cutlass.Int32(cute.arch.block_idx()[0])
+
+    def lpt_decode(pid_expr: str) -> str:
+        """``flash_bh`` and ``flash_m_pair`` of place ``pid_expr`` in the
+        longest-first order: the pair descends inside a launch group of
+        ``lpt_swizzle`` batch heads (the last group may be smaller)."""
+        if lpt_remainder == 0:
+            return f"""flash_pid = {pid_expr}
 flash_lpt_group = flash_pid // {lpt_group_tiles}
 flash_lpt_mod = flash_pid % {lpt_group_tiles}
 flash_m_pair_raw = flash_lpt_mod // {lpt_swizzle}
 flash_bh = flash_lpt_group * {lpt_swizzle} + (flash_lpt_mod % {lpt_swizzle})
-flash_m_pair = {ctx.num_m_pairs - 1} - flash_m_pair_raw
-flash_m_tile0 = flash_m_pair * 2
-flash_m_tile1 = flash_m_pair * 2 + 1
-flash_q_mma_tile0 = flash_m_tile0
-flash_q_mma_tile1 = flash_m_tile1"""
-    else:
-        causal_setup_pid = f"""
-flash_pid = cutlass.Int32(cute.arch.block_idx()[0])
+flash_m_pair = {ctx.num_m_pairs - 1} - flash_m_pair_raw"""
+        return f"""flash_pid = {pid_expr}
 flash_lpt_group = flash_pid // {lpt_group_tiles}
 flash_lpt_mod = flash_pid % {lpt_group_tiles}
 flash_m_pair_raw = cutlass.Int32(0)
@@ -25640,11 +26327,69 @@ if flash_lpt_group < {lpt_quotient}:
 else:
     flash_m_pair_raw = flash_lpt_mod // {lpt_residual}
     flash_bh = flash_lpt_group * {lpt_swizzle} + (flash_lpt_mod % {lpt_residual})
-flash_m_pair = {ctx.num_m_pairs - 1} - flash_m_pair_raw
+flash_m_pair = {ctx.num_m_pairs - 1} - flash_m_pair_raw"""
+
+    causal_setup_pid = f"""
+{lpt_decode("cutlass.Int32(cute.arch.block_idx()[0])")}
 flash_m_tile0 = flash_m_pair * 2
 flash_m_tile1 = flash_m_pair * 2 + 1
 flash_q_mma_tile0 = flash_m_tile0
 flash_q_mma_tile1 = flash_m_tile1"""
+    if ctx.causal_persistent and ctx.use_clc_scheduler:
+        # The CLC scheduler hands a CTA the grid's next CTA that has not
+        # started: the place in the longest-first order is that CTA's linear
+        # index in the launch grid (x fastest), so the items start in order
+        # and a CTA that finishes early takes the next one. The flat grid
+        # (``flash_clc_grid_is_flat``) has the index on x.
+        clc_place = (
+            "cutlass.Int32(flash_clc_work.tile_idx[0])"
+            if ctx.clc_flat_grid
+            else f"""(
+    cutlass.Int32(flash_clc_work.tile_idx[0])
+    + cutlass.Int32({ctx.num_m_pairs}) * (
+        cutlass.Int32(flash_clc_work.tile_idx[1])
+        + cutlass.Int32({ctx.clc_heads_per_batch})
+        * cutlass.Int32(flash_clc_work.tile_idx[2])))"""
+        )
+        ctx.fa4_item_decode = FlashItemDecode(
+            setup=(),
+            prelude=textwrap.indent(
+                f"""flash_lpt_place = {clc_place}
+{lpt_decode("flash_lpt_place")}
+""",
+                "        ",
+            ),
+            advance=(),
+        )
+    elif ctx.causal_persistent:
+        # The persistent loop's item ``flash_tile_id`` (block index plus a
+        # whole number of grid widths) takes a place of the longest-first
+        # order. Round by round the CTAs alternate direction (CTA c takes
+        # place c of an even round and the mirrored place of an odd one), so
+        # every CTA gets long and short items in turn and their sums stay
+        # level: in a fixed direction the first CTA would take the longest
+        # item of every round.
+        assert ctx.total_tiles is not None
+        ctx.fa4_item_decode = FlashItemDecode(
+            setup=(
+                "flash_lpt_round = cutlass.Int32(0)",
+                "flash_lpt_mirror = cutlass.Int32(0)",
+            ),
+            prelude=textwrap.indent(
+                f"""flash_lpt_place = flash_tile_id
+if flash_lpt_mirror == cutlass.Int32(1):
+    flash_lpt_place = (
+        cutlass.min(flash_lpt_round + flash_grid_dim, cutlass.Int32({ctx.total_tiles}))
+        - cutlass.Int32(1) - (flash_tile_id - flash_lpt_round))
+{lpt_decode("flash_lpt_place")}
+""",
+                "        ",
+            ),
+            advance=(
+                "flash_lpt_round = flash_lpt_round + flash_grid_dim",
+                "flash_lpt_mirror = flash_lpt_mirror ^ cutlass.Int32(1)",
+            ),
+        )
     if ctx.causal_head_pair:
         # One work item per (head pair, 128-row tile): the same CTA count as
         # the one-head pair grid (``num_bh // 2`` pairs x ``2 * num_m_pairs``
@@ -25761,6 +26506,7 @@ flash_q_mma_tile1 = flash_m_tile1"""
         if ctx.persistent or ctx.segment_tiling
         else (causal_setup_pid if interval_kv else noncausal_setup_pid)
     )
+    causal_item_count = ""
     if ctx.cfg.causal_two_cta:
         active_kv_setup = """
 flash_num_active_kv = (
@@ -25768,6 +26514,11 @@ flash_num_active_kv = (
     elif ctx.is_causal:
         active_kv_setup = """
 flash_num_active_kv = flash_m_tile1 + cutlass.Int32(1)"""
+        if ctx.causal_persistent:
+            # Every walking role binds the count at the top of each item,
+            # after its tile decode (``flex_item_prelude``).
+            causal_item_count = active_kv_setup
+            active_kv_setup = ""
     elif ctx.pruned_interval:
         # Union of the two resident query tiles' contiguous KV intervals. Both
         # tiles' intervals end at (or, for prefix-LM, beyond) their own
@@ -25868,6 +26619,10 @@ flash_num_active_kv = flash_kv_last - flash_kv_first + cutlass.Int32(1)"""
     # epilogue warp needs only the live rows of a ragged query length.
     ctx.flex_item_prelude = ""
     ctx.flex_item_rows = ""
+    if ctx.causal_persistent:
+        ctx.flex_item_prelude = (
+            textwrap.indent(causal_item_count.strip("\n"), "        ") + "\n"
+        )
     if ctx.flex_persistent:
         assert ctx.flex_body
         ctx.flex_item_prelude = (
@@ -26134,20 +26889,21 @@ flash_pvt = _flash_pv_mma.get_slice(flash_mma_tile_coord_v)
         early_first_kv = (
             f"{ctx.kv_loop_bound} - cutlass.Int32(1)" if ctx.desc_kv else "0"
         )
+        early = _flash_fa4_early_item_views(ctx)
         early_q0 = (
-            f"    cute.copy(_flash_tma_q, {ctx.load_q0_view}[None, flash_q_mma_tile0], tQsQ[None, 0],\n"
+            f"    cute.copy(_flash_tma_q, {early.q0}, {early.smem_q}[None, 0],\n"
             "              tma_bar_ptr=storage.q_mbar_ptr.data_ptr() + 0)"
         )
         early_q1 = (
-            f"    cute.copy(_flash_tma_q, {ctx.load_q1_view}[None, flash_q_mma_tile1], tQsQ[None, 1],\n"
+            f"    cute.copy(_flash_tma_q, {early.q1}, {early.smem_q}[None, 1],\n"
             "              tma_bar_ptr=storage.q_mbar_ptr.data_ptr() + 1)"
         )
         early_k0 = (
-            f"    cute.copy(_flash_tma_k, tKgK[None, {early_first_kv}], tKsK[None, 0],\n"
+            f"    cute.copy(_flash_tma_k, {early.k}[None, {early_first_kv}], {early.smem_k}[None, 0],\n"
             "              tma_bar_ptr=storage.kv_mbar_ptr.data_ptr() + 0)"
         )
         early_v0 = (
-            f"    cute.copy(_flash_tma_v, tVgV[None, {early_first_kv}], tVsV[None, 1],\n"
+            f"    cute.copy(_flash_tma_v, {early.v}[None, {early_first_kv}], {early.smem_v}[None, 1],\n"
             "              tma_bar_ptr=storage.kv_mbar_ptr.data_ptr() + 1)"
         )
         early_prologue_load_block = (
@@ -26155,6 +26911,7 @@ flash_pvt = _flash_pv_mma.get_slice(flash_mma_tile_coord_v)
             "# pipeline mbarriers) issues the first work item's Q0/Q1/K/V copies\n"
             "# against the full barriers; the load warp arms them afterwards.\n"
             "if warp_idx == 0:\n"
+            + early.setup
             + _flash_fa4_load_prologue_for_order(
                 ctx.cfg.first_load_order, early_q0, early_k0, early_q1, early_v0
             )
@@ -26569,8 +27326,38 @@ def emit_flash_device_body(
     future tile's load as soon as its ring slot is released, so the K/V load
     latency overlaps the current tile's MMA + softmax, reducing the dominant
     ``long_scoreboard`` stall.
+
+    Warp 0 issues the Q load and every prologue K/V load before it waits
+    for Q, so their latencies overlap (from a cold L2 each is a round trip
+    to DRAM).
+
+    ``cfg.tmem_cols`` is the CTA's tensor-memory allocation: the score tile
+    at column 0 and the output accumulator at half the allocation. With
+    fewer than all the columns (``cute_flash_tmem_cols``) the allocation's
+    base is no longer column 0 for every CTA (two CTAs can share an SM), so
+    the P operand of the PV MMA is rebuilt over the score tile's pointer
+    (``make_fragment_A`` keeps the layout of its argument, not its address),
+    and the CTA gives up its allocation permit as soon as it has its
+    columns: the next CTA of the SM allocates beside it instead of waiting
+    for it to finish.
     """
     hd = head_dim
+    tmem_cols = cfg.tmem_cols
+    assert _flash_tmem_cols_legal(
+        tmem_cols,
+        topology="ws_overlap",
+        s_stage=1,
+        small_biased=False,
+        head_dim=hd,
+    )
+    shared_sm = tmem_cols != FLASH_TMEM_COLUMNS
+    tmem_early_release = "\nflash_tmem.relinquish_alloc_permit()" if shared_sm else ""
+    tmem_late_release = "" if shared_sm else "flash_tmem.relinquish_alloc_permit()\n"
+    p_operand_rebase = (
+        f"\ntOrP = cute.make_tensor(cute.recast_ptr(tStS.iterator, dtype={io_dtype}), tOrP.layout)"
+        if shared_sm
+        else ""
+    )
     relu_output = _flash_output_relu_enabled(output_epilogue)
     relu_store = (
         "\n    _helion_flash_rt.relu_fragment_inplace(flash_reg)" if relu_output else ""
@@ -26595,6 +27382,18 @@ def emit_flash_device_body(
         e2e_res=cfg.e2e_res,
         bias_form=cfg.bias_form,
     )
+    # A per-row KV lower bound: each thread loads its row's bound once for
+    # the CTA's query tile, ahead of the KV loops, which mask every tile with
+    # it (``_flash_kv_iteration``).  The table's batch row is the range
+    # prelude's on the other bodies; this body runs none.
+    row_bound_prelude = ""
+    if score_plan.row_kv_begin_masks:
+        row_bound_prelude = _flash_row_kv_begin_batch_row() + textwrap.dedent(
+            _flash_row_kv_begin_softmax_prelude(score_plan)
+        )
+    # (A row the bound leaves without a key has a zero row sum: a 0 output
+    # row, as on the other bodies.)
+    inv_sum = textwrap.dedent(_flash_ws_inv_sum_source(score_plan))
     lse_store = (
         _flash_lse_store(
             "flash_m_tile * 128 + tidx",
@@ -26648,7 +27447,7 @@ sV = storage.sV.get_tensor(_flash_vsl.outer, swizzle=_flash_vsl.inner)
 flash_tmem_bar = cutlass_pipeline_flash.NamedBarrier(barrier_id=1, num_threads=128)
 flash_tmem = cutlass_utils_flash.TmemAllocator(
     storage.tmem_holding_buf.ptr, barrier_for_retrieve=flash_tmem_bar)
-flash_tmem.allocate(512)
+flash_tmem.allocate({tmem_cols})
 if warp_idx == 0:
     cute_cpasync_flash.prefetch_descriptor(_flash_tma_q)
     cute_cpasync_flash.prefetch_descriptor(_flash_tma_k)
@@ -26727,12 +27526,12 @@ tQgQ = tQgQ_qdl[None, None, 0, flash_bh]
 tKgK = tKgK_kdl[None, None, 0, {_flash_kv_bh_expr(score_plan.kv_group)}]
 tVgV = tVgV_dkl[None, 0, None, {_flash_kv_bh_expr(score_plan.kv_group)}]
 
-flash_tmem.wait_for_alloc()
+flash_tmem.wait_for_alloc(){tmem_early_release}
 flash_tmem_ptr = flash_tmem.retrieve_ptr(cutlass.Float32)
 tStS = cute.make_tensor(flash_tmem_ptr, tStS.layout)
-tOtO = cute.make_tensor(flash_tmem_ptr + 256, tOtO.layout)
+tOtO = cute.make_tensor(flash_tmem_ptr + {tmem_cols // 2}, tOtO.layout)
 tP = cute.make_tensor(tStS.iterator, _flash_ptl.outer)
-tOrP = flash_pvt.make_fragment_A(tP)
+tOrP = flash_pvt.make_fragment_A(tP){p_operand_rebase}
 
 cS = cute.make_identity_tensor((128, 128))
 tScS = flash_qkt.partition_C(cS)
@@ -26761,7 +27560,6 @@ if warp_idx == 0:
     flash_q_empty = flash_q_prod.acquire_and_advance()
     cute.copy(_flash_tma_q, tQgQ[None, flash_m_tile], tQsQ[None, flash_q_empty.index],
               tma_bar_ptr=flash_q_empty.barrier)
-flash_q_full = flash_q_cons.wait_and_advance()
 
 flash_row_max = cutlass.Float32(-cutlass.Float32.inf)
 flash_row_sum = cutlass.Float32(0.0)
@@ -26782,18 +27580,21 @@ if warp_idx == 0:
         flash_v_empty = flash_v_prod.acquire_and_advance()
         cute.copy(_flash_tma_v, tVgV[None, flash_pf], tVsV[None, flash_v_empty.index],
                   tma_bar_ptr=flash_v_empty.barrier)
+# The Q wait follows the prologue's K/V issues: warp 0 has issued Q and
+# every prologue K/V load before it blocks.
+flash_q_full = flash_q_cons.wait_and_advance()
 
+{row_bound_prelude}
 {loop_body}
 
 if warp_idx == 0:
     flash_acc_empty.commit()
 flash_q_full.release()
 
-flash_tmem.relinquish_alloc_permit()
-flash_acc_full = flash_acc_cons.wait_and_advance()
+{tmem_late_release}flash_acc_full = flash_acc_cons.wait_and_advance()
 flash_o_full = flash_mma_o_cons.wait_and_advance()
 
-flash_inv_sum = cutlass.Float32(1.0) / flash_row_sum
+{inv_sum}
 gO = cute.flat_divide(_flash_mOt, cute.select((128, {hd}, 128), mode=[0, 1]))
 tOgO_mma = flash_pvt.partition_C(gO)[None, None, None, flash_m_tile, 0, flash_bh]
 flash_epi_tiler = ((cute.size(tOtO, mode=[0, 0]), cute.size(tOtO, mode=[0, 1])),)
@@ -27762,6 +28563,16 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         # fa4 pair body and the single-tile body's cooperative pair), the
         # families the resolver pins every flex plan to.
         return False
+    if (
+        score_plan.row_bound_sentinel_start
+        and cfg.topology == "ws_overlap"
+        and cfg.s_stage == 1
+    ):
+        # The single-warpgroup body lowers the per-row KV bound for kernels
+        # that start their running max from -inf. One KV tile never gets
+        # here (the detectors keep such a kernel on the generic lowering);
+        # this declines a config that pins the body at more tiles.
+        return False
     if head_dim_v != head_dim and (
         cfg.topology != "fa4"
         or cfg.pipeline_family != "fa4"
@@ -27819,11 +28630,15 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         )
     ):
         bias_arg = bias_args[0]
+        # The grid has the batch heads on y, where CUDA takes 65,535: more
+        # launch flat in x.
+        small_flat_grid = not flash_grid_yz_legal(batch)
         codegen_state.wrapper_plans.append(
             {
                 "kind": "helion_small_biased_attention",
                 "batch": batch,
                 "seq": seq,
+                **({"flat_grid": True} if small_flat_grid else {}),
             }
         )
         df.placeholder_args.update(
@@ -27839,6 +28654,8 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
             seq=seq,
             head_dim=head_dim,
             io_dtype=io_dtype_str,
+            v_storage_k_major=plan.v_storage_k_major,
+            flat_grid=small_flat_grid,
         ).statements
         df.preamble = []
         return True
@@ -28051,6 +28868,14 @@ def codegen_attention_flash(cg: GenerateAST) -> bool:
         "use_cga2_local_cta": cfg.use_cga2_local_cta,
         "use_clc_scheduler": cfg.use_clc_scheduler,
         "clc_heads_per_batch": cfg.clc_heads_per_batch,
+        # (The CLC grid whose heads split CUDA would reject launches flat in
+        # x; the other grids keep their plan.)
+        **(
+            {"clc_flat_grid": True}
+            if cfg.use_clc_scheduler
+            and flash_clc_grid_is_flat(batch, cfg.clc_heads_per_batch)
+            else {}
+        ),
         "local_tma_partition": cfg.local_tma_partition,
     }
     if kv_group != 1:

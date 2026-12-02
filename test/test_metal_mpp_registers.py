@@ -6,6 +6,7 @@ in registers, the lanes' elements at layouts factored into lane bases
 from __future__ import annotations
 
 import dataclasses
+from fractions import Fraction
 import re
 from types import SimpleNamespace
 from unittest import mock
@@ -15,37 +16,54 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import bit_windows
 from helion._compiler.metal import coop_layout
 from helion._compiler.metal import mpp_registers
+from helion._compiler.metal.affine_fold import Affine
+from helion._compiler.metal.affine_fold import Fact
 from helion._testing import TestCase
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
+from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import nvfp4_cpu_args
 from helion._testing.metal_fragment import nvfp4_rows
 from helion._testing.metal_fragment import seeded_rhs
+from helion._testing.metal_registers import affine_gated_mm
+from helion._testing.metal_registers import apart_mm
 from helion._testing.metal_registers import bounded_k_mm
 from helion._testing.metal_registers import copying_mm
 from helion._testing.metal_registers import counted_mm
 from helion._testing.metal_registers import dequant_forms_mm
+from helion._testing.metal_registers import early_a_mm
+from helion._testing.metal_registers import early_b_mm
 from helion._testing.metal_registers import filled_mm
 from helion._testing.metal_registers import free_cols_mm
+from helion._testing.metal_registers import gated_mm
 from helion._testing.metal_registers import inner_tiled_mm
 from helion._testing.metal_registers import inner_tiled_weight_mm
 from helion._testing.metal_registers import long_k_mm
+from helion._testing.metal_registers import mixed_gated_mm
 from helion._testing.metal_registers import mm_and_double
+from helion._testing.metal_registers import narrowed_gated_mm
 from helion._testing.metal_registers import offset_k_mm
 from helion._testing.metal_registers import register_config
+from helion._testing.metal_registers import rewriting_mm
 from helion._testing.metal_registers import row_scaled_mm
 from helion._testing.metal_registers import rowsum_mm
+from helion._testing.metal_registers import scaled_gated_mm
+from helion._testing.metal_registers import seed_join_mm
+from helion._testing.metal_registers import seed_read_mm
 from helion._testing.metal_registers import shifted_x_mm
+from helion._testing.metal_registers import silu_gated_mm
 from helion._testing.metal_registers import staged_apart_mm
 from helion._testing.metal_registers import transposed_out_mm
 from helion._testing.metal_registers import two_acc_mm
 from helion._testing.metal_registers import unread_x
 from helion.autotuner.config_spec import DEFAULT_NUM_WARPS
+from helion.runtime import capture_metal_launches
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
@@ -332,8 +350,8 @@ class TestRegisterCodegen(TestCase):
                 self.assertIn(
                     "_mst_tile_float[_mst0_r * _mst0_ld + _mst0_k + 0] = ", loop
                 )
-                self.assertIn("auto mask_1 = true;", loop)
-                self.assertIn("auto mask_2 = true;", loop)
+                # Every tile is whole: no staged element's mask tests anything.
+                self.assertNotRegex(loop, r"auto mask_\d+ = (?!true;)")
                 self.assertRegex(
                     loop, r"_mr_b0\[0\] = _mst_tile_float\[\(_mst0_n0 \+ 0 \+ _mrl\d+\)"
                 )
@@ -572,12 +590,14 @@ class TestRegisterCodegen(TestCase):
     def test_view_too_deep(self) -> None:
         """Where the view's 8-row op would take too many steps (a K tile of
         512 is 32 steps of 16), x goes into registers beside the weight:
-        the two-register op takes 16 steps of 32."""
+        the two-register op takes 16 steps of 32, in two chunks of 8
+        (``MAX_UNROLLED_STEPS``)."""
         args = affine_args(4, 32, 8, 64, 1024)
         msl = render_msl(affine_mm, args, register_config([16, 16, 512]))
         loop = self._assert_registers(msl)
         self.assertIn("matmul2d_descriptor(16, 16, 32, false, true, false,", msl)
-        self.assertEqual(_runs(loop, "_mr_a", "_mr_b"), list(range(16)))
+        self.assertIn("for (short _fc = 0; _fc < 2; _fc++) {", loop)
+        self.assertEqual(_runs(loop, "_mr_a", "_mr_b"), list(range(8)))
 
     def test_view_tail(self) -> None:
         """Over a K tail a view's step past the tile's live K is skipped."""
@@ -805,7 +825,8 @@ class TestRegisterSplit(TestCase):
                 f"acc[{e}] += _frag_split[(_s * 8 + {e}) * 32 + _mpp_lane];", tail
             )
         self.assertIn("for (uint _s = 0; _s < 7; _s++) {", tail)
-        self.assertIn("if (_frag_sg == 0 && ((mask_0 & mask_1))) {", tail)
+        # SIMD group 0 stores the sums; whole tiles need no mask.
+        self.assertRegex(tail, r"if \(_frag_sg == 0\) \{\n\s*out\[")
         # x read as a device view at 8 rows: each SIMD group's tile offset.
         args = affine_args(6, 128, 8, 64, 4096)
         msl = render_msl(affine_mm, args, register_config([16, 16, 128], num_warps=16))
@@ -900,19 +921,20 @@ class TestRegisterSplit(TestCase):
 
     def test_fill_and_accumulators(self) -> None:
         """Under a split only the first SIMD group starts from a fill other
-        than 0, and one combine after the K loop adds up each of its
-        accumulators, each at its own slots."""
+        than 0, and after the K loop one combine per accumulator adds it up,
+        each through one accumulator's slots."""
         x = torch.randn(16, 256).to(torch.float16)
         y = torch.randn(256, 32)
         config = register_config([16, 32, 32], num_warps=4)
         msl = render_msl(filled_mm, (x, y), config)
         self.assertIn("acc[_e] = (_frag_sg == 0 ? 0.5f : 0.0f);", msl)
         msl = render_msl(two_acc_mm, (x, y, torch.randn(256, 32)), config)
-        self.assertEqual(msl.count("threadgroup_barrier("), 2)
+        self.assertEqual(msl.count("threadgroup_barrier("), 4)
+        self.assertIn("threadgroup float _frag_split[1536];", msl)
         for line in (
-            "_frag_split[((_frag_sg - 1) * 32 + 0) * 32 + _mpp_lane] = a[0];",
-            "_frag_split[((_frag_sg - 1) * 32 + 16) * 32 + _mpp_lane] = b[0];",
-            "b[15] += _frag_split[(_s * 32 + 31) * 32 + _mpp_lane];",
+            "_frag_split[((_frag_sg - 1) * 16 + 0) * 32 + _mpp_lane] = a[0];",
+            "_frag_split[((_frag_sg - 1) * 16 + 0) * 32 + _mpp_lane] = b[0];",
+            "b[15] += _frag_split[(_s * 16 + 15) * 32 + _mpp_lane];",
         ):
             self.assertIn(line, msl)
 
@@ -963,6 +985,427 @@ class TestRegisterSplit(TestCase):
                 self.assertIn(
                     "threadgroup float _mst_tile_float" if threads else "_mr_b", msl
                 )
+
+
+def _nax_right(atom: coop_layout.Atom, on_gpu: bool) -> coop_layout.Layout:
+    """The M4's layout with the right input of an M5 Max's, as probed there
+    (MLX's M5 GEMM fragments): lane ``l`` holds K positions ``kb .. kb + 3`` of
+    N ``nb + 8 q``, ``kb = 4 (l & 1) + 8 ((l >> 3) & 1)`` and ``nb = ((l >> 1) &
+    1) + 2 ((l >> 2) & 1) + 4 ((l >> 4) & 1)``."""
+    probed = coop_layout.blocked_layout(atom)
+    if atom.right_device:
+        return probed
+    lanes = []
+    for lane in range(32):
+        kb = 4 * (lane & 1) + 8 * ((lane >> 3) & 1)
+        nb = ((lane >> 1) & 1) + 2 * ((lane >> 2) & 1) + 4 * ((lane >> 4) & 1)
+        lanes.append(
+            tuple((kb + j, 8 * q + nb) for q in range(atom.n // 8) for j in range(4))
+        )
+    return dataclasses.replace(probed, right=tuple(lanes))
+
+
+class TestCodeWindows(TestCase):
+    """A lane's run of packed codes read from one window of words
+    (``bit_windows``)."""
+
+    def test_windows(self) -> None:
+        """On an M5's layout (mocked), each lane's 4 adjacent K positions of a
+        weight row read their codes from one window: the words its first
+        code's bit lies in, shifted right by that bit's offset in its word,
+        the codes its bits at 0, b, 2b and 3b.  A word that may be the last
+        code's next word is read clamped as that code reads it (3, 5 and 7
+        bits; 6-bit runs end in their last code's word); 7-bit runs take a
+        ``ulong`` of three words.  The elements keep no division, remainder
+        or word load of their own."""
+        for bits, window, clamped in (
+            (3, "uint", "_mbw0_w + 1"),
+            (5, "uint", "_mbw0_w + 1"),
+            (6, "uint", None),
+            (7, "ulong", "_mbw0_w + 2"),
+        ):
+            with self.subTest(bits=bits):
+                args = affine_args(bits, 128, 32, 64, 1024)
+                config = register_config([32, 32, 128], num_warps=8)
+                with mock.patch.object(mpp_registers, "layout", _nax_right):
+                    loop = _k_loop(render_msl(affine_mm_f16, args, config))
+                # 8 steps of 16, each a window per row of the lane's 4.
+                names = re.findall(rf"const {window} (_mbw\d+) = \(", loop)
+                self.assertEqual(len(names), 32)
+                codes = re.findall(
+                    r"static_cast<int>\(\(\((_mbw\d+) >> (\d+)\) & (\d+)\)\)", loop
+                )
+                self.assertEqual(len(codes), 8 * 16)
+                for name in names:
+                    self.assertEqual(
+                        [(int(o), int(m)) for n, o, m in codes if n == name],
+                        [(bits * j, (1 << bits) - 1) for j in range(4)],
+                    )
+                for absent in ("floor_divide", "remainder", "w["):
+                    self.assertNotIn(absent, loop)
+                self.assertIn(
+                    f"const int _mbw0_x = ((_mrl0 * {bits}) + (offset_2 * {bits}));",
+                    loop,
+                )
+                self.assertEqual(
+                    clamped is not None,
+                    f"metal::min({clamped}, {1024 * bits // 16 - 1})" in loop,
+                )
+                if bits == 6:
+                    self.assertIn(
+                        "const uint _mbw0 = (uint(_mbw0_p[_mbw0_w]) | "
+                        "(uint(_mbw0_p[_mbw0_w + 1]) << 16)) >> (_mbw0_x & 15);",
+                        loop,
+                    )
+
+    def test_windows_read_through_a_device_pointer(self) -> None:
+        """A window loads its words through a ``const device`` pointer, which
+        MLX's ``constant`` binding of a small input cannot take: the packed
+        weight is among the kernel's device reads, which export checks
+        (``export._check_mlx_buffers``)."""
+        args = affine_args(3, 128, 32, 64, 1024)
+        config = register_config([32, 32, 128], num_warps=8)
+        with mock.patch.object(mpp_registers, "layout", _nax_right):
+            (launch,) = capture_metal_launches(affine_mm_f16, args, config)
+        source = launch.msl.render()
+        self.assertTrue("const device ushort* _mbw0_p" in source, "no window")
+        self.assertIn("w", launch.msl.device_views)
+
+    def test_word_forms(self) -> None:
+        """On an M5's layout (mocked), windows over 8-bit words, three bytes
+        whose last is read clamped to the row as the last code reads its next
+        word, and over 16-bit words a row holds one more of, whose next word
+        reads unclamped."""
+        for words, padded, line in (
+            (
+                torch.uint8,
+                False,
+                (
+                    "const uint _mbw0 = (uint(_mbw0_p[_mbw0_w]) | (uint(_mbw0_p[_mbw0_w "
+                    "+ 1]) << 8) | (uint(_mbw0_p[metal::min(_mbw0_w + 2, 639)]) << 16)) "
+                    ">> (_mbw0_x & 7);"
+                ),
+            ),
+            (
+                torch.int16,
+                True,
+                (
+                    "const uint _mbw0 = (uint(_mbw0_p[_mbw0_w]) | (uint(_mbw0_p[_mbw0_w "
+                    "+ 1]) << 16)) >> (_mbw0_x & 15);"
+                ),
+            ),
+        ):
+            with self.subTest(words=words):
+                args = affine_args(5, 64, 32, 64, 1024, words=words, padded=padded)
+                config = register_config([32, 32, 128], num_warps=8)
+                with mock.patch.object(mpp_registers, "layout", _nax_right):
+                    loop = _k_loop(render_msl(affine_mm_f16, args, config))
+                self.assertEqual(len(re.findall(r"const uint _mbw\d+ = \(", loop)), 32)
+                self.assertIn(line, loop)
+                for absent in ("floor_divide", "remainder", "w["):
+                    self.assertNotIn(absent, loop)
+
+    def test_kept_reads(self) -> None:
+        """Codes that no window serves keep their elements' reads: on the
+        M4's layout a lane's codes of a row lie 8 K positions apart, a
+        5-word window for two 6-bit codes; 4-bit codes don't straddle and
+        their shifts fold to constants already."""
+        for bits in (4, 6):
+            with self.subTest(bits=bits):
+                args = affine_args(bits, 128, 32, 64, 1024)
+                loop = _k_loop(
+                    render_msl(
+                        affine_mm_f16, args, register_config([32, 32, 128], num_warps=8)
+                    )
+                )
+                self.assertNotIn("_mbw", loop)
+                self.assertIn("w[", loop)
+                self.assertEqual("floor_divide" in loop, bits == 6)
+
+    def test_plan(self) -> None:
+        """A window loads fewer words than its codes would, two each, and
+        fits a ``ulong``; a word it clamps, which another lane's code may
+        read unclamped, takes the facts' proof that no code's first word
+        lies past the clamp."""
+        facts = {
+            "r": Fact(1, 0, 63),
+            "_mrl0": Fact(4, 0, 12),
+            "offset_2": Fact(128, 0, 896),
+        }
+
+        def run(
+            bits: int, offsets: list[int], clamp: int | None = 319, **extra: Fact
+        ) -> list[bit_windows.Window]:
+            codes = [
+                [
+                    bit_windows.Code(
+                        f"q{i}",
+                        "w",
+                        "ushort",
+                        16,
+                        Affine.term("r", 1024 * bits // 16),
+                        Affine(
+                            Fraction(offset),
+                            (("_mrl0", Fraction(bits)), ("offset_2", Fraction(bits))),
+                        ),
+                        bits,
+                        None if clamp is None else Affine.of(clamp),
+                    )
+                ]
+                for i, offset in enumerate(offsets)
+            ]
+            names = iter(f"_w{i}" for i in range(99))
+            return bit_windows.plan_windows(
+                codes, {**facts, **extra}, lambda: next(names)
+            )
+
+        (window,) = run(5, [0, 5, 10, 15])
+        self.assertEqual((window.count, window.clamped), (2, (False, True)))
+        self.assertEqual(
+            window.members, ((0, "q0", 0), (1, "q1", 5), (2, "q2", 10), (3, "q3", 15))
+        )
+        (window,) = run(6, [0, 6, 12, 18], clamp=383)
+        self.assertEqual((window.count, window.clamped), (2, (False, False)))
+        # Unbounded offsets: the clamped word goes unproven, an unclamped
+        # one needs no proof.
+        unbounded = {"offset_2": Fact(128, 0, None)}
+        self.assertEqual(run(5, [0, 5, 10, 15], **unbounded), [])
+        (window,) = run(5, [0, 5, 10, 15], clamp=None, **unbounded)
+        self.assertEqual(window.clamped, (False, False))
+        # A 5-bit code that may straddle takes its own two words; a 6-bit
+        # one whose first bit is 0 or 8 of a word never straddles: one.
+        self.assertEqual(run(5, [0]), [])
+        (window,) = run(6, [0], clamp=383)
+        self.assertEqual(window.count, 1)
+        # Two codes 48 bits apart, as an M4's lane holds them, from any even
+        # bit of a word: five words.
+        m4 = {"_mrl0": Fact(1, 0, 7)}
+        self.assertEqual(run(6, [0, 48], clamp=383, **m4), [])
+
+
+class TestRolledSteps(TestCase):
+    """A K iteration unrolls at most ``MAX_UNROLLED_STEPS`` steps of its
+    register runs; past it a run loops over chunks of its steps
+    (``mpp_registers.emit_register_run``)."""
+
+    def test_unrolled_chunk(self) -> None:
+        """Up to 8 steps of a K iteration's runs unroll; past them each run
+        unrolls the largest divisor of its steps within its share of 8, in
+        proportion to its steps."""
+        self.assertEqual(
+            [mpp_registers.unrolled_chunk(s, 8) for s in (2, 2, 4)], [2, 2, 4]
+        )
+        self.assertEqual(mpp_registers.unrolled_chunk(16, 16), 8)
+        self.assertEqual(mpp_registers.unrolled_chunk(8, 16), 4)
+        self.assertEqual(mpp_registers.unrolled_chunk(6, 12), 3)
+        self.assertEqual(mpp_registers.unrolled_chunk(4, 32), 1)
+
+    def test_chunks(self) -> None:
+        """Two runs of 4 steps stay unrolled; two runs of 8 loop over two
+        chunks of 4 each, each step's ``_fs`` its chunk's start plus its
+        place; one run of 16 steps loops over two chunks of 8."""
+        x = torch.randn(32, 512).to(torch.float16)
+        y, z = torch.randn(512, 32), torch.randn(512, 32)
+        msl = render_msl(two_acc_mm, (x, y, z), register_config([32, 32, 64]))
+        self.assertNotIn("_fc", msl)
+        msl = render_msl(two_acc_mm, (x, y, z), register_config([32, 32, 128]))
+        self.assertEqual(msl.count("for (short _fc = 0; _fc < 2; _fc++) {"), 2)
+        self.assertIn("const short _fs = _fc * 4 + 3;", msl)
+        self.assertNotIn("_fc * 4 + 4", msl)
+        args = affine_args(4, 32, 32, 64, 1024)
+        msl = render_msl(affine_mm, args, register_config([32, 32, 256]))
+        self.assertEqual(msl.count("#pragma clang loop unroll(disable)"), 1)
+        self.assertIn("const short _fs = _fc * 8 + 7;", msl)
+
+    def test_windows(self) -> None:
+        """A rolled chunk's steps still read their packed codes from windows
+        (``bit_windows``), the chunk index folded into the first code's bit:
+        6-bit codes over 16 steps on an M5's layout (mocked)."""
+        args = affine_args(6, 128, 32, 64, 1024)
+        config = register_config([32, 32, 256], num_warps=4)
+        with mock.patch.object(mpp_registers, "layout", _nax_right):
+            loop = _k_loop(render_msl(affine_mm_f16, args, config))
+        self.assertEqual(loop.count("for (short _fc = 0; _fc < 2; _fc++) {"), 1)
+        self.assertEqual(len(re.findall(r"const uint _mbw\d+ = \(", loop)), 32)
+        self.assertIn(
+            "const int _mbw0_x = (((_fc * 768) + (_mrl0 * 6)) + (offset_2 * 6));", loop
+        )
+        for absent in ("floor_divide", "remainder", "w["):
+            self.assertNotIn(absent, loop)
+
+
+class TestPartners(TestCase):
+    """An element-wise epilogue over the results of two ops of one type
+    (``mpp_matmul._classify_partner_uses``)."""
+
+    def _args(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.randn(32, 128).to(torch.float16),
+            torch.randn(128, 32),
+            torch.randn(128, 32),
+        )
+
+    def test_read_at_the_slot(self) -> None:
+        """The element loop runs over the first accumulator and reads the
+        second at its own slot, with no materialization: in a register run,
+        unsplit and split over 2 SIMD groups (which the kernel's
+        ``register_splits`` fact allows, though the fragment lowering refuses
+        the kernel), and on the staged op."""
+        for name, config, threads in (
+            ("register", register_config([32, 32, 32]), "(4, 8, 1)"),
+            (
+                "split",
+                register_config([32, 32, 32], [1, 1, 32], num_warps=2),
+                "(32, 1, 2)",
+            ),
+            ("staged", helion.Config(block_sizes=[32, 32, 32], num_warps=4), None),
+        ):
+            with self.subTest(name):
+                msl = render_msl(gated_mm, self._args(), config)
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertIn("static_cast<half>(b[_ei])", msl)
+                if threads is not None:
+                    self.assertIn(f"required_threads_per_threadgroup{threads}", msl)
+        bound = gated_mm.bind(self._args())
+        self.assertTrue(bound.config_spec.backend_facts.register_splits)
+
+    def test_one_layout(self) -> None:
+        """Partners take one run, which keeps their ops of one type: a staged
+        vector on the first keeps both on the staged op on a launch of
+        several SIMD groups (grid runs for all or none), and on one SIMD
+        group both take register runs; where the affine split takes the
+        first's float op, neither takes it."""
+        x = torch.randn(32, 256).to(torch.float16)
+        y, z, v = torch.randn(256, 64), torch.randn(256, 64), torch.randn(4, 64)
+        for name, config, run in (
+            ("grid", register_config([32, 64, 64], [8, 16, 1]), "execution_simdgroups"),
+            ("register", register_config([32, 32, 32]), "execution_simdgroup>"),
+        ):
+            with self.subTest(name):
+                msl = render_msl(scaled_gated_mm, (x, y, z, v), config)
+                self.assertIn("_mpp_vec", msl)
+                self.assertNotIn("_mst_tile", msl)
+                self.assertIn(run, msl)
+                self.assertIn("static_cast<half>(b[_ei])", msl)
+                self.assertNotIn("_mpp_mat", msl)
+        args = (*affine_args(4, 32, 16, 64, 512), torch.randn(512, 64))
+        for name, config in (
+            ("register", register_config([16, 32, 32])),
+            ("split", register_config([16, 32, 32], [1, 1, 32], num_warps=2)),
+        ):
+            with (
+                self.subTest(name),
+                mock.patch.object(
+                    mpp_registers, "affine_split_enabled", return_value=True
+                ),
+            ):
+                msl = render_msl(affine_gated_mm, args, config)
+                self.assertNotIn("_mr_ones", msl)
+                self.assertIn("static_cast<half>(b[_ei])", msl)
+
+    def test_unread_together(self) -> None:
+        """Two ops of one layout key whose results no op reads together aren't
+        partners: the first keeps its affine split beside the second's float
+        op."""
+        args = (
+            *affine_args(4, 32, 32, 64, 256),
+            torch.randn(256, 64),
+            torch.randn(4, 64),
+        )
+        with mock.patch.object(
+            mpp_registers, "affine_split_enabled", return_value=True
+        ):
+            msl = render_msl(apart_mm, args, register_config([32, 32, 32]))
+        self.assertIn("_mr_ones", msl)
+        self.assertNotIn("[_ei]", msl)
+
+    def test_register_types_apart(self) -> None:
+        """Float operands whose register runs take two types (the gate's
+        weight rounded to half) aren't partners: the epilogue reads both
+        results through materializations, on one SIMD group and with the K
+        loop split over two."""
+        x = torch.randn(32, 256).to(torch.float16)
+        y, z = torch.randn(256, 32), torch.randn(256, 32)
+        for config in (
+            register_config([32, 32, 32]),
+            register_config([32, 32, 32], [1, 1, 32], num_warps=2),
+        ):
+            with self.subTest(config=config):
+                msl = render_msl(narrowed_gated_mm, (x, y, z), config)
+                self.assertIn(
+                    "get_right_input_cooperative_tensor<half, half, float>", msl
+                )
+                self.assertIn(
+                    "get_right_input_cooperative_tensor<half, float, float>", msl
+                )
+                self.assertNotIn("[_ei]", msl)
+                self.assertIn("_mpp_mat", msl)
+
+    def test_partner_seed(self) -> None:
+        """A value one partner's op updates in place, its seed, reaches the
+        other's element loop through its snapshot, never the accumulator
+        read at its slot after the op: a + b0 beside a b reads b0's
+        materialization, which an element loop refuses, as before the
+        partners."""
+        x = torch.randn(32, 64).to(torch.float16)
+        y, z = torch.randn(64, 32), torch.randn(64, 32)
+        for config in (
+            register_config([32, 32, 32]),
+            helion.Config(block_sizes=[32, 32, 32], num_warps=4),
+        ):
+            with (
+                self.subTest(config=config),
+                self.assertRaisesRegex(
+                    exc.BackendUnsupported, "materialized MPP result"
+                ),
+            ):
+                render_msl(seed_read_mm, (x, y, z), config)
+
+    def test_seed_beside_partners(self) -> None:
+        """An op reading partners and one's seed, directly or through a value
+        computed from it, stays apart from them (its readers read a and b's
+        materializations: a b + b0, a b + (b0 + 1)), and a partner
+        read at its slot inside a cast takes its value type (decltype(+g[_ei])),
+        not the reference."""
+        x = torch.randn(32, 64).to(torch.float16)
+        y, z = torch.randn(64, 32), torch.randn(64, 32)
+        for config in (
+            register_config([32, 32, 32]),
+            helion.Config(block_sizes=[32, 32, 32], num_warps=4),
+        ):
+            with self.subTest(config=config):
+                msl = render_msl(seed_join_mm, (x, y, z), config)
+                self.assertIn("_mpp_mat", msl)
+                self.assertNotIn("[_ei]", msl)
+                msl = render_msl(silu_gated_mm, (x, y, z), config)
+                self.assertIn("decltype(+g[_ei])", msl)
+                self.assertIsNone(re.search(r"decltype\(\w+\[_ei\]\)", msl))
+
+    def test_kept_apart(self) -> None:
+        """Ops of one type whose results an op reads together stay apart where
+        the owner's element loop, after every op's write, can't evaluate it:
+        a value read from either partner's carry before its op writes it
+        (its snapshot read instead), and an epilogue reading a tensor the
+        kernel writes after it (its results materialized)."""
+        x = torch.randn(32, 64).to(torch.float16)
+        y, z = torch.randn(64, 32), torch.randn(64, 32)
+        config = helion.Config(block_sizes=[32, 32, 32], num_warps=4)
+        for kernel, args in (
+            (early_a_mm, (x, y, z)),
+            (early_b_mm, (x, y, z)),
+            (rewriting_mm, (x, y, z, torch.randn(32, 32))),
+        ):
+            with self.subTest(kernel.name):
+                msl = render_msl(kernel, args, config)
+                self.assertNotIn("[_ei]", msl)
+                self.assertIn("_mpp_mat", msl)
+
+    def test_other_types(self) -> None:
+        """Ops of two types may lay their elements out differently: the
+        epilogue reads both results through materializations."""
+        msl = render_msl(mixed_gated_mm, self._args(), register_config([32, 32, 32]))
+        self.assertIn("_mpp_mat", msl)
+        self.assertNotIn("[_ei])", msl)
 
 
 if __name__ == "__main__":

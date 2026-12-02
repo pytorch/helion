@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
@@ -64,15 +65,37 @@ def full_sum_plan(numel: int) -> FullSumPlan | None:
 def _reciprocal_factor(divisor: object) -> float | None:
     """ATen's multiplier for ``tensor / divisor`` with a host number.
 
-    ``div_true_kernel_cuda`` turns a CPU scalar divisor into ``a *
-    (opmath_t(1) / scalar_value<opmath_t>(divisor))``, FP32 arithmetic for an
-    FP32 tensor (the wrapped ``int`` or ``float`` is cast to FP32 first).
-    ``None`` for anything that is not a plain Python number.
+    ``div_true_kernel_cuda`` multiplies by the reciprocal of a CPU scalar
+    divisor, which it takes in FP64 and narrows: ``inv_b =
+    static_cast<opmath_t>(high_prec_t(1.0) / iter.scalar_value<high_prec_t>(2))``
+    with ``high_prec_t = double``, then ``MulFunctor<opmath_t>``, FP32 for an
+    FP32 tensor (``BinaryDivTrueKernel.cu`` at the audited revision, and
+    since pytorch/pytorch#169507; before it the reciprocal was one over the
+    divisor's FP32 value).
+
+    ``None`` for anything that is not a plain Python number. Of an instance
+    of a subclass ATen reads the value it stores (``PyFloat_AS_DOUBLE``, the
+    digits of an ``int``), which its ``__float__`` or ``__index__`` need not
+    return, so that value is read here as well. An ``int`` is taken from
+    -2**63 up to 2**64, the integers ATen wraps; one outside is ``None``,
+    for the statement to raise ATen's error.
     """
-    if not isinstance(divisor, (int, float)) or isinstance(divisor, bool):
+    kind = type(divisor)
+    if kind is bool:
         return None
-    scalar = torch.tensor(float(divisor), dtype=torch.float32)
-    return float((torch.tensor(1.0, dtype=torch.float32) / scalar).item())
+    if issubclass(kind, float):
+        wrapped = float.__float__(cast("float", divisor))
+    elif issubclass(kind, int):
+        stored = int.__index__(cast("int", divisor))
+        if not -(2**63) <= stored < 2**64:
+            return None
+        wrapped = float(stored)
+    else:
+        return None
+    reciprocal = torch.tensor(1.0, dtype=torch.float64) / torch.tensor(
+        wrapped, dtype=torch.float64
+    )
+    return float(reciprocal.to(torch.float32).item())
 
 
 def try_full_sum(
@@ -81,19 +104,38 @@ def try_full_sum(
     mean: bool,
     _launcher: Callable[..., object],
     divisor: object = None,
+    divisor_fn: Callable[[], object] | None = None,
 ) -> torch.Tensor | None:
     """Return the sum/mean as a fresh 0-d tensor, or ``None`` to run the original.
 
-    ``divisor`` is the host number of a ``torch.sum(x) / divisor`` site: the
-    result is ``sum * (1 / divisor)`` in FP32 exactly as ATen computes that
-    quotient. Unsupported dispatch, gradients, dtypes, layouts, alignments,
-    lengths, divisors and library builds keep the exact original call.
+    The divisor is the host number of a ``torch.sum(x) / divisor`` site: the
+    result is the sum times the FP32 reciprocal that ATen multiplies by
+    (``_reciprocal_factor``). Unsupported dispatch, gradients, dtypes, layouts, alignments,
+    lengths, divisors and library builds keep the exact original call. The
+    library build is asked first, as in ``try_paired_sum_cast``: on an
+    unaudited build the proofs below would only cost host time on every call.
+
+    Generated code passes the divisor as ``divisor_fn``, which is not called
+    on an unaudited build or under a mode of the caller: the statement then
+    evaluates its divisor once, in its own order. Otherwise it is called
+    before the proofs below, which is where ``divisor``, the value that a
+    file generated before this form passes, was evaluated: ahead of the sum,
+    and once more by the statement of a call that the proofs decline
+    (KNOWN_GAPS.md, cute-full-sum-evaluates-its-divisor-early).
     """
-    factor: float | None = None
-    if divisor is not None:
-        factor = _reciprocal_factor(divisor)
-        if mean or factor is None:
+    if not _compatible_aten_sum():
+        return None
+    scaled = divisor is not None or divisor_fn is not None
+    if divisor_fn is not None:
+        # A mode that is active now would see the divisor's metadata calls
+        # here and again in the statement. This check can only decline; the
+        # one below also sees a mode that the divisor's own code installs.
+        if (
+            torch._C._is_torch_function_mode_enabled()
+            or _get_current_dispatch_mode_stack()
+        ):
             return None
+        divisor = divisor_fn()
     if (
         torch._C._is_torch_function_mode_enabled()
         or _get_current_dispatch_mode_stack()
@@ -104,6 +146,13 @@ def try_full_sum(
         or torch.Tensor.new_empty is not torch._C.TensorBase.new_empty
     ):
         return None
+    # After the dispatch state: the reciprocal is computed with tensors, which
+    # a mode of the caller would see (and a device mode would move or refuse).
+    factor: float | None = None
+    if scaled:
+        factor = _reciprocal_factor(divisor)
+        if mean or factor is None:
+            return None
     if (
         not _ordinary_tensor(tensor)
         or tensor.device.type != "cuda"
@@ -115,7 +164,7 @@ def try_full_sum(
     ):
         return None
     plan = full_sum_plan(tensor.size(0))
-    if plan is None or not _compatible_aten_sum():
+    if plan is None:
         return None
     from ..._compiler.cute.full_sum_runtime import full_sum_kernel
 
@@ -132,7 +181,7 @@ def try_full_sum(
         plan.numel,
         plan.width,
         factor,
-        mean or divisor is not None,
+        mean or scaled,
         block=(plan.width, 1, 1),
     )
     return output.view(())

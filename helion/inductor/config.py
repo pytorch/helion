@@ -12,12 +12,24 @@ import sys
 import typing
 from typing import Literal
 
+from torch._environment import is_fbcode
 from torch.utils._config_module import install_config_module
 
 from .._compiler.backend_registry import get_backend
 from .._compiler.backend_registry import list_backends
 from ..runtime.settings import _env_get_literal
-from ..runtime.settings import _get_backend
+
+
+def _default_backend() -> Literal["triton", "cute"]:
+    """backend's default: "cute" unless HELION_BACKEND names another backend,
+    which gives "triton" (tileir included); an unknown name raises. Unset or
+    empty, where a @helion.kernel without backend= is Triton's,
+    helion.inductor's kernels are CuTe's."""
+    backend = _env_get_literal(
+        "HELION_BACKEND", "cute", mapping={name: name for name in list_backends()}
+    )
+    return "cute" if backend == "cute" else "triton"
+
 
 # Lower matmuls natively (dot reductions) and emit them as Helion. A matmul that
 # HelionChoices declines when lowering (dynamic shapes, dims of size 1, the
@@ -27,10 +39,9 @@ from ..runtime.settings import _get_backend
 # epilogue), fails the compile with Unsupported.
 native_matmul: bool = True
 # The generated kernels' @helion.kernel(backend=...): "triton" or "cute", the
-# backends this one supports. HELION_BACKEND=cute sets "cute", read as
-# @helion.kernel reads it (an unknown name raises); every other backend,
-# tileir included, leaves "triton".
-backend: Literal["triton", "cute"] = "cute" if _get_backend() == "cute" else "triton"
+# backends this one supports (_default_backend(): "cute" unless HELION_BACKEND
+# names another backend).
+backend: Literal["triton", "cute"] = _default_backend()
 # "none", "quick" or "full"; HELION_AUTOTUNE_EFFORT sets the default, read as
 # @helion.kernel reads it: HELION_AUTOTUNE_EFFORT="" leaves "quick", where a
 # raw read would generate autotune_effort="" and fail at the kernel's first
@@ -46,6 +57,15 @@ fast_math: bool = False
 # Tune each kernel of a graph behind the kernel that runs before it, in the
 # state of L2 it runs in (helion.inductor.kernel_sequence).
 tune_in_sequence: bool = True
+# Search each kernel's config in a tuner process of helion.inductor's own
+# (helion.inductor.tuner), not in the process that runs the graph, whose
+# benchmark worker would rerun the user's script first: a script that calls
+# its compiled function at its top level, with no
+# `if __name__ == "__main__":` guard, then fails every kernel's search
+# (NoConfigFound). Off on Windows, where subprocess.Popen cannot hand the
+# tuner process its connection (pass_fds), and in fbcode, whose
+# sys.executable runs no `-m helion.inductor.tuner`.
+tune_in_subprocess: bool = sys.platform != "win32" and not is_fbcode()
 
 
 def _source_files() -> list[pathlib.Path]:

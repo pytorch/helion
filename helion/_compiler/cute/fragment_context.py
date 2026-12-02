@@ -116,6 +116,17 @@ def _loop_carry_slots(node: Node) -> dict[int, int]:
 
 
 @dataclass(frozen=True)
+class DenseSharedIndex:
+    """The canonical zero-offset read of an allocator-owned shared tile."""
+
+    name: str
+    physical_shape: tuple[int, ...]
+
+    def __call__(self, indices: tuple[str, ...]) -> str:
+        return f"{self.name}[{FragmentContext.flatten(indices, self.physical_shape)}]"
+
+
+@dataclass(frozen=True)
 class Fragment:
     shape: tuple[int, ...]
     dtype: torch.dtype
@@ -442,7 +453,11 @@ def _fragment_logical_shape(
 
 
 def _static_selection_extent(env: CompileEnvironment, source: Node) -> int | None:
-    shape = _fragment_logical_shape(env, source)
+    # An integer row index removes a dimension; a remaining full slice
+    # still has its source tensor's logical width (including unpadded tails).
+    shape = _fragment_logical_shape(
+        env, source, scalar_indexed_loads=True, tensor_indexed_loads=True
+    )
     if not shape:
         return None
     width = shape[-1]
@@ -472,12 +487,17 @@ class FragmentContext:
         values: dict[Node, object],
         *,
         output_indices: frozenset[int] | None = None,
+        private_loop_outputs: dict[int, tuple[Node, Fragment]] | None = None,
     ) -> object:
         """Walk a (nested) graph, binding every node's lowering into ``values``.
 
         The control-flow emitters call back into the walk for their bodies;
         ``FragmentCompiler`` provides it. A proved branch projection can retain
         only selected return slots; it still emits every node and effect.
+        A loop may offer its private input/output buffers to a complete
+        transition. Returning an offered buffer by identity means its final
+        value is already visible to the CTA; lowering that cannot guarantee
+        this clears the offer before returning ordinary graph results.
         """
         raise NotImplementedError
 
@@ -504,7 +524,11 @@ class FragmentContext:
         self.scope_uses: list[dict[Node, int]] = []
         self.held: list[object] = []
         self.threads = cast("int", self.df.config.get("cute_fragment_threads", 128))
+        self.used_gathered_bf16_fold = False
+        self.used_async_gathered_page = False
+        self.needs_gathered_softmax_runtime = False
         self.thread = ""
+        self.block_volume: str | None = None
         self.padded_rows = bool(self.df.config.get("cute_fragment_padded_rows", False))
         self.unrolled_loops = bool(
             self.df.config.get("cute_fragment_unrolled_loops", False)
@@ -565,6 +589,7 @@ class FragmentContext:
             if self.df.config.get("cute_fragment_private_scalar_loops", False)
             else frozenset()
         )
+        self.folded_row_sums: dict[Node, Fragment] = {}
         self.warp_result_nodes: dict[Node, int] = {}
         if self.df.config.get("cute_fragment_warp_results", False):
             for graph in self.graphs:
@@ -803,6 +828,11 @@ class FragmentContext:
             return self.env.backend.sympy_printer_expr(value.xreplace(substitutions))
         return self.df.literal_expr(value)
 
+    def host_tensor(self, node: Node) -> HostTensor:
+        value = cast("torch.Tensor", node.meta["val"])
+        name = self.df.tensor_arg(value, prefer_name=cast("str", node.args[0])).name
+        return HostTensor(name, value)
+
     def scalar(self, value: object, *, wide: bool = False) -> str:
         if isinstance(value, Fragment):
             assert math.prod(value.shape) == 1
@@ -859,6 +889,15 @@ class FragmentContext:
 
     def emit(self, source: str) -> None:
         self.cg.add_statement(statement_from_string(source))
+
+    def normalize_signed_index(self, expression: str, extent: str) -> str:
+        """Widen before adding one extent to a negative Python coordinate."""
+        position = self.df.new_var("fragment_wrapped_index")
+        self.emit(f"{position} = cutlass.Int64({expression})")
+        self.emit(
+            f"if {position} < 0:\n    {position} = {position} + cutlass.Int64({extent})"
+        )
+        return position
 
     def synchronize(self) -> None:
         self.emit("cute.arch.sync_threads()")
@@ -1170,7 +1209,7 @@ class FragmentContext:
         return Fragment(
             value.shape,
             value.dtype,
-            lambda indices: f"{name}[{self.flatten(indices, physical)}]",
+            DenseSharedIndex(name, physical),
             True,
             (),
             name,
@@ -1221,6 +1260,10 @@ class FragmentContext:
             and not warp_owned
             and threads_per_element == 1
         )
+        if self.block_volume is not None and (register_owned or self.unrolled_loops):
+            raise exc.InvalidConfig(
+                "a shared launch requires ordinary fragment element ownership"
+            )
         if register_owned:
             assert not warp_owned and threads_per_element == 1
             slots = (math.prod(shape) + self.threads - 1) // self.threads
@@ -1306,8 +1349,16 @@ class FragmentContext:
             if threads_per_element == 1
             else f"{self.thread} // {threads_per_element}"
         )
+        if self.block_volume is None:
+            stride = str(self.threads // threads_per_element)
+        elif threads_per_element == 1:
+            stride = self.block_volume
+        else:
+            # The launcher verifies the final shared CTA contains complete warps.
+            self.df.cute_state.lanes.shared_fragment_uses_warps = True
+            stride = f"({self.block_volume} // {threads_per_element})"
         loop = statement_from_string(
-            f"for {index} in range({start}, {math.prod(shape)}, {self.threads // threads_per_element}):\n    pass"
+            f"for {index} in range({start}, {math.prod(shape)}, {stride}):\n    pass"
         )
         assert isinstance(loop, ast.For)
         loop.body.clear()

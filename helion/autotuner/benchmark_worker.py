@@ -23,6 +23,7 @@ from typing import TypeVar
 
 from .benchmark_prelude import PreludeFailed
 from .benchmarking import steady_graph_dispatch
+from .logger import _exception_attributes
 from .logger import _remember_worker_message
 from .logger import match_device_out_of_memory
 from .logger import match_unrecoverable_runtime_error
@@ -31,7 +32,10 @@ from .process_utils import signal_process_tree
 from .process_utils import start_isolated_process_group
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from multiprocessing.connection import Connection
+
+    from .benchmark_provider import IsolatedBenchmarkTiming
 
 _T = TypeVar("_T")
 
@@ -204,6 +208,30 @@ class PhasedJob:
         raise NotImplementedError
 
 
+# Where ``BenchmarkWorker.run`` notes, on an exception a job raised, the
+# last phase the job had reported (``job_phase``).
+_JOB_PHASE_ATTRIBUTE = "_helion_benchmark_job_phase"
+
+
+def job_phase(error: BaseException) -> str | None:
+    """The last phase a worker job had reported when it raised ``error``:
+    :data:`PHASE_COMPILED` once its candidate was compiled and had run once,
+    ``None`` for an error of the compile and first call, of a job that
+    reports no phases, or one that ``BenchmarkWorker.run`` did not re-raise
+    for a job (a failure of the worker, or of this process before the job
+    ran)."""
+    phase = _exception_attributes(error).get(_JOB_PHASE_ATTRIBUTE)
+    return phase if isinstance(phase, str) else None
+
+
+def _set_job_phase(error: BaseException, phase: str | None) -> None:
+    # In the instance's own dict, where the worker's text is kept
+    # (``logger._remember_worker_message``), and not through ``setattr``: an
+    # exception class can refuse attributes it does not define, and a note
+    # that failed would replace the job's error.
+    _exception_attributes(error)[_JOB_PHASE_ATTRIBUTE] = phase
+
+
 class BenchmarkSubprocessError(Exception):
     """Worker-subprocess failure, distinct from exceptions raised by the
     user job."""
@@ -344,12 +372,24 @@ class BenchmarkWorkerDied(BenchmarkSubprocessError):
 class BenchmarkWorkerUnkillable(BenchmarkSubprocessError):
     """A worker remained alive after the bounded SIGKILL wait.
 
-    ``fn_index`` is the position in the isolated batch of the candidate that
-    worker last ran (set by ``benchmark_isolated``), so the search can drop a
-    config whose kernel may have hung instead of returning it.
+    ``fn_index`` is the position in the provider's batch of the candidate
+    that worker last ran (set by ``benchmark_isolated`` and ``benchmark``),
+    so the search can drop a config whose kernel may have hung instead of
+    returning it.
+    ``batch_results`` holds what that batch had read by then, one result per
+    candidate from its first on (set there as well): the batch returns
+    nothing, so a candidate that failed in it is known from here alone. A
+    caller that times its members in several such batches (a search, or a
+    multi-shape provider over its shapes) sets both to the members'
+    positions before it lets the error pass.
+    ``BaseSearch.benchmark_batch`` does so too, for the configs that its
+    filters keep out of the provider's batch: both number the configs it
+    was given, and a config that the filters reject is a failure there (an
+    error), as a batch that completes returns it without a reading.
     """
 
     fn_index: int | None = None
+    batch_results: Sequence[IsolatedBenchmarkTiming] = ()
 
 
 class BenchmarkWorker:
@@ -407,6 +447,8 @@ class BenchmarkWorker:
         failures report ``RuntimeError`` for a sticky fault or
         ``BenchmarkSubprocessError`` otherwise. An unrestorable control exception
         still interrupts the caller as its standard control type (or BaseException).
+        The exception raised for a job carries the last phase the job
+        reported (:func:`job_phase`).
         Sticky CUDA errors and device out-of-memory errors
         additionally kill the worker so the next call respawns it. If a
         killed worker remains alive, raises ``BenchmarkWorkerUnkillable`` and
@@ -464,6 +506,8 @@ class BenchmarkWorker:
 
         phased = compile_timeout is not None and isinstance(job, PhasedJob)
         compiling = phased
+        # The last phase the job reported, whatever its deadlines.
+        reported: str | None = None
         timed_out = threading.Event()
         done = threading.Event()
         completion_lock = threading.Lock()
@@ -536,6 +580,7 @@ class BenchmarkWorker:
                         + (" during compile and first call" if compiling else "")
                     ) from e
                 if isinstance(message, _PhaseReport):
+                    reported = message.phase
                     if compiling and message.phase == PHASE_COMPILED:
                         compiling = False
                         deadline = arm(timeout)
@@ -560,9 +605,11 @@ class BenchmarkWorker:
                     error = result.restore()
                 finally:
                     self._kill_if_current(process, connection)
+                _set_job_phase(error, reported)
                 raise error
             result = result.restore()
         if isinstance(result, BaseException):
+            _set_job_phase(result, reported)
             if not isinstance(result, Exception):
                 raise result
             if match_device_out_of_memory(result):

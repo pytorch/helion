@@ -6,6 +6,7 @@ import math
 import typing
 import unittest
 from unittest.mock import patch
+import warnings
 
 from packaging import version
 import pytest
@@ -32,6 +33,7 @@ from helion._testing import get_test_float32_matmul_precision
 from helion._testing import import_example
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfA10G
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfFn
@@ -48,6 +50,7 @@ from helion._testing import xfailIfPallasInterpret
 from helion._testing import xfailIfPallasTpu
 from helion.runtime.config import Config
 from helion.runtime.ref_mode import is_ref_mode_enabled
+from helion.runtime.settings import is_pallas_interpret
 
 _orig_cudnn_fp32_precision: str = "none"
 _orig_float32_matmul_precision: str = "none"
@@ -720,7 +723,7 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @parametrize("reduction_block_size", (32, 1024))
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("Test requires compiling a specific reduction config")
     @skipIfFn(
         lambda: _get_backend() != "cute" and not _compat.supports_tensor_descriptor(),
@@ -1158,7 +1161,7 @@ class TestExamples(RefEagerTestBase, TestCase):
     # Only the CuTe path lowers the fused flash body and the mul.f32x2 idiom
     # this test exercises.
     @onlyBackends(["cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="the fused flash body and mul.f32x2 require Blackwell"
     )
@@ -1182,7 +1185,7 @@ class TestExamples(RefEagerTestBase, TestCase):
             mod.blackwell_attention_kernel(q, k, v, -0.125)
 
     @onlyBackends(["cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="the example's raw mul.f32x2 requires Blackwell"
     )
@@ -2237,6 +2240,93 @@ class TestExamples(RefEagerTestBase, TestCase):
     def test_gather_gemv_half(self):
         self._check_gather_gemv(HALF_DTYPE, atol=0.2, rtol=0.2)
 
+    # On Pallas ``gather_gemv`` is the kernel that converts the whole table
+    # before its loop, as it did for every backend: the interpreter then
+    # stops where test_gather_gemv_half does.
+    @skipIfXPU("Timeout on XPU")
+    @xfailIfPallasInterpret("jax interpret-mode discharge bug on fp16 pipeline buffers")
+    def test_gather_gemv_int8(self):
+        """The tritonbench operator's input format: one-byte weights, which
+        the kernel converts to the vector's dtype tile by tile, the backend's
+        long indices and a bfloat16 vector.  The binding that the weights make
+        also serves a lazily negated view of them, which is resolved before
+        the kernel reads the weights' storage, and other weights; the view
+        makes a binding as well."""
+        idx = torch.randint(0, 4, [2], device=DEVICE, dtype=LONG_INT_TYPE)
+        x = torch.randn([512], device=DEVICE, dtype=torch.bfloat16)
+        host_idx, host_x = idx.cpu().long(), x.cpu()
+
+        def check(weights: torch.Tensor, host_weights: torch.Tensor) -> None:
+            # The reference accumulates in float64, which not every device
+            # has (the TPU): it is computed on the host.
+            expected = (
+                (host_weights[host_idx].double() @ host_x.double())
+                .to(torch.bfloat16)
+                .to(DEVICE)
+            )
+            check_example(
+                "gather_gemv",
+                (weights, idx, x),
+                expected,
+                fn_name="gather_gemv",
+                emit_code=False,
+                block_sizes=[16, 16],
+                num_warps=8,
+                num_stages=1,
+                atol=1.0,
+                rtol=0.02,
+            )
+
+        weights = torch.randint(
+            -128, 128, [4, 512, 512], device=DEVICE, dtype=torch.int8
+        )
+        others = torch.randint(
+            -128, 128, [4, 512, 512], device=DEVICE, dtype=torch.int8
+        )
+        check(weights, weights.cpu())
+
+        # A lazy negation is the device's to materialize, by the conversion to
+        # another dtype (the kernel that converts the table) or by
+        # ``resolve_neg()`` (the kernel that reads the bytes).  (The negation
+        # of an int8 -128 is -128.)
+        lazy = torch._neg_view(torch.tensor([7, -128], device=DEVICE, dtype=torch.int8))
+        converted = lazy.to(torch.bfloat16).cpu().tolist()
+        resolved = lazy.resolve_neg().cpu().tolist()
+        observed = (
+            "of a lazily negated int8 [7, -128], the conversion to bfloat16 "
+            f"gives {converted} and resolve_neg() gives {resolved}"
+        )
+        negated = (converted == [-7.0, -128.0], resolved == [-7, -128])
+        if not any(negated):
+            # Neither gives the negated values.  On the native Pallas TPU,
+            # with exactly the stored values from both, the test checks the
+            # other weights and ends as an expected failure, without a call
+            # with the view; anything else fails here with the two outputs.
+            self.assertTrue(
+                _get_backend() == "pallas"
+                and not is_pallas_interpret()
+                and (converted, resolved) == ([7.0, -128.0], [7, -128]),
+                f"the device materializes no lazy negation: {observed}",
+            )
+            check(others, others.cpu())
+            pytest.xfail(f"the device returns the stored values: {observed}")
+        if not all(negated):
+            # The calls below say whether the kernel gets by with the one.
+            warnings.warn(
+                f"one operation alone materializes a lazy negation: {observed}",
+                stacklevel=1,
+            )
+
+        with self.subTest(call="the view on the binding of the weights"):
+            check(torch._neg_view(weights), -weights.cpu())
+        # Other values in a tensor of the same class: a warm binding reads the
+        # weights of the call at hand.
+        with self.subTest(call="other weights"):
+            check(others, others.cpu())
+        import_example("gather_gemv").gather_gemv.reset()
+        with self.subTest(call="the view on a binding of its own"):
+            check(torch._neg_view(weights), -weights.cpu())
+
     @xfailIfPallas("int4 unpacking not supported on pallas")
     def test_int4_gemm(self):
         self._check_int4_gemm(automatic=False)
@@ -2292,7 +2382,7 @@ class TestExamples(RefEagerTestBase, TestCase):
             )
 
     @onlyBackends(["cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfCudaCapabilityLessThan(
         (10, 0), reason="NVFP4 conversion instructions require Blackwell"
     )
@@ -3548,55 +3638,55 @@ class TestExamples(RefEagerTestBase, TestCase):
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_simple_gla(self):
         self._run_linear_example("example_simple_gla")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_full_gla(self):
         self._run_linear_example("example_full_gla")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_vanilla_linear_attn(self):
         self._run_linear_example("example_vanilla_linear_attn")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_retention(self):
         self._run_linear_example("example_retention")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_mamba2_ssd(self):
         self._run_linear_example("example_mamba2_ssd")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_delta_rule(self):
         self._run_linear_example("example_delta_rule")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_gated_delta_rule(self):
         self._run_linear_example("example_gated_delta_rule")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_kda(self):
         self._run_linear_example("example_kda")
 
     @pytest.mark.timeout(600)
     @skipIfRefEager("linear examples assert against their own reference")
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_linear_kda_fused_preamble(self):
         self._run_linear_example("example_kda", method="test_fused_preamble")
 

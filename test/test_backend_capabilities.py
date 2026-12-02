@@ -28,6 +28,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import NumThreadsSpec
+from helion.autotuner.search_surface import BackendSearchSurface
 import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language._decorators import BackendDispatchTable
@@ -91,7 +92,8 @@ class TestCapabilityHooks(unittest.TestCase):
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
                     self.assertEqual(
                         backend.barrier_allows_pid_type(pid_type),
-                        pid_type == "flat" and name == "cute",
+                        pid_type in ("flat", "persistent_interleaved")
+                        and name == "cute",
                     )
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
@@ -395,6 +397,7 @@ class TestBackendDispatchTable(unittest.TestCase):
         self.assertIs(lowering.codegen_impls["cute"], handler)
 
 
+@pytest.mark.cpu_only
 class TestSpecWithoutBackendState(unittest.TestCase):
     """A spec of a backend whose search surface stores no per-spec state
     (``new_spec_state`` returns ``None`` for every backend but CuTe) builds
@@ -422,6 +425,27 @@ class TestSpecWithoutBackendState(unittest.TestCase):
         self.assertEqual(config["block_sizes"], [32])
         self.assertEqual(config["num_warps"], 4)
 
+    def test_every_non_cute_spec_admits_a_search_proposal_as_it_is(self) -> None:
+        # A proposal that reaches a search from outside its flat fields (the
+        # configs of an LLM's reply) is benchmarked as normalization left it
+        # unless its backend keeps one of its options out of its searches,
+        # and none of these does
+        # (``BackendSearchSurface.repair_search_proposal``).
+        default = BackendSearchSurface.repair_search_proposal
+        for name, backend in _backends().items():
+            if name == "cute":
+                continue
+            with self.subTest(backend=name):
+                spec = self._spec(backend)
+                surface = type(spec.search_surface)
+                self.assertIs(surface.repair_search_proposal, default)
+                config = spec.default_config()
+                before = config.to_json()
+                proposal, returned = spec.search_proposal(config)
+                self.assertIs(proposal, config)
+                self.assertEqual(returned, ())
+                self.assertEqual(config.to_json(), before)
+
     def test_every_non_cute_spec_builds_its_default_config(self) -> None:
         for name, backend in _backends().items():
             if name == "cute":
@@ -431,6 +455,40 @@ class TestSpecWithoutBackendState(unittest.TestCase):
                 self.assertIsNone(spec.tcgen05)
                 self.assertFalse(spec.search_surface.pins_thread_knobs(spec, 0))
                 self.assertEqual(spec.default_config().block_sizes, [32])
+
+    def test_every_non_cute_spec_compiles_an_unsearched_config_as_it_is(self) -> None:
+        # ``autotune_config_overrides`` act on a search. A config the kernel
+        # selects without one (a cache hit, the default of a kernel that
+        # does not autotune) is compiled as it is: only CuTe holds such a
+        # config to any override (``BackendSearchSurface.overrides_without_search``).
+        default = BackendSearchSurface.overrides_without_search
+        held = BackendSearchSurface.overrides_held_without_search
+        for name, backend in _backends().items():
+            if name == "cute":
+                continue
+            with self.subTest(backend=name):
+                spec = self._spec(backend)
+                surface = type(spec.search_surface)
+                self.assertIs(surface.overrides_without_search, default)
+                self.assertIs(surface.overrides_held_without_search, held)
+                config = spec.default_config()
+                before = config.to_json()
+                for overrides in (
+                    None,
+                    {},
+                    {"block_sizes": [1]},
+                    {"num_warps": 1, "indexing": "block_ptr"},
+                    {"cute_pdl": False},
+                    {"cute_pdl_capture_overlap": False},
+                ):
+                    self.assertIs(spec.unsearched_config(config, overrides), config)
+                    # So no override is part of what an AOT export is keyed by.
+                    self.assertIsNone(spec.unsearched_overrides_identity(overrides))
+                    # A custom autotuner may hand back a plain dict of
+                    # options, which ``set_config`` reads as well.
+                    options = dict(config.config)
+                    self.assertIs(spec.unsearched_config(options, overrides), options)
+                self.assertEqual(config.to_json(), before)
 
 
 if __name__ == "__main__":

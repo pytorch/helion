@@ -3,6 +3,7 @@ helion/_compiler/backend.py."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import math
@@ -14,6 +15,7 @@ from typing import cast
 
 import sympy
 import torch
+from torch.utils._pytree import tree_leaves
 
 from ... import exc
 from ..ast_extension import convert
@@ -26,6 +28,7 @@ from ._constants import DTYPE_TO_METAL
 from ._constants import MAX_THREAD_AXES
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
+from .mask_elision import MaskElisionRefuted
 from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
 from .msl_expr import parse_msl_expression
@@ -43,6 +46,7 @@ if TYPE_CHECKING:
     from ...autotuner.search_surface import BackendSearchSurface
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ..aten_lowering import LoweringContext
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
     from ..compile_environment import BlockSizeInfo
     from ..compile_environment import CompileEnvironment
@@ -54,6 +58,7 @@ if TYPE_CHECKING:
     from ..emitter_protocols import RetryPolicy
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
+    from ..inductor_lowering import GraphInterpreter
     from ..reduction_strategy import BlockReductionStrategy
     from ..tile_dispatch import TileStrategyDispatch
     from ..tile_strategy import TileStrategy
@@ -407,6 +412,8 @@ class MetalBackend(Backend):
 
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
+        from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
+        from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
@@ -415,6 +422,8 @@ class MetalBackend(Backend):
             MetalRowReductionHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,
+            MetalNaxMatmulHeuristic,
+            MetalMppMatmulHeuristic,
             MetalSplitReductionHeuristic,
         )
 
@@ -440,6 +449,7 @@ class MetalBackend(Backend):
             "pid_type",
             "num_sm_multiplier",
             "range_num_stages",
+            "loop_orders",
         }
     )
 
@@ -454,10 +464,20 @@ class MetalBackend(Backend):
         #: Whether this pass's MPP planner raised (``MatmulFallback``).
         self.mpp_plan_refused = False
         self._tid_axes: set[int] = set()
-        # Set by ``pre_codegen`` (see ``_uniform_thread_extent``), and cleared
-        # by ``create_loop_strategy`` because strategies of the next config
-        # are built, and may read ``force_tile_mask``, before it runs.
+        # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
+        # cleared by ``create_loop_strategy`` because strategies of the next
+        # config are built, and may read ``force_tile_mask``, before it runs.
+        self._mask_elision = False
+        #: The (block, thread axis, thread extent) of each tile mask this
+        #: pass elided, which the launch must match (``launcher_keyword_args``).
+        self._elided_masks: list[tuple[int, int, int]] = []
+        #: Whether this config's pass elides masks only on a uniform launch
+        #: (``_uniform_thread_extent``), after a pass whose launch refuted the
+        #: per-axis elision (``MaskElisionRefuted``); set by ``MetalRetry``.
+        self.uniform_masks = False
         self._uniform_extent: int | None = None
+        #: Whether this pass may elide masks per axis (``pre_codegen``).
+        self._per_axis_masks = False
         # The config's ``threadgroup_budget``, its num_warps and whether its
         # tiles take one SIMD group (``search_surface.fragment_tiles``), set
         # by ``create_loop_strategy`` for the reduction strategies built after
@@ -623,16 +643,91 @@ class MetalBackend(Backend):
         return f"{self.thread_index(axis)} < ({block_size_var})"
 
     def force_tile_mask(self) -> bool:
-        # The shared per-tile rule judges surplus threads by the dispatch's
-        # planned thread axes, which can differ from the ones Metal emits and
-        # launches, so it only applies to a uniform launch.
-        return self._uniform_extent is None
+        # Before ``pre_codegen`` the pass's plans don't exist yet; free
+        # aranges claim threads that no strategy owns.
+        if not self._mask_elision:
+            return True
+        return self._uniform_rule() and self._uniform_extent is None
+
+    def _uniform_rule(self) -> bool:
+        return self.uniform_masks or not self._per_axis_masks
+
+    def allows_elided_tile_mask(
+        self, block_id: int, thread_axis: int | None, thread_extent: int | None
+    ) -> bool:
+        """The shared rule judges surplus threads by the dispatch's planned
+        thread axes, and Metal launches each axis at the largest extent its
+        emitted code gives it.  A tile on a thread axis drops its mask only at
+        a literal extent, recorded so that ``launcher_keyword_args`` checks
+        the launch runs exactly that many threads on the axis: then no thread
+        of the tile indexes past it.  A tile on no thread axis indexes the
+        same element on every thread."""
+        if thread_axis is None or self._uniform_rule():
+            return True
+        if thread_extent is None:
+            return False
+        self._elided_masks.append((block_id, thread_axis, thread_extent))
+        return True
+
+    def tile_index_inside(
+        self,
+        block_id: int,
+        thread_axis: int | None,
+        threads: int,
+        lanes: int,
+        tile: int,
+    ) -> bool:
+        """Whether a thread's index within a ``tile``-wide block, its thread
+        on ``thread_axis`` (of ``threads``) times ``lanes`` plus its lane,
+        surely lies inside the tile, so MPP's staging writes and
+        materialization reads need no bound on it (``mpp_matmul._in_tile``).
+        Only a wider sibling's surplus threads on the axis index past it.
+        Under the uniform rule a tile has none unless its masks are forced;
+        under the per-axis rule, when the block's threads times lanes are
+        its tile (a block on no thread axis has one thread), recorded like
+        an elided mask so that the launch confirms the axis runs exactly
+        those threads (``launcher_keyword_args``)."""
+        if self.force_tile_mask():
+            return False
+        if self._uniform_rule():
+            return True
+        if threads * lanes != tile:
+            return False
+        return self.allows_elided_tile_mask(block_id, thread_axis, threads)
 
     def launches_surplus_tile_threads(self) -> bool:
         # Each launch axis takes the largest extent among the strategies that
         # emit it, so a smaller tile on that axis has surplus threads; see the
         # base docstring.
         return True
+
+    def inductor_lowering_context(
+        self, node: torch.fx.Node
+    ) -> contextlib.AbstractContextManager[object]:
+        """CPU as the default device while Inductor lowers an op of a float16
+        or bfloat16 MPS tensor that takes a Python number (bool, int or
+        float) among its arguments, dims and flags included.  Inductor rounds
+        an operand that is such a number to the tensor's dtype on the host
+        (``promote_constants``: ``torch.tensor(value, dtype=dtype).item()``),
+        on the default device, which ``KernelCompiler._compilation_context``
+        makes the kernel's (``torch.device(env.device)``).  Fake-tensor mode
+        keeps the value of a tensor off the CPU only where it may initialize
+        an accelerator, which MPS is not, so ``item()`` returned an unbacked
+        symbol (``zuf0``) that the shader never declares; on the CPU it is
+        the rounded number.  Only such host temporaries move: the IR's
+        buffers take their devices from the lowering's inputs, which
+        ``prepare_node_lowering`` builds before this context, on the
+        kernel's device."""
+        leaves = tree_leaves((node.args, node.kwargs))
+        if any(isinstance(leaf, (int, float)) for leaf in leaves) and any(
+            isinstance(leaf, torch.fx.Node)
+            and isinstance(val := leaf.meta.get("val"), torch.Tensor)
+            and val.device.type == "mps"
+            and val.dtype in (torch.float16, torch.bfloat16)
+            for leaf in leaves
+        ):
+            return torch.device("cpu")
+        return contextlib.nullcontext()
 
     def inductor_op_overrides(self) -> InductorOpOverrides:
         from .metal_overrides import MetalOverrides
@@ -711,8 +806,14 @@ class MetalBackend(Backend):
         from ..compile_environment import FixedBlockSizeSource
         from ..device_ir import ForLoopGraphInfo
         from ..host_function import HostFunction
-        from .fragment_mma import FRAGMENT_LOWERING
+        from .fragment_mma import FragmentLowering
+        from .fragment_mma import can_stage
+        from .fragment_mma import column_loops
         from .fragment_mma import loads_ahead
+        from .fragment_mma import nax_available
+        from .fragment_mma import nax_operands
+        from .fragment_mma import row_block
+        from .fragment_mma import row_split_refusal
         from .free_arange import free_arange_blocks
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import plan_mpp_matmuls
@@ -733,22 +834,42 @@ class MetalBackend(Backend):
         # it returns: lend it for the trial only, so a lowering that fails
         # later leaves the HostFunction without a half-built IR.
         with HostFunction.current().lent_device_ir(device_ir):
+            mpp_graphs = [i.copy() for i in device_ir.graphs]
             try:
-                mpp = plan_mpp_matmuls([i.copy() for i in device_ir.graphs], set())
+                mpp = plan_mpp_matmuls(mpp_graphs, set())
             except exc.BackendUnsupported:
                 mpp = None
             fragment_graphs = [i.copy() for i in device_ir.graphs]
             try:
-                plan = plan_mpp_matmuls(fragment_graphs, set(), FRAGMENT_LOWERING)
+                # Hoisting on, to find the operands metal_fragment_hoist takes.
+                plan = plan_mpp_matmuls(
+                    fragment_graphs, set(), FragmentLowering(hoist=True)
+                )
             except exc.BackendUnsupported:
                 plan = None
             splits = plan is not None and split_refusal(plan, fragment_graphs) is None
+            # Register runs exist under an MPP config only, whose plan decides
+            # whether their K loops split (``mpp_registers.register_split``),
+            # even where the fragment lowering refuses the kernel.
+            register_splits = (
+                mpp is not None
+                and bool(mpp.by_matmul)
+                and split_refusal(mpp, mpp_graphs) is None
+            )
+            row_splits = (
+                plan is not None and row_split_refusal(plan, fragment_graphs) is None
+            )
             free = free_arange_blocks()
         # The MPP matmuls that stage an operand per K tile, which the staged
         # matmul heuristic seeds tall tiles for.
         launch_facts = MetalKernelFacts(
             scalar_matmuls=True,
             staged_matmuls=() if mpp is None else _staged_matmuls(mpp),
+            mpp_unstaged=mpp is not None
+            and len(mpp.by_matmul) == len(config_spec.matmul_facts)
+            and not any(
+                op.staged for g in mpp.by_matmul.values() for op in (g.lhs, g.rhs)
+            ),
         )
         reductions = any(
             info.reduction for info in CompileEnvironment.current().block_sizes
@@ -799,14 +920,50 @@ class MetalBackend(Backend):
                         blocks_reduced_after_loop(device_ir) & tunable
                     ),
                 )
+        launch_facts = dataclasses.replace(
+            launch_facts,
+            register_splits=register_splits and bool(launch_facts.thread_loops),
+        )
         config_spec.backend_facts = launch_facts
         if plan is None:
             return
-        blocks = tuple(sorted({group.k_block for group in plan.by_matmul.values()}))
+        groups = list(plan.by_matmul.values())
+        blocks = tuple(sorted({group.k_block for group in groups}))
         # A K loop loads its runs' operands a tile ahead only for a carried
         # accumulator's run: a run per K tile (a per-K-tile product)
         # declares its fragments in the loop body (``prefetch_loads``).
-        carried = {g.k_block for g in plan.by_matmul.values() if g.levels}
+        carried = {g.k_block for g in groups if g.levels}
+        # A slot per carried K loop that can load a tile ahead
+        # (``fragment_mma.codegen_fragment_run`` checks each run's loop under it):
+        # one between known bounds (``loads_ahead``) does at any config; one
+        # between bounds known only at runtime does only through its tile
+        # copies (``fragment_mma.pipeline_tile_copies``), under
+        # ``metal_fragment_stage``, where each run in it has a side it can
+        # stage and no side loading per lane (a view it can't stage, or a
+        # hoisted one, which loads per lane where hoisting is off).
+        bounds = _loop_bounds(device_ir)
+
+        def tiles_pipe(block: int) -> bool:
+            runs = [g for g in groups if g.k_block == block]
+            return all(
+                any(can_stage(g, side) for side in (0, 1))
+                and all(
+                    can_stage(g, side) or operand.elements is not None
+                    for side, operand in enumerate((g.lhs, g.rhs))
+                )
+                for g in runs
+            )
+
+        known = {b for b in carried if b in bounds and loads_ahead(*bounds[b])}
+        tile_pipes = {b for b in carried - known if tiles_pipe(b)}
+        # The row block and its static extent, which an op over it cuts the
+        # block to (``mpp_matmul.op_dims``).
+        rows = row_block(plan) if row_splits else None
+        row_extent = (
+            None
+            if rows is None
+            else CompileEnvironment.current().block_sizes[rows].size
+        )
         if blocks:
             # The nodes the matmuls compute from, where fragment elements
             # would read tables.
@@ -822,19 +979,29 @@ class MetalBackend(Backend):
                 fragment_matmuls=True,
                 table_sizes=frozenset(table_sizes(inputs)),
                 fragment_splits=splits,
-                register_splits=splits and bool(launch_facts.thread_loops),
                 fragment_blocks=tuple(
                     (g.m_block, g.n_block, g.k_block)
                     for g in plan.by_matmul.values()
                     if g.levels
                 ),
+                fragment_column_loops=column_loops(plan),
+                fragment_row_block=rows,
+                fragment_row_extent=row_extent if isinstance(row_extent, int) else None,
+                fragment_staging=any(
+                    can_stage(g, side)
+                    for g in plan.by_matmul.values()
+                    for side in (0, 1)
+                ),
+                tile_pipelined_loops=frozenset(tile_pipes),
+                fragment_hoists=any(
+                    o.hoist is not None
+                    for g in plan.by_matmul.values()
+                    for o in (g.lhs, g.rhs)
+                ),
+                fragment_nax=nax_available() and nax_operands(plan.by_matmul.values()),
             )
-            # A slot per K loop that can load a tile ahead: known bounds it
-            # runs between (``fragment_mma.loads_ahead``, which codegen
-            # checks under the slot).
-            bounds = _loop_bounds(device_ir)
             for block in blocks:
-                if block in carried and block in bounds and loads_ahead(*bounds[block]):
+                if block in known or block in tile_pipes:
                     stages.append(FragmentNumStagesSpec([block]))
 
     def default_num_sm_multiplier(self) -> int:
@@ -890,10 +1057,31 @@ class MetalBackend(Backend):
 
         return config_is_viable(config_spec, config, self._grid_roots)
 
-    def retry_policy(self) -> RetryPolicy:
-        from .search_surface import MatmulFallback
+    def emit_completed_matmul_sum(
+        self, ctx: LoweringContext, node: torch.fx.Node
+    ) -> ast.AST | None:
+        """A fragment plan's row reduction of a matmul result, which its
+        lanes fold in registers (``fragment_lines``); None for any other
+        reduction."""
+        if self.mpp_plan is None or node not in self.mpp_plan.line_reds:
+            return None
+        from .fragment_lines import codegen_line_reduce
 
-        return MatmulFallback()
+        return codegen_line_reduce(ctx, node)
+
+    def codegen_node(self, interp: GraphInterpreter, node: torch.fx.Node) -> object:
+        """A fragment plan's register values (a row value, its seed, a held
+        element value) record their Metal types (``fragment_lines``)."""
+        if self.mpp_plan is None:
+            return NotImplemented
+        from .fragment_lines import codegen_slot
+
+        return codegen_slot(interp, node)
+
+    def retry_policy(self) -> RetryPolicy:
+        from .mask_elision import MetalRetry
+
+        return MetalRetry()
 
     def pre_codegen(
         self,
@@ -902,7 +1090,8 @@ class MetalBackend(Backend):
         tile_strategy: TileStrategyDispatch,
     ) -> None:
         from ..compile_environment import CompileEnvironment
-        from .fragment_mma import FRAGMENT_LOWERING
+        from .fragment_mma import FragmentLowering
+        from .fragment_mma import row_split_refusal
         from .free_arange import check_free_lanes
         from .free_arange import plan_free_aranges
         from .literal_dims import reject_literal_dims
@@ -917,6 +1106,9 @@ class MetalBackend(Backend):
         from .repeated_blocks import plan_repeated_blocks
         from .search_surface import fragment_split
         from .search_surface import kernel_facts
+        from .search_surface import metal_fragment_hoist
+        from .search_surface import metal_fragment_row_split
+        from .search_surface import metal_fragment_stage
         from .search_surface import metal_matmul
         from .search_surface import mpp_one_simdgroup
 
@@ -942,7 +1134,9 @@ class MetalBackend(Backend):
             self.mpp_plan = plan_mpp_matmuls(
                 graphs,
                 threaded,
-                FRAGMENT_LOWERING if metal_matmul(config) == "fragment" else None,
+                FragmentLowering(hoist=metal_fragment_hoist(config))
+                if metal_matmul(config) == "fragment"
+                else None,
                 functools.partial(_widen_k, config),
                 REGISTER_LOWERING if metal_matmul(config) == "mpp" else None,
             )
@@ -977,10 +1171,45 @@ class MetalBackend(Backend):
                     )
         if split > 1 and self.mpp_plan.by_matmul:
             self.mpp_plan.split = split
+        row_split = metal_fragment_row_split(config)
+        if row_split > 1 and self.mpp_plan.by_matmul:
+            refusal = (
+                "SIMD groups split the K loops (num_warps)"
+                if split > 1
+                else row_split_refusal(self.mpp_plan, graphs)
+            )
+            if refusal is not None:
+                raise metal_unsupported(
+                    f"fragment grid rows split over {row_split} SIMD groups "
+                    f"(metal_fragment_row_split={row_split}): {refusal}"
+                )
+            self.mpp_plan.row_split = row_split
+        if metal_fragment_stage(config) and self.mpp_plan.by_matmul:
+            if split > 1:
+                raise metal_unsupported(
+                    "fragment operands staged in threadgroup memory "
+                    f"(metal_fragment_stage) under a K loop split over {split} "
+                    f"SIMD groups (num_warps={split}); use num_warps=1"
+                )
+            self.mpp_plan.stage = True
         check_free_lanes(
             self.free_arange_plan, self.mpp_plan, graphs, self._fragment_tiles
         )
+        self._mask_elision = not self.free_arange_plan
+        self._elided_masks = []
         self._uniform_extent = self._uniform_thread_extent(tile_strategy)
+        # MPP's staging and materialization bound a block's index within its
+        # tile under the per-axis rule too (``tile_index_inside``).  Fragment
+        # runs keep the uniform rule: on an M5 Max, held_bfloat's 64 x 64 x 32
+        # fragment tile on 4 x 8 threads stores wrong values once its
+        # always-true store masks drop, or under any guard the compiler can
+        # fold, and right ones under the masks' index bounds alone
+        # (TestFragmentNax.test_held).
+        self._per_axis_masks = not (
+            self.mpp_plan is not None
+            and self.mpp_plan.by_matmul
+            and self.mpp_plan.fragment is not None
+        )
 
     def _uniform_thread_extent(self, tile_strategy: TileStrategyDispatch) -> int | None:
         """The one thread extent E of every strategy's thread axes, or
@@ -1400,19 +1629,26 @@ class MetalBackend(Backend):
         from .mpp_matmul import check_mpp_launch
 
         dims = tuple(DeviceFunction.current().codegen.max_thread_block_dims)
-        if self._uniform_extent is not None:
+        if self._uniform_rule() and self._uniform_extent is not None:
             assert all(dim in (1, self._uniform_extent) for dim in dims), (
                 f"tile masks are elided only if every launch axis is 1 or "
                 f"{self._uniform_extent}, but the kernel launches {dims}"
             )
+        for block_id, axis, extent in self._elided_masks:
+            if dims[axis] != extent:
+                raise MaskElisionRefuted(
+                    f"block {block_id}'s tile mask was elided for {extent} "
+                    f"threads on axis {axis}, but the kernel launches {dims}"
+                )
         check_free_arange_launch(self.free_arange_plan, self._tid_axes, dims)
-        split = 1
+        simdgroups = 1
         if self.mpp_plan is not None:
             check_mpp_launch(self.mpp_plan, dims)
-            split = self.mpp_plan.split
-        # The SIMD groups that split fragment or register runs' K loops each
-        # run the tiles' threads: the launch stacks them along z.
-        return [f"_block_dims=({dims[0]}, {dims[1]}, {dims[2] * split})"]
+            simdgroups = self.mpp_plan.split * self.mpp_plan.row_split
+        # The SIMD groups that split fragment or register runs' K loops, or
+        # fragment grid rows, each run the tiles' threads: the launch stacks
+        # them along z.
+        return [f"_block_dims=({dims[0]}, {dims[1]}, {dims[2] * simdgroups})"]
 
     def build_launcher_args(
         self,
@@ -1460,7 +1696,7 @@ class MetalBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from .search_surface import fragment_tiles
 
-        self._uniform_extent = None
+        self._mask_elision = False
         self._literal_tile_limit = None
         self._scalar_contraction_blocks = scalar_contraction_blocks(
             fn.codegen.codegen_graphs, config=config

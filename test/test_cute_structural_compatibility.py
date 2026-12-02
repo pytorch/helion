@@ -9,6 +9,7 @@ import hashlib
 import json
 import pickle
 import random
+import sys
 from typing import TYPE_CHECKING
 from typing import Any
 from unittest.mock import patch
@@ -507,6 +508,52 @@ def test_selected_settings_cannot_change_an_already_bound_schema() -> None:
         bound.kernel.bind((torch.empty(37),))
     with pytest.raises(StructuralPolicyError, match="Kernel settings"):
         bound.kernel(torch.empty(37))
+
+
+@skipUnlessBackends(["cute"])
+def test_every_call_checks_the_settings_against_the_selected_policy() -> None:
+    """A call builds the settings' policy once; the calls after it compare the
+    settings with the kernel's policy, and see every later change of them."""
+    kernel = _pointwise_bound(CuteStructuralPolicy()).kernel
+    kernel._structural_policy_backend = None
+    with patch.object(
+        CuteStructuralPolicy, "from_settings", wraps=CuteStructuralPolicy.from_settings
+    ) as built:
+        for _ in range(3):
+            kernel._validate_structural_policy()
+    assert built.call_count == 1
+    for name in CUTE_STRUCTURAL_SETTINGS:
+        setattr(kernel.settings, name, True)
+        with pytest.raises(StructuralPolicyError, match="Kernel settings"):
+            kernel._validate_structural_policy()
+        setattr(kernel.settings, name, False)
+        kernel._validate_structural_policy()
+    # No bool: the comparison declines it and the snapshot reports it.
+    object.__setattr__(kernel.settings, "cute_region_fission", 0)
+    with pytest.raises(TypeError, match="must be a bool"):
+        kernel._validate_structural_policy()
+    object.__setattr__(kernel.settings, "cute_region_fission", False)
+    kernel._validate_structural_policy()
+    kernel.settings.backend = "triton"
+    with pytest.raises(StructuralPolicyError, match="backend with a structural"):
+        kernel._validate_structural_policy()
+    kernel.settings.backend = "cute"
+    kernel._validate_structural_policy()
+    # A backend registered again defines other policy classes: the next call
+    # builds the settings' policy again, once.
+    kernel_module = sys.modules[type(kernel).__module__]
+    generation = kernel_module.registry_generation()
+    with (
+        patch.object(kernel_module, "registry_generation", return_value=generation + 1),
+        patch.object(
+            CuteStructuralPolicy,
+            "from_settings",
+            wraps=CuteStructuralPolicy.from_settings,
+        ) as built,
+    ):
+        for _ in range(3):
+            kernel._validate_structural_policy()
+    assert built.call_count == 1
 
 
 @skipUnlessBackends(["cute"])

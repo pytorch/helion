@@ -18,6 +18,16 @@ High-level flow:
 6. The final returned config comes from the best rebenchmarked config,
    not from an unrechecked one-shot LLM suggestion.
 
+``autotune_config_overrides`` hold in every round: the default config and each
+config the LLM proposes are benchmarked under them, whatever a reply names for
+an overridden option. A config on which they are not legal is dropped, and a
+round 0 they leave neither a seed nor a proposal raises ``NoConfigFound``.
+Generating the random seeds can fail before that, in an error of the config
+generation that is not caught: one that designs its initial population raises
+where no config of the design is legal under the overrides. Seeds that all
+fail to compile under overrides do not end the search: round 0 goes on to the
+LLM's proposals, and raises the seeds' compile error if the reply has none.
+
 The implementation keeps config parsing, workload analysis, prompting,
 transport, and search orchestration separate:
 - `configs.py` parses and validates sparse configs from LLM responses.
@@ -38,6 +48,7 @@ import os
 import time
 from typing import TYPE_CHECKING
 
+from .. import exc
 from .base_search import BenchmarkResult
 from .base_search import PopulationBasedSearch
 from .base_search import PopulationMember
@@ -91,7 +102,6 @@ def guided_search_kwargs_from_config(
     settings: Settings,
 ) -> dict[str, object]:
     """Merge LLM config defaults with the supported HELION_LLM_* overrides."""
-    del settings
     kwargs: dict[str, object] = {}
 
     if config is not None:
@@ -215,6 +225,9 @@ class LLMGuidedSearch(PopulationBasedSearch):
         self._llm_call_times: list[float] = []
         self._benchmark_times: list[float] = []
         self._llm_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        # Why each config that ``_under_overrides`` dropped in this run is
+        # not legal under the overrides.
+        self._dropped_under_overrides: list[str] = []
 
     def _algorithm_cache_policy(self) -> dict[str, object]:
         return {
@@ -383,13 +396,83 @@ class LLMGuidedSearch(PopulationBasedSearch):
         return prefix + suffix
 
     def _parse_configs(self, response: str) -> list[Config]:
-        """Parse and validate candidate configs from a raw LLM response."""
-        return parse_response_configs(
-            response,
-            config_spec=self.config_spec,
-            default_config_dict=self._default_config_dict,
-            log=self.log,
+        """Parse and validate candidate configs from a raw LLM response,
+        each held to what this search proposes (``_admit_proposals``) and
+        then put under its overrides (``_under_overrides``), in the order a
+        candidate comes by them: decoded from the search's flat fields
+        first, the overrides layered over it last. The one way a round
+        takes a reply in."""
+        return self._under_overrides(
+            self._admit_proposals(
+                parse_response_configs(
+                    response,
+                    config_spec=self.config_spec,
+                    default_config_dict=self._default_config_dict,
+                    log=self.log,
+                )
+            )
         )
+
+    def _admit_proposals(self, configs: list[Config]) -> list[Config]:
+        """The configs of an LLM's reply as this search admits them, ahead of
+        its overrides (``_under_overrides``).
+
+        A reply's keys are merged over the reference config and normalized
+        like any caller's config, so a reply can name an option the search
+        space described to the LLM does not hold. The backend holds each
+        proposal to what a search of this kernel under this search's
+        overrides proposes on its own (``ConfigSpec.search_proposal``): a
+        proposal it changes is benchmarked as changed, and one that is not
+        legal that way is dropped. Both are logged."""
+        admitted: list[Config] = []
+        for config in configs:
+            try:
+                proposal, returned = self.config_spec.search_proposal(
+                    config, self.settings.autotune_config_overrides
+                )
+            except exc.InvalidConfig as e:
+                self.log(
+                    "Dropped an LLM proposal that is not legal with its options "
+                    f"as this search has them: {e}"
+                )
+                continue
+            if returned:
+                self.log(
+                    "An LLM proposal states options as this search does not "
+                    f"propose them ({', '.join(returned)}); benchmarking it as "
+                    "the search has them"
+                )
+            admitted.append(proposal)
+        return admitted
+
+    def _under_overrides(self, configs: list[Config]) -> list[Config]:
+        """``configs``, which this search built outside its flat fields, as
+        it benchmarks them: under ``autotune_config_overrides``.
+
+        Every config a search decodes from a flat config carries the
+        overrides (``ConfigGeneration.unflatten``), this search's random
+        seeds among them. The reference config that seeds round 0 and the
+        configs of an LLM's reply, whose keys are merged over the reference
+        config, are decoded from none, so the overrides are layered over
+        each by the same rule (``ConfigGeneration.layer_overrides``).
+        Whatever a reply names for an overridden option, its config is
+        benchmarked with the override's value, and so is every config this
+        search keeps, returns or hands to a search it seeds. A config on
+        which the overrides are not legal is dropped, as a seed that cannot
+        be transferred is, and logged; round 0 names the reasons if that
+        leaves it no config (``_run_initial_round``). Without overrides each
+        config is returned as it is."""
+        layered: list[Config] = []
+        for config in configs:
+            try:
+                layered.append(self.config_gen.layer_overrides(config))
+            except exc.InvalidConfig as e:
+                self._dropped_under_overrides.append(str(e))
+                self.log(
+                    "Dropped a config that is not legal under "
+                    f"autotune_config_overrides: {e}"
+                )
+        return layered
 
     # ── Search loop ──────────────────────────────────────────────
 
@@ -428,10 +511,15 @@ class LLMGuidedSearch(PopulationBasedSearch):
         ]
 
     def _build_seed_configs(self) -> list[Config]:
-        """Build the initial benchmark set: default plus a few random seeds."""
+        """Build the initial benchmark set: default plus a few random seeds.
+
+        The default leads the seeds, under the overrides, and is left out
+        where they are not legal on it (``_under_overrides``)."""
         # Start from default and add only distinct random configs that unflatten cleanly.
-        seed_configs: list[Config] = [self.config_spec.autotune_reference_config()]
-        seen_config_keys = {self._config_key(seed_configs[0])}
+        seed_configs = self._under_overrides(
+            [self.config_spec.autotune_reference_config()]
+        )
+        seen_config_keys = {self._config_key(cfg) for cfg in seed_configs}
         for flat in self.config_gen.random_population_flat(
             self.initial_random_configs + 1
         )[1:]:
@@ -466,12 +554,20 @@ class LLMGuidedSearch(PopulationBasedSearch):
         *,
         generation: int,
         desc: str,
+        raise_if_no_viable_config: bool = True,
     ) -> None:
-        """Benchmark a batch of configs and fold the results into search state."""
+        """Benchmark a batch of configs and fold the results into search state.
+
+        ``raise_if_no_viable_config`` is ``benchmark_batch``'s: ``False`` for
+        a batch whose compile failures the caller has a fallback for."""
         # Benchmark one batch and feed the outcomes back into prompt and top-config state.
         self.set_generation(generation)
         bench_t0 = time.perf_counter()
-        results = self.benchmark_batch(configs, desc=desc)
+        results = self.benchmark_batch(
+            configs,
+            desc=desc,
+            raise_if_no_viable_config=raise_if_no_viable_config,
+        )
         self._benchmark_times.append(time.perf_counter() - bench_t0)
         # As ``benchmark_population`` does: the batch's members are settled
         # first, then earlier members that a result of the batch repaired,
@@ -609,21 +705,50 @@ class LLMGuidedSearch(PopulationBasedSearch):
         """Run round 0 by overlapping the initial LLM request with seed benchmarking."""
         # Launch the first request before benchmarking because round 0 does not need
         # any prior search feedback to build its prompt.
+        # A run's drops under the overrides are counted from here.
+        self._dropped_under_overrides.clear()
         seed_configs = self._build_seed_configs()
         state.seen_config_keys.update(self._config_key(cfg) for cfg in seed_configs)
 
+        # Of the seeds the default alone can be dropped: it is put under the
+        # overrides here, where a random seed is decoded under them.
+        default_seeds = 0 if self._dropped_under_overrides else 1
         self.log(
             f"Round 0: starting initial LLM call while benchmarking "
-            f"{len(seed_configs)} seed configs (1 default + "
-            f"{max(0, len(seed_configs) - 1)} random)"
+            f"{len(seed_configs)} seed configs ({default_seeds} default + "
+            f"{len(seed_configs) - default_seeds} random)"
         )
 
         # Failure to dispatch the initial LLM request is fatal (see
         # _wait_for_initial_llm_response for the rationale).
         llm_future = self._call_llm_async(self._build_llm_messages())
 
+        # Seeds that all fail to compile, with nothing measured yet, end a
+        # search without overrides here, in their compile error, before the
+        # reply is read. Under overrides they do not: every seed has the
+        # overridden values, the default too, so what fails may be what the
+        # overrides force onto the seeds, and round 0 has the LLM's
+        # proposals to fall back on. The error is kept for a reply that
+        # proposes nothing new.
+        under_overrides = bool(self.settings.autotune_config_overrides)
+        seed_compile_error: Exception | None = None
         if seed_configs:
-            self._benchmark_and_ingest(seed_configs, generation=0, desc="Round 0 seed")
+            self._benchmark_and_ingest(
+                seed_configs,
+                generation=0,
+                desc="Round 0 seed",
+                raise_if_no_viable_config=not under_overrides,
+            )
+            if under_overrides:
+                seed_compile_error = (
+                    self.benchmark_provider.take_no_viable_config_error()
+                )
+            if seed_compile_error is not None:
+                self.log(
+                    f"Round 0: none of the {len(seed_configs)} seed configs "
+                    "compiled under autotune_config_overrides; going on with "
+                    "the configs the LLM proposes"
+                )
 
         llm_response = self._wait_for_initial_llm_response(llm_future)
 
@@ -633,6 +758,16 @@ class LLMGuidedSearch(PopulationBasedSearch):
             llm_configs = self._parse_configs(llm_response)
 
         round0_configs = self._dedupe_new_configs(llm_configs, state.seen_config_keys)
+        if not seed_configs and not round0_configs:
+            # No seed: the overrides are not legal on the default, and no
+            # random seed decoded under them. The reply left no config
+            # either, so nothing was benchmarked and the population has no
+            # best config for a round to go on from.
+            raise exc.NoConfigFound(
+                ": autotune_config_overrides left the LLM-guided search no "
+                "config to benchmark. Not legal under them: "
+                + "; ".join(dict.fromkeys(self._dropped_under_overrides))
+            )
         if round0_configs:
             self.log(
                 f"Round 0: benchmarking {len(round0_configs)} new configs from the LLM"
@@ -640,6 +775,11 @@ class LLMGuidedSearch(PopulationBasedSearch):
             self._benchmark_and_ingest(round0_configs, generation=0, desc="Round 0 LLM")
         else:
             self.log("Round 0: no new unique configs from the LLM")
+            if seed_compile_error is not None:
+                # No seed compiled and the reply leaves nothing to try: the
+                # seeds' compile error, which a search without overrides
+                # raises from the seed batch.
+                raise seed_compile_error
 
         self._finalize_round(0)
         state.prev_best_perf = self.best.perf

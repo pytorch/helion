@@ -38,9 +38,11 @@ from collections import Counter
 import dataclasses
 import functools
 import inspect
+import math
 import textwrap
 import types
 from typing import TYPE_CHECKING
+from typing import cast
 
 import torch
 
@@ -48,13 +50,16 @@ from ... import exc
 from ._constants import DTYPE_TO_METAL
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from .c10_helpers import c10_source
+from .deferred_reduction import defer_group_sums
 from .export import MetalArgument
 from .export import MetalLaunch
 from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
+from .lane_fold import MASKED_LOAD
 from .lane_fold import MSL_SCALAR_BYTES
 from .lane_fold import jam_lanes_into_loops
 from .lane_fold import tl_store
@@ -63,11 +68,11 @@ from .masked_branch import branch_masked_steps
 from .mpp_matmul import ACC
 from .mpp_matmul import REG_RUN
 from .mpp_matmul import RUN
+from .mpp_matmul import SLOT_TYPE_GLOBAL_PREFIX
 from .mpp_registers import GRID_TILE
 from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
-from .msl_ast_walker import MASKED_LOAD
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
@@ -389,6 +394,25 @@ def _shared_storage(args: tuple[object, ...]) -> frozenset[int]:
     return frozenset(i for group in seen.values() if len(group) > 1 for i in group)
 
 
+class _DropTritonHints(ast.NodeTransformer):
+    """Replace Triton's value hints, ``tl.max_contiguous(x, ...)`` and
+    ``tl.multiple_of(x, ...)``, with ``x``.  The shared indexing code wraps
+    load offsets in ``tl.max_contiguous`` for Triton's vectorizer; the hints
+    don't change the value, and MSL has no counterpart."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        func = node.func
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr in ("max_contiguous", "multiple_of")
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "tl"
+        ):
+            return node.args[0]
+        return node
+
+
 def _generate_msl_kernel(
     kernel_name: str,
     body_stmts: list[ast.stmt],
@@ -405,6 +429,7 @@ def _generate_msl_kernel(
     mapped to the MSL type it binds as.  Reads block sizes from fn_globals.
     """
     from .lane_fold import BF16_CAST
+    from .lane_fold import round_bf16_scalar_casts
     from .mpp_matmul import BF16_CAST_PREAMBLE
     from .mpp_matmul import ROUND
     from .mpp_matmul import ROUND_PREAMBLE
@@ -419,17 +444,22 @@ def _generate_msl_kernel(
     for dtype in tensor_dtypes.values():
         if dtype not in DTYPE_TO_METAL:
             raise ValueError(f"Unsupported Metal dtype: {dtype}")
+    hints = _DropTritonHints()
+    body_stmts = defer_group_sums([hints.visit(s) for s in body_stmts], param_names)
     # The threads each SIMD group lays the tiles out over when SIMD groups
     # split the fragment or register runs' K loops (``fragment_mma``,
-    # ``mpp_registers``): the launch stacks one such layout per SIMD group
-    # along z.
+    # ``mpp_registers``) or the fragment grids' rows: the launch stacks one
+    # such layout per SIMD group along z.
     split = _k_split(body_stmts)
     grid = _grid_runs(body_stmts)
+    row_split, row_base, nax = _fragment_row_split(body_stmts)
+    assert split == 1 or row_split == 1, (split, row_split)
+    simdgroups = split * row_split
     layout = required_threads_per_threadgroup
-    if layout is not None and split > 1:
+    if layout is not None and simdgroups > 1:
         tx, ty, tz = layout
-        assert tz % split == 0, (layout, split)
-        layout = (tx, ty, tz // split)
+        assert tz % simdgroups == 0, (layout, simdgroups)
+        layout = (tx, ty, tz // simdgroups)
     body_stmts = elementize(
         body_stmts,
         tensor_dtypes,
@@ -443,6 +473,15 @@ def _generate_msl_kernel(
         REGISTER_LOWERING,
     )
     body_stmts = jam_lanes_into_loops(unroll_lane_folds(body_stmts, names_read))
+    body_stmts = round_bf16_scalar_casts(
+        body_stmts,
+        frozenset(by_value),
+        frozenset(
+            name
+            for name, arg in zip(param_names, args, strict=True)
+            if isinstance(arg, torch.Tensor) and arg.ndim == 0
+        ),
+    )
     msl_parts: list[str] = [
         "#include <metal_stdlib>",
         # The c10 helpers the kernel uses, once the rest is known
@@ -462,10 +501,11 @@ def _generate_msl_kernel(
     body_stmts, threadgroup_buffers = _threadgroup_buffers(
         body_stmts, fn_globals, referenced, reduction_sites, layout
     )
+    tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
     body_stmts = fuse_multiply_adds(
         body_stmts,
         {
-            **{n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()},
+            **tensor_types,
             **{n: dtype for n, dtype, _ in threadgroup_buffers},
             **by_value,
             **{
@@ -486,18 +526,25 @@ def _generate_msl_kernel(
         ),
     )
     uses_reductions = _uses_reductions(body_stmts)
-    # Each SIMD group that splits the K loops runs the kernel's other code
-    # too, as the only one would, so codegen refuses kernels with reductions
-    # or staged tiles (``operand_elements.split_refusal``): their threadgroup
-    # memory would take writes from all of them.
-    assert split == 1 or not (uses_reductions or threadgroup_buffers)
+    # Each SIMD group that splits the K loops or rows runs the kernel's other
+    # code too, as the only one would, so codegen refuses kernels with
+    # reductions or staged tiles (``operand_elements.split_refusal``,
+    # ``fragment_mma.row_split_refusal``): their threadgroup memory would take writes
+    # from all of them.
+    # The fragment runs' tiles take every thread's copy and barriers
+    # (``fragment_mma.emit_tile_copies``).
+    assert simdgroups == 1 or not (
+        uses_reductions
+        or any(not n.startswith(TILE_PREFIX) for n, _, _ in threadgroup_buffers)
+    )
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
         msl_parts.extend(("", "", REDUCTION_PREAMBLE))
     uses_mpp, uses_fragments, uses_registers = _matmul_kinds(body_stmts)
     if uses_fragments:
         msl_parts.append("#include <metal_simdgroup_matrix>")
-    if uses_mpp:
+    # The M5's fragment atom is MPP's ``matmul2d`` (``fragment_mma``).
+    if uses_mpp or nax:
         _raise_if_mpp_unsupported_device()
         msl_parts.extend(
             [
@@ -552,13 +599,13 @@ def _generate_msl_kernel(
         )
 
     attributes = [("uint3", "tgid", "threadgroup_position_in_grid")]
-    if split == 1:
+    if simdgroups == 1:
         attributes.append(("uint3", "tid", "thread_position_in_threadgroup"))
     if uses_fragments:
         attributes.append(("uint", LANE, "thread_index_in_simdgroup"))
     if uses_registers:
         attributes.append(("uint", REGISTER_LANE, "thread_index_in_simdgroup"))
-    if split > 1 or grid:
+    if simdgroups > 1 or grid:
         # The same integer type as the other position attributes.
         attributes.append(("uint", SIMDGROUP, "simdgroup_index_in_threadgroup"))
     preamble = msl_parts
@@ -579,7 +626,7 @@ def _generate_msl_kernel(
         prologue.append(f"    constexpr uint {site} = {GROUP_PATHS.index(path)};")
     if uses_fragments:
         prologue.extend(f"    {line}" for line in LANE_PREAMBLE)
-    if split > 1:
+    if simdgroups > 1:
         # Each SIMD group's lanes take the layout's threads, in launch order.
         assert layout is not None
         tx, ty, _ = layout
@@ -606,10 +653,24 @@ def _generate_msl_kernel(
             kernel_constants(body_stmts) if uses_fragments or uses_registers else {}
         ),
         split=split,
+        row_base=row_base,
+        row_split=row_split,
+        nax=nax,
+        slot_types={
+            name[len(SLOT_TYPE_GLOBAL_PREFIX) :]: cast("str", kind)
+            for name, kind in fn_globals.items()
+            if name.startswith(SLOT_TYPE_GLOBAL_PREFIX)
+        },
         # Register operands' layouts are probed where the kernel runs
         # (``coop_layout``).
         on_gpu=any(
             isinstance(arg, torch.Tensor) and arg.device.type == "mps" for arg in args
+        ),
+        tensor_types=tensor_types,
+        threads=(
+            None
+            if required_threads_per_threadgroup is None
+            else math.prod(required_threads_per_threadgroup)
         ),
     )
 
@@ -738,6 +799,35 @@ def _k_split(body_stmts: list[ast.stmt]) -> int:
                     splits.add(1 if split is None else split[1])
     assert len(splits) <= 1, splits
     return splits.pop() if splits else 1
+
+
+def _fragment_row_split(body_stmts: list[ast.stmt]) -> tuple[int, str, bool]:
+    """The SIMD groups that split the fragment grids' rows (each fragment
+    accumulator's ``fragment=(rows, cols, transposed, split, nax)``;
+    ``fragment_mma``), 1 when one SIMD group holds them, the first grid
+    row of a SIMD group's share (``EmitState.row_base``): every statement
+    that names a row, from the kernel's first, starts there, a line's seed
+    before any accumulator too; and whether the runs take the M5's 16x16
+    atom (``fragment_mma.FragmentAtom``), which a plan decides for all of
+    them."""
+    grids = set()
+    for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == ACC:
+                for keyword in node.keywords:
+                    if keyword.arg == "fragment":
+                        grids.add(ast.literal_eval(keyword.value))
+    splits = {grid[3] for grid in grids}
+    atoms = {grid[4] for grid in grids}
+    assert len(splits) <= 1 and len(atoms) <= 1, (splits, atoms)
+    split = splits.pop() if splits else 1
+    nax = bool(atoms.pop()) if atoms else False
+    if split == 1:
+        return 1, "", nax
+    # ``row_split_refusal``: every fragment group's rows lie over one
+    # block, in one grid.
+    (rows,) = {grid[0] for grid in grids}
+    return split, f" + {SIMDGROUP} * {8 * rows}", nax
 
 
 def _uses_reductions(body_stmts: list[ast.stmt]) -> bool:

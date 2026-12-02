@@ -1,4 +1,5 @@
-"""One module per dashboard kernel.
+"""One module per operator: the dashboard's nightly kernels and the
+operators of LLM inference (``manifest.LLM_KERNELS``).
 
 Each module defines the same math four ways, all taking the cell's inputs
 positionally in the order ``inputs`` returns them:
@@ -7,10 +8,15 @@ positionally in the order ``inputs`` returns them:
   operator runs at.
 - ``reference(*inputs)``: the oracle, from the host inputs.  It computes in
   float64 on the CPU unless its docstring says otherwise.
-- ``eager(*inputs)``: the PyTorch baseline the kernel's example in
-  ``examples/`` checks Helion against; also what ``torch_compile`` compiles.
-- ``helion(*inputs)``: the Helion example the dashboard runs.
-- ``mlx(*inputs)``: the strongest idiomatic MLX formulation, run uncompiled.
+- ``eager(*inputs)``: the PyTorch baseline, for a nightly kernel the one
+  its example in ``examples/`` checks Helion against; also what
+  ``torch_compile`` compiles.
+- ``helion(*inputs)``: for a nightly kernel, the Helion example the
+  dashboard runs (int4_gemm's copy of it in ``_int4_gemm_metal.py``); for
+  an LLM operator, kernels of ``_llm_kernels.py`` (qmm_affine4's of
+  ``_affine_qmm_rounded.py``).
+- ``mlx(*inputs)``: the strongest idiomatic MLX formulation; the ``mlx``
+  provider runs it uncompiled and ``mlx_compile`` under ``mx.compile``.
 
 ``MODE`` is ``"fwd"`` or ``"bwd"``.  A backward operator's ``eager``,
 ``helion`` and ``mlx`` are forwards; the harness differentiates them with
@@ -25,7 +31,11 @@ is ``F.softmax`` where TritonBench's ``naive_softmax`` is hand-written); and
 every kernel uses the same timing budgets, where ``benchmarks/run.py`` raises
 gemm's ``--rep`` to 3000 ms; and grouped_gemm's ``helion`` runs a kernel of
 this package (``_grouped_gemm_grid``) rather than the example's, so that its
-config chooses the launch (see ``grouped_gemm.py``).
+config chooses the launch (see ``grouped_gemm.py``); qmm_affine4's runs
+``_affine_qmm_rounded`` rather than the LLM study's ``affine_qmm``, so that
+its many-row cells multiply fp16 operands as MLX's do (see its docstring);
+and int4_gemm's runs ``_int4_gemm_metal``, the example's kernel without the
+zero fill of its output.
 """
 
 from __future__ import annotations

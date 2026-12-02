@@ -33,8 +33,9 @@ pinned by ``test/test_cute_ast_pass_utils.py`` against the legacy copies:
   node.
 * dataflow -- ``exposed_reads`` (forward, with explicit branch/loop/define
   policies) and ``live_in`` (backward, zero-trip loops).
-* device body -- ``body_end_follows_all_tiles``: whether a statement appended
-  to a device body runs once per CTA, after all of its tiles.
+* device body -- ``phase_barrier_call`` recognizes the local software and toolkit join
+  ABIs (``PHASE_BARRIER_ARITIES``); ``body_end_follows_all_tiles`` tells whether
+  an appended statement runs once per CTA, after all of its tiles.
 
 Do not import this module from device-helper modules that generated code
 imports (``reduce_helpers``, ``vec_utils``, ``*_runtime``): they are part of
@@ -226,6 +227,43 @@ def call_path_str(node: ast.AST) -> str | None:
     return None if path is None else ".".join(path)
 
 
+def block_uniform_scalar(
+    value: ast.AST,
+    name_uniform: Callable[[str], bool],
+    calls: Collection[str],
+    *,
+    integer_literals: bool = False,
+) -> bool:
+    """Prove only scalar arithmetic on uniform names and physical block indices."""
+
+    def visit(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.Constant):
+            return not integer_literals or type(expr.value) in (int, bool)
+        if isinstance(expr, ast.Name):
+            return name_uniform(expr.id)
+        if isinstance(expr, (ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare)):
+            return all(
+                visit(n) for n in ast.iter_child_nodes(expr) if isinstance(n, ast.expr)
+            )
+        if isinstance(expr, ast.Call):
+            return (
+                call_path_str(expr.func) in calls
+                and not expr.keywords
+                and all(visit(a) for a in expr.args)
+            )
+        return (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Call)
+            and call_path(expr.value.func) == ("cute", "arch", "block_idx")
+            and not expr.value.args
+            and not expr.value.keywords
+            and isinstance(expr.slice, ast.Constant)
+            and expr.slice.value in (0, 1, 2)
+        )
+
+    return visit(value)
+
+
 def callee_name(node: ast.AST) -> str | None:
     """The last component of a ``Name`` / ``Attribute`` callee (``a().b``
     included), the way the DSL preprocessor matches loops and tests."""
@@ -245,10 +283,97 @@ def cutlass_scalar_type(node: ast.AST) -> str | None:
     return path[1]
 
 
+# The side-effect-free scalar callbacks emitted for warp reductions.
+_WARP_COMBINERS = frozenset(
+    ast.dump(ast.parse(f"lambda a, b: {expr}", mode="eval").body)
+    for expr in (
+        "a * b",
+        "a | b",
+        "cute.math.max(a, b, propagate_nan=True)",
+        "cute.math.min(a, b, propagate_nan=True)",
+    )
+)
+
+
+def scalar_warp_combiner(node: ast.AST) -> ast.Lambda | None:
+    """The actual emitted callback, only in its warp-reduction operand."""
+    if (
+        isinstance(node, ast.Call)
+        and call_path_str(node.func) == "cute.arch.warp_reduction"
+        and len(node.args) >= 2
+        and isinstance(combine := node.args[1], ast.Lambda)
+        and ast.dump(combine) in _WARP_COMBINERS
+    ):
+        return combine
+    return None
+
+
 def same_expr(left: ast.AST, right: ast.AST) -> bool:
     """Structural equality ignoring source positions."""
     return ast.dump(left, include_attributes=False) == ast.dump(
         right, include_attributes=False
+    )
+
+
+def scalar_index_cast_arg(n: ast.AST) -> ast.expr | None:
+    """The value inside one emitted integer index cast."""
+    if (
+        isinstance(n, ast.Call)
+        and ast.unparse(n.func) in ("cutlass.Int32", "cutlass.Int64")
+        and len(n.args) == 1
+        and not n.keywords
+    ):
+        return n.args[0]
+    return None
+
+
+def scalar_index_offsets(n: ast.AST, tensor: str, dims: int) -> list[ast.expr] | None:
+    """Invert the canonical address of one scalar tensor access; no pointer algebra."""
+    parts = []
+    for i in reversed(range(dims)):
+        if not (
+            isinstance(n, ast.BinOp)
+            and isinstance(n.op, ast.Add)
+            and isinstance(term := n.right, ast.BinOp)
+            and isinstance(term.op, ast.Mult)
+            and (v := scalar_index_cast_arg(term.left)) is not None
+            and (step := scalar_index_cast_arg(term.right)) is not None
+            and ast.unparse(step) == f"{tensor}.layout.stride[{i}]"
+        ):
+            return None
+        parts.append(v)
+        n = n.left
+    return list(reversed(parts)) if ast.unparse(n) == f"{tensor}.iterator" else None
+
+
+def scalar_tensor_access(n: ast.Call) -> tuple[str, str] | None:
+    """Return the unique base tensor and operation of a scalar load or store."""
+    if not (
+        isinstance(n.func, ast.Attribute)
+        and n.func.attr in ("load", "store")
+        and not n.keywords
+        and len(n.args) == (n.func.attr == "store")
+    ):
+        return None
+    bases = {
+        a.value.id if isinstance(a.value, ast.Name) else None
+        for a in ast.walk(n.func.value)
+        if isinstance(a, ast.Attribute) and a.attr == "iterator"
+    }
+    if len(bases) != 1 or (base := bases.pop()) is None:
+        return None
+    return (base, n.func.attr)
+
+
+def scalar_index_ptr(name: str, *coords: str) -> str:
+    """Form the stride-based pointer used by ordinary scalar tensor stores."""
+    return (
+        name
+        + ".iterator"
+        + "".join(
+            f" + cutlass.Int32({x}) * cutlass.Int32({name}.layout.stride[{i}])"
+            for i, x in enumerate(coords)
+        )
     )
 
 
@@ -426,6 +551,24 @@ def constexpr_v_loop(node: ast.AST) -> tuple[ast.For, int] | None:
 # --------------------------------------------------------------------------
 
 
+PHASE_BARRIER_ARITIES = {
+    "_cute_grid_barrier": 1,
+    "_cute_toolkit_grid_sync": 1,
+}
+
+
+def phase_barrier_call(stmt: ast.stmt) -> ast.Call | None:
+    """A local software or toolkit grid join."""
+    if isinstance(stmt, ast.Expr) and isinstance(call := stmt.value, ast.Call):
+        if (
+            isinstance(call.func, ast.Name)
+            and len(call.args) == PHASE_BARRIER_ARITIES.get(call.func.id)
+            and not call.keywords
+        ):
+            return call
+    return None
+
+
 def body_end_follows_all_tiles(body: Sequence[ast.AST], device_ir: DeviceIR) -> bool:
     """Whether every thread of every CTA reaches the end of the device
     ``body`` once, after all of the CTA's tiles: the body has no early
@@ -518,7 +661,9 @@ def dealias_shared_nodes(body: list[ast.stmt]) -> None:
     def visit(node: ast.AST) -> None:
         for field, value in ast.iter_fields(node):
             if isinstance(value, list):
-                if id(value) in seen_lists:
+                if type(value) is not list or id(value) in seen_lists:
+                    # FX may put an immutable_list on a call. Do not assign
+                    # to its slots while making each AST occurrence private.
                     value = list(value)
                     setattr(node, field, value)
                 seen_lists.add(id(value))
@@ -1142,6 +1287,13 @@ def _self_addend(stmt: ast.AST, target: str) -> ast.AST | None:
 
 def _canonical_name(name: str, rename_groups: dict[str, str]) -> str:
     return rename_groups.get(name, name)
+
+
+def nontrivial_rename_names(rename_groups: Mapping[str, str]) -> frozenset[str]:
+    """Spellings which a later ast_rename will merge with a different name."""
+    return frozenset(
+        name for old, new in rename_groups.items() if old != new for name in (old, new)
+    )
 
 
 def merged_names(rename_groups: Mapping[str, str]) -> dict[str, frozenset[str]]:

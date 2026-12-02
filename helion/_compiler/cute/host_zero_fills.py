@@ -789,6 +789,7 @@ def walk_proven_fills(
     body: Sequence[ast.AST],
     proven: Mapping[SourceLocation, _F],
     replace: Callable[[ast.AST, _F], Sequence[ast.AST]],
+    same: Callable[[ast.AST, _F], bool] | None = None,
 ) -> list[ast.AST]:
     """``body`` with every proven fill replaced by ``replace(statement, fill)``.
 
@@ -800,6 +801,11 @@ def walk_proven_fills(
     fills (``host_remainder_fills``) and the zero fills share this traversal so
     the matching rule stays in step with ``fold_constexpr_branches`` in one
     place.
+
+    A rewrite that has to find its statement gives ``same``, which stands for
+    the comparison of the texts: codegen rewrites the text of a statement
+    that names a constexpr argument or a closure variable, and a rewrite that
+    only skips such a statement can go by the text.
     """
     result: list[ast.AST] = []
     for statement in body:
@@ -808,15 +814,21 @@ def walk_proven_fills(
             if isinstance(statement, ExtendedAST)
             else None
         )
-        if fill is not None and ast.unparse(statement) == fill.statement:
+        if fill is not None and (
+            ast.unparse(statement) == fill.statement
+            if same is None
+            else same(statement, fill)
+        ):
             result.extend(replace(statement, fill))
             continue
         if isinstance(statement, ast.If):
             statement.body = cast(
-                "list[ast.stmt]", walk_proven_fills(statement.body, proven, replace)
+                "list[ast.stmt]",
+                walk_proven_fills(statement.body, proven, replace, same),
             ) or [ast.Pass()]
             statement.orelse = cast(
-                "list[ast.stmt]", walk_proven_fills(statement.orelse, proven, replace)
+                "list[ast.stmt]",
+                walk_proven_fills(statement.orelse, proven, replace, same),
             )
         result.append(statement)
     return result

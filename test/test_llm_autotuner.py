@@ -1,35 +1,50 @@
 from __future__ import annotations
 
 import json
-import logging
+import math
 import os
 from pathlib import Path
 import threading
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 import torch
+
+from test._autotuner_test_utils import AutotunerTestCase
 
 import helion
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import import_path
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
+from helion._testing.cute_codegen import cpu_bind
+from helion._testing.search_harness import LogLines
+from helion._testing.search_harness import llm_reply_configs
+from helion._testing.search_harness import scripted_llm_search
 from helion.autotuner.base_search import PopulationBasedSearch
+from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
+from helion.autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 from helion.autotuner.config_fragment import IntegerFragment
 from helion.autotuner.config_fragment import ListOf
 from helion.autotuner.config_fragment import PowerOfTwoFragment
+from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
 from helion.autotuner.llm.prompting import build_author_seed_section
 from helion.autotuner.llm.prompting import build_compiler_analysis_section
 from helion.autotuner.llm.workload import compute_workload_hints
+from helion.autotuner.llm_search import LLMGuidedSearch
 from helion.autotuner.llm_seeded_lfbo import LLMSeededSearch
 from helion.autotuner.logger import AutotuneLogEntry
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.metrics import AutotuneMetrics
 import helion.language as hl
 from helion.runtime.settings import Settings
+
+if TYPE_CHECKING:
+    from helion.runtime.kernel import BoundKernel
 
 examples_dir = Path(__file__).parent.parent / "examples"
 
@@ -45,8 +60,6 @@ class TestLLMGuidedSearch(TestCase):
     @classmethod
     def _make_mock_search(cls, **overrides):
         """Create a minimal LLMGuidedSearch-like object for testing internal methods."""
-        from helion.autotuner.llm_search import LLMGuidedSearch
-
         search = LLMGuidedSearch.__new__(LLMGuidedSearch)
         search.settings = Settings()
         search.log = AutotuningLogger(search.settings)
@@ -56,12 +69,15 @@ class TestLLMGuidedSearch(TestCase):
         search.configs_per_round = 15
         search._llm_call_times = []
         search._benchmark_times = []
+        search._dropped_under_overrides = []
         search.model = "gpt-5.5"
         search.api_base = None
         search.api_key = None
         search.request_timeout_s = 120.0
         search.effort_level = None
         search.fast_mode = False
+        # A generation without overrides: it returns a config as it is.
+        search.config_gen = SimpleNamespace(layer_overrides=lambda config: config)
 
         # Mock config_spec with a normalize that accepts anything.
         search.config_spec = SimpleNamespace(
@@ -69,6 +85,8 @@ class TestLLMGuidedSearch(TestCase):
             normalize=lambda raw, _fix_invalid=False: None,
             default_config=lambda: helion.Config(block_sizes=[64]),
             _flat_fields=dict,
+            # The hook's default: a proposal is admitted as it is.
+            search_proposal=lambda config, overrides: (config, ()),
         )
         search._default_config_dict = dict(search.config_spec.default_config())
         for name, value in overrides.items():
@@ -175,8 +193,6 @@ class TestLLMGuidedSearch(TestCase):
         """LLM config parsing accepts the response shapes we expect to see in practice."""
         import json
 
-        from helion.autotuner.llm_search import LLMGuidedSearch
-
         cases = [
             (
                 "structured",
@@ -206,8 +222,6 @@ class TestLLMGuidedSearch(TestCase):
 
     def test_parse_configs_rejects_shape_guesses(self):
         """LLM config parsing rejects guessed scalar/list shapes instead of repairing them."""
-        from helion.autotuner.llm_search import LLMGuidedSearch
-
         search = self._make_mock_search(
             config_spec=SimpleNamespace(
                 normalize=lambda raw, _fix_invalid=False: None,
@@ -217,6 +231,7 @@ class TestLLMGuidedSearch(TestCase):
                     "num_stages": IntegerFragment(1, 8, 2),
                     "num_warps": PowerOfTwoFragment(1, 32, 4),
                 },
+                search_proposal=lambda config, overrides: (config, ()),
             ),
         )
         search._default_config_dict = dict(search.config_spec.default_config())
@@ -237,10 +252,49 @@ class TestLLMGuidedSearch(TestCase):
                 configs = LLMGuidedSearch._parse_configs(search, response)
                 self.assertEqual(len(configs), expected)
 
+    @pytest.mark.cpu_only
+    def test_parse_configs_holds_each_proposal_to_the_search(self):
+        """Each config of a reply passes through the backend's hook, with the
+        search's overrides: one it leaves alone is benchmarked as parsed, one
+        it changes as changed, and one that is not legal that way is dropped;
+        the log says which."""
+
+        asked: list[object] = []
+
+        def search_proposal(config, overrides):
+            asked.append(overrides)
+            if config.block_sizes == [32]:
+                raise helion.exc.InvalidConfig("block_sizes=[32] needs kept_out")
+            if config.block_sizes == [16]:
+                return helion.Config(block_sizes=[8]), ("kept_out",)
+            return config, ()
+
+        search = self._make_mock_search()
+        search.settings.autotune_config_overrides = {"num_warps": 4}
+        search.config_spec.search_proposal = search_proposal
+        messages: list[str] = []
+        search.log = messages.append
+        response = json.dumps(
+            {"configs": [{"block_sizes": [size]} for size in (64, 32, 16)]}
+        )
+        configs = LLMGuidedSearch._parse_configs(search, response)
+        self.assertEqual([config.block_sizes for config in configs], [[64], [8]])
+        self.assertEqual(asked, [{"num_warps": 4}] * 3)
+        dropped = (
+            "Dropped an LLM proposal that is not legal with its options as "
+            "this search has them: block_sizes=[32] needs kept_out"
+        )
+        changed = (
+            "An LLM proposal states options as this search does not propose "
+            "them (kept_out); benchmarking it as the search has them"
+        )
+        self.assertEqual(
+            messages, ["Parsed 3 valid configs from LLM response", dropped, changed]
+        )
+
     def test_context_window_keeps_prefix_and_recent_history(self):
         """Prompt context always keeps the fixed prefix and trims only old round history."""
         from helion.autotuner.llm_search import _MAX_CONTEXT_ROUNDS
-        from helion.autotuner.llm_search import LLMGuidedSearch
 
         for short_history in (False, True):
             with self.subTest(short_history=short_history):
@@ -319,7 +373,9 @@ class TestLLMGuidedSearch(TestCase):
         search._all_benchmark_results = [failed_result]
         search.config_gen = SimpleNamespace(flatten=lambda _config: ())
         search.set_generation = lambda _generation: None
-        search.benchmark_batch = lambda _configs, *, desc: [alias_result]
+        search.benchmark_batch = lambda _configs, *, desc, raise_if_no_viable_config: [
+            alias_result
+        ]
         search.benchmark_provider = SimpleNamespace(
             take_effective_source_repairs=lambda: {
                 failed_config: repair_result,
@@ -341,13 +397,9 @@ class TestLLMGuidedSearch(TestCase):
         )
 
     @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
     def test_autotune_runs_full_llm_guided_loop_with_mocked_provider(self):
         """LLM-guided search runs the public round loop with mocked LLM and benchmark backends."""
-        import concurrent.futures
-        import json
-
-        from helion.autotuner.base_search import BenchmarkResult
-        from helion.autotuner.llm_search import LLMGuidedSearch
 
         class FakeBenchmarkProvider:
             def __init__(
@@ -360,7 +412,6 @@ class TestLLMGuidedSearch(TestCase):
                 log,
                 autotune_metrics,
             ) -> None:
-                del kernel, settings, config_spec, args, log, autotune_metrics
                 self.mutated_arg_indices: list[int] = []
                 self.setup_called = False
                 self.cleanup_called = False
@@ -377,6 +428,11 @@ class TestLLMGuidedSearch(TestCase):
             def take_effective_source_repairs(self):
                 return {}
 
+            def take_no_viable_config_error(self) -> None:
+                # (read after the seed batch of a search under overrides,
+                # which this kernel's is; the seeds compile here)
+                return None
+
             def settles_source_aliases(self) -> bool:
                 return False
 
@@ -391,7 +447,6 @@ class TestLLMGuidedSearch(TestCase):
             torch.randn([128, 128], device=DEVICE, dtype=torch.float16),
         )
         bound = _get_examples_matmul().bind(args)
-        default_config = bound.config_spec.autotune_reference_config()
         # test/conftest.py keeps the suite on the single-pass verification;
         # this mocked run asserts the full-effort final selection, which the
         # search resolves from the environment when it is constructed.
@@ -408,7 +463,20 @@ class TestLLMGuidedSearch(TestCase):
             initial_random_configs=0,
         )
         search._benchmark_provider_cls = FakeBenchmarkProvider
-        search._default_config_dict = dict(default_config)
+        search._default_config_dict = dict(
+            bound.config_spec.autotune_reference_config()
+        )
+        # ``examples/matmul.py`` fixes its range options with
+        # ``autotune_config_overrides``: the default config, which seeds
+        # round 0, is the reference config under them.
+        (default_config,) = search._build_seed_configs()
+        self.assertEqual(
+            dict(default_config),
+            {
+                **dict(bound.config_spec.autotune_reference_config()),
+                **bound.settings.autotune_config_overrides,
+            },
+        )
         # A bound below which a search that reads an initial population
         # chooses the timer of its candidates (CuTe names one, Triton none).
         search.short_kernel_below_us = 64.0
@@ -453,19 +521,11 @@ class TestLLMGuidedSearch(TestCase):
         round0_sparse = sparse_config(round0_cfg)
         round1_sparse = sparse_config(round1_cfg)
 
-        llm_requests: list[list[dict[str, str]]] = []
-        benchmark_batches: list[tuple[str, list[dict[str, object]]]] = []
-        refinement_configs: list[helion.Config] = []
-        rebenchmark_descs: list[str] = []
-        async_request_count = 0
-        sync_request_count = 0
-        llm_responses = iter(
-            [
-                json.dumps({"configs": [{}, round0_sparse]}),
-                json.dumps({"configs": [round0_sparse, round1_sparse]}),
-                json.dumps({"configs": [round1_sparse]}),
-            ]
-        )
+        replies = [
+            [{}, round0_sparse],
+            [round0_sparse, round1_sparse],
+            [round1_sparse],
+        ]
         perf_by_key = {
             default_key: 10.0,
             round0_key: 5.0,
@@ -476,102 +536,6 @@ class TestLLMGuidedSearch(TestCase):
             round0_key: 4.5,
             round1_key: 2.5,
         }
-
-        def fake_call_llm_async(
-            self, messages: list[dict[str, str]]
-        ) -> concurrent.futures.Future[str]:
-            del self
-            nonlocal async_request_count
-            async_request_count += 1
-            llm_requests.append([dict(message) for message in messages])
-            future: concurrent.futures.Future[str] = concurrent.futures.Future()
-            future.set_result(next(llm_responses))
-            return future
-
-        def fake_call_llm(self, messages: list[dict[str, str]]) -> str:
-            del self
-            nonlocal sync_request_count
-            sync_request_count += 1
-            llm_requests.append([dict(message) for message in messages])
-            return next(llm_responses)
-
-        def failed_refinement(*args, **kwargs):
-            raise AssertionError("A failed refinement must not execute")
-
-        def fake_benchmark_batch(
-            self,
-            configs: list[helion.Config],
-            *,
-            desc: str = "Benchmarking",
-            raise_if_no_viable_config: bool = True,
-        ) -> list[BenchmarkResult]:
-            if desc == "Compiler-option refinement":
-                # The fixture defines timings for the three LLM proposals.
-                # Model unsupported compiler variants as compile failures and
-                # verify that refinement preserves those measured fallbacks.
-                assert not raise_if_no_viable_config
-                refinement_configs.extend(configs)
-                self._autotune_metrics.num_configs_tested += len(configs)
-                self._autotune_metrics.num_compile_failures += len(configs)
-                return [
-                    BenchmarkResult(
-                        config=config,
-                        fn=failed_refinement,
-                        perf=float("inf"),
-                        status="error",
-                        compile_time=0.01,
-                    )
-                    for config in configs
-                ]
-            batch_keys = [repr(config) for config in configs]
-            benchmark_batches.append(
-                (desc, [sparse_config(config) for config in configs])
-            )
-
-            results: list[BenchmarkResult] = []
-            for config, key in zip(configs, batch_keys, strict=True):
-                perf = perf_by_key[key]
-                self.best_perf_so_far = min(self.best_perf_so_far, perf)
-                self._autotune_metrics.num_configs_tested += 1
-                results.append(
-                    BenchmarkResult(
-                        config=config,
-                        fn=lambda *args, **kwargs: None,
-                        perf=perf,
-                        status="ok",
-                        compile_time=0.01,
-                    )
-                )
-            return results
-
-        def fake_rebenchmark_population(
-            self,
-            members=None,
-            *,
-            desc="Rebenchmarking",
-            target_ms=200.0,
-            use_isolated=True,
-            confirm_suspicious=True,
-            use_interleaved=True,
-        ):
-            rebenchmark_descs.append(desc)
-            for member in self.population:
-                member.perfs.append(rebench_perf_by_key[repr(member.config)])
-
-        def fake_rebenchmark(
-            self,
-            members,
-            *,
-            desc="Rebenchmarking",
-            target_ms=200.0,
-            use_isolated=True,
-            confirm_suspicious=True,
-            use_interleaved=True,
-            candidate_private_args=False,
-        ):
-            rebenchmark_descs.append(desc)
-            for member in members:
-                member.perfs.append(rebench_perf_by_key[repr(member.config)])
 
         class FakeFinalSelectionMeasurer:
             """Stands in for the steady-window timer of the full-effort final
@@ -607,15 +571,7 @@ class TestLLMGuidedSearch(TestCase):
 
         final_selection = FakeFinalSelectionMeasurer()
 
-        class ListHandler(logging.Handler):
-            def __init__(self) -> None:
-                super().__init__()
-                self.messages: list[str] = []
-
-            def emit(self, record: logging.LogRecord) -> None:
-                self.messages.append(record.getMessage())
-
-        log_lines = ListHandler()
+        log_lines = LogLines()
         search.log.add_handler(log_lines)
 
         with (
@@ -626,39 +582,29 @@ class TestLLMGuidedSearch(TestCase):
                 {"HELION_AUTOTUNE_FINAL_REBENCHMARK_TOP_K": "8"},
                 clear=False,
             ),
-            patch.object(
-                LLMGuidedSearch,
-                "_call_llm_async",
-                autospec=True,
-                side_effect=fake_call_llm_async,
-            ),
-            patch.object(
-                LLMGuidedSearch,
-                "_call_llm",
-                autospec=True,
-                side_effect=fake_call_llm,
-            ),
-            patch.object(
-                LLMGuidedSearch,
-                "benchmark_batch",
-                autospec=True,
-                side_effect=fake_benchmark_batch,
-            ),
-            patch.object(
-                LLMGuidedSearch,
-                "rebenchmark_population",
-                autospec=True,
-                side_effect=fake_rebenchmark_population,
-            ),
-            patch.object(
-                LLMGuidedSearch,
-                "rebenchmark",
-                autospec=True,
-                side_effect=fake_rebenchmark,
-            ),
+            # The fixture defines timings for the three LLM proposals.
+            # Model unsupported compiler variants as compile failures and
+            # verify that refinement preserves those measured fallbacks.
+            scripted_llm_search(
+                replies,
+                lambda config: perf_by_key[repr(config)],
+                reread=lambda config: rebench_perf_by_key[repr(config)],
+                failing=("Compiler-option refinement",),
+            ) as run,
             patch.object(search, "_final_selection_measurer", new=final_selection),
         ):
             best = search.autotune(skip_cache=True)
+
+        # What the scripted search did, under the names it is checked by.
+        llm_requests = run.requests
+        async_request_count = run.async_requests
+        sync_request_count = run.sync_requests
+        benchmark_batches = [
+            (desc, [sparse_config(config) for config in configs])
+            for desc, configs in run.batches
+        ]
+        refinement_configs = run.failed
+        rebenchmark_descs = run.rebenchmarks
 
         self.assertEqual(dict(best), dict(round1_cfg))
         self.assertTrue(search.benchmark_provider.setup_called)
@@ -731,6 +677,43 @@ class TestLLMGuidedSearch(TestCase):
         future.set_exception(RuntimeError("simulated provider 401"))
         with self.assertRaisesRegex(RuntimeError, "simulated provider 401"):
             search._wait_for_initial_llm_response(future)
+
+    @pytest.mark.cpu_only
+    def test_parse_configs_takes_each_proposal_under_the_overrides(self):
+        """Each config of a reply is taken as the search's generation layers
+        its overrides over it: as parsed where there are none, and one the
+        overrides are not legal on is dropped and logged, and the search
+        keeps why."""
+
+        def layer_overrides(config):
+            if config.block_sizes == [32]:
+                raise helion.exc.InvalidConfig("num_warps=8 needs block_sizes above 32")
+            return helion.Config(**{**config.config, "num_warps": 8})
+
+        search = self._make_mock_search()
+        messages: list[str] = []
+        search.log = messages.append
+        response = json.dumps({"configs": [{"block_sizes": [32]}, {"num_warps": 4}]})
+        parsed = [
+            helion.Config(block_sizes=[32]),
+            helion.Config(block_sizes=[64], num_warps=4),
+        ]
+        self.assertEqual(LLMGuidedSearch._parse_configs(search, response), parsed)
+        search.config_gen = SimpleNamespace(layer_overrides=layer_overrides)
+        self.assertEqual(
+            LLMGuidedSearch._parse_configs(search, response),
+            [helion.Config(block_sizes=[64], num_warps=8)],
+        )
+        dropped = (
+            "Dropped a config that is not legal under "
+            "autotune_config_overrides: num_warps=8 needs block_sizes above 32"
+        )
+        self.assertEqual(
+            messages, ["Parsed 2 valid configs from LLM response"] * 2 + [dropped]
+        )
+        self.assertEqual(
+            search._dropped_under_overrides, ["num_warps=8 needs block_sizes above 32"]
+        )
 
 
 class TestAuthorSeedConfigPrompt(TestCase):
@@ -1789,6 +1772,8 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                     num_generations=6,
                 )
                 self.seed_configs = None
+                # (the stage takes every seed)
+                self.untimed_best_available_seeds: list[Config] = []
                 lfbo_instances.append(self)
 
             def set_best_available_seed_configs(self, configs):
@@ -1914,7 +1899,6 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 log,
                 autotune_metrics,
             ) -> None:
-                del kernel, settings, config_spec, args, log, autotune_metrics
                 self.mutated_arg_indices: list[int] = []
                 self.setup_called = False
                 self.cleanup_called = False
@@ -1990,6 +1974,8 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                     num_generations=5,
                 )
                 self.seed_configs = None
+                # (the stage takes every seed)
+                self.untimed_best_available_seeds: list[Config] = []
                 lfbo_instances.append(self)
 
             def set_best_available_seed_configs(self, configs):
@@ -2043,6 +2029,396 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
         self.assertEqual(search._autotune_metrics.num_isolated_rebenchmark_timeouts, 3)
         self.assertEqual(search._autotune_metrics.num_accuracy_failures, 1)
         self.assertEqual(search._autotune_metrics.num_generations, 7)
+
+    # Under Triton and CuTe alone, like the other test of the class that
+    # runs a whole search over stand-ins: with this test in the class, the
+    # TPU job (pallas-tpu) crashed in a native thread in 3 of 10 runs, while
+    # the class's next test that changes os.environ ran. No run without it
+    # did, and pallas-interpret does not reproduce it. The selection is the
+    # same code under every backend.
+    @onlyBackends(["triton", "cute"])
+    @pytest.mark.cpu_only
+    def test_a_seed_stage_two_does_not_time_is_timed_against_its_best(self):
+        """A stage 2 that cannot transfer the LLM stage's config as it is
+        starts without it, or from another config, and never times it. The
+        hybrid then times the two stages' configs itself, in one batch on
+        its own benchmark provider, returns the faster with its reading
+        there and says that the seed was not used. A seed stage 2 timed is
+        stage 2's to judge, as before. The ranks of a process group select
+        alike, and a config that comes back on its stage's reading keeps
+        that stage's measurement of it over several shapes."""
+        from helion.autotuner import LLMSeededLFBOTreeSearch
+        from helion.autotuner.benchmark_provider import BenchmarkResult
+        from helion.autotuner.benchmark_provider import MultiShapeBenchmarkProvider
+        from helion.runtime.config import Config
+
+        llm_config = Config(num_warps=4)
+        stage_config = Config(num_warps=8)
+
+        # (stand-in stages and a stand-in provider: the test needs no device)
+        args = (torch.empty(8),)
+        kernel = SimpleNamespace(
+            settings=Settings(),
+            config_spec=SimpleNamespace(
+                compiler_seed_timeout_retry_repetitions=None,
+                backend=SimpleNamespace(
+                    supports_precompile=lambda: True,
+                    autotune_config_is_viable=lambda spec, config: True,
+                ),
+                normalize=lambda config: None,
+            ),
+            env=SimpleNamespace(device=args[0].device, process_group_name=None),
+        )
+        # What the last run's stages and batch left as measurements over
+        # several shapes.
+        measurements: dict[str, tuple] = {}
+
+        def run(
+            llm_perf: float,
+            stage_perf: float,
+            *,
+            timed: bool,
+            traced: bool = False,
+            found: bool = True,
+            batch: tuple[tuple, tuple] | None = None,
+            peer: tuple[bool, bool] | None = None,
+            shapes: bool = False,
+        ) -> tuple[Config, float, object]:
+            """The hybrid's config, reading and ``used_llm_seed`` for stages
+            that read ``llm_perf`` and ``stage_perf``, a stage 2 that
+            ``timed`` the seed and ``found`` a config, and a ``batch`` of
+            the hybrid's own provider: the reading and status of the LLM
+            stage's config and of stage 2's, and behind them the statuses
+            of its shapes where the test gives them (no batch expected
+            without one). ``peer``: another rank of the process group, by
+            whether its batch rejected the LLM stage's config and stage 2's.
+            ``shapes``: a multi-shape search, whose stages and provider
+            write what they measure into the measurements they share."""
+            batches = []
+            scripted = [] if batch is None else [list(batch)]
+            search_args = (
+                _MultiShapeAutotuneArgs(
+                    cases=((kernel, args),),  # type: ignore[arg-type]
+                    aggregation="max",
+                    relative_to=None,
+                    cache_tag=None,
+                    workload_key=("stand-in",),
+                )
+                if shapes
+                else args
+            )
+
+            def measured(
+                config: Config, perf: float, status: str, *by_shape: str
+            ) -> None:
+                """As a multi-shape provider records a config it has run."""
+                if shapes:
+                    statuses = by_shape or (status,)
+                    search_args.measurements[repr(config)] = (  # type: ignore[union-attr]
+                        (perf,) * len(statuses),
+                        perf,
+                        statuses,
+                    )
+
+            class FakeBenchmarkProvider(MultiShapeBenchmarkProvider):
+                def __init__(self, **kwargs) -> None:
+                    self.kwargs = kwargs
+                    self.args = kwargs["args"]
+                    self.config_spec = kwargs["config_spec"]
+
+                def set_compiler_seed_configs(self, configs) -> None:
+                    pass
+
+                def set_config_roles(self, roles) -> None:
+                    pass
+
+                def unmeasured_config_values(self) -> list:
+                    return []
+
+                def set_budget_exceeded_fn(self, fn) -> None:
+                    pass
+
+                def benchmark(self, configs, *, desc, raise_if_no_viable_config):
+                    assert len(batches) < len(scripted), "one batch too many"
+                    assert not raise_if_no_viable_config
+                    results = scripted[len(batches)]
+                    batches.append(list(configs))
+                    for config, (perf, status, *by_shape) in zip(
+                        configs, results, strict=True
+                    ):
+                        # (a config the budget skips is returned ahead of
+                        # any measurement)
+                        if status != "skipped":
+                            measured(config, perf, status, *by_shape)
+                    return [
+                        BenchmarkResult(
+                            config=config,
+                            fn=lambda *args: None,
+                            perf=perf,
+                            status=status,  # type: ignore[arg-type]
+                            compile_time=None,
+                            per_shape_statuses=tuple(by_shape),
+                        )
+                        for config, (perf, status, *by_shape) in zip(
+                            configs, results, strict=True
+                        )
+                    ]
+
+            class FakeLLMSearch:
+                _selected_config_measured_as: Config | None = None
+
+                def __init__(self, kernel, args, **kwargs) -> None:
+                    self.best_perf_so_far = llm_perf
+                    self._autotune_metrics = AutotuneMetrics(num_configs_tested=2)
+
+                def autotune(self, *, skip_cache=False):
+                    measured(llm_config, llm_perf, "ok")
+                    return llm_config
+
+            class FakeStage(PopulationBasedSearch):
+                _selected_config_measured_as: Config | None = None
+
+                def __init__(self, kernel, args, **kwargs) -> None:
+                    self.best_perf_so_far = stage_perf
+                    self._autotune_metrics = AutotuneMetrics(num_configs_tested=3)
+                    self.traces_candidates = traced
+                    self.untimed_best_available_seeds = []
+
+                def autotune(self, *, skip_cache=False):
+                    # (as the stage's initial population leaves it)
+                    if not timed:
+                        self.untimed_best_available_seeds = list(
+                            self._best_available_seed_configs
+                        )
+                    if not found:
+                        raise helion.exc.NoConfigFound
+                    measured(stage_config, stage_perf, "ok")
+                    return stage_config
+
+            def gather(view, process_group_name=None):
+                assert process_group_name is kernel.env.process_group_name
+                return [view] if peer is None else [view, peer]
+
+            with (
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo.LLMGuidedSearch", FakeLLMSearch
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo._resolve_second_stage_algorithm",
+                    return_value=FakeStage,
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo._supports_best_available_handoff",
+                    return_value=True,
+                ),
+                patch(
+                    "helion.autotuner.llm_seeded_lfbo.all_gather_object",
+                    side_effect=gather,
+                ),
+                # (the provider a search makes for several shapes)
+                patch(
+                    "helion.autotuner.base_search.MultiShapeBenchmarkProvider",
+                    FakeBenchmarkProvider,
+                ),
+            ):
+                search = LLMSeededLFBOTreeSearch(
+                    kernel,
+                    search_args,  # type: ignore[arg-type]
+                    llm_max_rounds=1,
+                )
+                search._benchmark_provider_cls = FakeBenchmarkProvider
+                search._prepare()
+                best = search._autotune()
+            # One batch of the two configs, the LLM stage's first, where
+            # the test scripts one.
+            assert batches == [[llm_config, stage_config]][: len(scripted)]
+            assert search.hybrid_stage_breakdown is not None
+            measurements.clear()
+            if shapes:
+                # What the search's caller asks of the config a multi-shape
+                # search returns, ahead of everything else it does with it
+                # (``BaseSearch._autotune_and_log``).
+                assert isinstance(search.benchmark_provider, FakeBenchmarkProvider)
+                assert search.benchmark_provider.has_valid_measurement(best)
+                measurements.update(search_args.measurements)  # type: ignore[union-attr]
+            return (
+                best,
+                search.best_perf_so_far,
+                search.hybrid_stage_breakdown["used_llm_seed"],
+            )
+
+        inf = math.inf
+        ok = "ok"
+        # Not timed: the faster config of the hybrid's own batch, with its
+        # reading there. The stages' readings do not decide: stage 2 read
+        # 0.5 from the trace, without the launch latency that both configs
+        # carry in the batch, and its config is the slower one.
+        self.assertEqual(
+            run(0.7, 0.5, timed=False, traced=True, batch=((0.7, ok), (0.9, ok))),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((0.9, ok), (0.6, ok))),
+            (stage_config, 0.6, False),
+        )
+        # A config the batch does not read loses to one it reads ...
+        self.assertEqual(
+            run(0.9, 0.5, timed=False, batch=((0.7, ok), (inf, "timeout"))),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((inf, "error"), (0.6, ok))),
+            (stage_config, 0.6, False),
+        )
+        # ... and where it reads neither, stage 2's config stays with stage
+        # 2's reading, whether the batch never tried them or neither
+        # finished ...
+        for status in ("skipped", "timeout"):
+            self.assertEqual(
+                run(0.3, 0.5, timed=False, batch=((inf, status), (inf, status))),
+                (stage_config, 0.5, False),
+            )
+        # ... and so where it rejected the LLM stage's config alone ...
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=((inf, "error"), (inf, "timeout"))),
+            (stage_config, 0.5, False),
+        )
+        # ... unless the batch rejected stage 2's config: for what it
+        # computes or generates, or with the "error" that a failed accuracy
+        # check is where the provider does not deduplicate sources
+        # (test_accuracy_status_remains_error_when_source_dedup_is_disabled)
+        # or joins shapes. Not the LLM stage's as well: that one comes back,
+        # with the LLM stage's reading.
+        rejections = ("accuracy_error", "source_rejected", "error")
+        for rejection in rejections:
+            self.assertEqual(
+                run(
+                    0.9,
+                    0.5,
+                    timed=False,
+                    batch=((inf, "timeout"), (inf, rejection)),
+                ),
+                (llm_config, 0.9, False),
+            )
+        # Both: the search has found no config, and times nothing more.
+        for both in (
+            ((inf, "source_rejected"), (inf, "accuracy_error")),
+            ((inf, "error"), (inf, "error")),
+            ((inf, "accuracy_error"), (inf, "error")),
+        ):
+            with self.assertRaises(helion.exc.NoConfigFound):
+                run(0.3, 0.5, timed=False, batch=both)
+        # Two ranks of a process group select alike. A config whose code
+        # one rank could not generate is an "error" on that rank and a
+        # "peer_compilation_fail" on the other: rejected on both ...
+        failed = "peer_compilation_fail"
+        for both, peer in (
+            (((inf, "error"), (inf, "error")), (False, False)),
+            (((inf, failed), (inf, failed)), (True, True)),
+        ):
+            with self.assertRaises(helion.exc.NoConfigFound):
+                run(0.3, 0.5, timed=False, batch=both, peer=peer)
+        # ... stage 2's alone ...
+        for neither, peer in (
+            (((inf, failed), (inf, "error")), (False, False)),
+            (((inf, failed), (inf, failed)), (False, True)),
+        ):
+            self.assertEqual(
+                run(0.9, 0.5, timed=False, batch=neither, peer=peer),
+                (llm_config, 0.9, False),
+            )
+        # ... and a compile that timed out on one rank is a rejection on
+        # neither.
+        for neither in (
+            ((inf, "timeout"), (inf, "timeout")),
+            ((inf, failed), (inf, failed)),
+        ):
+            self.assertEqual(
+                run(0.3, 0.5, timed=False, batch=neither, peer=(False, False)),
+                (stage_config, 0.5, False),
+            )
+        # Several shapes: the batch writes what it reads, and what it does
+        # not, over the stages' measurements. A config that comes back on
+        # its stage's reading has that stage's measurement again, which the
+        # search's caller asks for ...
+        timeouts = ((inf, "timeout"), (inf, "timeout"))
+        self.assertEqual(
+            run(0.3, 0.5, timed=False, batch=timeouts, shapes=True),
+            (stage_config, 0.5, False),
+        )
+        self.assertEqual(measurements[repr(stage_config)], ((0.5,), 0.5, (ok,)))
+        self.assertEqual(
+            run(
+                0.9,
+                0.5,
+                timed=False,
+                batch=((inf, "timeout"), (inf, "error")),
+                shapes=True,
+            ),
+            (llm_config, 0.9, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        # ... the other config's stays the batch's, and a config that comes
+        # back on the batch's reading has the batch's.
+        self.assertEqual(measurements[repr(stage_config)], ((inf,), inf, ("error",)))
+        self.assertEqual(
+            run(
+                0.7,
+                0.5,
+                timed=False,
+                traced=True,
+                batch=((0.7, ok), (0.9, ok)),
+                shapes=True,
+            ),
+            (llm_config, 0.7, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.7,), 0.7, (ok,)))
+        # Over two shapes the provider says "timeout" for a config that
+        # timed out on one, whatever the other found. A config that a shape
+        # rejected is rejected: stage 2's alone, and the LLM stage's comes
+        # back with its stage's measurement ...
+        timed_out = (inf, "timeout", "timeout", "timeout")
+        self.assertEqual(
+            run(
+                0.9,
+                0.5,
+                timed=False,
+                batch=(timed_out, (inf, "timeout", "accuracy_error", "timeout")),
+                shapes=True,
+            ),
+            (llm_config, 0.9, False),
+        )
+        self.assertEqual(measurements[repr(llm_config)], ((0.9,), 0.9, (ok,)))
+        # ... or both, and the search has found no config.
+        with self.assertRaises(helion.exc.NoConfigFound):
+            run(
+                0.3,
+                0.5,
+                timed=False,
+                batch=(
+                    (inf, "timeout", "timeout", "error"),
+                    (inf, "timeout", "accuracy_error", "timeout"),
+                ),
+                shapes=True,
+            )
+        # Not timed, and stage 2 found no config, whatever reading it was
+        # left with: the LLM stage's, with that stage's reading.
+        self.assertEqual(
+            run(0.9, inf, timed=False, found=False), (llm_config, 0.9, False)
+        )
+        self.assertEqual(
+            run(0.9, 0.5, timed=False, found=False), (llm_config, 0.9, False)
+        )
+        # Timed: stage 2 selects, on its own readings, and the hybrid times
+        # nothing.
+        self.assertEqual(run(0.3, 0.5, timed=True), (stage_config, 0.3, True))
+        self.assertEqual(
+            run(0.3, 0.5, timed=True, traced=True), (stage_config, 0.5, True)
+        )
+        # ... and a stage 2 that timed the seed and found no config ends the
+        # search, as before.
+        with self.assertRaises(helion.exc.NoConfigFound):
+            run(0.9, inf, timed=True, found=False)
 
     def test_zero_llm_rounds_falls_back_to_lfbo_strategy(self):
         """Disabling LLM rounds skips stage 1 and leaves the second-stage strategy unchanged."""
@@ -2125,3 +2501,405 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
         )
         self.assertFalse(lfbo_instances[0].skip_cache)
         self.assertFalse(search.hybrid_stage_breakdown["used_llm_seed"])
+
+
+@onlyBackends(["triton", "cute"])
+@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
+@pytest.mark.cpu_only
+class TestLLMSearchUnderConfigOverrides(TestCase):
+    """``autotune_config_overrides`` reach the configs an LLM-guided search
+    builds outside its flat fields, the reference config that seeds round 0
+    and the configs of the LLM's replies, as they reach every config a search
+    decodes. A config they are not legal on is dropped, and a search they
+    leave no config to benchmark raises ``NoConfigFound``. Seeds that all
+    fail to compile under them leave round 0 the LLM's proposals."""
+
+    # What a search raises when its overrides leave round 0 no config.
+    _NO_CONFIG = (
+        "No working config found from autotuning: autotune_config_overrides "
+        "left the LLM-guided search no config to benchmark. Not legal under "
+        "them: "
+    )
+
+    @staticmethod
+    def _replies(key: str, value: int, other: int) -> list[list[dict[str, object]]]:
+        """Two rounds of replies that name the overridden option ``key`` at
+        the override's ``value`` or at ``other``."""
+        return [
+            [
+                # (the reference config but for the overridden option)
+                {key: other},
+                {key: other, "block_sizes": [16, 16]},
+                {key: value, "block_sizes": [8, 8]},
+            ],
+            [{key: other, "block_sizes": [64, 16]}],
+        ]
+
+    @staticmethod
+    def _perf_of(config: helion.Config) -> float:
+        """A config's reading, by its block sizes: the fastest of
+        ``_replies`` is one that names another value than the override's."""
+        readings = {(16, 16): 1.0, (8, 8): 5.0, (64, 16): 3.0}
+        return readings.get(tuple(config.block_sizes), 10.0)
+
+    @staticmethod
+    def _bind_add(
+        overrides: dict[str, object],
+    ) -> tuple[BoundKernel, tuple[torch.Tensor, torch.Tensor]]:
+        """An add kernel whose settings hold ``overrides`` (and a fixed seed
+        for the random configs of its searches), bound on the CPU, and the
+        arguments it is bound for."""
+
+        @helion.kernel(autotune_config_overrides=overrides, autotune_random_seed=0)
+        def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(a)
+            for tile in hl.tile(out.size()):
+                out[tile] = a[tile] + b[tile]
+            return out
+
+        args = (torch.empty(64, 64), torch.empty(64, 64))
+        return cpu_bind(add, args), args
+
+    @staticmethod
+    def _seeds_fail_with(error: Exception):
+        """The provider's side of a seed batch that fails to compile with
+        nothing measured before it, in a search that allowed for the failure
+        (``scripted_llm_search(..., failing=("Round 0 seed",))`` stands in
+        for the batch): the provider keeps the batch's compile ``error`` for
+        the search to take."""
+        return patch.object(
+            LocalBenchmarkProvider,
+            "take_no_viable_config_error",
+            autospec=True,
+            return_value=error,
+        )
+
+    def test_overrides_reach_every_config_of_an_llm_stage_and_its_seed(self):
+        """Under an override, the LLM stage of an LLM-seeded search benchmarks
+        its default seed and the proposals of every round with the override's
+        value, whatever a reply names (replies that differ in the overridden
+        option alone are one config), and what it hands the second stage has
+        that value too: the config it returns, which seeds the stage, and
+        the results the stage's surrogate is trained on."""
+        key, value, other = AutotunerTestCase._scalar_override()
+        bound, args = self._bind_add({key: value})
+        hybrid = LLMSeededSearch(
+            bound,
+            args,
+            llm_configs_per_round=3,
+            llm_max_rounds=2,
+            llm_initial_random_configs=0,
+        )
+        with scripted_llm_search(
+            self._replies(key, value, other), self._perf_of
+        ) as run:
+            llm_search, seed, _wall_time = hybrid._run_llm_seed_stage()
+
+        self.assertEqual(
+            [
+                (desc, [(config.block_sizes, config.config[key]) for config in configs])
+                for desc, configs in run.batches
+            ],
+            [
+                ("Round 0 seed", [([32, 32], value)]),
+                ("Round 0 LLM", [([16, 16], value), ([8, 8], value)]),
+                ("Round 1", [([64, 16], value)]),
+            ],
+        )
+        assert llm_search is not None and seed is not None
+        # The reply behind the fastest config named another value.
+        self.assertEqual((seed.block_sizes, seed.config[key]), ([16, 16], value))
+        self.assertEqual(
+            [result.config.config[key] for result in llm_search._all_benchmark_results],
+            [value] * 4,
+        )
+
+    def test_overrides_change_a_proposal_in_the_overridden_option_alone(self):
+        """A proposal that names the override's value is the config its reply
+        parses to, and one that names another value differs from that config
+        in the overridden option alone. Without overrides nothing is
+        layered: the proposals are the parsed configs and the default seed
+        is the reference config."""
+        key, value, other = AutotunerTestCase._scalar_override()
+        reply = json.dumps(
+            {
+                "configs": [
+                    {key: value, "block_sizes": [8, 8]},
+                    {key: other, "block_sizes": [16, 16]},
+                ]
+            }
+        )
+        for overrides in ({}, {key: value}):
+            with self.subTest(overrides=overrides):
+                bound, args = self._bind_add(overrides)
+                search = LLMGuidedSearch(bound, args, initial_random_configs=0)
+                reference = search.config_spec.autotune_reference_config()
+                search._default_config_dict = dict(reference)
+                agrees, contradicts = llm_reply_configs(search.config_spec, reply)
+                proposals = search._parse_configs(reply)
+                (seed,) = search._build_seed_configs()
+                if not overrides:
+                    self.assertEqual(proposals, [agrees, contradicts])
+                    self.assertEqual(seed, reference)
+                    self.assertIs(search.config_gen.layer_overrides(agrees), agrees)
+                    continue
+                self.assertEqual(
+                    [dict(proposal) for proposal in proposals],
+                    [dict(agrees), {**dict(contradicts), key: value}],
+                )
+                self.assertEqual(dict(seed), {**dict(reference), key: value})
+                # The proposals are copies: the parsed configs keep what the
+                # reply names.
+                self.assertEqual(contradicts.config[key], other)
+
+    def test_overrides_legal_on_no_config_end_the_search_in_no_config_found(self):
+        """Overrides that no config is legal under leave round 0 nothing to
+        benchmark: the default seed and every proposal are dropped, and no
+        random seed decodes. The search raises ``NoConfigFound``, which names
+        the overrides and why the configs were dropped, and its log counts
+        the seeds it has: none."""
+        replies = self._replies(*AutotunerTestCase._scalar_override())
+        for random_configs in (0, 3):
+            with self.subTest(random_configs=random_configs):
+                bound, args = self._bind_add({"no_such_option": 1})
+                search = LLMGuidedSearch(
+                    bound,
+                    args,
+                    configs_per_round=3,
+                    max_rounds=2,
+                    initial_random_configs=random_configs,
+                )
+                log_lines = LogLines()
+                search.log.add_handler(log_lines)
+                with (
+                    scripted_llm_search(replies, self._perf_of) as run,
+                    self.assertRaises(helion.exc.NoConfigFound) as raised,
+                ):
+                    search.autotune(skip_cache=True)
+                # The seed and the three proposals were dropped for one
+                # reason, which the message gives once.
+                self.assertTrue(
+                    str(raised.exception).startswith(
+                        self._NO_CONFIG + "Invalid config keys ['no_such_option']"
+                    ),
+                    str(raised.exception),
+                )
+                self.assertEqual(str(raised.exception).count("no_such_option"), 1)
+                self.assertEqual(run.batches, [])
+                self.assertEqual((run.async_requests, run.sync_requests), (1, 0))
+                self.assertIn(
+                    "Round 0: starting initial LLM call while benchmarking "
+                    "0 seed configs (0 default + 0 random)",
+                    log_lines.messages,
+                )
+
+    def test_an_llm_seeded_search_handles_that_no_config_found_as_any_other(self):
+        """The LLM stage of an LLM-seeded search ends in that
+        ``NoConfigFound`` too, and the search does with it what it does
+        whenever its LLM stage finds no config: a search of one shape raises
+        it, ahead of its second stage, and a multi-shape search has no seed
+        for its second stage, which then runs unseeded
+        (``test_multi_shape_autotune.py``)."""
+        replies = self._replies(*AutotunerTestCase._scalar_override())
+        for multi_shape in (False, True):
+            with self.subTest(multi_shape=multi_shape):
+                bound, args = self._bind_add({"no_such_option": 1})
+                shapes = _MultiShapeAutotuneArgs(
+                    cases=((bound, args),),
+                    aggregation="max",
+                    relative_to=None,
+                    cache_tag=None,
+                    workload_key=("add",),
+                )
+                hybrid = LLMSeededSearch(
+                    bound,
+                    shapes if multi_shape else args,
+                    llm_configs_per_round=3,
+                    llm_max_rounds=2,
+                )
+                with scripted_llm_search(replies, self._perf_of) as run:
+                    if multi_shape:
+                        _llm_search, seed, _wall_time = hybrid._run_llm_seed_stage()
+                        self.assertIsNone(seed)
+                    else:
+                        with self.assertRaises(helion.exc.NoConfigFound) as raised:
+                            hybrid._run_llm_seed_stage()
+                        self.assertTrue(
+                            str(raised.exception).startswith(self._NO_CONFIG),
+                            str(raised.exception),
+                        )
+                self.assertEqual(run.batches, [])
+
+    def test_a_search_goes_on_without_a_default_seed_its_overrides_drop(self):
+        """Overrides that are not legal on the reference config drop the
+        default seed and leave the search its other configs: it benchmarks
+        the random seeds and the proposals the overrides are legal on,
+        returns the best of them, and its log counts no default seed."""
+        key, value, other = AutotunerTestCase._scalar_override()
+        layer_overrides = ConfigGeneration.layer_overrides
+
+        def narrow(
+            generation: ConfigGeneration, config: helion.Config
+        ) -> helion.Config:
+            """The override as one that is not legal on the reference
+            config's block sizes."""
+            if config.block_sizes == [32, 32]:
+                raise helion.exc.InvalidConfig(f"{key}={value} needs smaller blocks")
+            return layer_overrides(generation, config)
+
+        for random_configs in (0, 3):
+            with self.subTest(random_configs=random_configs):
+                bound, args = self._bind_add({key: value})
+                search = LLMGuidedSearch(
+                    bound,
+                    args,
+                    configs_per_round=3,
+                    max_rounds=2,
+                    initial_random_configs=random_configs,
+                )
+                log_lines = LogLines()
+                search.log.add_handler(log_lines)
+                with (
+                    patch.object(
+                        ConfigGeneration,
+                        "layer_overrides",
+                        autospec=True,
+                        side_effect=narrow,
+                    ),
+                    scripted_llm_search(
+                        self._replies(key, value, other), self._perf_of
+                    ) as run,
+                ):
+                    best = search.autotune(skip_cache=True)
+                # The random seeds are decoded under the override, which
+                # ``narrow`` does not see.
+                seeds = dict(run.batches).get("Round 0 seed", [])
+                self.assertEqual(bool(seeds), bool(random_configs))
+                self.assertIn(
+                    "Round 0: starting initial LLM call while benchmarking "
+                    f"{len(seeds)} seed configs (0 default + {len(seeds)} random)",
+                    log_lines.messages,
+                )
+                # The reply that names the reference config's block sizes is
+                # dropped as the default seed is.
+                self.assertEqual(
+                    [
+                        (desc, [config.block_sizes for config in configs])
+                        for desc, configs in run.batches
+                        if desc != "Round 0 seed"
+                    ][:2],
+                    [("Round 0 LLM", [[16, 16], [8, 8]]), ("Round 1", [[64, 16]])],
+                )
+                for _desc, configs in run.batches:
+                    self.assertEqual(
+                        [config.config[key] for config in configs],
+                        [value] * len(configs),
+                    )
+                self.assertEqual(
+                    (best.block_sizes, best.config[key]), ([16, 16], value)
+                )
+
+    def test_seeds_that_fail_to_compile_under_overrides_leave_the_proposals(self):
+        """Under overrides every seed has the overridden values, the default
+        too, so seeds that all fail to compile do not end round 0 in their
+        compile error: the search allows for the failure, logs it, benchmarks
+        the reply's proposals and returns the best of them. Without overrides
+        a search allows for no failure of its seed batch, as before."""
+        key, value, other = AutotunerTestCase._scalar_override()
+        replies = self._replies(key, value, other)
+        compile_error = RuntimeError(f"{key}={value} does not compile")
+        for random_configs in (0, 3):
+            with self.subTest(random_configs=random_configs):
+                bound, args = self._bind_add({key: value})
+                search = LLMGuidedSearch(
+                    bound,
+                    args,
+                    configs_per_round=3,
+                    max_rounds=2,
+                    initial_random_configs=random_configs,
+                )
+                log_lines = LogLines()
+                search.log.add_handler(log_lines)
+                with (
+                    self._seeds_fail_with(compile_error),
+                    scripted_llm_search(
+                        replies, self._perf_of, failing=("Round 0 seed",)
+                    ) as run,
+                ):
+                    best = search.autotune(skip_cache=True)
+                # The default leads the seeds, and every one of them failed.
+                self.assertEqual(run.failed[0].block_sizes, [32, 32])
+                self.assertEqual(len(run.failed) > 1, bool(random_configs))
+                self.assertIn("Round 0 seed", run.may_fail)
+                self.assertIn(
+                    f"Round 0: none of the {len(run.failed)} seed configs "
+                    "compiled under autotune_config_overrides; going on with "
+                    "the configs the LLM proposes",
+                    log_lines.messages,
+                )
+                self.assertEqual(
+                    [
+                        (desc, [config.block_sizes for config in configs])
+                        for desc, configs in run.batches
+                    ][:2],
+                    [("Round 0 LLM", [[16, 16], [8, 8]]), ("Round 1", [[64, 16]])],
+                )
+                self.assertEqual(
+                    (best.block_sizes, best.config[key]), ([16, 16], value)
+                )
+        bound, args = self._bind_add({})
+        search = LLMGuidedSearch(
+            bound, args, configs_per_round=3, max_rounds=2, initial_random_configs=0
+        )
+        with scripted_llm_search(replies, self._perf_of) as run:
+            search.autotune(skip_cache=True)
+        self.assertEqual(run.batches[0][0], "Round 0 seed")
+        self.assertNotIn("Round 0 seed", run.may_fail)
+
+    def test_a_reply_with_nothing_new_ends_that_round_0_in_the_compile_error(self):
+        """Where no seed compiled under the overrides and the reply proposes
+        nothing new, round 0 has nothing left to benchmark: the search raises
+        the compile error it kept, the one a search without overrides raises
+        from its seed batch."""
+        key, value, other = AutotunerTestCase._scalar_override()
+        compile_error = RuntimeError(f"{key}={value} does not compile")
+        bound, args = self._bind_add({key: value})
+        search = LLMGuidedSearch(
+            bound, args, configs_per_round=3, max_rounds=2, initial_random_configs=0
+        )
+        with (
+            self._seeds_fail_with(compile_error),
+            # (under the override the reply's one config is the default seed)
+            scripted_llm_search(
+                [[{key: other}]], self._perf_of, failing=("Round 0 seed",)
+            ) as run,
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            search.autotune(skip_cache=True)
+        self.assertIs(raised.exception, compile_error)
+        self.assertEqual(len(run.failed), 1)
+        self.assertEqual(run.batches, [])
+        self.assertEqual((run.async_requests, run.sync_requests), (1, 0))
+
+    def test_an_error_of_the_seed_generation_is_not_caught(self):
+        """Random seeds the generation cannot build under the overrides end
+        the search in the generation's own error, ahead of round 0's request
+        and of the ``NoConfigFound`` above: a generation that designs its
+        initial population raises where no config of the design is legal
+        under them."""
+        design_error = helion.exc.AutotuneError("incomplete coverage design")
+        bound, args = self._bind_add({"no_such_option": 1})
+        search = LLMGuidedSearch(bound, args, initial_random_configs=3)
+        with (
+            patch.object(
+                ConfigGeneration,
+                "random_population_flat",
+                autospec=True,
+                side_effect=design_error,
+            ),
+            scripted_llm_search([], self._perf_of) as run,
+            self.assertRaises(helion.exc.AutotuneError) as raised,
+        ):
+            search.autotune(skip_cache=True)
+        self.assertIs(raised.exception, design_error)
+        self.assertEqual((run.requests, run.batches), ([], []))

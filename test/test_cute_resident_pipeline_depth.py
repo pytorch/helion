@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import ast
 from copy import deepcopy
-import math
 import random
 from typing import TYPE_CHECKING
 from typing import cast
@@ -12,12 +11,6 @@ import numpy as np
 import pytest
 import torch
 
-from test.test_cute_resident_reductions import _FEATURES
-from test.test_cute_resident_reductions import _TENSORS
-from test.test_cute_resident_reductions import _namespace
-from test.test_cute_resident_reductions import _rewrite
-from test.test_cute_resident_reductions import _source
-from test.test_cute_resident_reductions import _Tensor
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
 from test.test_cute_resident_serial_row_seeds import (
@@ -29,6 +22,11 @@ from helion._compiler.autotuner_heuristics import compiler_seed_configs
 from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
     CuteResidentReductionHeuristic,
 )
+from helion._compiler.cute.autotune.search_surface import host_sum_choices
+from helion._testing.cute_resident_reductions import _FEATURES
+from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _run_pipeline
+from helion._testing.cute_resident_reductions import _source
 from helion.autotuner.config_generation import ConfigGeneration
 
 pytestmark = pytest.mark.cpu_only
@@ -46,65 +44,6 @@ def _family(bound: BoundKernel) -> list[helion.Config]:
         return CuteResidentReductionHeuristic.pipeline_depth_seed_configs(
             bound.env, bound.host_function.device_ir
         )
-
-
-def _run_pipeline(source: str, rows: int, depth: int, group_rows: int) -> None:
-    rng = np.random.default_rng(9061)
-    x = rng.normal(size=(rows, _FEATURES)).astype(np.float32)
-    dy = rng.normal(size=x.shape).astype(np.float32)
-    weight = rng.normal(size=_FEATURES).astype(np.float32)
-    mean = rng.normal(size=rows).astype(np.float32)
-    scale = rng.uniform(0.5, 2, size=rows).astype(np.float32)
-    out = np.full(x.shape, 17, dtype=np.float32)
-    partial = np.full(_FEATURES, 19, dtype=np.float32)
-    values = (x, dy, weight, mean, scale, out, partial)
-    tensors = dict(zip(_TENSORS, map(_Tensor, values), strict=True))
-    namespace = _namespace() | tensors | {"initial": -0.0, "limit": 11}
-    arch = namespace["cute"].arch
-    # No implicit zero initialization may hide a read before its async group
-    # completes. Copies publish only when the emitted wait permits them.
-    arch.alloc_smem = lambda dtype, size, alignment: (
-        _Tensor(np.full(size, np.nan, dtype=dtype)).iterator
-    )
-    commit, wait = arch.cp_async_commit_group, arch.cp_async_wait_group
-    ages: list[int] = []
-    waits: list[int] = []
-
-    def committed() -> None:
-        commit()
-        ages.append(len(namespace["pending_copies"]))
-
-    def waited(remaining: int) -> None:
-        waits.append(remaining)
-        wait(remaining)
-
-    arch.cp_async_commit_group = committed
-    arch.cp_async_wait_group = waited
-    exec(compile(source, "<resident ring>", "exec"), namespace)
-    normalized = (x - mean[:, None]) * scale[:, None]
-    weighted = dy * weight
-    expected = (
-        weighted
-        - (
-            normalized * (normalized * weighted).sum(-1, keepdims=True) / _FEATURES
-            + weighted.sum(-1, keepdims=True) / _FEATURES
-        )
-    ) * scale[:, None]
-    expected[:, 11:] = np.float32(17)
-    expected_partial = np.full(_FEATURES, -0.0, dtype=np.float32)
-    for row in range(rows):
-        expected_partial = expected_partial + dy[row] * normalized[row]
-    np.testing.assert_allclose(out, expected, rtol=2e-6, atol=2e-6)
-    np.testing.assert_array_equal(partial, expected_partial)
-    np.testing.assert_array_equal(np.signbit(partial), np.signbit(expected_partial))
-    assert tensors["x"].reads == tensors["dy"].reads == rows * _FEATURES
-    assert tensors["mean"].reads == tensors["scale"].reads == rows
-    assert tensors["weight"].reads == _FEATURES
-    assert len(ages) == len(waits) == math.ceil(rows / group_rows)
-    assert max(ages, default=0) <= depth
-    assert set(waits).issubset({depth - 1, 0})
-    assert not namespace["pending_copies"]
-    assert not namespace["uncommitted_copies"]
 
 
 @pytest.mark.parametrize("depth", (2, 4))
@@ -232,14 +171,15 @@ def test_old_seed_prefix_default_and_owned_lists_are_preserved() -> None:
     assert bound.host_function is not None
     spec = bound.config_spec
     family = _family(bound)
-    # One three-tail triple per coarse tile: the lattice's sixteen rows and,
-    # for 64 rows on a 128-SM device, the occupancy seed's four.
-    assert len(family) % 3 == 0
-    assert [seed["cute_host_paired_sum"] for seed in family] == [
-        "off",
-        "mapped",
-        "narrow",
-    ] * (len(family) // 3)
+    # One seed per tail choice and coarse tile (the host's sums, the two
+    # helper layouts and the kernel's own sum): the lattice's sixteen rows
+    # and, for 64 rows on a 128-SM device, the occupancy seed's four.
+    tails = list(host_sum_choices(spec))
+    assert tails == ["off", "mapped", "narrow", "epilogue"]
+    assert len(family) % len(tails) == 0
+    assert [seed["cute_host_paired_sum"] for seed in family] == tails * (
+        len(family) // len(tails)
+    )
     current = deepcopy(spec.compiler_seed_configs)
     promoted = deepcopy(spec.compiler_default_config)
     with bound.env:
@@ -342,7 +282,13 @@ def test_ordinary_codegen_preserves_host_abi_and_compute(
     bound, _args = _bind(rows, columns, kind=kind, static=static, dtype=dtype)
     family = _family(bound)
     assert family
-    seed = family[-1]
+    # The last seed whose sums stay on the host: a kernel that sums its own
+    # partial rows allocates a flag that no depth doubles.
+    seed = [
+        seed
+        for seed in family
+        if seed.config.get("cute_host_paired_sum", "off") != "epilogue"
+    ][-1]
     codes = [
         bound.to_code(helion.Config.from_dict(seed.config | {KEY: depth}))
         for depth in (2, 4)

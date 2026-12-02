@@ -1,26 +1,34 @@
-"""Helion as an Inductor backend for CUDA, as Halide and Pallas are: with
-torch._inductor.config.cuda_backend "helion", Inductor emits every CUDA kernel
-(pointwise, reductions and natively lowered matmuls) as a Helion kernel::
+"""Helion as an Inductor backend for CUDA, as Halide and Pallas are: Inductor
+emits every CUDA kernel (pointwise, reductions and natively lowered matmuls) as
+a Helion kernel, on Helion's CuTe backend unless config.backend says Triton::
 
-    import helion.inductor
+    torch.compile(model, backend="helion")(x)
 
-    torch.compile(model, options={"cuda_backend": "helion"})(x)
+backend="helion" is the Dynamo backend of dynamo.py, a torch_dynamo_backends
+entry point of helion's package (pip install -e . again to register it in a
+checkout installed before it): torch.compile imports helion.inductor to look
+the name up. It compiles under cuda_backend "helion" (dynamo.DEFAULT_OPTIONS),
+which an import of helion.inductor also lets torch.compile's own options set:
+torch.compile(model, options={"cuda_backend": "helion"}).
 
-Settings of helion.inductor.config go in the same options with a "helion."
-prefix: options={"cuda_backend": "helion", "helion.native_matmul": False}. A
-kernel that Helion does not support yet fails the compile with Unsupported, as
-with Halide.
+Settings of helion.inductor.config go in the options with a "helion." prefix:
+options={"helion.backend": "triton", "helion.native_matmul": False}. A kernel
+that Helion does not support yet fails the compile with Unsupported, as with
+Halide.
 
-Helion compiles and autotunes each kernel on its first call; its errors are not
-caught, so they fail the compile or that call. Needs the Inductor of torch 2.16
-(nightly), and for matmuls InductorChoices.use_native_matmul
-(pytorch/pytorch#204025).
+Helion compiles each kernel on its first call, after searching its config in a
+tuner process of helion.inductor's own (tuner/), whose benchmark workers rerun
+nothing of the user's script: it needs no `if __name__ == "__main__":` guard.
+Helion's errors are not caught, so they fail the compile or that call. Needs the
+Inductor of torch 2.16 (nightly), and for matmuls
+InductorChoices.use_native_matmul (pytorch/pytorch#204025).
 
-The package follows Inductor's stages: fx_passes/ rewrites the post-grad FX
-graph (HelionPostGradPass), lowering/ holds the lowerings it adds to
-user_lowerings, choices.py holds the heuristics Inductor asks while lowering,
-fusing and generating code (HelionChoices), and codegen/ turns the fused nodes
-into Helion kernels (HelionScheduling, HelionKernel, HelionOverrides)."""
+The package follows Inductor's stages: dynamo.py hands Dynamo's graphs to
+Inductor, fx_passes/ rewrites the post-grad FX graph (HelionPostGradPass),
+lowering/ holds the lowerings it adds to user_lowerings, choices.py holds the
+heuristics Inductor asks while lowering, fusing and generating code
+(HelionChoices), and codegen/ turns the fused nodes into Helion kernels
+(HelionScheduling, HelionKernel, HelionOverrides)."""
 
 from __future__ import annotations
 
@@ -49,6 +57,7 @@ from .codegen.overrides import HelionOverrides
 from .codegen.overrides import HelionPrinter
 from .codegen.scheduling import HelionScheduling
 from .codegen.scheduling import Unsupported
+from .dynamo import dynamo_backend
 from .fx_passes.post_grad import HelionPostGradPass
 from .lowering import register_bmm
 from .lowering import register_mm
@@ -62,6 +71,7 @@ __all__ = [
     "HelionScheduling",
     "Unsupported",
     "config",
+    "dynamo_backend",
 ]
 
 if TYPE_CHECKING:

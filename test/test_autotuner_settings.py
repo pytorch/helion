@@ -148,11 +148,24 @@ class TestAdaptiveCompileTimeout(TestCase):
 
 @onlyBackends(["triton", "cute"])
 class TestAutotuneBudget(TestCase):
+    @staticmethod
+    def _bound_stub(settings: Settings) -> SimpleNamespace:
+        """What ``CuteBackend.autotune`` reads of a bound kernel: its
+        settings, and the CuTe state of its environment, which holds what a
+        search compiled and is cleared when the next one starts."""
+        from helion._compiler.cute.backend import CuteBackend
+
+        return SimpleNamespace(
+            settings=settings,
+            env=SimpleNamespace(backend_state=CuteBackend().new_env_state()),
+        )
+
     def test_setting_default_is_none(self) -> None:
         with without_env_var("HELION_AUTOTUNE_BUDGET_SECONDS"):
             settings = Settings()
         self.assertIsNone(settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_uses_default_autotune_budget_without_mutating(self) -> None:
         from helion._compiler.backend import Backend
         from helion._compiler.cute.backend import _CUTE_DEFAULT_AUTOTUNE_BUDGET_SECONDS
@@ -163,7 +176,7 @@ class TestAutotuneBudget(TestCase):
             autotune_effort="quick",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -178,6 +191,7 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(observed_budgets, [_CUTE_DEFAULT_AUTOTUNE_BUDGET_SECONDS])
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_leaves_full_autotune_unbudgeted_by_default(self) -> None:
         from helion._compiler.backend import Backend
         from helion._compiler.cute.backend import CuteBackend
@@ -187,7 +201,7 @@ class TestAutotuneBudget(TestCase):
             autotune_effort="full",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -202,6 +216,7 @@ class TestAutotuneBudget(TestCase):
         self.assertEqual(observed_budgets, [None])
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
     def test_cute_backend_restores_default_autotune_budget_on_error(self) -> None:
         from helion._compiler.backend import Backend
         from helion._compiler.cute.backend import CuteBackend
@@ -211,7 +226,7 @@ class TestAutotuneBudget(TestCase):
             autotune_effort="quick",
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
 
         with (
             patch.object(
@@ -226,6 +241,33 @@ class TestAutotuneBudget(TestCase):
 
         self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
 
+    @pytest.mark.cpu_only
+    def test_cute_backend_installs_no_budget_where_a_search_does_not_start(
+        self,
+    ) -> None:
+        """The start of a search runs ahead of the default budget: one that
+        raises leaves the settings as they are."""
+        from helion._compiler.cute import runtime_hooks
+        from helion._compiler.cute.backend import CuteBackend
+
+        settings = Settings(
+            autotune_budget_seconds=None,
+            autotune_effort="quick",
+            autotune_log_level=logging.CRITICAL,
+        )
+        bound_kernel = self._bound_stub(settings)
+
+        with (
+            patch.object(
+                runtime_hooks, "begin_search", side_effect=RuntimeError("no start")
+            ),
+            self.assertRaisesRegex(RuntimeError, "no start"),
+        ):
+            CuteBackend().autotune(bound_kernel, ())
+
+        self.assertIsNone(bound_kernel.settings.autotune_budget_seconds)
+
+    @pytest.mark.cpu_only
     def test_cute_backend_preserves_explicit_autotune_budget(self) -> None:
         from helion._compiler.backend import Backend
         from helion._compiler.cute.backend import CuteBackend
@@ -234,7 +276,7 @@ class TestAutotuneBudget(TestCase):
             autotune_budget_seconds=42,
             autotune_log_level=logging.CRITICAL,
         )
-        bound_kernel = SimpleNamespace(settings=settings)
+        bound_kernel = self._bound_stub(settings)
         observed_budgets: list[int | None] = []
 
         def fake_autotune(self_, bound_kernel_, args, **kwargs):
@@ -531,6 +573,8 @@ class TestAutotuneBudget(TestCase):
             num_successful_candidate_measurements=0,
             num_unique_sources=0,
             num_source_deduplications=0,
+            num_worker_job_exceptions=0,
+            num_isolated_rebenchmark_exceptions=0,
             num_generations=0,
             kernel_source="",
         )

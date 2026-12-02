@@ -19,7 +19,7 @@ from typing import cast
 
 import torch
 
-from ...._compat import target_device_capability as get_target_device_capability
+from .... import _compat
 from ...._utils import next_power_of_2
 from ...._utils import prev_power_of_2
 from ...._utils import widest_halvable
@@ -36,6 +36,8 @@ from ....exc import InvalidConfig
 from ..block_scaled_config import block_scaled_choices
 from ..block_scaled_config import normalize_block_scaled_config
 from ..cache_hint_forms import L2_POLICY_FORMS
+from ..cooperative_grid_init import grid_init_carrier
+from ..cooperative_grid_init import grid_init_surface
 from ..cute_flash import FLASH_KV_STAGE_KEY
 from ..cute_flash import FLASH_PIPELINE_FAMILY_KEY
 from ..cute_flash_bwd_row_mma import FLASH_BWD_FA4_FAMILY
@@ -49,29 +51,44 @@ from ..cute_flash_bwd_row_mma import FLASH_BWD_ROW_Q_SPLIT_CHOICES
 from ..cute_flash_bwd_row_mma import FLASH_BWD_ROW_Q_SPLIT_KEY
 from ..cute_flash_bwd_row_mma import flash_bwd_row_search_grid
 from ..cute_mma_dag import MMA_DAG_AUX_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
+from ..cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from ..cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from ..cute_mma_dag import MMA_DAG_DERIVED_KEY
 from ..cute_mma_dag import MMA_DAG_EARLY_TMEM_RETIREMENT_KEY
 from ..cute_mma_dag import MMA_DAG_EPILOGUE_KEY
 from ..cute_mma_dag import MMA_DAG_EXCHANGE_KEY
 from ..cute_mma_dag import MMA_DAG_KEY
+from ..cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
 from ..cute_mma_dag import MMA_DAG_KEYS
 from ..cute_mma_dag import MMA_DAG_LOADS_KEY
 from ..cute_mma_dag import MMA_DAG_LOOKAHEAD_KEY
-from ..cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+from ..cute_mma_dag import MMA_DAG_PARTITION_ITEM
+from ..cute_mma_dag import MMA_DAG_PARTITION_KEY
+from ..cute_mma_dag import MMA_DAG_PARTITION_SKEW_KEY
 from ..cute_mma_dag import MMA_DAG_PASS_WARPS_KEY
 from ..cute_mma_dag import MMA_DAG_PERSISTENT_KEY
 from ..cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
+from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
-from ..cute_mma_dag import MMA_DAG_TCGEN05
 from ..cute_mma_dag import MMA_DAG_V_LAG_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
 from ..cute_mma_dag import MMA_DAG_WARPS_KEY
+from ..cute_mma_dag import paged_attention_boundary_prefetch_ahead_choices
+from ..cute_mma_dag import paged_attention_boundary_prefetch_choices
+from ..cute_mma_dag import paged_attention_boundary_prefetch_cold_choices
+from ..cute_mma_dag import paged_attention_early_retirement_default
+from ..cute_mma_dag import paged_attention_page_order_choices
+from ..cute_mma_dag import paged_attention_partition_look_choices
+from ..cute_mma_dag import paged_attention_value_ring_choices
+from ..cute_mma_dag import paged_attention_value_ring_tiles_choices
+from ..cute_mma_dag import paired_output_stores
 from ..cute_register_subblocks import COLSIDE_KEY as RSB_COLSIDE_KEY
 from ..cute_register_subblocks import KEY as RSB_KEY
 from ..cute_register_subblocks import KEYS as RSB_KEYS
@@ -84,14 +101,33 @@ from ..cutedsl_compat import readonly_packet_load_supported
 from ..direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from ..direct_affine_plan import direct_affine_schedule_choices
 from ..emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
+from ..fragment_launch import fragment_option_fits_shared_block
 from ..fragment_mma_dot import FRAGMENT_MMA_K_THREADS
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..fragment_mma_dot import FRAGMENT_MMA_ROW_THREADS
+from ..fragment_mma_dot import byte_row_conversion_capability
+from ..gathered_launch import GATHERED_SEED_THREADS
+from ..gathered_launch import gathered_launch_compatible
+from ..gathered_panel_layout import RING_STAGES
+from ..gathered_panel_layout import VALUE_PANEL
 from ..packet_store_policy import store_policy_reaches_a_packet
-from ..pdl_release import CUTE_PDL_CAPTURE_RELEASE_CHOICES
+from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_SOURCE
+from ..paged_attention_prefetch import BOUNDARY_PREFETCH_SIBLING
+from ..paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
+from ..paged_attention_release import MMA_DAG_RELEASE_LEAD_DEFAULT
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_GROUP
+from ..paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from ..paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from ..paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
+from ..pdl_release import CUTE_PDL_CAPTURE_DEFAULT
+from ..pdl_release import CUTE_PDL_CAPTURE_OVERLAP_KEY
 from ..pdl_release import CUTE_PDL_RELEASE_CHOICES
 from ..pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from ..pdl_release import CUTE_PDL_SPREAD_KEY
+from ..pdl_release import capture_policy_available
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import WARP_THREADS
 from ..reduction_lanes import fit_reduction_threads
@@ -110,6 +146,8 @@ from ..ring_mma_dot import RING_STAGE_CHOICES
 from ..ring_mma_dot import RING_STAGES_KEY
 from ..ring_mma_dot import ring_mma_geometry_reason
 from ..ring_mma_dot import ring_mma_smem_budget
+from ..row_carry_stripes import stripe_tiles
+from ..row_carry_terms import can_unroll_carry
 from ..selection.radix_selection_config import ALGORITHM_KEY as RADIX_ALGORITHM_KEY
 from ..selection.radix_selection_config import ALGORITHMS as RADIX_ALGORITHMS
 from ..selection.radix_selection_config import BOOLEAN_KEYS as RADIX_BOOLEAN_KEYS
@@ -139,6 +177,7 @@ from ..split_k_workspace_config import STAGES_KEY as SPLIT_K_STAGES_KEY
 from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
+from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
 from ..tcgen05_config import seeds
@@ -163,7 +202,13 @@ from ..tcgen05_tma_rn import WARP_RAW as CUTE_MMA_F32_WARP_RAW
 from ..thread_budget import CUTE_REGISTER_TILE_MAX_ELEMENTS
 from ..thread_budget import MAX_THREAD_BLOCK_DIMS
 from ..unpadded_rows import unpadded_row_layout
+from ..warp_carry_packet import has_carry_packet
+from ..warp_carry_packet import uses_warp_carry
+from ..warp_carry_packet import warp_carry_tile
+from ..warp_row_dot_spec import row_dot_geometry
+from ..warp_row_unroll import unrolled_row_geometry
 from .config_generation_ext import CuteConfigGenerationExtension
+from .config_keys import COMPACT_ROWS_KEY
 from .config_keys import CUTE_AFFINE_SCAN_SCHEDULE_KEY
 from .config_keys import CUTE_CHUNK_PREPARE_SCHEDULE_KEY
 from .config_keys import CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY
@@ -179,6 +224,19 @@ from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
 from .config_keys import CUTE_TOPK_CHOICES
+from .config_keys import DIRECT_INDEXED_PACKETS_KEY
+from .config_keys import EARLY_INDEXED_INPUT_KEY
+from .config_keys import GRID_INIT_KEY
+from .config_keys import INDEXED_ROW_EPILOGUE_KEY
+from .config_keys import ORDERED_COLUMN_PAIRS_KEY
+from .config_keys import PHASE_PARTICIPATION_KEY
+from .config_keys import REUSE_INDEXED_INPUT_KEY
+from .config_keys import ROW_DOT_KEY
+from .config_keys import SELECTION_HANDOFF_KEY
+from .config_keys import SPARE_ROW_PREFETCH_KEY
+from .config_keys import STAGED_GRID_KEY
+from .config_keys import STAGED_INDEXED_ROWS_KEY
+from .config_keys import UNROLL_WARP_ROWS_KEY
 from .config_keys import VALID_CUTE_CHUNK_PREPARE_SCHEDULES
 from .config_keys import VALID_CUTE_CHUNK_RECURRENCE_REGISTER_CAPS
 from .config_keys import _cute_chunk_recurrence_config_is_safe
@@ -195,9 +253,32 @@ from .flash_surface import fingerprint_extra
 from .flash_surface import pdl_searched
 from .flash_surface import prepare_config_generation_overrides
 from .flash_surface import prepare_override_normalization
+from .heuristics.cute_fragment_topk_network import active_network_roots
+from .indexed_row_epilogue import reusable_row_axes
+from .indexed_row_epilogue import supports_row_epilogue
+from .mma_dag_surface import CAPTURE_POLICY
+from .mma_dag_surface import CAPTURE_POLICY_REQUIREMENTS
+from .mma_dag_surface import PAIRED_CAPTURE_SCHEDULE
+from .mma_dag_surface import PAIRED_NEED_DEFAULTS
 from .mma_dag_surface import _normalize_cute_mma_dag
 from .mma_dag_surface import _normalize_cute_register_subblocks
+from .mma_dag_surface import boundary_prefetch_ahead_needs
+from .mma_dag_surface import boundary_prefetch_cold_needs
+from .mma_dag_surface import boundary_prefetch_needs
+from .mma_dag_surface import capture_overlap_eligible
+from .mma_dag_surface import carried_capture_policies
+from .mma_dag_surface import carries_capture_overlap
+from .mma_dag_surface import drop_paired_knob_pins
+from .mma_dag_surface import kept_capture_policy
+from .mma_dag_surface import key_clip_choices
 from .mma_dag_surface import normalize_value_metadata_options
+from .mma_dag_surface import page_order_needs
+from .mma_dag_surface import paired_capture_schedule
+from .mma_dag_surface import partition_look_needs
+from .mma_dag_surface import rederive_overridden_key_clip
+from .mma_dag_surface import take_overridden_partition_transport
+from .mma_dag_surface import value_ring_needs
+from .mma_dag_surface import value_ring_tiles_needs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -335,7 +416,7 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
         "repeated pure fragment producers",
     ),
     "cute_fragment_topk_network": _FragmentOption(
-        lambda spec, config: spec.cute_fragment_topk_network_root_ids,
+        active_network_roots,
         "a supported complete fragment top-k",
     ),
     "cute_fragment_atomic_aggregation": _FragmentOption(
@@ -363,12 +444,26 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
         "a complete fragment root staging a tile whose rows are a multiple of 128 bytes",
     ),
     "cute_fragment_unrolled_loops": _FragmentOption(
-        lambda spec, config: spec.cute_fragment_unrolled_loops_root_ids,
+        lambda spec, config: (
+            spec.cute_fragment_unrolled_loops_root_ids
+            or (
+                spec.cute_fragment_row_carry_root_ids
+                if uses_warp_carry(spec, config)
+                else frozenset()
+            )
+        ),
         "a complete fragment root",
     ),
     "cute_fragment_vector_io": _FragmentOption(
-        lambda spec, config: spec.cute_fragment_vector_io_root_ids,
-        "a complete fragment root moving a 16-byte-packetizable host window",
+        lambda spec, config: (
+            spec.cute_fragment_vector_io_root_ids
+            or (
+                spec.cute_fragment_row_carry_root_ids
+                if has_carry_packet(spec, config)
+                else frozenset()
+            )
+        ),
+        "a complete fragment root or shared warp row carry moving a 16-byte-packetizable host window",
     ),
     "cute_fragment_batched_loads": _FragmentOption(
         lambda spec, config: spec.cute_fragment_batched_loads_root_ids,
@@ -378,19 +473,49 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
         lambda spec, config: spec.cute_fragment_slab_loads_root_ids,
         "a complete fragment root with repeated static windows of one tensor",
     ),
+    "cute_fragment_row_carry": _FragmentOption(
+        lambda spec, config: spec.cute_fragment_row_carry_root_ids,
+        "a pure FP32 row carry consumed by a trailing-axis sum",
+    ),
     "cute_fragment_register_loads": _FragmentOption(
         lambda spec, config: spec.cute_fragment_register_load_root_ids,
         "a supported lane-private fragment load",
     ),
     "cute_fragment_reduction": _FragmentOption(
-        lambda spec, config: spec.cute_fragment_reduction_root_ids,
-        "a supported computed scalar reduction",
+        lambda spec, config: (
+            spec.cute_fragment_reduction_root_ids
+            or (
+                spec.cute_fragment_row_carry_root_ids
+                if uses_warp_carry(spec, config)
+                else frozenset()
+            )
+        ),
+        "a supported computed scalar reduction or a shared row carry using warp reduction",
         ("serial", "warp", "cta", "cta_unroll"),
     ),
     "cute_fp32_dot": _FragmentOption(
         lambda spec, config: spec.cute_fp32_dot_root_ids,
         "an fp32 hl.dot in a computed fragment under tf32 dot precision",
         ("simt", "tf32_mma"),
+    ),
+    "cute_gathered_page_stages": _FragmentOption(
+        lambda spec, config: config.get("cute_gathered_page_pipeline") is True,
+        "a 16-byte-aligned asynchronous gathered page",
+        RING_STAGES,
+    ),
+    "cute_gathered_page_pipeline": _FragmentOption(
+        lambda spec, config: (
+            config.get("cute_fragment_half_mma") is True
+            and (bid := spec.cute_gathered_page_value_bid) is not None
+            and isinstance(sizes := config.get("block_sizes"), (list, tuple))
+            and spec.block_sizes.config_get(list(sizes), bid) == VALUE_PANEL
+            and gathered_launch_compatible(
+                config,
+                actual_threads=_fragment_threads(config),
+                required_threads=GATHERED_SEED_THREADS,
+            )
+        ),
+        "a certified, 16-byte aligned gathered BF16 page and its four-warp panel geometry",
     ),
     "cute_fragment_half_mma": _FragmentOption(
         lambda spec, config: spec.cute_fragment_half_mma_root_ids,
@@ -403,7 +528,7 @@ _FRAGMENT_OPTIONS: dict[str, _FragmentOption] = {
     ),
     "cute_fragment_cta_topk": _FragmentOption(
         lambda spec, config: spec.cute_fragment_cta_topk_root_ids,
-        "a supported complete Int64 value-only selection",
+        "a supported complete Int64 value-only selection with its own CTA",
     ),
     "cute_fragment_split_k": _FragmentOption(
         lambda spec, config: spec.cute_fragment_split_k_root_ids,
@@ -529,6 +654,10 @@ def _normalize_cute_fragment_option(
         if (
             value in option.choices
             and option.admitted(config_spec, config)
+            and (
+                _fragment_cta_owner(config_spec, config)
+                or fragment_option_fits_shared_block(key, value, spec=config_spec)
+            )
             and not any(config.get(other) for other in option.excludes)
         ):
             return
@@ -540,12 +669,24 @@ def _normalize_cute_fragment_option(
     )
 
 
+def _fragment_cta_owner(spec: ConfigSpec, config: Mapping[str, object]) -> bool:
+    return not spec.cute_fragment_cta_requires_flat or (
+        config.get("pid_type", spec.allowed_pid_types[0]) == "flat"
+    )
+
+
 def _normalize_fragment_option(
     config_spec: ConfigSpec, config: dict[str, object], key: str, *, fix_invalid: bool
 ) -> None:
     """Normalize one ``_FRAGMENT_OPTIONS`` mode."""
+    option = _FRAGMENT_OPTIONS[key]
+    if key == "cute_fragment_reduction" and (
+        config_spec.cute_fragment_reduction_shared
+        or not _fragment_cta_owner(config_spec, config)
+    ):
+        option = option._replace(choices=option.choices[:2])
     _normalize_cute_fragment_option(
-        config_spec, config, key, _FRAGMENT_OPTIONS[key], fix_invalid=fix_invalid
+        config_spec, config, key, option, fix_invalid=fix_invalid
     )
 
 
@@ -1068,21 +1209,46 @@ def _normalize_cute_materialized_schedule(
 def _normalize_cute_host_paired_sum(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    # (Imported here: the module is part of an import cycle with this one.)
+    from ..host_sum_site import PAIRED_SUM_CHOICES
+
     key = "cute_host_paired_sum"
     value = config.get(key, "off")
-    if not config_spec.cute_host_paired_sum_available:
-        if value != "off" and not fix_invalid:
-            raise InvalidConfig(
-                "host sums require a typed independent pair, terminal sum/cast "
-                "or a 1-D sum/mean after the launch"
-            )
-        config.pop(key, None)
-        return
-    if value not in ("off", "mapped", "narrow"):
+    choices = host_sum_choices(config_spec)
+    if value != "off" and value not in choices:
         if not fix_invalid:
+            if value == "epilogue":
+                raise InvalidConfig(
+                    "the epilogue sum requires a sum(0) of a fresh FP32 tensor "
+                    "of static row length that the kernel stores and the host "
+                    "only sums"
+                )
+            if value in PAIRED_SUM_CHOICES or not choices:
+                raise InvalidConfig(
+                    "host sums require a typed independent pair, terminal "
+                    "sum/cast or a 1-D sum/mean after the launch"
+                )
             raise InvalidConfig(f"unsupported paired host sum layout: {value!r}")
         value = "off"
+    if not choices:
+        config.pop(key, None)
+        return
     config[key] = value
+
+
+def host_sum_choices(config_spec: ConfigSpec) -> tuple[str, ...]:
+    """The choices of ``cute_host_paired_sum`` for this kernel: the helper
+    layouts where a helper tail is proved, ``"epilogue"`` where the kernel can
+    compute a ``sum(0)`` itself; empty when the knob does not apply."""
+    # (Imported here: the module is part of an import cycle with this one.)
+    from ..host_sum_site import PAIRED_SUM_CHOICES
+
+    choices: tuple[str, ...] = ()
+    if config_spec.cute_host_paired_sum_available:
+        choices += PAIRED_SUM_CHOICES[1:]
+    if config_spec.cute_host_partial_sum_available:
+        choices += ("epilogue",)
+    return (PAIRED_SUM_CHOICES[0], *choices) if choices else ()
 
 
 def _normalize_cute_reduction_sequence(
@@ -1220,6 +1386,23 @@ def _normalize_cute_reduction_schedule(
             )
 
 
+def cute_store_policy_choices(config_spec: ConfigSpec) -> tuple[str, ...]:
+    """The store policies some config of the kernel can keep.
+
+    ``l2_evict_last`` on the packet flushes is a fixed descriptor validated
+    for one target (``cute_l2_evict_last_store_policy_supported``). The
+    paired attention schedule's output stores make their policy word at run
+    time instead (``createpolicy``), on every device the schedule runs on,
+    so a kernel with that schedule (``paired_output_stores``) is offered the
+    choice without the descriptor: ``_normalize_paired_store_policy`` keeps
+    it for the configs on that schedule."""
+    if config_spec.cute_l2_evict_last_store_policy_supported or paired_output_stores(
+        config_spec.cute_mma_dag_facts
+    ):
+        return ("default", "streaming", "l2_evict_last")
+    return ("default", "streaming")
+
+
 def _normalize_cute_store_policy(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -1227,18 +1410,44 @@ def _normalize_cute_store_policy(
     if key not in config:
         return
     value = config[key]
-    if value not in ("default", "streaming", "l2_evict_last"):
+    names = ("default", "streaming", "l2_evict_last")
+    if value not in names:
         if not fix_invalid:
             raise InvalidConfig(
                 f"{key} must be one of ('default', 'streaming', 'l2_evict_last'), "
                 f"got {value!r}"
             )
         config[key] = "default"
-    if (
-        config[key] == "l2_evict_last"
-        and not config_spec.cute_l2_evict_last_store_policy_supported
+    else:
+        # The policy's name, whatever compared equal to it (a member of a
+        # ``StrEnum`` or of a ``str`` enum, whose repr is not that name):
+        # code generation renders the normalized value.
+        config[key] = names[names.index(value)]
+    if config[key] == "l2_evict_last" and "l2_evict_last" not in (
+        cute_store_policy_choices(config_spec)
     ):
         config[key] = "default"
+
+
+def _normalize_paired_store_policy(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """Keep ``cute_store_policy="l2_evict_last"`` without the packet
+    flushes' fixed descriptor only on the paired attention schedule.
+
+    Runs behind the MMA-DAG normalization, which settles the schedule: a
+    config of a kernel with the paired schedule that selects another body
+    has only the packet flushes to apply the policy to, and takes the
+    default as it does on a kernel without the schedule
+    (``_normalize_cute_store_policy``)."""
+    if (
+        config.get("cute_store_policy") == "l2_evict_last"
+        and not config_spec.cute_l2_evict_last_store_policy_supported
+        and any(
+            config.get(name) != value for name, value in PAIRED_CAPTURE_SCHEDULE.items()
+        )
+    ):
+        config["cute_store_policy"] = "default"
 
 
 def _normalize_cute_exact_div_form(
@@ -1700,6 +1909,16 @@ def _normalize_gated_boolean(
             raise InvalidConfig(f"{key} must be a boolean, got {value!r}")
 
 
+# The options that state a dependent-launch policy, read off the one table
+# of them (``mma_dag_surface.CAPTURE_POLICY``). A proved paired kernel takes
+# its guarded default only from a config that names none of them.
+_CUTE_PDL_POLICY_KEYS = tuple(CAPTURE_POLICY)
+
+
+def _names_cute_pdl_policy(config: Mapping[str, object]) -> bool:
+    return any(key in config for key in _CUTE_PDL_POLICY_KEYS)
+
+
 def _normalize_cute_pdl(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
@@ -1718,7 +1937,19 @@ def _normalize_cute_pdl(
     Config identity is therefore not canonical for this key: a knob-off
     config with ``none`` and one without the key, or a knob-on config
     with ``auto`` and one without the key, hash and compare as different
-    configs while generating the same code."""
+    configs while generating the same code.
+
+    A kernel with the capture-time dependency proof resolves an absent
+    ``cute_pdl`` to its guarded default only when the config names none of
+    the dependent-launch options (``_normalize_cute_pdl_capture_overlap``),
+    so a config that names another of them records ``cute_pdl=False`` here,
+    before an inert default it wrote out is dropped."""
+    if (
+        "cute_pdl" not in config
+        and capture_policy_available(config_spec)
+        and _names_cute_pdl_policy(config)
+    ):
+        config["cute_pdl"] = False
     pdl = config.get("cute_pdl", False)
     if type(pdl) is not bool:
         if not fix_invalid:
@@ -1755,29 +1986,42 @@ def _normalize_cute_pdl(
         config.pop(CUTE_PDL_SPREAD_KEY, None)
 
 
+def _takes_capture_default(available: bool, config: Mapping[str, object]) -> bool:
+    """Whether ``config`` gets the proved paired kernel's guarded
+    dependent-launch policy (``CUTE_PDL_CAPTURE_DEFAULT``) on a kernel whose
+    ``capture_policy_available`` is ``available``
+    (``mma_dag_surface.paired_capture_schedule``): it selects that schedule
+    and names no dependent-launch option.  Normalization and the default of
+    a config flattened before it is normalized share this rule."""
+    paired = paired_capture_schedule(available, config)
+    return paired and not _names_cute_pdl_policy(config)
+
+
 def _normalize_cute_pdl_capture_overlap(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
-    key = "cute_pdl_capture_overlap"
+    key = CUTE_PDL_CAPTURE_OVERLAP_KEY
+    available = capture_policy_available(config_spec)
+    if _takes_capture_default(available, config):
+        # A config that names no dependent-launch option takes the guarded
+        # policy of the proved paired schedule. Naming any of them keeps
+        # exactly what the config says, with an absent ``cute_pdl`` off as
+        # everywhere else (flat search configs always name it, so the search
+        # domain is unchanged): ``_normalize_cute_pdl``, which runs first,
+        # recorded that as ``cute_pdl=False``, so such a config stays
+        # declined when it is normalized again.
+        config.update(CUTE_PDL_CAPTURE_DEFAULT)
     value = config.get(key, False)
     if type(value) is not bool:
         if not fix_invalid:
             raise InvalidConfig(f"{key} must be a boolean")
         value = False
-    eligible = (
-        config_spec.cute_pdl_capture_overlap_available
-        and not config_spec.has_explicit_pdl
-        and config.get("cute_pdl") is True
-        and not config.get(CUTE_PDL_SPREAD_KEY)
-        and config.get("cute_pdl_release", CUTE_PDL_RELEASE_DEFAULT)
-        in CUTE_PDL_CAPTURE_RELEASE_CHOICES
-        and config.get(MMA_DAG_KEY) == MMA_DAG_TCGEN05
-        and config.get(MMA_DAG_PASS_WARPS_KEY) == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
-    )
+    eligible = capture_overlap_eligible(available, config)
     if value and not eligible and not fix_invalid:
         raise InvalidConfig(
             f"{key}=True requires a supported paired attention kernel, "
-            "cute_pdl=True, cute_pdl_spread=False and automatic, entry or loader-tail release"
+            "cute_pdl=True, cute_pdl_spread=False and automatic, entry, "
+            "loader-tail or last-wave release"
         )
     if config.get("cute_pdl_release") == "loader_tail" and not (eligible and value):
         if not fix_invalid:
@@ -1796,6 +2040,1003 @@ def _normalize_cute_pdl_capture_overlap(
         return
     if key in config or value:
         config[key] = value
+
+
+def boundary_prefetch_policy_reason(
+    config_spec: ConfigSpec, config: Mapping[str, object]
+) -> str | None:
+    """Why ``config``, its schedule admitted and its dependent-launch policy
+    resolved, still cannot run the boundary prefetch it names.
+
+    Both forms assume the grid of a kernel whose only root is the proved
+    paired schedule. On a grid of fewer units than SMs the CTAs that
+    prefetch are those that start on the SMs the previous launch left idle,
+    while the others wait for its SMs: only a launch with the capture
+    contract overlaps its predecessor at all, and only a predecessor that
+    releases from its loader's tail is still running when they start.
+    """
+    facts = config_spec.cute_mma_dag_facts
+    if (
+        facts is None
+        or facts.attention is None
+        or not config_spec.cute_pdl_capture_overlap_available
+    ):
+        return (
+            f"{MMA_DAG_BOUNDARY_PREFETCH_KEY} needs a kernel whose only root "
+            "runs the paired attention schedule"
+        )
+    if facts.attention.boundary_prefetch_form == BOUNDARY_PREFETCH_SIBLING and not (
+        carries_capture_overlap(capture_policy_available(config_spec), config)
+        and config.get("cute_pdl_release") == "loader_tail"
+    ):
+        return (
+            f"{MMA_DAG_BOUNDARY_PREFETCH_KEY} on a grid of fewer units than SMs "
+            "serves the units that wait for the previous launch's SMs: it needs "
+            "cute_pdl=True, cute_pdl_capture_overlap=True and "
+            "cute_pdl_release='loader_tail'"
+        )
+    return None
+
+
+def _normalize_boundary_prefetch_policy(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Repair a boundary prefetch that the kernel or the config's resolved
+    dependent-launch policy cannot run to none, the missing key
+    (``boundary_prefetch_policy_reason``). The schedule's own rules ran
+    before the policy was resolved (``mma_dag_surface._normalize_partition``)."""
+    pages = config.get(MMA_DAG_BOUNDARY_PREFETCH_KEY, 0)
+    if type(pages) is int and pages == 0:
+        return
+    reason = boundary_prefetch_policy_reason(config_spec, config)
+    if reason is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(reason)
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_KEY)
+    # And the depth it would have had in a cold launch.
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, None)
+
+
+def reconcile_overridden_boundary_prefetch(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a boundary prefetch or take away what the candidate's own
+    prefetch needs.
+
+    The role needs the paired schedule's one-unit CTAs without the
+    value-metadata transport and, on a grid of fewer units than SMs, the
+    guarded capture policy with the release from the loader's tail
+    (``paged_attention_boundary_prefetch_reason``,
+    ``boundary_prefetch_policy_reason``). A search steps onto a prefetch
+    together with those
+    (``CuteConfigGenerationExtension._prefetch_neighbor_updates``); a fixed
+    override is no step, and the seeds that prefetch spell them out:
+
+    - An override that names pages is layered over complete candidates.
+      Every candidate on the paired schedule takes what the step takes,
+      wherever no override says otherwise, as under an overridden partition
+      (``take_overridden_partition_transport``).
+    - An override that contradicts one of those options (another schedule,
+      the value-metadata transport, a partition, either opt-out of the
+      capture policy, another release, spread padding) would leave a
+      candidate's own pages behind for strict normalization to reject. The
+      candidate becomes the one it is without them.
+
+    An overridden option is never changed, and a candidate whose own options
+    cannot run its prefetch without any override is left for validation to
+    reject (``_reconcile_overridden_paired_knob``). This runs ahead of
+    ``_decline_overridden_capture_policy``, which removes what is left of a
+    contradicted policy. A config the kernel selects without a search loses
+    its pages with a declined policy the same way
+    (``_decline_boundary_prefetch_without_search``)."""
+    facts = config_spec.cute_mma_dag_facts
+    if facts is None or facts.attention is None:
+        return
+    needs = boundary_prefetch_needs(facts.attention.boundary_prefetch_form)
+    _reconcile_overridden_paired_knob(
+        config, overrides, MMA_DAG_BOUNDARY_PREFETCH_KEY, 0, needs
+    )
+    # The depth of a cold launch is the sibling prefetch's: it needs what
+    # the pages need and the pages themselves. A candidate that names a
+    # depth keeps the pages it has; one without pages takes the first of
+    # the seeded counts under an override that names a depth, as a search's
+    # step onto a depth does
+    # (``CuteConfigGenerationExtension._prefetch_neighbor_updates``), and
+    # loses its own depth under an override that takes the pages away.
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY,
+        0,
+        boundary_prefetch_cold_needs(
+            facts.attention.boundary_prefetch_form,
+            config.get(MMA_DAG_BOUNDARY_PREFETCH_KEY, 0),
+        ),
+    )
+
+
+def boundary_prefetch_ahead_policy_reason(config_spec: ConfigSpec) -> str | None:
+    """Why the kernel cannot run the range-ahead prefetch a config names,
+    its schedule admitted.
+
+    The role assumes the grid of a kernel whose only root is the proved
+    paired schedule, as the boundary prefetches of one unit per CTA do
+    (``boundary_prefetch_policy_reason``). It needs no dependent-launch
+    policy: every CTA of a persistent launch starts with the launch.
+    """
+    facts = config_spec.cute_mma_dag_facts
+    if (
+        facts is None
+        or facts.attention is None
+        or not config_spec.cute_pdl_capture_overlap_available
+    ):
+        return (
+            f"{MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY} needs a kernel whose only "
+            "root runs the paired attention schedule"
+        )
+    return None
+
+
+def _normalize_boundary_prefetch_ahead_policy(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Repair a range-ahead distance that the kernel cannot run to none,
+    the missing key (``boundary_prefetch_ahead_policy_reason``). The
+    schedule's own rules ran before
+    (``mma_dag_surface._normalize_partition``)."""
+    distance = config.get(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY, 0)
+    if type(distance) is int and distance == 0:
+        return
+    reason = boundary_prefetch_ahead_policy_reason(config_spec)
+    if reason is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(reason)
+    config.pop(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY)
+
+
+def reconcile_overridden_boundary_prefetch_ahead(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a distance of the range-ahead prefetch or take away what
+    the candidate's own distance needs
+    (``_reconcile_overridden_paired_knob``).
+
+    The role is the balanced partition's, with that partition's transport
+    (``mma_dag_surface.boundary_prefetch_ahead_needs``). A search steps
+    onto a distance together with those
+    (``CuteConfigGenerationExtension._prefetch_ahead_neighbor_updates``).
+    Under an override that names a distance every paired candidate takes
+    them, and under one that contradicts them (another partition, the
+    value-metadata transport, no query TMA, another schedule) a candidate
+    loses its own distance and stays in the search. What such a move
+    leaves without its partition, pages of one unit per CTA among it,
+    ``drop_displaced_stream_knobs`` takes behind this."""
+    facts = config_spec.cute_mma_dag_facts
+    if facts is None or facts.attention is None:
+        return
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY,
+        0,
+        boundary_prefetch_ahead_needs(),
+    )
+
+
+def release_lead_policy_reason(config: Mapping[str, object]) -> str | None:
+    """Why ``config``, its schedule admitted and its dependent-launch policy
+    resolved, still cannot release with the lead it names.
+
+    The lead is that of the paired loader's tail release, which a config
+    has only with the guarded capture policy: a normalized config names
+    ``cute_pdl_release="loader_tail"`` exactly where that policy holds
+    (``_normalize_cute_pdl_capture_overlap``). Every other placement
+    releases at a point of its own, and a lead named beside it would be a
+    second spelling of the same kernel.
+
+    Past one wave, or on a grid the host sizes at runtime, a ``loader_tail``
+    config renders the automatic release (``passes.pdl.
+    loader_tail_release_applies``): the lead is kept there and renders
+    nothing, as the release it belongs to keeps its name.
+    """
+    if config.get("cute_pdl_release") != "loader_tail":
+        return (
+            f"{MMA_DAG_RELEASE_LEAD_KEY} is the lead of the paired loader's tail "
+            "release: it needs cute_pdl=True, cute_pdl_capture_overlap=True and "
+            "cute_pdl_release='loader_tail'"
+        )
+    return None
+
+
+def _normalize_release_lead_policy(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """Repair a lead of the tail release that the config's resolved
+    dependent-launch policy does not have to the release's own, the missing
+    key (``release_lead_policy_reason``). The schedule's own rule ran before
+    the policy was resolved (``mma_dag_surface._normalize_partition``)."""
+    lead = config.get(MMA_DAG_RELEASE_LEAD_KEY, MMA_DAG_RELEASE_LEAD_DEFAULT)
+    if type(lead) is int and lead == MMA_DAG_RELEASE_LEAD_DEFAULT:
+        return
+    reason = release_lead_policy_reason(config)
+    if reason is None:
+        return
+    if not fix_invalid:
+        raise InvalidConfig(reason)
+    config.pop(MMA_DAG_RELEASE_LEAD_KEY)
+
+
+def _reconcile_overridden_paired_knob(
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+    key: str,
+    default: object,
+    needed: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name the paired schedule's knob ``key`` or take away what the
+    candidate's own value of it needs.
+
+    ``needed`` are the options a value other than ``default`` needs of a
+    config on the paired schedule, each with its value. A search steps onto
+    such a value together with them; a fixed override is no step:
+
+    - An override that names the knob is layered over complete candidates.
+      Every candidate on the paired schedule takes what the step takes,
+      wherever no override says otherwise. A candidate that does not name
+      one of those options has the option's default
+      (``mma_dag_surface.PAIRED_NEED_DEFAULTS``), which is not always the
+      value the knob needs: a depth of the cold prefetch needs pages.
+    - An override that contradicts one of those options, or selects another
+      schedule, would leave a candidate's own value behind for strict
+      normalization to reject. The candidate becomes the one it is without
+      it.
+
+    An overridden option is never changed, and a candidate whose own options
+    cannot hold its value without any override is left for validation to
+    reject."""
+    own = config.get(key, default)
+    if type(own) is type(default) and own == default:
+        return
+    if any(
+        config.get(name) != value for name, value in PAIRED_CAPTURE_SCHEDULE.items()
+    ):
+        # Another body: its rule pins the knob, unless the override names it.
+        if key not in overrides and any(
+            name in overrides for name in PAIRED_CAPTURE_SCHEDULE
+        ):
+            config.pop(key)
+        return
+    if key not in overrides:
+        if any(
+            name in overrides and overrides[name] != value
+            for name, value in needed.items()
+        ):
+            config.pop(key)
+        return
+    # The capture policy is three options that hold only together, so a
+    # candidate gets each of them by name; any other option only where the
+    # candidate's value, or the option's default for one it does not name,
+    # differs.
+    config.update(
+        {
+            name: value
+            for name, value in needed.items()
+            if name not in overrides
+            and (
+                name in CUTE_PDL_CAPTURE_DEFAULT
+                or config.get(name, PAIRED_NEED_DEFAULTS[name]) != value
+            )
+        }
+    )
+
+
+def reconcile_overridden_release_lead(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a lead of the tail release or take away the release the
+    candidate's own lead belongs to (``_reconcile_overridden_paired_knob``).
+
+    A lead needs the guarded capture policy with the release from the
+    loader's tail (``release_lead_policy_reason``). A search steps onto a
+    lead together with that policy
+    (``CuteConfigGenerationExtension._release_lead_neighbor_updates``).
+    Under an override that names a lead every paired candidate takes the
+    policy, and under one that contradicts the policy (either opt-out of it,
+    another release, spread padding, another schedule) a candidate loses its
+    own lead and stays in the search.
+
+    This runs ahead of ``_decline_overridden_capture_policy``, which removes
+    what is left of a contradicted policy. A config the kernel selects
+    without a search loses its lead with a declined policy the same way
+    (``_decline_release_lead_without_search``)."""
+    if not capture_policy_available(config_spec):
+        return
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_RELEASE_LEAD_KEY,
+        MMA_DAG_RELEASE_LEAD_DEFAULT,
+        CAPTURE_POLICY,
+    )
+
+
+def reconcile_overridden_value_ring(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a depth of the raw V ring or take away what the
+    candidate's own depth needs (``_reconcile_overridden_paired_knob``).
+
+    A depth beyond the default's needs the paired schedule without the
+    value-metadata transport and a partition whose CTA holds it in the
+    device's shared memory (``mma_dag_surface.value_ring_needs``). A search
+    steps onto a depth together with those
+    (``CuteConfigGenerationExtension._value_ring_neighbor_updates``). Under
+    an override that names a depth every paired candidate takes them, and
+    under one that contradicts them (the value-metadata transport, a
+    partition that cannot hold the depth, another schedule) a candidate
+    loses its own depth and stays in the search."""
+    facts = config_spec.cute_mma_dag_facts
+    if facts is None or facts.attention is None:
+        return
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_VALUE_RING_KEY,
+        PAIRED_DEFAULT_VALUE_RING,
+        value_ring_needs(
+            facts.attention,
+            config.get(MMA_DAG_VALUE_RING_KEY),
+            config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM),
+        ),
+    )
+
+
+def reconcile_overridden_value_ring_tiles(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a raw V ring counted in tiles or take away what the
+    candidate's own count needs (``_reconcile_overridden_paired_knob``).
+
+    Such a ring needs the paired schedule without the value-metadata
+    transport, the default depth in pages and a persistent partition whose
+    CTA holds it (``mma_dag_surface.value_ring_tiles_needs``). A search
+    steps onto a count together with those
+    (``CuteConfigGenerationExtension._value_ring_tiles_neighbor_updates``).
+    Under an override that names a count every paired candidate takes
+    them, and under one that contradicts them (one unit per CTA, a depth
+    in pages, the value-metadata transport, another schedule) a candidate
+    loses its own count and stays in the search. What the move onto a
+    persistent partition leaves without its partition (pages of one unit
+    per CTA, a page order that partition does not run),
+    ``drop_displaced_stream_knobs`` takes behind this."""
+    facts = config_spec.cute_mma_dag_facts
+    if facts is None or facts.attention is None:
+        return
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_VALUE_RING_TILES_KEY,
+        0,
+        value_ring_tiles_needs(
+            facts.attention,
+            config.get(MMA_DAG_VALUE_RING_TILES_KEY),
+            config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM),
+        ),
+    )
+
+
+def reconcile_overridden_partition_look(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name the spare warp's look for a unit's lowest part or take
+    away what the candidate's own needs
+    (``_reconcile_overridden_paired_knob``).
+
+    That look needs the paired schedule on the balanced partition with its
+    transport (``mma_dag_surface.partition_look_needs``). A search steps
+    onto it together with those
+    (``CuteConfigGenerationExtension._partition_look_neighbor_updates``).
+    Under an override that names it every paired candidate takes them, and
+    under one that contradicts them (another partition, the value-metadata
+    transport, another schedule) a candidate loses its own look and stays
+    in the search. A candidate keeps its other options through the move:
+    what the balanced partition does not hold of them is dropped behind
+    this (``drop_displaced_stream_knobs``). So is a candidate's own look
+    where an overridden raw V ring leaves its stage no room; under an
+    override that names the look such a candidate is left for validation
+    to reject."""
+    facts = config_spec.cute_mma_dag_facts
+    if facts is None or facts.attention is None:
+        return
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_PARTITION_LOOK_KEY,
+        MMA_DAG_PARTITION_LOOK_GROUP,
+        partition_look_needs(),
+    )
+
+
+def drop_displaced_stream_knobs(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Drop a paired candidate's own page order, ring depth, boundary
+    prefetch, cold depth, range-ahead distance, ring counted in tiles or
+    spare warp's look where what the reconciliations ahead of this gave
+    the candidate no longer runs or holds it.
+
+    Each of those takes, for an override that names a knob, what the knob
+    needs of the candidate, and that can be another partition than the one
+    a second knob of the same candidate stands on: a fixed page count moves
+    a balanced seed to one unit per CTA, where its ring counted in tiles,
+    its range-ahead distance and its spare warp's look name nothing; a
+    fixed tile count or distance moves a seed that prefetches pages onto
+    the balanced partition, which also does not run every page order (the
+    bucketed one, and the reversed walk on a grid of one wave) and whose
+    CTA may not hold a deeper ring in pages; a fixed depth of the raw V
+    ring can leave the stage of a spare warp's look no room. The candidate
+    becomes the one it is without the displaced knob, as it does under an
+    override that contradicts the knob directly
+    (``_reconcile_overridden_paired_knob``), and as a search's step onto
+    the overridden knob leaves it: the step takes the partition and
+    normalization repairs what the partition does not run. An overridden
+    option is never changed, and without overrides nothing is: a candidate
+    is legal as the planner seeded it."""
+    facts = config_spec.cute_mma_dag_facts
+    if not overrides or facts is None or facts.attention is None:
+        return
+    attention = facts.attention
+    pass_warps = config.get(MMA_DAG_PASS_WARPS_KEY)
+    skip = config.get(MMA_DAG_VALUE_METADATA_SKIP_KEY, False)
+    partition = config.get(MMA_DAG_PARTITION_KEY, MMA_DAG_PARTITION_ITEM)
+    order = config.get(MMA_DAG_PAGE_ORDER_KEY, MMA_DAG_PAGE_ORDER_SOURCE)
+    if (
+        MMA_DAG_PAGE_ORDER_KEY not in overrides
+        and order != MMA_DAG_PAGE_ORDER_SOURCE
+        and order
+        not in paged_attention_page_order_choices(
+            attention, pass_warps, skip, partition
+        )
+    ):
+        # With it goes its lead of the clipped page, which names nothing
+        # beside the source's order (``_normalize_partition``).
+        config.pop(MMA_DAG_PAGE_ORDER_KEY)
+    ring = config.get(MMA_DAG_VALUE_RING_KEY, PAIRED_DEFAULT_VALUE_RING)
+    if (
+        MMA_DAG_VALUE_RING_KEY not in overrides
+        and ring != PAIRED_DEFAULT_VALUE_RING
+        and ring
+        not in paged_attention_value_ring_choices(
+            attention, pass_warps, skip, partition
+        )
+    ):
+        config.pop(MMA_DAG_VALUE_RING_KEY)
+        ring = PAIRED_DEFAULT_VALUE_RING
+    pages = config.get(MMA_DAG_BOUNDARY_PREFETCH_KEY, 0)
+    if (
+        MMA_DAG_BOUNDARY_PREFETCH_KEY not in overrides
+        and pages != 0
+        and pages
+        not in paged_attention_boundary_prefetch_choices(
+            attention, pass_warps, skip, partition
+        )
+    ):
+        config.pop(MMA_DAG_BOUNDARY_PREFETCH_KEY)
+        pages = 0
+    cold = config.get(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, 0)
+    if (
+        MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY not in overrides
+        and cold != 0
+        and cold
+        not in paged_attention_boundary_prefetch_cold_choices(
+            attention, pass_warps, skip, partition, pages
+        )
+    ):
+        config.pop(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY)
+    distance = config.get(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY, 0)
+    if (
+        MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY not in overrides
+        and distance != 0
+        and distance
+        not in paged_attention_boundary_prefetch_ahead_choices(
+            attention, pass_warps, skip, partition
+        )
+    ):
+        config.pop(MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY)
+    tiles = config.get(MMA_DAG_VALUE_RING_TILES_KEY, 0)
+    if (
+        MMA_DAG_VALUE_RING_TILES_KEY not in overrides
+        and tiles != 0
+        and tiles
+        not in paged_attention_value_ring_tiles_choices(
+            attention, pass_warps, skip, partition, ring
+        )
+    ):
+        config.pop(MMA_DAG_VALUE_RING_TILES_KEY)
+    look = config.get(MMA_DAG_PARTITION_LOOK_KEY, MMA_DAG_PARTITION_LOOK_GROUP)
+    if (
+        MMA_DAG_PARTITION_LOOK_KEY not in overrides
+        and look != MMA_DAG_PARTITION_LOOK_GROUP
+        and look
+        not in paged_attention_partition_look_choices(
+            attention,
+            pass_warps,
+            skip,
+            partition,
+            config.get(MMA_DAG_VALUE_RING_KEY, PAIRED_DEFAULT_VALUE_RING),
+            config.get(MMA_DAG_VALUE_RING_TILES_KEY, 0),
+        )
+    ):
+        # Another partition, or a raw V ring that leaves the look's stage
+        # no room in the device's shared memory.
+        config.pop(MMA_DAG_PARTITION_LOOK_KEY)
+
+
+def reconcile_overridden_page_order(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Keep a paired candidate legal where ``overrides``, already layered
+    over it, name a page order or take away what the candidate's own order
+    needs (``_reconcile_overridden_paired_knob``).
+
+    The bucketed order and the reversed walk need the paired schedule
+    without the value-metadata transport, and one unit per CTA unless the
+    bind runs the order on every partition, as it runs the reversed walk
+    on a grid of more units than SMs
+    (``mma_dag_surface.page_order_needs``). A search steps onto either
+    together with those
+    (``CuteConfigGenerationExtension._page_order_neighbor_updates``). Under
+    an override that names such an order every paired candidate takes
+    them, and under one that contradicts them (the value-metadata
+    transport, a partition that does not run the order, another schedule)
+    a candidate loses its own order and stays in the search.
+
+    A lead of the clipped page needs nothing of its own here: it is the
+    reversed walk's, and beside any other order normalization drops it
+    (``paged_attention_clipped_page_lead_applies``). So a candidate that
+    loses its reversed order loses its lead with it, and an override that
+    names a lead and no order applies to the candidates in reversed order
+    and names nothing for the others."""
+    facts = config_spec.cute_mma_dag_facts
+    _reconcile_overridden_paired_knob(
+        config,
+        overrides,
+        MMA_DAG_PAGE_ORDER_KEY,
+        MMA_DAG_PAGE_ORDER_SOURCE,
+        page_order_needs(
+            None if facts is None else facts.attention,
+            config.get(MMA_DAG_PAGE_ORDER_KEY),
+        ),
+    )
+
+
+def _decline_overridden_capture_policy(
+    available: bool, config: dict[str, object], overrides: Mapping[str, object]
+) -> None:
+    """Decline the guarded capture policy of a candidate where ``overrides``,
+    already layered over it, contradict that policy, on a kernel whose
+    ``capture_policy_available`` is ``available``
+    (``mma_dag_surface.paired_capture_schedule``).
+
+    Every paired compiler seed spells out the proved paired kernel's guarded
+    default (``CUTE_PDL_CAPTURE_DEFAULT``), and a user seed or stored config
+    may carry capture overlap too. Capture overlap and the tail release are
+    legal only together, under ``cute_pdl``, without spread padding, with a
+    release a capture launch can use and on the paired schedule. An override
+    that takes one of those away (``cute_pdl=False`` or
+    ``cute_pdl_capture_overlap=False``, the documented opt-outs; spread
+    padding; an ``exit`` release; another schedule) would leave the rest
+    of the policy behind for strict normalization to reject, and seed
+    transfer would drop every paired seed from the search.
+
+    Such an override declines the policy the way a config that names the
+    option does: unless overridden themselves, the candidate's ``cute_pdl``
+    goes off and its capture overlap, release and spread padding are
+    dropped, so normalization resolves them from the overrides alone. A
+    compiler seed thereby becomes the same seed without the policy.
+
+    So does a user seed or stored config that names ``cute_pdl=True`` with
+    the overlap and the tail release. Flattened, it is the default policy
+    spelled out: option for option what a compiler seed holds here, and
+    what a config that names none of the options holds, so this hook cannot
+    tell a ``cute_pdl`` its author asked for from the default's, and it
+    keeps no ordinary dependent launch for such a seed. A candidate with
+    the overlap on another release (``entry``, ``last_wave``, automatic) is
+    not that default: under ``cute_pdl_capture_overlap=False`` it keeps its
+    ``cute_pdl`` and its release, which hold without the overlap.
+    Overriding ``cute_pdl=True`` beside the opt-out keeps ordinary
+    dependent launch for every candidate.
+
+    The hook acts on a candidate that still shows the policy under the
+    overrides: the overlap on, or the tail release, which is legal with the
+    overlap alone. A candidate that shows neither has nothing left for
+    normalization to reject and keeps the ``cute_pdl`` it has. Overrides
+    that name the release beside ``cute_pdl_capture_overlap=False`` (an
+    ``auto``, ``entry`` or ``last_wave`` release) therefore keep ordinary
+    dependent launch on that release, in a compiler seed too. Nothing of
+    the seed's default is left to see there, so the seed reads like any
+    candidate that names ``cute_pdl=True``, a random draw or a mutation
+    among them. Reading the overridden release as the tail release at this
+    point would turn ``cute_pdl`` off in each of them and take ordinary
+    dependent launch out of the search.
+
+    Nothing else changes. Overrides the policy can keep (``cute_pdl=True``,
+    an ``entry``, ``last_wave`` or automatic release) leave it in place, and
+    an overridden option is never dropped. A candidate that never held the policy
+    together is left for validation to reject where the options at fault
+    are its own: capture overlap forced by an override over a candidate
+    without ``cute_pdl``, an explicit config inconsistent in options the
+    overrides do not name. Whether a candidate that still shows the policy
+    carried it is decided on its own options. Where an override names the
+    option at fault, the candidate's own value is gone by the time this
+    hook runs, and the option is read as the value the policy needs: a
+    config that names ``cute_pdl=False`` beside capture overlap, an error
+    on its own, is declined under the override ``cute_pdl=False`` like a
+    seed that carried the policy.
+
+    The rule reads that one fact of a binding and nothing else, so it can
+    be asked what overrides do to a policy on a kernel with the proof
+    (``_capture_policy_left``)."""
+    key = CUTE_PDL_CAPTURE_OVERLAP_KEY
+    if config.get(key) is not True and config.get("cute_pdl_release") != "loader_tail":
+        # Nothing of the policy shows: neither the overlap nor the release
+        # that needs it.
+        return
+    if carries_capture_overlap(available, config):
+        return
+    # The candidate as it was where an override now sits: it carried the
+    # policy only if its own options satisfy what the policy needs.
+    carried = {
+        **config,
+        **{
+            name: value
+            for name, value in CAPTURE_POLICY_REQUIREMENTS.items()
+            if name in overrides
+        },
+    }
+    if not carries_capture_overlap(available, carried):
+        return
+    if "cute_pdl" not in overrides:
+        # Named and off, as in every flat config that never had the policy.
+        config["cute_pdl"] = False
+    for name in (key, "cute_pdl_release", CUTE_PDL_SPREAD_KEY):
+        if name not in overrides:
+            config.pop(name, None)
+
+
+def _keep_overridden_capture_policy(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """Give a candidate that ``overrides``, already layered over it, put on
+    the proved paired schedule the dependent-launch policy its search keeps
+    (``kept_capture_policy``).
+
+    A search that does not sample the policy keeps it in every flat config
+    of the paired schedule (``CuteConfigGenerationExtension.
+    repair_flat_config``). That repair reads the row's own schedule, and a
+    row is repaired and decoded before the overrides are layered over it.
+    Under an override that selects the schedule, a row can therefore become
+    a paired candidate after the repair: its own schedule slot holds another
+    value (any random draw, and every row mutated from one, since a
+    mutation leaves an overridden slot as drawn), or decoding moved a row
+    the attention schedule rejects to another schedule and fixed its knobs
+    before the override put it back. Either way the decoded config has no
+    capture policy left, so the kept options are written here. A proposal
+    from outside the flat fields that the override puts on the schedule
+    gets them here as well: its search layers the overrides over it as
+    over a candidate (``ConfigGeneration.layer_overrides``).
+
+    Nothing is written where no override names the schedule: the candidate
+    is then on the schedule its row decoded to, which the flat repair
+    covered, and a proposal on the schedule its reply names, which
+    ``_hold_proposed_capture_policy`` covered."""
+    if not any(key in overrides for key in PAIRED_CAPTURE_SCHEDULE):
+        return
+    kept = kept_capture_policy(config_spec, overrides)
+    if kept is not None and paired_capture_schedule(
+        capture_policy_available(config_spec), config
+    ):
+        config.update(kept)
+
+
+def _stated_cute_pdl_policy(config: Mapping[str, object]) -> tuple[object, ...]:
+    """The dependent-launch policy a normalized ``config`` states, option by
+    option (``_CUTE_PDL_POLICY_KEYS``). An option it does not name is one
+    normalization left out: off, or the automatic release."""
+    return tuple(
+        config.get(
+            key, CUTE_PDL_RELEASE_DEFAULT if key == "cute_pdl_release" else False
+        )
+        for key in _CUTE_PDL_POLICY_KEYS
+    )
+
+
+def _hold_proposed_capture_policy(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> tuple[str, ...]:
+    """Give ``config``, a normalized proposal that reaches a search under
+    ``overrides`` from outside its flat fields
+    (``ConfigSpec.search_proposal``), the capture policy that search keeps,
+    in place, and name the options this changed.
+
+    A candidate comes by its policy in two steps. It is decoded from a flat
+    config, in which a search that does not sample the policy keeps it on
+    the paired schedule (``CuteConfigGenerationExtension.
+    repair_flat_config``), and the overrides are layered over it, where one
+    that contradicts the policy declines it
+    (``_decline_overridden_capture_policy``). A proposal is decoded from no
+    flat config. The reply of an LLM-guided search is merged over the
+    reference config, which names ``cute_pdl=False``, and normalization
+    keeps what a config names: on the paired schedule the proposal has the
+    policy off unless the reply spells one out, and then it has that one.
+
+    The first step is applied here, to a proposal on the proved paired
+    schedule. Where the search keeps a policy (``kept_capture_policy``,
+    which reads the overrides for that), the proposal gets the kept
+    options, as a seed or a cached config that names another policy does:
+    eager timing cannot rank what it states against them. The second step
+    is the search's, which layers its overrides over each proposal it
+    admitted as over every candidate (``ConfigGeneration.layer_overrides``):
+    that runs the decline, and gives a proposal the overrides put on the
+    paired schedule the kept policy (``_keep_overridden_capture_policy``).
+    So nothing changes here where the search keeps no policy (it samples
+    the policy over input banks, or its overrides decline the policy or
+    select another schedule) or the proposal is on another schedule."""
+    available = capture_policy_available(config_spec)
+    if not paired_capture_schedule(available, config):
+        return ()
+    kept = kept_capture_policy(config_spec, overrides)
+    if kept is None:
+        return ()
+    before = _stated_cute_pdl_policy(config)
+    config.update(kept)
+    return tuple(
+        key
+        for key, was, now in zip(
+            _CUTE_PDL_POLICY_KEYS,
+            before,
+            _stated_cute_pdl_policy(config),
+            strict=True,
+        )
+        if was != now
+    )
+
+
+def _capture_policy_overrides(overrides: Mapping[str, object]) -> dict[str, object]:
+    """The entries of ``overrides`` that decide whether the guarded capture
+    policy of a config no search produced is declined: the policy's own
+    options as named. ``_decline_capture_policy_without_search`` reads the
+    overrides through these alone.
+
+    An override of the schedule is not among them. It moves the candidates
+    of a search, and a candidate it takes off the paired schedule has no
+    policy left to keep (``_decline_overridden_capture_policy``). A config
+    no search produced keeps the schedule it selects, on which its policy
+    holds, and a schedule override does not say that the application edits
+    its captured graphs. Declining there would compile a paired config
+    without the overlap: not the config its search selected, and not what
+    an override to another schedule does to a search either, whose
+    candidates all leave the paired schedule."""
+    return {
+        name: overrides[name] for name in _CUTE_PDL_POLICY_KEYS if name in overrides
+    }
+
+
+def _held_capture_overrides(overrides: Mapping[str, object]) -> dict[str, object]:
+    """``_capture_policy_overrides`` as the identity of what a kernel
+    generates from a config no search produced: the policy's own options as
+    named; nothing where the overrides decline the policy of no config.
+
+    Those are the overrides the decline never acts on: the ones the policy
+    keeps (``cute_pdl=True``, a release a capture launch can use, the
+    default restated) and the ones that leave the overlap in every config
+    (``cute_pdl`` without a value). A kernel under them generates what a
+    kernel without overrides generates, and shares its export. Which
+    overrides those are is asked of the decline's own rule
+    (``_capture_policy_left``), for every policy a config can carry
+    (``carried_capture_policies``) on a kernel that has the proof (the rule
+    takes that fact as a value, not a binding): where it leaves each of
+    them the overlap, no config of any binding is declined.
+
+    The entries are read off the overrides and nothing else. The capture
+    proof belongs to a binding (two heads per request have it, one head has
+    not), while the entries identify what a kernel generates across its
+    bindings: an AOT standalone export keeps the variants of every shape
+    the kernel was called with in the entry of what the kernel holds, so an
+    answer that followed the proof would split them over two entries, which
+    no file holds together. The price is paid by kernels that never have
+    the proof, a plain matmul among them: an override that declines the
+    policy is held for them as well, though they have no policy to decline,
+    and a kernel under such an override and one without it export from two
+    entries. Only the binding's proof tells the two kinds of kernel apart."""
+    named = _capture_policy_overrides(overrides)
+    if all(
+        _capture_policy_left(True, policy, named) is None
+        for policy in carried_capture_policies()
+    ):
+        return {}
+    return named
+
+
+def _capture_policy_left(
+    available: bool,
+    resolved: Mapping[str, object],
+    named: Mapping[str, object],
+) -> dict[str, object] | None:
+    """The dependent-launch options that ``named``
+    (``_capture_policy_overrides``) leave ``resolved``, a normalized config
+    that launches with the overlap; ``None`` where they leave it the
+    overlap. The rule of ``_decline_capture_policy_without_search``, which
+    says why.
+
+    ``available`` is ``capture_policy_available`` of the kernel the rule is
+    asked for. The rule reads nothing else of a binding, so the identity of
+    the held overrides asks it for a kernel with the proof without one
+    (``_held_capture_overrides``)."""
+    candidate = {**resolved, **named}
+    _decline_overridden_capture_policy(available, candidate, named)
+    # The policy the config states afterwards. An option without a value is
+    # an absent one: ``Config`` drops it before normalization.
+    stated = {
+        name: candidate[name]
+        for name in _CUTE_PDL_POLICY_KEYS
+        if candidate.get(name) is not None
+    }
+    # What the kernel would compile: the config's own schedule under that
+    # policy, or under the default again where no option of it is left.
+    compiled = {
+        name: value
+        for name, value in resolved.items()
+        if name not in _CUTE_PDL_POLICY_KEYS
+    }
+    compiled.update(stated)
+    if _takes_capture_default(available, compiled) or carries_capture_overlap(
+        available, compiled
+    ):
+        return None
+    return stated
+
+
+def _decline_capture_policy_without_search(
+    config_spec: ConfigSpec,
+    config: Mapping[str, object],
+    overrides: Mapping[str, object],
+) -> dict[str, object] | None:
+    """``config`` with the guarded capture policy declined, where
+    ``overrides`` decline that policy and no search under them produced
+    ``config``; ``None`` where the config stands as it is.
+
+    Overrides act on a search, and ``_decline_overridden_capture_policy``
+    declines the policy for every candidate of one. The kernel also selects
+    configs without a search: an autotune cache hit (the cache identity
+    does not hold the overrides, so the hit may come from a search without
+    them), AOT tuning data, the promoted default of a kernel that does not
+    autotune. Capture overlap has a condition the compiler cannot check,
+    that the application leaves its captured graphs as captured, and the
+    overrides are how an application that edits them says so; a selected
+    config that kept the overlap would read its inputs ahead of a
+    predecessor on such a graph. So the overrides of the policy's own
+    options that decline it for a search decline it here, by the same rule
+    (``_capture_policy_overrides``): they are layered over the normalized
+    config, the search's hook declines, and the config's four
+    dependent-launch options become what that leaves the candidate. For
+    the default policy that is the overridden options as overridden,
+    ``cute_pdl`` off unless overridden and the others dropped;
+    the overlap on an ``entry``, ``last_wave`` or automatic release keeps
+    ``cute_pdl`` and that release under ``cute_pdl_capture_overlap=False``,
+    which hold without the overlap, and so does any config under overrides
+    that name such a release beside that opt-out: dependent launch on the
+    release they name. An override set that is inconsistent in itself (a
+    ``loader_tail`` release beside an opt-out) is left to validation,
+    which rejects the config as it rejects that candidate.
+
+    Nothing else is applied. A config without the overlap, overrides that
+    name none of those options (an override of the schedule among them:
+    the config keeps the schedule it selects, and its policy with it) and
+    overrides the policy keeps (``cute_pdl=True``, an ``entry``,
+    ``last_wave`` or automatic release, the default restated) return
+    ``None``: like every other override they act on a search only, also
+    for the options named here.
+
+    The config the kernel would compile decides: it keeps its schedule and
+    names an option only where it gives a value. Overrides that leave the
+    overlap in that config declined nothing, and return ``None`` as well:
+    an override of ``None`` for ``cute_pdl``, after which the config names
+    no dependent-launch option and takes the default policy back."""
+    available = capture_policy_available(config_spec)
+    if not available:
+        # A binding without the proof has no policy to decline, and never
+        # normalizes for this.
+        return None
+    named = _capture_policy_overrides(overrides)
+    if not named:
+        return None
+    resolved = config_spec.normalized_config(config).config
+    if not carries_capture_overlap(available, resolved):
+        return None
+    stated = _capture_policy_left(available, resolved, named)
+    if stated is None:
+        return None
+    declined = {
+        name: value
+        for name, value in config.items()
+        if name not in _CUTE_PDL_POLICY_KEYS
+    }
+    declined.update(stated)
+    return declined
+
+
+def _decline_boundary_prefetch_without_search(
+    config_spec: ConfigSpec, declined: dict[str, object] | None
+) -> dict[str, object] | None:
+    """``declined``, a config whose guarded capture policy overrides declined
+    without a search (``_decline_capture_policy_without_search``), without
+    the boundary prefetch that needed the policy; ``None`` stays ``None``.
+
+    On a grid of fewer units than SMs the pages serve the units that wait
+    for the previous launch's SMs, which takes the capture contract with the
+    release from the loader's tail (``boundary_prefetch_policy_reason``). A
+    selected config that names pages there, a cached search result, and
+    lost that policy would be left for validation to reject. It becomes the
+    config it is without them, as a search candidate under the same
+    overrides does (``reconcile_overridden_boundary_prefetch``). Past one
+    wave the role needs no dependent launch, and the pages stay."""
+    facts = config_spec.cute_mma_dag_facts
+    if (
+        declined is not None
+        and facts is not None
+        and facts.attention is not None
+        and facts.attention.boundary_prefetch_form == BOUNDARY_PREFETCH_SIBLING
+    ):
+        declined.pop(MMA_DAG_BOUNDARY_PREFETCH_KEY, None)
+        declined.pop(MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY, None)
+    return declined
+
+
+def _decline_release_lead_without_search(
+    declined: dict[str, object] | None,
+) -> dict[str, object] | None:
+    """``declined``, a config whose guarded capture policy overrides declined
+    without a search (``_decline_capture_policy_without_search``), without
+    the lead of the tail release that policy had; ``None`` stays ``None``.
+
+    The declined config no longer releases from its loader's tail, so a
+    lead it names, in a cached search result, would be left for validation
+    to reject (``release_lead_policy_reason``). It becomes the config it is
+    without the lead, as a search candidate under the same overrides does
+    (``reconcile_overridden_release_lead``)."""
+    if declined is not None:
+        declined.pop(MMA_DAG_RELEASE_LEAD_KEY, None)
+    return declined
 
 
 def _normalize_cute_tiles_per_block(
@@ -1985,15 +3226,118 @@ def cute_fragment_mma_fact(config_spec: ConfigSpec) -> MatmulFact | None:
     return None
 
 
-def _cute_fragment_mma_searchable(config_spec: ConfigSpec) -> bool:
-    """Whether the fragment-MMA knob is offered to the search: a GEMV dot
-    on a device with ``mma.sync`` (compute capability 8.0 and up)."""
+def cute_dot_row_dtype(config_spec: ConfigSpec, fact: MatmulFact) -> torch.dtype:
+    """The dtype of the dot's row operand in memory: that of the tensor its
+    ``lhs`` load reads (signed bytes for rows that the kernel converts to
+    the vector's dtype, ``w[m, k].to(x.dtype)``), and the operand's dtype
+    where the loads do not agree on one."""
+    dtypes = {
+        memory_fact.dtype
+        for memory_fact in config_spec.memory_op_facts
+        if memory_fact.kind == "load"
+        and memory_fact.matmul_operand == "lhs"
+        and memory_fact.dtype is not None
+    }
+    if len(dtypes) == 1:
+        return dtypes.pop()
+    return fact.lhs_dtype
+
+
+_UNVERSIONED_BYTE_ROWS_REASON = (
+    "an unversioned AOT bundle keeps no alignment class for the "
+    "16-byte reads of signed byte rows"
+)
+
+
+def _cute_dot_row_reason(config_spec: ConfigSpec, fact: MatmulFact) -> str | None:
+    """Why the MMA lowerings of the GEMV dot cannot read its row operand on
+    the target (None: they can): rows of the vector's own dtype, or signed
+    bytes converted to it, which have the exact packed conversion where the
+    device has its instructions (``cute/fragment_mma_dot.py``).
+
+    Signed byte rows keep the scalar dot in a binding whose code an
+    unversioned AOT bundle may hold: both lowerings read the rows 16 bytes
+    at aligned addresses, the bundle launches a binding's code for inputs
+    at any base residue, and its configs ran the scalar dot of such rows,
+    at any address, before these lowerings took them.  This reason reads
+    what the binding knew when it was made
+    (``ConfigSpec.unversioned_aot_bundle``): the knobs that are offered
+    rest on it, and a search lays them out once.  A cache that takes the
+    binding afterwards is each config's to answer for
+    (``_cute_dot_row_config_reason``)."""
+    row_dtype = cute_dot_row_dtype(config_spec, fact)
+    if row_dtype == fact.lhs_dtype:
+        return None
+    if row_dtype != torch.int8:
+        return "a converted row operand must be signed bytes"
+    if config_spec.unversioned_aot_bundle:
+        return _UNVERSIONED_BYTE_ROWS_REASON
+    minimum = byte_row_conversion_capability(fact.lhs_dtype)
+    capability = config_spec.target_device_capability
+    if capability is None or capability < minimum:
+        return (
+            "the packed conversion of signed byte rows needs compute capability "
+            f">= {minimum[0]}.{minimum[1]}"
+        )
+    return None
+
+
+def _cute_dot_row_config_reason(
+    config_spec: ConfigSpec, fact: MatmulFact
+) -> str | None:
+    """``_cute_dot_row_reason`` as a config meets it: also where an AOT
+    cache without a structural policy took the binding after it was made
+    (``ConfigSpec.unversioned_aot_owner``).  The knobs stay in the search
+    surface then, as the searches that exist laid it out, and a config that
+    turns one on for signed byte rows normalizes it to off."""
+    reason = _cute_dot_row_reason(config_spec, fact)
+    if (
+        reason is None
+        and config_spec.unversioned_aot_owner
+        and cute_dot_row_dtype(config_spec, fact) != fact.lhs_dtype
+    ):
+        return _UNVERSIONED_BYTE_ROWS_REASON
+    return reason
+
+
+def _cute_fragment_mma_valid(config_spec: ConfigSpec) -> bool:
+    """Whether a config may turn the fragment-MMA knob on: a GEMV dot on a
+    device with ``mma.sync`` (compute capability 8.0 and up).  Elsewhere True
+    is an error; here a config that cannot take the fragments normalizes the
+    knob to False (``_cute_dot_fragment_mma_reason``)."""
     capability = config_spec.target_device_capability
     return (
         config_spec.supports_config_key(FRAGMENT_MMA_KEY)
         and cute_fragment_mma_fact(config_spec) is not None
         and capability is not None
         and capability >= (8, 0)
+    )
+
+
+def _cute_fragment_k_widths(
+    config_spec: ConfigSpec, fact: MatmulFact
+) -> tuple[int, ...]:
+    """The K vector widths at which the fragment rewrite reads the dot's
+    operands on the target: 16- or 32-byte packets of the 16-bit vector (8
+    or 16 elements) that a tile lane of the device loads
+    (``widest_packet_bytes``).  A row of one-byte elements needs 16 of
+    them, its packet of four words."""
+    widest = widest_packet_bytes(config_spec.target_device_capability)
+    widths = (16,) if cute_dot_row_dtype(config_spec, fact).itemsize == 1 else (8, 16)
+    return tuple(width for width in widths if width * fact.rhs_dtype.itemsize <= widest)
+
+
+def _cute_fragment_mma_searchable(config_spec: ConfigSpec) -> bool:
+    """Whether the fragment-MMA knob is offered to the search and seeded:
+    where some config takes the fragments, that is where the knob is valid,
+    the rewrite reads the row operand on the target (``_cute_dot_row_reason``)
+    and the device loads a K packet of a width the rewrite takes."""
+    fact = cute_fragment_mma_fact(config_spec)
+    return (
+        fact is not None
+        and _cute_fragment_mma_valid(config_spec)
+        and _cute_dot_row_reason(config_spec, fact) is None
+        and bool(_cute_fragment_k_widths(config_spec, fact))
     )
 
 
@@ -2004,7 +3348,9 @@ def _cute_dot_fragment_mma_reason(
 
     The rewrite permutes the lanes of one warp into the ``m16n8k16``
     fragment layout, so it needs exactly eight threads on the dot's M
-    block and four on its K block, and 16- or 32-byte K packets.
+    block and four on its K block, and 16- or 32-byte K packets.  Rows the
+    kernel converts to the vector's dtype must be signed bytes, in 16-byte
+    packets (``_cute_dot_row_config_reason``).
     """
     fact = cute_fragment_mma_fact(config_spec)
     if fact is None or fact.m_block_id is None or fact.k_block_id is None:
@@ -2024,7 +3370,14 @@ def _cute_dot_fragment_mma_reason(
     k_width = config_spec.cute_vector_widths.config_get(widths, fact.k_block_id, 1)
     if k_width not in (8, 16):
         return "needs 16- or 32-byte K packets (cute_vector_widths 8 or 16)"
-    return None
+    if cute_dot_row_dtype(config_spec, fact).itemsize == 1 and k_width != 16:
+        return "needs 16-byte K packets of one-byte rows (cute_vector_widths 16)"
+    if k_width not in _cute_fragment_k_widths(config_spec, fact):
+        return (
+            f"needs K packets of {k_width} vector elements, which a tile lane "
+            "of this device does not load"
+        )
+    return _cute_dot_row_config_reason(config_spec, fact)
 
 
 def _normalize_cute_dot_fragment_mma(
@@ -2042,7 +3395,7 @@ def _normalize_cute_dot_fragment_mma(
         return
     if not value:
         return
-    if not _cute_fragment_mma_searchable(config_spec):
+    if not _cute_fragment_mma_valid(config_spec):
         # No dot the rewrite could take: the knob is invalid for the kernel.
         if not fix_invalid:
             raise InvalidConfig(
@@ -2057,17 +3410,31 @@ def _normalize_cute_dot_fragment_mma(
         config[FRAGMENT_MMA_KEY] = False
 
 
-def _cute_dot_ring_searchable(config_spec: ConfigSpec) -> bool:
-    """Whether the ring-MMA knobs (``cute_dot_ring_mma`` and its stage and
-    split knobs) are offered to the search: the GEMV dot of
+def _cute_dot_ring_valid(config_spec: ConfigSpec) -> bool:
+    """Whether a config may turn the ring-MMA knob on: the GEMV dot of
     ``cute_fragment_mma_fact`` with a static K on a device with
-    ``mma.sync`` and ``cp.async`` (compute capability 8.0 and up)."""
+    ``mma.sync`` and ``cp.async`` (compute capability 8.0 and up).
+    Elsewhere True is an error; here a config that cannot run the ring
+    normalizes the knob to False (``_cute_dot_ring_mma_reason``)."""
     fact = cute_fragment_mma_fact(config_spec)
     return (
         config_spec.supports_config_key(RING_MMA_KEY)
         and fact is not None
         and fact.static_k is not None
-        and _cute_fragment_mma_searchable(config_spec)
+        and _cute_fragment_mma_valid(config_spec)
+    )
+
+
+def _cute_dot_ring_searchable(config_spec: ConfigSpec) -> bool:
+    """Whether the ring-MMA knobs (``cute_dot_ring_mma`` and its stage and
+    split knobs) are offered to the search and seeded: where the knob is
+    valid and the ring streams the row operand on the target
+    (``_cute_dot_row_reason``)."""
+    fact = cute_fragment_mma_fact(config_spec)
+    return (
+        fact is not None
+        and _cute_dot_ring_valid(config_spec)
+        and _cute_dot_row_reason(config_spec, fact) is None
     )
 
 
@@ -2076,8 +3443,10 @@ def _cute_dot_ring_mma_reason(
 ) -> str | None:
     """Why ``config`` cannot run the GEMV dot through the cp.async ring
     (None: it can): the rows must be a rolled lane loop (one thread on the
-    dot's M block), the K threads whole warps, and the geometry
-    ``ring_mma_geometry_reason`` accepts (``cute/ring_mma_dot.py``)."""
+    dot's M block) of the vector's dtype or of signed bytes converted to it
+    (``_cute_dot_row_config_reason``), the K threads whole warps with a K packet
+    the device loads, and the geometry ``ring_mma_geometry_reason`` accepts
+    for the size of a row element (``cute/ring_mma_dot.py``)."""
     fact = cute_fragment_mma_fact(config_spec)
     if (
         fact is None
@@ -2089,6 +3458,9 @@ def _cute_dot_ring_mma_reason(
     capability = config_spec.target_device_capability
     if capability is None or capability < (8, 0):
         return "needs mma.sync and cp.async (compute capability >= 8.0)"
+    row_reason = _cute_dot_row_config_reason(config_spec, fact)
+    if row_reason is not None:
+        return row_reason
     threads = _as_sequence(config.get("num_threads"))
     m_threads = config_spec.num_threads.config_get(threads, fact.m_block_id, 0)
     k_threads = config_spec.num_threads.config_get(threads, fact.k_block_id, 0)
@@ -2101,6 +3473,15 @@ def _cute_dot_ring_mma_reason(
         return "needs static M and K blocks"
     widths = _as_sequence(config.get("cute_vector_widths"))
     k_width = config_spec.cute_vector_widths.config_get(widths, fact.k_block_id, 1)
+    if int(cast("int", k_width)) * fact.rhs_dtype.itemsize > widest_packet_bytes(
+        capability
+    ):
+        # The matcher rewrites tile packets of the two operands: 16 elements
+        # of the vector are 32 bytes, which a lane loads from sm_100 on.
+        return (
+            f"needs K packets of {k_width} vector elements, which a tile lane "
+            "of this device does not load"
+        )
     stages = config.get(RING_STAGES_KEY, RING_DEFAULT_STAGES)
     split = config.get(RING_SPLIT_KEY, RING_DEFAULT_SPLIT)
     return ring_mma_geometry_reason(
@@ -2109,9 +3490,9 @@ def _cute_dot_ring_mma_reason(
         threads=int(cast("int", k_threads)),
         stages=cast("int", stages),
         split=cast("str", split),
-        elem_bytes=fact.lhs_dtype.itemsize,
+        elem_bytes=cute_dot_row_dtype(config_spec, fact).itemsize,
         k_width=int(cast("int", k_width)),
-        smem_budget=ring_mma_smem_budget(config_spec.device),
+        smem_budget=ring_mma_smem_budget(config_spec.device, capability),
     )
 
 
@@ -2145,7 +3526,7 @@ def _normalize_cute_dot_ring_mma(
         if not fix_invalid:
             raise InvalidConfig(f"{RING_SPLIT_KEY} must be one of {RING_SPLIT_CHOICES}")
         split = RING_DEFAULT_SPLIT
-    if value and not _cute_dot_ring_searchable(config_spec):
+    if value and not _cute_dot_ring_valid(config_spec):
         if not fix_invalid:
             raise InvalidConfig(
                 f"{RING_MMA_KEY}=True {_cute_dot_ring_mma_reason(config_spec, config)}"
@@ -2659,12 +4040,15 @@ def _cute_reduction_plans(
     where no loop takes it (the knob-off code is then generated,
     ``LaneUnrollNotApplied``).  A full slice that runs on another block's
     threads (``plan_axis_partner``) is modeled on its own threads, which can
-    miss its lanes, and the model does not know a resident reduction
-    (``supports_resident_threads``): the emitter refuses an unpadded row in
-    either place (``_unpadded_lanes``).  The search never meets the first,
-    as it opens ``cute_unpadded_rows`` only on a lone row, persistent or
-    rollable (``cute_lone_row_reduction``), and on the one row under a device
-    loop (``cute_lane_carry_row``), which have no other block to run on.
+    miss its lanes: the emitter refuses an unpadded row there
+    (``_unpadded_lanes``).  The search never meets it, as it opens
+    ``cute_unpadded_rows`` only on a lone row, persistent or rollable
+    (``cute_lone_row_reduction``), and on the one row under a device loop
+    (``cute_lane_carry_row``), which have no other block to run on.  Nor
+    does the model know a resident reduction (``supports_resident_threads``),
+    whose row the emitter runs unpadded on the threads that tile it in whole
+    lanes, with the knob or without (``plan_unpadded_extent``,
+    ``resident_row_layout``).
     """
     nt_list = cast("list[int]", config.get("num_threads", []) or [])
     rl_list = cast("list[int | None]", config.get("reduction_loops", []) or [])
@@ -3107,6 +4491,10 @@ def _require_family_enabled(
 def normalize_family_gates(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    # Row and selection families need the inferred pipeline before the generic
+    # defaults pass. The legacy spelling has already been translated here.
+    if (pipeline := config_spec.cross_loop_pipeline) is not None:
+        config.setdefault("cross_loop_pipeline", pipeline.default())
     normalize_value_metadata_options(config_spec, config, fix_invalid=fix_invalid)
     for keys, enabled, reason in (
         (
@@ -3190,6 +4578,8 @@ def normalize_family_gates(
 def normalize_knobs(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    from ..selection_handoff import normalize as normalize_selection_handoff
+
     normalize_cluster_schedule(
         config,
         available=config_spec.cute_split_k_cluster_facts is not None,
@@ -3223,6 +4613,59 @@ def normalize_knobs(
     _normalize_cute_reduction_local_tree(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_reduction_row_output(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_reduction_sequence(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_gated_boolean(
+        config,
+        "cute_warp_row_reductions",
+        enabled=bool(config_spec.cute_warp_row_reduction_roots),
+        requirement="a pure sum over the contiguous row axis of a multiroot program",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_single_row_publication",
+        enabled=bool(config_spec.cute_single_row_publication_roots),
+        requirement="a full row sum followed by a single complete output sweep",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        ORDERED_COLUMN_PAIRS_KEY,
+        enabled=bool(config_spec.cute_ordered_column_sum_roots),
+        requirement="a contiguous BF16 output with an ordered short FP32 slot reduction",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get(ORDERED_COLUMN_PAIRS_KEY) is False:
+        config.pop(ORDERED_COLUMN_PAIRS_KEY)
+    if config.get("cute_single_row_publication") is False:
+        config.pop("cute_single_row_publication")
+    _normalize_gated_boolean(
+        config,
+        "cute_parallel_row_sum",
+        enabled=bool(config_spec.cute_single_row_publication_roots)
+        and config.get("cute_single_row_publication") is True,
+        requirement="a proved single-writer row publication",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        "cute_packed_row_publication",
+        enabled=config_spec.cute_packed_publication_pattern
+        and bool(config_spec.cute_single_row_publication_roots)
+        and config.get("cute_parallel_row_sum") is True
+        and config_spec.target_device_capability is not None
+        and config_spec.target_device_capability[0] == 10,
+        requirement="a full-CTA BF16 row square-sum on SM100",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get("cute_packed_row_publication") is False:
+        config.pop("cute_packed_row_publication")
+    if config.get("cute_parallel_row_sum") is False:
+        config.pop("cute_parallel_row_sum")
     _normalize_cute_host_paired_sum(config_spec, config, fix_invalid=fix_invalid)
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_scan", fix_invalid=fix_invalid
@@ -3236,6 +4679,38 @@ def normalize_knobs(
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_half_mma", fix_invalid=fix_invalid
     )
+    if (
+        config.get("cute_fragment_half_mma")
+        and config_spec.cute_gathered_phase_search_lanes
+    ):
+        # Arbitrary ordinary launch layouts are still validated by codegen for
+        # an explicit config. The search uses a witnessed common lane map and
+        # varies its block extents; otherwise it spends compile time rejecting
+        # nonuniform barriers and launches that drop some of a warp.
+        lanes = config.get("num_threads")
+        eligible = gathered_launch_compatible(config)
+        if not eligible:
+            if not fix_invalid:
+                raise InvalidConfig(
+                    "gathered fragment MMA requires an ordinary persistent barrier launch"
+                )
+            config.pop("cute_fragment_half_mma", None)
+        elif fix_invalid and (
+            not isinstance(lanes, (list, tuple))
+            or tuple(lanes) not in config_spec.cute_gathered_phase_search_lanes
+            or not gathered_launch_compatible(
+                config,
+                actual_threads=_fragment_threads(config),
+                required_threads=GATHERED_SEED_THREADS,
+            )
+        ):
+            config.pop("cute_fragment_half_mma", None)
+    _normalize_fragment_option(
+        config_spec, config, "cute_gathered_page_pipeline", fix_invalid=fix_invalid
+    )
+    _normalize_fragment_option(
+        config_spec, config, "cute_gathered_page_stages", fix_invalid=fix_invalid
+    )
     _normalize_cute_fragment_threads(config_spec, config, fix_invalid=fix_invalid)
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_producer_cache", fix_invalid=fix_invalid
@@ -3247,6 +4722,7 @@ def normalize_knobs(
         config_spec, config, "cute_fragment_topk_network", fix_invalid=fix_invalid
     )
     _normalize_cute_fragment_cta_topk(config_spec, config, fix_invalid=fix_invalid)
+    normalize_selection_handoff(config_spec, config, fix_invalid=fix_invalid)
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_atomic_aggregation", fix_invalid=fix_invalid
     )
@@ -3300,6 +4776,10 @@ def normalize_knobs(
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_slab_loads", fix_invalid=fix_invalid
     )
+    _normalize_fragment_option(
+        config_spec, config, "cute_fragment_row_carry", fix_invalid=fix_invalid
+    )
+
     _normalize_fragment_option(
         config_spec, config, "cute_fragment_register_loads", fix_invalid=fix_invalid
     )
@@ -3628,6 +5108,180 @@ def normalize_before_sequences(
 def normalize_after_sequences(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    # Config accepts nested per-loop block sizes; inspect the flattened tiles.
+    blocks = config.get("block_sizes")
+    if config.get("cute_fragment_row_carry"):
+        if isinstance(blocks, list) and any(
+            isinstance(tile := config_spec.block_sizes.config_get(blocks, axis), int)
+            and (tile <= 0 or extent % tile)
+            for axis, extent in config_spec.cute_fragment_row_carry_contractions
+        ):
+            if fix_invalid:
+                config.pop("cute_fragment_row_carry")
+            else:
+                raise InvalidConfig("row carry needs whole contraction tiles")
+
+    if uses_warp_carry(config_spec, config) and isinstance(blocks, list):
+        from ..fragment_context import UNROLLED_SLOTS
+
+        tiles = {
+            axis: config_spec.block_sizes.config_get(blocks, axis)
+            for axis, _ in config_spec.cute_fragment_row_carry_contractions
+        }
+        warp_tiles = {
+            axis: tile
+            for axis, tile in tiles.items()
+            if isinstance(tile, int) and warp_carry_tile(tile)
+        }
+        if not config_spec.cute_fragment_reduction_root_ids and not warp_tiles:
+            if not fix_invalid:
+                raise InvalidConfig(
+                    f"warp row carry needs between 1 and {UNROLLED_SLOTS} whole warps of columns"
+                )
+            config.pop("cute_fragment_reduction")
+        if (
+            config.get("cute_fragment_unrolled_loops")
+            and not config_spec.cute_fragment_unrolled_loops_root_ids
+            and not any(
+                axis in warp_tiles and can_unroll_carry(extent // warp_tiles[axis])
+                for axis, extent in config_spec.cute_fragment_row_carry_contractions
+            )
+        ):
+            if not fix_invalid:
+                raise InvalidConfig("row carry unrolling needs a short warp K loop")
+            config.pop("cute_fragment_unrolled_loops")
+        if (
+            config.get("cute_fragment_vector_io")
+            and not config_spec.cute_fragment_vector_io_root_ids
+            and not any(
+                tiles.get(axis) == width
+                for axis, width in config_spec.cute_fragment_row_carry_packet_tiles
+            )
+        ):
+            if not fix_invalid:
+                raise InvalidConfig("warp row carry needs one complete packet per lane")
+            config.pop("cute_fragment_vector_io")
+    # Sequence normalization can retire the only owner of a dependent mode.
+    if fix_invalid:
+        for key in (
+            "cute_fragment_reduction",
+            "cute_fragment_vector_io",
+            "cute_fragment_unrolled_loops",
+        ):
+            if key in config:
+                _normalize_fragment_option(config_spec, config, key, fix_invalid=True)
+
+    _normalize_gated_boolean(
+        config,
+        STAGED_INDEXED_ROWS_KEY,
+        enabled=bool(config_spec.cute_staged_indexed_row_axes)
+        and config.get("cross_loop_pipeline") == "barrier"
+        and config.get("cute_defer_tile_reduce") is True,
+        requirement="a local phased row projection with deferred tile sums",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        DIRECT_INDEXED_PACKETS_KEY,
+        enabled=config.get(STAGED_INDEXED_ROWS_KEY) is True,
+        requirement="a staged indexed BF16 row projection",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get(DIRECT_INDEXED_PACKETS_KEY) is False:
+        config.pop(DIRECT_INDEXED_PACKETS_KEY)
+    _normalize_gated_boolean(
+        config,
+        UNROLL_WARP_ROWS_KEY,
+        enabled=unrolled_row_geometry(config_spec, config),
+        requirement="a bounded complete scalar warp row",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if SPARE_ROW_PREFETCH_KEY in config:
+        from ..spare_row_prefetch import logical_geometry as spare_row_geometry
+
+        _normalize_gated_boolean(
+            config,
+            SPARE_ROW_PREFETCH_KEY,
+            enabled=spare_row_geometry(config_spec, config),
+            requirement="a complete immutable BF16 matrix row reduced by one warp",
+            fix_invalid=fix_invalid,
+            fill=False,
+        )
+        if config.get(SPARE_ROW_PREFETCH_KEY) is False:
+            config.pop(SPARE_ROW_PREFETCH_KEY)
+    if config.get(UNROLL_WARP_ROWS_KEY) is False:
+        config.pop(UNROLL_WARP_ROWS_KEY)
+
+    from .staged_projection_grid import normalize_staged_grid
+
+    normalize_staged_grid(config_spec, config, fix_invalid=fix_invalid)
+    from ..cooperative_row_normalization import can_offer as can_normalize_cooperatively
+
+    _normalize_gated_boolean(
+        config,
+        "cute_cooperative_row_norm",
+        enabled=can_normalize_cooperatively(config_spec, config),
+        requirement="a checked complete column-pair producer and adjacent packed RMS",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get("cute_cooperative_row_norm") is False:
+        config.pop("cute_cooperative_row_norm")
+    _normalize_gated_boolean(
+        config,
+        INDEXED_ROW_EPILOGUE_KEY,
+        enabled=supports_row_epilogue(config_spec, config),
+        requirement="a staged BF16 paired projection followed by an independent pointwise consumer",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        REUSE_INDEXED_INPUT_KEY,
+        enabled=bool(reusable_row_axes(config_spec, config)),
+        requirement="a staged singleton input shared by multiple row tiles per block",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get(REUSE_INDEXED_INPUT_KEY) is False:
+        config.pop(REUSE_INDEXED_INPUT_KEY)
+    from ..early_indexed_input import eligible as eligible_early_input
+
+    _normalize_gated_boolean(
+        config,
+        EARLY_INDEXED_INPUT_KEY,
+        enabled=eligible_early_input(config_spec, config),
+        requirement="a checked local grid and an immutable reused indexed row",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    if config.get(EARLY_INDEXED_INPUT_KEY) is False:
+        config.pop(EARLY_INDEXED_INPUT_KEY)
+    # Explicit off retains the existing configuration, including cache identity.
+    if config.get(INDEXED_ROW_EPILOGUE_KEY) is False:
+        config.pop(INDEXED_ROW_EPILOGUE_KEY)
+    _normalize_gated_boolean(
+        config,
+        ROW_DOT_KEY,
+        enabled=row_dot_geometry(config_spec, config),
+        requirement="a vectorized SM80-or-later warp row carry of an admitted BF16 dot, "
+        "256 K columns and a positive multiple of 16 output rows",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
+        COMPACT_ROWS_KEY,
+        enabled=bool(stripe_tiles(config_spec, config)),
+        requirement="a shared warp row carry with complete three-quarter row stripes "
+        "and one explicit thread on the row axis",
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+
     # A persistent reduction with exactly one vector fragment per
     # thread has only one physical assignment, so blocked/strided are
     # identical.  Canonicalize the inactive choice to avoid duplicate
@@ -4245,7 +5899,13 @@ def normalize_recurrence_families(
                 )
     if config_spec.cute_mma_dag is not None:
         _normalize_cute_mma_dag(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_paired_store_policy(config_spec, config)
     _normalize_cute_pdl_capture_overlap(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_boundary_prefetch_policy(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_boundary_prefetch_ahead_policy(
+        config_spec, config, fix_invalid=fix_invalid
+    )
+    _normalize_release_lead_policy(config, fix_invalid=fix_invalid)
     if config_spec.cute_register_subblocks is not None:
         _normalize_cute_register_subblocks(config_spec, config, fix_invalid=fix_invalid)
     prepare_schedule_fragment = config_spec.cute_chunk_prepare_schedule
@@ -4287,9 +5947,9 @@ def normalize_strategy(
     _normalize_cute_flash_bwd(config_spec, config)
 
     if config_spec.multi_phase and config.get("num_sm_multiplier", 1) != 1:
-        # The grid barrier between the phases waits for every CTA, and the
-        # CuTe launcher has no cooperative launch to reject a grid larger
-        # than the GPU holds at once: such a launch would hang.
+        # A grid barrier waits for every CTA. A cooperative launch can
+        # reject an oversized grid, but the search has no per-function
+        # proof that additional blocks can reside on each SM.
         if fix_invalid:
             config.pop("num_sm_multiplier", None)
         else:
@@ -4307,6 +5967,15 @@ def normalize_finalize(
     fix_invalid: bool,
     provided_keys: set[str],
 ) -> None:
+    if GRID_INIT_KEY in config:
+        _normalize_gated_boolean(
+            config,
+            GRID_INIT_KEY,
+            enabled=grid_init_carrier(config_spec, config),
+            requirement="a local cooperative barrier schedule and CUDA grid-group support",
+            fix_invalid=fix_invalid,
+            fill=False,
+        )
     preserve_keys = surface.implicit_default_keys_to_preserve(
         config_spec.tcgen05, config
     )
@@ -4317,6 +5986,13 @@ def normalize_finalize(
     if config.get(MMA_DAG_PERSISTENT_KEY):
         # The persistent dag launch's program ids (set by its knob).
         preserve_keys = {*preserve_keys, "pid_type", "num_sm_multiplier"}
+    if paired_capture_schedule(capture_policy_available(config_spec), config):
+        # An absent ``cute_pdl`` selects this schedule's guarded default
+        # (``_normalize_cute_pdl_capture_overlap``), so the normalized config
+        # names the policy it resolved to, whichever way.
+        preserve_keys = {*preserve_keys, "cute_pdl"}
+        if config.get(CUTE_PDL_CAPTURE_OVERLAP_KEY) is True:
+            preserve_keys = {*preserve_keys, *CUTE_PDL_CAPTURE_DEFAULT}
     for key in CUTE_IMPLICIT_DEFAULT_KEYS - provided_keys - preserve_keys:
         config.pop(key, None)
 
@@ -4339,7 +6015,8 @@ def pdl_fields(
 
     Where a ``cute_pdl`` kernel releases its own dependents: ``auto``
     (the default) resolves at codegen to ``entry`` while the launch grid
-    fits in one wave of resident CTAs and to ``last_wave`` past it,
+    fits in one wave of resident CTAs and to ``last_wave`` past it (to
+    ``entry`` again for one paired attention unit per CTA),
     ``entry`` right after the wait, so the dependents launch while this
     kernel runs (their CTAs sit resident at their own wait), ``exit``
     after the body's last statement, ``none`` leaves the implicit trigger
@@ -4353,24 +6030,56 @@ def pdl_fields(
     sequence pays for a non-releasing pick (mamba2_ssd backward: dqkg
     alone reads 3.66 us under every placement; the sequence reads 11.2 us
     per call with dqkg at ``none`` and 10.3 at ``entry``).  The explicit
-    values stay valid for pins, seeds and users. Capture overlap and its
-    ``loader_tail`` release require an explicit opt-in: their storage proof
-    assumes captured topology and parameter addresses remain immutable, which
-    ordinary autotuning cannot establish for the application's future graphs.
+    values stay valid for pins, seeds and users.
+
+    The dependent-launch policy of a proved paired kernel (the capture
+    contract: ``cute_pdl``, capture overlap and its ``loader_tail`` release)
+    comes from the kernel's default (``_normalize_cute_pdl_capture_overlap``),
+    the compiler's paired seeds or an explicit config; its storage proof
+    assumes captured topology and parameter addresses stay immutable. A
+    search that times eager launches cannot observe a capture-only overlap
+    and samples neither the overlap nor its release.
+
+    The policy is searched where the benchmark can observe it
+    (``ConfigSpec.cute_pdl_capture_overlap_searched``): rotating input banks
+    time the kernel's calls back to back inside one captured graph, where a
+    call overlaps its predecessor exactly as in an application's graph. The
+    search then samples the overlap and both releases its guard admits
+    without an explicit placement, ``auto`` and ``loader_tail``, and the
+    seeds cover the diagonal off / overlap with ``auto`` / overlap with
+    ``loader_tail`` (``MmaDagSeedPlanner.configs``). The benchmark graph is
+    captured once and only replayed, and every bank's call is a node of its
+    own with that bank's addresses, so the storage proof's premise holds
+    for the graphs the search times.
+
+    Every other benchmark times eager launches, or captured launches that a
+    flush or an event separates, where the guard grants nothing: the policy
+    reads as a tie there, or as a loss by the capture test's host time on a
+    host-bound kernel. Those searches leave it alone: every searched config
+    of the paired schedule carries the default policy
+    (``CuteConfigGenerationExtension.repair_flat_config``), one transferred
+    from a user seed or a cached config that names another policy included,
+    so only ``autotune_config_overrides`` opts such a search out; the
+    fragments keep the off values for the other schedules.
     """
     if not config_spec.supports_config_key("cute_pdl"):
         return
     searched = pdl_searched(config_spec)
+    observed = config_spec.cute_pdl_capture_overlap_searched
     fields["cute_pdl"] = EnumFragment(
         (False, True), search_choices=(False, True) if searched else (False,)
     )
     if config_spec.cute_pdl_capture_overlap_available:
         fields["cute_pdl_capture_overlap"] = EnumFragment(
-            (False, True), search_choices=(False,)
+            (False, True), search_choices=(False, True) if observed else (False,)
         )
     fields["cute_pdl_release"] = EnumFragment(
         CUTE_PDL_RELEASE_CHOICES,
-        search_choices=(CUTE_PDL_RELEASE_DEFAULT,),
+        search_choices=(
+            (CUTE_PDL_RELEASE_DEFAULT, CUTE_PDL_CAPTURE_DEFAULT["cute_pdl_release"])
+            if observed
+            else (CUTE_PDL_RELEASE_DEFAULT,)
+        ),
     )
     # Pad the kernel's shared memory to one wave's density so an early
     # launch cannot pack its CTAs onto the SMs its primary left idle
@@ -4396,12 +6105,12 @@ def cute_flat_fields(
         "block_sizes": config_spec.block_sizes,
     }
 
+    if grid_init_surface(config_spec):
+        fields[GRID_INIT_KEY] = BooleanFragment()
     if config_spec.cute_signed_bitfield_bf16_available:
         fields["cute_signed_bitfield_bf16"] = BooleanFragment()
-    if config_spec.cute_host_paired_sum_available:
-        fields["cute_host_paired_sum"] = EnumFragment(
-            choices=("off", "mapped", "narrow")
-        )
+    if choices := host_sum_choices(config_spec):
+        fields["cute_host_paired_sum"] = EnumFragment(choices=choices)
     if config_spec.cute_materialized_schedule_search_enabled:
         fields["cute_materialized_schedule"] = EnumFragment(
             choices=config_spec.cute_materialized_schedule_choices,
@@ -4430,7 +6139,10 @@ def cute_flat_fields(
         fields["cute_fragment_packet_loads"] = BooleanFragment()
     if config_spec.cute_fragment_padded_rows_search_enabled:
         fields["cute_fragment_padded_rows"] = BooleanFragment()
-    if config_spec.cute_fragment_unrolled_loops_search_enabled:
+    if (
+        config_spec.cute_fragment_unrolled_loops_search_enabled
+        or config_spec.cute_shared_row_carry_structure
+    ):
         fields["cute_fragment_unrolled_loops"] = BooleanFragment()
     # Fragment MMA and tile transport booleans (one statement: this sits at a
     # size past which pyrefly drops its narrowing of the fields below).
@@ -4439,7 +6151,33 @@ def cute_flat_fields(
             key: BooleanFragment()
             for enabled, key in (
                 (
-                    config_spec.cute_fragment_vector_io_search_enabled,
+                    config_spec.cute_row_publication_structure,
+                    "cute_single_row_publication",
+                ),
+                (config_spec.cute_selection_handoff_structure, SELECTION_HANDOFF_KEY),
+                (
+                    config_spec.cute_row_prefetch_structure,
+                    SPARE_ROW_PREFETCH_KEY,
+                ),
+                (
+                    config_spec.cute_column_sum_structure,
+                    ORDERED_COLUMN_PAIRS_KEY,
+                ),
+                (
+                    config_spec.cute_row_publication_structure,
+                    "cute_parallel_row_sum",
+                ),
+                (
+                    config_spec.cute_row_reduction_structure,
+                    "cute_warp_row_reductions",
+                ),
+                (
+                    config_spec.cute_row_reduction_structure,
+                    UNROLL_WARP_ROWS_KEY,
+                ),
+                (
+                    config_spec.cute_fragment_vector_io_search_enabled
+                    or config_spec.cute_shared_row_carry_structure,
                     "cute_fragment_vector_io",
                 ),
                 (
@@ -4466,6 +6204,12 @@ def cute_flat_fields(
             if enabled
         }
     )
+    if any(
+        c.get("cute_gathered_page_pipeline")
+        for c in config_spec.cute_gathered_phase_carriers
+    ):
+        fields["cute_gathered_page_pipeline"] = BooleanFragment()
+        fields["cute_gathered_page_stages"] = EnumFragment(choices=RING_STAGES)
     if config_spec.cute_fragment_warp_scan_search_enabled:
         fields["cute_fragment_warp_scan"] = BooleanFragment()
     if config_spec.cute_fragment_topk_network_search_enabled:
@@ -4494,6 +6238,37 @@ def cute_flat_fields(
         fields["cute_fragment_atomic_consumer_fusion"] = BooleanFragment()
     if config_spec.cute_fragment_pure_producer_regions_search_enabled:
         fields["cute_fragment_pure_producer_regions"] = BooleanFragment()
+    if (
+        config_spec.cute_fragment_row_carry_search_enabled
+        or config_spec.cute_shared_row_carry_structure
+    ):
+        fields["cute_fragment_row_carry"] = BooleanFragment()
+    if config_spec.cute_staged_grid_structure:
+        fields[STAGED_GRID_KEY] = EnumFragment(choices=(1, 2, 3))
+        fields[PHASE_PARTICIPATION_KEY] = BooleanFragment()
+    if (
+        config_spec.cute_packed_publication_pattern
+        and config_spec.target_device_capability is not None
+        and config_spec.target_device_capability[0] == 10
+    ):
+        fields["cute_packed_row_publication"] = BooleanFragment()
+        if config_spec.cute_column_sum_structure:
+            fields["cute_cooperative_row_norm"] = BooleanFragment()
+    if config_spec.cute_indexed_row_structure:
+        fields[STAGED_INDEXED_ROWS_KEY] = BooleanFragment()
+        fields[DIRECT_INDEXED_PACKETS_KEY] = BooleanFragment()
+        fields[REUSE_INDEXED_INPUT_KEY] = BooleanFragment()
+        fields[EARLY_INDEXED_INPUT_KEY] = BooleanFragment()
+    if config_spec.cute_row_epilogue_structure:
+        fields[INDEXED_ROW_EPILOGUE_KEY] = BooleanFragment()
+    if config_spec.cute_warp_row_dot_structure:
+        fields[ROW_DOT_KEY] = BooleanFragment()
+    if config_spec.cute_shared_row_carry_structure:
+        fields[COMPACT_ROWS_KEY] = (
+            EnumFragment((False, True), search_choices=(False,))
+            if explicit_pdl_or_assertion
+            else BooleanFragment()
+        )
     if config_spec.cute_fragment_register_loads_search_enabled:
         fields["cute_fragment_register_loads"] = BooleanFragment()
     if config_spec.cute_fragment_threads_search_enabled:
@@ -4503,9 +6278,15 @@ def cute_flat_fields(
     if config_spec.cute_fragment_scan_search_enabled:
         fields["cute_fragment_scan"] = EnumFragment(choices=("serial", "cooperative"))
     if config_spec.cute_fragment_reduction_search_enabled:
+        from .heuristics.cute_fragment_reduction import reduction_modes
+
         fields["cute_fragment_reduction"] = EnumFragment(
-            choices=("serial", "warp", "cta", "cta_unroll")
+            choices=reduction_modes(config_spec)
         )
+    elif config_spec.cute_shared_row_carry_structure:
+        # Flattening compiler seeds drops fields absent from the flat space.
+        # Only these two modes have an owner on a row-only shared launch.
+        fields["cute_fragment_reduction"] = EnumFragment(choices=("serial", "warp"))
     if config_spec.cute_fp32_dot_search_enabled:
         fields["cute_fp32_dot"] = EnumFragment(choices=("simt", "tf32_mma"))
     if config_spec.cute_pointwise_region_block_ids and any(
@@ -4790,12 +6571,11 @@ def cute_flat_fields(
         # ``streaming`` (``st.global.cs``, evict-first) keeps an
         # output written once from displacing re-read inputs;
         # ``l2_evict_last`` needs the validated SM103 descriptor.
+        # The paired attention schedule's own output stores take both
+        # (``paged_attention_codegen``), ``l2_evict_last`` without that
+        # descriptor (``cute_store_policy_choices``).
         fields["cute_store_policy"] = EnumFragment(
-            choices=(
-                ("default", "streaming", "l2_evict_last")
-                if config_spec.cute_l2_evict_last_store_policy_supported
-                else ("default", "streaming")
-            )
+            choices=cute_store_policy_choices(config_spec)
         )
         if config_spec.cute_bool_byte_packet_blocks:
             # A looped reduction's bool rows as byte packets; bitwise
@@ -5087,8 +6867,7 @@ def cute_flat_fields(
             # FMA contraction.  Searched on every such kernel, with knob-on
             # witnesses on the first vector seeds (``register_coverage_groups``).
             fields["cute_uniform_lane_compares"] = BooleanFragment()
-        fragment_mma_searchable = _cute_fragment_mma_searchable(config_spec)
-        if fragment_mma_searchable:
+        if _cute_fragment_mma_searchable(config_spec):
             # The GEMV dot on mma.sync fragments; configs whose thread
             # layout cannot take it normalize to False.
             fields[FRAGMENT_MMA_KEY] = EnumFragment((False, True))
@@ -5101,7 +6880,7 @@ def cute_flat_fields(
             fields[RING_STAGES_KEY] = EnumFragment(RING_STAGE_CHOICES)
             fields[RING_SPLIT_KEY] = EnumFragment(RING_SPLIT_CHOICES)
         if len(config_spec.cute_lane_layouts) > 0 and (
-            not config_spec.matmul_facts or fragment_mma_searchable
+            not config_spec.matmul_facts or _cute_fragment_mma_valid(config_spec)
         ):
             sink_seeded = any(
                 seed.config.get("cute_vloop_sink") is True
@@ -5272,17 +7051,21 @@ def cute_flat_fields(
         assert config_spec.cute_mma_dag_stages is not None
         assert config_spec.cute_mma_dag_store is not None
         assert config_spec.cute_mma_dag_exchange is not None
-        assert config_spec.cute_mma_dag_pass_warps is not None
-        assert config_spec.cute_mma_dag_loads is not None
-        assert config_spec.cute_mma_dag_derived is not None
-        assert config_spec.cute_mma_dag_epilogue is not None
+        pass_warps_fragment = config_spec.cute_mma_dag_pass_warps
+        assert pass_warps_fragment is not None
+        loads_fragment = config_spec.cute_mma_dag_loads
+        assert loads_fragment is not None
+        derived_fragment = config_spec.cute_mma_dag_derived
+        assert derived_fragment is not None
+        epilogue_fragment = config_spec.cute_mma_dag_epilogue
+        assert epilogue_fragment is not None
         lookahead_fragment = config_spec.cute_mma_dag_lookahead
         assert lookahead_fragment is not None
         fields[MMA_DAG_WARPS_KEY] = config_spec.cute_mma_dag_warps
         fields[MMA_DAG_STAGES_KEY] = config_spec.cute_mma_dag_stages
         fields[MMA_DAG_STORE_KEY] = config_spec.cute_mma_dag_store
         fields[MMA_DAG_EXCHANGE_KEY] = config_spec.cute_mma_dag_exchange
-        fields[MMA_DAG_PASS_WARPS_KEY] = config_spec.cute_mma_dag_pass_warps
+        fields[MMA_DAG_PASS_WARPS_KEY] = pass_warps_fragment
         v_lag_fragment = config_spec.cute_mma_dag_v_lag
         if v_lag_fragment is not None:
             fields[MMA_DAG_V_LAG_KEY] = v_lag_fragment
@@ -5304,14 +7087,67 @@ def cute_flat_fields(
         probability_fragment = config_spec.cute_mma_dag_probability_schedule
         if probability_fragment is not None:
             fields[MMA_DAG_PROBABILITY_SCHEDULE_KEY] = probability_fragment
-        fields[MMA_DAG_LOADS_KEY] = config_spec.cute_mma_dag_loads
+        key_clip_fragment = config_spec.cute_mma_dag_key_clip
+        if key_clip_fragment is not None:
+            fields[MMA_DAG_KEY_CLIP_KEY] = key_clip_fragment
+        # A config without these keys runs one unit per CTA and equal shares,
+        # the fragments' defaults (``_normalize_partition`` drops both).
+        partition_fragment = config_spec.cute_mma_dag_partition
+        if partition_fragment is not None:
+            fields[MMA_DAG_PARTITION_KEY] = partition_fragment
+        skew_fragment = config_spec.cute_mma_dag_partition_skew
+        if skew_fragment is not None:
+            fields[MMA_DAG_PARTITION_SKEW_KEY] = skew_fragment
+        quotas_fragment = config_spec.cute_mma_dag_register_quotas
+        if quotas_fragment is not None:
+            fields[MMA_DAG_REGISTER_QUOTAS_KEY] = quotas_fragment
+        # A config without the key has no boundary prefetch, the fragment's
+        # default, which normalization drops again.
+        prefetch_fragment = config_spec.cute_mma_dag_boundary_prefetch
+        if prefetch_fragment is not None:
+            fields[MMA_DAG_BOUNDARY_PREFETCH_KEY] = prefetch_fragment
+        # Nor a depth of it in a cold launch.
+        cold_fragment = config_spec.cute_mma_dag_boundary_prefetch_cold
+        if cold_fragment is not None:
+            fields[MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY] = cold_fragment
+        # Nor a distance of the balanced partition's range-ahead prefetch.
+        ahead_fragment = config_spec.cute_mma_dag_boundary_prefetch_ahead
+        if ahead_fragment is not None:
+            fields[MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY] = ahead_fragment
+        # Likewise the tail release's own lead of four pages.
+        lead_fragment = config_spec.cute_mma_dag_release_lead
+        if lead_fragment is not None:
+            fields[MMA_DAG_RELEASE_LEAD_KEY] = lead_fragment
+        # And the raw V ring's own depth of two pages.
+        ring_fragment = config_spec.cute_mma_dag_value_ring
+        if ring_fragment is not None:
+            fields[MMA_DAG_VALUE_RING_KEY] = ring_fragment
+        # Counted in pages, not in tiles.
+        ring_tiles_fragment = config_spec.cute_mma_dag_value_ring_tiles
+        if ring_tiles_fragment is not None:
+            fields[MMA_DAG_VALUE_RING_TILES_KEY] = ring_tiles_fragment
+        # And the source's own page order.
+        order_fragment = config_spec.cute_mma_dag_page_order
+        if order_fragment is not None:
+            fields[MMA_DAG_PAGE_ORDER_KEY] = order_fragment
+        # And the reversed walk's own place for its clipped page.
+        clipped_lead_fragment = config_spec.cute_mma_dag_clipped_page_lead
+        if clipped_lead_fragment is not None:
+            fields[MMA_DAG_CLIPPED_PAGE_LEAD_KEY] = clipped_lead_fragment
+        # Who looks for the other parts of a split unit when a CTA runs its
+        # lowest part: the compute group, which a config without the key
+        # has, or the CTA's spare warp.
+        look_fragment = config_spec.cute_mma_dag_partition_look
+        if look_fragment is not None:
+            fields[MMA_DAG_PARTITION_LOOK_KEY] = look_fragment
+        fields[MMA_DAG_LOADS_KEY] = loads_fragment
         # (Locals: the type checker's attribute narrowing does not
         # reach this far into the function.)
         aux_fragment = config_spec.cute_mma_dag_aux
         if aux_fragment is not None:
             fields[MMA_DAG_AUX_KEY] = aux_fragment
-        fields[MMA_DAG_DERIVED_KEY] = config_spec.cute_mma_dag_derived
-        fields[MMA_DAG_EPILOGUE_KEY] = config_spec.cute_mma_dag_epilogue
+        fields[MMA_DAG_DERIVED_KEY] = derived_fragment
+        fields[MMA_DAG_EPILOGUE_KEY] = epilogue_fragment
         fields[MMA_DAG_LOOKAHEAD_KEY] = lookahead_fragment
         persistent_fragment = config_spec.cute_mma_dag_persistent
         if persistent_fragment is not None:
@@ -5391,7 +7227,7 @@ def cute_flat_fields(
     if config_spec.cross_loop_pipeline is not None:
         fields["cross_loop_pipeline"] = config_spec.cross_loop_pipeline
     fields.update(config_spec.user_defined_tunables)
-    if config_spec.cute_radix_selection_graph is not None:
+    if (radix := config_spec.cute_radix_selection_graph) is not None:
         fields[RADIX_ALGORITHM_KEY] = EnumFragment(choices=RADIX_ALGORITHMS)
         fields.update(
             (key, EnumFragment(choices=choices))
@@ -5401,8 +7237,7 @@ def cute_flat_fields(
         fields.update(
             (key, BooleanFragment())
             for key in RADIX_BOOLEAN_KEYS
-            if key != "cute_radix_valid_domain"
-            or config_spec.cute_radix_selection_graph.largest
+            if key != "cute_radix_valid_domain" or radix.largest
         )
         fields.update(
             (key, EnumFragment(choices=choices))
@@ -5427,7 +7262,32 @@ def flatten_missing_field_default(
         return True, "off"
     if key == "cute_materialized_operand_schedule":
         return True, "off"
-    if key == "cute_fragment_private_scalar_loops":
+    if key == "cute_gathered_page_stages":
+        return True, 2
+    if key == PHASE_PARTICIPATION_KEY:
+        return True, False
+    if key == STAGED_GRID_KEY:
+        return True, 1
+    if key in (
+        "cute_fragment_private_scalar_loops",
+        GRID_INIT_KEY,
+        "cute_warp_row_reductions",
+        UNROLL_WARP_ROWS_KEY,
+        SELECTION_HANDOFF_KEY,
+        SPARE_ROW_PREFETCH_KEY,
+        "cute_single_row_publication",
+        "cute_parallel_row_sum",
+        ORDERED_COLUMN_PAIRS_KEY,
+        "cute_packed_row_publication",
+        "cute_cooperative_row_norm",
+        EARLY_INDEXED_INPUT_KEY,
+        INDEXED_ROW_EPILOGUE_KEY,
+        REUSE_INDEXED_INPUT_KEY,
+        DIRECT_INDEXED_PACKETS_KEY,
+        STAGED_INDEXED_ROWS_KEY,
+        ROW_DOT_KEY,
+        COMPACT_ROWS_KEY,
+    ):
         return True, False
     if key == "cute_fragment_producer_cache":
         return True, False
@@ -5435,7 +7295,9 @@ def flatten_missing_field_default(
         return True, False
     if key in (
         "cute_fragment_register_loads",
+        "cute_fragment_row_carry",
         "cute_fragment_half_mma",
+        "cute_gathered_page_pipeline",
         "cute_fragment_warp_scan",
         "cute_fragment_topk_network",
         "cute_fragment_cta_topk",
@@ -5475,6 +7337,21 @@ def flatten_missing_field_default(
         return True, False
     if key == "cute_exact_div_form":
         return True, CUTE_EXACT_DIV_FORMS[0]
+    # The defaults normalization derives from a config's other options, each
+    # from the helper normalization itself asks, so a config flattened before
+    # it is normalized keeps the same meaning.
+    if key == MMA_DAG_EARLY_TMEM_RETIREMENT_KEY:
+        return True, paged_attention_early_retirement_default(
+            config.get(MMA_DAG_PASS_WARPS_KEY)
+        )
+    if key in CUTE_PDL_CAPTURE_DEFAULT and _takes_capture_default(
+        capture_policy_available(config_spec), config
+    ):
+        return True, CUTE_PDL_CAPTURE_DEFAULT[key]
+    if key == MMA_DAG_KEY_CLIP_KEY and config_spec.cute_mma_dag_key_clip is not None:
+        # Whole tiles under value metadata, where the fragment's own default
+        # is the windowed kernel's leading clip.
+        return True, key_clip_choices(config_spec, config)[0]
     if config_spec.cute_flash_search_enabled and key == FLASH_PIPELINE_FAMILY_KEY:
         return True, _resolve_cute_flash_config(config_spec, config).pipeline_family
     return surface.flatten_missing_field_default(config_spec.tcgen05, key, config)
@@ -5826,10 +7703,14 @@ class CuteSearchSurface(BackendSearchSurface):
     # Retirement and V lookbehind change the lifetime seen by the compiler
     # pipeline. Their joint choices can win when individual changes lose;
     # strict decoding keeps these coordinates active only on paired schedules.
+    # A kernel's host tail (``cute_host_paired_sum``) does not depend on its
+    # structure, and the search visits few structures under every tail: the
+    # structures it ends with are tried under each.
     compiler_refinement_keys = (
         CUTE_COMPILER_PIPELINE_KEY,
         MMA_DAG_EARLY_TMEM_RETIREMENT_KEY,
         MMA_DAG_V_LAG_KEY,
+        "cute_host_paired_sum",
     )
 
     def explain_unavailable_key(self, key: str, config_spec: ConfigSpec) -> str | None:
@@ -5851,7 +7732,31 @@ class CuteSearchSurface(BackendSearchSurface):
     def default_target_device_capability(self) -> tuple[int, int] | None:
         # Direct CuTe specs use the current CUDA device so validation still
         # enforces the arch gates.
-        return get_target_device_capability()
+        return _compat.target_device_capability()
+
+    def default_target_device_capability_for(
+        self, device: torch.device
+    ) -> tuple[int, int] | None:
+        # A specialization may supply its own target instead of a hardware
+        # query. Its existing no-argument override remains authoritative.
+        legacy = self.default_target_device_capability
+        if getattr(legacy, "__func__", None) is not _BUILTIN_CURRENT_CAPABILITY:
+            return legacy()
+        try:
+            return _compat.target_device_capability(device)
+        except AssertionError as error:
+            # Torch's get_device_properties rejects a missing visible ordinal
+            # with this assertion. A real driver/initialization error must
+            # still reach the caller. Successful (cached) queries do no extra
+            # device discovery, and the failed query cannot populate the cache.
+            if (
+                device.type == "cuda"
+                and device.index is not None
+                and error.args == ("Invalid device id",)
+                and device.index >= torch.cuda.device_count()
+            ):
+                return None
+            raise
 
     def fields(
         self, config_spec: ConfigSpec, *, flash_pipeline_family: str | None = None
@@ -5936,6 +7841,17 @@ class CuteSearchSurface(BackendSearchSurface):
     def seed_configs(self, config_spec: ConfigSpec) -> list[Config]:
         return seed_configs(config_spec)
 
+    def repair_search_proposal(
+        self,
+        config_spec: ConfigSpec,
+        config: dict[str, object],
+        overrides: Mapping[str, object],
+    ) -> tuple[str, ...]:
+        returned = surface.repair_search_proposal(
+            config_spec.tcgen05, config, overrides
+        )
+        return returned + _hold_proposed_capture_policy(config_spec, config, overrides)
+
     def prepare_config_generation_overrides(
         self, config_spec: ConfigSpec, overrides: Mapping[str, object] | None
     ) -> tuple[dict[str, object] | None, str | None]:
@@ -5954,6 +7870,47 @@ class CuteSearchSurface(BackendSearchSurface):
     ) -> None:
         prepare_override_normalization(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
+        # The partition, then a page order, which the partition must
+        # run, then a depth of the raw V ring, which the partition's CTA
+        # must hold, and its count in tiles, then the spare warp's look,
+        # the balanced partition's, then a prefetch, which has a role only
+        # with one unit per CTA and may need the capture policy, and the
+        # balanced partition's range-ahead prefetch, then a lead of the
+        # tail release, which needs that policy, then the policy itself.
+        take_overridden_partition_transport(config_spec, config, overrides)
+        reconcile_overridden_page_order(config_spec, config, overrides)
+        reconcile_overridden_value_ring(config_spec, config, overrides)
+        reconcile_overridden_value_ring_tiles(config_spec, config, overrides)
+        reconcile_overridden_partition_look(config_spec, config, overrides)
+        reconcile_overridden_boundary_prefetch(config_spec, config, overrides)
+        reconcile_overridden_boundary_prefetch_ahead(config_spec, config, overrides)
+        # A knob may have moved the candidate off what another of its own
+        # knobs stands on.
+        drop_displaced_stream_knobs(config_spec, config, overrides)
+        reconcile_overridden_release_lead(config_spec, config, overrides)
+        _decline_overridden_capture_policy(
+            capture_policy_available(config_spec), config, overrides
+        )
+        _keep_overridden_capture_policy(config_spec, config, overrides)
+        rederive_overridden_key_clip(config_spec, config, overrides)
+
+    def overrides_without_search(
+        self,
+        config_spec: ConfigSpec,
+        config: Mapping[str, object],
+        overrides: Mapping[str, object],
+    ) -> dict[str, object] | None:
+        declined = _decline_capture_policy_without_search(
+            config_spec, config, overrides
+        )
+        return _decline_release_lead_without_search(
+            _decline_boundary_prefetch_without_search(config_spec, declined)
+        )
+
+    def overrides_held_without_search(
+        self, overrides: Mapping[str, object]
+    ) -> dict[str, object]:
+        return _held_capture_overrides(overrides)
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
         trim_reference_config(config_spec, config)
@@ -5969,6 +7926,8 @@ class CuteSearchSurface(BackendSearchSurface):
     ) -> None:
         # A promoted ``pid_type`` re-derives the tcgen05 persistence model.
         surface.drop_stale_persistence_model(config_spec.tcgen05, base, promoted)
+        # A promoted paired schedule re-derives the knobs the base pinned.
+        drop_paired_knob_pins(base, promoted)
 
     def prepare_flat_config(
         self, config_spec: ConfigSpec, config: dict[str, object]
@@ -6032,4 +7991,5 @@ class CuteSearchSurface(BackendSearchSurface):
         return CuteConfigGenerationExtension(generation)
 
 
+_BUILTIN_CURRENT_CAPABILITY = CuteSearchSurface.default_target_device_capability
 CUTE_SEARCH_SURFACE = CuteSearchSurface()

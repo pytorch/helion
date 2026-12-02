@@ -240,6 +240,11 @@ def is_cuda() -> bool:
     return _get_triton_backend() == "cuda" and torch.cuda.is_available()
 
 
+def is_rocm() -> bool:
+    """Return True if running on an AMD GPU through ROCm."""
+    return torch.version.hip is not None and torch.cuda.is_available()
+
+
 def is_xpu() -> bool:
     """Return True if running on Intel XPU."""
     return _get_triton_backend() == "xpu" and torch.xpu.is_available()
@@ -360,6 +365,24 @@ def skipIfFbTriton(reason: str) -> Callable[[Callable], Callable]:
     """Skip test if the Triton backend runs on Meta's fbtriton build."""
     # Deferred to test time like skipIfTileIR: no CUDA init at collection.
     return skipIfFn(lambda: _get_backend() == "triton" and _has_fbtriton(), reason)
+
+
+@functools.cache
+def _has_package_metadata() -> bool:
+    # helion's distribution metadata holds the torch_dynamo_backends entry point
+    # that torch.compile(backend="helion") finds the name through; helion's
+    # sources on the path without it have none.
+    try:
+        importlib.metadata.distribution("helion")
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+def skipUnlessPackageMetadata(reason: str) -> Callable[[Callable], Callable]:
+    """Skip test unless helion's package metadata, with its entry points, is
+    installed."""
+    return unittest.skipUnless(_has_package_metadata(), reason)
 
 
 def skipIfTileIR(reason: str) -> Callable[[Callable], Callable]:
@@ -678,10 +701,11 @@ def patch_target_facts(
     dotted path fixtures patched by hand before this helper existed, so the
     values a fixture pins are unchanged:
 
-    * ``capability`` -> ``helion._compat.target_device_capability`` and its
-      by-name bindings ``helion.runtime.kernel.target_device_capability`` and
-      ``helion._compiler.compile_environment.target_device_capability``
-    * ``num_sm`` -> ``helion.runtime.get_num_sm``
+    * ``capability`` -> ``helion._compat.target_device_capability``, which the
+      CuTe search surface reads through its module, and the two bindings
+      imported by the kernel runtime and compile environment
+    * ``num_sm`` -> ``helion.runtime.get_num_sm`` and the direct constructor
+      probe ``helion.autotuner.config_spec.device_num_sm``
     * ``matmul_num_sm`` -> ``helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero``
     * ``smem_capacity_bytes`` / ``smem_budget_bytes`` ->
       ``helion._compiler.cute.target_facts.per_cta_smem_capacity_bytes`` /
@@ -736,7 +760,10 @@ def patch_target_facts(
             "helion.runtime.kernel.target_device_capability",
             "helion._compiler.compile_environment.target_device_capability",
         ),
-        "num_sm": ("helion.runtime.get_num_sm",),
+        "num_sm": (
+            "helion.autotuner.config_spec.device_num_sm",
+            "helion.runtime.get_num_sm",
+        ),
         "matmul_num_sm": (
             "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         ),
@@ -1040,6 +1067,30 @@ def skipIfNotCUDA() -> Callable[[Callable], Callable]:
     return skipIfFn(
         lambda: not is_cuda(),
         reason="Test skipped: CUDA (NVIDIA GPU) is not available.",
+    )
+
+
+Device = typing.Literal["cuda", "rocm", "xpu", "mtia"]
+
+_DEVICE_CHECKS: dict[Device, Callable[[], bool]] = {
+    "cuda": is_cuda,
+    "rocm": is_rocm,
+    "xpu": is_xpu,
+    "mtia": is_mtia,
+}
+
+
+def onlyOn(devices: Device | Sequence[Device]) -> Callable[[Callable], Callable]:
+    """Run the test only on ``devices``, like PyTorch's ``onlyOn``.
+
+    ``"cuda"`` means an NVIDIA GPU; ROCm is ``"rocm"``.
+    """
+    if isinstance(devices, str):
+        devices = [devices]
+    # Defers check to test execution time to avoid CUDA init during pytest-xdist collection.
+    return skipIfFn(
+        lambda: not any(_DEVICE_CHECKS[d]() for d in devices),
+        reason=f"Only runs on {', '.join(devices)}",
     )
 
 
@@ -1465,6 +1516,24 @@ class RefEagerTestBase:
     ) -> None:
         if not self._in_ref_eager_mode:
             super().assertNotIn(member, container, msg)  # type: ignore[misc]
+
+    def assertRegex(
+        self,
+        text: str,
+        expected_regex: str | re.Pattern[str],
+        msg: str | None = None,
+    ) -> None:
+        if not self._in_ref_eager_mode:
+            super().assertRegex(text, expected_regex, msg)  # type: ignore[misc]
+
+    def assertNotRegex(
+        self,
+        text: str,
+        unexpected_regex: str | re.Pattern[str],
+        msg: str | None = None,
+    ) -> None:
+        if not self._in_ref_eager_mode:
+            super().assertNotRegex(text, unexpected_regex, msg)  # type: ignore[misc]
 
     def assertIs(self, expr1: object, expr2: object, msg: str | None = None) -> None:
         if not self._in_ref_eager_mode:

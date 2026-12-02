@@ -238,7 +238,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
      on the CuTe backend ``tcgen05_split_k`` and the split-K workspace schedule
      (``cute_split_k_workspace`` over a plain GEMM store).
 
-   ``torch.compile`` with ``cuda_backend="helion"`` sets it on every generated kernel with a
+   ``torch.compile(backend="helion")`` sets it on every generated kernel with a
    dot of 16-bit operands from ``torch.backends.cuda.matmul``'s reduced-precision flags for
    that dtype (``allow_bf16_reduced_precision_reduction`` and
    ``allow_bf16_reduced_precision_reduction_split_k``, or the ``fp16`` pair), as cuBLASLt
@@ -471,7 +471,7 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
 
 .. autoattribute:: Settings.autotune_config_overrides
 
-   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options.
+   Dict of config key/value pairs to force during autotuning. Useful for disabling problematic candidates or pinning experimental options. A search builds every candidate it generates with them, including the configs an LLM proposes in an LLM-guided or LLM-seeded search.
    Provide JSON via ``HELION_AUTOTUNE_CONFIG_OVERRIDES='{"num_warps": 4}'`` for global overrides.
 
 .. autoattribute:: Settings.autotune_effort

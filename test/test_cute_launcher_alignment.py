@@ -121,6 +121,7 @@ def test_pointer_and_compiled_caches_distinguish_alignment(
     fake_runtime: list[_Pointer], monkeypatch: pytest.MonkeyPatch, bake: bool
 ) -> None:
     kernel = SimpleNamespace(
+        __name__="cute_kernel",
         _helion_cute_disable_bake_tensor_shapes=not bake,
         _helion_cute_source_hash="alignment-test",
     )
@@ -925,6 +926,34 @@ def test_cxx_tensor_guards_pin_dtype_shape_stride_and_device() -> None:
         )
         is None
     )
+
+
+def test_cxx_tensor_guards_take_a_parameter_as_its_own_type() -> None:
+    pytest.importorskip("torch._C._dynamo.guards")
+    # A module's weight reaches a kernel as a Parameter: it is guarded in
+    # C++ like a plain tensor, and the guard pins the type it saw.
+    weight = torch.nn.Parameter(torch.empty((8,), dtype=torch.float32))
+    tensor_guards = ((0, "cpu", None, weight.dtype, (8,), (1,), 16),)
+    cxx = launcher._cute_cxx_tensor_guards((weight,), tensor_guards)
+    assert cxx is not None
+    check = cast("Any", cxx).check
+    assert check(weight)
+    assert check(torch.nn.Parameter(torch.empty_like(weight)))
+    assert not check(torch.nn.Parameter(torch.empty((4,), dtype=torch.float32)))
+    # A plain tensor of the same metadata is another type: the C++ guard
+    # misses and the Python guards decide.
+    assert not check(torch.empty((8,), dtype=torch.float32, requires_grad=True))
+
+    # Any other subclass, one of Parameter included, may answer for its
+    # metadata itself: it stays with the Python guards, which ask it.
+    class Subclass(torch.Tensor):
+        pass
+
+    class Derived(torch.nn.Parameter):
+        pass
+
+    for other in (weight.detach().as_subclass(Subclass), Derived(torch.empty((8,)))):
+        assert launcher._cute_cxx_tensor_guards((other,), tensor_guards) is None
 
 
 def test_standalone_alignment_guard_uses_the_classifiers_32_byte_residue() -> None:

@@ -37,6 +37,7 @@ DEVICE_BODY_PROLOGUE_NAMES = [
 DEVICE_BODY_PASS_NAMES = [
     "finalize_shared_reduce_groups",
     "fuse_two_pass_loads",
+    "unroll_proved_warp_rows",
     "drop_scratch_stores",
     "vectorize_branch_local_persistent_fragments",
     "hoist_warp_reduce_from_vloop",
@@ -99,6 +100,7 @@ KERNEL_DEF_PASS_NAMES = [
     "validate_shared_arenas",
     "pack_half_extremum_folds",
     "pair_lane_math",
+    "stage_indexed_row_tiles",
     "select_native_warp_reductions",
     "stage_cta_stores",
     "guard_lanes",
@@ -108,6 +110,7 @@ KERNEL_DEF_PASS_NAMES = [
     # After the table: the element hints of ``cute_scalar_load_hints``, on
     # the loads every earlier pass left plain.
     "hint_element_loads",
+    "validate_parallel_row_sum",
 ]
 
 

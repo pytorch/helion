@@ -629,6 +629,12 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
     )
 
 
+def _unroll_proved_warp_rows(s: _DeviceBodyState) -> None:
+    from ..warp_row_unroll import unroll_proved_sweeps
+
+    unroll_proved_sweeps(s.fn, s.kernel_body)
+
+
 def _scratch_tensor_names(s: _DeviceBodyState) -> frozenset[str]:
     """The kernel arguments that are kernel-local scratch tensors (found
     once; the forwarding and the store drop both ask).  Not a placeholder
@@ -728,6 +734,7 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
         tensor_facts=tensor_facts(s.fn),
         new_var=s.ctx.new_var,
         persistent_loop=persistent_loop(s.fn.pid),
+        rename_groups=s.ctx.rename_groups,
         # The launch's block grid where every extent is proven: a static
         # flat launch's, or an XYZ launch's, whose extents are static or
         # input sizes the cache key fixes (``_block_grid_dims``).
@@ -905,6 +912,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     # ``mma.sync`` fragments (``cute/ring_mma_dot.py``).  The knob-off code is
     # regenerated when no dot takes the rewrite.
     from ..memory_ops import cute_tensor_base_is_aligned
+    from ..memory_ops import cute_tensor_is_empty
     from ..ring_mma_dot import RING_DEFAULT_SPLIT
     from ..ring_mma_dot import RING_DEFAULT_STAGES
     from ..ring_mma_dot import RING_SPLIT_KEY
@@ -920,6 +928,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     ring_rows: object = None
     ring_chunk: object = None
     ring_k_var: str | None = None
+    ring_rows_var: str | None = None
     if (
         ring_fact is not None
         and ring_fact.m_block_id is not None
@@ -930,6 +939,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
         # A cache read only: ``block_size_var`` would lift a new constexpr
         # argument after the host call was emitted.
         ring_k_var = fn.block_size_var_cache.get((ring_fact.k_block_id,))
+        ring_rows_var = fn.block_size_var_cache.get((ring_fact.m_block_id,))
     s.kernel_body, ring_fired = ring_mma_dot(
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
@@ -949,9 +959,17 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
             if isinstance(arg, TensorArg)
             and cute_tensor_base_is_aligned(env, arg.fake_value, 16)
         },
+        nonempty={
+            arg.name
+            for arg in fn.arguments
+            if isinstance(arg, TensorArg)
+            and cute_tensor_is_empty(env, arg.fake_value) is False
+        },
         new_var=s.ctx.new_var,
+        rows_block_var=ring_rows_var,
         rename_groups=s.ctx.rename_groups,
-        smem_budget=ring_mma_smem_budget(env.device),
+        smem_budget=ring_mma_smem_budget(env.device, s.ctx.target_device_capability),
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not ring_fired:
         raise RingMmaNotApplied
@@ -971,6 +989,7 @@ def _fragment_mma_dot(s: _DeviceBodyState) -> None:
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
         new_var=s.ctx.new_var,
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not fragment_fired:
         raise FragmentMmaNotApplied
@@ -1215,6 +1234,7 @@ _cluster_warp_online = _config_flag("cute_cluster_warp_online")
 
 
 def _peel_partial_chunks(s: _DeviceBodyState) -> None:
+    from .._ast_pass_utils import nontrivial_rename_names
     from ..peel_partial_chunks import peel_partial_chunks
     from ..vector_reduction_packets import rolled_sums_split_after
 
@@ -1222,6 +1242,7 @@ def _peel_partial_chunks(s: _DeviceBodyState) -> None:
     s.kernel_body = peel_partial_chunks(
         body,
         s.ctx.constexpr_values,
+        opaque_names=nontrivial_rename_names(s.ctx.rename_groups),
         # The rolled sums ``split_rolled_vector_sums`` splits, which it
         # finds in the body the bounds proofs leave.
         keep_whole=rolled_sums_split_after(
@@ -1240,6 +1261,7 @@ def _proven_loop_bounds(s: _DeviceBodyState, body: list[ast.stmt]) -> list[ast.s
     """``body`` after ``simplify_proven_loop_bounds`` with the kernel's facts."""
     from ...program_id import FlatProgramIDs
     from ...program_id import XYZProgramIDs
+    from .._ast_pass_utils import nontrivial_rename_names
     from ..proven_loop_bounds import exact_static_grid
     from ..proven_loop_bounds import simplify_proven_loop_bounds
 
@@ -1267,6 +1289,7 @@ def _proven_loop_bounds(s: _DeviceBodyState, body: list[ast.stmt]) -> list[ast.s
         thread_block_dims=ctx.exact_thread_block_dims,
         constexpr_values=ctx.constexpr_values,
         block_grid_dims=collective_grid,
+        opaque_names=nontrivial_rename_names(ctx.rename_groups),
     )
 
 
@@ -1554,8 +1577,22 @@ def _lower_register_producers(s: _KernelDefState) -> None:
 
 
 def _validate_thread_axis_accesses(s: _KernelDefState) -> None:
+    from ..autotune.config_keys import ORDERED_COLUMN_PAIRS_KEY
     from ..backend import validate_thread_axis_accesses
 
+    if s.ctx.config.get(ORDERED_COLUMN_PAIRS_KEY):
+        from ..ordered_column_sum import validate_column_launch
+
+        validate_column_launch(s.fn, s.ctx.exact_thread_block_dims)
+
+    if s.ctx.config.get("cute_warp_row_reductions"):
+        from ..warp_row_partition import validate_row_launch
+
+        validate_row_launch(s.fn, s.ctx.exact_thread_block_dims)
+    if s.ctx.config.get("cute_single_row_publication"):
+        from ..single_row_publication import validate_publication_launch
+
+        validate_publication_launch(s.fn, s.ctx.exact_thread_block_dims)
     validate_thread_axis_accesses([*s.prefix, s.definition])
 
 
@@ -1631,6 +1668,27 @@ def _pair_lane_math(s: _KernelDefState) -> None:
             )
         ),
     )
+
+
+def _lower_indexed_rows(s: _KernelDefState) -> None:
+    from ...host_function import HostFunction
+    from ..analysis.indexed_row_phases import indexed_row_phases
+    from ..indexed_row_tiles import lower_indexed_row_tiles
+
+    ir = HostFunction.current().device_ir
+    lower_indexed_row_tiles(
+        s.definition,
+        s.prefix,
+        s.ctx,
+        indexed_row_phases(s.ctx.env, ir),
+        ir,
+    )
+
+
+def _validate_parallel_row_sum(s: _KernelDefState) -> None:
+    from ..parallel_row_sum import validate_parallel_sum
+
+    validate_parallel_sum(s.definition, s.fn.cute_state.lanes.parallel_row_sum_anchors)
 
 
 def _select_native_warp_reductions(s: _KernelDefState) -> None:
@@ -1787,6 +1845,12 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _fuse_two_pass_loads,
         requires=(LAUNCH_SHAPE,),
         provides=("two_pass_loads_fused",),
+    ),
+    DeviceBodyPass(
+        "unroll_proved_warp_rows",
+        _config_flag("cute_unroll_warp_row_sweeps"),
+        _unroll_proved_warp_rows,
+        requires=("two_pass_loads_fused",),
     ),
     DeviceBodyPass(
         "drop_scratch_stores",
@@ -2120,6 +2184,12 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED,),
     ),
     KernelDefPass(
+        "stage_indexed_row_tiles",
+        _config_flag("cute_staged_indexed_rows"),
+        _lower_indexed_rows,
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "select_native_warp_reductions",
         _config_flag("cute_warp_fp32_redux"),
         _select_native_warp_reductions,
@@ -2176,6 +2246,13 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         # the loads still plain here are the ones that take a hint.  A hint
         # changes no value and no store, and the staged image's loads name
         # no tensor parameter.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "validate_parallel_row_sum",
+        _config_flag("cute_parallel_row_sum"),
+        _validate_parallel_row_sum,
+        # Validate shared-memory order and CTA convergence on the final AST.
         requires=(RENAMED,),
     ),
 )

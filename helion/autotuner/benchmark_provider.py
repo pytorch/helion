@@ -63,11 +63,13 @@ from .benchmark_prelude import PreludeFailed
 from .benchmark_prelude import PreludeRefused
 from .benchmark_prelude import PreludeUnsupported
 from .benchmark_prelude import active_prelude
+from .benchmark_worker import PHASE_COMPILED
 from .benchmark_worker import BenchmarkCompileTimeout
 from .benchmark_worker import BenchmarkSubprocessError
 from .benchmark_worker import BenchmarkTimeout
 from .benchmark_worker import BenchmarkWorker
 from .benchmark_worker import BenchmarkWorkerUnkillable
+from .benchmark_worker import job_phase
 from .benchmarking import _BATCH_MEMORY_FRACTION
 from .benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from .benchmarking import PRELUDE_REGIMES
@@ -174,6 +176,30 @@ BASELINE_CONSISTENCY_MAX_RELATIVE_L2 = 0.05
 
 def _benchmark_status_succeeded(status: str) -> bool:
     return status in _SUCCESSFUL_BENCHMARK_STATUSES
+
+
+def _benchmark_result_has_reading(result: BenchmarkResult) -> bool:
+    """Whether a result of ``benchmark`` holds a reading: a status that
+    succeeded and a finite, positive time. A joint result has a reading
+    only where every shape's result holds one, and an abandoned batch hands
+    on a result without one as a failure (``_abandoned_batch_reading``)."""
+    return (
+        _benchmark_status_succeeded(result.status)
+        and math.isfinite(result.perf)
+        and result.perf > 0
+    )
+
+
+def _abandoned_batch_reading(result: BenchmarkResult) -> IsolatedBenchmarkTiming:
+    """A result of ``benchmark`` in the form of
+    ``BenchmarkWorkerUnkillable.batch_results``: its reading, or the failure
+    of a config without one (a timeout, else an error, as a joint result
+    counts a shape's)."""
+    if result.status == "timeout":
+        return IsolatedBenchmarkFailure("timeout")
+    if _benchmark_result_has_reading(result):
+        return result.perf
+    return IsolatedBenchmarkFailure("error")
 
 
 def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
@@ -585,6 +611,14 @@ class IsolatedBenchmarkFailure(NamedTuple):
 
 IsolatedBenchmarkTiming = float | None | IsolatedBenchmarkFailure
 
+# The window of a candidate's reading: about this many milliseconds of timed
+# calls after one of warm-up, in the benchmark worker or in process. A search
+# that times bank cycles re-times in the same window
+# (``PopulationBasedSearch._bank_cycle_retimings``), and a multi-shape search
+# with ``relative_to="baseline"`` times in it the baseline its candidates'
+# readings are divided by (``MultiShapeBenchmarkProvider._measure_reference``).
+CANDIDATE_WINDOW_MS = 50
+
 
 @dataclasses.dataclass(frozen=True)
 class _PendingEffectiveSourceFailure:
@@ -612,6 +646,10 @@ _BUDGET_EXEMPT_CANDIDATES = 3
 # succeeds (code generation that reads tensor data, say) are given up after
 # this many in a row: they would only add fork overhead to the serial path.
 _RENDER_POOL_MAX_FORK_ONLY_FAILURES = 3
+# Distinct errors of candidates' benchmark jobs a search warns about, each in
+# full once (``LocalBenchmarkProvider._report_worker_exception``). Errors of
+# re-timings have no limit.
+_WORKER_EXCEPTION_WARNINGS = 8
 
 
 def _local_rank_count() -> int:
@@ -925,6 +963,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # Candidates that had no reading because of the prelude
     # (``prelude_failure_cascade``).
     _prelude_failures: int = 0
+    # Benchmark jobs that raised, per error text warned about: candidates'
+    # jobs, the candidates' jobs whose text came after the limit, and
+    # re-timings (``_report_worker_exception``). The dicts are created on
+    # first use, as the search facts above.
+    _candidate_exception_counts: dict[str, int] | None = None
+    _unlisted_candidate_exceptions: int = 0
+    _retiming_exception_counts: dict[str, int] | None = None
     # Set inside ``fresh_source_timings``: every config of a batch is timed,
     # also one whose generated source this provider holds a reading of.
     _fresh_source_timings: bool = False
@@ -1470,6 +1515,100 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             id(fn): config for fn, config in zip(fns, configs, strict=True)
         }
 
+    def _report_worker_exception(
+        self,
+        job: str,
+        config: Config | None,
+        error: Exception,
+        *,
+        retiming: bool = False,
+    ) -> None:
+        """Count and log a benchmark job that raised: a candidate's timing
+        job once its candidate had compiled and run, or its accuracy check,
+        either of which drops the candidate, or a re-timing (``retiming``),
+        which gives no reading.
+
+        What comes here is a job's exception that the parent restored and
+        that is no sticky CUDA error, or, for an accuracy check or a
+        re-timing, one this process raised before the job reached the
+        worker. (A sticky CUDA error, a timeout, a worker that died and an
+        exception the parent could not restore are reported on their own.)
+        The worker lives on past such an error, so nothing else shows it,
+        with one exception: ``BenchmarkWorker.run`` replaces the worker
+        before it raises a device out-of-memory error, and warns about that
+        error only where it first ran the job again in the new worker. The
+        error's text is the one it had in the worker
+        (``runtime_error_message``). The first job that raises an error
+        logs it in full at WARNING.
+        Later jobs with the same text log at DEBUG, and at WARNING their
+        number, with the text's first line, each time it doubles. The texts
+        of candidates and of re-timings are told apart: candidates whose
+        jobs fail with more than ``_WORKER_EXCEPTION_WARNINGS`` different
+        texts (errors that quote their config) say so once and log the
+        further texts at DEBUG, while every new text of a re-timing is
+        warned about, however many the candidates produced: each stands for
+        a reading the search lost. The search's summary names the totals
+        (``AutotuneMetrics``).
+
+        Under ``autotune_ignore_errors`` the job is counted and nothing is
+        warned about: every job's error is a DEBUG line, as the in-process
+        path logs nothing for a candidate that raises there under the
+        setting.
+
+        Not for a candidate's timing job that raises in its compile and
+        first call (``_skip_subprocess_candidate``).
+        """
+        self._autotune_metrics.num_worker_job_exceptions += 1
+        if retiming:
+            self._autotune_metrics.num_isolated_rebenchmark_exceptions += 1
+        name = type(error).__name__
+        error_text = runtime_error_message(error)
+        text = f"{name}: {error_text}"
+        message = (
+            f"{job} subprocess raised"
+            + (f" for {config!r}" if config is not None else "")
+            + f": {text}"
+        )
+        if self.settings.autotune_ignore_errors:
+            self.log.debug(message)
+            return
+        if retiming:
+            counts = self._retiming_exception_counts
+            if counts is None:
+                counts = self._retiming_exception_counts = {}
+            jobs = "re-timings"
+        else:
+            counts = self._candidate_exception_counts
+            if counts is None:
+                counts = self._candidate_exception_counts = {}
+            jobs = "candidate jobs"
+            if text not in counts and len(counts) >= _WORKER_EXCEPTION_WARNINGS:
+                self._unlisted_candidate_exceptions += 1
+                if self._unlisted_candidate_exceptions > 1:
+                    self.log.debug(message)
+                    return
+                self.log.warning(
+                    f"{message}\nCandidate jobs of this search have raised more "
+                    f"than {_WORKER_EXCEPTION_WARNINGS} different errors; "
+                    "further new ones of candidates are logged at DEBUG."
+                )
+                return
+        seen = counts[text] = counts.get(text, 0) + 1
+        if seen == 1:
+            self.log.warning(message)
+            return
+        self.log.debug(message)
+        if seen & (seen - 1) == 0:
+            # (the first line that says something: a text can open with a
+            # blank one)
+            first_line = next(
+                (line.strip() for line in error_text.splitlines() if line.strip()), ""
+            )
+            self.log.warning(
+                f"{job} subprocess raised an error again, {seen} {jobs} so "
+                f"far: {name}: {first_line}"
+            )
+
     def _isolated_failure_subject(self, fn: Callable[..., object], desc: str) -> str:
         config = self._isolated_candidate_configs.get(id(fn))
         return f"{desc} subprocess failed" + (
@@ -1649,7 +1788,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"accuracy baseline ({e}); retrying with the autotuning "
                 "reference config"
             )
-            return self._run_reference_or_sampled_baseline(reference)
+            return self._run_reference_or_sampled_baseline(reference, (execution,))
         # The default's output is the baseline, once the reference agrees
         # with it: the accuracy check judges every candidate against the
         # baseline, so a default whose lowering is wrong would reject the
@@ -1692,11 +1831,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return promoted
 
     def _run_reference_or_sampled_baseline(
-        self, reference: Config
+        self, reference: Config, tried: Sequence[Config] = ()
     ) -> tuple[object, Sequence[object]]:
         """The autotuning reference config's baseline run, or, when the
-        compiler refuses it and every shrink of it, the first of a few configs
-        sampled from the search space that runs (``_sampled_baseline_configs``).
+        compiler refuses it and every shrink of it, the first that runs of the
+        compiler's seeds and then configs sampled from the search space
+        (``_sampled_baseline_configs``).
 
         A backend can decline a kernel's conservative lowering for a reason no
         block size fixes (the cute backend refuses an ``hl.split`` exchange
@@ -1709,8 +1849,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         still stops the search right away, as does a reference whose every
         attempt compiled past ``autotune_compile_timeout``: a sampled config
         is no likelier to compile in time than a smaller block size of the
-        reference, and each of the ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` would wait
-        out the deadline and the kill's grace period again."""
+        reference, and each of the ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` would
+        wait out the deadline and the kill's grace period again.  ``tried``
+        holds a config that already failed (the execution default), which
+        the sampled configs skip, as they skip ``reference``."""
         failures: list[Exception] = []
         try:
             return self._run_baseline_config(
@@ -1730,7 +1872,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             error.__traceback__ = None
             reference_error = error
-        for config in self._sampled_baseline_configs(_MAX_SAMPLED_BASELINE_ATTEMPTS):
+        for config in self._sampled_baseline_configs(
+            _MAX_SAMPLED_BASELINE_ATTEMPTS, (reference, *tried)
+        ):
             try:
                 result = self._run_baseline_config(
                     config, "Sampled baseline config", shrink=False
@@ -1749,9 +1893,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             return result
         raise reference_error
 
-    def _sampled_baseline_configs(self, count: int) -> list[Config]:
-        """Up to ``count`` random configs of the search space to try for the
-        baseline; none when the spec cannot generate them."""
+    def _sampled_baseline_configs(
+        self, count: int, tried: Sequence[Config]
+    ) -> Iterator[Config]:
+        """Up to ``count`` configs of the search space to try for the
+        baseline, drawn as they are tried: the compiler's seeds but those
+        ``tried`` already, then random configs; none when the spec cannot
+        generate them.  The seeds come first: they are the backend's picks
+        of configs that lower the kernel well, where a random point of a
+        search space most of which a backend refuses (lane-loop and tile
+        limits) seldom runs, and a random draw that fails (no valid point
+        found) ends the configs without dropping the seeds."""
         from .config_generation import ConfigGeneration
 
         try:
@@ -1759,10 +1911,25 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.config_spec,
                 process_group_name=self.kernel.env.process_group_name,
             )
-            return [generation.random_config() for _ in range(count)]
         except Exception as e:
             self.log.warning(f"No sampled baseline configs: {e}")
-            return []
+            return
+        # The seed transfer skips seeds the spec can't hold itself; an error
+        # past it is a bug, which surfaces.
+        known = {_config_key(config) for config in tried}
+        seeds = [
+            config
+            for _, config in generation.seed_flat_config_pairs()
+            if _config_key(config) not in known
+        ][:count]
+        yield from seeds
+        for _ in range(count - len(seeds)):
+            try:
+                config = generation.random_config()
+            except exc.InvalidConfig as e:
+                self.log.warning(f"No more sampled baseline configs: {e}")
+                return
+            yield config
 
     def _run_baseline_config(
         self,
@@ -2720,6 +2887,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         ``compile_time`` is the precompile future's wall time with a pool;
         when streaming it is the in-process ``compile_config`` wall time
         (code generation and module load, not a later JIT at first call).
+
+        A benchmark worker that survives its kill ends the batch with
+        ``BenchmarkWorkerUnkillable``. The error names the position of the
+        config that worker was timing (``fn_index``) and carries what the
+        batch knows of each of its configs by then (``batch_results``): the
+        reading or the failure of a config it has settled, the failure of a
+        config whose precompile failed, and ``None`` for every other config.
+        With a pool the batch compiles ahead, so a config after the one
+        under test can be among those that failed.
         """
         self._no_viable_config_error = None
         self.batch_configs_started = 0
@@ -2873,7 +3049,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if rendered is not None and rendered.status == "ok":
                     assert renders is not None and rendered.code is not None
-                    renders.kernel.prime_rendered_code(config, rendered.code)
+                    renders.kernel.prime_rendered_code(
+                        config, rendered.code, rendered.record
+                    )
                     self._render_fork_only_failures = 0
                 elif rendered is not None and rendered.status == "timeout":
                     # Rendering in-process now costs the same render again; a
@@ -3215,14 +3393,38 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     source_hash is not None
                     and source_hash in self._compiler_seed_source_hashes
                 )
-                if compiler_seed_source and source_hash is not None:
-                    perf = self._benchmark_function(
-                        config,
-                        fn,
-                        effective_source_hash=source_hash,
-                    )
-                else:
-                    perf = self._benchmark_function(config, fn)
+                try:
+                    if compiler_seed_source and source_hash is not None:
+                        perf = self._benchmark_function(
+                            config,
+                            fn,
+                            effective_source_hash=source_hash,
+                        )
+                    else:
+                        perf = self._benchmark_function(config, fn)
+                except BenchmarkWorkerUnkillable as error:
+                    # the worker that could not be reaped ran this config;
+                    # the batch returns nothing, so what it knows goes
+                    # along: every result it has settled, and the failed
+                    # precompile of a config it has not reached (the loop
+                    # times none of those). With a pool both can be of a
+                    # config after this one.
+                    error.fn_index = result_index
+                    known = [
+                        None
+                        if result.completed_at is None
+                        else _abandoned_batch_reading(result)
+                        for result in results
+                    ]
+                    for later in range(index + 1, len(valid_indices)):
+                        if not is_workings[later]:
+                            known[valid_indices[later]] = IsolatedBenchmarkFailure(
+                                "timeout"
+                                if precompile_status[later] == "timeout"
+                                else "error"
+                            )
+                    error.batch_results = tuple(known)
+                    raise
                 current_accuracy_failure = (
                     deduplicate_sources
                     and len(self._accuracy_failure_config_ids) > accuracy_failure_count
@@ -3563,7 +3765,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         benchmark_callable,
                         return_mode="median",
                         warmup=1,
-                        rep=50,
+                        rep=CANDIDATE_WINDOW_MS,
                         process_group_name=self.kernel.env.process_group_name,
                         probe_long_kernel=self._probe_long_kernel(),
                         pre_warmed=True,
@@ -3573,7 +3775,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         benchmark_callable,
                         return_mode="median",
                         warmup=1,
-                        rep=50,
+                        rep=CANDIDATE_WINDOW_MS,
                         process_group_name=self.kernel.env.process_group_name,
                     )
             res = sync_object(
@@ -3703,7 +3905,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 latency = self._run_subprocess_benchmark_job(
                     fn,
                     warmup=1,
-                    rep=50,
+                    rep=CANDIDATE_WINDOW_MS,
                     fixed_repetitions=retry_repetitions,
                 )
             if latency is None:
@@ -3840,11 +4042,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"{phase} subprocess: {type(error).__qualname__}: {message}\n  Config: {decorator}"
             )
             self.kernel.maybe_log_repro(self.log.warning, self.args, config)
-        else:
+        elif phase == "benchmark" and job_phase(error) != PHASE_COMPILED:
+            # The timing job's compile and first call, which a backend that
+            # does not precompile runs in the worker: an invalid config is
+            # expected to fail there, and the summary counts it ("configs
+            # failed to compile or run"). An error raised before the job ran
+            # (a wrapper that cannot be serialized under input banks) has no
+            # phase either. An accuracy check that raises is always reported.
             self.log.debug(
                 f"{phase.capitalize()} subprocess raised for {config!r}: "
                 f"{type(error).__name__}: {message}"
             )
+        else:
+            self._report_worker_exception(phase.capitalize(), config, error)
         self._record_compile_failure(config, error)
         return inf
 
@@ -3861,7 +4071,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         confirms it.
         """
         try:
-            return self._run_subprocess_benchmark_job(fn, warmup=1, rep=50)
+            return self._run_subprocess_benchmark_job(
+                fn, warmup=1, rep=CANDIDATE_WINDOW_MS
+            )
         except BenchmarkCompileTimeout as error:
             if error.cold_start_seconds is None or self.budget_exceeded_fn():
                 raise
@@ -3870,7 +4082,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 f"compile deadline ({error}) as the first job of a fresh worker "
                 f"that took {error.cold_start_seconds:.1f}s to start"
             )
-        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=50)
+        return self._run_subprocess_benchmark_job(fn, warmup=1, rep=CANDIDATE_WINDOW_MS)
 
     def _run_subprocess_accuracy_check_job(
         self, fn: CompiledConfig
@@ -4251,7 +4463,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 timings.append(None)
                 continue
             if fresh_process and self._benchmark_worker is not None:
-                self._shutdown_isolated_worker(index - 1 if index else None)
+                self._shutdown_isolated_worker(index - 1 if index else None, timings)
             try:
                 try:
                     timing = self._run_subprocess_benchmark_job(
@@ -4268,8 +4480,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         ),
                     )
                 except BenchmarkWorkerUnkillable as error:
-                    # the worker that could not be reaped ran this candidate
+                    # the worker that could not be reaped ran this candidate;
+                    # the batch returns nothing, so what it read goes along
                     error.fn_index = index
+                    error.batch_results = tuple(timings)
                     raise
                 except InputBankMemoryError as error:
                     if args_slot is not None:
@@ -4314,8 +4528,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         # still unsafe, so remove it from contention.
                         timings.append(IsolatedBenchmarkFailure("error"))
                         continue
-                    self.log.debug(
-                        f"{desc} subprocess raised: {type(e).__name__}: {message}"
+                    self._report_worker_exception(
+                        desc,
+                        self._isolated_candidate_configs.get(id(fn)),
+                        e,
+                        retiming=True,
                     )
                     timing = None
                 # A wrapper-load failure disables the worker because later
@@ -4328,17 +4545,23 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 timings.append(None if timing is None else float(timing))
             finally:
                 if fresh_process and self._benchmark_worker is not None:
-                    self._shutdown_isolated_worker(index)
+                    self._shutdown_isolated_worker(index, timings)
         return timings
 
-    def _shutdown_isolated_worker(self, fn_index: int | None) -> None:
+    def _shutdown_isolated_worker(
+        self,
+        fn_index: int | None,
+        batch_results: Sequence[IsolatedBenchmarkTiming] = (),
+    ) -> None:
         """Shut the isolated worker down; a worker that cannot be reaped names
-        the batch position of the candidate it last ran."""
+        the batch position of the candidate it last ran and carries
+        ``batch_results``, what that batch has read."""
         assert self._benchmark_worker is not None
         try:
             self._benchmark_worker.shutdown()
         except BenchmarkWorkerUnkillable as error:
             error.fn_index = fn_index
+            error.batch_results = tuple(batch_results)
             raise
         finally:
             self._benchmark_worker = None
@@ -4561,7 +4784,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 functools.partial(baseline_fn, *reference_args),
                 return_mode="median",
                 warmup=1,
-                rep=50,
+                rep=CANDIDATE_WINDOW_MS,
                 process_group_name=child.kernel.env.process_group_name,
             )
         except Exception as error:
@@ -4665,24 +4888,52 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 len(child._worker_failure_config_ids),
                 child._autotune_metrics.num_unique_sources,
                 child._autotune_metrics.num_source_deduplications,
+                child._autotune_metrics.num_worker_job_exceptions,
+                child._autotune_metrics.num_isolated_rebenchmark_exceptions,
             )
             for child in self.children
         ]
-        child_results = [
-            self._benchmark_child(
-                child,
-                materialized,
-                desc=f"{desc} shape {index + 1}",
-                case_index=index,
-                raise_if_no_viable_config=raise_if_no_viable_config,
-            )
-            for index, child in enumerate(self.children)
-        ]
+        child_results: list[list[BenchmarkResult]] = []
+        for index, child in enumerate(self.children):
+            try:
+                child_results.append(
+                    self._benchmark_child(
+                        child,
+                        materialized,
+                        desc=f"{desc} shape {index + 1}",
+                        case_index=index,
+                        raise_if_no_viable_config=raise_if_no_viable_config,
+                    )
+                )
+            except BenchmarkWorkerUnkillable as error:
+                # The child numbers the batch of its shape; the caller's
+                # batch is the joint one over ``configs``.
+                self._number_abandoned_batch(
+                    error, child_results, valid_indices, len(configs)
+                )
+                raise
         # Child retries can repair an aggregate result from an earlier batch.
         # Consume those repairs before the current row replaces the stored
         # multi-shape measurement for the same materialized config.
         if self._collect_effective_source_repairs:
             self._collect_child_effective_source_repairs()
+        # Jobs, not configs: each shape's job that raised is one, in a
+        # re-timing (``record_results`` unset) as much as in a first timing.
+        # The children warn about their jobs (``_report_worker_exception``);
+        # the search's summary counts them from here.
+        for child, (
+            *_,
+            before_job_exceptions,
+            before_rebenchmark_exceptions,
+        ) in zip(self.children, child_metric_snapshots, strict=True):
+            self._autotune_metrics.num_worker_job_exceptions += (
+                child._autotune_metrics.num_worker_job_exceptions
+                - before_job_exceptions
+            )
+            self._autotune_metrics.num_isolated_rebenchmark_exceptions += (
+                child._autotune_metrics.num_isolated_rebenchmark_exceptions
+                - before_rebenchmark_exceptions
+            )
         if record_results:
             accuracy_failure_ids: set[int] = set()
             compile_failure_ids: set[int] = set()
@@ -4693,6 +4944,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
                 before_worker,
                 before_unique_sources,
                 before_source_deduplications,
+                *_,
             ) in zip(self.children, child_metric_snapshots, strict=True):
                 accuracy_failure_ids.update(
                     child._accuracy_failure_config_ids[before_accuracy:]
@@ -4717,12 +4969,7 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             original = configs[config_index]
             row = [child[child_config_index] for child in child_results]
             timings = [result.perf for result in row]
-            valid = all(
-                _benchmark_status_succeeded(result.status)
-                and math.isfinite(result.perf)
-                and result.perf > 0
-                for result in row
-            )
+            valid = all(_benchmark_result_has_reading(result) for result in row)
             perf = (
                 _aggregate_multi_shape_timings(
                     timings,
@@ -4919,6 +5166,43 @@ class MultiShapeBenchmarkProvider(BenchmarkProvider):
             backend.classify_autotune_exception(error) if backend is not None else None
         ) or classify_triton_exception(error)
         return child.settings.autotune_ignore_errors or action == "debug"
+
+    @staticmethod
+    def _number_abandoned_batch(
+        error: BenchmarkWorkerUnkillable,
+        rows: Sequence[Sequence[BenchmarkResult]],
+        valid_indices: Sequence[int],
+        count: int,
+    ) -> None:
+        """Give ``error``, which ended the batch of one shape, the numbering
+        of the joint batch over ``count`` configs and what that batch read.
+
+        The child numbers the materialized configs, whose positions in the
+        joint batch are ``valid_indices``, and its ``batch_results`` are the
+        readings of its shape; ``rows`` are the results of the shapes before
+        it. A config failed in the joint batch when it failed on a shape, as
+        a timeout when it timed out on one, or when it is invalid for the
+        anchor shape and was not materialized. No other config has a joint
+        reading: the batch did not time every shape.
+        """
+        materialized = set(valid_indices)
+        joint: list[IsolatedBenchmarkTiming] = [
+            None if position in materialized else IsolatedBenchmarkFailure("error")
+            for position in range(count)
+        ]
+        shapes = [
+            *([_abandoned_batch_reading(result) for result in row] for row in rows),
+            error.batch_results,
+        ]
+        for readings in shapes:
+            for position, reading in zip(valid_indices, readings, strict=False):
+                if isinstance(reading, IsolatedBenchmarkFailure) and (
+                    joint[position] is None or reading.status == "timeout"
+                ):
+                    joint[position] = reading
+        if error.fn_index is not None:
+            error.fn_index = valid_indices[error.fn_index]
+        error.batch_results = tuple(joint)
 
     def _record_aggregate_result(
         self,

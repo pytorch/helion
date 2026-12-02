@@ -79,6 +79,31 @@ from . import target_facts
 from .cache_hint_forms import L2_POLICY_FORMS
 from .cute_warp_mma_gemm import warp_mma_warp_layout
 from .fx_matcher import _is_call
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_CHOICES
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_BUCKETED
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_REVERSED
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_SOURCE
+from .paged_attention_prefetch import BOUNDARY_PREFETCH_RANGE_AHEAD_DISTANCES
+from .paged_attention_prefetch import BOUNDARY_PREFETCH_SIBLING
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_CHOICES
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_DEFAULT
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
+from .paged_attention_release import MMA_DAG_RELEASE_LEAD_DEFAULT
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_CHOICES
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_GROUP
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_CHOICES
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_CHOICES
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from .paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
+from .paged_attention_shared_memory import ValueRing
+from .paged_attention_shared_memory import ValueRingTiles
+from .paged_attention_shared_memory import partition_look_reason
+from .paged_attention_shared_memory import value_ring_reason
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -193,6 +218,123 @@ MMA_DAG_PROBABILITY_SCHEDULE_CHOICES: tuple[str, ...] = (
     MMA_DAG_PROBABILITY_SCHEDULE_EARLY,
     MMA_DAG_PROBABILITY_SCHEDULE_EARLY_TMEM,
 )
+# Paired fast-math loads may shift a boundary tile's TMA boxes past keys that
+# no row of the tile sees, so the hardware fills them with zeros instead of
+# fetching them from their own addresses: ``leading`` those before every
+# row's window, ``trailing`` those after every row's causal bound, ``both``
+# the larger of the two on each tile. Measured on the SDG eval kernel
+# (B200), the leading clip made every sliding-window case faster and the
+# trailing clip alone gained nothing.
+MMA_DAG_KEY_CLIP_KEY = "cute_mma_dag_key_clip"
+MMA_DAG_KEY_CLIP_OFF = "off"
+MMA_DAG_KEY_CLIP_LEADING = "leading"
+MMA_DAG_KEY_CLIP_TRAILING = "trailing"
+MMA_DAG_KEY_CLIP_BOTH = "both"
+# How the proved paired schedule divides its units (two adjacent leading
+# items, one request with two heads) among CTAs. ``item`` launches one CTA
+# per unit. ``whole`` launches ``min(units, SMs)`` persistent CTAs, each
+# running a contiguous range of whole units as one page stream; its results
+# are bit-identical to ``item``. ``balanced`` launches the same grid and
+# gives every CTA an equal share of the pages: a unit that crosses a share
+# boundary runs in parts, which the kernel merges. That reassociates the
+# unit's sums, so it needs ``fast_math``; units that run in one CTA keep
+# ``item``'s bits.
+MMA_DAG_PARTITION_KEY = "cute_mma_dag_partition"
+MMA_DAG_PARTITION_ITEM = "item"
+MMA_DAG_PARTITION_WHOLE = "whole"
+MMA_DAG_PARTITION_BALANCED = "balanced"
+# A range skew of the balanced partition, in slots (pages): the CTAs' shares
+# fall linearly from the mean plus the skew for the first CTA to the mean
+# minus the skew for the last, so the CTAs of a launch end one after another
+# instead of together and a dependent launch takes their SMs over gradually.
+# Zero, the default, is equal shares. The device applies at most a
+# thirty-second of the launch's mean share, whatever the lengths are.
+MMA_DAG_PARTITION_SKEW_KEY = "cute_mma_dag_partition_skew"
+MMA_DAG_PARTITION_SKEW_CHOICES: tuple[int, ...] = (0, 1, 2, 4, 8, 16)
+# Boundary L2 prefetch of the paired schedule's ``item`` partition: how many
+# K pages (both heads, with their scales) the idle control warp of a CTA
+# requests into L2 for a unit that has not started. Zero, the default and
+# the meaning of a missing key, is off and renders the kernel without it.
+# A prefetch reads nothing back, so results are bit-identical with any
+# value. It pays only where the requested pages are still in L2 when their
+# unit loads them: back-to-back calls of equal-length requests that rotate
+# over two or three inputs measured about 1 us less per call on a window of
+# 17 pages; requests of unequal length kept little of that, and more inputs
+# than L2 holds or units of hundreds of pages measured a loss. No default
+# selects it; a search times it where its benchmark cycles input banks, on
+# the grids that have a form
+# (``paged_attention_prefetch.boundary_prefetch_form`` has the two forms
+# and the grids past which they measured a loss).
+MMA_DAG_BOUNDARY_PREFETCH_KEY = "cute_mma_dag_boundary_prefetch"
+MMA_DAG_BOUNDARY_PREFETCH_CHOICES: tuple[int, ...] = (0, 8, 12, 4)
+# The sibling prefetch of a cold launch: K pages the CTAs that would start on
+# idle SMs request for the waiting units in a launch whose host installed no
+# head start. On a grid of fewer units than SMs the sibling form serves only
+# in a launch the capture guard overlapped with a launch of the same kernel
+# that left SMs idle; every other launch (the first call of a sequence, a
+# call behind another kernel, an eager call) has a head start of zero and
+# requested nothing. With this option such a launch's first ``SMs - units``
+# CTAs serve as they would overlapped, its first pages only. Zero, the
+# default and the meaning of a missing key, is off and renders the kernel
+# without it; results are bit-identical with any value.
+#
+# The requests of a cold launch do not help that launch: its waiting units
+# start as its own SMs free up, long behind them. They help the next launch
+# that reads the same pages, and only while those are still in L2.
+# Measured (B200, the SDG eval harness, a 17-page window, 128 requests, us
+# per call at three calls a sample against the same config without it):
+# with the eval's three input banks, whose call sequence returns to a
+# bank's pages three launches later, 2 pages took 0.23 to 0.38 off one
+# case and 0.14 and 0.07 off two others (0.12 to 0.18 and 0.06 to 0.10
+# together with the first tile's skipped rescale); with six banks it gained
+# nothing (+0.04 +- 0.11 and +0.07 +- 0.02). On the harness's random data,
+# measured with that skip, 0.04 to 0.16 off, and at twelve calls a sample
+# between 0.07 more and 0.12 less. Deeper cold prefetches lost
+# (7 pages +0.18, 12 pages +1.21). Where it does not pay it costs each
+# serving CTA twelve page requests. No default selects it; a search samples
+# it with the sibling prefetch it belongs to, where its benchmark cycles
+# input banks.
+MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY = "cute_mma_dag_boundary_prefetch_cold"
+MMA_DAG_BOUNDARY_PREFETCH_COLD_CHOICES: tuple[int, ...] = (0, 2)
+# The range-ahead prefetch of the paired schedule's ``balanced`` partition,
+# as a distance in CTAs: the spare control warp of CTA ``c`` requests the
+# first three K pages and five V pages of the stream of CTA ``c + D`` at the
+# CTA's start (``range_ahead`` in ``paged_attention_prefetch``, with the
+# distances and what was measured). It has a key of its own beside the page
+# counts of ``cute_mma_dag_boundary_prefetch``: those are pages of a unit on
+# a grid of one unit per CTA, this is a CTA of a persistent launch, on a
+# grid of more units than SMs, and a config has at most one of the two.
+# Zero, the default and the meaning of a missing key, is off and renders the
+# kernel without the role; results are bit-identical with any value. No
+# default selects it; a search samples it where it samples the page counts,
+# where its benchmark cycles input banks.
+MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY = "cute_mma_dag_boundary_prefetch_ahead"
+MMA_DAG_BOUNDARY_PREFETCH_AHEAD_CHOICES: tuple[int, ...] = (
+    0,
+    *BOUNDARY_PREFETCH_RANGE_AHEAD_DISTANCES,
+)
+# The lead of the paired loader's tail release (``cute_pdl_release=
+# "loader_tail"``), in pages: the loader releases the launch's dependents
+# when its stream has that many pages left. Four, the default and the
+# meaning of a missing key, is the lead the release has always had and
+# renders the kernel without the option. The release moves no data, so
+# results are bit-identical with any lead. The dependent launch follows the
+# last CTA's release by several microseconds, so with four pages the next
+# call of a long stream enters only as this one ends, and a longer lead lets
+# its CTAs take the SMs as they free up; a short stream that releases that
+# early holds its successor's CTAs resident beside its own instead. Measured
+# on a B200 (SDG eval harness, two input banks, us per call against four
+# pages): 16 pages took 1.0 and 0.8 on average, in two batches, off 128
+# requests of 211 and 391 pages (none to 2.0 over twelve cases in the
+# first; 2.05 less to 0.5 more in the second, one case slower), and added
+# 2.0 to 3.4 to 128 requests of a 17-page window (8 pages up to 1.4) and
+# 1.5 where random K and V bound the stream by the CTA and not by memory.
+# No default selects it; like the release it belongs to, a search samples it
+# only where its benchmark times back-to-back captured launches, and only
+# in configs whose release is the loader's own
+# (``paged_attention_release_lead_renders``).
+MMA_DAG_RELEASE_LEAD_KEY = "cute_mma_dag_release_lead"
+MMA_DAG_RELEASE_LEAD_CHOICES: tuple[int, ...] = (MMA_DAG_RELEASE_LEAD_DEFAULT, 8, 16)
 MMA_DAG_PASS_WARPS_KEY = "cute_mma_dag_pass_warps"
 MMA_DAG_PASS_WARPS_OFF = "off"
 MMA_DAG_PASS_WARPS_ON = "on"
@@ -223,7 +365,8 @@ MMA_DAG_ATTENTION_PASS_WARPS: tuple[str, ...] = (
 # topology. ``attention_scoped`` retains the per-key recurrence's pipeline
 # with twelve warps and 128/64/32 compute/conversion/control register quotas.
 # ``attention_paired`` groups two proved independent heads in a twenty-warp
-# CTA with 144/72/48 compute/conversion/control quotas. These are explicit
+# CTA with 144/72/48 compute/conversion/control quotas by default
+# (``cute_mma_dag_register_quotas``). These are explicit
 # search choices; reduced denominators retain only ``attention``.
 MMA_DAG_PASS_WARPS_CHOICES: tuple[str, ...] = (
     MMA_DAG_PASS_WARPS_OFF,
@@ -248,6 +391,17 @@ def paged_attention_pass_warp_choices(facts: CuteMmaDagFacts) -> tuple[str, ...]
     return (MMA_DAG_PASS_WARPS_ATTENTION,)
 
 
+def paired_output_stores(facts: CuteMmaDagFacts | None) -> bool:
+    """Whether some config of the kernel runs the paired attention schedule,
+    whose body stores the kernel's outputs itself and takes every
+    ``cute_store_policy`` for them (``_paged_attention_io.store_output_rows``)."""
+    return (
+        facts is not None
+        and MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+        in paged_attention_pass_warp_choices(facts)
+    )
+
+
 def paged_attention_v_lag_choices(
     facts: CuteMmaDagFacts, pass_warps: object
 ) -> tuple[int, ...]:
@@ -259,6 +413,29 @@ def paged_attention_v_lag_choices(
     ):
         return MMA_DAG_V_LAG_CHOICES
     return (0,)
+
+
+def paged_attention_register_quota_choices(
+    attention: PagedAttentionScheduleFacts | None, pass_warps: object
+) -> tuple[str, ...]:
+    """Register splits of the warp roles, default first: only the paired body
+    has the roles ``cute_mma_dag_register_quotas`` names. Normalization, the
+    config contract, the planner and the seeds take the choices from here."""
+    if (
+        attention is not None
+        and attention.paired_items
+        and pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+    ):
+        return MMA_DAG_REGISTER_QUOTAS_CHOICES
+    return (MMA_DAG_REGISTER_QUOTAS_DEFAULT,)
+
+
+def paged_attention_early_retirement_default(pass_warps: object) -> bool:
+    """Whether a config that leaves ``cute_mma_dag_early_tmem_retirement`` out
+    retires the allocation early: the paired schedule does, and no other body
+    has that phase. Normalization, a flattened config's default, the config
+    contract and the planner all take the default from here."""
+    return pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
 
 
 def paged_attention_probability_choices(
@@ -273,6 +450,526 @@ def paged_attention_probability_choices(
     ):
         return MMA_DAG_PROBABILITY_SCHEDULE_CHOICES
     return (MMA_DAG_PROBABILITY_SCHEDULE_SERIAL,)
+
+
+def paged_attention_paired_facts(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+) -> PagedAttentionScheduleFacts | None:
+    """The bind's attention facts where a config runs the proved paired
+    schedule without the value-metadata transport, else None: the kernel
+    has the pair proof, the config names ``attention_paired`` and does not
+    skip the value metadata. The knobs of that body's own loader ask here,
+    each ahead of its own conditions.
+    """
+    if (
+        attention is None
+        or not attention.paired_items
+        or pass_warps != MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+        or value_metadata_skip is True
+    ):
+        return None
+    return attention
+
+
+def paged_attention_key_clip_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+) -> tuple[str, ...]:
+    """Key clips the paired loader implements for this kernel, default first.
+
+    The value-metadata actor copies unshifted scale words, so it keeps whole
+    tiles; other schedules have no shifted loader. Normalization, a flattened
+    config's default, the config contract, the planner and the seeds all take
+    the choices, and with them the default, from here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if paired is not None:
+        return paired.key_clip_choices
+    return (MMA_DAG_KEY_CLIP_OFF,)
+
+
+def paged_attention_partition_choices(
+    facts: CuteMmaDagFacts, pass_warps: object
+) -> tuple[str, ...]:
+    """Only the proved paired schedule can run several units in one CTA."""
+    if (
+        facts.attention is not None
+        and facts.attention.paired_items
+        and pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+    ):
+        return facts.attention.partition_choices
+    return (MMA_DAG_PARTITION_ITEM,)
+
+
+def paged_attention_partition_skew_choices(
+    facts: CuteMmaDagFacts, partition: object
+) -> tuple[int, ...]:
+    """Only the balanced partition cuts ranges that a skew can move."""
+    if facts.attention is not None and partition == MMA_DAG_PARTITION_BALANCED:
+        return facts.attention.partition_skew_choices
+    return (0,)
+
+
+def paged_attention_boundary_prefetch_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> tuple[int, ...]:
+    """K pages the paired schedule's idle control warp may prefetch per unit.
+
+    The role belongs to the control warp that the value-metadata transport
+    and a balanced partition's merge helper use, serves the units of a grid
+    of one unit per CTA, and needs a form for the bind's grid
+    (``PagedAttentionScheduleFacts.boundary_prefetch_form``). Zero, off,
+    leads everywhere. Normalization, the config contract and the planner
+    take the choices from here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if (
+        paired is not None
+        and paired.boundary_prefetch_form
+        and partition == MMA_DAG_PARTITION_ITEM
+    ):
+        return MMA_DAG_BOUNDARY_PREFETCH_CHOICES
+    return (0,)
+
+
+def paged_attention_boundary_prefetch_cold_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+    boundary_prefetch: object = 0,
+) -> tuple[int, ...]:
+    """K pages the sibling prefetch of a config may request in a cold launch.
+
+    The option extends the sibling form's role to the launches without a
+    head start, so it belongs to a config that runs that role: a boundary
+    prefetch of ``boundary_prefetch`` pages, other than none, on a grid
+    whose form is the sibling one (fewer units than SMs). Zero, off, leads
+    everywhere. Normalization, the config contract and the planner take
+    the choices from here.
+    """
+    if (
+        type(boundary_prefetch) is int
+        and boundary_prefetch != 0
+        and boundary_prefetch
+        in paged_attention_boundary_prefetch_choices(
+            attention, pass_warps, value_metadata_skip, partition
+        )
+        and attention is not None
+        and attention.boundary_prefetch_form == BOUNDARY_PREFETCH_SIBLING
+    ):
+        return MMA_DAG_BOUNDARY_PREFETCH_COLD_CHOICES
+    return (0,)
+
+
+def paged_attention_boundary_prefetch_ahead_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> tuple[int, ...]:
+    """Distances in CTAs at which the spare control warp of a balanced CTA
+    may prefetch for the CTA ahead: the range-ahead prefetch.
+
+    The role is the balanced partition's, on the paired schedule without
+    the value-metadata transport, where the bind's grid has it
+    (``PagedAttentionScheduleFacts.boundary_prefetch_range_ahead``: more
+    units than SMs). Zero, off, leads everywhere. Normalization, the config
+    contract and the planner take the choices from here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if (
+        paired is not None
+        and paired.boundary_prefetch_range_ahead
+        and partition == MMA_DAG_PARTITION_BALANCED
+    ):
+        return (0, *paired.boundary_prefetch_range_ahead)
+    return (0,)
+
+
+def paged_attention_release_lead_choices(
+    attention: PagedAttentionScheduleFacts | None, pass_warps: object
+) -> tuple[int, ...]:
+    """Pages ahead of its end at which the paired loader may release the
+    launch's dependents, default first: only the paired body has that
+    release. Whether a config's dependent-launch policy releases from the
+    loader's tail at all is checked once the policy is resolved
+    (``search_surface.release_lead_policy_reason``). Normalization, the
+    config contract and the planner take the choices from here.
+    """
+    if (
+        attention is not None
+        and attention.paired_items
+        and pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+    ):
+        return MMA_DAG_RELEASE_LEAD_CHOICES
+    return (MMA_DAG_RELEASE_LEAD_DEFAULT,)
+
+
+def paged_attention_release_lead_renders(
+    attention: PagedAttentionScheduleFacts | None, partition: object
+) -> bool:
+    """Whether a lead of the tail release can render for a paired config on
+    ``partition``: whether such a config's ``loader_tail`` release is the
+    loader's own on this bind's grid.
+
+    A persistent partition launches one wave of CTAs. One unit per CTA is
+    one wave unless the grid is known to take more
+    (``PagedAttentionScheduleFacts.past_one_wave_units``): there a
+    ``loader_tail`` config renders the automatic release and the kernel it
+    renders without a lead (``passes.pdl.loader_tail_release_applies``). The
+    config contract keeps such a lead, as it keeps the release's name; a
+    search does not sample it, since every value of it is one kernel
+    (``CuteConfigGenerationExtension._repair_release_lead``).
+    """
+    return (
+        attention is not None
+        and attention.paired_items
+        and (partition != MMA_DAG_PARTITION_ITEM or not attention.past_one_wave_units)
+    )
+
+
+def paged_attention_value_ring_facts(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> PagedAttentionScheduleFacts | None:
+    """The bind's attention facts where a config's schedule has a raw V ring
+    whose depth it may name, else None: only the paired body has the ring,
+    the value-metadata actor walks it at its default depth, and the
+    partition has to be one the bind offers. The choices and the config
+    contract's reason both ask here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if paired is None or partition not in paired.partition_choices:
+        return None
+    return paired
+
+
+def paged_attention_value_ring_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> tuple[int, ...]:
+    """Pages of raw V per head the paired body may stage, default first.
+
+    Only the paired body has the ring, and the value-metadata actor walks
+    it at its default depth (``paged_attention_value_ring_facts``). Any
+    other depth must fit the device: the
+    body's shared-memory table is replayed with that depth against the
+    capacity of one CTA, for one unit per CTA or with the query stages and
+    plan tables of the config's persistent partition
+    (``paged_attention_shared_memory.value_ring_reason``). On a B200 one
+    unit per CTA holds three pages per head (the contract admits the depth
+    from 214,936 of 232,448 bytes at 40 query columns); a persistent CTA
+    with two query stages does up to 32 query columns and not at 40.
+    Normalization, the config contract and the planner take the choices
+    from here.
+    """
+    ringed = paged_attention_value_ring_facts(
+        attention, pass_warps, value_metadata_skip, partition
+    )
+    if ringed is None:
+        return (PAIRED_DEFAULT_VALUE_RING,)
+    return tuple(
+        depth
+        for depth in MMA_DAG_VALUE_RING_CHOICES
+        if paged_attention_value_ring_fit(ringed, depth, partition) is None
+    )
+
+
+def paged_attention_value_ring_tiles_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+    value_ring: object = PAIRED_DEFAULT_VALUE_RING,
+) -> tuple[int, ...]:
+    """Tiles of raw V the paired body may stage in a ring counted in tiles,
+    zero (the ring counted in pages) first.
+
+    Such a ring is a persistent CTA's, of a kernel with a sliding window,
+    in the place of the default depth in pages: a config that names another
+    depth in pages has that ring. The tile count must fit the device with
+    the query stages and plan tables of the config's partition
+    (``paged_attention_shared_memory.value_ring_reason``), and twice the
+    pages a CTA streams must fit the Int32 the body numbers its tiles in.
+    On a B200 five tiles fit a persistent CTA of 40 query columns with two
+    query stages (222,552 of 232,448 bytes at its largest layout, 640
+    units), where a third page per head, six tiles, does not (238,936).
+    Normalization, the config contract and
+    the planner take the choices from here.
+    """
+    ringed = paged_attention_value_ring_facts(
+        attention, pass_warps, value_metadata_skip, partition
+    )
+    if (
+        ringed is None
+        or partition == MMA_DAG_PARTITION_ITEM
+        or not ringed.windowed
+        or type(value_ring) is not int
+        or value_ring != PAIRED_DEFAULT_VALUE_RING
+        or not 0 < ringed.partition_units * ringed.partition_page_limit < 2**30
+    ):
+        return (0,)
+    return (
+        0,
+        *(
+            tiles
+            for tiles in MMA_DAG_VALUE_RING_TILES_CHOICES[1:]
+            if paged_attention_value_ring_fit(ringed, ValueRingTiles(tiles), partition)
+            is None
+        ),
+    )
+
+
+def paged_attention_value_ring_fit(
+    attention: PagedAttentionScheduleFacts, depth: ValueRing, partition: object
+) -> str | None:
+    """Why a paired CTA of ``partition`` cannot stage ``depth`` pages of raw
+    V per head on the bind's device, or None: ``value_ring_reason`` for one
+    unit per CTA, or with the query stages and plan tables of a persistent
+    partition."""
+    persistent = partition != MMA_DAG_PARTITION_ITEM
+    return value_ring_reason(
+        depth,
+        attention.smem_capacity,
+        attention.query_columns,
+        query_stages=attention.partition_q_stages if persistent else 0,
+        units=attention.partition_units if persistent else 0,
+        balanced=partition == MMA_DAG_PARTITION_BALANCED,
+    )
+
+
+def paged_attention_partition_look_facts(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> PagedAttentionScheduleFacts | None:
+    """The bind's attention facts where a config's schedule, partition and
+    grid have a spare warp that can look for a unit's lowest part, else
+    None: the paired schedule on the balanced partition, the only one that
+    splits units, of a grid known to hold more units than the device has
+    SMs (``PagedAttentionScheduleFacts.past_one_wave_units``), where the
+    look was measured. The choices and the config contract's reason both
+    ask here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if (
+        paired is None
+        or partition != MMA_DAG_PARTITION_BALANCED
+        or partition not in paired.partition_choices
+        or not paired.past_one_wave_units
+    ):
+        return None
+    return paired
+
+
+def paged_attention_partition_look_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+    value_ring: object = PAIRED_DEFAULT_VALUE_RING,
+    value_ring_tiles: object = 0,
+) -> tuple[str, ...]:
+    """Which threads of a balanced CTA may look at the counter of the split
+    unit it runs the lowest part of (``cute_mma_dag_partition_look``), the
+    compute group, which every kernel has, first.
+
+    The spare warp's look is the balanced partition's on a grid of more
+    units than SMs (``paged_attention_partition_look_facts``), and what the
+    warp stages for the groups must fit the device beside the config's raw
+    V ring (``paged_attention_partition_look_fit``). Normalization, the
+    config contract and the planner take the choices from here.
+    """
+    choices, _fit = paged_attention_partition_look_offer(
+        attention,
+        pass_warps,
+        value_metadata_skip,
+        partition,
+        value_ring,
+        value_ring_tiles,
+    )
+    return choices
+
+
+def paged_attention_partition_look_offer(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+    value_ring: object = PAIRED_DEFAULT_VALUE_RING,
+    value_ring_tiles: object = 0,
+) -> tuple[tuple[str, ...], str | None]:
+    """``paged_attention_partition_look_choices`` and, where the partition
+    and the grid have the spare warp's look and only the device refuses
+    it, why its CTA does not hold the stage beside the config's raw V
+    ring: the look's facts and its fit, computed once for the choices and
+    for the reason the config contract gives.
+    """
+    looked = paged_attention_partition_look_facts(
+        attention, pass_warps, value_metadata_skip, partition
+    )
+    if looked is None:
+        return (MMA_DAG_PARTITION_LOOK_GROUP,), None
+    fit = paged_attention_partition_look_fit(looked, value_ring, value_ring_tiles)
+    if fit is not None:
+        return (MMA_DAG_PARTITION_LOOK_GROUP,), fit
+    return MMA_DAG_PARTITION_LOOK_CHOICES, None
+
+
+def paged_attention_partition_look_fit(
+    attention: PagedAttentionScheduleFacts,
+    value_ring: object = PAIRED_DEFAULT_VALUE_RING,
+    value_ring_tiles: object = 0,
+) -> str | None:
+    """Why a balanced CTA of the bind cannot stage what its spare warp's
+    look leaves the compute groups, beside a raw V ring of ``value_ring``
+    pages per head or ``value_ring_tiles`` tiles, or None
+    (``paged_attention_shared_memory.partition_look_reason``). A ring the
+    option does not have counts as the default's: its own rule refuses the
+    config."""
+    ring: ValueRing = PAIRED_DEFAULT_VALUE_RING
+    if (
+        type(value_ring_tiles) is int
+        and value_ring_tiles in (MMA_DAG_VALUE_RING_TILES_CHOICES[1:])
+    ):
+        ring = ValueRingTiles(value_ring_tiles)
+    elif type(value_ring) is int and value_ring in MMA_DAG_VALUE_RING_CHOICES:
+        ring = value_ring
+    return partition_look_reason(
+        attention.smem_capacity,
+        attention.query_columns,
+        query_stages=attention.partition_q_stages,
+        units=attention.partition_units,
+        value_ring=ring,
+    )
+
+
+def paged_attention_page_order_facts(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> PagedAttentionScheduleFacts | None:
+    """The bind's attention facts where a config's own options would run
+    the bucketed page order, else None: the paired schedule's one-unit CTAs
+    without the value-metadata transport. Whether the bind then offers the
+    order is the facts' to say; the choices and the config contract's
+    reason both ask here.
+    """
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if paired is None or partition != MMA_DAG_PARTITION_ITEM:
+        return None
+    return paired
+
+
+def paged_attention_reversed_order_partition(
+    attention: PagedAttentionScheduleFacts | None, partition: object
+) -> bool:
+    """Whether the reversed walk runs on ``partition`` of this bind: with
+    one unit per CTA, and on a persistent partition of a grid known to hold
+    more units than the device has SMs
+    (``PagedAttentionScheduleFacts.past_one_wave_units``).
+
+    A persistent CTA of such a grid streams several units. In source order
+    each ends on the tile of its newest page, which raises the running
+    maximum and rescales, right ahead of the unit's epilogue; the walk
+    makes that tile the unit's first, which takes the rescale arm anyway.
+    B200, 148 SMs, a 2047-key window over prompts whose K and V are zero
+    (the SDG eval's data, on which the newest page alone raises the
+    maximum), us per call at two calls a sample against the source order,
+    on the balanced partition: with the clipped page 8 pages from a unit's
+    end 1.03 less at 296 units and 0.75 less at 320, with the page last
+    0.65 and 0.15 less. That gain is the data's: over pages that are all
+    nonzero the walk read 0.5 more at 320 units, and on the eval's own
+    cases it gains at some positions and loses a timer step at others. So
+    no default takes the walk on a persistent partition; a search times it
+    per case. The parts of a unit that several CTAs share keep their steps,
+    and a step's page and tile come from the one mapping every role uses.
+    Whole units, which no CTA shares, run the walk by the same rule and
+    were not timed under it. With no more units than SMs a persistent CTA
+    runs about one unit, the form one unit per CTA has, and the walk was
+    not measured there.
+    """
+    return partition == MMA_DAG_PARTITION_ITEM or (
+        attention is not None and attention.past_one_wave_units
+    )
+
+
+def paged_attention_page_order_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+) -> tuple[str, ...]:
+    """Orders in which the paired schedule may stream a unit's pages, the
+    source's first.
+
+    Both other orders change the sequence of the recurrence's tiles, which
+    only fast math licenses, and belong to the paired schedule without the
+    value-metadata transport. The bucketed order permutes whole interior
+    tiles and pays only for units of many interior pages: the bind has it
+    where both hold (``PagedAttentionScheduleFacts.page_order_available``),
+    with one unit per CTA. Its sorting warp is the value-metadata actor's
+    and the spare one of a persistent partition, whose CTAs stream several
+    units. The reversed order walks a work item's pages newest first, for a
+    kernel with a sliding window whose source loop visits them oldest first
+    (``PagedAttentionScheduleFacts.reversed_order_missing`` is empty), with
+    one unit per CTA and on the persistent partitions of a grid of more
+    units than SMs (``paged_attention_reversed_order_partition``); it was
+    not examined with that transport.
+    Normalization, the config contract and the planner take the choices
+    from here.
+    """
+    choices: tuple[str, ...] = (MMA_DAG_PAGE_ORDER_SOURCE,)
+    paired = paged_attention_paired_facts(attention, pass_warps, value_metadata_skip)
+    if paired is None:
+        return choices
+    ordered = paged_attention_page_order_facts(
+        attention, pass_warps, value_metadata_skip, partition
+    )
+    if ordered is not None and ordered.page_order_available:
+        choices += (MMA_DAG_PAGE_ORDER_BUCKETED,)
+    walk_runs = paged_attention_reversed_order_partition(paired, partition)
+    if walk_runs and not paired.reversed_order_missing:
+        choices += (MMA_DAG_PAGE_ORDER_REVERSED,)
+    return choices
+
+
+def paged_attention_clipped_page_lead_choices(
+    attention: PagedAttentionScheduleFacts | None,
+    pass_warps: object,
+    value_metadata_skip: object = False,
+    partition: object = MMA_DAG_PARTITION_ITEM,
+    page_order: object = MMA_DAG_PAGE_ORDER_SOURCE,
+) -> tuple[int, ...]:
+    """Leads of the clipped page a paired config may name, the default
+    first: the pages a reversed walk has left when it takes the work item's
+    oldest page (``paged_attention_page_order``). Only a walk in reversed
+    order has that page to place, so every other config has the default
+    alone. Normalization, the config contract and the planner take the
+    choices from here.
+    """
+    if (
+        page_order == MMA_DAG_PAGE_ORDER_REVERSED
+        and MMA_DAG_PAGE_ORDER_REVERSED
+        in paged_attention_page_order_choices(
+            attention, pass_warps, value_metadata_skip, partition
+        )
+    ):
+        return MMA_DAG_CLIPPED_PAGE_LEAD_CHOICES
+    return (MMA_DAG_CLIPPED_PAGE_LEAD_DEFAULT,)
 
 
 def paged_attention_pass_warps_reason(
@@ -459,6 +1156,19 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_VALUE_METADATA_SKIP_KEY,
     MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY,
     MMA_DAG_PROBABILITY_SCHEDULE_KEY,
+    MMA_DAG_KEY_CLIP_KEY,
+    MMA_DAG_PARTITION_KEY,
+    MMA_DAG_PARTITION_SKEW_KEY,
+    MMA_DAG_REGISTER_QUOTAS_KEY,
+    MMA_DAG_BOUNDARY_PREFETCH_KEY,
+    MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY,
+    MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY,
+    MMA_DAG_RELEASE_LEAD_KEY,
+    MMA_DAG_VALUE_RING_KEY,
+    MMA_DAG_VALUE_RING_TILES_KEY,
+    MMA_DAG_PAGE_ORDER_KEY,
+    MMA_DAG_CLIPPED_PAGE_LEAD_KEY,
+    MMA_DAG_PARTITION_LOOK_KEY,
     MMA_DAG_LOADS_KEY,
     MMA_DAG_AUX_KEY,
     MMA_DAG_PERSISTENT_KEY,

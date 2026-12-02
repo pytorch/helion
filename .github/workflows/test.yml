@@ -400,6 +400,15 @@ jobs:
           if [[ "${{ matrix.backend }}" == "tileir" ]]; then export ENABLE_TILE=1; fi
           if [[ "${{ matrix.alias }}" == "pallas-interpret" ]]; then export HELION_PALLAS_INTERPRET=1; fi
           export HELION_BACKEND=${{ matrix.backend }}
+          if [[ "$HELION_BACKEND" == "metal" ]]; then
+            # Reinstalling PyTorch changes header mtimes, so Clang cannot
+            # reuse the last Mac job's precompiled headers. All caches under
+            # TMPDIR start cold for this job. The C++ builder needs a path
+            # without spaces.
+            metal_test_tmpdir="$(mktemp -d /tmp/helion-metal.XXXXXX)"
+            trap 'rm -rf "$metal_test_tmpdir"' EXIT
+            export TMPDIR="$metal_test_tmpdir"
+          fi
           # Enable numerical reproducibility in MKL. Otherwise results from the
           # reference implementation can be non-deterministic.
           export MKL_CBWR=AVX2

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import abc
 import collections
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -26,7 +27,6 @@ from .utils import is_full_slice
 if TYPE_CHECKING:
     import ast
     from collections.abc import Mapping
-    import contextlib
 
     import sympy
     from torch._inductor.ops_handler import OpsHandler
@@ -66,6 +66,7 @@ if TYPE_CHECKING:
     from .inductor_lowering import GenerateASTFromInductor
     from .inductor_lowering import GraphInterpreter
     from .inductor_matmul import MatmulFacts
+    from .program_id import ForEachProgramID
     from .program_id import ProgramIDs
     from .reduction_strategy import BlockReductionStrategy
     from .reduction_strategy import ReductionEmitter
@@ -465,12 +466,19 @@ class Backend(abc.ABC):
         load (FlyDSL)."""
         return False
 
-    def barrier_allows_pid_type(self, pid_type: str) -> bool:
-        """Whether ``hl.barrier()`` keeps ``pid_type`` available.
+    def specialize_phase_dispatch(
+        self, owner: ForEachProgramID, body: list[ast.AST], first: int, stop: int
+    ) -> list[ast.AST]:
+        """Specialize the compiler's root dispatch to one known PID interval."""
+        return list(body)
 
-        A barrier is a sequential phase boundary between top-level loops; the
-        default forces the persistent schedulers.  A backend that launches the
-        phases in order itself keeps the pid type it does that under.
+    def barrier_allows_pid_type(self, pid_type: str) -> bool:
+        """Whether this PID schedule preserves a phase boundary between root loops.
+
+        Explicit barriers and implicit dependencies both impose phase order.
+        Blocked persistent execution is the default. A backend may admit
+        other schedules, for example by launching phases separately or by
+        restarting interleaved workers after a grid barrier.
         """
         return False
 
@@ -750,6 +758,22 @@ class Backend(abc.ABC):
         """
         return True
 
+    def joins_factory_extents(self, host_function: HostFunction) -> bool:
+        """Whether device IR types this kernel's factory tensors of static
+        dims on the dims of the full slices their padded extents pinned
+        (``CompileEnvironment.renew_factory_pinned_extents``).
+
+        A backend that pads factory tensors types ``weight.new_zeros(n)``
+        with the next power of two of ``n``.  An op between that tensor and a
+        full slice of ``n`` elements then pins the slice's dim to the power
+        of two, and the reductions over the pinned values take a second dim
+        of that size: the one axis has two block ids.  A backend whose lanes
+        need no power-of-two extent may give such a kernel one dim for the
+        axis instead, as a power-of-two ``n`` has.  The default keeps the
+        padded literal.
+        """
+        return False
+
     @property
     def requires_shape_specialized_module(self) -> bool:
         """Whether distinct ``static_shapes`` specializations must compile to
@@ -818,6 +842,35 @@ class Backend(abc.ABC):
         uniformly. The default is no bias.
         """
         return {}
+
+    def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
+        """Check a cached winner's optional local runtime dependencies on this host."""
+        return True
+
+    def standalone_config(
+        self, spec: ConfigSpec, config: Config, *, stored: bool = False
+    ) -> Config:
+        """Resolve a recorded choice to the portable program exported for its slot."""
+        return config
+
+    def validate_aot_bundle_config(self, config: Mapping[str, object]) -> None:
+        """Reject a new backend schedule the legacy AOT bundle cannot reproduce."""
+        return None
+
+    @property
+    def reads_aot_export_facts(self) -> bool:
+        """Whether code generation reads what an AOT cache holds a binding
+        to (``AOTAutotuneCache._hold_to_exported_code``).
+
+        The code that such a binding compiled before the hold is not what
+        it generates afterwards, and the cache drops it.  A backend that
+        generates the same code either way keeps it.
+        """
+        return False
+
+    def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
+        """Choose a usable program when an AOT winner needs an unavailable dependency."""
+        return spec.default_config()
 
     def autotune_config_is_viable(
         self, config_spec: ConfigSpec, config: Config
@@ -929,6 +982,26 @@ class Backend(abc.ABC):
         """A device range which preserves a possibly wide persistent PID bound."""
         return None
 
+    def pid_extent_expr(self, expr: str, dtype: str) -> str:
+        """Render a tile extent in its scheduling type before ceiling division."""
+        return self.cast_expr(expr, dtype)
+
+    def wide_cumulative_program_ids(self, counts: list[str], *, blocked: bool) -> bool:
+        """Whether these device scheduling offsets need independent Int64 arithmetic."""
+        return False
+
+    def persistent_program_loop(
+        self, loop: ast.For, device_function: DeviceFunction
+    ) -> ast.For:
+        """Lower a generated positive-stride loop over logical programs."""
+        return loop
+
+    def program_id_range_str(
+        self, begin: str | None, end: str, step: str | None
+    ) -> str | None:
+        """Range of logical programs in a persistent launch, in index units."""
+        return self.range_str(begin, end, step)
+
     def arange_expr(
         self,
         offsets_var: str,
@@ -1024,6 +1097,10 @@ class Backend(abc.ABC):
         reduction size exceeds the thread count.
         """
         return None
+
+    def grid_barrier_scratch_words(self, config: Config, joins: int) -> int:
+        """Number of private uint32 words to zero for a local phase pipeline."""
+        return 1
 
     def grid_barrier_stmt(self, sem_arg: str) -> str | None:
         """Statement emitted between persistent phases, if supported."""
@@ -1376,6 +1453,43 @@ class Backend(abc.ABC):
         an instance.
         """
         return 0
+
+    @classmethod
+    def default_defends_final_selection(cls) -> bool:
+        """Whether the kernel of a promoted compiler default runs the rounds
+        of the autotuner's final selection (``PopulationBasedSearch.
+        _run_final_selection``) whatever it screens, as the incumbent and
+        the best pinned seed do, where it is a live finalist.
+
+        The promoted default (``ConfigSpec.compiler_default_config``) is the
+        config a kernel runs without autotuning. A search that pins its
+        seeds (pattern search, LFBO, a best-available population) has it as
+        one pinned seed among many, and only the best pinned seed by a
+        single screen window goes on to the rounds: a search whose default
+        is cut there never compares its pick with what the kernel would
+        have run untuned, and can return a config a step of the screen's
+        resolution slower. With this hook the best-ranked live finalist
+        that stands for the default's kernel is timed in the rounds, one
+        finalist more at most, and the selection then read at least as fast
+        as the code the kernel runs untuned in the same interleaved windows
+        (up to the documented pinned and backend preference tolerances). A
+        win returns the config that finalist is listed under, or a simpler
+        config with the same generated source where the search simplifies
+        its selection (``simplified_selected_config``).
+
+        The search has the rule
+        (``PopulationBasedSearch._stands_for_defending_default``): which
+        finalist stands for the default's kernel, by its generated source
+        or by its config, and the defaults the rule does not reach (one
+        whose kernel is no live finalist, one the search never compiled).
+
+        By default a promoted default has no such standing. A class method:
+        the search reaches it through the config spec's backend
+        (``PopulationBasedSearch._default_defends_final_selection``), while
+        it reaches ``finalist_preference`` through the backend's registered
+        name in ``Settings.backend``.
+        """
+        return False
 
     def get_paired_device_micros_bench(
         self,
@@ -2062,6 +2176,15 @@ class Backend(abc.ABC):
             return squeeze_lowering
         return None
 
+    def inductor_lowering_context(
+        self, node: torch.fx.Node
+    ) -> contextlib.AbstractContextManager[object]:
+        """A context ``prepare_node_lowering`` enters around Inductor's
+        lowering of ``node`` (``graph_lowering.call_function``), for host-side
+        work of a lowering that the backend's device cannot do.  A no-op by
+        default."""
+        return contextlib.nullcontext()
+
     def argreduce_uses_aten_lowering(self, node: torch.fx.Node) -> bool:
         """Whether this ``argmax``/``argmin`` node takes the registered ATen
         lowering instead of Inductor's reduction lowering."""
@@ -2077,8 +2200,10 @@ class Backend(abc.ABC):
     def emit_completed_matmul_sum(
         self, ctx: LoweringContext, node: torch.fx.Node
     ) -> ast.AST | None:
-        """Codegen for a reduction the backend already completed inside a
-        matmul; ``None`` runs the shared reduction lowering."""
+        """Codegen for a reduction of a matmul's result that the backend
+        lowers with the matmul: one it completed inside the matmul, or one
+        it folds in the registers that hold the result (Metal's fragment
+        row reductions); ``None`` runs the shared reduction lowering."""
         return None
 
     def reduction_active_block_id(
@@ -2461,6 +2586,18 @@ class Backend(abc.ABC):
         demotes the blocks beyond them to single-thread lane loops; ``None``
         never demotes."""
         return None
+
+    def allows_elided_tile_mask(
+        self, block_id: int, thread_axis: int | None, thread_extent: int | None
+    ) -> bool:
+        """Whether a tile may drop the bounds mask of ``block_id``, which the
+        shared rule found redundant: its block divides the extent and the
+        dispatch plans no surplus threads on ``thread_axis`` (None: the tile
+        is on no thread axis), where it is ``thread_extent`` threads wide
+        (None: a launch-time size).  A backend whose launch may differ from
+        the dispatch's plan records the axes it relied on and checks them
+        against the launch."""
+        return True
 
     def record_launch_thread_extent(
         self, fn: DeviceFunction, name: str, axis: int, extent: int
@@ -2943,6 +3080,36 @@ class Backend(abc.ABC):
         is handed out (fresh or from the in-memory cache)."""
         return None
 
+    def after_failed_search(
+        self, bound: BoundKernel[Any], args: Sequence[object]
+    ) -> None:
+        """Runs in ``BoundKernel.autotune`` when the search over ``args``
+        ended without a config (``exc.InvalidConfig``, ``exc.NoConfigFound``):
+        none of the configs that it compiled for ``bound`` ran on them.  A
+        backend keys here what the code of those configs shows to set
+        ``args`` apart from the binding, as it does for a config compiled to
+        run; ``autotune`` then searches on the binding that the kernel gives
+        for ``args`` where that is another one, and raises the error where
+        it is not.  Not called after an unrecoverable error or in a
+        distributed search, where the error is raised as it is."""
+        return None
+
+    def render_record(self, bound: BoundKernel[Any], config: Config) -> object:
+        """Runs in a render worker (``autotuner.render_pool``) once it has
+        generated the code of ``config``: what that code generation recorded
+        on the worker's copy of ``bound`` and the searching process is to
+        know with the source, or None.  It is pickled with the source, and
+        ``adopt_render_record`` takes it in the searching process."""
+        return None
+
+    def adopt_render_record(
+        self, bound: BoundKernel[Any], config: Config, record: object
+    ) -> None:
+        """Runs in ``BoundKernel.compile_config`` when it loads the source
+        that a render worker made for ``config`` instead of generating it,
+        with the worker's ``render_record`` when that is not None."""
+        return None
+
     def decorator_settings(self, settings: Settings) -> list[str]:
         """Extra ``name=value`` parts of the ``@helion.kernel`` repro decorator.
 
@@ -3094,9 +3261,23 @@ class Backend(abc.ABC):
             self, bound_kernel.settings.autotune_precompile
         )
 
-        if (config := bound_kernel._fixed_config(force=force)) is not None:
+        from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
+
+        # ``Kernel.autotune_multi`` asks the hook for unsearched configs of
+        # each of its bindings, the anchor among them: for its carrier this
+        # call returns what it selects, without the hook.
+        multi = isinstance(args, _MultiShapeAutotuneArgs)
+
+        if multi and bound_kernel.kernel._fixed_config_kind(force=force) == "default":
+            # The default as the spec builds it.
+            return bound_kernel.config_spec.default_config()
+        # A default the overrides change is reported, as the selections below.
+        config = bound_kernel._fixed_config(force=force, report=True)
+        if config is not None:
             return config
-        if not force and bound_kernel.kernel.configs:
+        # The application's own configs: the fastest is compiled as written.
+        written = bound_kernel.kernel._selects_given_config(force=force)
+        if written:
             # We have finite predetermined configs, no need to precompile
             bound_kernel.settings.autotune_precompile = None
 
@@ -3109,8 +3290,17 @@ class Backend(abc.ABC):
         if bound_kernel.settings.autotune_handoff:
             from ..autotuner.handoff_pipeline import autotune_with_handoff
 
-            return autotune_with_handoff(autotuner, skip_cache=force)
-        return autotuner.autotune(skip_cache=force)
+            config = autotune_with_handoff(autotuner, skip_cache=force)
+        else:
+            config = autotuner.autotune(skip_cache=force)
+        if written or multi:
+            return config
+        # The autotuner searched under the kernel's overrides, or it read the
+        # config back from a cache or from tuning data, which no search under
+        # those overrides need have written. The built-in caches answer for
+        # their hits themselves; this covers an autotuner of the
+        # application's own.
+        return bound_kernel._unsearched_config(config, report=True)
 
     @staticmethod
     def map_dot_precision(precision: DotPrecision) -> str:

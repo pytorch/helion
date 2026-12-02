@@ -15,6 +15,7 @@ from .capture_pdl import StorageRange
 from .capture_pdl_cuda import CaptureSnapshot
 from .capture_pdl_cuda import CudaCaptureDriver
 from .capture_pdl_cuda import finish_capture_launch
+from .launch_caches import LAST_LAUNCH_CACHE_ATTRIBUTE
 from .launch_caches import track_cuda_graph_cache_entry
 
 _LOCAL = threading.local()
@@ -28,13 +29,21 @@ class PendingCaptureLaunch:
     effects: LaunchEffects
     parameter_sizes: tuple[int, ...]
     device: torch.device
+    # The launch device's SM count for a kernel that reads its head start
+    # from the wait-mode argument, else zero.
+    head_start_sms: int = 0
 
     def finish(self) -> None:
         # Both snapshots and the parameter update must use the launch context,
         # even when the caller restored a different current device after enqueue.
         with torch.cuda.device(self.device):
             finish_capture_launch(
-                self.driver, self.guard, self.before, self.effects, self.parameter_sizes
+                self.driver,
+                self.guard,
+                self.before,
+                self.effects,
+                self.parameter_sizes,
+                head_start_sms=self.head_start_sms,
             )
         nodes = self.guard.captures.get(self.before.key)
         if nodes is not None:
@@ -44,6 +53,21 @@ class PendingCaptureLaunch:
             track_cuda_graph_cache_entry(
                 self.guard, "captures", self.before.key, nodes, ()
             )
+
+
+def _launch_stream_capturing(tensor: torch.Tensor) -> bool:
+    """Whether the current stream of ``tensor``'s device is capturing a CUDA
+    graph.
+
+    Query the actual stream rather than a Python capture flag: raw
+    torch.cuda.graph scopes are supported, including on a non-current device.
+    Only that case pays for switching the device.
+    """
+    index = tensor.get_device()
+    if index == torch.cuda.current_device():
+        return torch.cuda.is_current_stream_capturing()
+    with torch.cuda.device(index):
+        return torch.cuda.is_current_stream_capturing()
 
 
 def prepare_capture_launch(
@@ -56,8 +80,24 @@ def prepare_capture_launch(
         or plans[0].get("kind") != "helion_paged_attention"
         or plans[0].get("capture_pdl_contract") != "paired-output-stores-v1"
         or plans[1].get("kind") != "helion_mma_dag_alias"
-        or getattr(cast("Any", kernel), "_helion_cute_use_pdl", False) is not True
-        or getattr(cast("Any", kernel), "_helion_cute_last_launch_cache", None) is None
+    ):
+        return None
+    indices = plans[1]["tensor_idx"]
+    if not indices:
+        return None
+    first = args[indices[0]]
+    if not isinstance(first, torch.Tensor) or not first.is_cuda:
+        return None
+    # Eager relaunches leave here. The complete proof is capture-only and an
+    # ordinary launch retains its early wait, but every launch of a kernel
+    # with the contract comes through this function, so the capture test
+    # precedes the remaining validation, the storage walk and the graph
+    # inspection.
+    if not _launch_stream_capturing(first):
+        return None
+    if (
+        getattr(cast("Any", kernel), "_helion_cute_use_pdl", False) is not True
+        or getattr(cast("Any", kernel), LAST_LAUNCH_CACHE_ATTRIBUTE, None) is None
     ):
         return None
     # The ordinary launcher elides empty grids. Without this gate, another
@@ -76,23 +116,10 @@ def prepare_capture_launch(
         or any(size != 128 for size in suffix[:-1])
     ):
         return None
-    indices = plans[1]["tensor_idx"]
     stored = plans[1]["stored"]
     loaded = plans[1]["capture_loaded"]
     if len(indices) != len(stored) or len(indices) != len(loaded):
         return None
-    if not indices:
-        return None
-    first = args[indices[0]]
-    if not isinstance(first, torch.Tensor) or first.device.type != "cuda":
-        return None
-    # Eager relaunches should not walk storages or inspect graph nodes. The
-    # complete proof is capture-only; ordinary launches retain their early wait.
-    # Query the actual stream rather than a Python capture flag: raw
-    # torch.cuda.graph scopes are supported, including on a non-current device.
-    with torch.cuda.device(first.device):
-        if not torch.cuda.is_current_stream_capturing():
-            return None
     reads: list[StorageRange] = []
     writes: list[StorageRange] = []
     device: torch.device | None = None
@@ -116,7 +143,7 @@ def prepare_capture_launch(
         return None
     # Static tensor layouts lower to one pointer argument. Unbaked layouts
     # have a structured CuTe ABI and are deliberately outside this guarded route.
-    last = cast("Any", kernel)._helion_cute_last_launch_cache
+    last = getattr(cast("Any", kernel), LAST_LAUNCH_CACHE_ATTRIBUTE)
     parameter_sizes: list[int] = []
     for entry in last.launch.schema:
         if entry[0] == "tensor" and len(entry) in (5, 6):
@@ -146,6 +173,11 @@ def prepare_capture_launch(
         before = driver.snapshot(stream)
     if before is None:
         return None
+    head_start_sms = 0
+    if plans[0].get("capture_pdl_head_start") is True:
+        # The boundary prefetch of a one-wave grid: its first CTAs serve the
+        # units that wait for the SMs of the launch ahead.
+        head_start_sms = torch.cuda.get_device_properties(device).multi_processor_count
     return PendingCaptureLaunch(
         driver,
         guard,
@@ -153,4 +185,5 @@ def prepare_capture_launch(
         LaunchEffects(tuple(reads), tuple(writes)),
         tuple(parameter_sizes),
         device,
+        head_start_sms,
     )

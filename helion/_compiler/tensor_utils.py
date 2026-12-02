@@ -82,6 +82,14 @@ class _PadTensorFactoryMode(TorchDispatchMode):
         torch.ops.aten.new_zeros.default: 1,
         torch.ops.aten.new_ones.default: 1,
     }
+    # The initialized twin of each uninitialized factory, which takes the
+    # same arguments but ``memory_format``.
+    _INITIALIZED: ClassVar[
+        dict[Callable[..., torch.Tensor], Callable[..., torch.Tensor]]
+    ] = {
+        torch.ops.aten.empty.memory_format: torch.ops.aten.zeros.default,
+        torch.ops.aten.new_empty.default: torch.ops.aten.new_zeros.default,
+    }
 
     # pyrefly: ignore [bad-override]
     def __torch_dispatch__(
@@ -91,6 +99,14 @@ class _PadTensorFactoryMode(TorchDispatchMode):
         args: tuple[object, ...] = (),
         kwargs: dict[str, object] | None = None,
     ) -> torch.Tensor:
+        joined = False
+        kwargs = dict(kwargs or {})
+        # A joined extent turns an uninitialized tensor into its zeros twin
+        # (below), which takes no ``memory_format``: a tensor that asks for
+        # another format than the contiguous default keeps its padded
+        # literal, and with it its strides.
+        joinable = kwargs.get("memory_format") in (None, torch.contiguous_format)
+
         def _pad_shape(shape: object) -> object:
             """Pad positive integer dimension sizes to the next power of 2."""
 
@@ -101,9 +117,17 @@ class _PadTensorFactoryMode(TorchDispatchMode):
             )
 
             def _pad_dim(dim_size: object) -> object:
+                nonlocal joined
                 if not isinstance(dim_size, int) or dim_size <= 0:
                     return dim_size
                 if fully_concrete:
+                    env = CompileEnvironment.current()
+                    if joinable and dim_size in env.factory_joined_extents:
+                        # Device IR types the full slices of this extent on
+                        # one dim, which the tensor shares
+                        # (``renew_factory_pinned_extents``).
+                        joined = True
+                        return env.padded_extent_dim(dim_size)
                     return next_power_of_2(dim_size)
                 if dim_size < 16:
                     return dim_size
@@ -115,7 +139,6 @@ class _PadTensorFactoryMode(TorchDispatchMode):
 
             return tree_map(_pad_dim, shape)
 
-        kwargs = dict(kwargs or {})
         size_index = self._SIZE_ARG_INDEX.get(func)
         if size_index is not None:
             if "size" in kwargs:
@@ -124,6 +147,12 @@ class _PadTensorFactoryMode(TorchDispatchMode):
                 args_list = list(args)
                 args_list[size_index] = _pad_shape(args_list[size_index])
                 args = tuple(args_list)
+        if joined and func in self._INITIALIZED:
+            # An uninitialized tensor is lowered from a literal size, which
+            # a joined extent is not: its zeros are lowered as any tensor of
+            # the dim.
+            func = self._INITIALIZED[func]
+            kwargs.pop("memory_format", None)
         return func(*args, **kwargs)
 
 

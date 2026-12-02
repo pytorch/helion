@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
+import importlib.metadata
+import os
 import pathlib
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
@@ -11,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import sympy
 import torch
+from torch._dynamo.backends.registry import lookup_backend
 from torch._dynamo.source import ConstantSource
 from torch._inductor import config
 from torch._inductor import ir
@@ -34,12 +40,15 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import skipIfPallasTpu
+from helion._testing import skipUnlessPackageMetadata
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
+from helion.autotuner.benchmark_prelude import PreludeRefused
 import helion.inductor
 from helion.inductor import config as helion_config
+from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
@@ -50,6 +59,9 @@ from helion.inductor.lowering.mm import _read_past
 from helion.inductor.lowering.mm import _slices_keep
 from helion.inductor.lowering.mm import _zero_pad_source
 from helion.inductor.support import split_k_reduction
+from helion.runtime.cute.structural_config import select_structural_policy
+from helion.runtime.ref_mode import RefMode
+from helion.runtime.settings import Settings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -114,6 +126,115 @@ class TestSourceHash(TestCase):
             "helion._compiler.cute.tcgen05_constants",
         }
         self.assertLessEqual(expected, rule_modules)
+
+
+class TestDynamoBackend(TestCase):
+    @skipUnlessPackageMetadata("the entry point is in helion's package metadata")
+    def test_entry_point(self):
+        # pyproject.toml registers backend="helion" as a torch_dynamo_backends
+        # entry point, which torch.compile loads by its name.
+        entry_points = importlib.metadata.entry_points(group="torch_dynamo_backends")
+        self.assertIn(
+            "helion",
+            entry_points.names,
+            "pip install -e . registers it in a checkout installed before it",
+        )
+        self.assertEqual(entry_points["helion"].value, "helion.inductor:dynamo_backend")
+        self.assertIs(lookup_backend("helion"), helion.inductor.dynamo_backend)
+
+    @pytest.mark.slow
+    @skipUnlessPackageMetadata("the entry point is in helion's package metadata")
+    def test_entry_point_without_import(self):
+        # A fresh interpreter finds backend="helion" without importing helion:
+        # torch.compile looks the name up through the entry point, which imports
+        # helion.inductor.
+        code = (
+            "import sys, torch\n"
+            "torch.compile(torch.exp, backend='helion')\n"
+            "print('helion.inductor' in sys.modules)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "True")
+
+    def test_default_backend(self):
+        # helion.inductor's kernels are CuTe's unless HELION_BACKEND names
+        # another backend, where a @helion.kernel without backend= is Triton's.
+        for env, backend in (
+            (None, "cute"),
+            ("", "cute"),
+            ("cute", "cute"),
+            ("triton", "triton"),
+            ("tileir", "triton"),
+        ):
+            with patch.dict(os.environ):
+                os.environ.pop("HELION_BACKEND", None)
+                if env is not None:
+                    os.environ["HELION_BACKEND"] = env
+                self.assertEqual(helion_config._default_backend(), backend, env)
+        with (
+            patch.dict(os.environ, {"HELION_BACKEND": "triton_typo"}),
+            self.assertRaisesRegex(ValueError, "HELION_BACKEND must be one of"),
+        ):
+            helion_config._default_backend()
+
+
+class TestTunerProcess(TestCase):
+    """helion.inductor.tuner's parts that need no tuner process (a search in
+    one: test_inductor_backend.py)."""
+
+    def test_structural_policy(self):
+        # The tuner process runs default_autotuner_fn's search, so a CuTe
+        # kernel that names its autotuner_fn keeps the structural policy the
+        # default autotuner gets, where another autotuner_fn gets none.
+        def policy(**settings):
+            # (no reference mode, effort "none" or AOT cache, which take the
+            # policy away from every kernel, whatever the environment says)
+            settings = Settings(
+                backend="cute",
+                ref_mode=RefMode.OFF,
+                autotune_effort="quick",
+                autotune_cache="LocalAutotuneCache",
+                **settings,
+            )
+            return select_structural_policy(settings, [])[2]
+
+        default = policy()
+        self.assertIsNotNone(default)
+        self.assertEqual(policy(autotuner_fn=tuner.autotuner_fn), default)
+        self.assertIsNone(policy(autotuner_fn=lambda *args, **kwargs: None))
+
+        # An autotuner_fn that does not hash, compared by identity.
+        @dataclasses.dataclass
+        class Unhashable:
+            def __call__(self, *args, **kwargs):
+                return None
+
+        self.assertIsNone(policy(autotuner_fn=Unhashable()))
+
+    def test_failure(self):
+        # An exception of the tuner process's search is raised again here, of
+        # its own class (kernel_sequence tunes a kernel alone on a
+        # PreludeRefused), with its message, its traceback there the cause.
+        try:
+            raise PreludeRefused("the prelude cannot reach the benchmark worker")
+        except PreludeRefused as error:
+            failed = tuner._Failed.capture(error)
+            message = str(error)
+        restored = failed.restore()
+        self.assertIs(type(restored), PreludeRefused)
+        self.assertEqual(str(restored), message)
+        self.assertIn("raise PreludeRefused(", str(restored.__cause__))
+
+        # One that does not pickle is a RuntimeError naming it.
+        class Unpicklable(Exception):
+            pass
+
+        restored = tuner._Failed.capture(Unpicklable("lost")).restore()
+        self.assertIs(type(restored), RuntimeError)
+        self.assertRegex(str(restored), r"Unpicklable: lost$")
 
 
 class TestPostGradPass(TestCase):
@@ -787,6 +908,15 @@ class TestZeroPadLowering(TestCase):
         torch.testing.assert_close(pad, expected, equal_nan=True, rtol=0, atol=0)
         self.assertFalse(torch.signbit(pad.nan_to_num(1.0)).any())
 
+    def assert_product_close(self, result, expected):
+        # A compile that pads the product's output multiplies the unpadded operands,
+        # eager the padded ones: a CPU BLAS may round the two products differently
+        # (MKL does under the MKL_CBWR=AVX2 that test.yml exports), past fp32's
+        # default tolerance where a sum cancels. The pads are compared exactly.
+        torch.testing.assert_close(
+            result, expected, equal_nan=True, rtol=1e-4, atol=1e-4
+        )
+
     @skip_on_tpu
     def test_returned_slice(self):
         # The caller of a returned slice can view past it, into pad columns that hold
@@ -810,7 +940,7 @@ class TestZeroPadLowering(TestCase):
                 result = torch.compile(n_pad)(a, b).detach()
             expected = n_pad(a, b).detach()
             self.assertEqual(decisions, [(True, True)])
-            torch.testing.assert_close(result, expected, equal_nan=True)
+            self.assert_product_close(result, expected)
             self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
             self.assertTrue(result.as_strided(*past)[3].isnan().all())
 
@@ -820,7 +950,7 @@ class TestZeroPadLowering(TestCase):
             result = torch.compile(m_pad)(a, b)
         expected = m_pad(a, b)
         self.assertEqual(decisions, [(True, True)])
-        torch.testing.assert_close(result, expected, equal_nan=True)
+        self.assert_product_close(result, expected)
         past = ((7, 64), (64, 1), 1001 * 64)
         self.assert_pad(result.as_strided(*past), expected.as_strided(*past))
 
@@ -876,7 +1006,7 @@ class TestZeroPadLowering(TestCase):
             result = torch.compile(fn)(a, b)
         expected = fn(a, b)
         self.assertEqual(decisions, [(True, True)])
-        torch.testing.assert_close(result[:, :1001], expected[:, :1001], equal_nan=True)
+        self.assert_product_close(result[:, :1001], expected[:, :1001])
         self.assert_pad(result[:, 1001:], expected[:, 1001:])
         self.assertTrue(result[3, 1001:].isnan().all())
 
@@ -895,11 +1025,12 @@ class TestZeroPadLowering(TestCase):
             self.tcgen05_path() as decisions,
         ):
             result = torch.compile(fn)(a, b)
+        expected = fn(a, b)
         self.assertEqual(decisions, [(True, True)])
-        # (a CPU BLAS may round the unpadded product differently)
-        torch.testing.assert_close(
-            result, fn(a, b), equal_nan=True, rtol=1e-4, atol=1e-4
-        )
+        self.assert_product_close(result[:, :1031], expected[:, :1031])
+        # The view reads the pad columns, which hold eager's (NaN in row 3)
+        self.assert_pad(result[:, 1031:], expected[:, 1031:])
+        self.assertTrue(result[3, 1031:].isnan().all())
 
     @skip_on_tpu
     def test_slice_read_inside(self):
@@ -913,7 +1044,7 @@ class TestZeroPadLowering(TestCase):
         with self.tcgen05_path() as decisions:
             result = torch.compile(fn)(a, b)
         self.assertEqual(decisions, [(False, True)])
-        torch.testing.assert_close(result, fn(a, b), equal_nan=True)
+        self.assert_product_close(result, fn(a, b))
 
     @skip_on_tpu
     def test_source_written_before_the_product(self):
@@ -961,7 +1092,7 @@ class TestZeroPadLowering(TestCase):
             with config.patch(patches), self.tcgen05_path() as decisions:
                 result = torch.compile(f)(a.clone(), *rest)
             self.assertEqual(decisions, expected)
-            torch.testing.assert_close(result, f(a.clone(), *rest))
+            self.assert_product_close(result, f(a.clone(), *rest))
 
     @skip_on_tpu
     def test_exact_pad_cost(self):

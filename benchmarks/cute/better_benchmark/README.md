@@ -948,9 +948,9 @@ carryover check):
   as the files hold it. The files cover the study's 48 points and the three
   extras; at the next 99, which have none yet, `bench.py` skips it.
 - `inductor_helion`: `torch.compile` from
-  scratch on helion.inductor's backend (CuTe under `HELION_BACKEND=cute`,
-  else Triton), each kernel autotuned on its first call at
-  `HELION_AUTOTUNE_EFFORT` (full when unset). Give it a private
+  scratch on helion.inductor's backend (CuTe unless `HELION_BACKEND` names
+  another backend, which gives Triton), each kernel autotuned on its first
+  call at `HELION_AUTOTUNE_EFFORT` (full when unset). Give it a private
   `TORCHINDUCTOR_CACHE_DIR` (Inductor's cache would hand back code another
   tree generated) and `HELION_FORCE_AUTOTUNE=1` or an empty
   `HELION_CACHE_DIR` (a warm Helion cache skips the search). The record keeps

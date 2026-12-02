@@ -13,6 +13,8 @@ import pytest
 import torch
 
 import helion
+from helion import _compat
+from helion._compiler import indexing_strategy
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
 from helion._testing import matchesBackends
@@ -595,6 +597,22 @@ def test_persistent_worker_partition_near_the_signed_limit(pid_type):
     bounds = [
         compile(ast.Expression(n), "<worker range>", "eval") for n in loop.iter.args
     ]
+    assert isinstance(loop.target, ast.Name)
+    # The CuTe front-end may lower a wide range to an iteration count.
+    # Replay its actual induction prefix to recover the logical program ID.
+    prefix = []
+    if loop.target.id != "virtual_pid":
+        for stmt in loop.body:
+            assert isinstance(stmt, ast.Assign)
+            prefix.append(stmt)
+            if any(
+                isinstance(target, ast.Name) and target.id == "virtual_pid"
+                for target in stmt.targets
+            ):
+                break
+        else:
+            raise AssertionError("the scheduling loop did not bind virtual_pid")
+    induction = compile(ast.Module(prefix, []), "<virtual PID>", "exec")
     # Three physical workers make the last signed update wrap on the old
     # interleaved schedule, and overflow the old (total + workers - 1) on
     # the blocked schedule. Replay just the two endpoints of each worker.
@@ -618,24 +636,19 @@ def test_persistent_worker_partition_near_the_signed_limit(pid_type):
                 endpoints = [int(eval(n, scope)) for n in bounds]
                 r = range(*endpoints)
                 assert r and r[-1] + r.step <= 2**63 - 1
+                logical = []
+                for iteration in (r[0], r[-1]):
+                    scope[loop.target.id] = np.int64(iteration)
+                    exec(induction, scope)
+                    logical.append(int(scope["virtual_pid"]))
                 if pid_type == "persistent_blocked":
                     width = -(-total // 3)
-                    assert (r[0], r[-1]) == (
+                    assert logical == [
                         worker * width,
                         min((worker + 1) * width, total) - 1,
-                    )
+                    ]
                 else:
-                    assert isinstance(loop.target, ast.Name)
-                    assignment = loop.body[0]
-                    assert isinstance(assignment, ast.Assign)
-                    virt = compile(
-                        ast.Expression(assignment.value), "<virtual PID>", "eval"
-                    )
-                    actual = []
-                    for relative in (r[0], r[-1]):
-                        scope[loop.target.id] = np.int64(relative)
-                        actual.append(int(eval(virt, scope)))
-                    assert actual == [worker, worker + ((total - 1 - worker) // 3) * 3]
+                    assert logical == [worker, worker + ((total - 1 - worker) // 3) * 3]
 
 
 @skipUnlessBackends(["triton"])
@@ -757,7 +770,7 @@ def test_short_l2_group_in_a_flat_launch_uses_only_live_rows(static):
         scope = {
             "shape_size_0": np.int32(n),
             "tl": SimpleNamespace(program_id=lambda dim, pid=pid: pid),
-            "cutlass": SimpleNamespace(Int32=np.int32),
+            "cutlass": SimpleNamespace(Int32=np.int32, Int64=np.int64),
             "cute": SimpleNamespace(
                 arch=SimpleNamespace(block_idx=lambda pid=pid: (pid, 0, 0))
             ),
@@ -927,11 +940,12 @@ def test_single_flattened_root_reports_its_full_count(threads):
     # Sample one virtual tile of the real persistent program, including its
     # count and stores, without traversing the full Int64 input domain.
     tree = ast.parse(source)
-    (loop,) = (
+    (device,) = (
         n
-        for n in ast.walk(tree)
-        if isinstance(n, ast.For) and "virtual_pid" in ast.unparse(n.target)
+        for n in tree.body
+        if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
     )
+    (loop,) = (stmt for stmt in device.body if isinstance(stmt, ast.For))
     loop.body.append(ast.Break())
     source = ast.unparse(tree)
     for n in (9, 2**63 - 1):
@@ -1619,7 +1633,9 @@ def test_zero_origin_tile_checks_plain_python_stop_before_rounding(tmp_path):
 
 @skipUnlessBackends(["triton"])
 def test_an_empty_root_does_not_narrow_a_later_live_root(tmp_path):
-    @helion.kernel(backend="triton", static_shapes=True)
+    # Without dtype asserts: they cast the later root's tile.index to its
+    # traced Int32 (KNOWN_GAPS.md, tile-index-traced-narrower-than-widened-root).
+    @helion.kernel(backend="triton", static_shapes=True, debug_dtype_asserts=False)
     def write(out, other):
         bs = hl.register_block_size(4)
         for t in hl.tile(0, block_size=bs):
@@ -1643,6 +1659,124 @@ def test_an_empty_root_does_not_narrow_a_later_live_root(tmp_path):
         load_generated_module(path).write(*args, _launcher=interpret_triton_kernel)
     assert args[0].tolist() == [-1] * 8
     assert args[1].tolist() == [2**31, 2**31 + 1] + [-1] * 6
+
+
+@skipUnlessBackends(["triton"])
+def test_old_block_pointers_narrow_only_exact_offsets():
+    # Block pointers before Triton 3.8 take Int32 offsets only. An offset of
+    # a root with Int64 coordinates (a block size the config does not fix, a
+    # dynamic, shifted or distant root) is narrowed where its origin is
+    # proven inside a dim that fits Int32; otherwise the access uses pointer
+    # indexing, as narrowed, a distant origin of 2**32 would land on element
+    # 0.
+    @helion.kernel(backend="triton", static_shapes=True)
+    def arg_block(x, block_size: int):
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0), block_size=block_size):
+            out[tile] = torch.sin(x[tile])
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=False)
+    def column_sums(x):
+        m, n = x.size()
+        out = torch.empty([n], dtype=torch.float32, device=x.device)
+        for tile_n in hl.tile(n):
+            acc = hl.zeros([tile_n], dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc += x[tile_m, tile_n].sum(0)
+            out[tile_n] = acc
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def shifted(x, block_size: int):
+        out = torch.zeros_like(x)
+        for tile in hl.tile(1, x.size(0), block_size=block_size):
+            out[tile] = torch.sin(x[tile])
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def distant(out):
+        for tile in hl.tile(2**32, 2**32 + 4, block_size=4):
+            out[tile] = 1.0
+
+    @helion.kernel(backend="triton", static_shapes=False)
+    def rows(x):
+        out = torch.zeros_like(x)
+        for i in hl.grid(1, x.size(0)):
+            for tile in hl.tile(x.size(1)):
+                out[i - 1, tile] = x[i - 1, tile] * 2
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def broadcast(x, out, block_size: int):
+        for row, col in hl.tile([1, 0], [5, 4], block_size=[block_size, 4]):
+            out[row.index - 1, col] = x[row, col]
+
+    @helion.kernel(backend="triton", static_shapes=False)
+    def scalar(x):
+        out = torch.zeros_like(x)
+        for i in hl.grid(1, x.size(0)):
+            out[i] = x[i] * 2
+        return out
+
+    @helion.kernel(backend="triton", static_shapes=True)
+    def mixed(small):
+        big = torch.zeros(2**32 + 4, dtype=torch.uint8, device=small.device)
+        for row, col in hl.tile([2**31, 0], [2**31 + 4, 4], block_size=[4, 4]):
+            small[row.index % 4] = 1
+            big[col] = 1
+        return big
+
+    def render(kernel, args, block_sizes=()):
+        with (
+            cpu_render_target(),
+            patch.object(_compat, "_supports_block_ptr", lambda: True),
+            patch.object(
+                indexing_strategy, "block_ptr_offsets_must_fit_int32", lambda: True
+            ),
+        ):
+            return cpu_bind(kernel, args).to_code(
+                helion.Config(block_sizes=list(block_sizes), indexing="block_ptr")
+            )
+
+    source = render(arg_block, (torch.randn(1024), 32))
+    assert "tl.cast(pid_0, tl.int64)" in source, source
+    assert "[tl.cast(offset_0, tl.int32)], [_BLOCK_SIZE_0]" in source, source
+    # Dynamic dims fit Int32 where they are an argument's: Int32 indexing
+    # requires each argument to fit.
+    source = render(column_sums, (torch.randn(20, 64),), [32, 16])
+    assert "tl.cast(pid_0, tl.int64)" in source, source
+    # The inner loop's offset is not a root's: it stays as it was.
+    assert "[offset_1, tl.cast(offset_0, tl.int32)]" in source, source
+    assert "tl.make_block_ptr(out, [x_size_1], [1], [tl.cast(offset_0, tl.int32)]" in (
+        source
+    ), source
+    # Unproven origins (a masked shifted tile, a distant one, arithmetic on a
+    # shifted grid index) take pointer indexing within the tensor's bounds,
+    # which the block pointer's boundary check gave.
+    for source, bound in (
+        (render(shifted, (torch.randn(1025), 32)), "< 1025)"),
+        (render(distant, (torch.zeros(4),)), "< 4)"),
+        (render(rows, (torch.randn(8, 16),), [16]), "< x_size_0)"),
+    ):
+        assert "tl.cast(pid_0, tl.int64)" in source, source
+        assert "tl.make_block_ptr(" not in source, source
+        (store,) = [line for line in source.splitlines() if "tl.store(out" in line]
+        assert bound in store, source
+    # Accesses that make no block pointer (a size-one broadcast, a scalar)
+    # keep plain pointer indexing.
+    for source in (
+        render(broadcast, (torch.randn(5, 1), torch.zeros(4, 4), 4)),
+        render(scalar, (torch.randn(8),)),
+    ):
+        assert "tl.cast(pid_0, tl.int64)" in source, source
+        assert "tl.make_block_ptr(" not in source, source
+        assert "tl.reshape(" not in source, source
+    # A root's Int32 axis keeps its block pointer as it was, beside an Int64
+    # axis of the same root.
+    source = render(mixed, (torch.zeros(4),))
+    assert "tl.cast(pid_0, tl.int64)" in source, source
+    assert "tl.make_block_ptr(big, [4294967300], [1], [offset_1]," in source, source
 
 
 @skipUnlessBackends(["triton"])

@@ -31,6 +31,9 @@ loop.
 Which elements a lane holds is the op's layout, probed on the GPU that runs
 the kernel and factored into lane bases plus constants (``coop_layout``),
 so each element's index arithmetic folds as a fragment element's does.
+Packed codes that straddle words where the fold can't place them (5- and
+6-bit codes at an M5 lane's 4 adjacent K positions) are read a lane's run
+at a time, from one window of words (``bit_windows``).
 
 An activation widened from a 16-bit load (``x.to(float32)``) beside a
 register operand is read as a device view of the 16-bit tensor when that
@@ -73,8 +76,14 @@ from ..tile_strategy import DeviceLoopState
 from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
+from .affine_fold import Affine
 from .affine_fold import Fact
 from .backend import static_extent
+from .bit_windows import find_codes
+from .bit_windows import plan_windows
+from .bit_windows import rewrite
+from .bit_windows import window_code
+from .bit_windows import window_lines
 from .coop_layout import INVALID
 from .coop_layout import Atom
 from .coop_layout import base_fact
@@ -141,6 +150,7 @@ if TYPE_CHECKING:
     from .coop_layout import Coords
     from .mpp_matmul import View
     from .msl_ast_walker import EmitState
+    from .operand_elements import ElementBody
 
 #: The lane's index in its SIMD group, a kernel parameter of a kernel with
 #: register operands (``metal_jit``).
@@ -148,10 +158,17 @@ LANE = "_mpp_lane"
 #: The threadgroup tile of the grid runs of one type (:func:`_emit_grid`),
 #: suffixed by the type.
 GRID_TILE = "_mst_tile"
-#: Most steps in a K tile: they are unrolled, each element's statements
-#: folded, so the source grows with them.  A bound on the code, not a
-#: hardware limit: a K tile past it is staged.
+#: Most steps in a K tile, each element's statements folded: a grid run
+#: unrolls them all, a run on one SIMD group at most MAX_UNROLLED_STEPS a K
+#: iteration (chunks of them in a loop past it), so the source grows with
+#: them.  A bound on the code, not a hardware limit: a K tile past it is
+#: staged.
 MAX_STEPS = 16
+#: Most steps a K iteration unrolls over its register runs on one SIMD
+#: group: past it a run loops over chunks of its steps
+#: (``emit_register_run``).  A grid run (``_emit_grid``) unrolls all of its
+#: steps, at most MAX_STEPS.
+MAX_UNROLLED_STEPS = 8
 #: Ops the affine split looks through to the rhs's value: they move or mask
 #: its elements.
 _SPLIT_MOVES = (
@@ -392,7 +409,9 @@ def _half_pays() -> bool:
     return _on_gpu() and fast_half_inputs()
 
 
-def register_run_spec(cg: GenerateAST, group: MppGroup) -> RegisterRun | None:
+def register_run_spec(
+    cg: GenerateAST, group: MppGroup, affine: bool = True
+) -> RegisterRun | None:
     """How the group's op takes its operands in registers, or None for the
     MPP lowering's views and staged tiles: when the launch is one SIMD
     group, an operand is a device view or a computed operand the lanes can
@@ -411,7 +430,8 @@ def register_run_spec(cg: GenerateAST, group: MppGroup) -> RegisterRun | None:
     the two tie: 8-row ops reading x as a view ran 12-15% faster than
     16-row ops with x in registers on the o, gate_up and lm_head
     projections and 8-20% slower on q/og and down, whose long K loops read
-    a word of packed codes per element of a row in K order."""
+    a word of packed codes per element of a row in K order.  ``affine``
+    False keeps the op off the affine split."""
     plan = current_plan()
     threads = math.prod(cg.launch_thread_axis_sizes().values())
     if threads != SIMD_WIDTH:
@@ -437,13 +457,12 @@ def register_run_spec(cg: GenerateAST, group: MppGroup) -> RegisterRun | None:
         assert plan.split == 1, group.gid
         return None
     atom, sides = chosen
-    affine = None
-    if _affine_candidate(atom, sides) and affine_split_enabled():
+    parts = None
+    if affine and _affine_candidate(atom, sides) and affine_split_enabled():
         parts = _affine_parts(cg, group)
         if parts is not None:
-            affine = parts
             atom = dataclasses.replace(atom, right="half")
-    return RegisterRun(atom, sides, tile[2] // atom.k, sides == ("reg", "reg"), affine)
+    return RegisterRun(atom, sides, tile[2] // atom.k, sides == ("reg", "reg"), parts)
 
 
 def whole_k_tiles(group: MppGroup, k: int) -> bool:
@@ -531,8 +550,7 @@ def _grid_layout(
         or group.batch_block is not None
         or group.k_factor != 1
         # A staged seed, a materialization or a staged vector reads the
-        # accumulator over the whole tile (``_coop_elements``), not one
-        # SIMD group's sub-tile.
+        # accumulator over the whole tile, not one SIMD group's sub-tile.
         or staged_seed(group)
         or group.mats
         or group.stage_uses
@@ -761,7 +779,8 @@ def register_split(
         return 1
     env = CompileEnvironment.current()
     # The combine's threadgroup memory per K loop, which loops after one
-    # another reuse (``split_slots``): each loop's accumulators' elements.
+    # another reuse (``split_slots``): each loop's largest accumulator's
+    # elements, which the combine adds one accumulator at a time.
     elements: dict[object, int] = {}
     for group in plan.by_matmul.values():
         tile = [
@@ -790,7 +809,7 @@ def register_split(
         slots = max(_dest_slots(atom, _on_gpu()) for atom in atoms)
         # split_refusal refused groups outside a loop.
         loop = group.levels[0].owner
-        elements[loop] = elements.get(loop, 0) + slots * SIMD_WIDTH
+        elements[loop] = max(elements.get(loop, 0), slots * SIMD_WIDTH)
     most = max(elements.values())
     if (split - 1) * most * MSL_SCALAR_BYTES["float"] > MAX_THREADGROUP_MEMORY_BYTES:
         return 1
@@ -840,6 +859,20 @@ def check_register_operands(group: MppGroup, plan: MppPlan, graphs: Graphs) -> N
         operand.registers = True
 
 
+def register_operand_key(
+    group: MppGroup, side: int, graphs: Graphs
+) -> tuple[object, ...]:
+    """What decides how a register run takes a computed operand beside its
+    dtype (``mpp_matmul._operand_key``): the type its cooperative tensor
+    holds (:func:`_coop_type`) and whether the lanes can recompute it
+    (:func:`check_register_operands`)."""
+    node = matmul_operands(group.matmul)[1 + side]
+    assert node is not None
+    block = (group.m_block, group.n_block)[side]
+    recomputable = OperandRecomputable(group, graphs, {block, group.k_block})
+    return (_coop_type(group, side), recomputable(node))
+
+
 # Codegen.
 
 
@@ -874,7 +907,7 @@ def codegen_register_run(
     whether they relabel K, ``k_live`` the tile's live length, which masks
     a register operand's K tail and cuts a view's last steps (None when
     every tile is whole), ``facts`` the tile offsets' ``(offset, multiple,
-    least)``, ``k_split`` the K loop's offset and the SIMD groups that split
+    least, most)``, ``k_split`` the K loop's offset and the SIMD groups that split
     the loop (:func:`register_split`), None for one, and ``affine`` the
     split's codes, scale and bias names."""
     backend = CompileEnvironment.current().backend
@@ -1261,6 +1294,17 @@ def _at(const: int, coord: Coord, scale: int = 1) -> str:
     return f"{value} + {base}" if scale == 1 else f"{value} + {scale} * {base}"
 
 
+def unrolled_chunk(steps: int, total: int) -> int:
+    """The steps of a run of ``steps`` that a K iteration whose register runs
+    take ``total`` unrolls together: all of them up to MAX_UNROLLED_STEPS in
+    total, else the largest divisor of ``steps`` within the run's share of
+    them, in proportion to its steps."""
+    if total <= MAX_UNROLLED_STEPS:
+        return steps
+    share = max(1, MAX_UNROLLED_STEPS * steps // total)
+    return max(d for d in range(1, min(steps, share) + 1) if steps % d == 0)
+
+
 def emit_register_run(
     stmt: ast.For,
     parts: list[str],
@@ -1272,7 +1316,8 @@ def emit_register_run(
 ) -> None:
     """A register run's loop (:func:`register_run`): per step of the K tile,
     each register operand's cooperative tensor, every lane writing its
-    elements in a block with the step ``_fs`` a constant, each element's
+    elements in a block with the step ``_fs`` a constant (in a loop over
+    chunks of the steps, the chunk's start plus its place), each element's
     position bound and its statements folded over it
     (``operand_elements.element_body``), and each device view's handle of
     the step's K, then the op.  Each step's operands (``_mr_a1``,
@@ -1316,10 +1361,10 @@ def emit_register_run(
     ) and _relabels(state, atom)
     affine = keyword(call, "affine") is not None
     facts = dict(state.lane_facts)
-    for name, multiple, least in ast.literal_eval(
+    for name, multiple, least, most in ast.literal_eval(
         cast("ast.expr", keyword(call, "facts"))
     ):
-        facts[name] = Fact(multiple, least)
+        facts[name] = Fact(multiple, least, most)
     loops = {
         call_name(loop.iter): loop for loop in stmt.body if isinstance(loop, ast.For)
     }
@@ -1387,10 +1432,32 @@ def emit_register_run(
             ),
         ]
         pad, inner = inner, inner + "    "
+    # Every step's code is unrolled, so a K iteration's code grows with its
+    # register runs' steps (a grid run's returned above, every step
+    # unrolled).  Past MAX_UNROLLED_STEPS of them it outgrows what
+    # the GPU caches (on an M5 Max, gate/up at 32 rows over 16 steps a K
+    # tile took 1.5x as long as over 8, one run or two), and each run loops
+    # over chunks of its steps instead (:func:`unrolled_chunk`), each step's
+    # ``_fs`` its chunk's start, a multiple of the chunk, plus its place in it.
+    # Under a K tail a chunk's codes keep their masked reads: the fold can't
+    # bound their words over every chunk, so they take no windows.
+    chunk = unrolled_chunk(steps, state.register_steps or steps)
+    rolled = chunk < steps
+    if rolled:
+        facts["_fc"] = Fact(1, 0, steps // chunk - 1)
     # Each step's operands (``fills``) and its ops (``ops``), in one block.
     fills: list[list[str]] = []
     ops: list[list[str]] = []
-    for step in range(steps):
+    for step in range(chunk):
+        if rolled:
+            fs_value: int | Affine = Affine.term("_fc", chunk) + Affine.of(step)
+            fs_expr = f"_fc * {chunk} + {step}"
+            fs_decl = f"const short _fs = {fs_expr};"
+            k_offset = f"{atom.k} * ({fs_expr})"
+        else:
+            fs_value = step
+            fs_decl = f"constexpr short _fs = {step};"
+            k_offset = str(atom.k * step)
         lines: list[str] = []
         live_terms: list[str] = []
         step_names = ["", ""]
@@ -1402,9 +1469,10 @@ def emit_register_run(
                 lines += [
                     f"{inner}auto {step_names[i]} = {atom.tensor(op, operand)};",
                     f"{inner}{{",
-                    f"{inner}    constexpr short _fs = {step};",
+                    f"{inner}    {fs_decl}",
                 ]
                 state.put_type = (atom.left, atom.right)[i]
+                elements: list[tuple[tuple[str, str], ElementBody]] = []
                 for e in range(len(lanes.rows)):
                     row, col = lanes.rows[e], lanes.cols[e]
                     k_coord = col if i == 0 else row
@@ -1416,10 +1484,24 @@ def emit_register_run(
                         decls = (f"_e_m = {_at(0, row)}", f"_e_k = {k_pos}")
                     else:
                         decls = (f"_e_k = {k_pos}", f"_e_n = {_at(0, col)}")
+                    elements.append(
+                        (decls, element_body(loop, decls, fs_value, e, facts, 0, state))
+                    )
+                bodies = [body for _, (body, _, _) in elements]
+                if lanes.valid is None:
+                    # A window loads each run of packed codes once, before any
+                    # element; with invalid elements a lane holds, the
+                    # elements keep their own loads, which they skip.
+                    bodies, loads = _code_windows(
+                        [element for _, element in elements], state, to_msl
+                    )
+                    lines += [f"{inner}    {line}" for line in loads]
+                for e, ((decls, _), body) in enumerate(
+                    zip(elements, bodies, strict=True)
+                ):
                     state.put = f"{step_names[i]}[{e}]"
                     el = inner + "    "
                     element = [f"{el}{{", *(f"{el}    int {decl};" for decl in decls)]
-                    body, _, _ = element_body(loop, decls, step, e, facts, 0, state)
                     if lanes.valid is not None:
                         element.append(f"{el}    if ({lanes.valid[e]}) {{")
                         with state.isolated_scope():
@@ -1446,7 +1528,7 @@ def emit_register_run(
                     blocks,
                     outer,
                     k_dim,
-                    str(atom.k * step),
+                    k_offset,
                     k_tail=not whole,
                 )
                 lines += [f"{inner}{line}" for line in decls_v]
@@ -1477,15 +1559,26 @@ def emit_register_run(
     # 8 steps a tile summed wrong on an M5 Max (exact with the ones built
     # fresh each step, or with the steps in order).  Both keep their order.
     ahead = not affine and sum(side[0] == "reg" for side in sides) == 1
-    parts.append(f"{pad}{{")
-    for step in range(steps):
-        parts += fills[step]
+    body_lines: list[str] = []
+    for step in range(chunk):
+        body_lines += fills[step]
         if not ahead:
-            parts += ops[step]
+            body_lines += ops[step]
         elif step:
-            parts += ops[step - 1]
+            body_lines += ops[step - 1]
     if ahead:
-        parts += ops[-1]
+        body_lines += ops[-1]
+    parts.append(f"{pad}{{")
+    if rolled:
+        # Kept rolled: unrolled, the loop would be the code it replaces.
+        parts += [
+            f"{pad}#pragma clang loop unroll(disable)",
+            f"{pad}for (short _fc = 0; _fc < {steps // chunk}; _fc++) {{",
+            *(f"    {line}" for line in body_lines),
+            f"{pad}}}",
+        ]
+    else:
+        parts += body_lines
     parts.append(f"{pad}}}")
     if dest is not None:
         loop = loops[REG_EPILOGUE]
@@ -1519,6 +1612,42 @@ def emit_register_run(
             parts += element
         parts.append(f"{' ' * indent}}}")
     state.put, state.put_type = saved
+
+
+def _code_windows(
+    elements: list[ElementBody], state: EmitState, to_msl: Callable[[ast.expr], str]
+) -> tuple[list[list[ast.stmt]], list[str]]:
+    """Each of a step's elements' statements with the packed codes it reads
+    from a window of words instead (``bit_windows``), and the MSL that loads
+    the windows.  On an M5 Max the 6-bit 6656 x 19968 projection (half
+    dequant) at 32 rows on [32, 32, 128] split over 8 SIMD groups took 281
+    us so, 465 us with each element's two loads, division and remainder."""
+    codes = [
+        find_codes(body, env, facts, state.tensor_types)
+        for body, env, facts in elements
+    ]
+    bodies = [body for body, _, _ in elements]
+    if not any(codes):
+        return bodies, []
+    facts: dict[str, Fact] = {}
+    for _, _, element_facts in elements:
+        facts.update(element_facts)
+
+    def name() -> str:
+        state.window_count += 1
+        return f"_mbw{state.window_count - 1}"
+
+    lines: list[str] = []
+    replaced: list[dict[str, ast.expr]] = [{} for _ in elements]
+    for window in plan_windows(codes, facts, name):
+        state.device_views.add(window.first.tensor)
+        lines += window_lines(window, to_msl)
+        for e, code, offset in window.members:
+            replaced[e][code] = window_code(window, offset)
+    return [
+        rewrite(body, codes) if codes else body
+        for body, codes in zip(bodies, replaced, strict=True)
+    ], lines
 
 
 def grid_origins(
@@ -1696,8 +1825,12 @@ def emit_register_combine(
     """After a K loop the SIMD groups split, add their accumulators (those
     the loop's register ``runs`` update) into the first's
     (``operand_elements.emit_split_adds``), as fragment runs' are: a lane's
-    elements of each destination tensor, each then reset to 0."""
-    held: list[str] = []
+    elements of each destination tensor, each then reset to 0.  One
+    accumulator at a time, through one accumulator's slots: all of them at
+    once took twice the threadgroup memory for two (24 KB for a fused gate/up
+    and SwiGLU's two 32 x 32 tiles over 4 SIMD groups), which limits the
+    threadgroups a core runs."""
+    accs: list[list[str]] = []
     for run in runs:
         assert isinstance(run.iter, ast.Call)
         acc = run.iter.args[0]
@@ -1706,17 +1839,25 @@ def emit_register_combine(
         atom = state.register_atoms[root]
         count = len(operand_lanes(state, atom, "dest").rows)
         elements = [f"{root}[{e}]" for e in range(count)]
-        if elements[0] not in held:
-            held += elements
-    count = len(held)
-    state.split_slots = max(state.split_slots, (state.split - 1) * count * SIMD_WIDTH)
+        if elements not in accs:
+            accs.append(elements)
+    most = max(map(len, accs))
+    state.split_slots = max(state.split_slots, (state.split - 1) * most * SIMD_WIDTH)
+    for elements in accs:
 
-    def slot(simdgroup: str, e: int) -> str:
-        return f"{SPLIT_BUFFER}[({simdgroup} * {count} + {e}) * {SIMD_WIDTH} + {LANE}]"
+        def slot(simdgroup: str, e: int, count: int = len(elements)) -> str:
+            return (
+                f"{SPLIT_BUFFER}[({simdgroup} * {count} + {e}) * {SIMD_WIDTH} + {LANE}]"
+            )
 
-    emit_split_adds(
-        held, [f"{element} = 0.0f;" for element in held], slot, state.split, parts, pad
-    )
+        emit_split_adds(
+            elements,
+            [f"{element} = 0.0f;" for element in elements],
+            slot,
+            state.split,
+            parts,
+            pad,
+        )
 
 
 class RegisterLowering:
@@ -1729,6 +1870,7 @@ class RegisterLowering:
     doesn't import it."""
 
     check_group = staticmethod(check_register_operands)
+    operand_key = staticmethod(register_operand_key)
     spec = staticmethod(register_run_spec)
     acc_keywords = staticmethod(register_acc_keywords)
     codegen_run = staticmethod(codegen_register_run)

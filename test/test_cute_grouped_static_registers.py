@@ -6,8 +6,6 @@ import pytest
 import torch
 
 from .cute_population_contracts import _target
-from .test_cute_grouped_fp32_output import _grouped_fp32_output
-from .test_cute_grouped_grid_multiplier import _config
 import helion
 from helion import exc
 from helion._compiler.cute.tcgen05_config import repair
@@ -16,6 +14,8 @@ from helion._compiler.cute.tcgen05_constants import (
 )
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_grouped_configs import grid_multiplier_config as _config
+from helion._testing.cute_grouped_gemm import _grouped_fp32_output
 
 pytestmark = pytest.mark.cpu_only
 

@@ -13,7 +13,8 @@ alike, so their finalists stay a plain tie.
 Behind those it ranks a kernel that flushes a packet with the streaming store
 policy (``cute_store_policy='streaming'``): the evict-first lines of its
 output are what the next kernel of the call sequence reads, and the kernel's
-own timing cannot see that either.
+own timing cannot see that either.  The paired attention body, which stores
+its outputs itself, ranks the same way by the policy its call names.
 """
 
 from __future__ import annotations
@@ -25,21 +26,24 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from test.cute_population_contracts import tcgen05_mma_support
-from test.test_cute_pdl import _COLUMN_SUM
-from test.test_cute_tcgen05_fixed_chain import _bind_gemm
-from test.test_cute_tcgen05_fixed_chain import _source
-from test.test_cute_tcgen05_pdl import _persistent_config
-
 import helion
+from helion._compiler.backend_registry import get_backend
 from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.cute.packet_flush_names import PACKET_FLUSH_STREAMING
 from helion._compiler.cute.packet_flush_names import streaming_store_rendered
 from helion._compiler.cute.pdl_release import generic_release_rendered
+from helion._compiler.cute.pdl_release import loader_tail_release_rendered
 from helion._compiler.triton.backend import TritonBackend
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
+from helion._testing.cute_mma_dag import normalized_source as _source
+from helion._testing.cute_mma_dag import persistent_gemm_config as _persistent_config
+from helion._testing.cute_population_contracts import tcgen05_mma_support
+from helion._testing.cute_vloop_sink_kernels import (
+    COLUMN_SUM_SINK_CONFIG as _COLUMN_SUM,
+)
 from helion._testing.cute_vloop_sink_kernels import col_reduce_sum_static
 from helion.autotuner.base_search import PopulationBasedSearch
 from helion.runtime.settings import Settings
@@ -102,6 +106,25 @@ _STREAMING_ENTRY = _module(
 _EXIT = _module(_WAIT + _BODY + _RELEASE)
 _FAMILY = _module(_WAIT + _BODY + "    if warp_idx == 0:\n    " + _RELEASE)
 _OFF = _module(_BODY)
+# The proved paired attention kernel: the capture contract's conditional
+# entry wait, then the body that releases from its loader's tail.
+_TAIL = (
+    "@cute.kernel\ndef _helion_k(x, out, capture_pdl_wait_mode):\n"
+    "    if capture_pdl_wait_mode == 0:\n"
+    "        cute.arch.griddepcontrol_wait()\n"
+    "    _helion_paged_paired.paged_attention_paired_body(\n"
+    "        x, out, capture_pdl_wait_mode=capture_pdl_wait_mode, capture_release_tail=True)\n"
+    "_helion_k._helion_cute_use_pdl = True\n"
+    "_helion_k._helion_cute_wrapper_plans = [{'kind': 'helion_paged_attention',"
+    " 'capture_pdl_contract': 'paired-output-stores-v1',"
+    " 'capture_pdl_mode_param': 'capture_pdl_wait_mode'}]\n"
+)
+# That kernel under the streaming store policy: it flushes no packet, and
+# its call of the body, which stores the outputs itself, names the policy.
+_TAIL_STREAMING = _TAIL.replace(
+    "capture_release_tail=True)",
+    "capture_release_tail=True, store_policy='streaming')",
+)
 
 
 def _member(perf: float, source: str = _OFF, **config: object) -> SimpleNamespace:
@@ -127,6 +150,7 @@ def _search(backend: str, members: list[SimpleNamespace] = ()) -> PopulationBase
     return search
 
 
+@skipUnlessBackends(["cute"])
 def test_the_generic_early_release_is_read_off_the_rendered_module() -> None:
     assert generic_release_rendered(_ENTRY)
     assert generic_release_rendered(_GUARD)
@@ -139,6 +163,27 @@ def test_the_generic_early_release_is_read_off_the_rendered_module() -> None:
     assert not generic_release_rendered("def kernel(:")
 
 
+@skipUnlessBackends(["cute"])
+def test_the_loader_tail_release_is_read_off_the_rendered_module() -> None:
+    # The paired body owns this release: no generic release statement, the
+    # audited contract and its wait-mode parameter identify it.
+    assert loader_tail_release_rendered(_TAIL)
+    assert not generic_release_rendered(_TAIL)
+    for source in (
+        _ENTRY,
+        _NONE,
+        _OFF,
+        _TAIL.replace("capture_release_tail=True", "capture_release_tail=False"),
+        _TAIL.replace("paired-output-stores-v1", "another-contract"),
+        _TAIL.replace("capture_pdl_wait_mode == 0", "capture_pdl_wait_mode != 0"),
+        _TAIL.replace("'capture_pdl_mode_param': 'capture_pdl_wait_mode'", "'x': 1"),
+        # (a module that does not parse)
+        "def kernel(:",
+    ):
+        assert not loader_tail_release_rendered(source), source
+
+
+@skipUnlessBackends(["cute"])
 def test_cute_prefers_a_kernel_that_renders_the_generic_release() -> None:
     # The generic early release ranks ahead of none; the release with the
     # pad of ``cute_pdl_spread`` (an early launch of the kernel then never
@@ -148,6 +193,9 @@ def test_cute_prefers_a_kernel_that_renders_the_generic_release() -> None:
         (_SPREAD, 0),
         (_ENTRY, 1),
         (_GUARD, 1),
+        # The paired attention body's own early release, from its loader's
+        # tail, ranks with the generic one.
+        (_TAIL, 1),
         (_NONE, 2),
         (_EXIT, 2),
         (_FAMILY, 2),
@@ -199,6 +247,47 @@ def test_cute_ranks_a_streaming_store_behind_every_default_store() -> None:
     for policy in ("default", "l2_evict_last"):
         config = helion.Config(block_sizes=[64], cute_store_policy=policy)
         assert CuteBackend.finalist_preference(config, never) == 2
+
+
+@skipUnlessBackends(["cute"])
+def test_the_paired_bodys_streaming_stores_rank_as_a_streaming_flush() -> None:
+    # The paired attention body's own output stores are read off its call:
+    # the streaming policy there, on that callee, as a literal.
+    assert _TAIL_STREAMING != _TAIL
+    assert streaming_store_rendered(_TAIL_STREAMING)
+    assert not streaming_store_rendered(_TAIL)
+    hinted = _TAIL_STREAMING.replace("'streaming'", "'l2_evict_last'")
+    for source in (
+        hinted,
+        _TAIL_STREAMING.replace("'streaming'", "policy"),
+        _TAIL_STREAMING.replace("paged_attention_paired_body", "another_body"),
+    ):
+        assert not streaming_store_rendered(source), source
+    # Three behind the same kernel with the default policy, whose release
+    # from the loader's tail ranks 1; the L2 evict-last hint ranks with it.
+    on = {"block_sizes": [64], "cute_pdl": True}
+    streaming = helion.Config(**on, cute_store_policy="streaming")
+    assert CuteBackend.finalist_preference(streaming, lambda: _TAIL_STREAMING) == 4
+    assert CuteBackend.finalist_preference(helion.Config(**on), lambda: _TAIL) == 1
+    evict_last = helion.Config(**on, cute_store_policy="l2_evict_last")
+    assert CuteBackend.finalist_preference(evict_last, lambda: hinted) == 1
+    # Two finalists of that kernel 0.03% apart: the default store wins over
+    # the faster streaming one, which keeps its place against one 2% behind.
+    fastest = _member(34.10, _TAIL_STREAMING, **streaming.config)
+    default = _member(34.11, _TAIL, **on)
+    far_default = _member(34.80, _TAIL, **on, cute_min_blocks_per_mp=1)
+    live = [fastest, default, far_default]
+    search = _search("cute", live)
+    assert search._prefer_backend_preference_within_tolerance(fastest, live) is default
+    search.log.assert_called_once()
+    search = _search("cute", [fastest, far_default])
+    assert (
+        search._prefer_backend_preference_within_tolerance(
+            fastest, [fastest, far_default]
+        )
+        is fastest
+    )
+    search.log.assert_not_called()
 
 
 @skipUnlessBackends(["cute"])
@@ -297,6 +386,16 @@ def test_the_default_backend_prefers_nothing() -> None:
         is fastest
     )
     assert search.kernel.renders == []
+    # Nor does it change which finalists run the final selection's rounds: a
+    # promoted default defends its title on the CuTe backend alone. A search
+    # asks the backend of its config spec, which these doubles do not have.
+    assert not TritonBackend.default_defends_final_selection()
+    search.config_spec = SimpleNamespace(backend=get_backend("triton"))
+    assert not search._default_defends_final_selection()
+    assert CuteBackend.default_defends_final_selection()
+    cute = _search("cute", [fastest])
+    cute.config_spec = SimpleNamespace(backend=get_backend("cute"))
+    assert cute._default_defends_final_selection()
 
 
 def test_a_preferred_finalist_within_tolerance_wins_the_tie() -> None:
@@ -360,6 +459,47 @@ def test_a_preferred_finalist_within_tolerance_wins_the_tie() -> None:
             )
             is spread_on
         )
+
+
+def test_the_tie_key_orders_equal_readings_of_one_rank(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With rotating input banks two finalists can read the same median
+    # across the rounds, and the final selection passes the mean of their
+    # rounds as a tie key. It decides among finalists the backend ranks
+    # alike, as it does for the fastest finalist: without it the first of
+    # them in the shortlist wins whatever its rounds read.
+    fastest = _member(3.640, block_sizes=[32])
+    first_on = _member(3.650, _ENTRY, block_sizes=[64], cute_pdl=True)
+    second_on = _member(3.650, _GUARD, block_sizes=[128], cute_pdl=True)
+    slower_on = _member(3.651, _ENTRY, block_sizes=[256], cute_pdl=True)
+    spread_on = _member(
+        3.655, _SPREAD, block_sizes=[4], cute_pdl=True, cute_pdl_spread=True
+    )
+    means = {
+        id(fastest): 3.640,
+        id(first_on): 3.652,
+        id(second_on): 3.648,
+        # Lower means than the winner's, behind a higher reading and behind
+        # a better rank.
+        id(slower_on): 3.600,
+        id(spread_on): 3.700,
+    }
+
+    def chosen(live: list[SimpleNamespace], *, tie: bool) -> SimpleNamespace:
+        search = _search("cute", live)
+        key = {"tie": lambda member: means[id(member)]} if tie else {}
+        return search._prefer_backend_preference_within_tolerance(fastest, live, **key)
+
+    monkeypatch.delenv(_ENV, raising=False)
+    live = [fastest, first_on, second_on]
+    assert chosen(live, tie=False) is first_on
+    assert chosen(live, tie=True) is second_on
+    assert chosen([fastest, second_on, first_on], tie=True) is second_on
+    # The key breaks ties only: a lower reading still comes before it, and
+    # the backend's rank before the reading.
+    assert chosen([fastest, slower_on, first_on, second_on], tie=True) is second_on
+    assert chosen([*live, slower_on, spread_on], tie=True) is spread_on
 
 
 def test_a_family_that_owns_its_release_stays_a_plain_tie() -> None:

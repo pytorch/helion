@@ -14,7 +14,10 @@ from torch.profiler import profile
 
 from helion._dist_utils import all_ranks_agree
 from helion._testing import DEVICE
+from helion._testing import onlyOn
 from helion._testing import skipIfRocm
+from helion._testing.benchmark_timers import TIMER_SETTINGS
+from helion._testing.benchmark_timers import stand_in_trace
 from helion._testing.benchmark_timers import trace_test
 from helion.autotuner import benchmark_job
 from helion.autotuner import benchmarking
@@ -27,6 +30,44 @@ from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
+
+
+@pytest.fixture(autouse=True)
+def _timer_defaults(monkeypatch) -> None:
+    """Every test of this module starts with the timer settings unset, whatever
+    the shell exports or an earlier test left in the worker; a test that
+    needs a setting sets it itself."""
+    for name in TIMER_SETTINGS:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope="class")
+def _exported_timer_settings() -> Iterator[None]:
+    """A shell that exports the four settings, named here so that the test
+    below fails when ``TIMER_SETTINGS`` lacks one. (Class scope: built
+    before the function fixtures of a test, ``_timer_defaults`` among them.)"""
+    with pytest.MonkeyPatch.context() as shell:
+        shell.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+        shell.setenv("HELION_AUTOTUNE_L2_FLUSH", "0")
+        shell.setenv("HELION_AUTOTUNE_FINAL_L2_FLUSH", "0")
+        shell.setenv("HELION_AUTOTUNE_TARGET_REGIME", "0")
+        yield
+
+
+@pytest.mark.cpu_only
+@pytest.mark.usefixtures("_exported_timer_settings")
+class TestExportedTimerSettings:
+    def test_a_test_of_this_module_reads_the_defaults(self) -> None:
+        """Under a shell that exports the four settings, a test of this
+        module still starts from their defaults."""
+        assert not benchmarking._env_get_bool(
+            benchmarking._BENCHMARK_CUDAGRAPH_ENV, default=False
+        )
+        # (each of the three regimes would read ``off`` from the shell's ``0``)
+        assert benchmarking._l2_flush_mode() == "call"
+        assert benchmarking.final_selection_l2_flush_mode() == "call"
+        assert benchmarking.final_selection_target_regime() == "auto"
 
 
 def test_batched_replay_calls_fold_short_kernels_only() -> None:
@@ -104,7 +145,7 @@ def test_kernels_below_the_launch_floor_are_timed_as_batched_flushed_graphs(
     assert replays == {"kernel": 50, "flush": 23}
 
 
-@pytest.mark.skipif(DEVICE.type != "cuda", reason="requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 def test_resident_batches_are_sized_from_back_to_back_calls(monkeypatch) -> None:
     """A one-call graph replay of a 2.8 us kernel reads ~11 us (graph launch
     latency), which sizes a 6-call batch in which that latency still hides the
@@ -398,8 +439,8 @@ def test_batch_memory_guard_counts_what_a_call_keeps(monkeypatch) -> None:
     assert benchmarking._batch_memory_calls([in_place], 256) == 256
 
 
+@pytest.mark.cpu_only
 def test_l2_flush_mode_literals(monkeypatch) -> None:
-    monkeypatch.delenv("HELION_AUTOTUNE_L2_FLUSH", raising=False)
     assert benchmarking._l2_flush_mode() == "call"
     monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "0")
     assert benchmarking._l2_flush_mode() == "off"
@@ -416,13 +457,12 @@ def test_l2_flush_mode_literals(monkeypatch) -> None:
     assert benchmarking._l2_flush_mode() == "call"
 
 
+@pytest.mark.cpu_only
 def test_final_selection_regime_follows_the_search_regime(monkeypatch) -> None:
     """The final selection keeps the per-call flush and replay regimes of
     the search, but a resident search (HELION_AUTOTUNE_L2_FLUSH=0) hands its
     finalists to the replay regime, where configs that tie L2-resident
     separate; HELION_AUTOTUNE_FINAL_L2_FLUSH pins the regime explicitly."""
-    monkeypatch.delenv("HELION_AUTOTUNE_FINAL_L2_FLUSH", raising=False)
-    monkeypatch.delenv("HELION_AUTOTUNE_L2_FLUSH", raising=False)
     assert benchmarking.final_selection_l2_flush_mode() == "call"
     monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "1")
     assert benchmarking.final_selection_l2_flush_mode() == "call"
@@ -450,8 +490,6 @@ def test_backend_default_replaces_only_the_default_search_regime(
 ) -> None:
     """A backend's final-selection regime (CuTe: ``kernel``) replaces the
     default per-call flush only; an explicit search or final regime wins."""
-    monkeypatch.delenv("HELION_AUTOTUNE_FINAL_L2_FLUSH", raising=False)
-    monkeypatch.delenv("HELION_AUTOTUNE_L2_FLUSH", raising=False)
     assert benchmarking.final_selection_l2_flush_mode("kernel") == "kernel"
     monkeypatch.setenv("HELION_AUTOTUNE_L2_FLUSH", "1")
     assert benchmarking.final_selection_l2_flush_mode("kernel") == "call"
@@ -468,7 +506,6 @@ def test_backend_default_replaces_only_the_default_search_regime(
     assert benchmarking.final_selection_l2_flush_mode() == "kernel"
     # a per-call flushed regime takes no second (cold) column; a warm one's
     # cold column takes the backend's timer
-    monkeypatch.delenv("HELION_AUTOTUNE_TARGET_REGIME", raising=False)
     assert benchmarking.final_selection_second_regime("kernel") is None
     assert benchmarking.final_selection_second_regime("replay") == "call"
     assert benchmarking.final_selection_second_regime("replay", "kernel") == "kernel"
@@ -561,26 +598,29 @@ def test_kernel_timer_sizes_windows_with_the_flush(traced_windows) -> None:
 def test_kernel_timer_probes_a_long_call_once(traced_windows) -> None:
     """A call longer than both windows is one traced call, estimate and
     sample at once (``do_bench``'s long-kernel probe)."""
-    calls: list[None] = []
+    spans: list[tuple[torch.cuda.Event, torch.cuda.Event]] = []
 
     def long_call() -> None:
-        calls.append(None)
+        # Events around every call: the spin counts cycles of the GPU's
+        # clock, which other processes' work on the GPU slows, so only the
+        # traced call's own events time what the trace read.
+        start, end = (
+            torch.cuda.Event(enable_timing=True),
+            torch.cuda.Event(enable_timing=True),
+        )
+        start.record()
         torch.cuda._sleep(50_000_000)
+        end.record()
+        spans.append((start, end))
 
     reading = benchmarking.do_bench(
         long_call, warmup=1, rep=1, probe_long_kernel=True, l2_flush_mode="kernel"
     )
     # the setup call, then the traced probe
-    assert len(calls) == 2
+    assert len(spans) == 2
     assert traced_windows == [1]
-    start, end = (
-        torch.cuda.Event(enable_timing=True),
-        torch.cuda.Event(enable_timing=True),
-    )
-    start.record()
-    long_call()
-    end.record()
     torch.cuda.synchronize()
+    start, end = spans[-1]
     assert reading == pytest.approx(start.elapsed_time(end), rel=0.2)
 
 
@@ -603,29 +643,49 @@ def test_kernel_timer_resets_gradients_before_every_call(traced_windows) -> None
     assert traced_windows == [3]
 
 
-@trace_test
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("first_flush_ns", "next_flush_ns", "expected_ms"),
+    [(8_000, 8_000, 0.007), (65_000, 12_000, math.inf)],
+    ids=["stable-period", "faster-second-window"],
+)
 def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
+    monkeypatch,
     traced_windows,
+    caplog,
+    first_flush_ns: int,
+    next_flush_ns: int,
+    expected_ms: float,
 ) -> None:
-    """The windows are sized by an estimate; when the calls then run far
-    shorter (here: the estimate's calls sleep), the first session settles
-    too few calls past the traced warmup, and a second one sized by the
-    traced call period times them."""
-    a = torch.randn(64, 64, device=DEVICE)
-    calls = [0]
+    """Resize from the first trace's period. Even the longer second window
+    can end before warmup if its calls arrive much faster."""
+    trace = stand_in_trace(monkeypatch)
+    # The estimate times five calls at 1 ms total; both first traces are
+    # faster. No fixed retry size fits both cases: at 15 us/call it takes
+    # over 130 calls to settle, whereas at 19 us/call 110 calls suffice.
+    first_flush = trace.launch("flush", first_flush_ns)
+    next_flush = trace.launch("flush", next_flush_ns)
 
-    def call() -> None:
-        calls[0] += 1
-        # the setup call and the estimate
-        if calls[0] <= 1 + benchmarking._KERNEL_TIMER_ESTIMATE_CALLS:
-            torch.cuda._sleep(5_000_000)
-        torch.mm(a, a)
+    def flush() -> None:
+        # Learning, estimation and the first window use first_flush; only
+        # the retry sees a window already recorded.
+        (next_flush if traced_windows else first_flush)()
 
-    reading = benchmarking.do_bench(call, warmup=20, rep=20, l2_flush_mode="kernel")
-    assert reading < 1.0  # milliseconds: no sleeping call is timed
-    # a second, longer session sized by the traced call period
+    with caplog.at_level(logging.WARNING, logger=benchmarking.__name__):
+        reading = benchmarking._do_bench_kernel_durations(
+            trace.launch("candidate", 7_000),
+            flush,
+            trace.device,
+            warmup=2,
+            rep=2,
+            quantiles=None,
+            return_mode="median",
+            fixed_repetitions=None,
+        )
     assert len(traced_windows) == 2
     assert traced_windows[1] > traced_windows[0]
+    assert reading == pytest.approx(expected_ms)
+    assert ("traced no settled call" in caplog.text) == math.isinf(expected_ms)
 
 
 @trace_test
@@ -889,7 +949,6 @@ def test_search_trace_reads_the_replay_of_a_multi_launch_call(
         return window(fn, *args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(benchmarking, "_traced_candidate_window", traced)
-    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
     reading = benchmarking.do_bench(
         host,
         return_mode="median",
@@ -1496,7 +1555,6 @@ def test_do_bench_drains_the_launch_queue_on_hip(monkeypatch, hip: bool) -> None
     wait on the device."""
     from triton import runtime
 
-    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
     # Triton picks its driver from ``torch.version.hip`` on first use: build
     # the device's own before the patch (alone in a process, the test would
     # otherwise hand do_bench the AMD driver on an NVIDIA device).

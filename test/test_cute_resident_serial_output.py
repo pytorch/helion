@@ -11,10 +11,6 @@ import numpy as np
 import pytest
 import torch
 
-from test.test_cute_resident_pipeline_depth import _run_pipeline
-from test.test_cute_resident_reductions import _namespace
-from test.test_cute_resident_reductions import _rewrite
-from test.test_cute_resident_reductions import _source
 from test.test_cute_resident_serial_row_seeds import _bind
 from test.test_cute_resident_serial_row_seeds import _cpu_only  # noqa: F401
 
@@ -25,6 +21,10 @@ from helion._compiler.cute.autotune.heuristics.cute_resident_reductions import (
 )
 from helion._compiler.cute.resident_reductions import _packed_terminal_body
 from helion._compiler.cute.resident_reductions import _terminal_output_product
+from helion._testing.cute_resident_reductions import _namespace
+from helion._testing.cute_resident_reductions import _rewrite
+from helion._testing.cute_resident_reductions import _run_pipeline
+from helion._testing.cute_resident_reductions import _source
 from helion.autotuner.compiler_coverage import append_compiler_coverage
 from helion.autotuner.config_generation import ConfigGeneration
 
@@ -69,7 +69,7 @@ def test_serial_consumption_preserves_carries_masks_and_copy_age(rows, group):
         )
         return result
 
-    with patch("test.test_cute_resident_pipeline_depth._namespace", namespace):
+    with patch("helion._testing.cute_resident_reductions._namespace", namespace):
         _run_pipeline(source, rows, 2, group)
 
 

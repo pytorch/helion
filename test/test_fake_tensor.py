@@ -106,8 +106,15 @@ def test_profiler_keeps_specialized_scalars_constant(
     to drop that replacement too: the device graph kept the symbol, and
     pattern matchers expecting the literal (the CuTe flex envelopes'
     ``m_begin // QB`` table index) declined."""
-    # Binding CPU tensors traces the kernel without launching it.
-    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
+    # Binding CPU tensors traces the kernel without launching it. The session
+    # also records CUDA activity where CUDA is available: on torch 2.13, a
+    # CPU-only first session in a process leaves every later CUDA trace of
+    # the process empty, which turns off the kernel timer of the tests that
+    # share this pytest worker (test_l2_flush_sweep.py).
+    activities = [torch.profiler.ProfilerActivity.CPU]
+    if torch.cuda.is_available():
+        activities.append(torch.profiler.ProfilerActivity.CUDA)
+    with torch.profiler.profile(activities=activities):
         bound = kernel.bind((torch.randn([1024]), group))
     divisors = [
         node.args[1]

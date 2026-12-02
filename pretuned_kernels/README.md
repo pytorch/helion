@@ -13,10 +13,16 @@ into your code, then retune when your target shapes or hardware differ
 materially from the included sweep.
 
 Each kernel module has a `main()` that benchmarks against one or more named
-reference baselines, except the speculative-decoding verify megakernels outside
-`muse_spark/`, which so far have only a `correctness_check()`, and the Muse
-Spark layer megakernel (`muse_spark/layer.py`), whose `main()` runs its FP64
-checks and times it alone (its baseline is the serving engine's layer).
+reference baselines, with these exceptions. The Llama, Qwen3-8B and DeepSeek-V3
+speculative-decoding verify megakernels so far have only a
+`correctness_check()`. The Muse Spark layer megakernel (`muse_spark/layer.py`),
+the GPT-OSS-120B layers (`gpt_oss_120b/`), the Qwen3.5 TP4 MoE
+(`qwen3_5_moe_tp4/qwen3_5_moe_tp4.py`) and the GLM-5.3 and GLM-5.3 Flash TP4
+kernels (`glm5_3_tp4/`, `glm5_3_flash_tp4/`) run their checks in `main()` and
+time the kernel alone (their baseline is the serving engine's layer); the
+merged Qwen3.5 layer (`qwen3_5_moe_tp4/qwen3_5_layer_tp4.py`) is timed against
+its two standalone kernels. The Inkling-2-Small kernels (`inkling2_small/`) run
+inside vLLM and have neither (see their README).
 
 ## File structure
 
@@ -40,6 +46,9 @@ pretuned_kernels/
 ├── nvfp4_gemv_cute/                  # B200 Helion CuTe NVFP4 decode GEMV
 ├── mxfp8_gemm/                       # B200 Triton packed MXFP8 dense GEMM
 ├── mxfp8_gemm_cute/                  # B200 Helion CuTe packed MXFP8 dense GEMM
+├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
+├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
+├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
 ├── projection_rotary/                # B200 CuTe projection + rotary fragment epilogue
 ├── interleaved_swiglu/               # B200 CuTe projection + compact SwiGLU epilogue
 ├── silu_mul_fp8/                     # ported from vLLM (vllm/kernels/helion/ops)
@@ -53,20 +62,32 @@ pretuned_kernels/
 ├── gdn_decode/                       # TPU/Pallas fixed-config recurrent decode
 └── megakernels/
     ├── kda_decode/                   # Kimi-K3 KDA decode sublayer
+    ├── kda_mtp/                      # Kimi-K3 KDA speculative-decoding verify, TP8
     ├── qwen3_8b/                     # Qwen3-8B FP8 and BF16 decode layers, BF16 verify layer
     ├── qwen3_30b_a3b_moe/            # Qwen3-30B-A3B MoE block
+    ├── qwen3_5_moe_tp4/              # Qwen3.5 NVFP4 MoE + all-reduce + RMSNorm, TP4 verify; merged MoE + GDN layer
+    ├── qwen3_5_gdn_tp4/              # Qwen3.5 Gated-DeltaNet mixer, TP4 verify
+    ├── qwen3_5_attn_tp4/             # Qwen3.5 full-attention mixer, TP4 verify
+    ├── glm5_3_tp4/                   # GLM-5.3 NVFP4 TP4 verify (MLA, DSA indexer, MoE) and MTP draft
+    ├── glm5_3_flash_tp4/             # GLM-5.3 Flash NVFP4 TP4 verify (KDA, MLA, MoE, mHC boundary) and MTP draft
     ├── llama32_1b_decode_layer_bf16/ # Llama-3.2-1B BF16 decode and verify layers
     ├── gemma4_a4b_moe/               # Gemma 4 26B-A4B MoE
     ├── gpt_oss_moe/                  # gpt-oss MoE
+    ├── gpt_oss_120b/                 # GPT-OSS-120B decode and EAGLE3 verify layers
     ├── flash_mla/                    # DeepSeek-V3 MLA decode, one request
     ├── deepseek_v3_moe_nvfp4/        # DeepSeek-V3 NVFP4 MoE, decode and verify
     ├── deepseek_v3_moe_nvfp4_tp/     # DeepSeek-V3 NVFP4 MoE + all-reduce + RMSNorm, TP4, decode and verify
     ├── deepseek_v3_attention_nvfp4_tp/
-    └── muse_spark/                   # Muse Spark verify: decoder layer (TP4, TP8), LM head, EP4 MoE
+    ├── muse_spark/                   # Muse Spark verify: decoder layer (TP4, TP8), LM head, EP4 MoE
+    └── inkling2_small/               # Inkling-2-Small TP4 verify layers, served through vLLM
 ```
 
 Each kernel ships with one heuristic file per supported compute capability.
-At runtime Helion picks the file matching the current GPU.
+At runtime Helion picks the file matching the current GPU for AOT kernels.
+The fixed `flash_mla_cute` preset is declared on the public kernel in
+`megakernels/flash_mla/flash_mla.py`; its SM100 heuristic exposes that same
+config and input guard to the benchmark registry. Retune the public preset
+there rather than replacing the discovery file.
 
 | Kernel | Shape sweep | Reference baseline |
 |---|---|---|
@@ -74,6 +95,9 @@ At runtime Helion picks the file matching the current GPU.
 | `softmax` | Triton tutorial `M=4096, N=128*i for i in range(2, 100)` + realistic long-context shapes | `F.softmax` |
 | `layer_norm` | Triton tutorial `M=4096, N=512*i for i in range(2, 32)` + realistic hidden-size shapes | `F.layer_norm` |
 | `rms_norm` | TritonBench `(M=2048, H)` default + NPOT shapes + realistic LLM hidden-size and production-style shapes | `F.rms_norm` |
+| `layer_norm_bwd_cute` | The ten FP32 inputs of TritonBench's layer_norm-bwd that the benchmark runs, `M=4096, N` from 1024 to 15872 (B200 CuTe only) | backward of `F.layer_norm` through autograd |
+| `rms_norm_bwd_cute` | The five FP32 inputs of TritonBench's rms_norm-bwd that the benchmark runs, `M=2048, N` from 1024 to 32768 (B200 CuTe only) | backward of `F.rms_norm` through autograd |
+| `gather_gemv_cute` | The four inputs of TritonBench's gather_gemv: int8 weights of eight `S x S` matrices, two gathered, a bfloat16 vector, `S` from 2048 to 16384 (B200 CuTe only) | `torch.compile` of `w[idx].to(x.dtype) @ x`; the example on Helion's Triton backend |
 | `cross_entropy` | TritonBench/Liger token-vocab sweep + realistic LLM vocabulary shapes | `F.cross_entropy` |
 | `rope` | TritonBench RoPE `(H, T)` defaults with exact shape buckets and `H8192_T2048` fallback | eager RoPE reference |
 | `scaled_mm` | vLLM Qwen3 FP8 `(K, N)` weight shapes at small token counts `M in {16, 64}` | `torch._scaled_mm` |
@@ -96,19 +120,63 @@ At runtime Helion picks the file matching the current GPU.
 | `causal_conv1d` | TPU decode `N=512, H=4, D=128, W=4` | tpu-inference `ragged_causal_conv1d` |
 | `gdn_decode` | TPU decode `N=512, H=2, K=V=128` | tpu-inference `fused_decoding_gdn` |
 | `kda_decode` | Kimi-K3 BF16/FP32-state decode, hidden 7168, B1/B2/B4/B8/B16, TP8/H12 and TP16/H6 | vLLM native fused decode (H12) and Triton fallback (H6), with matched projections |
+| `kda_mtp_verify` | Kimi-K3 speculative-decoding verify, TP8/H12, one request of 8 draft tokens, ReplaySSM cache ring (Gluon, GB200/GB300) | SGLang's verify path (`main()`) and sgl-nvidia-mega (`mega_compare.py`, needs `SGL_NVIDIA_MEGA` and SGLang) |
 | `qwen3_decode_layer` | Qwen3-8B FP8 batch-1 decode, context 8192, 128 attention splits | compiled vLLM `Qwen3DecoderLayer` with default backends |
 | `qwen3_decode_layer_bf16` | Qwen3-8B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `Qwen3DecoderLayer` with default backends |
 | `llama32_1b_decode_layer_bf16` | Llama-3.2-1B BF16 batch-1 decode, contexts 576 and 1088 (B2/B4 configs checked, not benchmarked) | compiled vLLM `LlamaDecoderLayer` with default backends |
 | `qwen3_30b_a3b_moe` | Qwen3-30B-A3B BF16 MoE block (RMSNorm, router, top-8 experts, residual), batch 1 | vLLM's compiled RMSNorm + `Qwen3MoeSparseMoeBlock` with default backend selection (its residual add is fused into the next layer) |
-| `flash_mla` | DeepSeek-V3 MLA decode, one request, 16 heads (TP8), context 1024 (checked up to 64K) | FlashInfer TRT-LLM-gen MLA decode, as vLLM's decode CUDA graph calls it (`max_seq_len` = `max_model_len`) |
+| `flash_mla` | DeepSeek-V3 MLA decode, one request, 16 heads (TP8), context 1024 (checked up to 64K); shipped Triton preset | FlashInfer TRT-LLM-gen MLA decode, as vLLM's decode CUDA graph calls it (`max_seq_len` = `max_model_len`) |
+| `flash_mla_cute` | Same decode on B200: one query token, a contiguous (1, 1024) int32 block table, 16-byte aligned query and KV pointers, int32 indexing (at most 2³¹ − 1 KV elements), and compiler support for CUDA cooperative groups. Materialize lazy negative views first. | Shipped Helion Triton preset and FlashInfer TRT-LLM-gen, measured with the same graph timer |
 | `deepseek_v3_moe_nvfp4_tp` | DeepSeek-V3 NVFP4 MoE batch-1 decode at TP4, fused all-reduce + residual + RMSNorm | vLLM's router kernel + FlashInfer MoE (PDL) + FlashInfer fused all-reduce/RMSNorm |
+| `gpt_oss_decode_layer` | GPT-OSS-120B MXFP4 batch-1 decode layer, positions 1000 and 4000, sliding-window and full attention | FP32 PyTorch reference (check); timed alone (it replaces SGLang's per-layer launches) |
+| `gpt_oss_verify_layer` | GPT-OSS-120B EAGLE3 verify layer, 4 tokens, positions 400 and 4000, sliding-window and full attention | FP32 PyTorch reference (check); timed alone |
+| `qwen3_5_moe_tp4` | Qwen3.5-397B-A17B NVFP4 MoE (512 experts, top 10, shared expert) + all-reduce + residual + RMSNorm at TP4, 7-token verify window | torch reference on the logical weights (check); timed alone with cold weights |
+| `qwen3_5_gdn_mixer_tp4` | Qwen3.5 Gated-DeltaNet mixer (in_proj to the next RMSNorm) at TP4, 7-token verify window | SGLang's target-verify kernels per stage, torch for the projections and the all-reduce + norm (check); SGLang's stock sequence without the all-reduce (timing) |
+| `qwen3_5_attn_mixer_tp4` | Qwen3.5 full-attention mixer (FP8 paged KV cache) at TP4, 7-token verify window, committed contexts 2048 and 8192 | SGLang's target-verify kernels per stage (`trtllm_mha`), torch for the FP8 projections and the all-reduce + norm (check); SGLang's stock sequence without the all-reduce (timing) |
+| `qwen3_5_layer_tp4` | The Qwen3.5 MoE and the next layer's GDN mixer as one launch | the two standalone kernels (bitwise check and timing) |
+| `glm5_3_tp4` | GLM-5.3 NVFP4 at TP4, 6-token verify window: MLA prologue, sparse MLA + o_proj + all-reduce + norm, DSA indexer logits, MoE + all-reduce + norm; MTP draft input and LM head | torch references on synthetic weights (check); timed with cold weights, alone or (draft input, LM head) against the stock chain (README: served in SGLang) |
+| `glm5_3_flash_tp4` | GLM-5.3 Flash NVFP4 at TP4, 6-token verify window: KDA, MLA prologue + pooled DSA indexer, sparse MLA + o_proj, MoE and dense MLP, each with the all-reduce and the mHC layer boundary; MTP draft layer and LM head | torch references on synthetic weights (check); timed with cold weights, alone or (LM head) against the stock chain (README: served in SGLang) |
+| `inkling2_small` | Inkling-2-Small TP4 / EP4 verify, 8 rows, local / block / global attention layers and NVFP4 / MXFP8 MoE | the stock vLLM Inkling 2 path, end to end in vLLM |
 | `gemma4_a4b_moe` | Gemma 4 26B-A4B BF16 batch-1 MoE | vLLM Gemma 4 router + fused MoE with default backend selection |
+| `gemma4_a4b_moe_cute` | Gemma 4 26B-A4B, batch one, three routes on a 148-SM B200 | Shipped Helion Triton preset, using the same inputs and cold-L2 CUDA graph timer |
+
+The nightly B200 sweep reports both MLA rows. To run just the CuTe comparison, use `python pretuned_kernels/run.py --kernels flash_mla_cute --hardware b200`. The CuTe B200 pull-request tests separately replay the preset against the FP32 reference with changed lengths and signed page IDs; on GitHub Actions these tests fail if the SM100 NVRTC/cooperative-groups prerequisite is unavailable. They do not require FlashInfer.
 
 Most kernels additionally benchmark against `torch.compile` of the listed
 PyTorch baseline (a speedup-comparison baseline only -- correctness is checked
 against the eager reference). The grouped-GEMM entries instead use the named
 CUDA references in the table. The headline speedup is Helion vs the *fastest*
 available baseline, and the per-kernel dropdown reports every baseline.
+
+`layer_norm_bwd_cute` and `rms_norm_bwd_cute` do not define a kernel. Each
+compiles the backward kernel of its example (`examples/layer_norm.py`,
+`examples/rms_norm.py`), which TritonBench runs, for the CuTe backend, so the
+repository has one definition of it (`_example_kernel.py` builds such an
+entry). Their heuristic files hold the config that a cold search selected for
+each of the benchmark's inputs (contiguous FP32 tensors); any other input
+searches as the example's kernel does, and so does a call whose tensors the
+backend declines the table's config for. Their benchmark times what TritonBench
+times, a backward call through autograd without CUDA graphs that clears the
+leaves' gradients first, where the host's time in the call counts. (One
+difference: for layer norm the benchmark's timer drops the gradient of `x`
+before its clock starts, and the entry's call drops it with the others.)
+The calls at the small inputs are host-bound and read up to twice their time
+for seconds at a stretch, so every call reports the median of seven readings
+(`run_sweep(rounds=...)`). At the two smallest RMS norm inputs the backward of
+`F.rms_norm`, which runs no Python, is faster than a call of the Helion
+kernel through a Python autograd function.
+
+`gather_gemv_cute` is such an entry for the kernel of `examples/gather_gemv.py`:
+the config that a cold search selected for each of the four inputs of
+TritonBench's gather_gemv (contiguous int8 weights of eight matrices, two 64-bit
+indices, a bfloat16 vector, the data of the weights and of the vector at
+16-byte boundaries), and a search for any other input. Its benchmark
+times the benchmark's own tensors under CUDA graphs. Its baselines are
+`torch.compile` of the eager expression, the fastest of the benchmark's
+implementations, and the same example on Helion's Triton backend with the
+configs of its own cold searches, which is faster than that at the three larger
+inputs. The eager expression is not timed: it copies the gathered matrices and
+converts the copy.
 
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both
@@ -142,9 +210,23 @@ results against that production layer. When vLLM selects DeepGEMM, it also
 rounds dynamic activation scales to UE8M0; the Helion kernel retains its FP32
 activation scales, so the comparison is not instruction-for-instruction.
 
-The model-region benchmarks measure each captured implementation sequentially,
-with a fresh thermal warmup and cold-L2 samples, so one implementation's graph
-does not perturb the other's measurement.
+For batch-one Gemma 4 A4B on a 148-SM B200, the optional [CuTe preset](megakernels/gemma4_a4b_moe/gemma4_a4b_moe_cute.py)
+uses one fixed B200 schedule. Its adjacent
+[SM100 config](megakernels/gemma4_a4b_moe/_helion_aot_gemma4_a4b_moe_cute_cuda_sm100.py)
+contains a single `CONFIG` dictionary that the wrapper passes to
+`@helion.kernel`. The preset was measured with aligned, row-major operands,
+each in its own storage. Direct calls check that contract. With `torch.compile`, Inductor checks the
+preset when binding and then runs its generated wrapper. It does not repeat
+the Python storage check on replay. The nine operands are read-only and the
+seven results come from fresh allocations.
+Its whole-kernel `fast_math=True` setting permits approximate exp, division,
+tanh and rsqrt (including flush-to-zero) and relaxed BF16 MMA accumulation.
+This also affects FP32 routing weights. Import `gemma4_a4b_moe_cute` directly;
+the existing `gemma4_a4b_moe` kernel and its benchmark row still use Triton.
+
+The Gemma CuTe row warms the GPU once per route. It then rotates and reverses
+the order of the CuTe and Triton graph replays, clearing L2 before each
+timed replay.
 
 The kernels ported from vLLM (`vllm/kernels/helion/ops`) benchmark each fused
 Helion kernel under CUDA graphs against a torch-native (unfused, eager)
@@ -186,6 +268,18 @@ the included shape set:
 cd pretuned_kernels/softmax
 python softmax.py
 ```
+
+The tensor-parallel modules (`deepseek_v3_*_tp/`, `muse_spark/`,
+`qwen3_5_*_tp4/`, `glm5_3_tp4/`, `glm5_3_flash_tp4/`) run under `torchrun` on
+four local GPUs (the Muse Spark layer also on eight); their module docstrings
+give the command.
+
+Run the Gemma CuTe benchmark from the repository root with
+`python -m pretuned_kernels.megakernels.gemma4_a4b_moe.gemma4_a4b_moe_cute`.
+For both dashboard rows, use
+`python pretuned_kernels/run.py --hardware b200 --kernels gemma4_a4b_moe,gemma4_a4b_moe_cute`.
+The original Triton row includes its vLLM comparison; the CuTe row compares
+the two public Helion implementations on the same three routing cases.
 
 The external grouped-GEMM references need explicit pinned checkouts:
 

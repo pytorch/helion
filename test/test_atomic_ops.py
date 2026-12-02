@@ -16,6 +16,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
@@ -1150,7 +1151,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         torch.testing.assert_close(buffer[4:], torch.zeros_like(buffer[4:]))
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_release_acquire_atomics_sync_program(self):
@@ -1243,7 +1244,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
             self.assertEqual(code.find(barrier_call, atomic) != -1, after)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_row_release_acquire_atomics_with_several_rows_per_thread(self):
@@ -1311,7 +1312,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
                     self.assertLess(fence, code.index(".load()", atomic))
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_per_element_release_acquire_atomics_sync_program(self):
@@ -1433,7 +1434,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_release_atomic_in_branch(self):
@@ -6385,13 +6386,19 @@ class TestFragmentPrivateScalarLoopNative(TestCase):
                     cute_fragment_threads=128,
                     cute_fragment_private_scalar_loops=True,
                 )
-                expected = torch.tensor(0.0, dtype=torch.float32, device=DEVICE)
-                for column in range(begin, end):
-                    if 0 <= column < x.size(1):
-                        expected = expected + x[0, column]
-                torch.testing.assert_close(result, expected.reshape(1), rtol=0, atol=0)
+                expected = _private_loop_sum_reference(x, begin, end)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
                 torch.testing.assert_close(x, before, rtol=0, atol=0)
                 self.assertEqual(int(counter[0]), 3)
+
+
+def _private_loop_sum_reference(x: torch.Tensor, begin: int, end: int) -> torch.Tensor:
+    # Unmasked scalar indices use Python's signed range; outside it the
+    # fragment adds zero. Sum in the same order as the scalar loop.
+    expected = x.new_zeros((1,))
+    for column in range(max(begin, -x.size(1)), min(end, x.size(1))):
+        expected = expected + x[0, column]
+    return expected
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -6438,13 +6445,8 @@ class TestFragmentPrivateMaskedLoopCPU(unittest.TestCase):
                         scalar_args={"begin": begin, "end": end},
                         lane_order=list(reversed(range(32))),
                     )
-                    expected = torch.tensor(0.0, dtype=torch.float32)
-                    for column in range(begin, end):
-                        if 0 <= column < x.size(1):
-                            expected = expected + x[0, column]
-                    torch.testing.assert_close(
-                        result, expected.reshape(1), rtol=0, atol=0
-                    )
+                    expected = _private_loop_sum_reference(x, begin, end)
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
                     self.assertEqual(int(counter[0]), 3)
 
 
@@ -16245,7 +16247,7 @@ class TestDerivedFrameSnapshotsCPU(unittest.TestCase):
 
 
 @onlyBackends(["cute"])
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 class TestDerivedFrameSnapshotsNative(unittest.TestCase):
     @skipUnlessCuteAvailable("requires CuTe DSL")
     def test_typed_snapshot_keys_across_nested_frames(self):

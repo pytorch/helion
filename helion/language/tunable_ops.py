@@ -408,7 +408,12 @@ def _codegen_tunable(state: CodegenState) -> ast.AST:
     name = state.proxy_arg(0)
     assert isinstance(name, str)
     config_value = state.config[name]
-    assert isinstance(config_value, (int, float, bool))
+    if not isinstance(config_value, (int, float, bool)):
+        # register_tunable() checks the type of the fragment's default only.
+        raise exc.InvalidConfig(
+            f"tunable {name!r} must be an int, a float or a bool, got "
+            f"{config_value!r} ({type(config_value).__name__})"
+        )
     if not state.codegen.on_device:
         # Host registration executes outside the backend's IR context.
         return expr_from_string(constant_repr(config_value))

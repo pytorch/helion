@@ -27,6 +27,7 @@ from .....autotuner.compiler_coverage import CoverageWitness
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
+from ...cooperative_grid_init import grid_init_carrier
 from ...grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
 from ...grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
 from ...grouped_row_union import LEGACY_SCHEDULE
@@ -41,6 +42,9 @@ from ...grouped_row_union import TRANSPOSED_SCHEDULE
 from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..config_keys import GRID_INIT_KEY
+from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
+from ..config_keys import REUSE_INDEXED_INPUT_KEY
 from ..fragment_knobs import CuteFragmentAtomicAggregationHeuristic
 from ..fragment_knobs import CuteFragmentAtomicConsumerFusionHeuristic
 from ..fragment_knobs import CuteFragmentBatchedLoadsHeuristic
@@ -59,6 +63,7 @@ from ..fragment_knobs import CuteFragmentReductionHeuristic
 from ..fragment_knobs import CuteFragmentRegisterLoadsHeuristic
 from ..fragment_knobs import CuteFragmentRegisterProducersHeuristic
 from ..fragment_knobs import CuteFragmentRegisterSnapshotsHeuristic
+from ..fragment_knobs import CuteFragmentRowCarryHeuristic
 from ..fragment_knobs import CuteFragmentScanExportsHeuristic
 from ..fragment_knobs import CuteFragmentScanHeuristic
 from ..fragment_knobs import CuteFragmentSkipZeroAtomicsHeuristic
@@ -89,6 +94,7 @@ from ..fragment_knobs import register_fragment_reduction_coverage
 from ..fragment_knobs import register_fragment_register_loads_coverage
 from ..fragment_knobs import register_fragment_register_producers_coverage
 from ..fragment_knobs import register_fragment_register_snapshots_coverage
+from ..fragment_knobs import register_fragment_row_carry_coverage
 from ..fragment_knobs import register_fragment_scan_coverage
 from ..fragment_knobs import register_fragment_scan_exports_coverage
 from ..fragment_knobs import register_fragment_skip_zero_atomics_coverage
@@ -166,6 +172,7 @@ from .cute_fragment_threads import CuteFragmentThreadsHeuristic
 from .cute_fragment_threads import register_fragment_threads_coverage
 from .cute_fragment_warp_scan import register_gather_warp_scan_coverage
 from .cute_full_chunk_row import CuteFullChunkRowHeuristic
+from .cute_gathered_bf16_mma import CuteGatheredBf16MmaSeed
 from .cute_gemv_fragment_mma import CuteGemvFragmentMmaHeuristic
 from .cute_gemv_ring_mma import CuteGemvRingMmaHeuristic
 from .cute_grouped_rna import CuteGroupedRnaHeuristic
@@ -279,6 +286,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteTileVecWarpReduceHeuristic,
     CuteTileVecWarpPerRowHeuristic,
     CuteTilePackWarpPerRowHeuristic,
+    CuteGatheredBf16MmaSeed,
     CuteGemvFragmentMmaHeuristic,
     CuteGemvRingMmaHeuristic,
     CuteColumnReductionHeuristic,
@@ -302,6 +310,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteFragmentThreadsHeuristic,
     CuteFragmentPrivateScalarLoopsHeuristic,
     CuteFragmentRegisterLoadsHeuristic,
+    CuteFragmentRowCarryHeuristic,
     CuteFragmentWarpResultsHeuristic,
     CuteFragmentProducerCacheHeuristic,
     CuteFragmentWarpScanHeuristic,
@@ -377,10 +386,91 @@ def register_seed_facts(
     """Backend-wide correctness facts registered before any seed is built."""
     # Imported here: computed_fragment reaches device_ir, which needs the
     # ``helion`` package this registry is imported while initializing.
+    from ...analysis.indexed_row_epilogue import indexed_row_epilogue
+    from ...analysis.indexed_row_phases import indexed_row_phases
     from ...computed_fragment import computed_fragment_specialization_facts
 
     # The appended families outside the ranked tuple register their facts
     # here, the ranked ones through their own ``register_facts``.
+    from ...ordered_column_sum import column_sum_roots
+    from ...ordered_column_sum import has_column_sum_structure
+    from ...single_row_publication import publication_roots
+    from ...warp_row_partition import row_sum_roots
+
+    if (
+        env.config_spec.cute_staged_indexed_row_axes
+        and device_ir.host_function is not None
+    ):
+        with device_ir.host_function:
+            sites = indexed_row_phases(env, device_ir)
+            env.config_spec.cute_reusable_row_inputs = {
+                site.row_axis: site.invariant_rows
+                for site in sites
+                if site.invariant_rows
+            }
+            from ...early_indexed_input import immutable_input
+
+            early = [
+                s.row_axis
+                for s in sites
+                if immutable_input(env, device_ir, s, allow_unbound=True)
+            ]
+            env.config_spec.cute_early_indexed_axis = (
+                early[0] if len(early) == 1 else None
+            )
+            env.config_spec.cute_indexed_row_epilogue_axes = tuple(
+                (
+                    site.row_axis,
+                    *device_ir.task_families[
+                        device_ir.root_ids.index(pair.consumer)
+                    ].logical_axis_order,
+                )
+                for site in sites
+                if (pair := indexed_row_epilogue(env, device_ir, site)) is not None
+            )
+    env.config_spec.cute_column_sum_structure = has_column_sum_structure(env, device_ir)
+    env.config_spec.cute_ordered_column_sum_roots = column_sum_roots(env, device_ir)
+    from ...analysis.selection_handoff import match_selection_handoff
+    from ...analysis.selection_handoff import selection_structure
+    from ...packed_row_publication import possible_row_rms
+
+    env.config_spec.cute_selection_handoff_structure = selection_structure(
+        env, device_ir
+    )
+    if (
+        env.config_spec.cute_selection_handoff_structure
+        and device_ir.host_function is not None
+    ):
+        with device_ir.host_function:
+            pair = match_selection_handoff(env, device_ir)
+            if pair is not None:
+                env.config_spec.cute_selection_handoff_roots = (
+                    pair.producer,
+                    pair.consumer,
+                )
+    env.config_spec.cute_packed_publication_pattern = possible_row_rms(device_ir)
+    env.config_spec.cute_single_row_publication_roots = publication_roots(
+        env, device_ir
+    )
+    env.config_spec.cute_warp_row_reduction_roots = {
+        root: (fact.row_id, fact.k_id, fact.length, fact.reductions)
+        for root, fact in row_sum_roots(env, device_ir).items()
+    }
+    from ...spare_row_prefetch import matrix_for_row
+
+    witnessed = [
+        root
+        for root in env.config_spec.cute_warp_row_reduction_roots
+        if matrix_for_row(env, device_ir, root, allow_unbound=True) is not None
+    ]
+    env.config_spec.cute_spare_row_prefetch_root = (
+        witnessed[0] if len(witnessed) == 1 else None
+    )
+    from ...cooperative_row_normalization import terminal_column
+
+    env.config_spec.cute_normalizable_column = terminal_column(
+        env.config_spec, device_ir
+    )
     return computed_fragment_specialization_facts(
         env, device_ir
     ) | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
@@ -394,6 +484,19 @@ def postprocess_seed_configs(
     The sequence is the historical one: each step sees the complete prefix the
     steps before it produced and appends after it.
     """
+    from ..indexed_row_epilogue import pointwise_epilogue_carrier
+    from ..indexed_row_epilogue import reusable_row_axes
+    from ..indexed_row_epilogue import supports_row_epilogue
+    from .cute_fragment_topk_network import KEY as NETWORK_KEY
+    from .cute_fragment_topk_network import active_network_roots
+    from .cute_row_publication import add_publication_seeds
+    from .cute_staged_indexed_rows import add_direct_packet_seed
+    from .cute_staged_indexed_rows import add_indexed_row_seed
+    from .cute_warp_row_partition import add_singleton_row_seed
+    from .cute_warp_row_partition import insert_warp_row_seed
+
+    configs = insert_warp_row_seed(env, device_ir, configs)
+    configs = add_indexed_row_seed(env, configs)
     configs = add_host_sum_seeds(env, configs)
     configs = add_signed_bitfield_seeds(env, configs)
     configs = interleave_grouped_rna_seeds(dedupe_configs(configs))
@@ -412,12 +515,13 @@ def postprocess_seed_configs(
     )
     if env.config_spec.cute_resident_reduction_blocks:
         # Keep every existing witness in order and expose both summation trees
-        # on the same general resident schedules.
-        for seed in tuple(configs):
-            if seed.config.get("cute_reduction_schedule") in ("resident", "pipelined"):
-                values = deepcopy(seed.config)
-                values["cute_reduction_local_tree"] = True
-                configs.append(Config.from_dict(values))
+        # on the same general resident schedules, where the tree is complete.
+        for seed in CuteResidentReductionHeuristic.local_tree_seeds(
+            env, device_ir, tuple(configs)
+        ):
+            values = deepcopy(seed.config)
+            values["cute_reduction_local_tree"] = True
+            configs.append(Config.from_dict(values))
     # Preserve the complete old prefix. A declared coverage witness below
     # admits the static-layout policy without displacing coupled schedules
     # from a bounded initial population.
@@ -530,6 +634,95 @@ def postprocess_seed_configs(
         env.config_spec.autotuner_heuristics.append(
             CuteRowStreamRetentionHeuristic.name
         )
+    grid_carrier = next(
+        (seed for seed in configs if grid_init_carrier(env.config_spec, seed.config)),
+        None,
+    )
+    configs = add_publication_seeds(env, device_ir, configs)
+    # Append one twin. Prefer the fully parallel carrier when present and
+    # retain every older ordinary seed, including the independent publisher.
+    derived_epilogue: Config | None = None
+    if env.config_spec.cute_indexed_row_epilogue_axes:
+        candidates = sorted(configs, key=lambda c: bool(c.get("cute_parallel_row_sum")))
+        for seed in reversed(candidates):
+            if supports_row_epilogue(env.config_spec, seed):
+                configs.append(
+                    Config.from_dict(seed.config | {INDEXED_ROW_EPILOGUE_KEY: True})
+                )
+                break
+        else:
+            # A model ending after its down projection has no later RMS root
+            # from which to inherit the scalar consumer geometry.
+            for seed in reversed(candidates):
+                carrier = pointwise_epilogue_carrier(env.config_spec, seed)
+                if carrier is not None:
+                    derived_epilogue = Config.from_dict(
+                        carrier | {INDEXED_ROW_EPILOGUE_KEY: True}
+                    )
+                    break
+    configs = add_singleton_row_seed(env, device_ir, configs)
+    if env.config_spec.cute_reusable_row_inputs:
+        for seed in reversed(configs):
+            if reusable_row_axes(env.config_spec, seed):
+                reused = Config.from_dict(seed.config | {REUSE_INDEXED_INPUT_KEY: True})
+                configs.append(reused)
+                # A deferred top-k witness can land on an older scalar carrier.
+                # Offer the shared selection on the same tiled projection, so
+                # both sides of the scheduling tradeoff enter the population.
+                if not reused.get(NETWORK_KEY) and (
+                    active_network_roots(env.config_spec, reused)
+                    & env.config_spec.cute_shared_selection_network_root_ids
+                ):
+                    configs.append(
+                        Config.from_dict(reused.config | {NETWORK_KEY: True})
+                    )
+                break
+    if derived_epilogue is not None:
+        # Keep this independently derived choice after the pre-existing
+        # producer/reuse seeds. Its addition must not silently change their
+        # carriers or introduce a top-k dependency into tail-peel coverage.
+        configs.append(derived_epilogue)
+    from ...cooperative_row_normalization import add_seed as add_normalization_seed
+    from ...early_indexed_input import add_seed as add_early_input_seed
+    from ...ordered_column_sum import add_column_seed
+    from ...selection_handoff import add_seed as add_selection_seed
+    from ...warp_row_unroll import add_unrolled_row_seed
+    from ..staged_projection_grid import add_staged_grid_seeds
+
+    staged = add_column_seed(
+        env, device_ir, add_staged_grid_seeds(env.config_spec, configs)
+    )
+    if (
+        env.config_spec.target_device_capability is not None
+        and env.config_spec.target_device_capability[0] == 10
+        and env.config_spec.cute_packed_publication_pattern
+        and env.config_spec.cute_single_row_publication_roots
+    ):
+        for c in reversed(staged):
+            if c.get("cute_parallel_row_sum"):
+                staged = add_normalization_seed(
+                    env.config_spec,
+                    [
+                        *staged,
+                        Config.from_dict(
+                            c.config | {"cute_packed_row_publication": True}
+                        ),
+                    ],
+                )
+                break
+    staged = add_early_input_seed(env.config_spec, staged)
+    staged = add_unrolled_row_seed(env.config_spec, staged)
+    staged = add_direct_packet_seed(staged)
+    from ...spare_row_prefetch import add_seed as add_spare_row_seed
+
+    configs = add_spare_row_seed(
+        env, device_ir, add_selection_seed(env, device_ir, staged)
+    )
+    if grid_carrier is not None:
+        configs.append(
+            Config.from_dict(deepcopy(grid_carrier.config) | {GRID_INIT_KEY: True})
+        )
+        env.config_spec.autotuner_heuristics.append("in_kernel_grid_init")
     return configs
 
 
@@ -967,6 +1160,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
         env, device_ir, resource_carrier=resource_carrier
     )
     register_fragment_threads_coverage(
+        env, device_ir, resource_carrier=resource_carrier
+    )
+    register_fragment_row_carry_coverage(
         env, device_ir, resource_carrier=resource_carrier
     )
     register_fragment_register_loads_coverage(

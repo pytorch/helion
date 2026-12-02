@@ -449,6 +449,32 @@ stg_bf16 = ptx_op(
     doc="One fp32 value rounded (RN) to bf16 and stored (2-byte aligned).",
 )
 
+stg_cs_f32 = ptx_op(
+    "stg_cs_f32",
+    "st.global.cs.f32 [$0], $1;",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.global.cs.f32`` of one fp32 value: ``stg_f32`` with the "
+        "streaming cache operator (evict-first), for an output written once."
+    ),
+)
+
+stg_cs_bf16 = ptx_op(
+    "stg_cs_bf16",
+    "{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; st.global.cs.b16 [$0], h; }",
+    (cutlass.Int64, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "One fp32 value rounded (RN) to bf16 and stored with the streaming "
+        "cache operator (``st.global.cs``, evict-first): the bits "
+        "``stg_bf16`` and the DSL's cast and store write, for an output "
+        "written once."
+    ),
+)
+
 stg_v2_f32 = ptx_op(
     "stg_v2_f32",
     "st.global.v2.f32 [$0], {$1, $2};",
@@ -508,6 +534,32 @@ ldcg_f32 = ptx_op(
     doc=(
         "``ld.global.cg.f32``: the fp32 at the address from L2 (another "
         "CTA's partial; never a stale L1 line)."
+    ),
+)
+
+ldcg_v2_f32 = ptx_op(
+    "ldcg_v2_f32",
+    "ld.global.cg.v2.f32 {$0, $1}, [$2];",
+    (cutlass.Int64,),
+    (cutlass.Float32, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.global.cg.v2.f32``: two consecutive fp32 values from L2 "
+        "(another CTA's partial; 8-byte aligned)."
+    ),
+)
+
+ldcg_v4_f32 = ptx_op(
+    "ldcg_v4_f32",
+    "ld.global.cg.v4.f32 {$0, $1, $2, $3}, [$4];",
+    (cutlass.Int64,),
+    (cutlass.Float32, cutlass.Float32, cutlass.Float32, cutlass.Float32),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.global.cg.v4.f32``: four consecutive fp32 values from L2 "
+        "(another CTA's partial; 16-byte aligned)."
     ),
 )
 
@@ -730,7 +782,8 @@ l2_policy_evict_first = ptx_op(
     memory=False,
     doc=(
         "``createpolicy.fractional.L2::evict_first``: the cache-policy word of "
-        "streamed operand packets read once."
+        "streamed operand packets read once, and of a balanced launch's "
+        "partial stores."
     ),
 )
 
@@ -1222,5 +1275,119 @@ ld_acquire_gpu_u32 = ptx_op(
     doc=(
         "``ld.acquire.gpu`` of the u32 at the address (the peers' writes "
         "released before their arrivals are visible afterwards), unsigned."
+    ),
+)
+
+atom_add_acq_rel_gpu_u32 = ptx_op(
+    "atom_add_acq_rel_gpu_u32",
+    "atom.add.acq_rel.gpu.global.u32 $0, [$1], $2;",
+    (cutlass.Int64, cutlass.Uint32),
+    (cutlass.Uint32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``atom.add.acq_rel.gpu`` on the u32 at the address: the value before "
+        "the add. The arrival releases this thread's earlier writes and "
+        "acquires those every earlier arrival released."
+    ),
+)
+
+ld_relaxed_gpu_u32 = ptx_op(
+    "ld_relaxed_gpu_u32",
+    "ld.relaxed.gpu.global.u32 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Uint32,),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``ld.relaxed.gpu`` of the u32 at the address: an atomic read of a "
+        "counter other CTAs add to, never served from a stale L1 line."
+    ),
+)
+
+stg_u32_l2 = ptx_op(
+    "stg_u32_l2",
+    "st.global.L2::cache_hint.u32 [$0], $1, $2;",
+    (cutlass.Int64, cutlass.Uint32, cutlass.Int64),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.global.L2::cache_hint.u32``: one u32 (a counter no other thread "
+        "still uses) under an L2 cache policy (``l2_policy_evict_last``)."
+    ),
+)
+
+stg_f32_l2 = ptx_op(
+    "stg_f32_l2",
+    "st.global.L2::cache_hint.f32 [$0], $1, $2;",
+    (cutlass.Int64, cutlass.Float32, cutlass.Int64),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.global.L2::cache_hint.f32``: ``stg_f32`` under an L2 cache "
+        "policy word (``l2_policy_evict_last``), for an output whose lines "
+        "should stay in L2."
+    ),
+)
+
+stg_bf16_l2 = ptx_op(
+    "stg_bf16_l2",
+    (
+        "{ .reg .b16 h; cvt.rn.bf16.f32 h, $1; "
+        "st.global.L2::cache_hint.b16 [$0], h, $2; }"
+    ),
+    (cutlass.Int64, cutlass.Float32, cutlass.Int64),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "One fp32 value rounded (RN) to bf16 and stored under an L2 cache "
+        "policy word (``l2_policy_evict_last``): the bits ``stg_bf16`` and "
+        "the DSL's cast and store write, for an output whose lines should "
+        "stay in L2."
+    ),
+)
+
+stg_v2_f32_l2 = ptx_op(
+    "stg_v2_f32_l2",
+    "st.global.L2::cache_hint.v2.f32 [$0], {$1, $2}, $3;",
+    (cutlass.Int64, cutlass.Float32, cutlass.Float32, cutlass.Int64),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.global.L2::cache_hint.v2.f32``: two consecutive fp32 values "
+        "(8-byte aligned) under an L2 cache policy."
+    ),
+)
+
+stg_v4_f32_l2 = ptx_op(
+    "stg_v4_f32_l2",
+    "st.global.L2::cache_hint.v4.f32 [$0], {$1, $2, $3, $4}, $5;",
+    (
+        cutlass.Int64,
+        cutlass.Float32,
+        cutlass.Float32,
+        cutlass.Float32,
+        cutlass.Float32,
+        cutlass.Int64,
+    ),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``st.global.L2::cache_hint.v4.f32``: four consecutive fp32 values "
+        "(16-byte aligned) under an L2 cache policy."
+    ),
+)
+
+cp_bulk_global_to_shared = ptx_op(
+    "cp_bulk_global_to_shared",
+    "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [$0], [$1], $2, [$3];",
+    (SharedPointer, cutlass.Int64, cutlass.Int32, SharedPointer),
+    side_effects=True,
+    memory=True,
+    doc=(
+        "``cp.async.bulk`` of a contiguous byte range of global memory into "
+        "this CTA's shared memory (smem, address, bytes, mbarrier): both "
+        "16-byte aligned and the size a multiple of 16; the bytes complete "
+        "on the mbarrier, which the issuer told to expect them."
     ),
 )

@@ -344,7 +344,8 @@ def test_a_row_the_thread_fit_trims_turns_the_knob_off(
         pytest.param(96, 96, False, False, None, id="exact"),
         pytest.param(64, 96, False, False, "64 threads", id="trimmed-by-the-budget"),
         pytest.param(32, 96, False, False, "32 threads", id="capped-at-a-warp"),
-        pytest.param(96, 96, True, False, "resident in registers", id="resident"),
+        pytest.param(96, 96, True, False, None, id="resident"),
+        pytest.param(64, 96, True, False, "64 threads", id="resident-trimmed"),
         pytest.param(
             96, 96, False, True, "runs on another block's threads", id="shared-axis"
         ),
@@ -360,7 +361,9 @@ def test_the_emitter_refuses_a_row_its_threads_do_not_cover(
     # What normalization admits the emitter checks again on the threads that
     # survived the budget: anything short of one exact vector per thread
     # (threads trimmed by the tile axes, an indexed reduction's warp cap, a
-    # resident or shared-axis row) would address past the row.
+    # shared-axis row) would address past the row.  A resident row's lanes
+    # are its registers', whole lanes of the requested threads
+    # (``resident_row_layout``); trimmed threads would not cover it either.
     emitter = cast("Any", object.__new__(CutePersistentReductionEmitter))
     emitter.strategy = SimpleNamespace(
         _thread_count=threads,

@@ -50,7 +50,7 @@ from ..autotuner.benchmark_prelude import PreludeUnsupported
 from ..autotuner.benchmark_prelude import timed_behind
 from ..autotuner.benchmark_provider import benchmark_prelude_unsupported
 from ..runtime.ref_mode import is_ref_mode_enabled
-from ..runtime.settings import default_autotuner_fn
+from ..runtime.settings import runs_default_search
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -123,7 +123,9 @@ class GraphKernels:
         # A search that cannot time behind a prelude (HELION_AUTOTUNE_L2_FLUSH=0,
         # graph replays, timing in this process, a distributed kernel:
         # benchmark_prelude_unsupported; a custom autotuner, whose provider
-        # may not run one) would refuse it, and one that reads its candidates
+        # may not run one: runs_default_search, which the tuner process's
+        # hook passes, since it runs the default search behind the prelude
+        # it is sent) would refuse it, and one that reads its candidates
         # between CUDA events could not resolve a short kernel behind it
         # (times_short_kernels): the kernel is tuned alone, as without the
         # sequence.
@@ -131,7 +133,7 @@ class GraphKernels:
             after is not None
             and last is not None
             and last[0] == after
-            and bound.settings.autotuner_fn is default_autotuner_fn
+            and runs_default_search(bound.settings.autotuner_fn)
             and benchmark_prelude_unsupported(bound.settings, bound.config_spec, bound)
             is None
             and times_short_kernels(bound)

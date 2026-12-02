@@ -16,6 +16,7 @@ from unittest.mock import patch
 from hypothesis import given
 from hypothesis import settings
 from hypothesis import strategies as st
+import numpy as np
 import pytest
 import torch
 
@@ -2388,6 +2389,73 @@ class TestConfigSpecNormalizedCopy(TestCase):
         self.assertIs(normalized_nested[1], tensor)
 
 
+class _Scale(int):
+    pass
+
+
+class _Index:
+    """An index that is no number: equal only to itself."""
+
+    def __init__(self, value: int) -> None:
+        self.value = value
+
+    def __index__(self) -> int:
+        return self.value
+
+
+_OPAQUE_CHOICES = (1, "wide", _Scale(2))
+
+
+def _scaled_by_choice(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    scale = hl.register_tunable("scale", EnumFragment(choices=_OPAQUE_CHOICES))
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] * scale
+    return out
+
+
+class TestConfigValueEdgeCases(TestCase):
+    def test_loop_order_with_an_entry_that_is_no_index_is_invalid(self) -> None:
+        """An entry that is not hashable raised a TypeError from the set the
+        check builds, which the callers that ask about one config of a batch
+        (``BoundKernel.has_compiled_config``) do not catch."""
+        spec = ConfigSpec(backend=TritonBackend())
+        spec.loop_orders.append(LoopOrderSpec([0, 1]))
+        for value in ([0, []], [{}, 1], [1.0, 0.0], [0, 0], [0, 2]):
+            with self.subTest(value=value), self.assertRaises(exc.InvalidConfig):
+                spec.normalize(helion.Config(loop_orders=[value]))
+        # A tuple of ints normalizes, and bools and numpy integers, which
+        # index as ints, stay accepted: a config built in code may hold them.
+        # They are stored as the ints they index as.
+        for value in (
+            (1, 0),
+            [True, False],
+            [np.int64(1), np.int64(0)],
+            [_Index(1), _Index(0)],
+        ):
+            config = helion.Config(loop_orders=[value])
+            spec.normalize(config)
+            self.assertEqual(config.loop_orders, [[1, 0]])
+            self.assertEqual([type(i) for i in config.loop_orders[0]], [int, int])
+
+    @skipIfRefEager("ref eager mode generates no code")
+    def test_tunable_choice_that_is_no_scalar_is_an_invalid_config(self) -> None:
+        """``hl.register_tunable`` checks the type of the fragment's default
+        only; a config that selects a choice of another type failed an
+        assert in code generation."""
+        bound = cpu_bind(helion.kernel(_scaled_by_choice), (torch.empty(64),))
+        self.assertIn("scale = 1", bound.to_code(helion.Config(block_sizes=[16])))
+        with self.assertRaisesRegex(
+            exc.InvalidConfig, "tunable 'scale' must be an int, a float or a bool"
+        ):
+            bound.to_code(helion.Config(block_sizes=[16], scale="wide"))
+        # A value of a subclass of int compiles as it did.
+        self.assertIn(
+            "scale = 2",
+            bound.to_code(helion.Config(block_sizes=[16], scale=_Scale(2))),
+        )
+
+
 class TestCuteTcgen05ConfigSpecSplit(TestCase):
     @staticmethod
     def _make_cute_tcgen05_spec():
@@ -3675,10 +3743,10 @@ class TestCuteTcgen05ConfigSpecSplit(TestCase):
             patch("helion._compat._supports_tensor_descriptor", return_value=True),
             # Patch the helion seam: torch.cuda.get_device_capability is
             # memoized behind _target_device_capability (is_hip / _is_hip
-            # pattern), so config_spec's get_target_device_capability() must
+            # pattern), so the CuTe search surface's capability must
             # be patched at the wrapper, not the cached torch query.
             patch(
-                "helion._compiler.cute.autotune.search_surface.get_target_device_capability",
+                "helion._compat.target_device_capability",
                 return_value=(9, 0),
             ),
         ):

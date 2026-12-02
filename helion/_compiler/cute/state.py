@@ -39,6 +39,7 @@ from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from typing import Hashable
 
     import sympy
     import torch
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
     from .chunk_recurrence import CuteChunkRecurrencePlan
     from .collective_matmul import CollectiveMmaSite
     from .completed_matmul_sum import CompletedMatmulSum
+    from .cooperative_row_normalization import NormalizedRow
+    from .cooperative_row_normalization import PublishedPairs
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
     from .cute_flash_bwd import AttentionBwdMatch
     from .cute_flash_gated import GatedAttentionMatch
@@ -73,15 +76,18 @@ if TYPE_CHECKING:
     from .device_state import Tcgen05EpiRowPrefetch
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
+    from .early_indexed_input import Prelude
     from .epilogue_fanout import FanoutStore
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
     from .flex_match import FlexMatch
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .gdn_recurrence import CuteGdnRecurrencePlan
+    from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
+    from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
     from .resident_sequence import SequenceRegion
@@ -91,6 +97,7 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .warp_row_unroll import WarpRowUnroll
 
 
 # ---------------------------------------------------------------------------
@@ -118,6 +125,11 @@ class CuteEnvState:
     hint_sized_reduction_extents: set[sympy.Expr] = dataclasses.field(
         default_factory=set
     )
+    # The descriptors of the hint-sized reduction extents of the configs that
+    # the binding's search has compiled (``runtime_hooks.register_compiled``;
+    # ``CuteBackend.autotune`` empties it), for the search that ends without
+    # a config (``runtime_hooks.register_outgrown_reduction_extents``).
+    searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
@@ -228,6 +240,11 @@ class CuteCodegenState:
     # (``append_device_remainder_fills``); their host statements are dropped
     # when the host wrapper is finalized.
     remainder_fills: list[RemainderFill] = dataclasses.field(default_factory=list)
+    # The host statements whose ``sum(0)`` calls the kernel computes
+    # (``host_partial_sums.reserve_device_partial_sums``) and the device
+    # statements that do it, appended once the body is otherwise complete.
+    partial_sums: list[PartialSumStatement] = dataclasses.field(default_factory=list)
+    partial_sum_epilogue: tuple[str, ...] = ()
     # ``resident_while_plan``'s memo for this pass's graph copies, which die
     # with the pass (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -491,6 +508,9 @@ class CuteFlashState:
 class CuteLaneState:
     """Lane loops, thread axes and the launch shape (``cute_state.lanes``)."""
 
+    # Original schedule induction variables. Rewrite their Int64 ranges only
+    # after the footprint and vector-tail passes have seen the logical loop.
+    wide_pid_loops: set[str] = dataclasses.field(default_factory=set)
     # Physical (axis, thread extent) for grid index/base assignments.
     # The launcher consults only names that survive final AST lowering;
     # this does not depend on blocked/strided index-expression spelling.
@@ -675,6 +695,34 @@ class CuteLaneState:
     # cross-warp reductions for (None when it rewrote nothing); the
     # launcher refuses to emit a different ``block=`` for such a body.
     shared_reduce_launch_block: tuple[int, int, int] | None = None
+    # A warp-local fragment consumes, but does not set, the final CTA dimensions.
+    shared_fragment_uses_warps: bool = False
+    # Minimum x threads required by the warp-partitioned row sums in this
+    # kernel. Zero means that no row-sum partition was emitted.
+    warp_row_threads: int = 0
+    # A complete physical warp owns a scalar row; all other warps skip it.
+    has_singleton_warp_rows: bool = False
+    spare_row_witness: tuple[str, str, ast.expr] | None = None
+    pending_warp_row_unrolls: list[WarpRowUnroll] = dataclasses.field(
+        default_factory=list
+    )
+    unrolled_warp_row: bool = False
+    # Exact CTA shapes used to assign independent output columns to threads.
+    ordered_column_dims: set[tuple[int, int, int]] = dataclasses.field(
+        default_factory=set
+    )
+    single_row_publication_dims: set[tuple[int, int, int]] = dataclasses.field(
+        default_factory=set
+    )
+    packed_row_publication: bool = False
+    cooperative_pair_producer: PublishedPairs | None = None
+    cooperative_pair_consumer: NormalizedRow | None = None
+    early_indexed_input: Prelude | None = None
+    parallel_row_sum_anchors: dict[str, RowSumAnchor] = dataclasses.field(
+        default_factory=dict
+    )
+    # Row sweeps proven against an exact number of complete physical warps.
+    warp_row_wave_counts: set[int] = dataclasses.field(default_factory=set)
     # The static ``block=`` the launcher call was emitted with
     # (``CuteBackend.launcher_keyword_args``, which runs ahead of the
     # kernel definition's codegen); None before that call, and for a
@@ -682,6 +730,8 @@ class CuteLaneState:
     # estimates the resident CTAs per SM from it.
     launch_block: tuple[int, int, int] | None = None
     owned_root_block_dims: tuple[int, int, int] | None = None
+    # A folded fragment producer shares the ordinary persistent launch.
+    gathered_phase_threads: int | None = None
     # The fused body may run one CTA per (grid index, lane): the launch
     # grid is the PID strategy's grid times this factor (``tcgen05_split_k``
     # sets it to the split as well).
@@ -690,6 +740,14 @@ class CuteLaneState:
     # is distinct from split-K/fused-grid expansion and never applies to a
     # materialized multi-root phase.
     attention_item_group: int = 1
+    # How that root divides its units among CTAs (``cute_mma_dag_partition``):
+    # other than ``item``, the launch grid is ``min(units, SMs)`` persistent
+    # CTAs rather than one CTA per unit.
+    attention_partition: str = "item"
+    # The proved paired attention body releases this kernel's dependents
+    # from its loader's tail (where it renders ``cute_pdl_release:
+    # loader_tail``), so ``passes.pdl`` places no release of its own.
+    pdl_loader_tail_release: bool = False
     # SASS-level checks the launcher runs on the compiled kernel before
     # its first launch (``helion.runtime.cute.sass_check``), declared by
     # the emitters whose instruction forms the DSL's assembler has
@@ -735,6 +793,7 @@ class CuteRootPlans:
     # current root because its shared memory exceeds the CTA capacity; a
     # generic-lowering refusal of that root is then a config failure.
     fragment_capacity_decline: tuple[int, int] | None = None
+    fragment_packed_decline: bool = False
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None

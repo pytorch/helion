@@ -55,6 +55,8 @@ if TYPE_CHECKING:
             self, bound_kernel: BoundKernel, args: Sequence[object], **kwargs: object
         ) -> BaseAutotuner: ...
 
+    _F = TypeVar("_F", bound=AutotunerFunction)
+
 
 DotPrecision = Literal["tf32", "tf32x3", "ieee", "default", "high", "highest"]
 PrecompileMode = Literal["spawn", "fork"] | None
@@ -355,6 +357,36 @@ def default_autotuner_fn(
             autotuner_factory(), autotuner_factory=autotuner_factory
         )
     return cache_cls(autotuner_factory(), autotuner_factory=autotuner_factory)
+
+
+# The autotuner functions besides default_autotuner_fn that run its search
+# (register_default_search), compared by identity: an autotuner_fn need not
+# be hashable.
+_default_searches: list[AutotunerFunction] = []
+
+
+def register_default_search(autotuner_fn: _F) -> _F:
+    """Count ``autotuner_fn`` as ``default_autotuner_fn`` where a choice
+    depends on the search being the default one (``runs_default_search``):
+    for a function that runs that search elsewhere, as
+    ``helion.inductor.tuner.autotuner_fn`` does in another process. Returns
+    ``autotuner_fn``, for use as a decorator."""
+    if not runs_default_search(autotuner_fn):
+        _default_searches.append(autotuner_fn)
+    return autotuner_fn
+
+
+def runs_default_search(autotuner_fn: AutotunerFunction) -> bool:
+    """Whether ``autotuner_fn`` runs ``default_autotuner_fn``'s search: it is
+    that function or a registered one (``register_default_search``). Choices
+    made for the default search hold for such a function too: the CuTe
+    structural policy (``select_structural_policy``), the AOT bundle's search
+    surface, timing behind a benchmark prelude (helion.inductor's
+    ``kernel_sequence``). Any other function may not search the way they
+    assume."""
+    return autotuner_fn is default_autotuner_fn or any(
+        autotuner_fn is registered for registered in _default_searches
+    )
 
 
 def _get_autotune_random_seed() -> int:

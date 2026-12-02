@@ -38,6 +38,8 @@ from .._utils import prev_power_of_2
 from .._utils import widest_halvable
 from ..exc import InvalidConfig
 from ..runtime.config import _copy_config_structure
+from ..runtime.structural_policy import SelectedConfig
+from ..runtime.structural_policy import StructuralConfig
 from ..runtime.triton.launcher import MAX_CLUSTER_SIZE
 from ..runtime.triton.launcher import get_num_xcd
 from .block_id_sequence import BlockIdSequence
@@ -85,6 +87,16 @@ if TYPE_CHECKING:
     from .search_surface import BackendSearchSurface
 
 log = logging.getLogger(__name__)
+
+
+def _override_entries(
+    overrides: Mapping[str, object] | StructuralConfig | None,
+) -> Mapping[str, object] | None:
+    """``autotune_config_overrides`` as the options they name. A late policy
+    envelope, which a search rejects, still names them."""
+    if isinstance(overrides, StructuralConfig):
+        return overrides.config.config
+    return overrides
 
 
 def _live_log_restriction(feature: str, reason: str, verbose: bool) -> None:
@@ -1224,6 +1236,8 @@ class ConfigSpec:
         if target_device_capability is _TARGET_DEVICE_CAPABILITY_UNSET:
             self.target_device_capability: tuple[int, int] | None = (
                 self.search_surface.default_target_device_capability()
+                if device is None
+                else self.search_surface.default_target_device_capability_for(device)
             )
         else:
             self.target_device_capability = cast(
@@ -1502,9 +1516,35 @@ class ConfigSpec:
         # Whether the kernel runs several phases in one persistent launch
         # (``hl.barrier()`` or an implicit cross-root dependency).
         self.multi_phase: bool = False
+        # Only offer choices representable by the binding's AOT bundle format.
+        self.unversioned_aot_bundle: bool = False
+        # An AOT cache without a structural policy took the binding after it
+        # was made, whatever the kernel's default cache says
+        # (``Cache[Search]``, a direct construction).  Searches that exist
+        # have laid the fields out, so nothing that decides which fields are
+        # offered may read this flag (``unversioned_aot_bundle`` is theirs):
+        # it acts on the code that is generated and on what a config
+        # normalizes to.
+        self.unversioned_aot_owner: bool = False
+        # A private initialization may replace only a local cooperative join.
+        self.cute_local_grid_init_available: bool = False
         # Set only for a single native paired-attention root. The selected
         # emitter also proves complete load/store effects before adding its ABI.
         self.cute_pdl_capture_overlap_available: bool = False
+        # Whether the search samples that kernel's dependent-launch policy:
+        # only where candidates are timed as back-to-back launches of one
+        # captured graph (``autotune_benchmark_input_banks`` above one), the
+        # regime that observes it. Elsewhere searched configs keep the default.
+        self.cute_pdl_capture_overlap_searched: bool = False
+        # Whether the search samples the range skew of that kernel's balanced
+        # work partition: the same regime, whose back-to-back launches of
+        # several input banks resolve an effect of a few tenths of a percent.
+        self.cute_mma_dag_partition_skew_searched: bool = False
+        # Whether the search samples that kernel's boundary L2 prefetch: the
+        # same regime, the only one in which a call finds the pages an
+        # earlier call requested for it still in L2. Elsewhere searched
+        # configs keep it off, as the default does.
+        self.cute_mma_dag_boundary_prefetch_searched: bool = False
         # Enabled only when the exact five-factor BT16 recurrence carrier is
         # detected. Choice ordering makes the geometry seed the no-autotune
         # default while leaving both legal schedules in cold/full search.
@@ -1553,6 +1593,52 @@ class ConfigSpec:
         self.cute_mma_dag_value_metadata_skip: EnumFragment | None = None
         self.cute_mma_dag_value_metadata_read_overlap: EnumFragment | None = None
         self.cute_mma_dag_probability_schedule: EnumFragment | None = None
+        self.cute_mma_dag_key_clip: EnumFragment | None = None
+        # The paired schedule's work partition, where the kernel can run more
+        # than one unit per CTA, and the range skew of its balanced partition.
+        self.cute_mma_dag_partition: EnumFragment | None = None
+        self.cute_mma_dag_partition_skew: EnumFragment | None = None
+        # The ``setmaxnreg`` counts of the paired schedule's roles (compute,
+        # K conversion, V conversion, control), among the measured splits
+        # that fit the CTA's register pool; the default is the split the
+        # body has always run.
+        self.cute_mma_dag_register_quotas: EnumFragment | None = None
+        # K pages the paired schedule's idle control warp requests into L2
+        # for a unit that has not started, where the bind's grid has a form
+        # for it; zero, the default, is off.
+        self.cute_mma_dag_boundary_prefetch: EnumFragment | None = None
+        # K pages that prefetch's serving CTAs request in a launch without a
+        # head start, on a grid of fewer units than SMs; zero is off.
+        self.cute_mma_dag_boundary_prefetch_cold: EnumFragment | None = None
+        # CTAs ahead of its own for whose stream the spare warp of a
+        # persistent CTA of that schedule requests the first pages into L2,
+        # on a grid of more units than SMs; zero, the default, is off.
+        self.cute_mma_dag_boundary_prefetch_ahead: EnumFragment | None = None
+        # Pages ahead of its end at which the paired schedule's loader
+        # releases the launch's dependents, where the kernel takes the
+        # guarded capture policy; four, the default, is the release's own.
+        self.cute_mma_dag_release_lead: EnumFragment | None = None
+        # Pages of raw V the paired schedule stages per head, where the
+        # device's shared memory holds more than the default's two with one
+        # unit per CTA.
+        self.cute_mma_dag_value_ring: EnumFragment | None = None
+        # Tiles of raw V a persistent CTA of that schedule stages in a ring
+        # counted in tiles, for a kernel with a sliding window; zero, the
+        # default, is the ring counted in pages.
+        self.cute_mma_dag_value_ring_tiles: EnumFragment | None = None
+        # The order in which the paired schedule streams a unit's pages,
+        # where fast math licenses another than the source's: the bucketed
+        # one where some unit can have enough interior pages for it to pay,
+        # the reversed walk under a sliding window.
+        self.cute_mma_dag_page_order: EnumFragment | None = None
+        # Where a walk in reversed page order takes the work item's oldest
+        # page, wherever the kernel is offered that order.
+        self.cute_mma_dag_clipped_page_lead: EnumFragment | None = None
+        # Which threads of a balanced CTA of that schedule look at the
+        # counter of the split unit it runs the lowest part of, on a grid
+        # of more units than SMs: the compute group, the default, or the
+        # CTA's spare warp.
+        self.cute_mma_dag_partition_look: EnumFragment | None = None
         self.cute_mma_dag_loads: EnumFragment | None = None
         self.cute_mma_dag_aux: EnumFragment | None = None
         # How a dot operand that is a pointwise chain over loaded tiles
@@ -1613,6 +1699,9 @@ class ConfigSpec:
             "CuteTcgen05Config", self.search_surface.new_spec_state(self)
         )
         self.cute_host_paired_sum_available: bool = False
+        # Whether the host body holds a ``partial.sum(0)`` that the kernel can
+        # compute itself (the knob's ``"epilogue"`` choice).
+        self.cute_host_partial_sum_available: bool = False
         # A separately launched, proved pointwise producer can share one
         # Config with a native GEMM. Keep its ordinary SIMT layout knobs in
         # the native search schema; MMA-owned axes retain their auto layout.
@@ -1649,10 +1738,56 @@ class ConfigSpec:
         self.cute_fragment_scan_search_enabled = False
         self.cute_fragment_reduction_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_reduction_search_enabled = False
+        self.cute_fragment_reduction_shared = False
+        self.cute_fragment_cta_requires_flat = False
+        self.cute_explicit_local_barrier = False
+        self.cute_fragment_warp_topk_requires_flat = False
+        self.cute_fragment_warp_reduction_requires_flat = False
+        self.cute_normalizable_column: tuple[int, int] | None = None
+        self.cute_column_sum_structure = False
+        self.cute_ordered_column_sum_roots: dict[int, tuple[int, int, int, int]] = {}
+        self.cute_selection_handoff_structure = False
+        self.cute_selection_handoff_roots: tuple[int, int] | None = None
+        self.cute_packed_publication_pattern = False
+        self.cute_row_publication_structure = False
+        self.cute_row_reduction_structure = False
+        self.cute_row_prefetch_structure = False
+        self.cute_indexed_row_structure = False
+        self.cute_staged_grid_structure = False
+        self.cute_row_epilogue_structure = False
+        self.cute_early_indexed_axis: int | None = None
+        self.cute_single_row_publication_roots: dict[int, tuple[int, int]] = {}
+        self.cute_spare_row_prefetch_root: int | None = None
+        self.cute_warp_row_reduction_roots: dict[int, tuple[int, int, int, int]] = {}
+        # Flat field presence follows the carry's FX structure. Physical roots
+        # and extents below authorize a choice separately on each binding.
+        self.cute_warp_row_dot_structure = False
+        self.cute_shared_row_carry_structure = False
+        self.cute_reusable_row_inputs: dict[int, int] = {}
+        self.cute_indexed_row_epilogue_axes: tuple[tuple[int, ...], ...] = ()
+        self.cute_staged_row_domains: tuple[tuple[int, int, int], ...] = ()
+        self.cute_staged_indexed_row_axes: tuple[
+            tuple[int, int, int, int, bool], ...
+        ] = ()
+        self.cute_warp_row_dot_roots: dict[int, tuple[tuple[int, int], ...]] = {}
+        self.cute_fragment_compact_row_extents: dict[int, int] = {}
+        self.cute_fragment_row_carry_root_ids: frozenset[int] = frozenset()
+        self.cute_fragment_row_carry_unmasked_rows: tuple[tuple[int, int], ...] = ()
+        self.cute_fragment_row_carry_contractions: tuple[tuple[int, int], ...] = ()
+        self.cute_fragment_row_carry_row_axes: frozenset[int] = frozenset()
+        self.cute_fragment_row_carry_packet_tiles: frozenset[tuple[int, int]] = (
+            frozenset()
+        )
+        self.cute_fragment_row_carry_shared: bool = False
+        self.cute_fragment_row_carry_search_enabled = False
         self.cute_fp32_dot_root_ids: frozenset[int] = frozenset()
         self.cute_fp32_dot_search_enabled = False
         self.cute_fragment_half_mma_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_half_mma_search_enabled = False
+        # Validated lane carrier of an ordinary-barrier gathered phase pair.
+        self.cute_gathered_phase_carriers: tuple[dict[str, object], ...] = ()
+        self.cute_gathered_page_value_bid: int | None = None
+        self.cute_gathered_phase_search_lanes: frozenset[tuple[int, ...]] = frozenset()
         self.cute_fp32_dot_seed_worthy = False
         self.cute_fragment_thread_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_threads_search_enabled = False
@@ -1665,6 +1800,7 @@ class ConfigSpec:
         ] = ()
         self.cute_fragment_warp_scan_search_enabled = False
         self.cute_fragment_topk_network_root_ids: frozenset[int] = frozenset()
+        self.cute_shared_selection_network_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_topk_network_search_enabled = False
         self.cute_fragment_cta_topk_root_ids: frozenset[int] = frozenset()
         self.cute_fragment_cta_topk_search_enabled = False
@@ -3515,6 +3651,123 @@ class ConfigSpec:
     ) -> None:
         self.search_surface.prepare_override_normalization(self, config, overrides)
 
+    def search_proposal(
+        self,
+        config: helion.Config,
+        overrides: Mapping[str, object] | StructuralConfig | None = None,
+    ) -> tuple[helion.Config, tuple[str, ...]]:
+        """``config``, a proposal that reaches a search from outside its
+        flat search space, as the search admits it, and the options the
+        backend returned to what the search proposes on its own
+        (``BackendSearchSurface.repair_search_proposal``). ``overrides``
+        are the search's ``autotune_config_overrides``: what its candidates
+        hold can depend on them. They are only read here; the search layers
+        them over the proposal it gets back, as over every candidate
+        (``ConfigGeneration.layer_overrides``).
+
+        A search draws its candidates from its flat fields. A proposal from
+        elsewhere, the configs of an LLM's reply, can name any option
+        normalization accepts, among them options the backend validates but
+        keeps out of its searches. Such an option goes back to the value a
+        candidate of the search has and the proposal is normalized again;
+        ``InvalidConfig`` rejects one that is not legal without it. Returns
+        ``config`` itself where the backend changes nothing, as on every
+        backend that keeps the hook's default. A config the user passes to
+        the kernel, a cache hit and a seed do not come through here. The
+        first two reach no search: the kernel compiles the config as written
+        and takes the hit from the cache as saved. A seed is transferred
+        onto the flat fields (``ConfigGeneration.flatten``), and a cached
+        config that seeds a search reaches it as the flat config its entry
+        holds."""
+        options = {
+            key: _copy_config_structure(value) for key, value in config.config.items()
+        }
+        returned = self.search_surface.repair_search_proposal(
+            self, options, _override_entries(overrides) or {}
+        )
+        if not returned:
+            return config, ()
+        self.normalize(options, _fix_invalid=True)
+        return helion.Config.from_dict(options), returned
+
+    def unsearched_config(
+        self,
+        config: SelectedConfig,
+        overrides: Mapping[str, object] | StructuralConfig | None,
+    ) -> SelectedConfig | helion.Config:
+        """``config`` as the kernel compiles it when it selected the config
+        without a search under ``overrides``, its settings'
+        ``autotune_config_overrides``: an autotune cache hit, AOT tuning
+        data, the default of a kernel that does not autotune.
+
+        Overrides act on a search, so such a config is compiled as it is,
+        except for the entries the backend holds every config the kernel
+        selects to (``BackendSearchSurface.overrides_without_search``).
+        Returns ``config`` itself unless the backend changes it, whatever
+        an autotuner handed back (``set_config`` reads a ``Config``, a
+        plain dict of its options and a policy envelope alike), and a
+        detached ``Config`` then: caches hand out the configs they hold.
+        Options equal to the config's change nothing, so a hook that
+        answers for its own result with a copy gets ``config`` back too. A
+        config the application passes itself is not selected by the kernel
+        and does not come through here. Neither does what a kernel
+        remembers of its own selections (a bound kernel's compiled config,
+        the configs retained for fresh bindings): those were selected under
+        the kernel's overrides, and ``Kernel.reset()`` drops them when the
+        settings change afterwards.
+
+        The backend's hook is asked only where the backend holds such a
+        config to some of the overrides
+        (``BackendSearchSurface.overrides_held_without_search``). Where it
+        holds none, ``unsearched_overrides_identity`` is ``None`` and the
+        config comes back as it is, whatever the hook would return: what
+        is generated under that identity is what a kernel without
+        overrides generates."""
+        entries, held = self._overrides_held_without_search(overrides)
+        if not held:
+            return config
+        options = config.config if isinstance(config, StructuralConfig) else config
+        changed = self.search_surface.overrides_without_search(self, options, entries)
+        if changed is None or changed == dict(options):
+            return config
+        detached = {
+            key: _copy_config_structure(value) for key, value in changed.items()
+        }
+        if isinstance(config, (helion.Config, StructuralConfig)):
+            return helion.Config.from_dict(detached)
+        # A plain dict of options, read as ``set_config`` reads one.
+        return helion.Config(**detached)  # pyrefly: ignore[bad-argument-type]
+
+    def unsearched_overrides_identity(
+        self, overrides: Mapping[str, object] | StructuralConfig | None
+    ) -> str | None:
+        """What ``unsearched_config`` reads of ``overrides`` for a config of
+        some binding of the kernel
+        (``BackendSearchSurface.overrides_held_without_search``), as one
+        canonical string; ``None`` where it applies nothing, as on every
+        backend that keeps the hook's default.
+
+        Part of the identity of whatever is generated from a config no
+        search produced, such as an AOT standalone export. The same for
+        every binding of a kernel: it depends on the backend and the
+        overrides alone."""
+        _, held = self._overrides_held_without_search(overrides)
+        if not held:
+            return None
+        return json.dumps(held, sort_keys=True, default=repr)
+
+    def _overrides_held_without_search(
+        self, overrides: Mapping[str, object] | StructuralConfig | None
+    ) -> tuple[Mapping[str, object], dict[str, object]]:
+        """The options ``overrides`` name, and what the backend holds a
+        config no search produced to among them
+        (``BackendSearchSurface.overrides_held_without_search``): nothing
+        without overrides."""
+        entries = _override_entries(overrides)
+        if not entries:
+            return {}, {}
+        return entries, self.search_surface.overrides_held_without_search(entries)
+
     def _base_default_config(self) -> helion.Config:
         config = self.flat_config(lambda x: x.default())
         self.search_surface.trim_reference_config(self, config)
@@ -3646,6 +3899,18 @@ class ConfigSpec:
             for key, fragment in self.backend_tunable_fragments.items()
             if key in own_keys
         }
+
+    @property
+    def unversioned_aot_code(self) -> bool:
+        """Whether an unversioned AOT bundle may hold the binding's code: by
+        the kernel's default cache (``unversioned_aot_bundle``) or by a cache
+        that took the binding later (``unversioned_aot_owner``).  Such a
+        bundle launches the code for inputs at any base residue, so a
+        lowering that reads an input at an address the binding proved
+        aligned, where the configs loaded at any address before, stays out
+        of it.  For code generation only: the second flag can turn on under
+        a search (``unversioned_aot_owner``)."""
+        return self.unversioned_aot_bundle or self.unversioned_aot_owner
 
     def _flat_fields(
         self,
@@ -4124,9 +4389,17 @@ class LoopOrderSpec(_BlockIdItem):
         length = len(self.block_ids)
         if len(value) != length:
             raise InvalidConfig(f"{name} must be length {length}, got {len(value)}")
-        if {*value} != {*range(length)}:
+        # Indices only (an int, a bool, a numpy integer): an entry of another
+        # type is not hashable (a list), or equals an index without being
+        # one (1.0).
+        try:
+            indices = [operator.index(index) for index in value]
+        except TypeError:
+            indices = []
+        if {*indices} != {*range(length)}:
             raise InvalidConfig(f"{name} must be permutation, got {value!r}")
-        return value
+        # The plain ints, which code generation indexes and compares with.
+        return indices
 
     def _fill_missing(self) -> list[int]:
         """Provide a value when not provided by the user."""
@@ -4647,6 +4920,22 @@ class CuteReductionReloadSpec(_BlockIdItem):
     ``"register_prefetch"`` mode carries what ``"register"`` does and also
     prefetches one proven read-only consumer packet across a one-trip
     reduction.
+
+    The resident reduction schedules (``cute_reduction_schedule``
+    ``"resident"`` and ``"pipelined"``) hold a row's values in a register
+    fragment whatever the mode, but for ``"gmem"``: the row's second pass
+    then computes the first pass's values of each feature again, on the
+    row's loads, which come from the stage under ``"pipelined"`` and from
+    global memory otherwise.  Three rows keep their registers under
+    ``"gmem"`` as well: a row of the deferred serial row schedule, a row whose
+    second pass reads a value computed from a carry, and a row whose
+    reloading pass fails a proof that the holding pass passes (a row group
+    runs a row's own statements again for each of its rows, which it proves
+    for statements that load nothing and compute an integer or a boolean or
+    assign a floating-point literal: a group that would run an FP16 value of
+    the row again keeps its registers).  A row that the holding pass refuses
+    can compile under ``"gmem"``: that pass keeps FP32 values only, and the
+    reloading one computes a boolean of the feature again.
     """
 
     def __init__(self, *, block_id: int) -> None:

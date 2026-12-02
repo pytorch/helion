@@ -232,6 +232,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     env = CompileEnvironment.current()
     env_state = cute_env_state(env)
     register_lane_vector_width_specs(config_spec)
+    from .analysis.indexed_row_phases import indexed_row_phases
+    from .analysis.routed_row_schema import register_row_schema
     from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
     from .handler_ops import has_fp32_extrema
@@ -242,6 +244,18 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
 
+    register_row_schema(env, device_ir)
+    indexed_sites = indexed_row_phases(env, device_ir)
+    # Dependency phases are installed after static IR registration. Their real
+    # joins and installed device schedules are checked on the selected render.
+    if len(device_ir.root_ids) > 1 and not env.settings.persistent_reserved_sms:
+        config_spec.cute_staged_row_domains = tuple(
+            (site.row_axis, site.instances, site.rows) for site in indexed_sites
+        )
+    config_spec.cute_staged_indexed_row_axes = tuple(
+        (site.row_axis, site.k_axis, site.rows, site.k, site.paired)
+        for site in indexed_sites
+    )
     config_spec.cute_tile_pack_counts = tile_pack_counts(env, device_ir)
 
     # Under ``Settings.cute_exact_division``, an fp32 quotient by a scalar or
@@ -296,6 +310,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # two of its memory accesses can need a thread barrier, which that
     # layout has no place for.
     config_spec.cute_register_lane_rows = lane_rows_stay_in_registers(env, device_ir)
+    config_spec.cute_local_grid_init_available = env.process_group_name is None
     config_spec.cute_signed_bitfield_bf16_available = (
         config_spec.target_device_capability == (10, 0)
         and any(has_signed_byte_field(info.graph) for info in device_ir.graphs)
@@ -730,11 +745,16 @@ def register_reduction_specializations(
     rdims = [bs for bs in env.block_sizes if bs.reduction]
     from ..runtime_tensor_guards import register_tensor_alias_specializations
     from .flat_gather_lane import register_flat_gather_factor_specializations
+    from .memory_ops import key_masked_load_zero_extents
     from .memory_ops import register_persistent_vec_alignment_specializations
 
     # Explicit tile loops can also use vector memory transactions,
     # even when no persistent reduction block or contraction exists.
     register_persistent_vec_alignment_specializations(env)
+    # A packet of a load under an ``extra_mask`` reads an element of its
+    # tensor where the mask fails, so the binding has to say which of
+    # those tensors are empty.
+    key_masked_load_zero_extents(env, device_ir)
     # A flat gather scaled by an ``int`` argument packs its lanes
     # only when the argument is a multiple of the packet width.
     register_flat_gather_factor_specializations(env, device_ir)

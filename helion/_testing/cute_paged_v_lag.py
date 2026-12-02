@@ -21,10 +21,15 @@ from .cute_paged_attention import paged_online_attention
 from .cute_paged_attention_schedule import paged_attention_args
 from .cute_paged_base2 import base2_attention_fixture
 from .cute_paged_reference import reference_attention_fixture
+from .cute_paged_stream import seeds_ahead_of_the_store_hint
 import helion
 from helion._compiler.cute.cute_mma_dag import MMA_DAG_V_LAG_CHOICES
+from helion._compiler.cute.cute_mma_dag import paged_attention_probability_choices
+from helion._compiler.cute.cute_mma_dag import paged_attention_register_quota_choices
+from helion._compiler.cute.paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
 
 if TYPE_CHECKING:
+    from helion._compiler.cute.cute_mma_dag import CuteMmaDagFacts
     from helion.runtime.kernel import BoundKernel
     from helion.runtime.kernel import Kernel
 
@@ -51,13 +56,25 @@ def paired_v_lag_config(lag: object) -> helion.Config:
 
 
 def without_retirement_seeds(seeds: list[helion.Config]) -> list[helion.Config]:
-    """Check the independent retirement suffix and return the prior seed prefix."""
+    """Check the independent retirement suffix and return the prior seed prefix.
+
+    Paired seeds spell out the schedule's default (early retirement), the
+    other schedules have no such knob; the suffix holds one paired counterpart
+    per V lag that keeps the final join instead. Only the seeds under the
+    store hint follow it, which a kernel with a sliding window has behind
+    every other seed (``seeds_ahead_of_the_store_hint``).
+    """
+    seeds = seeds_ahead_of_the_store_hint(seeds)
     count = len(MMA_DAG_V_LAG_CHOICES)
     assert len(seeds) > count
     prefix, suffix = seeds[:-count], seeds[-count:]
     key = "cute_mma_dag_early_tmem_retirement"
-    assert not any(seed.get(key, False) for seed in prefix)
-    assert all(seed.get(key) is True for seed in suffix)
+    for seed in prefix:
+        if seed.get("cute_mma_dag_pass_warps") == "attention_paired":
+            assert seed.get(key) is True
+        else:
+            assert key not in seed.config
+    assert all(seed.get(key) is False for seed in suffix)
     assert (
         tuple(seed.get("cute_mma_dag_v_lag", 0) for seed in suffix)
         == MMA_DAG_V_LAG_CHOICES
@@ -67,6 +84,50 @@ def without_retirement_seeds(seeds: list[helion.Config]) -> list[helion.Config]:
         for seed in suffix
     )
     return prefix
+
+
+def without_paired_head(
+    seeds: list[helion.Config], facts: CuteMmaDagFacts
+) -> list[helion.Config]:
+    """Check the rank-0 seed of a kernel with the pair proof and return the
+    seeds behind it, in the planner's order.
+
+    The head is the paired schedule with V two tiles behind K, early
+    retirement, streaming hints on the TMA operands and, where proved, the
+    query map and the early probability schedule. It names neither a key
+    clip nor a value-metadata skip nor a register split: the kernel's
+    defaults apply. One counterpart per other admitted register split
+    follows it and is checked and left out as well.
+    """
+    attention = facts.attention
+    assert attention is not None and attention.paired_items
+    head, rest = seeds[0], seeds[1:]
+    assert head not in rest
+    assert head.get("cute_mma_dag_pass_warps") == "attention_paired"
+    assert head.get("cute_mma_dag_v_lag") == 2
+    assert head.get("cute_mma_dag_early_tmem_retirement") is True
+    assert head.get("cute_mma_dag_sleep_waits", False) is False
+    assert head.get("cute_mma_dag_query_tma", False) is attention.query_tma_available
+    probability = paged_attention_probability_choices(facts, "attention_paired")
+    assert head.get("cute_mma_dag_probability_schedule", "serial") == (
+        "early" if "early" in probability else "serial"
+    )
+    policies = head.get("load_eviction_policies")
+    assert isinstance(policies, list)
+    slots = {slot for slot in attention.tma_load_slots if slot is not None}
+    assert [policy for policy in policies if policy] == ["streaming"] * len(slots)
+    assert all(policies[slot] == "streaming" for slot in slots)
+    assert "cute_mma_dag_key_clip" not in head.config
+    assert "cute_mma_dag_value_metadata_skip" not in head.config
+    assert MMA_DAG_REGISTER_QUOTAS_KEY not in head.config
+    splits = paged_attention_register_quota_choices(attention, "attention_paired")[1:]
+    counterparts, rest = rest[: len(splits)], rest[len(splits) :]
+    assert counterparts == [
+        helion.Config.from_dict({**head.config, MMA_DAG_REGISTER_QUOTAS_KEY: split})
+        for split in splits
+    ]
+    assert all(MMA_DAG_REGISTER_QUOTAS_KEY not in seed.config for seed in rest)
+    return rest
 
 
 def check_paired_v_lag_replay(
@@ -99,8 +160,7 @@ def check_paired_v_lag_replay(
     )
     config = paired_v_lag_config(lag)
     config.config["block_sizes"] = [helion.next_power_of_2(query_len * 8)]
-    if early_tmem_retirement:
-        config.config["cute_mma_dag_early_tmem_retirement"] = True
+    config.config["cute_mma_dag_early_tmem_retirement"] = early_tmem_retirement
     source = bound.to_code(config)
     assert "paged_attention_paired_body(" in source
     assert ("early_tmem_retirement=True" in source) == early_tmem_retirement

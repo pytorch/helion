@@ -1274,6 +1274,8 @@ class PersistentReductionState(DeviceLoopOrGridState):
 class TileStrategy:
     _fn: weakref.ReferenceType[DeviceFunction]
     block_ids: list[int]
+    # The blocks to which this root gave Int64 coordinates (_note_root_width).
+    wide_root_blocks: frozenset[int] = frozenset()
 
     def __init__(
         self,
@@ -1491,11 +1493,15 @@ class TileStrategy:
         begin: str | None = None,
         end: str,
         step: str | None = None,
+        program_ids: bool = False,
     ) -> str:
         env = CompileEnvironment.current()
 
         # Allow backend to override the range expression entirely
-        backend_range = env.backend.range_str(begin, end, step)
+        emit_range = (
+            env.backend.program_id_range_str if program_ids else env.backend.range_str
+        )
+        backend_range = emit_range(begin, end, step)
         if backend_range is not None:
             return backend_range
 
@@ -2231,6 +2237,14 @@ class BlockSizeTileStrategy(TileStrategy):
             backend = CompileEnvironment.current().backend
             return backend.cast_expr(value, backend.dtype_str(torch.int64))
         return value
+
+    def _note_root_width(self, block_ids: Sequence[int], dtype: str) -> None:
+        """Note the blocks to which this root gives Int64 coordinates, whose
+        offsets a block pointer before Triton 3.8 narrows
+        (``BlockedSubscriptIndexing.wide_axes``)."""
+        env = CompileEnvironment.current()
+        if dtype == env.backend.root_coordinate_type_str(torch.int64):
+            self.wide_root_blocks = self.wide_root_blocks | frozenset(block_ids)
 
     def _root_coordinate_dtype(
         self,
@@ -2985,6 +2999,7 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
                 )
                 env = CompileEnvironment.current()
                 dtype = self._root_coordinate_dtype(begin, end, step)
+                self._note_root_width([block_id], dtype)
                 pid_var = state.device_function.new_var("pid_flat", dce=True)
                 coordinate_pid = root_coordinate_pid(pid_var, dtype)
                 offsets_var = self._offsets_var
@@ -3076,6 +3091,7 @@ class FlattenedTileStrategy(BlockSizeTileStrategy):
             for b, e, s in zip(begins, ends, steps, strict=True)
         ):
             dtype = env.backend.root_coordinate_type_str(torch.int64)
+        self._note_root_width(self.block_ids, dtype)
 
         pid_var = state.device_function.new_var("pid_flat", dce=True)
         coordinate_pid = root_coordinate_pid(pid_var, dtype)
@@ -3441,6 +3457,7 @@ class _BaseNDTileStrategy(BlockSizeTileStrategy):
                 block_size,
                 empty_root=self._literal_empty_axes(begins, ends, steps),
             )
+            self._note_root_width([block_idx], dtype)
             offset_var = self.offset_var(block_idx)
             index_var = self.index_var(block_idx)
             pid_var = device_function.new_var(f"pid_{i}", dce=True)
@@ -3709,6 +3726,20 @@ class NDTileStrategy(_BaseNDTileStrategy):
     def mask_var(self, block_idx: int) -> str | None:
         return self.mask_vars[block_idx]
 
+    @staticmethod
+    def _static_thread_extent(
+        block_size: SymIntLike, block_size_var: str | None
+    ) -> int | None:
+        """The threads a tile axis spans, as ``_setup_mask`` is told it: a
+        literal ``block_size_var`` (a lane path's thread count), else the
+        block size, which a ``block_size_var`` naming it spans one element
+        per thread; None for a dynamic size or an axis on no thread."""
+        if block_size_var is None:
+            return None
+        if block_size_var.isdigit():
+            return int(block_size_var)
+        return block_size if isinstance(block_size, int) else None
+
     def _setup_mask(
         self,
         state: CodegenState,
@@ -3732,6 +3763,11 @@ class NDTileStrategy(_BaseNDTileStrategy):
             and not (
                 env.backend.launches_surplus_tile_threads()
                 and self.fn.tile_strategy.has_surplus_threads_for_block_id(block_idx)
+            )
+            and env.backend.allows_elided_tile_mask(
+                block_idx,
+                thread_axis,
+                self._static_thread_extent(block_size, block_size_var),
             )
         ):
             self.mask_vars[block_idx] = None
@@ -5044,6 +5080,10 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # ``begin + pid * BLOCK`` of the lane-looped grid: the flattened index
         # var aliases its offset var, so the tile base is recorded separately.
         self._cute_tile_base_expr: str | None = None
+        #: The start of a single block's root range, past zero, on a grid
+        #: without a lane loop, which records no tile base
+        #: (:meth:`tile_begin_var`).
+        self._root_begin_expr: str | None = None
         if self._lane_var is not None:
             env = CompileEnvironment.current()
             block_id = block_ids[-1]
@@ -5122,8 +5162,9 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         # ``w[tile.begin]`` per element). A single lane-looped block records
         # its uniform ``begin + pid * BLOCK`` base; otherwise (multi-block flattened
         # tiles, grids without a lane loop) derive the tile start from the
-        # per-element index: tiles are aligned to their static block size, so
-        # ``index - index % BLOCK`` is the same value for every element of the
+        # per-element index: tiles start at the range's ``begin`` plus a
+        # multiple of their static block size, so ``begin + (index - begin) -
+        # (index - begin) % BLOCK`` is the same value for every element of the
         # tile even though it is rendered per element.
         base = self.cute_tile_base_expr(block_idx)
         if base is not None:
@@ -5143,7 +5184,11 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
         index = self.index_var(block_idx)
         if extent == 1:
             return index
-        return f"(({index}) - (({index}) % {extent}))"
+        begin = self._root_begin_expr
+        if begin is None:
+            return f"(({index}) - (({index}) % {extent}))"
+        offset = f"(({index}) - ({begin}))"
+        return f"(({begin}) + {offset} - ({offset} % {extent}))"
 
     def cute_lane_axis(self, block_id: int) -> CuteLaneAxis | None:
         """Static thread / lane distribution of a single flattened block.
@@ -5213,7 +5258,14 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
 
     def codegen_grid(self, state: CodegenState) -> DeviceGridState:
         if self._lane_var is None:
-            return super().codegen_grid(state)
+            grid_state = super().codegen_grid(state)
+            if len(self.block_ids) == 1:
+                begin = self._extract_root_bounds(state)[0][0]
+                if not _known_zero_bound(begin):
+                    self._root_begin_expr = state.sympy_expr(
+                        _to_sympy(cast("int | torch.SymInt", begin))
+                    )
+            return grid_state
 
         offsets_var = self._offsets_var
         offsets_base_var = self.new_var("offsets_base", dce=True)
@@ -5403,6 +5455,7 @@ class PerThreadFlattenedTileStrategy(_LaneContextOwner, FlattenedTileStrategy):
             for b, e, s in zip(begins, ends, steps, strict=True)
         ):
             dtype = env.backend.root_coordinate_type_str(torch.int64)
+        self._note_root_width(self.block_ids, dtype)
         coordinate_pid = root_coordinate_pid(pid_var, dtype)
         tile_base = f"({coordinate_pid}) * ({block_size_var})"
         if not _known_zero_bound(begin):

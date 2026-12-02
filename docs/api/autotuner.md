@@ -35,7 +35,10 @@ which re-imports your entry module. If the top-level kernel call is not under an
 `if __name__ == "__main__":` guard, the worker re-runs it on import and
 autotuning aborts with `NoConfigFound` (often with `failed to send job to
 worker`). Either add the guard, or set `HELION_AUTOTUNE_BENCHMARK_SUBPROCESS=0`
-to benchmark in-process.
+to benchmark in-process. The kernels that `torch.compile(backend="helion")`
+generates need no guard: they search in a tuner process of their own, whose
+workers re-run nothing of your script (`options={"helion.tune_in_subprocess":
+False}` searches in your process instead).
 ```
 
 ```{eval-rst}
@@ -105,6 +108,20 @@ iteratively propose kernel configurations. It sends the kernel source, config sp
 hardware info, and benchmark results to the LLM, which suggests promising configurations
 across multiple refinement rounds.
 
+`autotune_config_overrides` hold here as for the candidates every other search
+generates: they are layered over each config the LLM proposes, so a proposal is
+benchmarked, and can be returned, only with the overridden values, whatever its reply
+names for those options. A config on which the overrides are not legal is dropped. If
+that leaves the search no config to benchmark in its first round, it raises
+`NoConfigFound`, which names the setting and says why the configs were dropped. One
+case ends earlier: a CuTe flash-attention kernel designs the random seed configs of the
+first round as a population, and that design raises its own `AutotuneError` or
+`InvalidConfig` where no config of it is legal under the overrides.
+
+Under overrides, seed configs that all fail to compile do not end the search: it goes on
+with the configs the LLM proposes, and raises a compile error only when none of those
+compiles either or the first reply holds no new config.
+
 ```{eval-rst}
 .. automodule:: helion.autotuner.llm_search
    :members:
@@ -160,6 +177,10 @@ export HELION_LLM_VERTEX_LOCATION=us-east5  # optional, default: global
 
 This combines the LLM's ability to make informed initial guesses with the surrogate model's
 efficient local search.
+
+If stage 1 ends in `NoConfigFound`, for example because `autotune_config_overrides` left
+it no config to benchmark, a search over one shape raises it, and a multi-shape search
+runs stage 2 without a seed.
 
 {py:class}`~helion.autotuner.llm_seeded_lfbo.LLMSeededLFBOTreeSearch` is a convenience subclass
 that locks stage 2 to `LFBOTreeSearch`.

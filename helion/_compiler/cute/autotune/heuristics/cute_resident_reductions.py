@@ -15,8 +15,10 @@ import torch
 from ....._compat import num_compute_units
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ... import target_facts
 from ...loop_nesting import tile_loop_paths
 from ...thread_budget import MAX_THREADS_PER_BLOCK
+from ..search_surface import host_sum_choices
 from .cute import _seq_config_list
 from .cute_nest_storage import host_tensor_accesses
 from .cute_nest_storage import inputs
@@ -24,6 +26,8 @@ from .cute_nest_storage import proven_apart
 from .cute_nest_storage import reduces
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .....autotuner.config_spec import ConfigSpec
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
     from ....compile_environment import CompileEnvironment
@@ -83,9 +87,200 @@ def _vector_row_entries(features: int) -> list[tuple[int, int, int, int, str]]:
     ):
         return []
     threads = features // 8
-    if threads % 32 or not 32 <= threads <= MAX_THREADS_PER_BLOCK:
+    if features % 8 or threads % 32 or not 32 <= threads <= MAX_THREADS_PER_BLOCK:
         return []
     return [(32, threads, 8, rows, "pipelined") for rows in (4, 2)]
+
+
+# The thread counts a row whose length is no power of two is seeded near
+# (``_tiled_entries``), in the order they are seeded.
+_TILED_THREADS = (256, 512)
+# Shared memory a staged row group leaves to the sums' scratch and the
+# allocations' alignment (``_staged_rows``).
+_STAGE_SLACK_BYTES = 2048
+
+
+def _tiled_threads(features: int) -> list[int]:
+    """The whole-warp thread counts that tile ``features`` nearest to each of
+    ``_TILED_THREADS``, the smaller of two equally near."""
+    counts = [
+        threads
+        for threads in range(32, min(features, MAX_THREADS_PER_BLOCK) + 1, 32)
+        if features % threads == 0
+    ]
+    nearest: list[int] = []
+    for target in _TILED_THREADS:
+        if not counts:
+            break
+        threads = min(counts, key=lambda count: (abs(count - target), count))
+        if threads not in nearest:
+            nearest.append(threads)
+    return nearest
+
+
+def _tiled_entries(
+    features: int, staged_rows: int | None
+) -> list[tuple[int, int, int, int, str]]:
+    """Whole-warp thread counts that tile a row whose length is no power of
+    two (``_tiled_threads``), each thread's features in the widest of 4-, 2-
+    and 1-wide vectors that tiles them.
+
+    The lattice's thread counts are powers of two, which give such a row an
+    awkward share per thread or none (7680 features: 60 over 128 threads,
+    nothing over 256 or 512 eight-wide), and so are the search's, so no
+    neighbor of a lattice seed reaches the counts in between.  A thread's
+    registers hold its features' carries and row values: at 256 threads each
+    has the 255 registers a thread can have and the block the whole register
+    file.  128 threads of 9216 features (72 each) and 672 of 10752 (97
+    registers a thread) spill them, and took 2.4 and 1.6 times as long.  The
+    second count halves a thread's features, which ran the widest rows
+    faster (15872 fp32 features: 10%).
+
+    ``staged_rows`` is the estimate of the rows of features the shared
+    memory stages (``_staged_rows``; ``None``: unknown).  A staged group
+    keeps the rows that run and those fetched ahead, so half of it is the
+    largest group: the first count leads with the largest of four and two
+    rows that fit (four-row groups ran 2560 features 28% faster than single
+    rows, two-row groups 6144 features 7%), and no count is seeded staged
+    when not even two rows fit (15872 fp32 features).  Each count is seeded
+    unstaged as well, which is the schedule that ran fastest once the
+    features outgrow the registers (12800 and 14336 fp32 features).
+    """
+    if features & (features - 1) == 0:
+        return []
+    group = None if staged_rows is None else staged_rows // 2
+    entries = []
+    for index, threads in enumerate(_tiled_threads(features)):
+        vector = next(
+            width for width in (4, 2, 1) if (features // threads) % width == 0
+        )
+        rows = next((rows for rows in (4, 2) if group is not None and rows <= group), 0)
+        if index == 0 and rows:
+            entries.append((32, threads, vector, rows, "pipelined"))
+        if group is None or group >= 1:
+            entries.append((32, threads, vector, 1, "pipelined"))
+        entries.append((32, threads, vector, 1, "resident"))
+    return entries
+
+
+def _staged_rows(
+    env: CompileEnvironment, device_ir: DeviceIR, features: int
+) -> int | None:
+    """An estimate of the rows of ``features`` the target's shared memory
+    stages: a row is its features in every tensor the kernel loads whose
+    last dim is ``features``.  The shared memory is what a block of the
+    device opts in to and, below sm_90, no more than the static allocations
+    libNVVM compiles there (``target_facts.static_smem_limit``), which the
+    lowering holds a stage to.  ``None`` when the target or the kernel's
+    loads are unknown.
+
+    It shapes the seeds only (``_tiled_entries``, and the staged twins that
+    ``_seed_configs`` plants).  The lowering charges the stage of each config
+    exactly and refuses the one that exceeds the shared memory
+    (``resident_reductions._plan``).
+    """
+    capacity = target_facts.per_cta_smem_capacity_bytes(env.device)
+    limit = target_facts.static_smem_limit(env.config_spec.target_device_capability)
+    if limit is not None:
+        capacity = min(capacity, limit)
+    tensors = _row_tensors(device_ir, features)
+    if capacity <= 0 or not tensors:
+        return None
+    row = sum(features * tensor.dtype.itemsize for tensor in tensors)
+    return max(0, capacity - _STAGE_SLACK_BYTES) // row
+
+
+def _row_tensors(device_ir: DeviceIR, features: int) -> list[torch.Tensor] | None:
+    """The tensors the kernel loads rows of ``features`` from, which are
+    taken to be those it loads whose last dim is ``features``; ``None`` when
+    its loads are unknown."""
+    accesses = host_tensor_accesses(device_ir)
+    if accesses is None:
+        return None
+    return [
+        tensor
+        for name, tensor in accesses.tensors.items()
+        if name in accesses.loaded
+        and tensor.ndim >= 2
+        and isinstance(tensor.shape[-1], int)
+        and tensor.shape[-1] == features
+    ]
+
+
+def _packet_vector(device_ir: DeviceIR, features: int) -> int | None:
+    """The features in 16 bytes of the rows the kernel loads, one async copy
+    or vector load: 4 of a 32-bit row, 8 of a 16-bit one.  ``None`` for rows
+    of any other element size, and when the rows' element sizes differ or
+    are unknown."""
+    sizes = {
+        tensor.dtype.itemsize for tensor in _row_tensors(device_ir, features) or ()
+    }
+    if len(sizes) != 1:
+        return None
+    (size,) = sizes
+    return 16 // size if size in (2, 4) else None
+
+
+# The registers of an SM's file and the most one thread addresses, and those
+# a thread of a resident row uses beside its features' values (indices,
+# pointers, the row's scalars), as the rendered kernels show them.
+_REGISTER_FILE = 65536
+_THREAD_REGISTERS = 255
+_THREAD_REGISTER_OVERHEAD = 20
+
+
+def _feature_values(device_ir: DeviceIR, features: int) -> int | None:
+    """An estimate of the values a thread keeps in registers for each of its
+    features while the row's values stay in registers
+    (``cute_reduction_reloads`` other than ``"gmem"``): one for every tensor
+    of ``features`` the kernel loads, whose values the row's second pass
+    reads, and one for every such tensor it stores but the rows' own output,
+    an accumulator.  ``None`` when its loads and stores are unknown.
+
+    layer_norm_bwd holds five (two accumulators, the weight and two values
+    of the row), rms_norm_bwd three, of an estimated four.  The estimate
+    places seeds only (``_spills``): the lowering takes any config.
+    """
+    accesses = host_tensor_accesses(device_ir)
+    if accesses is None:
+        return None
+
+    def wide(name: str) -> bool:
+        tensor = accesses.tensors[name]
+        return (
+            tensor.ndim >= 1
+            and isinstance(tensor.shape[-1], int)
+            and tensor.shape[-1] == features
+        )
+
+    loaded = sum(wide(name) for name in accesses.loaded)
+    stored = sum(wide(name) for name in {name for _, name, _ in accesses.stores})
+    return loaded + max(0, stored - 1) if loaded else None
+
+
+def _spills(features: int, threads: int, values: int) -> bool:
+    """Whether ``values`` registers for each feature of a thread exceed what
+    one of ``threads`` threads has: its share of the SM's register file, at
+    most the 255 a thread addresses.  The rest goes to the thread's local
+    memory, and the row's passes run several times slower (rms_norm_bwd,
+    32768 fp32 features over 256 threads in coarse tiles of 32 rows: 2267 us
+    against 365 us reloading them)."""
+    return (features // threads) * values + _THREAD_REGISTER_OVERHEAD > min(
+        _THREAD_REGISTERS, _REGISTER_FILE // threads
+    )
+
+
+def _widest_threads(features: int, vector: int) -> int | None:
+    """The most whole warps that tile ``features`` in ``vector``-wide
+    vectors, ``None`` when no count does."""
+    return max(
+        (
+            threads
+            for threads in range(32, min(features, MAX_THREADS_PER_BLOCK) + 1, 32)
+            if features % (threads * vector) == 0
+        ),
+        default=None,
+    )
 
 
 def _occupancy_coarse(rows: int, coarse: int) -> int | None:
@@ -106,6 +301,19 @@ def _occupancy_coarse(rows: int, coarse: int) -> int | None:
     per_cta = max(1, -(-rows // units))
     occupancy = 1 << (per_cta - 1).bit_length()
     return occupancy if occupancy < coarse else None
+
+
+def _with_host_sums(spec: ConfigSpec, values: dict[str, object]) -> list[Config]:
+    """The seed ``values`` under each choice the kernel has for its host
+    sums (``cute_host_paired_sum``), or as it is where it has none: which
+    tail is fastest depends on the kernel the seed renders."""
+    choices = host_sum_choices(spec)
+    if not choices:
+        return [Config.from_dict(values)]
+    return [
+        Config.from_dict(deepcopy(values) | {"cute_host_paired_sum": choice})
+        for choice in choices
+    ]
 
 
 def _plan_blocks(spec: ConfigSpec, plan: _ResidentPlan) -> bool:
@@ -188,7 +396,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
         ):
             return None
         features = int(reduction.numel)
-        if features <= 0 or features & (features - 1):
+        if features <= 0:
             return None
         for info in device_ir.graphs:
             for node in info.graph.nodes:
@@ -218,8 +426,14 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     isinstance(value, torch.Tensor)
                     and value.ndim >= 1
                     and value.dtype == torch.float32
-                    and isinstance(value.shape[-1], int)
-                    and value.shape[-1] == features
+                    and (
+                        value.shape[-1] == features
+                        if isinstance(value.shape[-1], int)
+                        # A row length that is no power of two is typed by
+                        # the reduction dim's symbol instead of an integer.
+                        else features & (features - 1) != 0
+                        and value.shape[-1]._sympy_() == reduction.symbol()
+                    )
                     and isinstance(output, torch.Tensor)
                     and output.dtype == torch.float32
                 ):
@@ -378,8 +592,15 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
     def _seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR, *, with_vector_rows: bool
     ) -> list[Config] | None:
-        """The lattice's seeds and their occupancy twins, with the 8-wide
-        entries' (``_vector_row_entries``) when ``with_vector_rows``."""
+        """The lattice's seeds and their occupancy twins, with those of the
+        entries derived from the row's length (``_vector_row_entries``,
+        ``_tiled_entries``) when ``with_vector_rows``, and then the 4-wide
+        twins of the 8-wide entries for a kernel of 32-bit rows.
+
+        The twins wait for ``with_vector_rows`` as the derived entries do.
+        Without it the list is the lattice's own, whose one-row staged seeds
+        ``pipeline_depth_seed_configs`` deepens, and none of those is
+        8-wide."""
         plan = cls._plan(env, device_ir)
         if plan is None:
             return None
@@ -388,14 +609,27 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             return None
         seeds = []
         vector_rows = _vector_row_entries(plan.features) if with_vector_rows else []
+        tiled = (
+            _tiled_entries(plan.features, _staged_rows(env, device_ir, plan.features))
+            if with_vector_rows and plan.features & (plan.features - 1)
+            else []
+        )
         # Each entry ends with whether its row group shrinks to the rows a
         # CTA's row loop runs (``_cta_rows``): the 8-wide entries' groups do,
+        # and so do the tiled entries' at an occupancy-filling coarse tile;
         # the lattice's keep their size.
+        # The thread counts derived from a row that is no power of two lead:
+        # the lattice's give it many features per thread (9216 over 128
+        # threads: 72 each, whose carries and row values leave the registers).
         lattice = [
+            (coarse, threads, vector, rows, schedule, False)
+            for coarse, threads, vector, rows, schedule in tiled
+        ]
+        lattice.extend(
             (coarse, threads, vector, rows, schedule, False)
             for coarse, threads, vector, rows, schedule in _SEED_LATTICE
             if plan.features % (threads * vector) == 0
-        ]
+        )
         lattice.extend(
             (coarse, threads, vector, rows, schedule, True)
             for coarse, threads, vector, rows, schedule in vector_rows
@@ -409,7 +643,11 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             if isinstance(coarse_size, (int, torch.SymInt))
             else 0
         )
-        for entries, fit in ((_SEED_LATTICE, False), (vector_rows, True)):
+        for entries, fit in (
+            (tiled, True),
+            (_SEED_LATTICE, False),
+            (vector_rows, True),
+        ):
             for coarse, threads, vector, rows, schedule in entries:
                 occupancy = _occupancy_coarse(coarse_count, coarse)
                 seed_vector = _seed_vector(plan.features, threads, vector)
@@ -427,13 +665,70 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             entry = (_coarse_tile(spec, plan, coarse), threads, vector, group, schedule)
             if entry not in scheduled:
                 scheduled.append(entry)
-        for coarse, threads, vector, rows, schedule in scheduled:
+        if with_vector_rows and _packet_vector(device_ir, plan.features) == 4:
+            # The lattice's and the vector rows' 8-wide vectors are 16 bytes
+            # of a 16-bit row.  A 32-bit row's are 4-wide, which ran it a
+            # third faster (4096 fp32 features over 256 threads: 34.3 us
+            # against 45.5 us): the same entries with them, after the
+            # existing ones, which keep their rank.  A 32-bit row is twice
+            # the bytes, so a staged twin takes the largest row group, of
+            # its entry's halved down to one, whose two slots the shared
+            # memory holds (8192 fp32 features: one row), and none when not
+            # even one row's do.
+            staged_rows = _staged_rows(env, device_ir, plan.features)
+            for coarse, threads, vector, rows, schedule in tuple(scheduled):
+                if vector != 8:
+                    continue
+                if schedule == "pipelined" and staged_rows is not None:
+                    while rows > 1 and 2 * rows > staged_rows:
+                        rows //= 2
+                    if 2 * rows > staged_rows:
+                        continue
+                packet = (coarse, threads, 4, rows, schedule)
+                if packet not in scheduled:
+                    scheduled.append(packet)
+        # The same layouts with the row's second pass reading the row again
+        # instead of holding its values in registers
+        # (``cute_reduction_reloads`` "gmem"), where an estimate says that
+        # the registers cannot hold them, after the existing seeds.  A staged
+        # row keeps its layout: its second pass reads the stage (12800 fp32
+        # features of layer_norm_bwd over 256 threads: 105.7 us against
+        # 152.2 us).  An unstaged row reads global memory twice, which is
+        # faster the more warps load at once (32768 fp32 features of
+        # rms_norm_bwd in coarse tiles of 16 rows: 292 us over 256 threads,
+        # 190 us over 1024): the most whole warps that tile the row in
+        # 16-byte vectors.
+        reloaded: list[tuple[int, int, int, int, str]] = []
+        values = _feature_values(device_ir, plan.features) if with_vector_rows else None
+        if values is not None:
+            staged_rows = _staged_rows(env, device_ir, plan.features)
+            packet = _packet_vector(device_ir, plan.features) or 4
+            for coarse, threads, vector, rows, schedule in scheduled:
+                if not _spills(plan.features, threads, values):
+                    continue
+                if schedule == "pipelined":
+                    # Two slots of ``rows``: no twin of a stage that the
+                    # shared memory cannot hold.
+                    if staged_rows is not None and 2 * rows > staged_rows:
+                        continue
+                    twin = (coarse, threads, vector, rows, schedule)
+                else:
+                    widest = _widest_threads(plan.features, packet)
+                    if widest is None:
+                        continue
+                    twin = (coarse, widest, packet, rows, schedule)
+                if twin not in reloaded:
+                    reloaded.append(twin)
+        for index, (coarse, threads, vector, rows, schedule) in enumerate(
+            [*scheduled, *reloaded]
+        ):
             block_sizes = {plan.coarse_block: coarse, plan.row_block: 1}
             if any(
                 not item.min_size <= block_sizes[item.block_id] <= item.max_size
                 for item in spec.block_sizes
             ):
                 continue
+            reload = index >= len(scheduled)
             seeds.append(
                 Config(
                     block_sizes=cast(
@@ -449,7 +744,10 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                     ],
                     cute_lane_layouts=["strided" for item in spec.cute_lane_layouts],
                     cute_reduction_reloads=[
-                        "register" for item in spec.cute_reduction_reloads
+                        "gmem"
+                        if reload and item.block_id == plan.reduction_block
+                        else "register"
+                        for item in spec.cute_reduction_reloads
                     ],
                     cute_reduction_schedule=schedule,
                     cute_reduction_group_rows=rows,
@@ -458,6 +756,52 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 )
             )
         return seeds or None
+
+    @classmethod
+    def local_tree_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, seeds: Sequence[Config]
+    ) -> list[Config]:
+        """The resident seeds of ``seeds`` whose feature threads the local
+        summation tree fits, in order: the tree pairs complete subtrees of a
+        thread's lanes (``resident_reductions._local_tree_update``), a power
+        of two of them.  A row whose length is no power of two also has
+        thread counts that tile it otherwise (2560 features: 128 threads of
+        20 lanes), which the lowering refuses with the tree.  A seed whose
+        threads do not tile the row is none of this family's: it keeps the
+        tree it was offered before.
+        """
+        plan = cls._plan(env, device_ir)
+        result = []
+        for seed in seeds:
+            if seed.config.get("cute_reduction_schedule") not in (
+                "resident",
+                "pipelined",
+            ):
+                continue
+            counts = seed.config.get("num_threads")
+            threads = (
+                [
+                    count
+                    for item, count in zip(
+                        env.config_spec.num_threads, counts, strict=False
+                    )
+                    if item.block_id == plan.reduction_block
+                ]
+                if plan is not None and isinstance(counts, list)
+                else []
+            )
+            if (
+                plan is not None
+                and len(threads) == 1
+                and isinstance(threads[0], int)
+                and threads[0] > 0
+                and plan.features % threads[0] == 0
+            ):
+                lanes = plan.features // threads[0]
+                if lanes & (lanes - 1):
+                    continue
+            result.append(seed)
+        return result
 
     @classmethod
     def pipeline_depth_seed_configs(
@@ -528,15 +872,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
                 # group: also hold the whole tile resident at once.
                 variants.append(values | {"cute_reduction_group_rows": 4})
             for variant in variants:
-                if spec.cute_host_paired_sum_available:
-                    result.extend(
-                        Config.from_dict(
-                            deepcopy(variant) | {"cute_host_paired_sum": mode}
-                        )
-                        for mode in ("off", "mapped", "narrow")
-                    )
-                else:
-                    result.append(Config.from_dict(variant))
+                result.extend(_with_host_sums(spec, variant))
         return result
 
     @classmethod
@@ -591,7 +927,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             )
         ):
             return []
-        values = {
+        values: dict[str, object] = {
             "block_sizes": _seq_config_list(spec.block_sizes, blocks),
             "num_threads": _seq_config_list(spec.num_threads, threads),
             "cute_vector_widths": _seq_config_list(
@@ -608,12 +944,7 @@ class CuteResidentReductionHeuristic(AutotunerHeuristic):
             "cute_cluster_n": 1,
             "cute_min_blocks_per_mp": 0,
         }
-        if spec.cute_host_paired_sum_available:
-            return [
-                Config.from_dict(deepcopy(values) | {"cute_host_paired_sum": mode})
-                for mode in ("off", "mapped", "narrow")
-            ]
-        return [Config.from_dict(values)]
+        return _with_host_sums(spec, values)
 
     @classmethod
     def serial_output_carrier(

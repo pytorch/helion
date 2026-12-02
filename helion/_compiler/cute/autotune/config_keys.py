@@ -36,6 +36,21 @@ from ..tcgen05_config import CUTE_TCGEN05_STRATEGY_CONFIG_KEYS
 from ..tcgen05_config import CUTE_TCGEN05_TUNABLE_KEYS
 from ..tcgen05_flat_grouped_config import CONFIG_KEYS as GROUPED_RNA_CONFIG_KEYS
 
+GRID_INIT_KEY = "cute_in_kernel_grid_init"
+COMPACT_ROWS_KEY = "cute_fragment_compact_rows"
+ORDERED_COLUMN_PAIRS_KEY = "cute_ordered_column_pairs"
+EARLY_INDEXED_INPUT_KEY = "cute_early_indexed_input"
+REUSE_INDEXED_INPUT_KEY = "cute_reuse_indexed_row_input"
+SELECTION_HANDOFF_KEY = "cute_cooperative_selection_merge"
+SPARE_ROW_PREFETCH_KEY = "cute_spare_warp_row_prefetch"
+UNROLL_WARP_ROWS_KEY = "cute_unroll_warp_row_sweeps"
+INDEXED_ROW_EPILOGUE_KEY = "cute_indexed_row_epilogue"
+PHASE_PARTICIPATION_KEY = "cute_phase_participation"
+STAGED_GRID_KEY = "cute_staged_projection_grid"
+DIRECT_INDEXED_PACKETS_KEY = "cute_direct_indexed_packets"
+STAGED_INDEXED_ROWS_KEY = "cute_staged_indexed_rows"
+ROW_DOT_KEY = "cute_warp_row_dot"
+
 # -- recurrence / scan / top-k families (keys owned by their emitters) --------
 CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
 CUTE_CHUNK_RECURRENCE_REGISTER_CAP_KEY = "cute_chunk_recurrence_register_cap"
@@ -128,8 +143,12 @@ CUTE_FRAGMENT_KEYS: tuple[str, ...] = (
     "cute_fragment_reduction",
     "cute_fp32_dot",
     "cute_fragment_half_mma",
+    "cute_gathered_page_pipeline",
+    "cute_gathered_page_stages",
     "cute_fragment_threads",
     "cute_fragment_register_loads",
+    "cute_fragment_row_carry",
+    COMPACT_ROWS_KEY,
     "cute_fragment_producer_cache",
     "cute_fragment_warp_scan",
     "cute_fragment_topk_network",
@@ -204,6 +223,24 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scalar_epilogue_keep_inputs",
     "cute_scalar_epilogue_owner_fold",
     "cute_warp_fp32_redux",
+    GRID_INIT_KEY,
+    "cute_warp_row_reductions",
+    UNROLL_WARP_ROWS_KEY,
+    SPARE_ROW_PREFETCH_KEY,
+    SELECTION_HANDOFF_KEY,
+    "cute_single_row_publication",
+    "cute_parallel_row_sum",
+    "cute_packed_row_publication",
+    "cute_cooperative_row_norm",
+    EARLY_INDEXED_INPUT_KEY,
+    INDEXED_ROW_EPILOGUE_KEY,
+    REUSE_INDEXED_INPUT_KEY,
+    ORDERED_COLUMN_PAIRS_KEY,
+    STAGED_INDEXED_ROWS_KEY,
+    DIRECT_INDEXED_PACKETS_KEY,
+    STAGED_GRID_KEY,
+    PHASE_PARTICIPATION_KEY,
+    ROW_DOT_KEY,
     "cute_register_tile_warp_fold",
     "cute_register_tile_cooperative_fold",
     "cute_register_tile_store_first",

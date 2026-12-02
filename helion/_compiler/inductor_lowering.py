@@ -367,15 +367,19 @@ def prepare_node_lowering(
     prior_buffers = len(graph_lowering.buffers)
     input_names: list[str] = []
     input_layouts: dict[str, tuple[list[sympy.Expr], list[sympy.Expr]]] = {}
+    lowering_context = CompileEnvironment.current().backend.inductor_lowering_context
     with _patched_inductor_config():
         with node.meta["location"], graph_lowering.set_current_node(node):
+            # pyrefly: ignore [bad-argument-type]
+            args, kwargs = map_arg((node.args, node.kwargs), convert_arg)
             try:
-                result = graph_lowering.call_function(
-                    # pyrefly: ignore [bad-argument-type]
-                    node.target,
-                    # pyrefly: ignore [bad-argument-type]
-                    *map_arg((node.args, node.kwargs), convert_arg),
-                )
+                with lowering_context(node):
+                    result = graph_lowering.call_function(
+                        # pyrefly: ignore [bad-argument-type]
+                        node.target,
+                        args,
+                        kwargs,
+                    )
             # pyrefly: ignore [implicit-import]
             except torch._inductor.exc.LoweringException as e:
                 # Wrap in Helion exception to get location automatically

@@ -191,6 +191,9 @@ class _Helpers:
         if module_name in (
             "helion.runtime.cute.paired_sum",
             "helion.runtime.cute.single_sum",
+            # The per-stream counters and workspaces of a kernel that sums
+            # its partial rows (``cute_host_paired_sum="epilogue"``).
+            "helion.runtime.cute.partial_sums",
         ):
             raise NotImplementedError(
                 f"Standalone CuTe export cannot capture the runtime-dependent launch plan in {module_name}"
@@ -581,6 +584,11 @@ def _capture_launches(
     def capture(
         kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
     ) -> None:
+        if getattr(kernel, "_helion_cute_check_residency", False):
+            raise NotImplementedError(
+                "Standalone CuTe export cannot validate function-specific cooperative "
+                "occupancy; export the single-wave config instead"
+            )
         if getattr(kernel, "_helion_cute_disable_bake_tensor_shapes", False):
             raise NotImplementedError(
                 "Standalone CuTe export cannot bake this kernel's runtime tensor layouts"

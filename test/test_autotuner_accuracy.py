@@ -33,6 +33,7 @@ from helion._testing import TestCase
 from helion._testing import assert_close_with_mismatch_tolerance
 from helion._testing import get_test_float32_matmul_precision
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
@@ -140,7 +141,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             after["reserved_bytes.all.current"], before["reserved_bytes.all.current"]
         )
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     def test_poison_cached_device_memory_without_the_caching_allocator(self) -> None:
         # Under PYTORCH_NO_CUDA_MEMORY_CACHING=1 allocations bypass the
         # caching allocator and the snapshot has no segments: nothing to do.
@@ -739,8 +740,8 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             search = FiniteSearch(bound, (a, b), configs=[cfg1, cfg2])
 
             if expect_reject:
-                # FiniteSearch currently raises AssertionError if every config fails validation
-                with self.assertRaises(AssertionError):
+                # No config ran: every one of them fails validation.
+                with self.assertRaises(helion.exc.NoConfigFound):
                     search.autotune()
                 # All configs should have tripped the accuracy mismatch counter
                 self.assertEqual(
@@ -837,7 +838,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
             bound = cast_to_fp8.bind((x,))
             search = FiniteSearch(bound, (x,), configs=[cfg1, cfg2])
             if expect_failures:
-                with self.assertRaises(AssertionError):
+                with self.assertRaises(helion.exc.NoConfigFound):
                     search.autotune()
             else:
                 winner = search.autotune()
@@ -1053,7 +1054,6 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         expected = torch.full([128], 3.0, device=DEVICE) + epsilon
         torch.testing.assert_close(out, expected)
 
-    @skipIfXPU("CUDA specific API used to check memory usage")
     def test_chunked_allclose_memory(self):
         """Test that autotuning accuracy checks use chunked comparison for large tensors."""
         import helion.autotuner.accuracy as _accuracy
@@ -1087,11 +1087,11 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         # on tensors of the same size
         ref_a = torch.randn(numel, device=DEVICE)
         ref_b = ref_a.clone()
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats()
-        base_mem = torch.cuda.memory_allocated()
+        torch.accelerator.empty_cache()
+        torch.accelerator.reset_peak_memory_stats()
+        base_mem = torch.accelerator.memory_allocated()
         torch.testing.assert_close(ref_a, ref_b, atol=1e-2, rtol=1e-2)
-        naive_peak = torch.cuda.max_memory_allocated() - base_mem
+        naive_peak = torch.accelerator.max_memory_allocated() - base_mem
         del ref_a, ref_b
 
         # Patch the moved chunked helper to record peak memory delta per call.
@@ -1099,10 +1099,10 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         peaks: list[int] = []
 
         def measuring_chunked_assert_close(*args, **kwargs):
-            torch.cuda.reset_peak_memory_stats()
-            before = torch.cuda.memory_allocated()
+            torch.accelerator.reset_peak_memory_stats()
+            before = torch.accelerator.memory_allocated()
             real_chunked_assert_close(*args, chunk_size=chunk_size, **kwargs)
-            peak = torch.cuda.max_memory_allocated() - before
+            peak = torch.accelerator.max_memory_allocated() - before
             peaks.append(peak)
 
         with patch.object(
@@ -1256,7 +1256,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         bound = add.bind((a, b))
         search = FiniteSearch(bound, (a, b), configs=[cfg1, cfg2])
 
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(helion.exc.NoConfigFound):
             search.autotune()
         self.assertEqual(
             search._autotune_metrics.num_accuracy_failures, len(search.configs)

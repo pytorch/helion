@@ -23,6 +23,31 @@ class WaitMode(IntEnum):
     BEFORE_WRITES = 1
 
 
+# The kernel's wait-mode argument holds the mode in its low byte. A kernel
+# that asks for it (the boundary prefetch of a one-wave paired attention
+# grid) also gets, above that byte, its head start: how many of the launch's
+# first CTAs start on SMs the launch ahead left idle, while the others wait
+# for its SMs. That is a scheduling hint and no part of the proof: the mode
+# alone says what the kernel may read, and any nonzero argument is
+# ``BEFORE_WRITES``. Device code shifts by the same constant
+# (``_paged_attention_prefetch.HEAD_START_SHIFT``).
+WAIT_MODE_HEAD_START_SHIFT = 8
+# A paired CTA holds an SM, so a head start is below the SM count.
+WAIT_MODE_HEAD_START_LIMIT = 1 << 16
+
+
+def wait_mode_argument(mode: WaitMode, head_start: int = 0) -> int:
+    """The Int32 a launch gets for ``mode`` and ``head_start`` CTAs.
+
+    Only a launch that reads ahead of its predecessor has a head start, so
+    an early launch's argument stays zero.
+    """
+    if mode != WaitMode.BEFORE_WRITES:
+        return int(mode)
+    head_start = max(0, min(head_start, WAIT_MODE_HEAD_START_LIMIT - 1))
+    return int(mode) | head_start << WAIT_MODE_HEAD_START_SHIFT
+
+
 @dataclass(frozen=True, order=True)
 class StorageRange:
     """A conservative allocation-byte interval on one CUDA device/context."""
@@ -67,8 +92,12 @@ def storage_union(ranges: tuple[StorageRange, ...]) -> tuple[StorageRange, ...]:
 class LaunchEffects:
     """Complete effects of one audited kernel, including every hidden buffer.
 
-    Reads include scalar preludes and descriptor-backed accesses. Writes include
+    Reads are the accesses that may precede the dependency wait in late mode;
+    they include scalar preludes and descriptor-backed accesses. Writes include
     all stores and atomics, even conditionally executed or zero-trip epilogues.
+    A buffer the kernel also reads, but only behind that wait (the launch
+    workspace of a balanced paged-attention partition), is listed with the
+    writes alone: its reads cannot observe a predecessor's pending write.
     An unknown effect or a wrapper that performs another enqueue must not create
     this record. The kernel contract waits before *every* global write in late
     mode, and its all-CTA trigger follows the dependency wait in early mode.

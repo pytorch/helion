@@ -5120,6 +5120,7 @@ class TestCuteBackend(TestCase):
                         modifier_kinds=(DENSE_SCORE_KIND,),
                         is_flex=False,
                         has_list_walk=False,
+                        head_dim=64,
                         head_dim_v=None,
                         asymmetric_head_dims=False,
                         kv_group=1,
@@ -5143,6 +5144,13 @@ class TestCuteBackend(TestCase):
                     _attention_match,
                     "_attention_softmax_pattern_head_dim",
                     side_effect=patterns,
+                ),
+                # No graph here calls the two loops, so their statistics have
+                # no start to read.
+                patch.object(
+                    _attention_match,
+                    "_attention_loop_starts_fused",
+                    return_value=True,
                 ),
                 patch.object(
                     _cute_flash,
@@ -5220,6 +5228,31 @@ class TestCuteBackend(TestCase):
         self.assertIn(
             "flash_clc_consumer_state.index * cutlass.Int32(4)).align(16)", code
         )
+        expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
+        torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+
+    def test_flash_attention_clc_flat_grid_matches_sdpa(self) -> None:
+        """The CLC loop's flat launch (a heads split above CUDA's cap on the
+        grid's y and z, 65,536 batch heads) with the cap lowered to 4, so 24
+        batch heads over three Q pairs take it: every CTA decodes its batch
+        head and Q pair from the linear index."""
+        q, k, v = (
+            torch.randn(3, 8, 768, 64, dtype=torch.float16, device=DEVICE)
+            for _ in range(3)
+        )
+        with patch.object(_cute_flash, "_CUDA_GRID_YZ_MAX", 4):
+            code, out = code_and_output(
+                cute_dense_attention,
+                (q, k, v),
+                block_sizes=[1, 128, 128],
+                cute_flash_topology="fa4",
+                cute_flash_persistent=True,
+                cute_flash_clc=True,
+            )
+
+        self.assertIn("problem_shape_ntile_mnl=(72, 1, 1)", code)
+        self.assertIn("flash_bh = flash_clc_place // cutlass.Int32(3)", code)
+        self.assertIn("'clc_flat_grid': True", code)
         expected = torch.nn.functional.scaled_dot_product_attention(q, k, v)
         torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
 
@@ -6671,6 +6704,60 @@ class TestCuteBackend(TestCase):
             cute_flash_small_biased=False,
         )
         torch.testing.assert_close(generic_out, expected, atol=2e-2, rtol=2e-2)
+
+    def test_flash_attention_small_biased_transposed_v_matches_sdpa(self) -> None:
+        """V as the dense transpose of a contiguous ``[.., head_dim, seq]``
+        buffer (the key dim has the unit stride), which the tensor plan takes:
+        the small biased body reads it by those strides."""
+        q, k, v = (
+            torch.randn(1, 2, 128, 64, dtype=torch.float16, device=DEVICE)
+            for _ in range(3)
+        )
+        v = v.transpose(-1, -2).contiguous().transpose(-1, -2)
+        self.assertEqual(v.stride(), (16384, 8192, 1, 128))
+        bias = torch.randn(1, 2, 128, 128, dtype=torch.float16, device=DEVICE) * 0.25
+        code, out = code_and_output(
+            cute_biased_attention,
+            (q, k, v, bias),
+            block_sizes=[1, 128, 128],
+        )
+        self.assertIn("helion_small_biased_attention", code)
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=bias,
+        )
+        # The 64-thread small path uses a different fp32 reduction order than SDPA.
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
+
+    def test_flash_attention_small_biased_flat_grid_matches_sdpa(self) -> None:
+        """The small biased body launches one CTA per (row, batch head) with
+        the batch heads on the grid's y, where CUDA takes 65,535: more of
+        them launch flat in x. Here the cap is lowered to 4, so six batch
+        heads take the flat launch and every CTA decodes its row and batch
+        head from the linear index."""
+        q, k, v = (
+            torch.randn(2, 3, 128, 64, dtype=torch.float16, device=DEVICE)
+            for _ in range(3)
+        )
+        bias = torch.randn(2, 3, 128, 128, dtype=torch.float16, device=DEVICE) * 0.25
+        with patch.object(_cute_flash, "_CUDA_GRID_YZ_MAX", 4):
+            code, out = code_and_output(
+                cute_biased_attention,
+                (q, k, v, bias),
+                block_sizes=[1, 128, 128],
+            )
+        self.assertIn("'kind': 'helion_small_biased_attention'", code)
+        self.assertIn("'flat_grid': True", code)
+        self.assertIn("small_bh = small_place // cutlass.Int32(128)", code)
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=bias,
+        )
+        torch.testing.assert_close(out, expected, atol=2e-2, rtol=2e-2)
 
     def test_flash_attention_bias_all_inf_row_matches_sdpa(self) -> None:
         q, k, v = (
@@ -9133,6 +9220,95 @@ class TestCuteBackend(TestCase):
         self.assertIn("row_kv_begin_bounds_warp", code)
         self.assertIn("row_kv_begin_mask_t2r", code)
         torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+
+    def _check_row_kv_begin_single_warpgroup(
+        self,
+        seq: int,
+        dtype: torch.dtype,
+        documents: list[int],
+        **config: object,
+    ) -> None:
+        # The single-warpgroup body runs no range prelude and walks every KV
+        # tile, the ones above the diagonal included: each thread loads its
+        # row's bound once and every tile takes the row's exact range mask.
+        # Batch row 0 holds documents (bound 0, then bounds inside a tile).
+        # In row 1 the even rows keep their own key alone (bound == row) and
+        # the odd rows no key (bound == row + 1).  Row 2 has unsorted bounds:
+        # a wide and a narrow window by turns and a few rows that see every
+        # causal key.
+        rows = torch.arange(seq, device=DEVICE)
+        unsorted = torch.where(
+            rows % 2 == 0, (rows - seq // 3).clamp(min=0), (rows - 17).clamp(min=0)
+        )
+        unsorted = torch.where(rows % 31 == 0, torch.zeros_like(rows), unsorted)
+        kv_begin = torch.stack(
+            [
+                _document_kv_begin([documents], DEVICE)[0].to(rows.dtype),
+                torch.where(rows % 2 == 0, rows, rows + 1),
+                unsorted,
+            ]
+        )
+        kv_begin = kv_begin.to(torch.int32).contiguous()
+        torch.manual_seed(0)
+        q, k, v = (
+            torch.randn(3, 2, seq, 64, dtype=dtype, device=DEVICE) for _ in range(3)
+        )
+        code, out = code_and_output(
+            cute_row_kv_begin_mask_attention,
+            (q, k, v, kv_begin),
+            block_sizes=[1, 128, 128],
+            **config,
+        )
+        self.assertTrue(_flash_fired(code))
+        self.assertIn("'s_stage': 1", code)
+        self.assertIn(
+            "flash_rkb_row_lb = _helion_flash_rt.row_kv_begin_row_bound(", code
+        )
+        self.assertIn(
+            "_helion_flash_rt.row_kv_begin_mask_t2r("
+            "tLDrS, tLDcS, flash_rkb_row_lb, flash_m_tile, flash_kv)",
+            code,
+        )
+        self.assertNotIn("flash_rkb_interior_kv", code)
+        result = out.float()
+        self.assertFalse(bool(torch.isnan(result).any()))
+        # The odd rows of batch row 1 see no key: a 0 output row.
+        self.assertEqual(float(result[1, :, 1::2].abs().max()), 0.0)
+        tol = 3e-2 if dtype is torch.bfloat16 else 1e-2
+        torch.testing.assert_close(
+            result,
+            _row_kv_begin_reference(q.float(), k.float(), v.float(), kv_begin),
+            atol=tol,
+            rtol=tol,
+        )
+
+    def test_flash_attention_row_kv_begin_single_warpgroup_one_kv_tile(self) -> None:
+        # One KV tile resolves to the single-warpgroup body, whose score
+        # transform read the range prelude's interior bound and the softmax
+        # prelude's row bound without either being emitted: the kernel did
+        # not compile.
+        self._check_row_kv_begin_single_warpgroup(128, torch.bfloat16, [40, 60, 28])
+
+    def test_flash_attention_row_kv_begin_single_warpgroup_three_kv_tiles(
+        self,
+    ) -> None:
+        # The body pinned at three tiles, with a two-slot K/V ring so both of
+        # its KV loops run: query tiles 0 and 1 walk tiles above their
+        # diagonal, and the rows of the last document see no key of the
+        # first two tiles.  A row whose leading KV tiles hold none of its
+        # keys gets the masked softmax of the keys it sees, which is what the
+        # reference computes: row 128 of batch row 1 (bound 128) sees key 128
+        # alone and gets V[128].  The kernel's statements, started from
+        # m = -inf, compute -inf - -inf for that row on KV tile 0 and leave
+        # it NaN (the kind's comment in attention_plan.py).
+        self._check_row_kv_begin_single_warpgroup(
+            384,
+            torch.float16,
+            [100, 200, 84],
+            cute_flash_pipeline_family="ws_overlap",
+            cute_flash_s_stage=1,
+            cute_flash_kv_stage=2,
+        )
 
     def test_flash_attention_row_kv_begin_int32_max_sentinel_rows(self) -> None:
         # ``INT32_MAX`` marks a row without keys (FA4 varlen's convention for
