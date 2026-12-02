@@ -70,6 +70,7 @@ from typing import cast
 import sympy
 import torch
 
+from ...language import _tracing_ops
 from ...language.creation_ops import full
 from ...language.matmul_ops import dot
 from ...language.memory_ops import load
@@ -559,7 +560,8 @@ def row_split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
     # A fragment group's ``stage_uses`` are chains (``check_fragment_group``),
     # which read registers.
     if any(g.vecs for g in groups) or any(
-        g.seed is not None and g.seed.target is not full for g in groups
+        g.seed is not None and g.seed.target is not full and g.seed not in plan.carried
+        for g in groups
     ):
         return "a fragment group stages values in threadgroup memory"
     live = live_graphs(graphs)
@@ -870,10 +872,11 @@ def codegen_fragment_run(
             if tile_side(group, side):
                 shape = (op[group.m_block], k) if side == 0 else (k, op[group.n_block])
                 tile_outer, pitch, vector = _tile_layout(view, shape, masks)
-                buf = alloc_threadgroup_buffer(
+                buf = tile_buffer(
+                    plan,
+                    group,
                     backend.dtype_str(view.tensor.dtype),
                     shape[tile_outer] * pitch,
-                    prefix=TILE_PREFIX,
                 )
                 size = _TILE_TYPES[view.tensor.dtype]
                 # A widened view's tile holds the view's type; each lane
@@ -968,6 +971,37 @@ def run_form(group: MppGroup, atom: FragmentAtom) -> tuple[bool, str]:
 def hoist_name(group: MppGroup, side: int) -> str:
     """The fragments a hoisted operand is built into before its loop."""
     return f"_frag_h{group.gid}_{side}"
+
+
+def tile_buffer(plan: MppPlan, group: MppGroup, dtype: str, slots: int) -> str:
+    """The threadgroup tile of a group's tile side, ``slots`` elements of
+    ``dtype``: a tile an earlier loop's runs copy into, where that loop and
+    the one the group's matmul runs in are sibling loops (both owned in one
+    graph, so one ends before the other starts) and the group's loop copies
+    into it nothing else, else a new tile.  Every copy into a tile follows
+    a barrier that orders it after each SIMD group's reads of the tile's
+    previous contents (:func:`emit_tile_copies`), the reads of an earlier
+    loop's runs included, so the loops' tiles share storage as the copies
+    of one loop's steps do (and as ``tile_sharing.share_tiles`` shares MPP
+    tiles); a pipelined loop names its registers apart
+    (:func:`pipeline_tile_copies`).  Attention over two key ranges in turn,
+    as the DFlash drafter's over its context's keys and then its block's,
+    then needs the threadgroup memory of one range's tiles."""
+    assert plan.graphs is not None
+    loop = plan.graphs.owner(group.matmul)
+    if loop is not None and not _tracing_ops.is_for_loop_target(loop.target):
+        loop = None
+    if loop is not None:
+        for buf, (key, loops) in plan.frag_tiles.items():
+            if key == (dtype, slots) and all(
+                other is not loop and other.graph is loop.graph for other in loops
+            ):
+                loops.append(loop)
+                return buf
+    buf = alloc_threadgroup_buffer(dtype, slots, prefix=TILE_PREFIX)
+    if loop is not None:
+        plan.frag_tiles[buf] = ((dtype, slots), [loop])
+    return buf
 
 
 #: The element types a tile side copies as raw bits: their bytes.
@@ -1504,9 +1538,10 @@ def emit_fragment_acc(
     """Declare a fragment group's accumulator, its ``rows * cols`` float
     8x8 fragments or, on the 16x16 atom, a lane's ``2 * rows * cols`` float
     elements of its blocks (:class:`FragmentAtom`), filled with the seed
-    value or from the staged seed tile.  When SIMD groups split the K
-    loops, only the first starts from the seed value; the others add their
-    tiles to 0 (:func:`emit_split_combine`)."""
+    value or from the staged seed tile, or copied from another fragment
+    group's elements (``carry``, ``mpp_matmul._carry_seeds``).  When SIMD
+    groups split the K loops, only the first starts from the seed value;
+    the others add their tiles to 0 (:func:`emit_split_combine`)."""
     grid = keyword(call, "fragment")
     assert grid is not None
     rows, cols, flipped, split, nax = ast.literal_eval(grid)
@@ -1541,15 +1576,30 @@ def emit_fragment_acc(
     start = f"{value!r}f"
     if value and state.split > 1:
         start = f"{SIMDGROUP} == 0 ? {start} : 0.0f"
+    # Another fragment group's result (``mpp_matmul._carry_seeds``), which
+    # a lane holds at the same slots when both grids are one; a K loop SIMD
+    # groups split starts from a filled accumulator alone
+    # (``operand_elements``).
+    carry = keyword(call, "carry")
+    source = None if carry is None else state.coop[ast.literal_eval(carry)]
+    if source is not None and state.fragments[source] != (rows, cols, flipped):
+        raise metal_unsupported(
+            "a fragment accumulator that starts from another fragment group's "
+            "result over another grid"
+        )
+    count = 2 * rows * cols if nax else rows * cols
     if nax:
-        count = 2 * rows * cols
         parts.append(f"{pad}float {name}[{count}];")
+    else:
+        parts.append(f"{pad}simdgroup_float8x8 {name}[{count}];")
+    if source is not None:
+        parts += [f"{pad}{name}[{i}] = {source}[{i}];" for i in range(count)]
+    elif nax:
         parts += [f"{pad}{name}[{i}] = {start};" for i in range(count)]
     else:
-        parts.append(f"{pad}simdgroup_float8x8 {name}[{rows * cols}];")
         parts += [
             f"{pad}{name}[{i}] = make_filled_simdgroup_matrix<float, 8, 8>({start});"
-            for i in range(rows * cols)
+            for i in range(count)
         ]
     if seed is not None:
         # As ``_emit_coop_acc``'s staged seed: between barriers.
@@ -2357,7 +2407,12 @@ def pipeline_tile_copies(
             if buf in state.tile_regs or (reads & assigned) - {loop_var}:
                 continue
             copy = _TileCopy(call, state, expr)
-            regs = [f"_pipe{j}{buf}" for j in range(copy.per_thread)]
+            # A sibling loop that shares the tile (:func:`tile_buffer`)
+            # declares its registers in the same scope: another name.
+            n = state.tile_pipes.get(buf, 0)
+            state.tile_pipes[buf] = n + 1
+            suffix = f"_l{n}" if n else ""
+            regs = [f"_pipe{j}{buf}{suffix}" for j in range(copy.per_thread)]
             state.tile_regs[buf] = regs
             loads = copy.unrolled(
                 "    ", [copy.assign("", f"{reg}_next") for reg in regs]

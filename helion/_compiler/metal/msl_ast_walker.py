@@ -266,6 +266,10 @@ class EmitState:
     #: Each pipelined tile (``fragment_mma.pipeline_tile_copies``) of the K
     #: loop being emitted, to the registers its copy writes it from.
     tile_regs: dict[str, list[str]] = dataclasses.field(default_factory=dict)
+    #: How many K loops have pipelined each tile's copies so far
+    #: (``fragment_mma.pipeline_tile_copies``): sibling loops that share a
+    #: tile (``fragment_mma.tile_buffer``) name their registers apart.
+    tile_pipes: dict[str, int] = dataclasses.field(default_factory=dict)
 
     def barrier(self, parts: list[str], pad: str) -> None:
         """Emit a threadgroup barrier at this point of the body."""
