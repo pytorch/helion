@@ -371,7 +371,15 @@ def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
     the rows included (``metal_fragment_row_split``), and its K tile whole
     32-deep steps, at most :data:`MAX_STEPS` of them.  A plan's groups take
     one atom, so a chained operand reads its source's fragments in its own
-    layout."""
+    layout.
+
+    An op dim cut to its loop's extent (``mpp_matmul.op_dims``: M = 8 rows
+    of a decode step under a 16-row block) rounds up to the atom's 16, as
+    MLX's few-row kernel (``affine_qmv_nax``) pads its 16-row fragments:
+    a row or column of the product depends on its own operand row or
+    column alone, the loads past the extent are masked or clamped as at a
+    loop's last tile, and the element loops store nothing there.  Only in
+    a plan of plain products (:func:`_padding_refusal`)."""
     if not nax_available():
         return "the GPU has no neural accelerators that run half inputs fast"
     if not nax_operands(plan.groups()):
@@ -379,13 +387,36 @@ def nax_refusal(cg: GenerateAST, plan: MppPlan) -> str | None:
     for group in plan.groups():
         if group.lhs.few_rows:
             return "a few-row group orders its MMAs fragment by fragment"
-        m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
-        m, n = op_dims(group, m, n)
+        block_m, block_n, k = static_tile(
+            cg, (group.m_block, group.n_block, group.k_block)
+        )
+        m, n = op_dims(group, block_m, block_n, edge=16)
         rows = n if transposed(group) else m
         if m % 16 or n % 16 or (rows // plan.row_split) % 16:
             return f"a {m}x{n} tile over {plan.row_split} SIMD groups"
+        if (m, n) != op_dims(group, block_m, block_n, edge=8) and (
+            why := _padding_refusal(plan)
+        ):
+            return why
         if k % 32 or k // 32 > MAX_STEPS:
             return f"a K tile of {k}"
+    return None
+
+
+def _padding_refusal(plan: MppPlan) -> str | None:
+    """Why the plan's ops don't pad a dim past its loop's extent to the
+    16x16 atom's 16 (:func:`nax_refusal`), or None when they do: none of
+    its results is read but through its element loops' stores, which skip
+    the padding.  A row value (``fragment_lines``) reduces over a row's
+    columns, and a chained or carried operand reads another op's result
+    fragments; those mask the positions past a tail tile's end, but such a
+    plan keeps the 8x8 atom it took before padding, conservatively."""
+    if plan.lines or plan.line_reds or plan.line_seeds or plan.holds:
+        return "a padded 16x16 tile under row values"
+    if plan.carried or any(
+        side.elements is not None for g in plan.groups() for side in (g.lhs, g.rhs)
+    ):
+        return "a padded 16x16 tile whose result another op reads"
     return None
 
 
@@ -817,7 +848,9 @@ def codegen_fragment_run(
     split it (:func:`_split`), None for one."""
     backend = CompileEnvironment.current().backend
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
-    op = dict(zip((group.m_block, group.n_block), op_dims(group, m, n), strict=True))
+    op = dict(
+        zip((group.m_block, group.n_block), op_dims(group, m, n, cg), strict=True)
+    )
     op[group.k_block] = k
     parts: list[str] = []
     anchors: list[tuple[int, str | None]] = []
@@ -1099,7 +1132,7 @@ def codegen_fragment_hoist(state: CodegenState, group: MppGroup, side: int) -> a
     backend = CompileEnvironment.current().backend
     m, n, k = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     atom = plan_atom(cg)
-    rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n), k, atom)
+    rows, cols, flipped = fragment_grid(group, *op_dims(group, m, n, cg), k, atom)
     role = side ^ flipped
     operand, blocks, k_pos = group_sides(group)[side]
     position = "_e_m" if side == 0 else "_e_n"
@@ -1131,7 +1164,7 @@ def _chain_name(
     are the side's (the consumer's M or N, and its K tile)."""
     source = chain_source(group, side, plan)
     sm, sn, _ = static_tile(cg, (source.m_block, source.n_block, source.k_block))
-    sm, sn = op_dims(source, sm, sn)
+    sm, sn = op_dims(source, sm, sn, cg)
     if side == 0:
         want = (op[group.m_block], k)
     else:
@@ -1158,7 +1191,7 @@ def _loop_fragments(cg: GenerateAST, group: MppGroup) -> int:
     for other in current_plan().by_matmul.values():
         if other.levels[0].owner is loop:
             m, n, _ = static_tile(cg, (other.m_block, other.n_block, other.k_block))
-            m, n = op_dims(other, m, n)
+            m, n = op_dims(other, m, n, cg)
             total += (m // 8) * (n // 8)
     return total
 
@@ -2865,6 +2898,7 @@ class FragmentLowering:
     check_group = staticmethod(check_fragment_group)
     acc_keywords = staticmethod(fragment_acc_keywords)
     codegen_run = staticmethod(codegen_fragment_run)
+    atom = staticmethod(plan_atom)
     run = staticmethod(fragment_run)
     run_binds = staticmethod(fragment_run_binds)
 

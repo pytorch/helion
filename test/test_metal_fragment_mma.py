@@ -32,9 +32,11 @@ from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
+from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import affine_reference
 from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
+from helion._testing.metal_fragment import chained_half
 from helion._testing.metal_fragment import chained_rhs
 from helion._testing.metal_fragment import e4m3
 from helion._testing.metal_fragment import filled
@@ -1283,6 +1285,45 @@ class TestFragmentNax(unittest.TestCase):
         out, msl = _run(filled, (x, y), fragment_config([32, 32, 64]))
         self._close(out, xd @ yd + 0.5)
         self._assert_nax(msl)
+
+    def test_padded(self) -> None:
+        """Op dims their loops' extents cut below a multiple of 16, padded to
+        the atom's 16 (``fragment_mma.nax_refusal``): 8 and 24 rows of half
+        and bfloat views; a decode step's 4 and 8 rows beside a 4-bit
+        weight dequantized to half at each element (``affine_mm_f16``, MLX's
+        few-row kernel's form, the accumulator transposed) under a K split;
+        and a chain over 24 columns, which keeps the 8x8 atom."""
+        for dtype in (torch.float16, torch.bfloat16):
+            for rows in (8, 24):
+                with self.subTest(dtype=dtype, rows=rows):
+                    x = torch.randn(rows, 96, device=DEVICE, dtype=dtype)
+                    y = torch.randn(96, 40, device=DEVICE, dtype=dtype)
+                    bias = torch.randn(40, device=DEVICE)
+                    out, msl = _run(
+                        views_epilogue, (x, y, bias), fragment_config([32, 32, 64])
+                    )
+                    ref = torch.relu(
+                        x.cpu().double() @ y.cpu().double() + bias.cpu().double()
+                    )
+                    self._close(out, ref)
+                    self._assert_nax(msl)
+        for rows in (4, 8):
+            with self.subTest(rows=rows):
+                args = affine_args(4, 32, rows, 96, 1024, DEVICE)
+                config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
+                out, msl = _run(affine_mm_f16, args, config)
+                self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+                self._assert_nax(msl)
+                self.assertTrue(fragment_transposed(msl))
+        x, y, w = (
+            torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16)
+            for shape in ((32, 32), (32, 24), (32, 32))
+        )
+        out, msl = _run(chained_half, (x, y, w), fragment_config([32, 32]))
+        xd, yd, wd = (t.cpu().double() for t in (x, y, w))
+        self._close(out, wd @ (xd @ yd).to(torch.bfloat16).double(), tol=3e-2)
+        self.assertIn("simdgroup_multiply_accumulate(", msl)
+        self.assertNotIn("matmul2d", msl)
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
