@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     from ...runtime.config import Config
     from ...runtime.cute.structural_policy import CuteStructuralPolicy
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ...runtime.settings import Settings
     from ..aten_lowering import Lowering
     from ..aten_lowering import LoweringContext
@@ -1653,6 +1654,16 @@ class CuteBackend(Backend):
         from .standalone import build_standalone_code
 
         return build_standalone_code(bound, import_lines, body_root)
+
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        if options.jax_fn or options.allow_helion_deps:
+            super().check_export(bound, options)
+            return
+        # The dependency-free module is built here (build_standalone_code),
+        # not from a launcher the base class would ask for.
+        from .standalone import check_standalone_export
+
+        check_standalone_export(bound)
 
     def standalone_entry_args(
         self, bound: BoundKernel[Any], args: Sequence[object]
@@ -3319,7 +3330,8 @@ class CuteBackend(Backend):
         # Code generation only reads the device facts the render pool
         # captures (the MMA-support probe's current device, device properties
         # for shared-memory and SM budgets); the DSL JIT runs at first call in
-        # the parent. Forked workers render byte-identical source.
+        # the parent. A forked worker renders the source the parent would at
+        # the moment of the fork.
         return True
 
     def setup_compile_cache_dir(self, device_index: int) -> None:

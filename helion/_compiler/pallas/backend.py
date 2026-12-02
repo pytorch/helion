@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
     from ...runtime.config import Config
     from ...runtime.kernel import BoundKernel
+    from ...runtime.kernel import OutputCodeOptions
     from ...runtime.settings import DotPrecision
     from ..aten_lowering import Lowering
     from ..autotuner_heuristics.registry import AutotunerHeuristicType
@@ -416,6 +417,12 @@ class PallasBackend(Backend):
             deps="torch + jax",
             runtime_helper_names=(),
         )
+
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        # The JAX launch path is this backend's own, in both dependency modes
+        # (capture_jax_launch_metadata, build_jax_fn_code).
+        if not options.jax_fn:
+            super().check_export(bound, options)
 
     def capture_jax_launch_metadata(
         self, bound: BoundKernel[Any], config: Config | dict[str, object]

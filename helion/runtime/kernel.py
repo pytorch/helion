@@ -4446,6 +4446,17 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     self.config_spec, self._normalize_config(config)
                 )
             config = self._normalized_config_copy(config)
+            jax_fn = options is not None and options.jax_fn
+            dependency_free = (
+                options is not None and not jax_fn and not options.allow_helion_deps
+            )
+            if options is not None:
+                # An export the backend has for no config of this bound
+                # kernel is refused here, not after code generation:
+                # generating code may specialize sizes on the bound kernel,
+                # and a call that then failed would leave them to the
+                # configs after it.
+                self.env.backend.check_export(self, options)
             with (
                 self._runtime_arg_values_for_codegen(),
                 measure("BoundKernel.generate_ast"),
@@ -4480,17 +4491,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # Export after codegen and outside the fake-tensor environment: backends
         # may capture launch metadata before rewriting the module. Check jax_fn
         # first because it supports both dependency modes.
-        if options is not None and options.jax_fn:
+        if jax_fn:
             from .._compiler.output_code_utils import build_jax_fn_module
             from .._compiler.output_code_utils import capture_jax_launch_metadata
 
+            assert options is not None
             jax_meta = capture_jax_launch_metadata(self, config)
             body_root = build_jax_fn_module(
                 self, options, import_lines, body_root, jax_meta
             )
-        elif options is not None and not options.allow_helion_deps:
+        elif dependency_free:
             from .._compiler.output_code_utils import build_dependency_free_code
 
+            assert options is not None
             body_root = build_dependency_free_code(
                 self, options, import_lines, body_root
             )
@@ -4548,8 +4561,10 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         that render happens when the selected config is set on the kernel,
         after the search returned and outside its wall-clock budget. Workers
         render from the parent's state at fork time; with
-        ``static_shapes=False`` the guards the parent accumulates meanwhile
-        only widen the dispatch key, not the source. See
+        ``static_shapes=False`` that state holds the sizes the parent's own
+        renders have specialized so far, so ``code`` can differ from what
+        this process generates for ``config`` at another time
+        (``KNOWN_GAPS.md``, to-code-specializes-sizes-for-later-configs). See
         :mod:`helion.autotuner.render_pool`.
         """
         normalized = self._normalized_config_copy(self._normalize_config(config))

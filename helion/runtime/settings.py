@@ -966,8 +966,12 @@ class Settings(_Settings):
             "count. Also the number of CuTe render workers alive at once, "
             "which default to the CPUs this process may run on, divided by "
             "the autotuning processes of the host (LOCAL_WORLD_SIZE or the "
-            "process group size), capped at 32. Does not affect results or "
-            "the autotune cache key."
+            "process group size), capped at 32. Not part of the autotune "
+            "cache key. It can change how far a search with a budget gets "
+            "(autotune_budget_seconds), and on a kernel without static "
+            "shapes the number of render workers can change the code a "
+            "search times (KNOWN_GAPS.md, "
+            "to-code-specializes-sizes-for-later-configs)."
         ),
         "autotune_random_seed": "Seed used for autotuner random number generation. Defaults to HELION_AUTOTUNE_RANDOM_SEED or a time-based seed.",
         "autotune_best_of_k": (
