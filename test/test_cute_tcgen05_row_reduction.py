@@ -496,9 +496,10 @@ def test_sinks_of_a_column_major_value_do_not_ride() -> None:
 @pytest.mark.parametrize("ownership", sorted(_OWNERSHIP))
 def test_sinks_of_the_stored_value_ride_its_store(ownership: str) -> None:
     """The statistics of the rounded output ride its store, without
-    epilogue inputs: no walk, and where a thread holds one row each sink
-    folds a pairwise tree of each subtile into one FP32 value; the 64-row
-    tile keeps fragments."""
+    epilogue inputs: no walk, and where a thread holds one row the sums fold
+    a pairwise tree of each subtile into one FP32 value while the maximum
+    reduces the bf16 values themselves and widens once; the 64-row tile
+    keeps fragments."""
     (m, n, k), block_n, overrides = _OWNERSHIP[ownership]
     bound = mm_row_stats._bind_isolated(_stats_args(m, n, k, block_n))
     code = _code(bound, **overrides)
@@ -511,7 +512,34 @@ def test_sinks_of_the_stored_value_ride_its_store(ownership: str) -> None:
         loop,
         re.MULTILINE,
     )
-    assert len(trees) == (0 if ownership == "lanes" else 3)
+    assert len(trees) == (0 if ownership == "lanes" else 2)
+    narrow = re.findall(
+        r"tcgen05_red_max_\d+ = cutlass\.Float32\((\w+)\.reduce\(cute\.ReductionOp\.MAX",
+        loop,
+    )
+    assert len(narrow) == (0 if ownership == "lanes" else 1)
+    # (the stored subtile value itself, not one of the FP32 steps)
+    assert not any(name.startswith("tcgen05_red_step") for name in narrow)
+
+
+def test_narrow_maxima_past_n_read_the_identity() -> None:
+    """Past N the stored value holds the accumulator's zeros: the narrow
+    maximum masks them to -inf before it reduces, as the FP32 path does."""
+    bound = mm_row_stats._bind_isolated(_stats_args(1024, 1000, 512, 128))
+    code = _code(
+        bound,
+        block_sizes=[256, 128, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_cluster_m=2,
+    )
+    masked = re.search(
+        r"(tcgen05_red_masked_\d+) = cute\.where\(tcgen05_red_col_ok\w*\.load\(\), "
+        r"(\w+), cutlass\.BFloat16\(float\('-inf'\)\)\)",
+        code,
+    )
+    assert masked is not None
+    assert not masked.group(2).startswith("tcgen05_red_step")
+    assert f"cutlass.Float32({masked.group(1)}.reduce(cute.ReductionOp.MAX" in code
 
 
 def test_an_odd_width_subtile_rides_with_a_tree() -> None:

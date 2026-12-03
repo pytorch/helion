@@ -49,6 +49,8 @@ from __future__ import annotations
 import textwrap
 from typing import TYPE_CHECKING
 
+import torch
+
 from .... import exc
 from ...ast_extension import statement_from_string
 from ...compile_environment import CompileEnvironment
@@ -122,7 +124,8 @@ def _scalar_partial(
 ) -> bool:
     """Whether a rider folds the sink into one scalar, where each thread
     holds one row: a pairwise tree reduces each subtile's values in a
-    transient fragment. A fragment-wide partial would stay live in registers
+    transient fragment (a maximum of a widened 16-bit value reduces the
+    stored values instead). A fragment-wide partial would stay live in registers
     through the store's whole loop: bf16 16384x768x3072 with LayerNorm
     statistics on the 256x256 CTA pair (GB300) ran 73.9 us with fragments,
     63.4 with scalars and 60.9 without the statistics."""
@@ -183,7 +186,8 @@ class Tcgen05RowReductionRiders:
     The store renders, per body (TMA or SIMT store loop), the riders' tile
     setup before its subtile loop, their fold after each subtile's value,
     and their row stores after the loop (``render``): each rider folds the
-    subtile's value, in the store's dtype, through its suffix."""
+    subtile's value, in the store's dtype, through its suffix; the maximum
+    of a widened 16-bit value reduces the stored values and widens once."""
 
     def __init__(
         self,
@@ -272,6 +276,33 @@ class Tcgen05RowReductionRiders:
         for sink, ride, partial, is_scalar in zip(
             self.sinks, self.rides, partials, scalar, strict=True
         ):
+            if (
+                is_scalar
+                and sink.reduction_type == "max"
+                and ride.suffix == (torch.float32,)
+                and ride.stored_dtype in (torch.bfloat16, torch.float16)
+            ):
+                # ``torch.amax(v.to(torch.float32), 1)`` of a 16-bit stored
+                # value: widening is exact and monotone, so the stored values
+                # reduce in their own dtype (NaN-propagating, as the FP32
+                # maximum) and widen once. bf16 16384x50008x768 row maxima on
+                # the 256x256 CTA pair (GB300) ran 824 us against 905 widening
+                # each value first (798 without the maxima).
+                narrow = stored
+                if col_ok is not None:
+                    # (the identity in the stored dtype: ``cute.where`` takes
+                    # a Python float as FP32)
+                    narrow = df.new_var("tcgen05_red_masked")
+                    identity = f"{env.backend.dtype_str(ride.stored_dtype)}({float_literal(sink.identity)})"
+                    fold.append(
+                        f"{narrow} = cute.where({col_ok}.load(), {stored}, {identity})"
+                    )
+                subtile_max = df.new_var("tcgen05_red_max")
+                fold += [
+                    f"{subtile_max} = cutlass.Float32({narrow}.reduce(cute.ReductionOp.MAX, {float_literal(sink.identity)}, 0))",
+                    f"{partial} = {_combine_scalar('max', partial, subtile_max)}",
+                ]
+                continue
             values = stored
             for op in ride.suffix:
                 step = df.new_var("tcgen05_red_step")

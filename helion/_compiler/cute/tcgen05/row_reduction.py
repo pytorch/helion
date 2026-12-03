@@ -97,17 +97,16 @@ class Tcgen05RowReductionSink:
 class Tcgen05RowReductionRide:
     """``store``'s subtile walk folds the sink: ``suffix`` (casts to a
     dtype, ``"square"`` for ``x * x``, in application order) applied to the
-    stored value."""
+    stored value, of dtype ``stored_dtype``."""
 
     store: Node
     suffix: tuple[torch.dtype | str, ...]
+    stored_dtype: torch.dtype
 
 
-def _store_suffix(
-    source: Node, stored: dict[Node, Node]
-) -> tuple[Node, tuple[torch.dtype | str, ...]] | None:
-    """``(store, suffix)`` when ``source`` is casts and squares of the value
-    a store in ``stored`` (value -> store) writes."""
+def _ride_of(source: Node, stored: dict[Node, Node]) -> Tcgen05RowReductionRide | None:
+    """The ride of ``source`` when it is casts and squares of the value a
+    store in ``stored`` (value -> store) writes."""
     suffix: list[torch.dtype | str] = []
     node = source
     while node not in stored:
@@ -126,7 +125,9 @@ def _store_suffix(
         else:
             return None
         node = node.args[0]  # pyrefly: ignore [bad-assignment]
-    return stored[node], tuple(reversed(suffix))
+    return Tcgen05RowReductionRide(
+        stored[node], tuple(reversed(suffix)), node.meta["val"].dtype
+    )
 
 
 def tcgen05_row_reduction_rides(
@@ -147,9 +148,9 @@ def tcgen05_row_reduction_rides(
         # another chain of the accumulator walks: folding the store's
         # accumulator load cost more (bf16 4096x4096x512 relu + row sums of
         # the accumulator: 25.0 us riding, 19.0 walking, 18.8 without).
-        found = _store_suffix(sink.value, stored)
-        if found is not None and found[0].graph is sink.store.graph:
-            rides[sink.store] = Tcgen05RowReductionRide(*found)
+        ride = _ride_of(sink.value, stored)
+        if ride is not None and ride.store.graph is sink.store.graph:
+            rides[sink.store] = ride
     return rides
 
 
