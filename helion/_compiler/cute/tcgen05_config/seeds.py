@@ -69,6 +69,7 @@ from ..tcgen05_constants import TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
+from ..tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ..tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_SEED_MIN_K_TILES
@@ -79,6 +80,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
@@ -1465,7 +1467,59 @@ def _batched_multi_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
             **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
         }
         seeds.append(Config(**seed_config))
+    if surface._clc_persistence_search_enabled(state):
+        # (no aux operand here: the plain CLC family)
+        (pair_seed,) = [seed for seed in seeds if seed.config["tcgen05_cluster_n"] == 1]
+        seeds.append(_batched_clc_seed_config(state, pair_seed, bm=bm, bn=bn, bk=bk))
     return seeds
+
+
+def _batched_clc_seed_config(
+    state: CuteTcgen05Config, pair_seed: Config, *, bm: int, bn: int, bk: int
+) -> Config:
+    """The CLC twin of a batched 2x1 pair seed
+    (``_batched_multi_tile_seed_configs``): the scheduler warp hands out
+    the tiles through the hardware tile scheduler, publishing them through
+    a staged mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``), on a
+    four-deep C ring where it fits beside the AB ring.
+
+    The output-bound tiles of a batched GEMM finish at uneven rates, which
+    the static sweep cannot even out; the CLC schedule's TMA-load warp
+    starts a tile as soon as the AB ring has room, so the epilogue's C
+    ring decides how fast tiles drain. GB300, of QuACK in one process
+    (its pick there is the 256x256 pair on CLC, whose stage rule fills the
+    SMEM with six AB and four C stages), bf16 32 x 4096x4096x128 on six AB
+    stages, burst / sustained: two C stages 0.980 / 0.961, four 1.006 /
+    0.994; the static schedule 0.993 / 0.975 (two C stages).
+    """
+    config: dict[str, Any] = dict(pair_seed.config)
+    if smem.batched_clc_c_ring_priced(state, bk=bk) and smem.default_layout_smem_fits(
+        state,
+        bm=bm,
+        bn=bn,
+        bk=bk,
+        cluster_m=2,
+        ab_stages=cast("int", config["tcgen05_ab_stages"]),
+        c_stages=4,
+        stage_rows=False,
+        sched_stage_count=TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT,
+    ):
+        config["tcgen05_c_stages"] = 4
+    config.update(
+        {
+            TCGEN05_STRATEGY_CONFIG_KEY: (
+                Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value
+            ),
+            TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY: (
+                Tcgen05PersistenceModel.CLC_PERSISTENT.value
+            ),
+            TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY: 1,
+            TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY: TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT,
+        }
+    )
+    if state.config_spec.indexing.length > 0:
+        config["indexing"] = ["tensor_descriptor"] * state.config_spec.indexing.length
+    return Config(**config)
 
 
 def _batched_one_k_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -2647,6 +2701,10 @@ def _plain_clc_seed_config(
     if not surface._plain_clc_persistence_search_enabled(state):
         return None
     if not surface._clc_persistence_search_enabled(state):
+        return None
+    if state.matmul_has_leading_passthrough:
+        # Batched GEMMs take the CLC twin of their own pair seed
+        # (``_batched_clc_seed_config``): batch-major and ungrouped.
         return None
     constraints = state.cluster_m2_search_constraints
     if constraints is None or constraints.one_wave_only:

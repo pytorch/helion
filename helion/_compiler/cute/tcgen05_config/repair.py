@@ -149,6 +149,7 @@ from ..tcgen05_constants import TCGEN05_C_STORE_MODES
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACING_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACING_TILE
 from ..tcgen05_constants import TCGEN05_CLC_QUERY_PACINGS
+from ..tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ..tcgen05_constants import TCGEN05_CONSUMER_REGS_CHOICES
 from ..tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_CONSUMER_REGS_DEFAULT
@@ -3445,7 +3446,11 @@ def _fix_c_stages_search_config(
     # admits AB + C; otherwise it is demoted to 2, as
     # ``_fix_ab_stages_three_search_config`` demotes AB.  A 256x256
     # cluster_m=2 ab=3 + c=4 config past this gate fails in ptxas with a raw
-    # ``too much shared`` error.
+    # ``too much shared`` error.  One exception: a batched CLC candidate of
+    # the plain family whose C subtile the arena model prices is judged by
+    # that model instead (``smem.default_layout_smem_fits`` with the
+    # four-record mailbox; the branch below), which holds a C ring that
+    # ``c_stages_fits`` refuses.
     #
     # Scope: the canonical full-tile 256x256 DEFAULT-layout path, which is
     # exactly where the AB+C arithmetic is calibrated (the validated
@@ -3483,15 +3488,57 @@ def _fix_c_stages_search_config(
     # and the row-stage gate: a sampled ab=12 reaches codegen at the
     # deepest AB-only fit, and that is the ring the C ring shares SMEM
     # with.
+    ab_stages = _projected_ab_stages(
+        state, config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
+    )
+    if (
+        state.matmul_has_leading_passthrough
+        and surface._plain_clc_persistence_search_enabled(state)
+        and config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
+        == Tcgen05PersistenceModel.CLC_PERSISTENT.value
+        and _is_validated_clc_persistence_search_candidate(state, config)
+        and smem.batched_clc_c_ring_priced(state, bk=bk)
+    ):
+        # A batched CLC candidate of the plain family (whole pair tiles, no
+        # aux operand) whose C subtile the arena model prices
+        # (``smem.batched_clc_c_ring_priced``: a row-major output over whole
+        # K tiles) keeps its four-deep C ring wherever the arena holds it
+        # beside the AB ring and the four-record mailbox
+        # (``seeds._batched_clc_seed_config``). ``c_stages_fits`` charges
+        # the C ring against the AB-gate budget, which already holds back
+        # room for it, and would drop the ring the CLC schedule needs: the
+        # 256x256 pair at six 32 KiB AB stages renders
+        #
+        #     tcgen05_sD_layout = cutlass.utils.blackwell_helpers.make_smem_layout_epi(
+        #         cutlass.BFloat16, cutlass.utils.layout.LayoutEnum.ROW_MAJOR,
+        #         tcgen05_store_epi_tile, 4)
+        #
+        # four (128, 32) subtiles, 32 KiB beside the 192 KiB AB ring: 229 740 B
+        # of the 232 448 B opt-in with the barriers and the mailbox, which
+        # ``c_stages_fits`` refuses (224 KiB against its 199 KiB).
+        # bf16 32 x 4096x4096x128 on that pair under CLC with four records,
+        # GB300, of QuACK in one process: two C stages 0.980 / 0.961, four
+        # 1.006 / 0.994 (burst / sustained).
+        if not smem.default_layout_smem_fits(
+            state,
+            bm=bm,
+            bn=bn,
+            bk=bk,
+            cluster_m=cluster_m,
+            ab_stages=ab_stages,
+            c_stages=TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES,
+            stage_rows=False,
+            sched_stage_count=TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT,
+        ):
+            config["tcgen05_c_stages"] = 2
+        return
     if not smem.c_stages_fits(
         state,
         bm=bm,
         bn=bn,
         bk=bk,
         cluster_m=cluster_m,
-        ab_stages=_projected_ab_stages(
-            state, config, bm=bm, bn=bn, bk=bk, cluster_m=cluster_m
-        ),
+        ab_stages=ab_stages,
         c_stages=TCGEN05_RESIDUAL_FULL_TILE_DEEP_C_STAGES,
         has_source_c=state.aux_kernel_detected,
     ):
@@ -5097,8 +5144,11 @@ def _is_validated_clc_persistence_search_candidate(
         if config.get("pid_type") != TCGEN05_TWO_CTA_SEED_PID_TYPE:
             return False
         # cluster_n=2 rides the generalized 4-CTA CLC leader broadcast
-        # (Quack's dynamic-persistent 2x2 topology).
-        if config.get("tcgen05_cluster_n", 1) not in (1, 2):
+        # (Quack's dynamic-persistent 2x2 topology); a batched GEMM keeps
+        # the 2x1 pair, the CLC schedule its GPU runs measured.
+        if config.get("tcgen05_cluster_n", 1) not in (
+            (1,) if state.matmul_has_leading_passthrough else (1, 2)
+        ):
             return False
         if (
             config.get(TCGEN05_STRATEGY_CONFIG_KEY)
@@ -5170,6 +5220,17 @@ def _fix_clc_persistence_search_config(
     if _is_grouped_runtime_direct_clc_config(config):
         return
     if _is_validated_clc_persistence_search_candidate(state, config):
+        if (
+            state.matmul_has_leading_passthrough
+            and surface._plain_clc_persistence_search_enabled(state)
+        ):
+            # A batched candidate publishes its tiles through the staged
+            # mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``): its K loops
+            # are a few k-blocks deep, so a single record holds the TMA-load
+            # warp to the epilogue's tile.
+            config[TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY] = (
+                TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+            )
         return
     config[TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY] = (
         surface.persistence_model_default_from_config(state, config).value
@@ -5240,25 +5301,40 @@ def _validate_sched_stage_count_config(
         fix_invalid=fix_invalid,
     )
     tiles = facts._matmul_config_tiles(state, config)
-    is_full_role_local_two_cta_shape = (
-        # A batched GEMM (a leading passthrough block ahead of the M/N tile)
-        # keeps the refusal: the two-stage mailbox is exercised on two-axis
-        # GEMMs only, never on a batched CLC schedule.
-        not state.matmul_has_leading_passthrough
-        and tiles is not None
-        and tiles[0] == TCGEN05_TWO_CTA_BLOCK_M
+    # The staged mailbox rides the role-local CLC schedule of a 256-row CTA
+    # pair on a 2x1 cluster (its leader publishes to both peers) or of one
+    # CTA (its scheduler warp publishes locally), batched or not.
+    is_staged_mailbox_clc_shape = (
+        tiles is not None
         and config.get("pid_type") == TCGEN05_TWO_CTA_SEED_PID_TYPE
-        and config.get("tcgen05_cluster_m", 1) == 2
         and config.get("tcgen05_cluster_n", 1) == 1
+        and (
+            config.get("tcgen05_cluster_m", 1) == 1
+            or (
+                config.get("tcgen05_cluster_m", 1) == 2
+                and tiles[0] == TCGEN05_TWO_CTA_BLOCK_M
+            )
+        )
     )
     # The single-CTA N,M grouped worklist publishes per-stage mailboxes,
-    # so its TMA producer can fetch work tiles ahead of the epilogue.
+    # so its TMA producer can fetch work tiles ahead of the epilogue; its
+    # runtime tests cover one and two stages.
     is_grouped_worklist_nm_one_cta = (
         config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY) == TCGEN05_GROUPED_MODE_WORKLIST_NM
         and config.get("tcgen05_cluster_m", 1) == 1
         and config.get("tcgen05_cluster_n", 1) == 1
         and config.get(TCGEN05_GROUPED_RUNTIME_DIRECT_CONFIG_KEY, False) is False
     )
+    if is_grouped_worklist_nm_one_cta and config.get(
+        TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
+    ) not in (1, 2):
+        if fix_invalid:
+            config.pop(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, None)
+        else:
+            raise InvalidConfig(
+                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY} > 2 is not supported by "
+                "the grouped N,M worklist"
+            )
     if (
         TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY in config
         and config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY) != 1
@@ -5269,23 +5345,24 @@ def _validate_sched_stage_count_config(
             or config.get(TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY)
             != Tcgen05PersistenceModel.CLC_PERSISTENT.value
             or config.get(TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY, 0) == 0
-            or not is_full_role_local_two_cta_shape
+            or not is_staged_mailbox_clc_shape
         )
     ):
         if fix_invalid:
             config.pop(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, None)
         else:
             raise InvalidConfig(
-                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY}=2 is only supported "
+                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY} > 1 is only supported "
                 "with "
                 f"{TCGEN05_STRATEGY_CONFIG_KEY}="
-                f"{Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value!r} and "
+                f"{Tcgen05Strategy.ROLE_LOCAL_WITH_SCHEDULER.value!r}, "
                 f"{TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY}="
-                f"{Tcgen05PersistenceModel.CLC_PERSISTENT.value!r} and "
-                "the omitted shared-loop full role-local CtaGroup.TWO "
-                "shape: pid_type='persistent_interleaved', "
-                "tcgen05_cluster_m=2, tcgen05_cluster_n=1, block_m=256, "
-                f"and {TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY} > 0"
+                f"{Tcgen05PersistenceModel.CLC_PERSISTENT.value!r}, "
+                f"{TCGEN05_WARP_SPEC_SCHEDULER_WARPS_KEY} > 0 and the "
+                "omitted shared-loop role-local schedule of one CTA or of a "
+                "CtaGroup.TWO pair: pid_type='persistent_interleaved', "
+                "tcgen05_cluster_n=1, and tcgen05_cluster_m=1 or "
+                "tcgen05_cluster_m=2 with block_m=256"
             )
 
 

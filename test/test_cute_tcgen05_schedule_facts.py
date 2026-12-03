@@ -44,6 +44,7 @@ from helion._compiler.cute.tcgen05_constants import (
 from helion._compiler.cute.tcgen05_constants import (
     TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES,
 )
+from helion._compiler.cute.tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from helion._compiler.cute.tcgen05_constants import TCGEN05_LARGE_BN_PROOF_BLOCK_SIZES
 from helion._compiler.cute.tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CLUSTER_M
 from helion._compiler.cute.tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
@@ -69,6 +70,7 @@ from helion._testing.cute_dense_tcgen05 import atomic_output_mm
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import bias_mm_into
+from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dense_tcgen05 import blackwell_capability
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_dense_tcgen05 import extra_store_mm
@@ -3847,6 +3849,212 @@ def test_a_batched_one_row_tile_gemm_searches_64_wide_tiles() -> None:
         assert [block.max_size for block in bound.config_spec.block_sizes][2] == 256
 
 
+def _sched_pipeline_stages(code: str) -> int:
+    """The stage count of the generated scheduler pipeline."""
+    (line,) = [
+        line
+        for line in code.splitlines()
+        if "tcgen05_sched_pipeline = cutlass.pipeline.PipelineAsync.create(" in line
+    ]
+    return int(line.split("num_stages=")[1].split(",")[0])
+
+
+def test_a_batched_pair_gemm_searches_the_staged_clc_schedule() -> None:
+    """A batch of 32 GEMMs of 4096 x 4096 x 128 (store-bound 256x256 CTA-pair
+    tiles over two k-blocks) searches the CLC schedule: its batched 2x1 pair
+    seed has a CLC twin (``_batched_clc_seed_config``: the scheduler warp, a
+    four-record work-tile mailbox and a four-deep C ring beside the six-deep AB
+    ring), a sampled CLC candidate takes the same mailbox and keeps the C ring
+    through the search's repair, and the twin renders the mailbox, each role
+    reading its record from the stage its pipeline state names:
+
+        tcgen05_work_tile_smem_tensor = cute.make_tensor(
+            tcgen05_work_tile_smem_ptr, cute.make_layout((4, 4), stride=(1, 4)))
+        tcgen05_sched_pipeline = cutlass.pipeline.PipelineAsync.create(
+            num_stages=4, ...)
+
+    A rank-2 GEMM's CLC candidates keep their one-record mailbox."""
+    with gb300_target(), forbid_cuda_work():
+        batched = bind_bmm((32, 4096, 4096, 128), torch.bfloat16, b_k_major=True)
+        plain = plain_mm._bind_isolated(
+            (
+                torch.empty((4096, 4096), dtype=torch.bfloat16),
+                torch.empty((4096, 4096), dtype=torch.bfloat16),
+            )
+        )
+        state = batched.config_spec.tcgen05
+        with batched.env:
+            fragments = surface.persistence_model_autotune_fragments(state)
+            seed_configs = seeds.autotune_seed_configs(state)
+        assert "clc_persistent" in fragments["tcgen05_persistence_model"].choices
+        (twin,) = [
+            seed.config
+            for seed in seed_configs
+            if seed.config.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        assert twin["block_sizes"] == [1, 256, 256, 64]
+        assert twin["tcgen05_strategy"] == "role_local_with_scheduler"
+        assert twin["tcgen05_warp_spec_scheduler_warps"] == 1
+        assert twin["tcgen05_sched_stage_count"] == TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+        assert (twin["tcgen05_ab_stages"], twin["tcgen05_c_stages"]) == (6, 4)
+        assert twin["tcgen05_batch_raster"] == "batch_slowest"
+        sample = {**twin}
+        del sample["tcgen05_sched_stage_count"]
+        with batched.env:
+            repair.fix_search_config(state, sample)
+        assert sample["tcgen05_persistence_model"] == "clc_persistent"
+        assert (
+            sample["tcgen05_sched_stage_count"] == TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+        )
+        assert (sample["tcgen05_ab_stages"], sample["tcgen05_c_stages"]) == (6, 4)
+        code = batched.to_code(helion.Config(**twin))
+        assert _sched_pipeline_stages(code) == TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
+        assert "cute.make_layout((4, 4), stride=(1, 4))" in code
+        # The SMEM model charges the mailbox stages past the two its
+        # small-allocation allowance covers: two 8 B mbarriers and a 16 B
+        # record each.
+        arena = {
+            stages: smem.default_layout_smem_bytes(
+                state,
+                bm=256,
+                bn=256,
+                bk=64,
+                cluster_m=2,
+                ab_stages=6,
+                c_stages=4,
+                stage_rows=False,
+                sched_stage_count=stages,
+            )
+            for stages in (1, 2, 4, 8)
+        }
+        assert arena[1] == arena[2]
+        assert (arena[4] - arena[2], arena[8] - arena[2]) == (2 * 32, 6 * 32)
+
+        plain_state = plain.config_spec.tcgen05
+        with plain.env:
+            plain_seeds = seeds.autotune_seed_configs(plain_state)
+        plain_clc = [
+            seed.config
+            for seed in plain_seeds
+            if seed.config.get("tcgen05_persistence_model") == "clc_persistent"
+        ]
+        assert plain_clc
+        assert all("tcgen05_sched_stage_count" not in seed for seed in plain_clc)
+        plain_sample = {**plain_clc[0]}
+        with plain.env:
+            repair.fix_search_config(plain_state, plain_sample)
+        assert plain_sample["tcgen05_persistence_model"] == "clc_persistent"
+        assert "tcgen05_sched_stage_count" not in plain_sample
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _inductor_bmm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    batch, m, k = a.shape
+    n = b.shape[2]
+    for tile_b, tile_m, tile_n in hl.tile((batch, m, n)):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
+
+
+def test_a_batched_clc_pair_keeps_four_c_stages_where_the_arena_prices_them() -> None:
+    """The search keeps a batched CLC candidate's four-deep C ring beside six
+    AB stages where the arena model prices the subtile codegen renders: a
+    row-major output over whole tiles ((128, 32) subtiles, 32 KiB). The
+    static schedule of the same rings, a column-major output (CuTe's
+    (128, 64) subtile, 64 KiB) and a K tail keep ``c_stages_fits``'s two C
+    stages, and so does the CLC twin seed of the column-major output."""
+
+    def bmm_into(k: int, *, column_major: bool) -> BoundKernel:
+        out = torch.empty((32, 4096, 4096), dtype=torch.bfloat16)
+        return _inductor_bmm_into._bind_isolated(
+            (
+                torch.empty((32, 4096, k), dtype=torch.bfloat16),
+                torch.empty((32, 4096, k), dtype=torch.bfloat16).mT,
+                out.mT if column_major else out,
+            )
+        )
+
+    def twin(bound: BoundKernel) -> dict[str, object]:
+        with bound.env:
+            (config,) = [
+                dict(seed.config)
+                for seed in seeds.autotune_seed_configs(bound.config_spec.tcgen05)
+                if seed.config.get("tcgen05_persistence_model") == "clc_persistent"
+            ]
+        return config
+
+    def repaired(bound: BoundKernel, config: dict[str, object]) -> dict[str, object]:
+        config = {**config, "tcgen05_c_stages": 4}
+        with bound.env:
+            repair.fix_search_config(bound.config_spec.tcgen05, config)
+        return config
+
+    with gb300_target(), forbid_cuda_work():
+        row_major = bmm_into(128, column_major=False)
+        column_major = bmm_into(128, column_major=True)
+        clc = twin(row_major)
+        assert (clc["tcgen05_ab_stages"], clc["tcgen05_c_stages"]) == (6, 4)
+        assert twin(column_major)["tcgen05_c_stages"] == 2
+        kept = repaired(row_major, clc)
+        assert kept["tcgen05_persistence_model"] == "clc_persistent"
+        assert kept["tcgen05_c_stages"] == 4
+        static_with_scheduler = {
+            **clc,
+            "tcgen05_persistence_model": "static_persistent",
+        }
+        static_monolithic = {
+            **static_with_scheduler,
+            "tcgen05_strategy": "role_local_monolithic",
+            "tcgen05_warp_spec_scheduler_warps": 0,
+        }
+        for static in (static_with_scheduler, static_monolithic):
+            static = repaired(row_major, static)
+            assert static["tcgen05_persistence_model"] == "static_persistent"
+            assert static["tcgen05_c_stages"] == 2
+        # The column-major candidate stays a CLC pair: the C-ring gate, not
+        # the CLC check, takes its four C stages.
+        dropped = repaired(column_major, clc)
+        assert dropped["tcgen05_persistence_model"] == "clc_persistent"
+        assert dropped["tcgen05_c_stages"] == 2
+        k_tail = bmm_into(4096 + 32, column_major=False)
+        assert smem.batched_clc_c_ring_priced(row_major.config_spec.tcgen05, bk=64)
+        assert not smem.batched_clc_c_ring_priced(k_tail.config_spec.tcgen05, bk=64)
+        assert repaired(k_tail, clc)["tcgen05_c_stages"] == 2
+
+
+def test_one_cta_clc_gemms_render_the_staged_mailbox() -> None:
+    """One-CTA CLC kernels take the staged work-tile mailbox too: their
+    scheduler warp publishes each record into its own CTA's next stage, so a
+    batch of 384 GEMMs of 512 x 512 x 64 on 128x64 tiles (one k-block a tile)
+    renders an eight-stage scheduler pipeline. A one-CTA tile on a two-CTA
+    cluster (the guarded CtaGroup.ONE bridge) keeps the one-record mailbox."""
+    clc = {
+        "block_sizes": [1, 128, 64, 64],
+        "pid_type": "persistent_interleaved",
+        "indexing": ["tensor_descriptor"] * 3,
+        "tcgen05_ab_stages": 7,
+        "tcgen05_batch_raster": "batch_slowest",
+        "tcgen05_persistence_model": "clc_persistent",
+        "tcgen05_strategy": "role_local_with_scheduler",
+        "tcgen05_warp_spec_scheduler_warps": 1,
+    }
+    with gb300_target(), forbid_cuda_work():
+        bound = bind_bmm((384, 512, 512, 64), torch.bfloat16, b_k_major=True)
+        code = bound.to_code(
+            helion.Config(**clc, tcgen05_cluster_m=1, tcgen05_sched_stage_count=8)
+        )
+        assert _sched_pipeline_stages(code) == 8
+        assert "cute.make_layout((4, 8), stride=(1, 4))" in code
+        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count > 1"):
+            bound.config_spec.normalize(
+                {**clc, "tcgen05_cluster_m": 2, "tcgen05_sched_stage_count": 4}
+            )
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _five_row_mm(
     a: torch.Tensor,
@@ -4929,8 +5137,8 @@ def test_aux_edge_seeds_keep_their_schedule_in_either_block_order() -> None:
 
 def test_tile_checks_read_a_k_first_kernels_tiles() -> None:
     """The scheduler-mailbox and large-BN checks judge a K-first config by
-    its M, N and K tiles, not by its first three positions; a batched GEMM
-    keeps the mailbox refusal."""
+    its M, N and K tiles, not by its first three positions; a batched GEMM's
+    CLC pair takes the staged mailbox as well, on its 2x1 cluster only."""
     with gb300_target():
         args = tuple(torch.empty((4096, 4096), dtype=torch.bfloat16) for _ in range(3))
         spec = _k_first_mm_into._bind_isolated(args).config_spec
@@ -4945,7 +5153,8 @@ def test_tile_checks_read_a_k_first_kernels_tiles() -> None:
         spec.normalize(clc)
         assert clc["tcgen05_sched_stage_count"] == 2
         # The same CLC pair on a batched GEMM, its 256-row M tile behind the
-        # batch block: one scheduler stage passes, two stay refused.
+        # batch block: the staged mailbox passes on the 2x1 cluster and stays
+        # refused on the 2x2 one.
         batched = (
             helion.kernel(batched_gemm, backend="cute", static_shapes=True)
             ._bind_isolated(
@@ -4966,8 +5175,13 @@ def test_tile_checks_read_a_k_first_kernels_tiles() -> None:
             "tcgen05_warp_spec_scheduler_warps": 1,
         }
         batched.normalize({**pair, "tcgen05_sched_stage_count": 1})
-        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count=2"):
-            batched.normalize({**pair, "tcgen05_sched_stage_count": 2})
+        staged = {**pair, "tcgen05_sched_stage_count": 4}
+        batched.normalize(staged)
+        assert staged["tcgen05_sched_stage_count"] == 4
+        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count > 1"):
+            batched.normalize(
+                {**pair, "tcgen05_cluster_n": 2, "tcgen05_sched_stage_count": 2}
+            )
         m, n, k = TCGEN05_LARGE_BN_PROOF_PROBLEM_SHAPE
         spec = _k_first_mm_into._bind_isolated(
             (

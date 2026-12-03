@@ -662,12 +662,23 @@ TCGEN05_ROW_LOOKAHEAD_SLOTS = 2
 TCGEN05_SMEM_TMEM_HOLDING_BUFFER_BYTES = 4
 TCGEN05_SMEM_TWO_CTA_TMEM_DEALLOC_MBARRIER_BYTES = 8
 # Small allocations the model does not enumerate, all 8/16 B aligned and
-# placed after the A ring: the scheduler-warp mailbox barriers (16 B per
-# stage, at most two stages), the CLC response buffer and mbarrier (24 B at
-# 16 B alignment) and the DSL's own bookkeeping; measured at +40 B on a
-# scheduler-warp kernel and +68 B on a CLC kernel. One 128 B chunk covers
-# them.
+# placed after the A ring: the scheduler-warp mailbox
+# (``TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES`` per stage), the CLC response
+# buffer and mbarrier (24 B at 16 B alignment) and the DSL's own
+# bookkeeping; measured at +40 B on a scheduler-warp kernel and +68 B on a
+# CLC kernel with a one-stage mailbox. One 128 B chunk covers them with up
+# to ``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES`` mailbox stages; the model
+# charges the stages past those (``smem.default_layout_smem_bytes``).
 TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES = 128
+# One stage of the scheduler warp's work-tile mailbox: its full and empty
+# mbarriers and its four-field record,
+#
+#     tcgen05_sched_pipeline_mbars = cute.arch.alloc_smem(
+#         cutlass.Int64, cutlass.Int32(2 * S))
+#     tcgen05_work_tile_smem_ptr = cute.arch.alloc_smem(
+#         cutlass.Int32, cutlass.Int32(4 * S), alignment=16)
+TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES = 2 * 8 + 4 * 4
+TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES = 2
 # Hard floor on the per-CTA SMEM optin cap required to admit
 # ``tcgen05_ab_stages=3`` into autotune search. B200's optin reports
 # 232 448 bytes (= 227 * 1024). Devices below this threshold sit
@@ -1401,7 +1412,40 @@ TCGEN05_SCHED_CONSUMER_WAIT_MODES = (
     TCGEN05_SCHED_CONSUMER_WAIT_MODE_WARP_LEADER,
 )
 TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY = "tcgen05_sched_stage_count"
-TCGEN05_SCHED_STAGE_COUNTS = (1, 2)
+# Depth S of the scheduler warp's work-tile mailbox.  The scheduler warp
+# writes the record of its k-th tile into stage k % S and every role
+# (TMA-load, MMA, epilogue) reads the stage its own pipeline state names:
+#
+#     tcgen05_work_tile_smem_tensor = cute.make_tensor(
+#         tcgen05_work_tile_smem_ptr, cute.make_layout((4, S), stride=(1, 4)))
+#     # scheduler warp, after its CLC query named the next tile
+#     tcgen05_sched_pipeline.producer_acquire(tcgen05_sched_pipeline_producer_state)
+#     tcgen05_work_tile_smem[cutlass.Int32(0),
+#         tcgen05_sched_pipeline_producer_state.index] = tcgen05_clc_cluster_bidx
+#     # each role, at the top of its next tile
+#     tcgen05_sched_pipeline.consumer_wait(tcgen05_sched_pipeline_consumer_state)
+#     virtual_pid = tcgen05_work_tile_smem[cutlass.Int32(2),
+#         tcgen05_sched_pipeline_consumer_state.index] + ...
+#     tcgen05_sched_pipeline.consumer_release(tcgen05_sched_pipeline_consumer_state)
+#
+# With one stage, ``producer_acquire`` for tile k+1 waits until the epilogue
+# has read tile k's record, i.e. until the epilogue starts tile k; the
+# TMA-load warp, which wants tile k+1's record as soon as it has issued tile
+# k's loads, waits with it, and the AB ring prefetches about one tile.  A
+# short K loop then exposes the load latency of every tile: bf16 384 x
+# 512x512x64 (one 64-deep k-block a tile) on 128x64 one-CTA CLC tiles over a
+# seven-deep AB ring, GB300, 53.9 / 44.8 / 39.8 us at S = 2 / 4 / 8 against
+# 39.2 for the static schedule in the same process (66.0 at S = 1).
+TCGEN05_SCHED_STAGE_COUNTS = (1, 2, 4, 8)
+# The mailbox depth of the batched CLC search candidates
+# (``repair._fix_clc_persistence_search_config``) and seeds
+# (``seeds._batched_clc_seed_config``): bf16 384 x 512x512x64 on 256x256 CTA
+# pairs over a four-deep AB ring, GB300, of QuACK in one process: S = 1 0.877,
+# S = 4 0.984-0.988, S = 8 0.973; 32 x 4096x4096x128 on the same pair over a
+# six-deep AB and a four-deep C ring: S = 4 1.006 / 0.994 (burst / sustained),
+# S = 8 1.003 / 0.995, the static schedule (two C stages, its search's pick)
+# 0.993 / 0.975.
+TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT = 4
 # Pacing of the scheduler warp's CLC (``clusterlaunchcontrol.try_cancel``)
 # queries.  ``"tile"`` issues the query for the next tile only once the
 # leader CTA's TMA-load warp has started the current one: a named barrier the

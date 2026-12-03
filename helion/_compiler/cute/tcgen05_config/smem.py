@@ -44,6 +44,7 @@ from ..tcgen05.knobs import aux_stages_knob
 from ..tcgen05.knobs import epi_subtile_n_knob
 from ..tcgen05.knobs import epi_warp_groups_knob
 from ..tcgen05.knobs import epi_warps_knob
+from ..tcgen05.knobs import positive_int_knob
 from ..tcgen05_constants import TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_MAX_BYTES_PER_THREAD
 from ..tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
@@ -62,7 +63,9 @@ from ..tcgen05_constants import TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
 from ..tcgen05_constants import TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES
 from ..tcgen05_constants import TCGEN05_SMEM_ROW_STAGE_CHUNK_BYTES
+from ..tcgen05_constants import TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
 from ..tcgen05_constants import TCGEN05_SMEM_SMALL_ALLOCATION_ALLOWANCE_BYTES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
@@ -543,6 +546,7 @@ def default_layout_smem_bytes(
     epi_subtile_n: int | None = None,
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
+    sched_stage_count: int = 1,
 ) -> int | None:
     """Modelled static SMEM arena of a DEFAULT-layout tile, in bytes.
 
@@ -574,6 +578,9 @@ def default_layout_smem_bytes(
     ring, ``tcgen05_epi_warp_groups``). ``extra_stage_bytes`` adds row
     stages taken outside ``pre_acc_wait`` (the partial-output store's,
     ``partial_output_row_stage_fits``) to the leading stage chunk.
+    ``sched_stage_count`` charges the scheduler warp's work-tile mailbox
+    stages past the ones the small-allocation allowance covers
+    (``TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES``).
     """
     constraints = state.ab_stages_three_search_constraints
     facts = state.rowvec_aux_facts
@@ -653,11 +660,16 @@ def default_layout_smem_bytes(
             aux_stages=aux_stages,
             ring_itemsizes=facts.ring_aux_itemsizes,
         )
+    mailbox_bytes = (
+        max(0, sched_stage_count - TCGEN05_SMEM_ALLOWANCE_SCHED_STAGES)
+        * TCGEN05_SMEM_SCHED_MAILBOX_STAGE_BYTES
+    )
     return (
         ab_bytes
         + c_bytes
         + stage_bytes
         + aux_ring_bytes
+        + mailbox_bytes
         + tcgen05_fixed_smem_overhead_bytes(
             ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
         )
@@ -681,6 +693,7 @@ def default_layout_smem_fits(
     epi_subtile_n: int | None = None,
     epi_warp_groups: int = 1,
     extra_stage_bytes: int = 0,
+    sched_stage_count: int = 1,
 ) -> bool:
     """Whether a DEFAULT-layout tile's SMEM plan fits the opt-in capacity.
 
@@ -707,6 +720,7 @@ def default_layout_smem_fits(
         epi_subtile_n=epi_subtile_n,
         epi_warp_groups=epi_warp_groups,
         extra_stage_bytes=extra_stage_bytes,
+        sched_stage_count=sched_stage_count,
     )
     if arena_bytes is None:
         return False
@@ -726,6 +740,34 @@ def _arena_capacity_bytes(state: CuteTcgen05Config) -> int:
     return (
         constraints.per_cta_smem_budget_bytes
         + TCGEN05_AB_STAGES_THREE_RESERVED_SMEM_BYTES
+    )
+
+
+def batched_clc_c_ring_priced(state: CuteTcgen05Config, *, bk: int) -> bool:
+    """Whether the arena model (``default_layout_smem_fits``) prices a batched
+    CLC pair's C ring at the subtile codegen renders.
+
+    The model takes the plain narrow (128, 32) subtile from the store facts
+    alone (``facts._plain_narrow_subtile_facts``); ``cute_mma``'s
+    ``tcgen05_plain_pair_store`` also asks for a row-major output and static
+    full tiles. A batched GEMM over whole pair tiles
+    (``surface._batched_whole_pair_tiles``) has whole M and N tiles, so a
+    row-major output over whole K tiles qualifies. A column-major output (an
+    ``out.mT`` view) keeps CuTe's with-source subtile,
+
+        tcgen05_store_epi_tile = compute_epilogue_tile_shape((256, 256), True,
+            LayoutEnum.COL_MAJOR, cutlass.BFloat16, ...)  # (128, 64)
+
+    twice the bytes of the priced ring (``c_stages_fits`` charges it).
+    """
+    pipeline_facts = state.pipeline_smem_facts
+    extents = state.matmul_compile_time_static_extents
+    return (
+        pipeline_facts is not None
+        and not pipeline_facts.output_column_major
+        and extents is not None
+        and isinstance(extents[2], int)
+        and extents[2] % bk == 0
     )
 
 
@@ -1203,6 +1245,9 @@ def _config_arena_fits(
         epi_subtile_n=epi_subtile_n,
         epi_warp_groups=epi_warp_groups_knob(config),
         extra_stage_bytes=extra_stage_bytes,
+        sched_stage_count=positive_int_knob(
+            config, TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1
+        ),
     )
 
 

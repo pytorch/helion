@@ -14537,10 +14537,11 @@ def _emit_mma_pipeline(
         # Scheduler-warp pipeline depth. The default remains one stage because
         # consumer warps advance their own register-state independently; with
         # one shared mailbox, a multi-stage producer could overwrite metadata
-        # while a slower consumer still reads the previous tile. The optional
-        # two-stage diagnostic is paired with a staged SMEM mailbox in
-        # ``tcgen05/scheduler_pids.py`` so the scheduler can publish the next work tile
-        # without overwriting a slower consumer's current tile.
+        # while a slower consumer still reads the previous tile. A deeper
+        # pipeline (``TCGEN05_SCHED_STAGE_COUNTS``) is paired with a staged
+        # SMEM mailbox in ``tcgen05/scheduler_pids.py``, one record per stage,
+        # so the scheduler can publish the next work tiles without
+        # overwriting a slower consumer's current tile.
         tcgen05_sched_stage_count_value = (
             cast(
                 "int",

@@ -20,7 +20,8 @@ CPU.  The tests here compile and launch each case in a fresh subprocess under
 a timeout, so a regression fails the test instead of hanging the suite (the
 subprocesses make them slow tests); every case is checked against
 ``torch.bmm`` and the cases of one test are compared bit for bit, since the
-raster, the cluster shape and the scheduler strategy only reorder the tiles.
+raster, the cluster shape, the scheduler strategy and the depth of its
+work-tile mailbox only reorder the tiles.
 """
 
 from __future__ import annotations
@@ -76,6 +77,11 @@ _ONE_CTA: dict[str, object] = {
 _WITH_SCHEDULER: dict[str, object] = {
     "tcgen05_strategy": "role_local_with_scheduler",
     "tcgen05_warp_spec_scheduler_warps": 1,
+}
+_CLC: dict[str, object] = {
+    **_WITH_SCHEDULER,
+    "tcgen05_persistence_model": "clc_persistent",
+    "indexing": ["tensor_descriptor"] * 3,
 }
 _RASTERS = ("batch_fastest", "batch_slowest")
 
@@ -286,6 +292,31 @@ def test_scheduler_warp_rowvec_bias_completes_under_both_rasters() -> None:
             },
         }
         for cluster_n in (1, 2)
+        for raster in _RASTERS
+    }
+    _assert_one_digest(_run_cases(cases))
+
+
+@pytest.mark.slow
+@skipIfNotCUDA()
+def test_clc_staged_mailbox_bmm_completes_under_both_rasters() -> None:
+    """The CLC scheduler's staged work-tile mailbox
+    (``tcgen05_sched_stage_count``) feeds every role the right tiles on the
+    two-CTA and one-CTA batched grids, as the one-record mailbox does."""
+    _skip_without_tcgen05()
+    cases = {
+        f"{grid_name}_stages{stages}_{raster}": {
+            "kernel": "batched_matmul",
+            "shape": _LOOPING_SHAPE,
+            "config": {
+                **grid,
+                **_CLC,
+                "tcgen05_sched_stage_count": stages,
+                "tcgen05_batch_raster": raster,
+            },
+        }
+        for grid_name, grid in (("two_cta", _TWO_CTA), ("one_cta", _ONE_CTA))
+        for stages in (1, 4)
         for raster in _RASTERS
     }
     _assert_one_digest(_run_cases(cases))

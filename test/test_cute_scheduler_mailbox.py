@@ -233,7 +233,7 @@ def test_grouped_worklist_staged_mailbox_requires_one_cta() -> None:
     with cpu_codegen():
         _device_split_sizes_kernel.reset()
         bound = _device_split_sizes_kernel.bind(args)
-        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count=2"):
+        with pytest.raises(InvalidConfig, match="tcgen05_sched_stage_count > 1"):
             bound.config_spec.normalize(dict(config.config), _fix_invalid=False)
 
 
