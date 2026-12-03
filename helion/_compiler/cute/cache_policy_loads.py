@@ -29,13 +29,14 @@ pass from merging element loads into a packet (the helpers of
 every policy the same way, under ``cute_narrow_load_hints``.
 
 The passes that load element loads' values as packets after lowering (the
-lane vectorizer of ``affine_vector_io`` and the literal-offset merge of
-``literal_offset_loads``) give the packet the hint its element loads carry,
-as the packets the load lowering emits carry their site's: a 4- or 8-byte
-placeholder's keywords (an L2 policy, which has no placeholder, stays with
-the element loads ``cute_scalar_load_hints`` hints).  A 2-byte element load
-has no placeholder at all, so the load lowering records, under any config,
-the hint every load of a bf16, fp16 or int16 tensor names
+lane vectorizer of ``affine_vector_io``, the literal-offset merge of
+``literal_offset_loads``, the shared-memory fill of ``staged_loads``) give
+the packet the hint its element loads carry, as the packets the load
+lowering emits carry their site's: a 4- or 8-byte placeholder's keywords
+(an L2 policy, which has no placeholder, stays with the element loads
+``cute_scalar_load_hints`` hints).  A 2-byte element load has no
+placeholder at all, so the load lowering records, under any config, the
+hint every load of a bf16, fp16 or int16 tensor names
 (``record_element_packet_policy``), and the packets of that tensor take it
 (``element_packet_policy``) through ``vector_helper``, ``load_kwargs`` or
 ``masked_priority`` like any other packet.

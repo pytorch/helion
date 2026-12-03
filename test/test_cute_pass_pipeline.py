@@ -104,6 +104,7 @@ KERNEL_DEF_PASS_NAMES = [
     "pair_lane_math",
     "stage_indexed_row_tiles",
     "select_native_warp_reductions",
+    "stage_cta_loads",
     "stage_cta_stores",
     "guard_lanes",
     # Ahead of the hints: the masked element loads of
