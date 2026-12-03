@@ -3651,6 +3651,26 @@ def dense_aligned_n_search_seed_configs(state: CuteTcgen05Config) -> list[Config
     return found
 
 
+def one_cta_aligned_n_seed_configs(
+    state: CuteTcgen05Config, *, limit: int = 2
+) -> list[Config]:
+    """The single-CTA aligned-N tile
+    (``dense_aligned_n.one_cta_aligned_n_plan``) at the ``limit`` widths
+    whose grid ranks first (``facts._one_cta_aligned_n_widths``), at each
+    proved K packet on the normal store
+    (``facts._one_cta_aligned_n_proved_plans``) with the deepest AB ring
+    that fits. bf16 64x14336x4096 seeds 150 tiles of 64x96 (one wave of 152
+    SMs) and 128 of 64x112, where the power-of-two one-CTA tiles run 112
+    tiles of 64x128 or two waves of 64x64; GB300, of the fastest cuBLASLt
+    algorithm in one process: 64x96x64 at ten AB stages 0.988, the 64x128
+    tile 0.943, the transposed product's 128x64 tile 0.959."""
+    return [
+        Config.from_dict(values | {"tcgen05_ab_stages": plan.max_ab_stages})
+        for width in facts._one_cta_aligned_n_widths(state)[:limit]
+        for values, plan in facts._one_cta_aligned_n_proved_plans(state, width)
+    ]
+
+
 def dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     dense_facts = state.dense_gemm_facts
     sixteen_bit = facts._dense_aligned_n_sixteen_bit(state)

@@ -79,5 +79,6 @@ class CuteTcgen05ScheduleHeuristic(AutotunerHeuristic):
             *seeds.n_edge_cluster_schedule_seed_configs(state),
             *seeds.dense_aligned_n_seed_configs(state),
             *seeds.dense_aligned_n_search_seed_configs(state),
+            *seeds.one_cta_aligned_n_seed_configs(state),
             *seeds.one_cta_pipeline_seed_configs(state),
         ]

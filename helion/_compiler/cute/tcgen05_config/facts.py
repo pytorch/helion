@@ -25,6 +25,8 @@ from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import DenseAlignedNPlan
 from ..dense_aligned_n import carrier_n
@@ -34,6 +36,8 @@ from ..dense_aligned_n import dense_aligned_n_defaults
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import dense_aligned_n_plan
 from ..dense_aligned_n import dense_aligned_n_sixteen_bit
+from ..dense_aligned_n import one_cta_aligned_n_defaults
+from ..dense_aligned_n import one_cta_aligned_n_widths
 from ..dense_aligned_n import pair_tile_wave_cost
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
@@ -967,6 +971,7 @@ def _dense_aligned_n_plan(
         bounds=bounds,
         sm_pairs=_sm_pairs(state),
         m_paired=_dense_aligned_n_m_pair_envelope(state),
+        sm_count=state.device_sm_count,
     )
 
 
@@ -1069,6 +1074,103 @@ def _dense_aligned_n_surface(
     values = dense_aligned_n_defaults(acc_stages=acc_stages, store_mode=store_mode)
     _drop_inactive_direct_entry_controls(state, values)
     return values
+
+
+def _one_cta_aligned_n_surface(
+    state: CuteTcgen05Config, *, acc_stages: int = 2, store_mode: str = "normal"
+) -> dict[str, object]:
+    """The single-CTA aligned-N tile's pinned values in the search schema's
+    representation (``_dense_aligned_n_surface`` for the pair)."""
+    values = one_cta_aligned_n_defaults(acc_stages=acc_stages, store_mode=store_mode)
+    _drop_inactive_direct_entry_controls(state, values)
+    return values
+
+
+def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
+    """The single-CTA aligned-N tile's height where the search samples and
+    seeds it (``dense_aligned_n.one_cta_aligned_n_plan``): a plain 16-bit
+    GEMM whose M is one 64-row tile (a decode M as written, or the
+    transposed product of a 64-column N), so that only its N side tiles and
+    no CTA pair runs it. Its persistent grid is one row of N tiles, which a
+    power-of-two width quantizes against the SMs and an aligned width fills:
+    bf16 64x14336x4096 as written runs 150 tiles of 64x96 on 152 SMs.
+
+    A 128-row M keeps the 128-row CTA pair, whose CTAs split each operand
+    tile: the transposed bf16 32768x128x512 (out.T 128 x 32768) runs 256
+    pairs of 128x128 in 7.68 us, its single-CTA 128x80 / 128x112 / 128x224
+    tiles 7.73 / 7.77 / 7.98 us, each re-reading the whole 128x512 weight
+    (GB300, one process). The plan still admits that tile for an explicit
+    config, and so it does an N-major B (a [K, N] row-major weight) at the
+    widths whose SMEM rows hold 64-byte swizzle atoms
+    (``one_cta_aligned_n_mn_b_width``), which the search leaves out: only
+    a K-major B was measured."""
+    dense = state.dense_gemm_facts
+    bounds = _dense_aligned_n_bounds(state)
+    if (
+        dense is None
+        or bounds is None
+        or not state.search_enabled
+        or not dense_aligned_n_sixteen_bit(dense.input_dtype)
+        or dense.output_dtype not in (torch.float16, torch.bfloat16)
+        or not dense.plain_epilogue
+        or not dense.rhs_k_major
+        or _preferred_persistent_pid_type(state) is None
+        or not _tcgen05_mma_impl_allowed()
+    ):
+        return None
+    m = dense.shape[0]
+    low, high = bounds[0]
+    block_m = ONE_CTA_ALIGNED_N_BLOCK_MS[0]
+    return block_m if m == block_m and low <= block_m <= high else None
+
+
+def _one_cta_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
+    """The single-CTA aligned-N widths the search samples, best first: those
+    whose grid the wave-quantized stream cost ranks ahead of every
+    power-of-two one-CTA width (``one_cta_aligned_n_widths``) and that the
+    plan proves at a K packet the search keeps."""
+    block_m = _one_cta_aligned_n_block_m(state)
+    dense = state.dense_gemm_facts
+    if block_m is None or dense is None:
+        return ()
+    m, n, _k = dense.shape
+    return tuple(
+        width
+        for width in one_cta_aligned_n_widths(
+            m, n, block_m=block_m, sm_count=state.device_sm_count
+        )
+        if any(True for _ in _one_cta_aligned_n_proved_plans(state, width))
+    )
+
+
+def _one_cta_aligned_n_proved_plans(
+    state: CuteTcgen05Config, width: int
+) -> Iterator[tuple[dict[str, Any], DenseAlignedNPlan]]:
+    """Seed values proved for one single-CTA aligned width, the deep ring
+    first: each K packet that tiles K whole (64, then 128), on the normal
+    store (the TMA store of whole tiles; a 64-row tile over a partial last
+    N tile stores through the registers either way)."""
+    block_m = _one_cta_aligned_n_block_m(state)
+    dense = state.dense_gemm_facts
+    pid = _preferred_persistent_pid_type(state)
+    if block_m is None or dense is None or pid is None:
+        return
+    k = dense.shape[2]
+    for bk in ONE_CTA_ALIGNED_N_BLOCK_KS:
+        if k % bk:
+            continue
+        values: dict[str, Any] = {
+            **_one_cta_aligned_n_surface(state),
+            TILE_N_KEY: width,
+            "block_sizes": _matmul_seed_block_sizes(
+                state, bm=block_m, bn=carrier_n(width), bk=bk
+            ),
+            "pid_type": pid,
+            "tcgen05_c_stages": 2,
+        }
+        plan = _dense_aligned_n_plan(state, values)
+        if plan is not None:
+            yield values, plan
 
 
 def _drop_inactive_direct_entry_controls(
@@ -1378,11 +1480,14 @@ def _dense_aligned_n_widths(state: CuteTcgen05Config) -> tuple[int, ...]:
     """Physical widths the search samples, in seed order: every seeded width
     (``_dense_aligned_n_width_plans``) and the search's own
     (``search=True``: the 16-multiples and the clipped widths the model ranks
-    ahead of every proved width)."""
+    ahead of every proved width), and the single-CTA tile's
+    (``_one_cta_aligned_n_widths``)."""
+    one_cta = _one_cta_aligned_n_widths(state)
     return tuple(
         width
         for width in ALIGNED_N_CHOICES
-        if next(_dense_aligned_n_width_plans(state, width, search=True), None)
+        if width in one_cta
+        or next(_dense_aligned_n_width_plans(state, width, search=True), None)
         is not None
         or next(_dense_aligned_n_width_plans(state, width), None) is not None
     )

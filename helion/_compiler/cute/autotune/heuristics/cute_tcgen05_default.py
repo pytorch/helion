@@ -193,6 +193,9 @@ _SMALL_GRID_ONE_CTA_L2_GROUPING = 4
 # and the fewest whole K packets it streams.
 _SMALL_GRID_ONE_CTA_MAX_SKINNY_EXTENT = 64
 _SMALL_GRID_ONE_CTA_MIN_K_TILES = 16
+# The K packet of the single-CTA aligned-N tile that default takes: the
+# deepest AB ring (``_small_grid_one_cta_default``).
+_SMALL_GRID_ONE_CTA_ALIGNED_N_BLOCK_K = 64
 # A candidate replaces the FFI default only below this fraction of its cost.
 _FFI_REPLACEMENT_MARGIN = 0.9
 
@@ -652,18 +655,22 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
     def _small_grid_one_cta_default(
         env: CompileEnvironment, m: int, n: int, k: int
     ) -> Config | None:
-        """The persistent one-CTA small-grid seed (``seeds._small_grid_seed_configs``:
-        a 64- or 128-row tile 8 to 64 columns wide, the widest K packet, an
-        AB ring as deep as SMEM holds) with the most CTAs within one wave,
-        where it fills at least ``_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION`` of
-        the SMs, or ``_SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION`` of them
-        with a small N's zero-filled tile on the narrowest tile (64 x 8,
+        """The persistent one-CTA small-grid seed
+        (``seeds._small_grid_seed_configs``: a 64- or 128-row tile 8 to 64
+        columns wide, the widest K packet, an AB ring as deep as SMEM
+        holds), or the single-CTA aligned-N seed of a 64-row M at its
+        first-ranked width and the 64-wide K packet
+        (``seeds.one_cta_aligned_n_seed_configs``), with the most CTAs
+        within one wave, where it fills at least
+        ``_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION`` of the SMs, or
+        ``_SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION`` of them with a
+        small N's zero-filled tile on the narrowest tile (64 x 8,
         ``facts.small_n_persistent_zero_fill_tile``); narrow tiles store
-        directly from registers (the seeds' direct-store twin). A skinny GEMM
-        (decode, or the transposed product helion.inductor lowers for a
-        skinny M) streams its wide operand once with every SM's ring full,
-        where the split-K default's flat 64x64x64 tile keeps four 64-deep
-        stages in flight and adds the exchange.
+        directly from registers (the seeds' direct-store twin). A skinny
+        GEMM (decode, or the transposed product helion.inductor lowers for
+        a skinny M) streams its wide operand once with every SM's ring
+        full, where the split-K default's flat 64x64x64 tile keeps four
+        64-deep stages in flight and adds the exchange.
 
         GB300, bf16, of the fastest cuBLASLt algorithm (CUDA graphs, PDL):
         64x4096x4096 as written: 64x32x128 x 8 stages, 128 CTAs, 8.1 us
@@ -731,6 +738,36 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             # of the wide operand: 6144x16x4096 on 96 CTAs of 64x16 reads
             # each weight row once, on 96 CTAs of 128x8 twice)
             key = (int(one_wave), ctas if one_wave else -ctas, bn, bm)
+            if best is None or key > best[0]:
+                best = (key, seed)
+        for seed in seeds.one_cta_aligned_n_seed_configs(state, limit=1):
+            # The single-CTA aligned-N tile of a 64-row M at the width whose
+            # grid ranks first (``facts._one_cta_aligned_n_widths``): bf16
+            # 64x14336x4096 runs one wave of 150 CTAs of 64x96, where no
+            # power-of-two seed has a one-wave grid (64x64: 224 CTAs) and
+            # the split-K default ran its flat tile. Its deep ring takes the
+            # 64-wide K packet: GB300, in one process, 64x96x64 at ten
+            # stages 20.0 us, 64x96x128 at five 20.2.
+            values = seed.config
+            view = _promotable_seed_view(state, values)
+            if view is None:
+                continue
+            blocks, m_index, _n_index, k_index = view
+            bm, bk = blocks[m_index], blocks[k_index]
+            width = values[TILE_N_KEY]
+            if not (
+                isinstance(bm, int) and isinstance(bk, int) and isinstance(width, int)
+            ):
+                continue
+            if (
+                bk != _SMALL_GRID_ONE_CTA_ALIGNED_N_BLOCK_K
+                or k % bk
+                or k // bk < _SMALL_GRID_ONE_CTA_MIN_K_TILES
+            ):
+                continue
+            ctas = cdiv(m, bm) * cdiv(n, width)
+            one_wave = ctas <= state.device_sm_count
+            key = (int(one_wave), ctas if one_wave else -ctas, width, bm)
             if best is None or key > best[0]:
                 best = (key, seed)
         if best is None:

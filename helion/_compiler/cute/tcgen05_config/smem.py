@@ -1054,6 +1054,9 @@ def _fix_one_cta_n_edge_rings_search_config(
         and config.get("pid_type") in ("persistent_blocked", "persistent_interleaved")
         and isinstance(ab_stages, int)
         and isinstance(c_stages, int)
+        # (the single-CTA aligned-N tile owns its geometry and rings:
+        # ``dense_aligned_n.one_cta_aligned_n_plan``)
+        and not config.get("tcgen05_tile_n")
     ):
         return False
     view = facts._matmul_config_view(state, config)
