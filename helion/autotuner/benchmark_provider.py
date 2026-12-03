@@ -1168,6 +1168,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             raise
         finally:
             self._drop_baseline_precompile_args()
+        # The arguments as the baseline left them serve the accuracy check of
+        # the ones it wrote.  For a kernel that writes none they are the
+        # baseline's whole clone, which nothing reads: do not keep it for
+        # the search.
+        if not self.mutated_arg_indices:
+            self._baseline_post_args = None
         # The baseline runs -- two configs, each on its own copy of the
         # arguments, and the comparison of their outputs in fp32 -- leave this
         # process's caching allocator holding several times the arguments'

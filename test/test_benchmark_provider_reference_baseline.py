@@ -2039,6 +2039,22 @@ def test_without_a_precompile_pool_the_baseline_compiles_in_process(
         provider.cleanup()
 
 
+def test_a_kernel_that_writes_no_argument_keeps_no_copy_of_them() -> None:
+    # The arguments as the baseline left them serve the accuracy check of
+    # the ones it wrote.  A provider keeps none for a kernel that writes
+    # none: they were the baseline's whole clone, held for the search.
+    spec = _Spec(
+        {"block_sizes": [32], "mode": "simt"}, {"block_sizes": [32], "mode": "simt"}
+    )
+    provider, ran, _log = _pool_provider(spec, pool=False, autotune_precompile=None)
+    try:
+        assert ran == [32]
+        assert list(provider.mutated_arg_indices) == []
+        assert provider._baseline_post_args is None
+    finally:
+        provider.cleanup()
+
+
 def test_a_spawned_baseline_precompile_loads_the_arguments_as_cloned() -> None:
     # Triton specializes on a pointer's alignment.  The attempt runs on a
     # clone of the arguments, which gives a lone contiguous view such as
