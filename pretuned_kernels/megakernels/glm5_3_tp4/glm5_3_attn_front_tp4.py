@@ -90,9 +90,9 @@ CONFIG = {
     + [True, None] * 2
     + [None] * 2,
     "cross_loop_inband_protocol": ["lamport"],
-    # q_b's weight tiles stream into tensor memory ahead of its tasks' waits
-    # (the absorb's W_UK loop takes none: its dot issues from the body).
-    "cross_loop_tmem_prefetch": [True, False],
+    # q_b's 8 weight tiles (all its K steps) stream into tensor memory ahead of its
+    # tasks' waits (the absorb's W_UK loop takes none: its dot issues from the body).
+    "cross_loop_tmem_prefetch": [8, 0],
 }
 
 

@@ -234,8 +234,8 @@ def glmf_mtp_attn_out_tp4(
 def mk_config(bound) -> helion.Config:
     """The weight streams (W_UV, o_proj) and their activation operands through the TMA
     ring, every other access by pointer (the key gathers among them); the dot roots
-    warp-specialized; W_UV's weight tiles stream into tensor memory ahead of its
-    tasks' waits (T=1, cold: 2% faster; o_proj's tail, the other candidate, adds
+    warp-specialized; W_UV's weight tiles (all 8 of its K steps) stream into tensor
+    memory ahead of its tasks' waits (T=1, cold: 2% faster; o_proj's tail, the other candidate, adds
     nothing); Lamport in-band all-reduce transport."""
     fields = ring_config_fields(bound, RING_LOADS)
     default = bound.config_spec.default_config().config
@@ -247,7 +247,7 @@ def mk_config(bound) -> helion.Config:
         num_warps=4,
         cross_loop_pipeline="dynamic",
         range_warp_specializes=fields["range_warp_specializes"],
-        cross_loop_tmem_prefetch=[True, False],
+        cross_loop_tmem_prefetch=[8, 0],
         cross_loop_inband_protocol=["lamport"]
         * len(default.get("cross_loop_inband_protocol", [])),
     )
