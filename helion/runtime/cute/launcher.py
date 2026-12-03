@@ -2259,10 +2259,40 @@ def _validate_compiled_dtypes(cute_kernel: object, args: tuple[object, ...]) -> 
             )
 
 
+def _tcgen05_grouped_b_staged_along_k(
+    plan: dict[str, object], kernel_plans: Sequence[dict[str, object]]
+) -> bool | None:
+    """Whether the kernel's wrapper stages the worklist's B along K, where B
+    is the MMA's A; None where no plan of ``kernel_plans`` builds A/B
+    TensorMaps that take that tensor for the MMA's A.
+
+    The N,M orientation computes ``C.T = B @ A.T``: the worklist's B (the
+    grouped ``(G, N, K)`` tensor, or the one shared ``(K, N)`` matrix) is the
+    MMA's A.  The bind takes it stored along K or along N, stages its tiles
+    along that axis and records the axis in the kernel's A/B plan
+    (``a_k_major``: K unless the plan says otherwise).  A tensor of the same
+    sizes stored along the other axis is another layout, which the wrapper
+    would stage along the plan's axis all the same.  Under the M,N
+    orientation the MMA's A is the worklist's A, and B is taken stored along
+    K alone.
+    """
+    for candidate in kernel_plans:
+        if candidate.get("kind") == "tcgen05_ab_tma" and candidate.get(
+            "lhs_idx"
+        ) == plan.get("rhs_idx"):
+            return bool(candidate.get("a_k_major", True))
+    return None
+
+
 def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
     plan: dict[str, object],
     args: tuple[object, ...],
+    kernel_plans: Sequence[dict[str, object]] = (),
 ) -> None:
+    """Hold a grouped worklist's A and B to the layouts its A/B TensorMaps
+    take.  ``kernel_plans`` are all the wrapper plans of the kernel, ``plan``
+    among them: the A/B plan says along which axis the wrapper stages B
+    (``_tcgen05_grouped_b_staged_along_k``)."""
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     rank = _tcgen05_grouped_dynamic_ab_tensormap_rank(plan)
@@ -2294,6 +2324,13 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
         ):
             raise exc.BackendUnsupported(
                 "cute", "shared RHS worklist requires contiguous matrix storage"
+            )
+        staged_along_k = _tcgen05_grouped_b_staged_along_k(plan, kernel_plans)
+        if staged_along_k is not None and rhs.stride(0 if staged_along_k else 1) != 1:
+            raise exc.BackendUnsupported(
+                "cute",
+                "shared RHS worklist requires the shared matrix stored along "
+                f"{'K' if staged_along_k else 'N'}, the axis its binding stages",
             )
         rhs_outer_stride = rhs.stride(1) if rhs_k_contiguous else rhs.stride(0)
         if (
@@ -2387,6 +2424,13 @@ def _validate_tcgen05_grouped_dynamic_ab_tensormaps(
                 "tcgen05 grouped dynamic A/B TensorMaps require A[M,K] and "
                 "B[G,N,K] of the N and K the kernel was compiled for",
             )
+    staged_along_k = _tcgen05_grouped_b_staged_along_k(plan, kernel_plans)
+    if staged_along_k is not None and rhs.stride(2 if staged_along_k else 1) != 1:
+        raise exc.BackendUnsupported(
+            "cute",
+            "tcgen05 grouped dynamic A/B TensorMaps require grouped B stored "
+            f"along {'K' if staged_along_k else 'N'}, the axis its binding stages",
+        )
     if rank == 2:
         if lhs.stride(0) != lhs.size(1):
             raise exc.BackendUnsupported(
@@ -2448,7 +2492,9 @@ def _validate_tcgen05_grouped_fixed_tensormaps(
             "fixed full-allocation TensorMaps require a host N,M worklist with "
             "rank-2 immutable A/B/D descriptors",
         )
-    _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+    _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+        plan, args, cute_launch_descriptor(cute_kernel).plans
+    )
     lhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "lhs_idx", "A")
     rhs = _tcgen05_grouped_dynamic_ab_tensor_arg(plan, args, "rhs_idx", "B")
     n_size = _plan_int_value(plan, "n_size")
@@ -3728,10 +3774,14 @@ def _build_cute_schema_and_args(
         workspace_name: str | None = None
         tensormap_count = 0
         if plan.get("bounded_output_shift") is True:
-            _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+            _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                plan, args, descriptor.plans
+            )
             return
         if bool(plan.get("dynamic_ab_tensormaps")):
-            _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, args)
+            _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                plan, args, descriptor.plans
+            )
             workspace_name = _plan_str_value(plan, "ab_tensormaps_arg")
             tensormap_count = 3 if bool(plan.get("dynamic_d_tensormap")) else 2
         elif bool(plan.get("dynamic_d_tensormap")):

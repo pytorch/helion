@@ -14,6 +14,7 @@ import pytest
 import torch
 from torch._inductor.codecache import PyCodeCache
 
+from test._cute_grouped_gemm_split_sizes import _device_offsets_kernel
 from test._cute_grouped_gemm_split_sizes import _selected_config
 from test.cute_population_contracts import _target
 
@@ -21,11 +22,16 @@ import helion
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
 from helion._testing import import_example
 from helion._testing.cute_codegen import compile_reference
+from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_codegen import reference_host_function
 from helion._testing.cute_codegen import run_cpu_reference
+from helion._testing.cute_grouped_gemm import _grouped_offsets_k64
+from helion._testing.cute_grouped_gemm import grouped_d_shift_config
+from helion._testing.cute_launcher import mock_cute_launcher_runtime
 from helion._testing.cute_structural_kernels import _offset_mm
 from helion.exc import BackendUnsupported
 import helion.language as hl
+from helion.runtime.cute import launcher
 from helion.runtime.cute.launcher import _append_cute_wrapper_plan
 from helion.runtime.cute.launcher import _validate_tcgen05_grouped_dynamic_ab_tensormaps
 
@@ -38,6 +44,7 @@ pytestmark = [pytest.mark.cpu_only, pytest.mark.cpu_render()]
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Generator
+    from pathlib import Path
     from typing import Any
 
     from helion.runtime.kernel import BoundKernel
@@ -677,6 +684,257 @@ def test_shared_rhs_runtime_validation_checks_rank_stride_and_alignment(
             _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, (a, bad))
         with pytest.raises(BackendUnsupported, match="matching rank-2"):
             _validate_tcgen05_grouped_dynamic_ab_tensormaps(plan, (a, b.unsqueeze(0)))
+
+
+def _host_worklist(
+    a_packed: torch.Tensor, b_grouped: torch.Tensor, work_tile_metadata: torch.Tensor
+) -> torch.Tensor:
+    """A grouped GEMM over a worklist that the host hands in: a row of
+    ``work_tile_metadata`` is a group, the first of its rows in ``a_packed``,
+    their number, and the number of rows stored."""
+    m_total_aligned, k = a_packed.shape
+    _g, n, k2 = b_grouped.shape
+    assert k == k2
+    assert work_tile_metadata.size(1) >= 4
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    out = torch.empty(m_total_aligned, n, dtype=a_packed.dtype, device=a_packed.device)
+    for work_tile, tile_m, tile_n in hl.tile(
+        [work_tile_metadata.size(0), 256, n], block_size=[1, block_m, block_n]
+    ):
+        work_id = work_tile.begin
+        group_id = work_tile_metadata[work_id, 0]
+        global_m_start = work_tile_metadata[work_id, 1]
+        valid_m = work_tile_metadata[work_id, 2]
+        store_m = work_tile_metadata[work_id, 3]
+        local_m = tile_m.index
+        row_index = global_m_start + local_m
+        valid_rows = local_m < valid_m
+        store_rows = local_m < store_m
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            a_blk = hl.load(
+                a_packed, [row_index, tile_k], extra_mask=valid_rows[:, None]
+            )
+            acc = torch.addmm(acc, a_blk, b_grouped[group_id, tile_n, tile_k].T)
+        hl.store(
+            out, [row_index, tile_n], acc.to(out.dtype), extra_mask=store_rows[:, None]
+        )
+    return out
+
+
+# The worklists of the N,M orientation by the place where the launcher
+# validates their A and B, which the grouped plan's key names: the dynamic
+# TensorMaps of a shared (K, N) matrix and of a grouped (G, N, K) tensor
+# under device offsets, the fixed TensorMaps of a host's worklist, the
+# dynamic ones of a host's worklist whose kernel rewrites its maps, and the
+# dynamic ones under the bounded output shift. Each is its kernel's function
+# and settings, its config and the storage orders of B that the config plans
+# a kernel for.
+_WORKLIST_ROUTES: dict[
+    str,
+    tuple[str, Callable[..., Any], dict[str, bool], Callable[[], helion.Config], str],
+] = {
+    "shared": (
+        "ab_tensormaps_arg",
+        grouped_gemm_jagged.fn,
+        {"static_shapes": False, "cute_segmented_matmul_tiling": True},
+        lambda: _selected_config(64),
+        "KN",
+    ),
+    "grouped": (
+        "ab_tensormaps_arg",
+        _device_offsets_kernel.fn,
+        {"static_shapes": True},
+        lambda: _selected_config(64),
+        "KN",
+    ),
+    "fixed": (
+        "fixed_tensormaps",
+        _host_worklist,
+        {"static_shapes": False},
+        lambda: _selected_config(64, source_m_tile=224),
+        "KN",
+    ),
+    # The same kernel on weights of an N that the two-CTA tile does not
+    # divide: no fixed TensorMaps, the kernel rewrites its maps.
+    "rewritten": (
+        "ab_tensormaps_arg",
+        _host_worklist,
+        {"static_shapes": False},
+        lambda: _selected_config(64, source_m_tile=224),
+        "KN",
+    ),
+    # The bounded shift's full-allocation A takes a B stored along K alone.
+    "bounded": (
+        "bounded_output_shift",
+        _grouped_offsets_k64.fn,
+        {"static_shapes": True},
+        lambda: grouped_d_shift_config("nm"),
+        "K",
+    ),
+}
+
+
+def _worklist_operands(
+    route: str, along: str, *, wider: int = 0
+) -> tuple[torch.Tensor, ...]:
+    """The operands of a worklist whose B -- the one shared (K, N) matrix, or
+    a grouped (G, N, K) tensor -- is stored along K or along N. One of the
+    two is an allocation and the other the transpose of an allocation with N
+    and K exchanged: both have the same sizes. ``wider`` adds columns to B's
+    N."""
+
+    def bf16(*sizes: int) -> torch.Tensor:
+        return torch.empty(sizes, dtype=torch.bfloat16)
+
+    if route == "shared":
+        n = 352 + wider
+        b = bf16(128, n) if along == "N" else bf16(n, 128).T
+        return bf16(640, 128), b, torch.tensor([0, 0, 1, 129, 640], dtype=torch.int32)
+    rows, groups, n, k, layout = {
+        "grouped": (1024, 8, 256, 128, torch.arange(9, dtype=torch.int32) * 128),
+        "fixed": (448, 2, 256, 128, [[0, 0, 224, 224], [1, 224, 200, 224]]),
+        "rewritten": (448, 2, 384, 128, [[0, 0, 224, 224], [1, 224, 200, 224]]),
+        "bounded": (640, 8, 512, 256, [0, 0, 1, 129, 257, 385, 513, 639, 640]),
+    }[route]
+    n += wider
+    b = bf16(groups, n, k) if along == "K" else bf16(groups, k, n).transpose(1, 2)
+    return bf16(rows, k), b, torch.as_tensor(layout, dtype=torch.int32)
+
+
+@pytest.mark.parametrize("route", list(_WORKLIST_ROUTES))
+def test_the_worklists_b_is_held_to_the_axis_its_bind_stages(
+    route: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Under the N,M orientation the worklist's B is the MMA's A. The bind
+    takes it stored along K or along N, stages its tiles along that axis and
+    records the axis in the A/B plan (``a_k_major``), and the wrapper stages
+    the plan's axis whatever tensor a launch brings. A tensor of the same
+    sizes stored along the other axis is another layout. A call of the kernel
+    binds it anew; the host function of the first bind, handed it, is refused
+    by the launcher's validator, which reads the axis from the kernel's
+    plans, at each of the three places where the launcher calls it. A kernel
+    that rewrites its maps under a host's worklist is held to the N and K it
+    was compiled for before its axis is asked: weights of another N stored
+    along the other axis fail both checks and are refused for their sizes.
+    Nothing is launched: the launch is marshalled on a CPU, with host
+    pointers for device ones and the launcher's device checks replaced."""
+    site, function, settings, make_config, planned = _WORKLIST_ROUTES[route]
+    # A worklist's row indices are spelled in its offsets' type, int32: the
+    # kernel names it, whatever HELION_INDEX_DTYPE says.
+    kernel = helion.kernel(
+        function,
+        backend="cute",
+        autotune_effort="none",
+        index_dtype=torch.int32,
+        **settings,
+    )
+    with _target():
+        bound = {along: kernel.bind(_worklist_operands(route, along)) for along in "KN"}
+        assert bound["K"] is not bound["N"]
+        sources = {}
+        for along in "KN":
+            assert kernel.bind(_worklist_operands(route, along)) is bound[along]
+            if along in planned:
+                sources[along] = bound[along].to_code(make_config())
+            else:
+                with pytest.raises(BackendUnsupported, match="K-major grouped weights"):
+                    bound[along].to_code(make_config())
+    mock_cute_launcher_runtime(
+        monkeypatch, lambda dtype, address, space, *, assumed_align: address
+    )
+    monkeypatch.setattr(
+        launcher,
+        "_tcgen05_grouped_static_layout_arg",
+        lambda plan, args: args[plan["layout_idx"]],
+    )
+    monkeypatch.setattr(
+        launcher,
+        "_tcgen05_grouped_dynamic_ab_tensor_arg",
+        lambda plan, args, key, operand: args[plan[key]],
+    )
+    # A host's worklist is read before the A and B of a kernel that rewrites
+    # its maps are validated, and no CUDA graph is being captured.
+    monkeypatch.setattr(
+        launcher, "_cuda_stream_capture_context", lambda device: (None, None)
+    )
+
+    # The launches that a host function issues: the device kernel, its
+    # arguments and the grid.
+    launches: list[tuple[Any, tuple[Any, ...], tuple[int, ...]]] = []
+
+    def record(device_kernel: Any, grid: Any, *args: Any, **_: object) -> None:
+        launches.append((device_kernel, args, (*grid, *(1,) * (3 - len(grid)))))
+
+    for along in planned:
+        other = "N" if along == "K" else "K"
+        path = tmp_path / f"stored_along_{along}.py"
+        path.write_text(sources[along])
+        host = getattr(load_generated_module(path), kernel.fn.__name__)
+        with _target():
+            for order in (along, other):
+                host(*_worklist_operands(route, order), _launcher=record)
+        (device_kernel, as_bound, _), (_, the_other_way, grid) = launches[-2:]
+        plans = device_kernel._helion_cute_wrapper_plans
+        grouped = next(
+            plan
+            for plan in plans
+            if plan["kind"] == "tcgen05_grouped_static_persistent"
+        )
+        ab = next(plan for plan in plans if plan["kind"] == "tcgen05_ab_tma")
+        assert grouped["orientation"] == ab["orientation"] == "nm"
+        assert grouped.get("shared_rhs", False) is (route == "shared")
+        sites = ("ab_tensormaps_arg", "fixed_tensormaps", "bounded_output_shift")
+        assert [key for key in sites if grouped.get(key)] == [site]
+        # The worklist's B is the A of the A/B plan, staged along K unless
+        # the plan says otherwise.
+        assert ab["lhs_idx"] == grouped["rhs_idx"]
+        assert ab.get("a_k_major", True) is (along == "K")
+        refusal = f"stored along {along}, the axis its binding stages"
+        _validate_tcgen05_grouped_dynamic_ab_tensormaps(grouped, as_bound, plans)
+        if route == "bounded":
+            # The one route whose marshalling ends on a CPU: behind their
+            # validations the others ask the device, for its SM count or for
+            # an output that lies on it.
+            launcher._build_cute_schema_and_args(device_kernel, as_bound, grid)
+        with pytest.raises(BackendUnsupported, match=refusal):
+            _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                grouped, the_other_way, plans
+            )
+        with pytest.raises(BackendUnsupported, match=refusal):
+            launcher._build_cute_schema_and_args(device_kernel, the_other_way, grid)
+        if route == "fixed":
+            # Weights of another N under fixed TensorMaps: that route compares
+            # B's N itself, behind the validator. Along the bind's axis they
+            # are refused for their sizes; along the other axis the axis is
+            # asked first. (The text is the one of A and B: on a CPU the
+            # route refuses the output of every launch behind them.)
+            sizes = r"contiguous FP16/BF16 A\[Mtotal,K\] and B\[G,N,K\]"
+            for order, text in ((along, sizes), (other, refusal)):
+                weights = _worklist_operands(route, order, wider=256)[1]
+                wider = list(as_bound)
+                wider[grouped["rhs_idx"]] = weights
+                with pytest.raises(BackendUnsupported, match=text):
+                    launcher._build_cute_schema_and_args(
+                        device_kernel, tuple(wider), grid
+                    )
+        if route != "rewritten":
+            continue
+        # Weights of another N: refused for their sizes along the bind's
+        # axis, and along the other axis too, where the launch fails both
+        # checks.
+        other_n = "of the N and K the kernel was compiled for"
+        for order in (along, other):
+            wider = list(as_bound)
+            wider[grouped["rhs_idx"]] = _worklist_operands(route, order, wider=128)[1]
+            with pytest.raises(BackendUnsupported, match=other_n):
+                _validate_tcgen05_grouped_dynamic_ab_tensormaps(
+                    grouped, tuple(wider), plans
+                )
+            with pytest.raises(BackendUnsupported, match=other_n):
+                launcher._build_cute_schema_and_args(device_kernel, tuple(wider), grid)
 
 
 # GPU numerics of the shared-RHS grouped GEMM: device offsets and graph
