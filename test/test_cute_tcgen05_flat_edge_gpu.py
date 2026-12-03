@@ -2606,5 +2606,67 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
         )
 
 
+@skipIfNotCUDA()
+class TestCuteTcgen05AlignedAdditiveEpilogue(RefEagerTestDisabled, TestCase):
+    def test_additive_epilogues_run_aligned_width_pairs(self) -> None:
+        # A residual and (Inductor's addmm order) a bias row added on the
+        # 256x224 pair. N = 4096 ends in a clipped tile (18 x 224 + 64),
+        # whose residual the register reads take; N = 4032 is 18 whole
+        # tiles, where the residual also runs on the epilogue-issued ring
+        # beside six AB stages.
+        torch.manual_seed(0)
+        base = {
+            **dense_aligned_n_defaults(),
+            "tcgen05_tile_n": 224,
+            "block_sizes": [256, 256, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_ab_stages": 6,
+            "tcgen05_c_stages": 2,
+        }
+        m, k = 1024, 512
+        # (the ring's deepest: four aux stages beside five AB stages)
+        cases = (
+            (4096, {"tcgen05_aux_load_mode": "simt"}),
+            (4032, {"tcgen05_aux_load_mode": "simt"}),
+            (4032, {"tcgen05_aux_load_mode": "epi_tma"}),
+            (
+                4032,
+                {
+                    "tcgen05_aux_load_mode": "epi_tma",
+                    "tcgen05_aux_stages": 4,
+                    "tcgen05_ab_stages": 5,
+                },
+            ),
+        )
+        for n, changes in cases:
+            aux_mode = changes["tcgen05_aux_load_mode"]
+            a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+            residual = torch.randn((m, n), device=DEVICE, dtype=torch.bfloat16)
+            bound = rank_two_aux.bind((a, b, residual))
+            config = helion.Config(**{**base, **changes})
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO, (256, 224)", code)
+            self.assertEqual(
+                "tcgen05_aux_smem_layout_0 = " in code, aux_mode == "epi_tma"
+            )
+            bound.set_config(config)
+            out = bound(a, b, residual)
+            expected = (a.float() @ b.float() + residual.float()).to(out.dtype)
+            torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        n = 4096
+        a = torch.randn((m, k), device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn((n, k), device=DEVICE, dtype=torch.bfloat16).T
+        bias = torch.randn((n,), device=DEVICE, dtype=torch.bfloat16)
+        out = torch.empty((m, n), device=DEVICE, dtype=torch.bfloat16)
+        bound = bias_mm_into.bind((a, b, bias, out))
+        config = helion.Config(**base)
+        self.assertIn("CtaGroup.TWO, (256, 224)", bound.to_code(config))
+        bound.set_config(config)
+        bound(a, b, bias, out)
+        expected = (a.float() @ b.float() + bias.float()).to(out.dtype)
+        torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+
+
 if __name__ == "__main__":
     unittest.main()

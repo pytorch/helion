@@ -979,6 +979,7 @@ def _dense_aligned_n_plan(
         m_paired=_dense_aligned_n_m_pair_envelope(state),
         sm_count=state.device_sm_count,
         batched_partial_tiles=state.flat_edge_tma,
+        smem_facts=state.pipeline_smem_facts,
     )
 
 

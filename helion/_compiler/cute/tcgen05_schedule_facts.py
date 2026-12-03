@@ -351,13 +351,18 @@ def prove_full_tile_schedule_facts(
     *,
     output_dtypes: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16),
     leading_batch: bool = False,
+    exact_shape_aux: bool = False,
 ) -> Tcgen05FullTileScheduleFacts | None:
     """Admit one aligned rank-two MMA with a supported single epilogue
     storing one of ``output_dtypes``. ``leading_batch`` admits instead one
     leading batch axis in front of each operand and of the output (the
     split-K workspace producer's partition axis: its ``[P, M, chunk]`` and
     ``[P, chunk, N]`` views into ``[P, M, N]`` partials), each matrix of the
-    batch the rank-two MMA the facts describe."""
+    batch the rank-two MMA the facts describe. ``exact_shape_aux`` also
+    admits auxiliary loads of the output's own shape (``broadcast_axis``
+    None: a residual), which the dense facts read
+    (``dense_gemm.prove_dense_gemm_facts``); the full-tile schedule families
+    take broadcast operands only."""
     if gemm is None:
         return None
     operands = gemm.candidate.operands
@@ -376,7 +381,8 @@ def prove_full_tile_schedule_facts(
         or operands.rhs.source_to_logical_order is not None
         or operands.rhs.rhs_is_grouped
         or any(
-            leaf.broadcast_axis not in (0, 1, 2)
+            leaf.broadcast_axis
+            not in ((None, 0, 1, 2) if exact_shape_aux else (0, 1, 2))
             for leaf in gemm.chain.auxiliary_tensor_loads
         )
         # (the batch's epilogue reads nothing beside its accumulator)

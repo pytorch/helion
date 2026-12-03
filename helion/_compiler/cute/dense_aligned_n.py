@@ -20,7 +20,12 @@ from .pipeline_smem import pipeline_smem_bytes
 from .pipeline_smem import row_reduction_partials_take
 from .strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from .tcgen05_constants import TCGEN05_ALIGNED_N_MN_B_ROW_BYTES
+from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_AUX_LOAD_MODE_EPI_TMA
+from .tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
+from .tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
+from .tcgen05_constants import TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
 from .tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_MN_B_64B_ATOM_STREAM_COST
 from .tcgen05_constants import TCGEN05_ODD_WIDTH_SUBTILE_N
@@ -834,11 +839,18 @@ def dense_aligned_n_plan(
     m_paired: bool = False,
     sm_count: int = 0,
     batched_partial_tiles: bool = True,
+    smem_facts: Tcgen05PipelineSmemFacts | None = None,
 ) -> DenseAlignedNPlan | None:
-    """Reuse the strict ordinary native multiplicative-epilogue facts.
+    """Reuse the strict ordinary native epilogue facts (scales, a residual,
+    a bias row: ``DenseGemmFacts``).
 
     DenseGemmFacts describes the native graph in the frontend's coordinates;
     this family leaves every auxiliary expression and coordinate view unchanged.
+    ``smem_facts``: the kernel's pipeline SMEM facts
+    (``Tcgen05PipelineSmemFacts``), whose staged auxiliary rings an
+    epilogue that bulk-loads its residual (``tcgen05_aux_load_mode="epi_tma"``)
+    keeps beside the AB and C rings; without them the residual reads its
+    tiles into registers (``simt``), the family's default.
     ``m_paired``: the kernel admits the M-paired tile (``dense_aligned_n_block_ms``).
     A config of one CTA per cluster (``one_cta_aligned_n_config``) runs the
     single-CTA tile instead (``one_cta_aligned_n_plan``), on ``sm_count``
@@ -978,6 +990,37 @@ def dense_aligned_n_plan(
             and (n // width) % 2 == 0
         ):
             pinned.pop("tcgen05_cluster_n")
+    # A residual (an exact-shape auxiliary tile) may be bulk-loaded through
+    # the epilogue-issued ring of the 256-row pair, which its epilogue warps
+    # fill without a producer warp (``TCGEN05_AUX_LOAD_MODE_EPI_TMA``); its
+    # ring is priced below. bf16 4096x4032x4096 with a bf16 residual on the
+    # 256x224 pair (18 whole N tiles), six AB stages, two aux stages:
+    #
+    #     out[tile_m, tile_n] = (acc + r[tile_m, tile_n].to(torch.float32)).to(out.dtype)
+    aux_load_mode = config.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, "simt")
+    aux_stages = config.get(
+        TCGEN05_AUX_STAGES_CONFIG_KEY, TCGEN05_AUX_STAGE_COUNT_DEFAULT
+    )
+    staged_aux = (
+        aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+        and sixteen_bit
+        and not facts.plain_epilogue
+        and block_m == TCGEN05_TWO_CTA_BLOCK_M
+        and smem_facts is not None
+        and bool(smem_facts.ring_aux_itemsizes)
+    )
+    if staged_aux:
+        if (
+            type(aux_stages) is not int
+            or aux_stages not in TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
+        ):
+            return None
+        pinned.pop(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+    # An added operand is read beside the normal (TMA) store only, the store
+    # its codegen is tested with; the direct (R2G) store keeps the plain and
+    # scaled products.
+    if facts.additive_aux and store_mode != "normal":
+        return None
     if any(config.get(key, value) != value for key, value in pinned.items()):
         return None
     # The physical tile is a paired instruction: M128 FP8 with a 64-row,
@@ -1000,6 +1043,11 @@ def dense_aligned_n_plan(
         facts.capacity_bytes,
         output_column_major=facts.output_column_major,
         exchange_bytes=facts.exchange_bytes,
+        ring_aux_itemsizes=(
+            smem_facts.ring_aux_itemsizes
+            if staged_aux and smem_facts is not None
+            else ()
+        ),
     )
     epi_warp_groups = config.get(TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1)
     configured_subtile_n = config.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY)
@@ -1101,6 +1149,11 @@ def dense_aligned_n_plan(
         acc_stages=acc_stages,
         epi_warp_groups=epi_warp_groups,
         plain_layout=sixteen_bit and facts.plain_epilogue,
+        **(
+            {"aux_load_mode": TCGEN05_AUX_LOAD_MODE_EPI_TMA, "aux_stages": aux_stages}
+            if staged_aux
+            else {}
+        ),
     )
     maximum = deepest_fitting_ab_stages(
         lambda stages: ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n),

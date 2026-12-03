@@ -3206,10 +3206,16 @@ def _normalize_dense_aligned_n(
         if store_mode not in ("normal", "direct") or (
             store_mode == "direct"
             and dense is not None
-            and dense.output_column_major
-            and facts._dense_aligned_n_sixteen_bit(state)
+            and (
+                (
+                    dense.output_column_major
+                    and facts._dense_aligned_n_sixteen_bit(state)
+                )
+                or dense.additive_aux
+            )
         ):
-            # (a 16-bit column-major output stores through the D ring only,
+            # (a 16-bit column-major output, and an epilogue that adds an
+            # auxiliary operand, store through the D ring only,
             # dense_aligned_n_plan)
             store_mode = "normal"
         # The 16-bit pair admits its own L2 grouping and N pairing; keep a
@@ -3217,6 +3223,14 @@ def _normalize_dense_aligned_n(
         sampled = {
             key: config[key]
             for key in ("l2_groupings", "tcgen05_cluster_n")
+            if key in config
+        }
+        # ... and the epilogue-issued residual ring with its depth, where the
+        # plan prices it (``dense_aligned_n_plan``'s staged aux rings); the
+        # family's default is the register reads.
+        sampled_aux = {
+            key: config[key]
+            for key in (TCGEN05_AUX_LOAD_MODE_CONFIG_KEY, TCGEN05_AUX_STAGES_CONFIG_KEY)
             if key in config
         }
         # The family's producer runs one or two A/B-load warps (the plan
@@ -3244,6 +3258,13 @@ def _normalize_dense_aligned_n(
                 trial = {**config, key: value}
                 if facts._dense_aligned_n_plan(state, trial) is not None:
                     config[key] = value
+            if (
+                sampled_aux.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
+                == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+                and facts._dense_aligned_n_plan(state, {**config, **sampled_aux})
+                is not None
+            ):
+                config.update(sampled_aux)
     plan = facts._dense_aligned_n_plan(state, config)
     if plan is None:
         raise InvalidConfig(
@@ -3251,7 +3272,9 @@ def _normalize_dense_aligned_n(
             "unchanged tile bounds; for FP8 whole M and N tiles; for 16-bit "
             "whole K tiles under a partial last M tile, a width that is "
             "a multiple of 32 over an N-major B, the normal (TMA) store and "
-            "one N tile per cluster for a column-major output, for the "
+            "one N tile per cluster for a column-major output, the normal (TMA) "
+            "store for an epilogue that adds an operand (a residual, a bias row; "
+            "its epi_tma ring on the 256-row pair at 2-4 stages), for the "
             "M-paired tile (block_m=512) whole 512-row M tiles of a plain "
             "GEMM and both accumulator stages, an "
             "epilogue subtile that divides the physical width, and a "
