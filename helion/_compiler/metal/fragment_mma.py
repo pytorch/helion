@@ -127,6 +127,7 @@ from .mpp_matmul import static_tile
 from .mpp_matmul import storage_key
 from .mpp_matmul import view_args
 from .mpp_matmul import virtual_thread
+from .msl_expr import float_selects
 from .operand_elements import SIMDGROUP
 from .operand_elements import SPLIT_BUFFER
 from .operand_elements import ElementBody
@@ -169,6 +170,23 @@ LANE_PREAMBLE = (
 )
 #: What the fold (``affine_fold``) knows of ``_fm`` and ``_fn``.
 _LANE_FACTS = {"_fm": Fact(1, 0, 7), "_fn": Fact(2, 0, 6)}
+
+#: Metal's compiler (macOS 27.2.1, M5 Max) computed some large unrolled
+#: fragment runs over computed bfloat operands wrong from right MSL: the MSL
+#: evaluated exactly on the CPU, the results were deterministic, and Metal's
+#: shader validation found no stray access.  Rewrites that keep the MSL's
+#: meaning flipped results either way; three of them together fixed every
+#: case of ``test_grouped_scales``, so a guarded run (``_Run.guarded``)
+#: takes them all: copies into the 16x16 atom's cooperative tensors at
+#: constant indices (:func:`_nax_mmas`), selects of bfloat values made in
+#: float (``msl_expr.float_selects``, which every run takes: it changes only
+#: bfloat selects), and this fence before each group of MMAs, after the
+#: elements they read.  They work around the defect rather than fix it, and
+#: other kernels may still meet it.  The fence orders no memory, and a SIMD
+#: group's lanes run together anyway; the 8x8 atom needs it, and the 16x16
+#: atom keeps it as a precaution (no case there failed without it).  Half
+#: runs never met the defect and keep their code.
+MMA_FENCE = "simdgroup_barrier(mem_flags::mem_none);"
 
 
 def lane_facts(state: EmitState) -> dict[str, Fact]:
@@ -1541,6 +1559,7 @@ def fragment_run(
     flipped = ast.literal_eval(grid)[2]
     outer = run_outer(call)
     pos = 2
+    computed = False
     loops: list[list[ast.stmt]] = []
     chains: list[str | None] = []
     hoists: list[str | None] = []
@@ -1556,6 +1575,7 @@ def fragment_run(
         chains.append(chain)
         hoists.append(hoisted)
         shares.append(share)
+        computed |= bool(staged)
         tile = ast.literal_eval(side.elts[7])
         if tile is not None:
             # Copied into its tile (:func:`emit_tile_copy`) and loaded from
@@ -1615,8 +1635,10 @@ def fragment_run(
             mask, tile_index, offset = past
             position = index[0] if i == 0 else index[1]
             stmts = clamp_past_end(stmts, mask, tile_index, offset, binds, position)
-        # A hoisted side's fragments were built before the loop.
-        loops.append([] if hoisted is not None else [*stmts, put])
+        # A hoisted side's fragments were built before the loop.  An
+        # element makes its selects of bfloat values in float
+        # (``msl_expr.float_selects``, ``MMA_FENCE``).
+        loops.append([] if hoisted is not None else float_selects([*stmts, put]))
     assert pos == len(call.args)
     a_side = 1 if flipped else 0
     body: list[ast.stmt] = [
@@ -1652,6 +1674,9 @@ def fragment_run(
                 element_arg,
                 pipe,
                 b_trans,
+                # Whether it works around Metal's compiler (``_Run.guarded``):
+                # bfloat fragments over a computed operand.
+                ast.Constant(computed and element == "bfloat"),
             ],
             [],
         ),
@@ -1825,7 +1850,7 @@ def _run_setup(
     lane's run of K positions over the steps; any other the order
     :func:`emit_fragment_run` describes."""
     assert isinstance(stmt.iter, ast.Call)
-    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans = stmt.iter.args
+    _, steps, facts_arg, tables, _, _, natural, _, _, b_trans, _ = stmt.iter.args
     rows, cols, flipped = _grid(state, root)
     row, col = _element_names(flipped)
     a_loop, b_loop = stmt.body
@@ -2076,24 +2101,23 @@ def emit_fragment_run(
         return [*lines, f"{at}}}"]
 
     # Each side's fragment ``i`` of step ``s``: built at the step, or
-    # hoisted, built before the loop (``codegen_fragment_hoist``).  On the
-    # 16x16 atom, its element ``_e``: a lane holds 16 elements of each
-    # 16-row A or 16-column B fragment.
-    names: list[Callable[[int, int], str]] = []
+    # hoisted, built before the loop (``codegen_fragment_hoist``), as its
+    # array and its index there.  On the 16x16 atom, the index of its first
+    # element: a lane holds 16 elements of each 16-row A or 16-column B
+    # fragment, in turn.
+    names: list[Callable[[int, int], tuple[str, int]]] = []
     for loop, array, count, _ in sides:
         hoisted = _hoisted(loop)
         if atom.nax:
             per_step = atom.side_elements(count)
             if hoisted is None:
-                names.append(lambda s, i, a=array: f"{a}[{16 * i} + _e]")
+                names.append(lambda s, i, a=array: (a, 16 * i))
             else:
-                names.append(
-                    lambda s, i, h=hoisted, e=per_step: f"{h}[{s * e + 16 * i} + _e]"
-                )
+                names.append(lambda s, i, h=hoisted, e=per_step: (h, s * e + 16 * i))
         elif hoisted is None:
-            names.append(lambda s, i, a=array: f"{a}[{i}]")
+            names.append(lambda s, i, a=array: (a, i))
         else:
-            names.append(lambda s, i, h=hoisted, c=count: f"{h}[{s * c + i}]")
+            names.append(lambda s, i, h=hoisted, c=count: (h, s * c + i))
     run = _Run(
         acc.id,
         frag_type,
@@ -2110,6 +2134,7 @@ def emit_fragment_run(
         windows,
         share,
         share_windows,
+        bool(ast.literal_eval(stmt.iter.args[10])),
     )
     saved = state.put, state.put_type
     if by_fragment:
@@ -2135,8 +2160,9 @@ class _Run:
     accumulator, the fragments' ``simdgroup_matrix`` type (the 16x16
     atom's element type), the grid's rows and columns (8x8 units), its MMA
     steps, its sides (:func:`_run_setup`), each side's tile copy or None
-    (:func:`_side_tile`), each side's fragment ``i`` of step ``s``
-    (``names``), the side the A fragments come from (``flipped``), the
+    (:func:`_side_tile`), where each side's fragment ``i`` of step ``s``
+    is (``names``: its array and index, :meth:`fragment` and
+    :meth:`element`), the side the A fragments come from (``flipped``), the
     block that writes a lane's element of a fragment at a side, step,
     element and indent (``element_lines``), the atom, whether B is held
     transposed, and the windows of packed codes its steps load."""
@@ -2148,7 +2174,7 @@ class _Run:
     n_steps: int
     sides: list[tuple[ast.For, str, int, tuple[str, str]]]
     copies: list[ast.Call | None]
-    names: list[Callable[[int, int], str]]
+    names: list[Callable[[int, int], tuple[str, int]]]
     flipped: int
     element_lines: Callable[[int, int, int, str], list[str]]
     atom: FragmentAtom
@@ -2164,6 +2190,27 @@ class _Run:
     share_windows: dict[tuple[int, int], list[str]] = dataclasses.field(
         default_factory=dict
     )
+    #: Whether the run works around Metal's compiler (``MMA_FENCE``), as a
+    #: run of bfloat fragments over a computed operand does: an MMA fence
+    #: before each group of its MMAs, and each copy into the 16x16 atom's
+    #: cooperative tensors at a constant index (:func:`_nax_mmas`).
+    guarded: bool = False
+
+    def fence(self, pad: str) -> list[str]:
+        """The fence before a group of the run's MMAs, if it takes one."""
+        return [f"{pad}{MMA_FENCE}"] if self.guarded else []
+
+    def fragment(self, side: int, step: int, i: int) -> str:
+        """The 8x8 atom's ``simdgroup_matrix`` of a side's fragment ``i``
+        at ``step``."""
+        array, at = self.names[side](step, i)
+        return f"{array}[{at}]"
+
+    def element(self, side: int, step: int, i: int, e: int | str) -> str:
+        """Element ``e`` (a constant, or a loop's index) of a lane's 16 of a
+        side's 16x16-atom fragment ``i`` at ``step``."""
+        array, at = self.names[side](step, i)
+        return f"{array}[{_plus(at, e)}]"
 
 
 def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> None:
@@ -2208,9 +2255,10 @@ def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> N
             state.put = atom.element(array)
             for i in range(atom.side_elements(count)):
                 parts += run.element_lines(side, step, i, inner)
+        parts += run.fence(inner)
         parts += [
             f"{inner}simdgroup_multiply_accumulate({run.acc}[{a * run.cols + b}], "
-            f"{run.names[0](step, a)}, {run.names[1](step, b)}, "
+            f"{run.fragment(0, step, a)}, {run.fragment(1, step, b)}, "
             f"{run.acc}[{a * run.cols + b}]);"
             for a in range(run.rows)
             for b in range(run.cols)
@@ -2282,6 +2330,7 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
             parts += _share_writes(run, inner, state)
         for b in range(run.cols // 2):
             parts += build(1, 16 * b, 16 * (b + 1))
+            parts += run.fence(inner)
             parts += _nax_mmas(run, step, b, inner)
         parts.append(f"{pad}}}")
     if run.share is not None:
@@ -2405,7 +2454,16 @@ def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
     B fragment's 16 and its own 8 copied into the op's cooperative
     tensors, whose layout is the lane's (:class:`FragmentAtom`), the op
     run, and the block copied back.  The copies are register moves, which
-    MLX's M5 kernels make the same way."""
+    MLX's M5 kernels make the same way.
+
+    A guarded run (``_Run.guarded``) names each copy's element by a
+    constant, one statement per element, as MLX's loops unrolled at the
+    source do; any other copies in loops.  Metal's compiler gets some loops'
+    copies wrong: an op whose input tensors a loop fills at its run-time
+    index multiplied wrong values on an M5 Max (macOS 27.2.1), from right
+    MSL that is right with the same copies unrolled (an attention over K
+    and V it dequantizes per head-dim element, ``test_grouped_scales``;
+    ``matmul2d_copy_repro`` in ``helion/_testing/metal_fragment.py``)."""
     t = run.frag_type
     blocks = run.cols // 2
     op = f"matmul2d<{nax_descriptor(run.b_trans)}, execution_simdgroup> _nax_op;"
@@ -2421,26 +2479,43 @@ def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
             "metal::remove_addrspace_t<decltype(_nax_b)>, float>();"
         ),
     ]
-    lines: list[str] = []
-    for a in range(run.rows // 2):
-        c = 8 * (a * blocks + b)
-        body = [
+
+    def each(count: int, copy: Callable[[int | str], str]) -> str:
+        """``copy`` of each of ``count`` elements: at constant indices in a
+        guarded run, else in a loop over ``_e``."""
+        if run.guarded:
+            return " ".join(copy(e) for e in range(count))
+        return f"for (short _e = 0; _e < {count}; _e++) {copy('_e')}"
+
+    def block(a: int, c: int) -> list[str]:
+        """The op of A fragment ``a`` whose accumulator block starts at
+        element ``c``."""
+        return [
             op,
             *tensors,
-            (
-                "for (short _e = 0; _e < 16; _e++) _nax_a[_e] = "
-                f"{nax_read(t, run.names[0](step, a))};"
+            each(
+                16,
+                lambda e: f"_nax_a[{e}] = {nax_read(t, run.element(0, step, a, e))};",
             ),
-            (
-                "for (short _e = 0; _e < 16; _e++) _nax_b[_e] = "
-                f"{nax_read(t, run.names[1](step, b))};"
+            each(
+                16,
+                lambda e: f"_nax_b[{e}] = {nax_read(t, run.element(1, step, b, e))};",
             ),
-            f"for (short _e = 0; _e < 8; _e++) _nax_c[_e] = {run.acc}[{c} + _e];",
+            each(8, lambda e: f"_nax_c[{e}] = {run.acc}[{_plus(c, e)}];"),
             "_nax_op.run(_nax_a, _nax_b, _nax_c);",
-            f"for (short _e = 0; _e < 8; _e++) {run.acc}[{c} + _e] = _nax_c[_e];",
+            each(8, lambda e: f"{run.acc}[{_plus(c, e)}] = _nax_c[{e}];"),
         ]
+
+    lines: list[str] = []
+    for a in range(run.rows // 2):
+        body = block(a, 8 * (a * blocks + b))
         lines += [f"{pad}{{", *(f"{pad}    {line}" for line in body), f"{pad}}}"]
     return lines
+
+
+def _plus(base: int, e: int | str) -> str:
+    """Index ``base + e``: folded for a constant ``e``, else ``e`` added."""
+    return str(base + e) if isinstance(e, int) else f"{base} + {e}"
 
 
 def _emit_by_fragment(
@@ -2478,6 +2553,7 @@ def _emit_by_fragment(
             state.put = ATOM_8X8.element("_frag_a")
             for i in (2 * a, 2 * a + 1):
                 parts += element_lines(0, step, i, inner + "    ")
+            parts += run.fence(inner + "    ")
             parts += [
                 f"{inner}    simdgroup_multiply_accumulate({acc}[{a * cols + b}], "
                 f"_frag_a[{a}], _frag_b{step}[{b}], {acc}[{a * cols + b}]);"
