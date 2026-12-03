@@ -77,6 +77,7 @@ import math
 import operator
 from typing import TYPE_CHECKING
 from typing import TypeGuard
+from typing import TypeVar
 from typing import cast
 
 import torch
@@ -136,6 +137,8 @@ from .msl_expr import PURE_CALLS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .reduction import alloc_threadgroup_buffer
 from .search_surface import op_dim
+
+_T = TypeVar("_T")
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -6465,10 +6468,13 @@ def elementize(
             orelse=[],
         )
 
-    result = _stage_early(
-        _run_lane_loops_once(
-            process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
-        )
+    result = _pipeline_loads(
+        _stage_early(
+            _run_lane_loops_once(
+                process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+            )
+        ),
+        tg_buffers,
     )
     # The planner gives a staged vector only update and kept derived nodes
     # as readers, which run in element loops, between their barriers.
@@ -6723,6 +6729,429 @@ def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]
     if lanes:
         before.append(ast.For(loop.target, loop.iter, lanes, [], None))
     return [*before, loop.body[at], *after]
+
+
+#: The most copies a staging nest is unrolled into to issue its loads early.
+_PIPELINE_COPIES = 16
+
+
+def _pipeline_loads(
+    stmts: list[ast.stmt], tg_buffers: frozenset[str]
+) -> list[ast.stmt]:
+    """Issue the device loads of an MPP K loop's staging nests early, so
+    each overlaps the ops and register work before its staging writes
+    (software-pipelined staging).  In a loop over K tiles (``tl.range``)
+    whose body stages operands in nests of lane loops (a computed K and V
+    of attention) around its ops, each nest is unrolled into its copies,
+    and each copy's loads (with the index arithmetic they read) move:
+    the second and later nests' to right after the nest before them, the
+    first nest's to after the last one, for the next K tile, with the
+    first tile's loaded ahead of the loop.  So one nest's loads are in
+    flight at a time, in registers only from the previous nest's writes to
+    their own.  It takes a loop of two nests or more, each before an op.
+    Only device loads of tensors the kernel never stores move, each its
+    statement's whole value, and only when what they read is the K loop's
+    index, the copy's own lane arithmetic, names assigned before the loop
+    or a literal the body assigns once, not a threadgroup or cross-thread
+    value; the first nest's only when each load at the K index is masked
+    below the loop's end (:func:`_bounded_on`)."""
+    stored = {_store_tensor(x) for s in stmts for x in _stmts(s) if _is_store(x)}
+    return _pipeline_body(stmts, stored, tg_buffers)
+
+
+def _pipeline_body(
+    stmts: list[ast.stmt], stored: set[str], tg_buffers: frozenset[str]
+) -> list[ast.stmt]:
+    out: list[ast.stmt] = []
+    for s in stmts:
+        if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
+            s.body = _pipeline_body(s.body, stored, tg_buffers)
+            s.orelse = _pipeline_body(s.orelse, stored, tg_buffers)
+        if (
+            isinstance(s, ast.For)
+            and (piped := _pipeline_loop(s, stored, tg_buffers)) is not None
+        ):
+            out.extend(piped)
+        else:
+            out.append(s)
+    return out
+
+
+def _k_range(loop: ast.For) -> tuple[ast.expr, ast.expr, ast.expr] | None:
+    """``(start, end, step)`` of a ``for v in tl.range(start, end, step)``
+    loop."""
+    it = loop.iter
+    if not (
+        isinstance(it, ast.Call)
+        and isinstance(it.func, ast.Attribute)
+        and isinstance(it.func.value, ast.Name)
+        and it.func.value.id == "tl"
+        and it.func.attr == "range"
+        and len(it.args) == 3
+        and isinstance(loop.target, ast.Name)
+    ):
+        return None
+    return it.args[0], it.args[1], it.args[2]
+
+
+def _lane_extent(loop: ast.For) -> tuple[ast.expr, int, int] | None:
+    """``(start, extent, step)`` of a staging lane loop ``range(extent)`` or
+    a dealt one ``range(tid[a], extent, n)``, literal extent and step."""
+    if not is_lane_loop(loop):
+        return None
+    args = cast("ast.Call", loop.iter).args
+    if len(args) == 1:
+        start, stop, step = ast.Constant(0), args[0], ast.Constant(1)
+    elif len(args) == 3:
+        start, stop, step = args
+    else:
+        return None
+    if not (
+        isinstance(stop, ast.Constant)
+        and isinstance(stop.value, int)
+        and isinstance(step, ast.Constant)
+        and isinstance(step.value, int)
+        and step.value > 0
+        and stop.value % step.value == 0
+    ):
+        return None
+    return start, stop.value, step.value
+
+
+class _Renamer(ast.NodeTransformer):
+    def __init__(self, names: Mapping[str, str]) -> None:
+        self.names = names
+
+    def visit_Name(self, node: ast.Name) -> ast.Name:
+        new = self.names.get(node.id)
+        return ast.Name(new, node.ctx) if new is not None else node
+
+
+def _unroll_nest(
+    loop: ast.For, tag: str, outer: dict[str, str], copies: int = 1
+) -> list[ast.stmt] | None:
+    """The copies of a staging lane-loop nest as straight-line statements,
+    every name it assigns renamed per copy (``<name>__<tag><copy>``), or
+    None for a nest of anything but assignments, staging writes and lane
+    loops of literal extents, or of more than ``_PIPELINE_COPIES`` copies
+    in all (*copies*: those of the loops around *loop*)."""
+    rng = _lane_extent(loop)
+    if rng is None:
+        return None
+    start, stop, step = rng
+    copies *= stop // step
+    if copies > _PIPELINE_COPIES:
+        return None
+    target = cast("ast.Name", loop.target).id
+    out: list[ast.stmt] = []
+    for t in range(stop // step):
+        names = dict(outer)
+        lane = f"{target}__{tag}{t}"
+        out.append(
+            ast.Assign(
+                [ast.Name(lane, ast.Store())],
+                ast.BinOp(
+                    _Renamer(names).visit(_plain_copy(start)),
+                    ast.Add(),
+                    ast.Constant(step * t),
+                ),
+            )
+        )
+        names[target] = lane
+        for x in loop.body:
+            if isinstance(x, ast.For):
+                inner = _unroll_nest(x, f"{tag}{t}_", names, copies)
+                if inner is None:
+                    return None
+                out += inner
+            elif (assigned := _assigned(x)) is not None:
+                if any(
+                    isinstance(c, ast.Call) and call_name(c) == LANE_FOLD
+                    for c in ast.walk(assigned[1])
+                ):
+                    # A fold over the loop's lanes needs the loop.
+                    return None
+                value = _Renamer(names).visit(_plain_copy(assigned[1]))
+                new = f"{assigned[0]}__{tag}{t}"
+                names[assigned[0]] = new
+                out.append(ast.Assign([ast.Name(new, ast.Store())], value))
+            elif isinstance(x, ast.Expr) and call_name(x.value) == STAGE:
+                out.append(ast.Expr(_Renamer(names).visit(_plain_copy(x.value))))
+            else:
+                return None
+        if len(out) > 64 * _PIPELINE_COPIES:
+            return None
+    return out
+
+
+def _load_slices(
+    flat: list[ast.stmt], stored: set[str], tg_buffers: frozenset[str]
+) -> tuple[list[ast.stmt], set[int]] | None:
+    """The statements of an unrolled nest its movable loads need, in order
+    (each load of a tensor nothing stores, and the assignments it reads),
+    and the indices of the loads in it.  None when a load's tensor is
+    stored, a load is part of a larger value, a statement of the slice
+    reads a threadgroup or cross-thread value, or the nest loads
+    nothing."""
+    defs: dict[str, list[int]] = {}
+    for i, x in enumerate(flat):
+        if (a := _assigned(x)) is not None:
+            defs.setdefault(a[0], []).append(i)
+    loads: set[int] = set()
+    for i, x in enumerate(flat):
+        assigned = _assigned(x)
+        if assigned is None:
+            continue
+        load = tl_load(assigned[1])
+        if any(n is not load and tl_load(n) is not None for n in ast.walk(assigned[1])):
+            # A load inside a larger value or another load's arguments.
+            return None
+        if load is None:
+            continue
+        if pointer_base(load.args[0]) in stored:
+            return None
+        loads.add(i)
+    if not loads:
+        return None
+    need: set[int] = set()
+    work = sorted(loads)
+    while work:
+        i = work.pop()
+        if i in need:
+            continue
+        need.add(i)
+        for n in names_read(flat[i]):
+            # The assignment the read sees: the last one before it (a copy
+            # may assign a name again after the load reads it).
+            before = [j for j in defs.get(n, ()) if j < i]
+            if before:
+                work.append(before[-1])
+    sl = [flat[i] for i in sorted(need)]
+    if any(
+        (a := _assigned(x)) is not None and _cross_thread(a[1], tg_buffers) for x in sl
+    ):
+        return None
+    return sl, loads
+
+
+def _uncast(expr: ast.expr) -> ast.expr:
+    """*expr* without the ``static_cast`` calls around it."""
+    while (
+        isinstance(expr, ast.Call)
+        and call_name(expr) == "static_cast"
+        and len(expr.args) == 2
+    ):
+        expr = expr.args[1]
+    return expr
+
+
+def _bounded_on(sl: list[ast.stmt], var: str, end: ast.expr) -> bool:
+    """Whether every load of *sl* whose address reads the K loop's index
+    *var* (through the slice's assignments) has a mask with a conjunct
+    ``i < end`` of the loop's *end* and an index ``i = var + l`` the address
+    reads, ``l`` a lane offset, non-negative by its form (sums and products
+    of thread ids, lane offsets and non-negative literals): issued for the
+    next K tile, ``i`` is then past *end* where that tile is.  Such a load,
+    or one ahead of a loop that may not run, may otherwise read past its
+    tensor; a load of whole tiles has no such bound (its loop's tiles all
+    lie inside the range)."""
+    on_k = {var}
+    advancing: set[str] = set()
+    lanes: set[str] = set()
+    defs: dict[str, ast.expr] = {}
+    # Only a name the slice assigns once has one value to judge by.
+    times: dict[str, int] = {}
+    for x in sl:
+        if (a := _assigned(x)) is not None:
+            times[a[0]] = times.get(a[0], 0) + 1
+
+    def lane_offset(e: ast.expr) -> bool:
+        """Whether ``e`` is non-negative by its form: sums and products of
+        thread ids, lane offsets and non-negative literals."""
+        e = _uncast(e)
+        if isinstance(e, ast.Constant):
+            return isinstance(e.value, int) and e.value >= 0
+        if isinstance(e, ast.Name):
+            return e.id in lanes
+        if isinstance(e, ast.Subscript):
+            return isinstance(e.value, ast.Name) and e.value.id == "tid"
+        return (
+            isinstance(e, ast.BinOp)
+            and isinstance(e.op, (ast.Add, ast.Mult))
+            and lane_offset(e.left)
+            and lane_offset(e.right)
+        )
+
+    def bounds(test: ast.expr, index: set[str], seen: frozenset[str]) -> bool:
+        """Whether ``test`` has a conjunct ``i < end`` of a name ``i`` in
+        ``index``, through the names it reads (``seen``: those on the way)."""
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            return any(bounds(v, index, seen) for v in test.values)
+        if isinstance(test, ast.BinOp) and isinstance(test.op, ast.BitAnd):
+            return bounds(test.left, index, seen) or bounds(test.right, index, seen)
+        if isinstance(test, ast.Name) and test.id in defs and test.id not in seen:
+            return bounds(defs[test.id], index, seen | {test.id})
+        left = _uncast(test.left) if isinstance(test, ast.Compare) else None
+        return (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Lt)
+            and isinstance(left, ast.Name)
+            and left.id in index & advancing
+            and ast.dump(_uncast(test.comparators[0])) == ast.dump(_uncast(end))
+        )
+
+    for x in sl:
+        assigned = _assigned(x)
+        if assigned is None:
+            continue
+        name, value = assigned
+        load = tl_load(value)
+        if load is not None and (index := names_read(load.args[0]) & on_k):
+            # The bound is on an index the address reads itself.
+            masked = load_mask_other(load)
+            if masked is None or not bounds(masked[0], index, frozenset()):
+                return False
+        if names_read(value) & on_k:
+            on_k.add(name)
+        if times[name] != 1:
+            continue
+        sum_ = _uncast(value)
+        if isinstance(sum_, ast.BinOp) and isinstance(sum_.op, ast.Add):
+            sides = [_uncast(sum_.left), _uncast(sum_.right)]
+            for a, b in (sides, sides[::-1]):
+                if isinstance(a, ast.Name) and a.id == var and lane_offset(b):
+                    advancing.add(name)
+        if lane_offset(value):
+            lanes.add(name)
+        defs[name] = value
+    return True
+
+
+def _pipeline_loop(
+    loop: ast.For, stored: set[str], tg_buffers: frozenset[str]
+) -> list[ast.stmt] | None:
+    """:func:`_pipeline_loads` of one K loop: the statements that replace
+    it (the first nest's loads of the first tile, then the loop), or None."""
+    k = _k_range(loop)
+    if k is None:
+        return None
+    start, end, step = k
+    var = cast("ast.Name", loop.target).id
+    nests = [
+        i
+        for i, s in enumerate(loop.body)
+        if isinstance(s, ast.For)
+        and is_lane_loop(s)
+        and any(_is_stage(x) for x in _stmts(s))
+        and any(tl_load(n) is not None for n in ast.walk(s))
+    ]
+    # Two nests or more, each before an op: one nest's loads then overlap
+    # the op before the next nest (K's and V's in attention).
+    if len(nests) < 2 or not all(
+        any(map(_is_run, loop.body[a + 1 : b]))
+        for a, b in zip(nests, [*nests[1:], len(loop.body)], strict=True)
+    ):
+        return None
+    # Names the loop body assigns outside the nests: what a moved load may
+    # read of them is a literal only.
+    nest_set = set(nests)
+    # The copies rename what a nest assigns, so nothing outside the nest may
+    # read it: not a later statement, nor the next iteration.
+    live_out = _exposed(loop.body)
+    for i in nests:
+        if _defines(loop.body[i]) & (live_out | _exposed(loop.body[i + 1 :])):
+            return None
+    # A literal the body assigns once and reads only after: its copy ahead
+    # of where the loads move gives them the value they read.
+    literal: dict[str, ast.stmt] = {}
+    assigned_in_body: set[str] = set()
+    times: dict[str, int] = {}
+    for i, s in enumerate(loop.body):
+        for n in _defines(s):
+            times[n] = times.get(n, 0) + 1
+        if i in nest_set:
+            continue
+        assigned_in_body.update(_defines(s))
+        if (a := _assigned(s)) is not None and isinstance(a[1], ast.Constant):
+            literal[a[0]] = s
+    literal = {n: s for n, s in literal.items() if times[n] == 1 and n not in live_out}
+    unrolled: dict[int, list[ast.stmt]] = {}
+    slices: dict[int, list[ast.stmt]] = {}
+    load_ids: dict[int, set[int]] = {}
+    consts: dict[int, list[ast.stmt]] = {}
+    for j, i in enumerate(nests):
+        flat = _unroll_nest(cast("ast.For", loop.body[i]), f"p{j}u", {})
+        if flat is None:
+            return None
+        found = _load_slices(flat, stored, tg_buffers)
+        if found is None:
+            return None
+        sl, loads = found
+        reads = set().union(*map(names_read, sl)) - set().union(*map(_defines, sl))
+        outside = reads & assigned_in_body
+        if outside - set(literal):
+            return None
+        unrolled[i], slices[i], load_ids[i] = flat, sl, loads
+        consts[i] = [_plain_copy(literal[n]) for n in sorted(outside)]
+
+    def at(sl: list[ast.stmt], index: ast.expr) -> list[ast.stmt]:
+        return [cast("ast.stmt", _substitute(_plain_copy(x), var, index)) for x in sl]
+
+    first = nests[0]
+    if not _bounded_on(slices[first], var, end):
+        return None
+    body: list[ast.stmt] = []
+    for i, s in enumerate(loop.body):
+        if i not in nest_set:
+            body.append(s)
+            continue
+        flat = unrolled[i]
+        body += [x for n, x in enumerate(flat) if n not in load_ids[i]]
+        later = [m for m in nests if m > i]
+        if later:
+            nxt = later[0]
+            body += _plain_copy(consts[nxt] + slices[nxt])
+        else:
+            # The first nest's loads of the next K tile.
+            nxt_index = ast.BinOp(
+                ast.Name(var, ast.Load()), ast.Add(), _plain_copy(step)
+            )
+            body += consts[first] + at(slices[first], nxt_index)
+    loop.body = body
+    prologue = [_plain_copy(x) for x in consts[first]] + at(
+        slices[first], _plain_copy(start)
+    )
+    return [*prologue, loop]
+
+
+def _substitute(node: ast.AST, name: str, value: ast.expr) -> ast.AST:
+    """*node* with each read of *name* replaced by *value*."""
+
+    class Sub(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.expr:
+            if isinstance(node.ctx, ast.Load) and node.id == name:
+                return _plain_copy(value)
+            return node
+
+    return Sub().visit(node)
+
+
+def _plain_copy(node: _T) -> _T:
+    """A deep copy of an AST as plain ``ast`` nodes: Helion's extended nodes
+    take only keyword arguments, which ``copy.deepcopy`` doesn't pass."""
+    if isinstance(node, list):
+        return cast("_T", [_plain_copy(x) for x in node])
+    if not isinstance(node, ast.AST):
+        return node
+    base = next(c for c in type(node).__mro__ if getattr(ast, c.__name__, None) is c)
+    new = base(
+        **{f: _plain_copy(getattr(node, f)) for f in node._fields if hasattr(node, f)}
+    )
+    for attr in ("lineno", "col_offset", "end_lineno", "end_col_offset"):
+        if hasattr(node, attr):
+            setattr(new, attr, getattr(node, attr))
+    return cast("_T", new)
 
 
 def _stage_early(stmts: list[ast.stmt]) -> list[ast.stmt]:
