@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import functools
+import gc
 import importlib
 import importlib.util
 import inspect
@@ -51,7 +52,9 @@ if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
 
 # After the check: torch 2.13 and 2.14 do not have it.
+from torch._inductor.choices import register_inductor_choices
 from torch._inductor.choices import registered_inductor_choices
+from torch._inductor.choices import unregister_inductor_choices
 from torch._inductor.lowering import user_lowerings
 from torch._inductor.runtime.hints import DeviceProperties
 
@@ -84,10 +87,14 @@ from helion.autotuner.benchmark_prelude import active_prelude
 from helion.autotuner.benchmark_prelude import followed_in_sequence
 from helion.autotuner.benchmark_prelude import is_followed_in_sequence
 import helion.inductor
+from helion.inductor import choices as choices_module
 from helion.inductor import config as helion_config
 from helion.inductor import dynamo as helion_dynamo
 from helion.inductor import kernel_sequence
 from helion.inductor import tuner
+from helion.inductor.choices import _UNFUSED_REINDEX
+from helion.inductor.choices import HelionChoices
+from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.lowering.mm import register_mm
 import helion.language as hl
@@ -247,6 +254,18 @@ def copies_b(m: int, n: int, k: int) -> bool:
     )
 
 
+def glu_backward_cat(a0, a1, a2, dtype=torch.bfloat16):
+    """A GLU backward's output as better-benchmark's sum_9680481803dd stores
+    it, the cat of two halves of a0's channels computed from three inputs,
+    stored in `dtype`, and its sum over N and W."""
+    c = a0.size(1)
+    add = (a0 + a1).float()
+    sig = torch.sigmoid(a2[:, c:].float())
+    m2 = (1.0 - sig) * sig * a2[:, :c].float() * add
+    y = torch.cat([sig * add, m2], 1).to(dtype)
+    return y, y.sum([0, 2]).float()
+
+
 def randn(*shape, dtype=torch.bfloat16):
     return torch.randn(shape, device=DEVICE, dtype=dtype)
 
@@ -283,6 +302,25 @@ def pin_blocks(r_block: int):
         return kernel(fn, config=helion.Config(block_sizes=blocks), **kwargs)
 
     return patch("helion.kernel", pinned)
+
+
+def split_as_on_gb300():
+    """A patch of the device properties that Inductor's split of a reduction
+    reads (Reduction.num_splits(), InductorChoices.reduction_split_factor()):
+    a GB300's SM count and major, so that a test of what
+    HelionChoices.reduction_split_factor() decides where Inductor would not
+    split sees the same split on any GPU. Over fewer outputs than twice the
+    SM count, Inductor splits an inner rdim of more than 8192 values below
+    sm_100, and of more than 32768 (40960 over as many outputs as SMs) from
+    sm_100 on: an H100 splits the BatchNorms over 12544 values that a B200 or
+    a GB300 leaves whole."""
+    device_properties = DeviceProperties.create
+
+    def create(cls, device):
+        props = device_properties(device)
+        return props._replace(multi_processor_count=152, major=10)
+
+    return patch.object(DeviceProperties, "create", classmethod(create))
 
 
 # The load of x in test_masked_view: through its own view, tiled as the output.
@@ -366,6 +404,7 @@ class InductorBackendTestCase(TestCase):
             expected = fn(*(a.float() if a.dtype in low else a for a in args))
             expected = pytree.tree_map(lambda e, r: e.to(r.dtype), expected, result)
         self.assertEqual(result, expected, atol=tol, rtol=tol)
+        self.result = result
         self.code = "\n".join(codes)
         self.assertNotIn("async_compile.triton(", self.code)
         sources = SOURCE_RE.findall(self.code)
@@ -1648,6 +1687,24 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertEqual([bool(DOT_RE.search(s)) for s in sources], [False, True])
         self.assertIn("tmp0 = in0[tile_y, tile_r]", sources[1])
 
+    def test_split_reduction_takes_its_producer(self):
+        # The SiLU backward that a split's first kernel takes
+        # (reindex_onto_reduction()), compiled and run by the CuTe backend:
+        # channels-last bf16 with its channel sums.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def silu_backward(g, x):
+            s = torch.sigmoid(x.float())
+            y = (g.float() * s * (1 + x.float() * (1 - s))).to(g.dtype)
+            return y, y.sum([0, 2, 3]).float()
+
+        cl = torch.channels_last
+        args = [randn(8, 32, 28, 28).to(memory_format=cl) for _ in range(2)]
+        first, *rest = self.compile(silu_backward, *args, tol=2e-2, backend="cute")
+        self.assertTrue(rest)
+        self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
+        self.assertIn("acc = acc + torch.sum(", first)
+
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
         x = torch.rand(64, 100, device=DEVICE) + 0.5
@@ -1791,6 +1848,52 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_cat_spans(self):
         check_cat_spans(self, "cute")
+
+    def test_short_rdims_stay_unsplit(self):
+        # 1.6M values over rdims of 1568, which the CuTe backend's unsplit
+        # kernel reduces each in one CTA faster than the layout split's two
+        # kernels (HelionChoices.layout_split_pays()): one kernel.
+        x = torch.randn(8, 1024, 14, 14, device=DEVICE)
+        var_mean = lambda x: torch.var_mean(x, [0, 2, 3], correction=0)  # noqa: E731
+        self.assertEqual(len(self.compile(var_mean, x, tol=1e-3, backend="cute")), 1)
+
+    def test_unsplit_layouts_carry_their_merges(self):
+        # A BatchNorm's normalize over N, H and W of a float32 [24, 1024, 7, 7],
+        # 1.2M values over rdims of 1176 that layout_split_pays() leaves whole:
+        # one kernel that loops over the rdim, whose merges carry their rounding
+        # (acc3, acc4; welford()). With plain merges, 1000 + 0.01 * randn()
+        # normalized at 3.5x eager's error; with the carries below it. A
+        # var_mean over a contiguous rdim, which never took the layout split,
+        # carries its merges too.
+        def normalize(x):
+            var, mean = torch.var_mean(x, [0, 2, 3], correction=0, keepdim=True)
+            return (x - mean) * torch.rsqrt(var + 1e-5)
+
+        def spacings(result: torch.Tensor, ref: torch.Tensor) -> float:
+            # The mean error in spacings of float32 at the float64 reference.
+            r = ref.float().abs()
+            spacing = torch.nextafter(r, torch.full_like(r, float("inf"))) - r
+            return ((result.double() - ref).abs() / spacing.double()).mean().item()
+
+        x = 1000 + 0.01 * torch.randn(24, 1024, 7, 7, device=DEVICE)
+        expected = normalize(x.double())
+        # Inductor's split depends on the GPU (split_as_on_gb300()).
+        self.enterContext(split_as_on_gb300())
+        (source,) = self.compile(
+            normalize, x, expected=expected.float(), tol=2e-1, backend="cute"
+        )
+        self.assertIn("for tile_r in hl.tile(1176)", source)
+        self.assertIn(" - acc3", source)
+        self.assertIn(" - acc4", source)
+        eager = spacings(normalize(x), expected)
+        self.assertLess(spacings(self.result, expected), eager + 1)
+        y = torch.randn(64, 12544, device=DEVICE)
+        var_mean = lambda y: torch.var_mean(y, -1, correction=0)  # noqa: E731
+        with config.patch({"triton.persistent_reductions": False}):
+            (source,) = self.compile(var_mean, y, tol=1e-3, backend="cute")
+        self.assertIn("for tile_r in hl.tile(12544)", source)
+        self.assertIn(" - acc3", source)
+        self.assertIn(" - acc4", source)
 
     def test_window_spans(self):
         check_window_spans(self, "cute")
@@ -2531,6 +2634,8 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         acc = hl.zeros([tile_x], dtype=torch.float32)
         acc1 = hl.zeros([tile_x], dtype=torch.float32)
         acc2 = hl.zeros([tile_x], dtype=torch.float32)
+        acc3 = hl.zeros([tile_x], dtype=torch.float32)
+        acc4 = hl.zeros([tile_x], dtype=torch.float32)
         for tile_r in hl.tile(100):
             tmp0 = in0[tile_x, tile_r]
             tmp1 = 0.0
@@ -2553,20 +2658,39 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             tmp18 = tmp14 == tmp1
             tmp19 = tmp7 / tmp14
             tmp20 = torch.where(tmp18, tmp1, tmp19)
-            tmp21 = tmp17 * tmp20
-            tmp22 = acc + tmp21
-            tmp23 = acc1 + tmp13
-            tmp24 = acc2 * tmp20
-            tmp25 = tmp17 * tmp24
-            tmp26 = tmp25 * tmp17
-            tmp27 = tmp23 + tmp26
-            acc = tmp22
-            acc1 = tmp27
+            tmp21 = tmp17 + acc3
+            tmp22 = tmp21 * tmp20
+            tmp23 = tmp22 - acc3
+            tmp24 = acc + tmp23
+            tmp25 = torch.isinf(tmp24)
+            tmp26 = torch.isnan(tmp24)
+            tmp27 = torch.logical_or(tmp25, tmp26)
+            tmp28 = torch.logical_not(tmp27)
+            tmp29 = tmp24 - acc
+            tmp30 = tmp29 - tmp23
+            tmp31 = torch.where(tmp28, tmp30, tmp1)
+            tmp32 = acc2 * tmp20
+            tmp33 = tmp21 * tmp32
+            tmp34 = tmp33 * tmp21
+            tmp35 = tmp13 + tmp34
+            tmp36 = tmp35 - acc4
+            tmp37 = acc1 + tmp36
+            tmp38 = torch.isinf(tmp37)
+            tmp39 = torch.isnan(tmp37)
+            tmp40 = torch.logical_or(tmp38, tmp39)
+            tmp41 = torch.logical_not(tmp40)
+            tmp42 = tmp37 - acc1
+            tmp43 = tmp42 - tmp36
+            tmp44 = torch.where(tmp41, tmp43, tmp1)
+            acc = tmp24
+            acc1 = tmp37
             acc2 = tmp14
+            acc3 = tmp31
+            acc4 = tmp44
         out0[tile_x] = acc
-        tmp28 = 99.0
-        tmp29 = acc1 / tmp28
-        out1[tile_x] = tmp29
+        tmp45 = 99.0
+        tmp46 = acc1 / tmp45
+        out1[tile_x] = tmp46
 """,
         )
 
@@ -2731,6 +2855,22 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         small = torch.randn(2, 64, 8, 8, device=DEVICE)
         self.assertEqual(len(self.compile(lambda x: x.sum([0, 2, 3]), small)), 1)
 
+    def test_layout_split_pieces(self):
+        # A run whose divisors skip the window around Inductor's split
+        # (HelionChoices.split_runs()): the sum over N and W of a bf16
+        # [4, 8, 94828], 4 runs of 94828 = 4 * 151 * 157 per channel at a
+        # split of 47 (on GB300, H100 and A10G alike), is cut in 151 pieces of
+        # 628 per run, each chunk a contiguous piece of a run read as a tile
+        # of a view, in two kernels, where 4 pieces of 23707 per run would
+        # leave 128 chunks of 23707: fewer than a GB300 has SMs, and chunks
+        # that Inductor splits again, through // and %, before sm100 (the
+        # shape of better-benchmark's sum_a200e61c94a5, whose 128 chunks of
+        # 92843 it splits again on any GPU).
+        x = torch.randn(4, 8, 94828, device=DEVICE, dtype=torch.bfloat16)
+        first, second = self.compile(lambda x: x.sum([0, 2]), x, tol=2e-2)
+        self.assertIn("for tile_z, tile_y, tile_x in hl.tile([8, 4, 151]):", first)
+        self.assertNotIn("//", first)
+
     @parametrize("case", ["persistent", "looped"])
     def test_outer_reductions(self, case):
         # Reductions over the outer dim of [1000, 100] (Inductor's hint OUTER),
@@ -2759,6 +2899,119 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
                     source, rf"in0\[(tile_y, tile_r|{coordinate}), tile_x\]"
                 )
 
+    def test_masked_producer_keeps_its_kernel(self):
+        # A GLU backward's cat of two [4, 16, 9216] halves and its sum over N
+        # and W, which Inductor splits in 5 for its 32 outputs: in its 4 runs
+        # of 9216 (reduction_split_factor()), whose first kernel loops over
+        # them and would take the cat by Inductor's own fusion, the loops
+        # being the cat's, to evaluate both halves' masked loads per element.
+        # The cat keeps its kernel, which emits its halves as segments (a
+        # tile of 16 of the 32 channels), and the split's first kernel reads
+        # its output (masked_into_looped_split()).
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        # Below sm_100 Inductor splits the split's first kernel (128 rdims of
+        # 9216) again, into four kernels: a GB300's split (split_as_on_gb300()).
+        self.enterContext(split_as_on_gb300())
+        a0, a1, a2 = (
+            torch.randn(4, c, 9216, device=DEVICE, dtype=torch.bfloat16)
+            for c in (16, 16, 32)
+        )
+        sources = self.compile(glu_backward_cat, a0, a1, a2, tol=2e-2)
+        self.assertEqual(len(sources), 3)
+        self.assertIn("hl.tile([4, 16, 9216])", sources[0])
+        (reduction,) = [source for source in sources if "acc" in source]
+        self.assertNotIn("extra_mask", reduction)
+        self.assertNotIn("in2", reduction)
+        # A pad's source, a cat of unequal parts, and a cat of equal parts
+        # whose kernel compares another index too (a where over W, which
+        # cuts a second axis: no segments), keep their masked loads in a
+        # kernel of their own too: they fuse into the split's first kernel,
+        # which then reads no output of theirs back.
+
+        def pad_sum(x, g):
+            y = g * F.pad(x, (0, 1))
+            return y, y.sum([0, 2]).float()
+
+        def unequal_cat_sum(a, b):
+            y = torch.cat([a * 2, b * 3], 1)
+            return y, y.sum([0, 2]).float()
+
+        def cat_where_sum(a, b):
+            y = torch.cat([a * 2, b * 3], 1)
+            w = torch.arange(y.size(2), device=y.device)
+            z = torch.where(w < 4608, y, 0.0)
+            return z, z.sum([0, 2]).float()
+
+        def cat_beside_where_sum(a, b):
+            # The cat returned too, so a node of its own beside the where's.
+            y = torch.cat([a * 2, b * 3], 1)
+            w = torch.arange(y.size(2), device=y.device)
+            z = torch.where(w < 4608, y, 0.0)
+            return y, z, z.sum([0, 2]).float()
+
+        for fn, shapes in (
+            (pad_sum, ((4, 16, 9215), (4, 16, 9216))),
+            (unequal_cat_sum, ((4, 20, 9216), (4, 12, 9216))),
+            (cat_where_sum, ((4, 16, 9216), (4, 16, 9216))),
+            (cat_beside_where_sum, ((4, 16, 9216), (4, 16, 9216))),
+        ):
+            args = [torch.randn(*shape, device=DEVICE) for shape in shapes]
+            first, *_ = self.compile(fn, *args, tol=1e-3)
+            self.assertIn("extra_mask", first, fn.__name__)
+            self.assertIn("acc = acc + torch.sum(", first, fn.__name__)
+        # Halves of [4, 256, 768], 2**20 values or more, which the layout
+        # split cuts in their runs of 768 on every GPU: a persistent first
+        # kernel, which keeps the cat with the sum that reads the GLU's
+        # inputs (an fp32 y: the fused sum reads y unrounded, where eager
+        # would sum a bf16 y rounded).
+        a0, a1, a2 = (torch.randn(4, c, 768, device=DEVICE) for c in (256, 256, 512))
+        fp32_cat = functools.partial(glu_backward_cat, dtype=torch.float32)
+        sources = self.compile(fp32_cat, a0, a1, a2, tol=1e-3)
+        self.assertEqual(
+            len(
+                [
+                    source
+                    for source in sources
+                    if "torch.sum" in source and "in2" in source
+                ]
+            ),
+            1,
+        )
+
+    def test_masked_producer_veto_keeps_stock_fusion(self):
+        # HelionChoices handles every compile once helion.inductor is
+        # imported: with cuda_backend "triton", the cat of two [16, 65536]
+        # halves (parts the veto takes: segments_masked_parts()) fuses into
+        # the first kernel of its split sum, chunks longer than
+        # UNROLLED_RDIM_MAX, as stock Inductor's does with HelionChoices
+        # unregistered: two kernels, where the veto without its backend
+        # check makes three. Both compiles return eager's values.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        a, b = (torch.randn(16, 65536, device=DEVICE) for _ in range(2))
+
+        def fn(a, b):
+            y = torch.cat([a * 2, b * 3], 0)
+            return y, y.sum(1)
+
+        expected = fn(a, b)
+
+        def triton_kernels():
+            torch._dynamo.reset()
+            with config.patch({"cuda_backend": "triton", "force_disable_caches": True}):
+                result, codes = run_and_get_code(torch.compile(fn), a, b)
+            self.assertEqual(result, expected, atol=1e-3, rtol=1e-3)
+            return re.findall(r"def (triton_\w+)\(", "\n".join(codes))
+
+        registered = triton_kernels()
+        unregister_inductor_choices("helion")
+        try:
+            stock = triton_kernels()
+        finally:
+            register_inductor_choices("helion", HelionChoices)
+        self.assertEqual(registered, stock)
+        self.assertEqual(len(stock), 2)
+        self.assertIn("cat", stock[0])
+
     def test_outer_sum(self):
         # A sum over y with an x too large to split, which Inductor hints
         # DEFAULT: its loads read more bytes with a unit stride along x than
@@ -2769,6 +3022,324 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         (source,) = self.compile(lambda x: x.sum(0), x, tol=1e-4)
         self.assertIn("tmp0 = in0[:, tile_x]", source)
         self.assertIn("torch.sum(tmp0, -2)", source)
+
+    def test_split_reduction_takes_its_producer(self):
+        # A pointwise output that a split reduction sums (an activation's
+        # backward and its channel sums, a copy and its sums over y) is
+        # computed in the split's first kernel (reindex_onto_reduction()): the
+        # pointwise node's loops follow the y (chunks), r and x the
+        # first kernel reads, which then stores the output and sums it,
+        #     out0[tile_y, tile_r, tile_x] = tmp8.to(torch.bfloat16)
+        #     acc = acc + torch.sum(tmp8, -2)
+        # instead of reading it back from a pointwise kernel of its own.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        cl = torch.channels_last
+
+        def silu_backward(g, x):
+            s = torch.sigmoid(x.float())
+            y = (g.float() * s * (1 + x.float() * (1 - s))).to(g.dtype)
+            return y, y.sum([0, 2, 3]).float()
+
+        def y_sum(g, x):
+            y = g * torch.sigmoid(x)
+            y = y.view(-1, y.size(-1))
+            return y, y.sum(0)
+
+        def copy_y_sum(x):
+            y = x.permute(0, 2, 1, 3).contiguous().view(-1, x.size(1) * x.size(3))
+            return y, y.sum(0, dtype=torch.float32)
+
+        def scale_shift(x, w, b):
+            y = (x.float() * w + b).to(x.dtype)
+            return y, y.sum([0, 2, 3], dtype=torch.float32)
+
+        f32 = torch.float32
+        cases = [
+            # channels-last bf16: the split's r runs over images and pixels, its
+            # x over the 32 channels
+            (
+                silu_backward,
+                randn(8, 32, 28, 28).to(memory_format=cl),
+                randn(8, 32, 28, 28).to(memory_format=cl),
+            ),
+            # fp32 [64, 96, 120] viewed as [6144, 120]: an x extent of 120,
+            # which no block divides
+            (y_sum, randn(64, 96, 120, dtype=f32), randn(64, 96, 120, dtype=f32)),
+            # a copy of heads into a new layout, x[b, h, s, d] -> y[b * s,
+            # h * d], contiguous along d on both sides (not a transposing one,
+            # transposes_onto())
+            (copy_y_sum, randn(16, 12, 128, 64)),
+            # a sliced (non-contiguous) channels-last input with 33 pixels along
+            # W, and per-channel fp32 operands broadcast over N, H, W
+            (
+                scale_shift,
+                randn(16, 48, 33, 66).to(memory_format=cl)[..., ::2],
+                randn(1, 48, 1, 1, dtype=f32),
+                randn(1, 48, 1, 1, dtype=f32),
+            ),
+        ]
+        for fn, *args in cases:
+            first, *rest = self.compile(fn, *args, tol=2e-2)
+            self.assertTrue(rest, fn.__name__)
+            self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
+            self.assertIn("acc = acc + torch.sum(", first)
+
+    def test_split_reduction_sums_its_producer_unrounded(self):
+        # The split's first kernel sums the producer's fp32 value, which it
+        # stores rounded to bf16, as Inductor keeps the value of any producer
+        # fused with its consumer (config.emulate_precision_casts is off) and
+        # as the float64 reference computes it: y = x + 0.001 of equal numbers
+        # of bf16 1 and -1 rounds to y = x, whose channel sums eager reads as
+        # 0, while every pair adds 0.002 unrounded (6.272 per channel).
+        # compile() checks the outputs against fp32 eager, which does not
+        # round y either.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def fn(x):
+            y = x + 0.001
+            return y, y.sum([0, 2, 3], dtype=torch.float32)
+
+        x = torch.ones(8, 32, 28, 28, dtype=torch.bfloat16, device=DEVICE)
+        x[1::2] = -1
+        # tol: the sums of 6272 terms of magnitude 1 run in another order than
+        # eager's; a rounded sum (0) would be off by 6.27.
+        first, *rest = self.compile(
+            fn, x.to(memory_format=torch.channels_last), tol=1e-2
+        )
+        self.assertTrue(rest)
+        self.assertIn("acc = acc + torch.sum(", first)
+
+    def test_split_reduction_keeps_unaligned_producer(self):
+        # An output in the layout of an input whose H and W are swapped
+        # (strides [31360, 1, 40, 1120]), which the split reads with // and %
+        # of its chunk index: the pointwise node keeps its kernel.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        f32 = torch.float32
+        a = randn(16, 28, 28, 40, dtype=f32).permute(0, 3, 2, 1)
+        b = randn(16, 40, 28, 28, dtype=f32).to(memory_format=torch.channels_last)
+
+        def fn(a, b):
+            y = a + b
+            return y, y.sum([0, 2, 3])
+
+        first, second, _ = self.compile(fn, a, b, tol=1e-3)
+        self.assertNotIn("acc", first)
+        self.assertIn("acc = acc + torch.sum(", second)
+
+    def test_unsplit_reduction_keeps_its_producer(self):
+        # A sum over y that Inductor does not split (an x of 16384 over a y
+        # of 256) reduces all of y in one kernel, which loads tile_x's whole
+        # slice (in0[:, tile_x]): the GELU backward that writes the summed output
+        # keeps its kernel (only a split's first kernel takes the producer),
+        # as in better-benchmark's sum_139a3020e8bf, also when another
+        # reduction reads the sums over y (the sum of their squares, which
+        # no split's later stage is), and when that reduction is lowered from
+        # an op the sums over y are lowered from too (t, inlined into both).
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def gelu_backward(g, x):
+            n = g.size(1)
+            xf = x.view(16, -1, n).float()
+            cdf = 0.5 * (1 + torch.erf(xf * 0.7071067811865476))
+            pdf = torch.exp(-0.5 * xf * xf) * 0.3989422804014327
+            y = (g.view(16, -1, n).float() * (cdf + xf * pdf)).to(g.dtype)
+            return y.view(-1, n)
+
+        def y_sums(g, x):
+            y = gelu_backward(g, x)
+            return y, y.t(), y.sum(0, dtype=torch.float32)
+
+        def squared_y_sums(g, x):
+            y = gelu_backward(g, x)
+            return y, y.sum(0, dtype=torch.float32).pow(2).sum()
+
+        def shared_origin_sums(g, x):
+            y = gelu_backward(g, x)
+            t = y * 2.0
+            return y, (t * t.sum(0)).sum()
+
+        # fp32: GELU's erf and exp may round a bf16 y one step off eager's.
+        f32 = torch.float32
+        for fn in (y_sums, squared_y_sums, shared_origin_sums):
+            first, second, *_ = self.compile(
+                fn,
+                randn(256, 16384, dtype=f32),
+                randn(256, 16384, dtype=f32),
+                tol=1e-3,
+            )
+            self.assertNotIn("torch.sum(", first, fn.__name__)
+            self.assertIn("in0[:, tile_x]", second, fn.__name__)
+
+    def test_split_reduction_keeps_masked_producer(self):
+        # A pointwise node that loads under a mask, a pad's source here (a
+        # cat's inputs alike), keeps its kernel: reindexed onto the split, its
+        # masked loads would run one element at a time.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        cl = torch.channels_last
+
+        def fn(x, g):
+            y = g * torch.nn.functional.pad(x, (0, 0, 1, 1))
+            return y, y.sum([0, 2, 3], dtype=torch.float32)
+
+        # fp32: a bf16 y is summed unrounded by Inductor and rounded by eager.
+        f32 = torch.float32
+        x = randn(32, 64, 54, 56, dtype=f32).to(memory_format=cl)
+        g = randn(32, 64, 56, 56, dtype=f32).to(memory_format=cl)
+        first, second, _ = self.compile(fn, x, g, tol=1e-3)
+        self.assertNotIn("acc", first)
+        self.assertIn("acc = acc + torch.sum(", second)
+
+    def test_split_reduction_keeps_transposing_producer(self):
+        # A copy that transposes, x[b, c, s] -> y[b * s, c] with x contiguous
+        # along s and y along c, keeps its pointwise kernel (transposes_onto()):
+        # reindexed onto the split, it would read x 512 elements apart along
+        # the c the split's first kernel walks contiguously.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def fn(x):
+            y = x.permute(0, 2, 1).contiguous().view(-1, x.size(1))
+            return y, y.sum(0, dtype=torch.float32)
+
+        first, second, _ = self.compile(fn, randn(32, 384, 512), tol=2e-2)
+        self.assertNotIn("acc", first)
+        self.assertIn("acc = acc + torch.sum(", second)
+
+    def test_split_reduction_fused_producer(self):
+        # A pointwise node that reads another pointwise node's output keeps
+        # its loops until the two fuse, and the fused node is reindexed onto
+        # the split whole: a = x * w (returned) and y = silu(a) become one
+        # kernel with the split's first kernel, which stores both and sums y
+        # (two kernels), rather than y alone reindexed and a's kernel apart.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        cl = torch.channels_last
+        f32 = torch.float32
+
+        def scaled_silu(x, w):
+            a = x * w
+            y = a * torch.sigmoid(a)
+            return a, y, y.sum([0, 2, 3])
+
+        x = randn(8, 32, 28, 28, dtype=f32).to(memory_format=cl)
+        w = randn(1, 32, 1, 1, dtype=f32)
+        first, second = self.compile(scaled_silu, x, w, tol=1e-3)
+        self.assertEqual(len(re.findall(r"out\d\[[^\]]*tile_r[^\]]*\] = ", first)), 2)
+        self.assertIn("acc = acc + torch.sum(", first)
+
+        # A fused node one of whose nodes transposes keeps its kernel, though
+        # that node does not access the buffer the split reads: t = x
+        # transposed (returned) and y = 2 * t fuse, and the split's first
+        # kernel would read x 512 elements apart (transposes_onto()).
+        def transposed_double(x):
+            t = x.permute(0, 2, 1).contiguous()
+            y = (t * 2).view(-1, x.size(1))
+            return t, y, y.sum(0)
+
+        first, second, _ = self.compile(
+            transposed_double, randn(32, 384, 512, dtype=f32), tol=1e-3
+        )
+        self.assertNotIn("acc", first)
+        self.assertIn("acc = acc + torch.sum(", second)
+
+    def test_split_reduction_unfused_producer_keeps_its_loops(self):
+        # y, which the split's first kernel of y.sum([0, 2, 3]) could take
+        # (reindex_onto_reduction()), stays apart when that kernel fuses with
+        # y.sum(1) as a mix-order pair instead: y's own kernel walks its flat
+        # loop, not the split's r innermost (restore_unfused_reindex()).
+        # The loops the reindex took are held by name and dropped when y's
+        # kernel is emitted: no entry outlives the compile.
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        cl = torch.channels_last
+        f32 = torch.float32
+        g = randn(32, 64, 56, 56, dtype=f32).to(memory_format=cl)
+        x = randn(32, 64, 56, 56, dtype=f32).to(memory_format=cl)
+
+        def fn(g, x):
+            y = g * torch.sigmoid(x)
+            return y, y.sum([0, 2, 3]), y.sum(1)
+
+        seen = []
+        restore = choices_module.restore_unfused_reindex
+
+        def counting_restore(node):
+            seen.extend(sn for sn in node.get_nodes() if sn in _UNFUSED_REINDEX)
+            restore(node)
+
+        with patch.object(
+            scheduling_module, "restore_unfused_reindex", counting_restore
+        ):
+            first, *_ = self.compile(fn, g, x, tol=1e-3)
+        self.assertRegex(first, r"for tile_x in hl\.tile\(\d+\):")
+        self.assertNotIn("acc", first)
+        self.assertTrue(seen)
+        seen.clear()
+        torch._dynamo.reset()
+        gc.collect()
+        self.assertEqual(len(_UNFUSED_REINDEX), 0)
+
+    def test_mix_order_pair_keeps_a_producer_of_its_contiguous_node(self):
+        # y = x * w fused into y.sum(1), the contiguous reduction: its
+        # producer runs before the pair's reductions, and the pair with
+        # (x * g).sum(0) forms as without the reindex (one mix-order kernel,
+        # its partials in a workspace).
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        f32 = torch.float32
+        x, g = (randn(8192, 640, dtype=f32) for _ in range(2))
+        w = randn(640, dtype=f32)
+
+        def fn(x, w, g):
+            y = x * w
+            return y, y.sum(1), (x * g).sum(0)
+
+        # Pin blocks [1, 8], for the reason test_mix_order_reduction gives.
+        with pin_blocks(8):
+            sources = self.compile(fn, x, w, g, tol=1e-3)
+        self.assertTrue(any("ws[" in source for source in sources))
+
+    def test_split_reduction_producer_beside_mix_order(self):
+        # y = silu(a) reindexed into the split's first kernel of its channel
+        # sums, beside a.sum(1): the fused node holds y, a producer of its
+        # reduction, and pairs with no mix-order kernel, which would emit y
+        # after the kernel that reads it (holds_reduction_prologue()).
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+        cl = torch.channels_last
+        f32 = torch.float32
+        x = randn(32, 64, 56, 56, dtype=f32).to(memory_format=cl)
+        w = randn(1, 64, 1, 1, dtype=f32)
+
+        def fn(x, w):
+            a = x * w
+            t = a.sum(1)
+            y = a * torch.sigmoid(a)
+            return t, y, y.sum([0, 2, 3])
+
+        self.compile(fn, x, w, tol=1e-3)
+
+    def test_split_reduction_takes_its_producer_without_loop_ordering(self):
+        # With config.loop_ordering_after_fusion off (fbcode's default), the
+        # reindexed producer's dependencies are normalized as the split's
+        # are, and the SiLU backward still fuses into the first kernel.
+        self.enterContext(
+            config.patch(
+                {
+                    "triton.mix_order_reduction": True,
+                    "loop_ordering_after_fusion": False,
+                }
+            )
+        )
+        cl = torch.channels_last
+        f32 = torch.float32
+
+        def silu_backward(g, x):
+            s = torch.sigmoid(x)
+            y = g * s * (1 + x * (1 - s))
+            return y, y.sum([0, 2, 3])
+
+        g = randn(8, 32, 28, 28, dtype=f32).to(memory_format=cl)
+        x = randn(8, 32, 28, 28, dtype=f32).to(memory_format=cl)
+        first, *rest = self.compile(silu_backward, g, x, tol=1e-3)
+        self.assertTrue(rest)
+        self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
+        self.assertIn("acc = acc + torch.sum(", first)
 
     @skipIfRefEager("reference mode sequences nothing: it searches no config")
     def test_kernels_tuned_in_sequence(self):

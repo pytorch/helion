@@ -41,6 +41,9 @@ from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import skipIfPallasTpu
 from helion._testing import skipUnlessPackageMetadata
+from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import helion_sources
+from helion._testing.inductor_cpu import symbolic_size
 
 if not requires_torch_version("2.16"):
     pytest.skip("helion.inductor needs torch 2.16", allow_module_level=True)
@@ -50,6 +53,7 @@ import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import tuner
 from helion.inductor.choices import HelionChoices
+from helion.inductor.choices import memory_order
 from helion.inductor.fx_passes import post_grad
 from helion.inductor.fx_passes.cat_reductions import pointwise
 from helion.inductor.fx_passes.cat_reductions import split_cat_reductions
@@ -1135,6 +1139,169 @@ class TestMatmulPlan(TestCase):
         strided = inductor_plan.matmul_plan(MatmulFacts(**facts, b_strides=(1, 4097)))
         self.assertIsNone(expanded.stage[1])
         self.assertIsNotNone(strided.stage[1])
+
+
+class TestWelfordMerges(TestCase):
+    def test_looped_var_mean_carries_its_merges(self):
+        # A var_mean over a contiguous rdim that loops (persistent reductions
+        # off): each merge of a block carries the rounding it lost into the
+        # next one (HelionKernel.welford()), the mean's in acc3 and m2's in
+        # acc4, where the plain merges came out at several times eager's error.
+        def var_mean(x):
+            return torch.var_mean(x, -1, correction=0)
+
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                (source,) = helion_sources(
+                    var_mean,
+                    cuda_tensor(64, 12544),
+                    backend=backend,
+                    **{"triton.persistent_reductions": False},
+                )
+                self.assertIn("for tile_r in hl.tile(12544)", source)
+                self.assertIn(" - acc3", source)
+                self.assertIn(" - acc4", source)
+
+
+class TestLayoutSplit(TestCase):
+    def test_split_runs(self):
+        # The chunks of a layout split of runs contiguous runs where
+        # Inductor's split asks for split chunks (HelionChoices.split_runs()).
+        split_runs = HelionChoices.split_runs
+        # As many runs as Inductor's chunks: the runs.
+        self.assertEqual(split_runs(32, 3136, 4), 32)
+        # The count nearest to the split within a factor of 2: 8 runs of
+        # 65536 at 16 in 2 pieces each; 4 runs of 23212 = 4 * 7 * 829 at 7 in
+        # 2, and at 64 in 14 (56 chunks), not 28 (112).
+        self.assertEqual(split_runs(8, 65536, 16), 16)
+        self.assertEqual(split_runs(4, 23212, 7), 8)
+        self.assertEqual(split_runs(4, 23212, 64), 56)
+        # A run whose divisors skip the window: the fewest chunks that reach
+        # the split, 4 runs of 371372 = 4 * 227 * 409 at 76 in 227 pieces each
+        # (better-benchmark's sum_a200e61c94a5) and of 94828 = 4 * 151 * 157
+        # at 47 in 151, where 4 pieces each would leave chunks that Inductor
+        # splits again.
+        self.assertEqual(split_runs(4, 371372, 76), 908)
+        self.assertEqual(split_runs(4, 94828, 47), 604)
+        # Not past MAX_SPLIT_RUNS_OVERSHOOT times the split: 3 runs of
+        # 3165152 = 2**5 * 98911 at 203 would take 296733 chunks of 32
+        # values, whose partials the second kernel reads 296733 per output;
+        # they take the most chunks up to twice the split, 96.
+        self.assertEqual(split_runs(3, 3165152, 203), 96)
+        # None reaches the split (20014 = 2 * 10007, whose 10007 pieces would
+        # be shorter than MIN_SPLIT_RUN): the most there are.
+        self.assertEqual(split_runs(4, 20014, 64), 8)
+        self.assertEqual(split_runs(2, 40, 64), 2)
+
+    def test_layout_split_pays(self):
+        # Whether a reduction Inductor would not split takes the layout split
+        # all the same (HelionChoices.layout_split_pays()): from
+        # WIDE_LAYOUT_SPLIT_VALUES values on, and from MIN_LAYOUT_SPLIT_VALUES
+        # over rdims longer than MAX_UNSPLIT_RDIM. BatchNorms over NCHW
+        # tensors: an rdim of N * H * W values per channel.
+        pays = HelionChoices.layout_split_pays
+        with helion_config.patch(backend="cute"):
+            # [8, 64, 64, 64], 2**21 values (test_nchw_reductions), and [32,
+            # 2048, 7, 7], 3.2M values over rdims of 1568: the split.
+            self.assertTrue(pays(8 * 64 * 64, 64))
+            self.assertTrue(pays(32 * 7 * 7, 2048))
+            # 1M-1.6M values over rdims of 12544 and 32768: the split.
+            self.assertTrue(pays(16 * 28 * 28, 96))
+            self.assertTrue(pays(128 * 16 * 16, 32))
+            # 1.6M values over rdims of 1568 and 6144: one kernel.
+            self.assertFalse(pays(8 * 14 * 14, 1024))
+            self.assertFalse(pays(96 * 8 * 8, 256))
+            # Below MIN_LAYOUT_SPLIT_VALUES: one kernel, whatever the rdim.
+            self.assertFalse(pays(64 * 64 * 64, 2))
+        # The Triton backend splits from MIN_LAYOUT_SPLIT_VALUES on, whatever
+        # the rdim.
+        with helion_config.patch(backend="triton"):
+            self.assertTrue(pays(8 * 14 * 14, 1024))
+            self.assertFalse(pays(64 * 64 * 64, 2))
+
+    def test_layout_split_of_the_node(self):
+        # layout_split() of the sum over N and W of a bf16 [4, 8, 94828] that
+        # V.graph.current_node lowers: its 4 runs of W per channel, cut in
+        # 151 pieces each at Inductor's split of 47. A transposed input,
+        # whose W is not contiguous, keeps Inductor's split (None).
+        def sums(x):
+            return x.sum([0, 2]), x.permute(2, 1, 0).sum([0, 2])
+
+        x = torch.empty(4, 8, 94828, dtype=torch.bfloat16)
+        gm = make_fx(sums, tracing_mode="fake")(x)
+        contiguous, transposed = [
+            n for n in gm.graph.nodes if n.target is torch.ops.aten.sum.dim_IntList
+        ]
+        with V.set_graph_handler(SimpleNamespace(current_node=contiguous)):
+            self.assertEqual(HelionChoices.layout_split(4 * 94828, 8, 47), 604)
+            self.assertEqual(HelionChoices.layout_split(4 * 94828, 8, 1), 4)
+            # Another reduction than the node's own: the partials' sum.
+            self.assertIsNone(HelionChoices.layout_split(604, 8, 1))
+        with V.set_graph_handler(SimpleNamespace(current_node=transposed)):
+            self.assertIsNone(HelionChoices.layout_split(4 * 94828, 8, 47))
+
+    def test_memory_order(self):
+        # The dims of a C-order contiguous layout by stride, outermost first:
+        # 100352*y + c + 64*r over y of 1024, c of 64 and r of 1568. None for
+        # an offset, a gap between the y's or r's that overlap the c's: no
+        # bijection that reindex_onto_reduction() may map loops by.
+        y, c, r = sympy.symbols("y c r", integer=True, nonnegative=True)
+        ranges = {y: 1024, c: 64, r: 1568}
+        self.assertEqual(
+            memory_order(100352 * y + c + 64 * r, [y, c, r], ranges), [y, r, c]
+        )
+        for index in (
+            100352 * y + c + 64 * r + 5,
+            200704 * y + c + 64 * r,
+            100352 * y + c + 32 * r,
+        ):
+            with self.subTest(str(index)):
+                self.assertIsNone(memory_order(index, [y, c, r], ranges))
+        # A symbolic range, as a split sum over a dynamic batch reads r of
+        # 4*s0, declines where int() would fail ("Cannot convert symbols to
+        # int").
+        s0 = sympy.Symbol("s0", integer=True, positive=True)
+        self.assertIsNone(memory_order(c + 64 * r, [c, r], {c: 64, r: 4 * s0}))
+
+    def test_dynamic_cat_declines(self):
+        # A cat over a dynamic dim and its sum: helion.inductor declines the
+        # dynamic size with Unsupported, where segments_masked_parts() would
+        # hash its symbolic part sizes.
+        mode, s0 = symbolic_size(16)
+        a, b = (cuda_tensor(4, s0, 300, mode=mode) for _ in range(2))
+
+        def fn(a, b):
+            y = torch.cat([a * 2, b * 3], 1)
+            return y, y.sum((0, 2))
+
+        with self.assertRaisesRegex(Exception, "Unsupported: dynamic_shape"):
+            helion_sources(fn, a, b, backend="triton")
+
+    def test_a_cat_dim_passed_as_a_keyword(self):
+        # A GLU backward's cat of two [4, 16, 9216] halves along C and its sum
+        # over N and W, the cat's dim a keyword as the post-grad
+        # normalization_aten_pass writes it: the cat keeps its kernel, its
+        # halves segments, as with a positional dim
+        # (test_masked_producer_keeps_its_kernel). Read as dim 0, its halves
+        # would be 4 long, no segments (segments_masked_parts()), and the cat
+        # would fuse into the split's first kernel: two kernels, not three.
+        def glu_backward_cat(a0, a1, a2):
+            add = (a0 + a1).float()
+            sig = torch.sigmoid(a2[:, 16:].float())
+            m2 = (1.0 - sig) * sig * a2[:, :16].float() * add
+            y = torch.cat([sig * add, m2], 1).to(torch.bfloat16)
+            return y, y.sum([0, 2]).float()
+
+        tensors = (cuda_tensor(4, c, 9216, dtype=torch.bfloat16) for c in (16, 16, 32))
+        sources = helion_sources(
+            glu_backward_cat,
+            *tensors,
+            backend="triton",
+            post_grad_fusion_options={"normalization_aten_pass": {}},
+            **{"triton.mix_order_reduction": True},
+        )
+        self.assertEqual(len(sources), 3)
+        self.assertIn("hl.tile([4, 16, 9216])", sources[0])
 
 
 if __name__ == "__main__":
