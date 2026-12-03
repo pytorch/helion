@@ -3156,6 +3156,7 @@ def emit_cross_loop_schedule(
         ),
         prove_nonnegative=CompileEnvironment.current().known_nonnegative,
         cross_loop_dispatch_mode=dispatch_mode,
+        pre_wait_roots=owner.pre_wait,
     )
     device_ir = HostFunction.current().device_ir
     log_root_barriers(
@@ -3337,7 +3338,11 @@ def emit_cross_loop_schedule(
                     static_pipeline_plan.execution_orders[root].task_count,
                     names.root(root),
                 )
-                for root in range(len(static_pipeline_plan.execution_orders))
+                # (Pre-wait loops run before the launch's stamps.)
+                for root in range(
+                    static_pipeline_plan.pre_wait_roots,
+                    len(static_pipeline_plan.execution_orders),
+                )
             },
             register=register_timeline,
         )

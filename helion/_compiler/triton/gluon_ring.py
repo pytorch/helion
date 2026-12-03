@@ -2210,6 +2210,7 @@ class RingLowering:
         """The partitions and the ring kernel launching them."""
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
+        pre_wait = _lift_pre_wait(body, df)
         self._emit_scale_buffers()
         tails = self._emit_tails(body)
         # A channel carries the steps of one issuing partition; a group without
@@ -2629,7 +2630,8 @@ class RingLowering:
         _move_prefetch_code(
             body, partitions, workers, roles.index("mma") if "mma" in roles else None
         )
-        setup = []
+        # The pre-wait loops first: their prefetches go out earliest.
+        setup = [] if pre_wait is None else [f"{pre_wait.name}({', '.join(arguments)})"]
         for c, groups in ((channels[i], g) for i, g in channel_groups.items()):
             # Every group (and poller) of a channel arrives on each full phase.
             arrivals = len(groups) + (pollers - 1) * (_GATED in groups)
@@ -2720,6 +2722,8 @@ class RingLowering:
             ]
         )
         prologue = [] if launch_state is None else [launch, finish]  # pyrefly: ignore [unbound-name]
+        if pre_wait is not None:
+            prologue.insert(0, pre_wait)
         return [*prologue, *functions, shell]
 
     @staticmethod
@@ -3133,6 +3137,23 @@ def _ordered_tensors(device_function: DeviceFunction) -> set[str]:
         if (stores := roots.get(allocation, (set(), set()))[0])
         and not stores & roots[allocation][1]
     }
+
+
+def _lift_pre_wait(
+    body: ast.FunctionDef, device_function: DeviceFunction
+) -> ast.FunctionDef | None:
+    """The pre-wait loops' statements (``DeviceFunction.pre_wait_block``: the
+    entry loop and copies of the preamble values it reads) as a function the
+    kernel calls before its partitions start, so before every partition's grid
+    wait and launch-state read; they leave the body (the originals of those
+    values stay in its preamble)."""
+    block = {id(statement) for statement in device_function.pre_wait_block}
+    if not block:
+        return None
+    lifted = [s for s in body.body if id(s) in block]
+    assert len(lifted) == len(block), "the pre-wait loops sit in the kernel body"
+    body.body = [s for s in body.body if id(s) not in block]
+    return _function(f"{body.name}_pre_wait", body.args, lifted)
 
 
 def _launch_state(

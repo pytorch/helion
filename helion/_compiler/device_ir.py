@@ -5066,6 +5066,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         # Build structural and liveness observations once, after reduction rolling has
         # finalized the graph set. Specialized fact passes consume this shared analysis.
         from .device_ir_analysis import DeviceIRAnalysis
+        from .device_ir_analysis import check_pre_wait_loops
 
         env = CompileEnvironment.current()
         analysis = DeviceIRAnalysis.build(device_ir, env)
@@ -5082,6 +5083,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         # Collect per-load/store metadata so heuristics can map each Config.indexing
         # slot to its graph op.
         memory_op_facts = analysis.memory_op_facts(device_ir, env, func)
+        check_pre_wait_loops(device_ir, env, func)
         tile_accesses = analysis.tile_accesses(device_ir, env, func)
         config_spec.memory_op_facts = memory_op_facts
         from .. import _dist_utils

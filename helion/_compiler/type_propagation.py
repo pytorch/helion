@@ -2078,6 +2078,29 @@ def _check_no_stmts_between_loops(body: list[ast.stmt]) -> None:
             host_stmt_after_loop = True
 
 
+def _is_pdl_wait(statement: ast.stmt) -> bool:
+    """Whether ``statement`` is a bare ``hl.pdl_wait()``."""
+    if not isinstance(statement, ast.Expr):
+        return False
+    op = getattr(statement.value, "_type_info", None)
+    return isinstance(op, PdlResultType) and op.value == "wait"
+
+
+def _has_tensor_bound(loop: ast.stmt) -> bool:
+    """Whether a top-level loop's ``hl.tile`` / ``hl.grid`` takes a tensor as a
+    bound (its value is loaded at run time)."""
+    call = loop.iter if isinstance(loop, ast.For) else None
+    if not isinstance(call, ast.Call):
+        return False
+    values: list[ast.expr] = []
+    for value in [*call.args, *(keyword.value for keyword in call.keywords)]:
+        elements = value.elts if isinstance(value, (ast.List, ast.Tuple)) else [value]
+        values.extend(elements)
+    return any(
+        isinstance(getattr(value, "_type_info", None), TensorType) for value in values
+    )
+
+
 def _place_pdl_ops(body: list[ast.stmt]) -> None:
     """Run top level hl.pdl_* ops at entry if they precede the loops, else at
     exit; hl.prefetch_code() prefetches at entry before the first grid loop, or,
@@ -2091,6 +2114,25 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
         for index, stmt in enumerate(body)
         if isinstance(stmt, ExtendedAST) and stmt._loop_type == LoopType.GRID
     ]
+    # Grid loops ahead of the entry wait are pre-wait loops: they run at entry,
+    # before the wait (prefetch only: ``check_pre_wait_loops`` on the device
+    # IR), so they are no loop the PDL ops follow.
+    wait_at = next(
+        (index for index, stmt in enumerate(body) if _is_pdl_wait(stmt)), None
+    )
+    pre_wait = {at for at, _ in roots if wait_at is not None and at < wait_at}
+    if pre_wait:
+        assert wait_at is not None
+        if not any(at > wait_at for at, _ in roots):
+            raise exc.PdlPlacement
+        for at in range(wait_at):
+            stmt = body[at]
+            if _is_op_stmt(stmt, (BarrierResultType,)):
+                raise exc.PdlPreWaitLoop("hl.barrier() before hl.pdl_wait()")
+            if at in pre_wait and _has_tensor_bound(stmt):
+                # Its trip count would be a load before the wait.
+                raise exc.PdlPreWaitLoop("a loop bound is a tensor")
+        env.pdl_pre_wait_loops = len(pre_wait)
     seen_loop = False
     trigger_root = None
     for index, stmt in enumerate(body):
@@ -2106,7 +2148,9 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
             raise exc.PdlPlacement
         if isinstance(stmt, ast.For):
             # A host loop is no root: an op after it still runs at entry.
-            seen_loop = seen_loop or any(at == index for at, _ in roots)
+            seen_loop = seen_loop or any(
+                at == index and at not in pre_wait for at, _ in roots
+            )
             continue
         if not ops:
             continue
@@ -2145,6 +2189,11 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
             env.config_spec.has_explicit_pdl = True
             if between:
                 env.pdl_trigger_root = trigger_root
+            if index == wait_at and pre_wait and env.backend.uses_triton_compiler:
+                # The pre-wait loops run at entry, just before this wait;
+                # elsewhere they stay ordinary roots (after the wait).
+                env.pdl_pre_wait_roots = len(pre_wait)
+                env.pdl_pre_wait_at = len(env.pdl_entry) - 1
 
 
 def propagate_types(func: HostFunction) -> None:
