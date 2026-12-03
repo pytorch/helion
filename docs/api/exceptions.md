@@ -415,6 +415,13 @@ Suppress any of the compiler warning classes below by including it in
    the setting is off. Enable it with ``@helion.kernel(fast_math=True)`` or
    ``HELION_FAST_MATH=1`` when the kernel's consumers tolerate the approximations.
 
+.. autoclass:: NestedTileUnderGridCollapse
+
+   Warns when an ``hl.tile``/``hl.jagged_tile`` loop nested under a top-level
+   ``hl.grid`` loop has independent iterations and collapses to a sequential
+   in-kernel loop, leaving the launch grid sized only by the ``hl.grid``
+   iterations.
+
 ```
 
 ### Warning Suppression
