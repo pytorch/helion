@@ -52,7 +52,7 @@ from ..backend import BackendState
 from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ..backend import log
-from ..zero_fill_kernels import zero_fill_kernel_names
+from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
 from .analysis.attention_match import _attention_flash_supported
 from .analysis.attention_match import _attention_fp8_sentinel_start
@@ -3392,11 +3392,13 @@ class CuteBackend(Backend):
     @staticmethod
     def _compiled_kernels(compiled_fn: object, kernel_name: str) -> tuple[object, ...]:
         """The CuTe kernel objects the generated host function launches: the
-        kernel proper and the zero-fill kernels its host zero fills launch
-        as under ``cute_pdl`` (``host_zero_fill_launches``), found by the
-        rule the benchmark worker finds them by, the names the generator
-        gives the fill kernels of this kernel (``zero_fill_kernel_names``:
-        another kernel's fill kernel in the same globals is not one), or the
+        kernel proper and its helper kernels -- the zero-fill kernels its
+        host zero fills launch as under ``cute_pdl``
+        (``host_zero_fill_launches``) and the staging copies of its
+        unaligned operands (``stage_aligned_operands``) -- found by the rule
+        the benchmark worker finds them by, the names the generator gives the
+        helper kernels of this kernel (``helper_kernel_names``: another
+        kernel's helper kernel in the same globals is not one), or the
         bundle a multi-stage module declares (``_helion_cute_kernels``)."""
         bundled = getattr(compiled_fn, "_helion_cute_kernels", None)
         if isinstance(bundled, tuple):
@@ -3411,7 +3413,7 @@ class CuteBackend(Backend):
             kernel,
             *(
                 fn_globals[name]
-                for name in zero_fill_kernel_names(fn_globals, kernel_name)
+                for name in helper_kernel_names(fn_globals, kernel_name)
             ),
         )
 
@@ -6114,6 +6116,7 @@ class CuteBackend(Backend):
         from .host_zero_fill_launches import lower_host_zero_fill_launches
         from .host_zero_fill_launches import zero_fill_launches_apply
         from .host_zero_fills import lower_host_zero_fills
+        from .stage_aligned_operands import lower_host_staged_copies
 
         env = CompileEnvironment.current()
         fn = codegen.device_function
@@ -6140,7 +6143,8 @@ class CuteBackend(Backend):
         statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
-        if zero_fill_launches_apply(fn, env, fn.config):
+        dependent = zero_fill_launches_apply(fn, env, fn.config)
+        if dependent:
             # The zero fills that survive the elision launch as
             # dependent fill kernels ahead of this (``cute_pdl``)
             # kernel instead of memset nodes.
@@ -6151,7 +6155,18 @@ class CuteBackend(Backend):
                 kernel_name=fn.name,
                 compile_options=config_compile_options(fn.config),
             )
-        return statements, [*metadata, *fill_kernels]
+        # The unaligned operands' staging copies run in one pass through a
+        # copy kernel of their own instead of ``constant_pad_nd``.
+        statements, copy_kernels = lower_host_staged_copies(
+            host,
+            statements,
+            new_var=fn.new_var,
+            kernel_name=fn.name,
+            num_sm=env.config_spec.num_sm,
+            use_pdl=dependent,
+            compile_options=config_compile_options(fn.config),
+        )
+        return statements, [*metadata, *fill_kernels, *copy_kernels]
 
     def canonicalizes_reduction_loop_blocks(self) -> bool:
         return True
