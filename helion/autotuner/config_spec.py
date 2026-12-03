@@ -2709,10 +2709,10 @@ class ConfigSpec:
                 backend keeps on fewer threads than its elements in a layout
                 its threads hold in registers
                 (``BackendSearchSurface.keeps_wide_persistent_reduction``:
-                CuTe's unrolled masked row) normalizes as without that
-                layout: the thread budget rolls its None into chunks.
-                ``BoundKernel.render_rolled_fallback`` renders a config so
-                when the backend refuses its persistent form.
+                CuTe's unrolled masked row and wide vector row) normalizes as
+                without that layout: the thread budget rolls its None into
+                chunks.  ``BoundKernel.render_rolled_fallback`` renders a
+                config so when the backend refuses its persistent form.
         """
         if isinstance(config, helion.Config):
             self.normalize(

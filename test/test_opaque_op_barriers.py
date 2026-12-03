@@ -180,6 +180,23 @@ def _pointer_store_then_load(
     return out
 
 
+def _pointer_store_then_dead_and_live_load(
+    x: torch.Tensor,
+    scratch: torch.Tensor,
+    dev_ptrs: torch.Tensor,
+    example: torch.Tensor,
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    hl.specialize(dev_ptrs.size(0))
+    for _ in hl.tile(1, block_size=1):
+        for i in hl.grid(x.size(0)):
+            tensors = hl.stacktensor_like(example, dev_ptrs[:])
+            tensors[i] = x[None, i]
+            rdim = scratch[:].size(0)
+            out[i] = scratch[i] + rdim / 64
+    return out
+
+
 def _pointer_store_then_packed_load(
     x: torch.Tensor,
     scratch: torch.Tensor,
@@ -446,6 +463,19 @@ def test_a_cute_packed_load_leaves_a_pointer_hazard_pending() -> None:
     barrier = "cute.arch.sync_threads()"
     assert code.count(barrier) == 1, code
     assert code.index(barrier) < code.index("scratch.iterator"), code
+
+
+@skipUnlessBackends(["cute"])
+@skipIfRefEager("ref-eager mode generates no code")
+def test_a_dead_load_keeps_the_barrier_a_later_read_relies_on() -> None:
+    # The slice that names a size (``scratch[:].size(0)``) is a load nothing
+    # reads, of which CuTe emits only the barrier the walk gave it: the
+    # pointer store's hazard is cleared there, so the live read of
+    # ``scratch`` after it takes no barrier of its own and relies on that one.
+    code = _pointer_code(_pointer_store_then_dead_and_live_load)
+    store = code.index("cute.make_ptr(")
+    barrier = code.find("cute.arch.sync_threads()", store)
+    assert store < barrier < code.index("scratch.iterator", store), code
 
 
 @skipUnlessTritonBarriers

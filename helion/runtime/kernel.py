@@ -4336,7 +4336,8 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         ``ConfigSpec.warn_override_persistence_refused``) and a layout the
         backend holds in registers on fewer threads than the row's elements
         (``BackendSearchSurface.keeps_wide_persistent_reduction``: CuTe's
-        unrolled masked row; ``ConfigSpec.warn_wide_persistent_rows_refused``).
+        unrolled masked row and wide vector row;
+        ``ConfigSpec.warn_wide_persistent_rows_refused``).
         The rolled config normalizes without either
         (``_override_persistence`` and ``_wide_persistent_rows`` False), as
         the config normalized before them, so a config that rendered rolled
