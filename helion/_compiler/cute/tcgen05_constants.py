@@ -223,6 +223,24 @@ TCGEN05_PAIR_TILE_STREAM_RATIO = 0.44
 TCGEN05_PAIR_TILE_FIXED_KBLOCKS = 4.5
 TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN = 0.15
 TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN = 0.0
+# The operand rows a pair tile reads from HBM per K block, relative to the
+# MMA time per column (``dense_aligned_n.batched_pair_tile_wave_cost``): a
+# CTA pair's share of the HBM stream, ~89 GB/s (6.8 TB/s over GB300's 76
+# pairs, the rate bf16 32 x 4096x128x4096 runs at), against the ~290 GB/s of
+# its L2 stream (``TCGEN05_PAIR_TILE_STREAM_RATIO``). The model's units are
+# then ~1 ns of a pair: its 704 K blocks a pair on 128x160 tiles priced
+# 167.2k and ran 166.7 us (CUTLASS's 2-CTA tile, one process, GB300).
+TCGEN05_PAIR_TILE_HBM_RATIO = 1.44
+# The lead in ``batched_pair_tile_wave_cost`` from which a batched 16-bit
+# GEMM's autotune-off default takes the clipped aligned width that model
+# ranks first (``CuteTcgen05DefaultTileHeuristic._batched_aligned_n_default``)
+# and helion.inductor lowers a batched product as its transposed product
+# (``search_plan.tcgen05_transposes_wave_quantized_batched_product``). The
+# model prices HBM-bound tiles within 0.6% of their measured time where
+# the last wave is half full or more (above): bf16 32 x 4096x128x4096 models
+# a 1.019 lead for 128x160 transposed and ran 1.012 / 1.021 (sustained /
+# burst) ahead of 256x128 as written.
+TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN = 1.01
 
 
 def tcgen05_plain_narrow_subtile_covers_n(

@@ -18,6 +18,8 @@ import helion
 from helion._compiler.cute import cute_mma
 from helion._compiler.cute import tcgen05_constants
 from helion._compiler.cute.dense_aligned_n import ALIGNED_N_CHOICES
+from helion._compiler.cute.dense_aligned_n import batched_pair_tile_wave_cost
+from helion._compiler.cute.dense_aligned_n import batched_transposed_pair_tile_gain
 from helion._compiler.cute.dense_aligned_n import carrier_n
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_mn_b_atom_bytes
@@ -49,6 +51,9 @@ from helion._compiler.cute.tcgen05.search_plan import (
 )
 from helion._compiler.cute.tcgen05.search_plan import tcgen05_transposes_skinny_product
 from helion._compiler.cute.tcgen05.search_plan import (
+    tcgen05_transposes_wave_quantized_batched_product,
+)
+from helion._compiler.cute.tcgen05.search_plan import (
     tcgen05_transposes_wide_tf32_product,
 )
 from helion._compiler.cute.tcgen05_config import facts
@@ -71,11 +76,14 @@ from helion._testing.cute_dense_tcgen05 import column_scale_mm_into
 from helion._testing.cute_dense_tcgen05 import gb300_target
 from helion._testing.cute_dense_tcgen05 import output_alias_reading_mm
 from helion._testing.cute_dense_tcgen05 import output_reading_mm
+from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import scaled_args
+from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 from helion._testing.cute_dense_tcgen05 import scaled_mm
 from helion._testing.cute_dense_tcgen05 import scaled_mm_into
+from helion._testing.cute_dense_tcgen05 import transposed_bmm_args
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.exc import BackendUnsupported
@@ -2298,6 +2306,285 @@ def test_misaligned_batched_outputs_run_transposed() -> None:
     assert strided(64, 64)
     assert not strided(65, 64)
     assert not strided(64, 65)
+
+
+def test_batched_pair_tile_wave_cost() -> None:
+    # A batch of skinny products is HBM-bound: each tile takes its share of
+    # the HBM stream, its slab shared by the tiles of its matrix's row
+    # counted once among them. bf16 32 x [128, 4096] transposed products of
+    # K = 4096 on GB300's 76 pairs, CUTLASS's 2-CTA tiles in one process
+    # (us, burst): 128x160 (10.95 waves) 166.68, 128x224 (8.0) 170.28,
+    # 128x256 (6.74) 169.93, 128x128 (13.47) 169.31; as written 256x128
+    # 170.14. The model's units are ~1 ns of a pair.
+    def transposed(width: int) -> float:
+        return batched_pair_tile_wave_cost(
+            32, 128, 4096, 4096, width=width, block_m=128, sm_pairs=76
+        )
+
+    as_written = batched_pair_tile_wave_cost(
+        32, 4096, 128, 4096, width=128, block_m=256, sm_pairs=76
+    )
+    assert transposed(160) == pytest.approx(167_192, rel=1e-4)
+    assert transposed(160) < transposed(224) < transposed(256) == as_written
+    assert transposed(128) == as_written
+    # A tile's prologue and epilogue hide under the HBM stream, which a
+    # one-matrix product of a short K loop leaves to its own pipeline: the
+    # 128-row pair's 26 tiles price pair_tile_wave_cost's one wave there.
+    assert batched_pair_tile_wave_cost(
+        1, 128, 4096, 64, width=160, block_m=128, sm_pairs=76
+    ) == pytest.approx(
+        pair_tile_wave_cost(128, 4096, 64, width=160, block_m=128, sm_pairs=76)
+    )
+
+
+def test_a_wave_quantized_batched_product_runs_transposed() -> None:
+    # tcgen05_transposes_wave_quantized_batched_product (GB300: 152 SMs): a
+    # batched product whose N is one CTA-pair tile reads each matrix's a once
+    # either way round, so it runs transposed where the transposed pair
+    # tiles the long side m into fuller waves: bf16 32 x 4096x128x4096, as
+    # written 512 tiles of 256x128 (6.74 waves of 76 pairs), transposed 832
+    # of 128x160 (10.95).
+    def transposes(
+        batch: int,
+        m: int,
+        n: int,
+        k: int,
+        *,
+        num_sms: int = 152,
+        a_m_major: bool = False,
+        b_n_major: bool = True,
+        dtype: torch.dtype = torch.bfloat16,
+        offsets: tuple[int, int] = (0, 0),
+    ) -> bool:
+        return tcgen05_transposes_wave_quantized_batched_product(
+            batch,
+            m,
+            n,
+            k,
+            dtype,
+            a_strides=(m * k, 1, m) if a_m_major else (m * k, k, 1),
+            b_strides=(k * n, n, 1) if b_n_major else (k * n, 1, k),
+            num_sms=num_sms,
+            a_offset=offsets[0],
+            b_offset=offsets[1],
+        )
+
+    assert batched_transposed_pair_tile_gain(
+        32, 4096, 128, 4096, sm_pairs=76, b_n_major=True
+    ) == pytest.approx(1.0187, abs=1e-4)
+    assert transposes(32, 4096, 128, 4096)
+    assert transposes(32, 4096, 128, 4096, b_n_major=False)
+    assert transposes(32, 4096, 128, 1024)
+    assert transposes(30, 4096, 128, 4096)
+    # 36 matrices: the transposed default takes 128x224 (exactly 9 waves),
+    # the best tile of whole 16-row groups of B per CTA, 1.017 ahead of the
+    # 128x128 and 256x128 tiles (128x80 prices ahead of it, but the default
+    # does not take its 40-row groups).
+    assert batched_transposed_pair_tile_gain(
+        36, 4096, 128, 4096, sm_pairs=76, b_n_major=True
+    ) == pytest.approx(1.0170, abs=1e-4)
+    assert transposes(36, 4096, 128, 4096)
+    # Batches where the transposed default's tile prices behind stay: 64 x
+    # 4096x128x4096, whose best tiling either way round is the mirrored
+    # 128x128 pair (2048 tiles, 26.9 waves; 128x160: 0.98), and on B200's 74
+    # pairs 32 matrices (512 tiles of 256x128: 6.92 waves; 128x96: 0.98);
+    # so do grids under six waves of as-written 256-row pairs, which the
+    # model prices 1.05 at 24 matrices (384 tiles). So do products whose
+    # transposed side has a whole aligned tiling ahead of every clipped one
+    # (the default's references): 30 x 4160 (65 x 64) rows, whole 128x208
+    # tiles in 8 waves, and 71 x 1600, whole 128x80 tiles.
+    assert not transposes(64, 4096, 128, 4096)
+    assert not transposes(32, 4096, 128, 4096, num_sms=148)
+    assert not transposes(30, 4160, 128, 4096)
+    assert not transposes(71, 1600, 128, 4096)
+    assert batched_transposed_pair_tile_gain(
+        24, 4096, 128, 4096, sm_pairs=76, b_n_major=True
+    ) == pytest.approx(1.0488, abs=1e-4)
+    assert not transposes(24, 4096, 128, 4096)
+    # Outside its premise: an M-major a (a[i].T, the transposed B, N-major),
+    # N under one 128-row pair or past it (192 and 256, unmeasured; 512), a
+    # skinny M or one ragged for 64-wide tiles (288 x 128 matrices, whose
+    # transposed search runs no pair), K loops of four 64-deep blocks or
+    # fewer, past the pair's
+    # 4096 or ending in a tail, operands based off TMA's 16-byte alignment,
+    # one matrix, an operand expanded over the batch, and fp32.
+    assert not transposes(32, 4096, 128, 4096, a_m_major=True)
+    assert not transposes(32, 4096, 64, 4096)
+    assert not transposes(32, 4096, 192, 4096)
+    assert not transposes(32, 4096, 256, 4096)
+    assert not transposes(32, 4096, 512, 4096)
+    assert not transposes(2048, 1, 128, 4096)
+    assert not transposes(256, 288, 128, 320)
+    assert not transposes(32, 4096, 128, 256)
+    assert transposes(30, 4096, 128, 64 * 4096)
+    assert not transposes(30, 4096, 128, 64 * 4097)
+    assert not transposes(32, 4096, 128, 4000)
+    assert not transposes(32, 4096, 128, 4096, offsets=(1, 0))
+    assert not transposes(32, 4096, 128, 4096, offsets=(0, 1))
+    assert transposes(32, 4096, 128, 4096, offsets=(8, 8))
+    assert not transposes(1, 4096, 128, 4096)
+    assert not transposes(32, 4096, 128, 4096, dtype=torch.float32)
+    assert not tcgen05_transposes_wave_quantized_batched_product(
+        32,
+        4096,
+        128,
+        4096,
+        torch.bfloat16,
+        a_strides=(4096 * 4096, 4096, 1),
+        b_strides=(0, 128, 1),
+        num_sms=152,
+    )
+    # The other mainloop bmm shapes keep their orientation.
+    for batch, m, n, k, b_n_major in (
+        (1024, 128, 128, 32, False),
+        (512, 128, 128, 128, False),
+        (384, 512, 512, 64, False),
+        (32, 4096, 4096, 128, False),
+        (384, 512, 64, 512, True),
+        (512, 128, 128, 80, False),
+        (64, 1000, 64, 1000, True),
+        (2048, 1, 4096, 128, False),
+    ):
+        assert not transposes(batch, m, n, k, b_n_major=b_n_major)
+
+
+def test_a_batched_product_runs_the_wave_exact_aligned_pair() -> None:
+    # The transposed bf16 32 x 4096x128x4096 (out[i].T: 128 x 4096 a matrix)
+    # runs the 128-row pair at the aligned widths behind the 256-wide
+    # carrier, each matrix's last 160-wide tile clipped at its 4096th column
+    # (4096 = 25 x 160 + 96) by the 3-D TMA store; its tiles count the whole
+    # batch: 832 tiles of 128x160, 10.95 waves of 76 pairs.
+    bound = plain_bmm_into._bind_isolated(transposed_bmm_args(32, 4096, 128, 4096))
+    state = bound.config_spec._cute_tcgen05_config
+    dense = state.dense_gemm_facts
+    assert dense is not None
+    assert (dense.batch, dense.shape, dense.output_column_major) == (
+        32,
+        (128, 4096, 4096),
+        True,
+    )
+    assert facts._dense_aligned_n_block_ms(state) == (128,)
+    # (80 prices as 160 over twice the tiles; the tie goes to the wider)
+    assert facts._dense_aligned_n_widths(state) == (80, 112, 160, 224)
+    width, gain = facts.batched_aligned_n_lead(state)
+    assert (width, round(gain, 4)) == (160, 1.0187)
+    assert _search_seed_widths(bound) == {160}
+    # The autotune-off default takes it at its deepest ring, batches slowest
+    # (the eight-stage ring ran 175.9 us against 165.9, GB300).
+    config = bound.config_spec.default_config()
+    assert {
+        key: config.config[key]
+        for key in (
+            "block_sizes",
+            "tcgen05_tile_n",
+            "tcgen05_ab_stages",
+            "tcgen05_batch_raster",
+            "tcgen05_cluster_m",
+        )
+    } == {
+        "block_sizes": [1, 128, 256, 64],
+        "tcgen05_tile_n": 160,
+        "tcgen05_ab_stages": 12,
+        "tcgen05_batch_raster": "batch_slowest",
+        "tcgen05_cluster_m": 2,
+    }
+    code = bound.to_code(config)
+    assert "CtaGroup.TWO, (128, 160)" in code
+    assert "cute.local_tile(tcgen05_tma_store_tensor, (128, 160, 1)" in code
+    assert "(4096 + _BLOCK_SIZE_2 - 1) // _BLOCK_SIZE_2, 32), (2, 1, 1))" in code
+    # As written (256-row pairs over 128 columns) no aligned width runs.
+    b_t, a_t, out_t = transposed_bmm_args(32, 4096, 128, 4096)
+    written = plain_bmm_into._bind_isolated((a_t.mT, b_t.mT, out_t.mT))
+    written_state = written.config_spec._cute_tcgen05_config
+    assert written_state.dense_gemm_facts.batch == 32
+    assert facts._dense_aligned_n_widths(written_state) == ()
+    assert written.config_spec.default_config().config["block_sizes"] == [
+        1,
+        256,
+        128,
+        64,
+    ]
+    # 36 matrices: the model ranks 128x80 first, a tile the default does not
+    # take (40-row groups of B per CTA), so the default runs the next one it
+    # does, 128x224 (exactly 9 waves), at its deepest ring.
+    wider = plain_bmm_into._bind_isolated(transposed_bmm_args(36, 4096, 128, 4096))
+    default = wider.config_spec.default_config().config
+    assert (default["tcgen05_tile_n"], default["tcgen05_ab_stages"]) == (224, 9)
+
+
+def test_batched_facts_take_plain_products_of_their_own_matrices() -> None:
+    # The batched facts hold a plain product of one or more matrices, each
+    # reading its own operands: an epilogue, an operand expanded over the
+    # batch (the native analysis takes both) and an empty batch keep the
+    # batch off the aligned widths.
+    def bind(kernel, args):
+        bound = kernel._bind_isolated(args)
+        gemm = analyze_native_gemm(bound.env, bound.host_function.device_ir)
+        return bound.config_spec._cute_tcgen05_config.dense_gemm_facts, gemm
+
+    args = transposed_bmm_args(32, 4096, 128, 4096)
+    dense, _gemm = bind(plain_bmm_into, args)
+    assert dense is not None
+    expanded = (args[0][:1].expand(32, -1, -1), *args[1:])
+    dense, gemm = bind(plain_bmm_into, expanded)
+    assert gemm is not None
+    assert dense is None
+    scaled = (
+        torch.empty((8, 256, 256), dtype=torch.bfloat16),
+        torch.empty((8, 1000, 256), dtype=torch.bfloat16).mT,
+        torch.empty((256, 1000), dtype=torch.bfloat16),
+        torch.empty((8, 256, 1000), dtype=torch.bfloat16),
+    )
+    dense, gemm = bind(scaled_bmm_into, scaled)
+    assert gemm is not None
+    assert dense is None
+    bound = plain_bmm_into._bind_isolated(transposed_bmm_args(0, 4096, 128, 4096))
+    assert bound.config_spec._cute_tcgen05_config.dense_gemm_facts is None
+    assert bound.config_spec.default_config().config.get("tcgen05_tile_n") in (
+        None,
+        0,
+    )
+
+
+def test_batched_aligned_widths_take_flat_edge_partial_tiles() -> None:
+    # A batched GEMM runs partial tiles on the flat-edge TMA path only
+    # (``cute_flat_edge_tma``), so without it the batch's clipped widths
+    # leave the search and the default.
+    args = transposed_bmm_args(32, 4096, 128, 4096)
+    off = helion.kernel(
+        plain_bmm_into.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        cute_flat_edge_tma=False,
+    )._bind_isolated(args)
+    state = off.config_spec._cute_tcgen05_config
+    assert state.dense_gemm_facts is not None
+    assert facts._dense_aligned_n_widths(state) == ()
+    assert off.config_spec.default_config().config.get("tcgen05_tile_n") in (
+        None,
+        0,
+    )
+
+
+def test_a_compute_bound_batch_keeps_its_default() -> None:
+    # The batched model's lead takes the autotune-off default only for an
+    # HBM-bound tile of whole 16-row groups of B per CTA: bf16 3 x
+    # 2048x1024x4096 (b K-major) prices 144 tiles of 256x176 1.32 ahead of
+    # 96 of 256x256, both two waves of compute-bound tiles, where the rank-2
+    # seeds take a clipped width only from a 15% lead. The search samples
+    # the widths; the default stays the 256x128 pair.
+    a = torch.empty((3, 2048, 4096), dtype=torch.bfloat16)
+    b = torch.empty((3, 1024, 4096), dtype=torch.bfloat16).mT
+    bound = plain_bmm_into._bind_isolated(
+        (a, b, torch.empty((3, 2048, 1024), dtype=torch.bfloat16))
+    )
+    state = bound.config_spec._cute_tcgen05_config
+    assert facts.batched_aligned_n_lead(state) is None
+    assert 176 in facts._dense_aligned_n_widths(state)
+    config = bound.config_spec.default_config().config
+    assert config.get("tcgen05_tile_n") in (None, 0)
+    assert config["block_sizes"] == [1, 256, 128, 64]
 
 
 def test_wide_tf32_products_run_transposed() -> None:

@@ -11,6 +11,7 @@ except through ``_matmul_config_view``.
 from __future__ import annotations
 
 import contextlib
+import math
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -29,6 +30,8 @@ from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
 from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_MS
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import DenseAlignedNPlan
+from ..dense_aligned_n import batched_aligned_n_default_tile
+from ..dense_aligned_n import batched_pair_tile_wave_cost
 from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import dense_aligned_n_block_m
 from ..dense_aligned_n import dense_aligned_n_block_ms
@@ -47,6 +50,8 @@ from ..grouped_row_union import physical_schedule
 from ..grouped_row_union import schedule_supported as row_union_schedule_supported
 from ..pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
 from ..pipeline_smem import Tcgen05PipelineSmemFacts
+from ..strategies import TCGEN05_BATCH_RASTER_CONFIG_KEY
+from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
 from ..strategies import TCGEN05_LAYOUT_OVERRIDES_KEYS
 from ..strategies import TCGEN05_LAYOUT_STRATEGY_CONFIG_KEY
 from ..strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
@@ -98,6 +103,7 @@ if TYPE_CHECKING:
     from ....autotuner.config_fragment import BlockSizeFragment
     from ....runtime.config import PidTypeLiteral
     from ...compile_environment import CompileEnvironment
+    from ..dense_gemm import DenseGemmFacts
     from ..grouped_prefix_adaptive_n import GroupedPrefixAdaptiveNProfile
 
 
@@ -972,6 +978,7 @@ def _dense_aligned_n_plan(
         sm_pairs=_sm_pairs(state),
         m_paired=_dense_aligned_n_m_pair_envelope(state),
         sm_count=state.device_sm_count,
+        batched_partial_tiles=state.flat_edge_tma,
     )
 
 
@@ -1071,7 +1078,12 @@ def _dense_aligned_n_surface(
     """The family's pinned values in the search schema's representation:
     an inactive direct-entry control is absent rather than pinned off
     (``_apply_paired_pipeline_surface``)."""
-    values = dense_aligned_n_defaults(acc_stages=acc_stages, store_mode=store_mode)
+    dense = state.dense_gemm_facts
+    values = dense_aligned_n_defaults(
+        acc_stages=acc_stages,
+        store_mode=store_mode,
+        batched=dense is not None and dense.batch is not None,
+    )
     _drop_inactive_direct_entry_controls(state, values)
     if state.dense_gemm_facts is not None and state.dense_gemm_facts.leading_batch:
         # (``dense_aligned_n_plan``: a batch keeps its own grid order)
@@ -1117,6 +1129,8 @@ def _one_cta_aligned_n_block_m(state: CuteTcgen05Config) -> int | None:
         or dense.output_dtype not in (torch.float16, torch.bfloat16)
         or not dense.plain_epilogue
         or not dense.rhs_k_major
+        # (``one_cta_aligned_n_plan``: rank-2 GEMMs only)
+        or dense.batch is not None
         or _preferred_persistent_pid_type(state) is None
         or not _tcgen05_mma_impl_allowed()
     ):
@@ -1295,6 +1309,10 @@ def _dense_aligned_n_proved_plans(
                 "pid_type": pid,
                 "tcgen05_c_stages": 2,
             }
+            if facts.batch is not None:
+                # A matrix's tiles run together, sharing its narrow
+                # operand's slab in L2 (``batched_pair_tile_wave_cost``).
+                values[TCGEN05_BATCH_RASTER_CONFIG_KEY] = TCGEN05_BATCH_RASTER_SLOWEST
             plan = _dense_aligned_n_plan(state, values)
             if plan is not None:
                 yield values, plan
@@ -1318,7 +1336,8 @@ def _dense_aligned_n_clipped_widths(
     (``TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN``). Computed once per problem
     and side (normalization asks for the widths on every fragment pass).
 
-    A pair tile's time is ``pair_tile_wave_cost``'s.
+    A pair tile's time is ``_dense_aligned_n_wave_cost``'s
+    (``pair_tile_wave_cost``'s for a rank-2 GEMM).
     3072x1024x6272 bf16 -> fp32 (C4_15) on 74 SM pairs: one wave of 72
     256x192 pairs against one of 48 256x256, 22% less (measured 36.4 ->
     33.9 us between the seeds); 256x224 12% less by the model but measured
@@ -1370,29 +1389,55 @@ def _dense_aligned_n_clipped_widths(
     return widths
 
 
+def _dense_aligned_n_wave_cost(
+    state: CuteTcgen05Config, facts: DenseGemmFacts, width: int, block_m: int
+) -> float:
+    """The wave-quantized time the aligned-N family's rankings compare a
+    ``block_m`` x ``width`` pair tile by: ``pair_tile_wave_cost`` over a
+    rank-2 GEMM, ``batched_pair_tile_wave_cost`` over a batch of matrices
+    (its tiles stop at each matrix's edges, and a skinny batched product is
+    HBM-bound: bf16 32 x [128, 4096] transposed products of K = 4096, where
+    one matrix's 26 tiles of 128x160 would price as part of one wave, runs
+    832 of them, 10.95 waves on 76 pairs)."""
+    m, n, k = facts.shape
+    if facts.batch is None:
+        return pair_tile_wave_cost(
+            m, n, k, width=width, block_m=block_m, sm_pairs=_sm_pairs(state)
+        )
+    return batched_pair_tile_wave_cost(
+        facts.batch, m, n, k, width=width, block_m=block_m, sm_pairs=_sm_pairs(state)
+    )
+
+
 def _dense_aligned_n_clipped_ranking(
     state: CuteTcgen05Config, block_m: int, *, search: bool
 ) -> list[tuple[float, int]]:
-    """``(pair_tile_wave_cost, width)`` of the clipped widths a ``block_m``-row
-    pair ranks ahead of every reference (``_dense_aligned_n_clipped_widths``),
-    the best first."""
+    """``(_dense_aligned_n_wave_cost, width)`` of the clipped widths a
+    ``block_m``-row pair ranks ahead of every reference
+    (``_dense_aligned_n_clipped_widths``), the best first."""
+    return _dense_aligned_n_clipped_lead(state, block_m, search=search)[0]
+
+
+def _dense_aligned_n_clipped_lead(
+    state: CuteTcgen05Config, block_m: int, *, search: bool
+) -> tuple[list[tuple[float, int]], float]:
+    """``_dense_aligned_n_clipped_ranking`` and the least cost of its
+    references (``inf`` where it has none): the power-of-two pair widths the
+    N bounds admit and the proved aligned widths that divide N."""
     facts = state.dense_gemm_facts
     bounds = _dense_aligned_n_bounds(state)
     if facts is None or bounds is None:
-        return []
+        return [], math.inf
     min_gain = (
         TCGEN05_ALIGNED_N_CLIPPED_SEARCH_MIN_GAIN
         if search
         else TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN
     )
-    m, n, k = facts.shape
-    sm_pairs = _sm_pairs(state)
+    n = facts.shape[1]
     low, high = bounds[1]
 
     def cost(width: int) -> float:
-        return pair_tile_wave_cost(
-            m, n, k, width=width, block_m=block_m, sm_pairs=sm_pairs
-        )
+        return _dense_aligned_n_wave_cost(state, facts, width, block_m)
 
     references = [w for w in (64, 128, TCGEN05_TWO_CTA_BLOCK_N) if low <= w <= high]
     candidates = [
@@ -1403,19 +1448,50 @@ def _dense_aligned_n_clipped_ranking(
     ]
     references.extend(width for width in candidates if n % width == 0)
     if not references:
-        return []
-    limit = (1.0 - min_gain) * min(map(cost, references))
-    return sorted(
-        (cost(width), width)
-        for width in candidates
-        if n % width and cost(width) <= limit
+        return [], math.inf
+    reference = min(map(cost, references))
+    limit = (1.0 - min_gain) * reference
+    # (on a tie the wider width, fewer tiles: the HBM-bound batched tiles of
+    # 80 and 160 columns price alike over 22 and 11 waves)
+    ranking = sorted(
+        (
+            (cost(width), width)
+            for width in candidates
+            if n % width and cost(width) <= limit
+        ),
+        key=lambda ranked: (ranked[0], -ranked[1]),
     )
+    return ranking, reference
+
+
+def batched_aligned_n_lead(state: CuteTcgen05Config) -> tuple[int, float] | None:
+    """``(width, gain)``: the clipped aligned width a batched 16-bit GEMM's
+    family ranks first on its default pair M (``batched_pair_tile_wave_cost``)
+    among the tiles its default takes (``batched_aligned_n_default_tile``),
+    and how much faster the model prices it than every reference width
+    (``_dense_aligned_n_clipped_lead``), or None where no such width leads
+    them or the GEMM is not batched."""
+    dense = state.dense_gemm_facts
+    block_m = _dense_aligned_n_block_m(state)
+    if (
+        dense is None
+        or dense.batch is None
+        or block_m is None
+        or not _dense_aligned_n_sixteen_bit(state)
+    ):
+        return None
+    ranking, reference = _dense_aligned_n_clipped_lead(state, block_m, search=True)
+    m, n, k = dense.shape
+    for cost, width in ranking:
+        if batched_aligned_n_default_tile(m, n, k, width=width, block_m=block_m):
+            return width, reference / cost
+    return None
 
 
 def _dense_aligned_n_skipped_whole_ranking(
     state: CuteTcgen05Config, block_m: int
 ) -> list[tuple[float, int]]:
-    """``(pair_tile_wave_cost, width)`` of the widths that tile N whole but
+    """``(_dense_aligned_n_wave_cost, width)`` of the widths that tile N whole but
     that the seeds skip (``_dense_aligned_n_seedable``: the 16-bit pair's
     odd multiples of 16), which a ``block_m``-row pair ranks ahead of every
     width the seeds may take, the best first.
@@ -1436,14 +1512,11 @@ def _dense_aligned_n_skipped_whole_ranking(
     bounds = _dense_aligned_n_bounds(state)
     if facts is None or bounds is None:
         return []
-    m, n, k = facts.shape
-    sm_pairs = _sm_pairs(state)
+    n = facts.shape[1]
     low, high = bounds[1]
 
     def cost(width: int) -> float:
-        return pair_tile_wave_cost(
-            m, n, k, width=width, block_m=block_m, sm_pairs=sm_pairs
-        )
+        return _dense_aligned_n_wave_cost(state, facts, width, block_m)
 
     seedable = [
         width
@@ -1628,6 +1701,8 @@ def plain_identity_store(state: CuteTcgen05Config) -> bool:
         and dense_facts is not None
         and dense_facts.plain_epilogue
         and not dense_facts.output_column_major
+        # (a batch's plain store: its 3-D TMA store was not measured in rounds)
+        and dense_facts.batch is None
     )
 
 

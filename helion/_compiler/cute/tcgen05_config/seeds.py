@@ -3855,6 +3855,8 @@ def dense_aligned_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         if (
             dense_facts.shape[0]
             >= TCGEN05_ALIGNED_N_TALL_PAIR_ROWS * TCGEN05_TWO_CTA_BLOCK_M
+            # (a batch walks its matrices by its batch raster instead)
+            and dense_facts.batch is None
             and "persistent_interleaved" in state.allowed_pid_types
         ):
             seeds.extend(

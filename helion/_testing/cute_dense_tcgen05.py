@@ -570,6 +570,38 @@ def bind_bmm(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def plain_bmm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
+    """``torch.bmm(a, b)`` into ``out``, in helion.inductor's bmm form (rank-3
+    tiles and ``torch.baddbmm``)."""
+    batch, m, k = a.shape
+    n = b.shape[2]
+    for tile_b, tile_m, tile_n in hl.tile((batch, m, n)):
+        acc = hl.zeros([tile_b, tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.baddbmm(
+                acc, a[tile_b, tile_m, tile_k], b[tile_b, tile_k, tile_n]
+            )
+        out[tile_b, tile_m, tile_n] = acc.to(out.dtype)
+
+
+def transposed_bmm_args(
+    batch: int, m: int, n: int, k: int, *, b_k_major: bool = False
+) -> tuple[torch.Tensor, ...]:
+    """``plain_bmm_into``'s operands for helion.inductor's transposed product
+    of a bf16 bmm over a row-major a and an N-major b (a K-major b with
+    ``b_k_major``), without values: out[i].T (n x m, column-major) = b[i].T @
+    a[i].T."""
+    a = torch.empty((batch, m, k), dtype=torch.bfloat16)
+    b = (
+        torch.empty((batch, n, k), dtype=torch.bfloat16).mT
+        if b_k_major
+        else torch.empty((batch, k, n), dtype=torch.bfloat16)
+    )
+    out = torch.empty((batch, m, n), dtype=torch.bfloat16)
+    return b.mT, a.mT, out.mT
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def scaled_bmm_into(
     a: torch.Tensor, b: torch.Tensor, mask: torch.Tensor, out: torch.Tensor
 ) -> None:

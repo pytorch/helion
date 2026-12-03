@@ -28,6 +28,7 @@ import helion
 from helion._compiler.cute.autotune.heuristics.cute_tcgen05_default import (
     CuteTcgen05DefaultTileHeuristic,
 )
+from helion._compiler.cute.dense_aligned_n import carrier_n
 from helion._compiler.cute.dense_aligned_n import dense_aligned_n_defaults
 from helion._hardware import get_hardware_info
 from helion._testing import DEVICE
@@ -120,6 +121,11 @@ def _gemm_into(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> torch.Ten
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(out.dtype)
     return out
+
+
+# The direct (register-to-global) store of
+# ``test_batched_256_row_pairs_run_aligned_widths``.
+_DIRECT: dict[str, object] = {"tcgen05_c_store_mode": "direct"}
 
 
 def _flat_config(block_sizes: list[int], stages: int = 4) -> helion.Config:
@@ -516,6 +522,77 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             bound.set_config(config)
             bound(a, b, out)
             torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
+    def _run_batched_aligned_pairs(
+        self,
+        cases: tuple[tuple[int, int, int, int, bool, int, int, int, str, dict], ...],
+    ) -> None:
+        """Run ``_bmm_into`` on the aligned-N CTA pairs over a batch
+        (``DenseGemmFacts.batch``) for each case (batch, m, n, k, transposed,
+        pair M, physical width, AB stages, batch raster, other knobs): a
+        physical width behind its power-of-two carrier block size, each
+        matrix's last N tile zero-filled by the loads and clipped at its own
+        edge by the 3-D TMA store (the batch is its own tensor-map dim), the
+        persistent walk crossing matrices (more tiles than CTA pairs). The
+        NaN-filled outputs show that every tile is written, none past its
+        matrix."""
+        for batch, m, n, k, transposed, block_m, width, stages, raster, extra in cases:
+            a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            args = (b.mT, a.mT, out.mT) if transposed else (a, b, out)
+            bound = _bmm_into.bind(args)
+            config = bound.config_spec.default_config()
+            config.config.update(
+                block_sizes=[1, block_m, carrier_n(width), 64],
+                tcgen05_tile_n=width,
+                pid_type="persistent_interleaved",
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_cluster_m=2,
+                tcgen05_cta_group="two",
+                tcgen05_ab_stages=stages,
+                tcgen05_batch_raster=raster,
+                **extra,
+            )
+            code = bound.to_code(config)
+            self.assertIn(f"CtaGroup.TWO, ({block_m}, {width})", code)
+            if extra is not _DIRECT:
+                self.assertIn(
+                    f"tcgen05_tma_store_tensor, ({block_m}, {width}, 1)", code
+                )
+                # every tile on the TMA store, none on the element-wise SIMT one
+                self.assertNotIn("tcgen05_edge_pred", code)
+            bound.set_config(config)
+            bound(*args)
+            torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
+    def test_batched_128_row_pairs_run_transposed_aligned_widths(self) -> None:
+        # The transposed product (out[i].T = b[i].T @ a[i].T, a column-major
+        # output) on the 128-row pair at 160 columns (1000 = 6 x 160 + 40),
+        # under both batch rasters, and at 112 columns (1000 = 8 x 112 + 104;
+        # a CTA's last tile staged in its drained A ring).
+        self._run_batched_aligned_pairs(
+            (
+                (12, 1000, 128, 256, True, 128, 160, 6, "batch_slowest", {}),
+                (12, 1000, 128, 256, True, 128, 160, 6, "batch_fastest", {}),
+                (12, 1000, 128, 256, True, 128, 112, 8, "batch_slowest", {}),
+            )
+        )
+
+    def test_batched_256_row_pairs_run_aligned_widths(self) -> None:
+        # As written, the 256-row pair at 160 (480 = 3 x 160) and 224 columns
+        # (1000 = 4 x 224 + 104), on the D ring's TMA store and on the direct
+        # store (whole tiles; predicated past each matrix's N).
+        self._run_batched_aligned_pairs(
+            (
+                (16, 512, 480, 128, False, 256, 160, 6, "batch_slowest", {}),
+                (20, 256, 1000, 128, False, 256, 224, 5, "batch_fastest", {}),
+                (16, 512, 480, 128, False, 256, 160, 6, "batch_slowest", _DIRECT),
+                (20, 256, 1000, 128, False, 256, 224, 5, "batch_slowest", _DIRECT),
+            )
+        )
 
     def test_batched_128_row_pairs_over_an_m_edge(self) -> None:
         # The persistent 128-row CTA pairs over matrices 80 or 96 rows tall

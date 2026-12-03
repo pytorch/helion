@@ -124,6 +124,11 @@ class CuteTcgen05Config:
         # Split-K runs whole tiles or the flat-edge TMA path: the
         # ``cute_flat_edge_tma`` setting, recorded at bind.
         self.split_k_flat_edge_tma: bool = True
+        # Batched GEMMs run partial tiles (an M or N edge, a K tail) on the
+        # flat-edge TMA path only (``cute_mma._ragged_batched_tcgen05_config``,
+        # the batched aligned-N plan): the ``cute_flat_edge_tma`` setting,
+        # recorded at bind.
+        self.flat_edge_tma: bool = True
         # The ``split_k_reduction`` setting, recorded at bind: "none" keeps
         # ``tcgen05_split_k`` off the search, the seeds and the defaults, and
         # the repair refuses it; "output" offers the cluster split's 16-bit

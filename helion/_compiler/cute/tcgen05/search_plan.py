@@ -31,6 +31,7 @@ from ..cute_warp_mma_gemm import WARP_MMA_MIN_BM
 from ..cute_warp_mma_gemm import WARP_MMA_MIN_BN
 from ..cute_warp_mma_gemm import warp_mma_admission_reason
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import batched_transposed_pair_tile_gain
 from ..dense_aligned_n import carrier_n
 from ..dense_aligned_n import dense_aligned_n_mn_b_width
 from ..dense_aligned_n import n_major_b_one_wave_pair128_gain
@@ -38,6 +39,7 @@ from ..dense_aligned_n import transposed_double_edge_without_pairs
 from ..tcgen05_config import facts
 from ..tcgen05_config import surface
 from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
+from ..tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_EPILOGUE_BOUND_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_K_TAIL_PERSISTENT_MIN_N
 from ..tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
@@ -59,6 +61,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
+from ..tcgen05_constants import TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
 from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
@@ -1303,6 +1306,115 @@ def tcgen05_transposes_skinny_batched_product(
         and k <= 4 * TCGEN05_WHOLE_K_TILE_MIN
         and batch >= TCGEN05_TRANSPOSED_BATCH_MIN_WAVES * tiles_a_wave
     )
+
+
+def tcgen05_transposes_wave_quantized_batched_product(
+    batch: int,
+    m: int,
+    n: int,
+    k: int,
+    dtype: torch.dtype,
+    *,
+    a_strides: tuple[int, int, int],
+    b_strides: tuple[int, int, int],
+    num_sms: int,
+    a_offset: int = 0,
+    b_offset: int = 0,
+) -> bool:
+    """Whether a batched 16-bit ``batch x (m x n x k)`` product whose N is
+    one CTA-pair tile runs better as its transpose (``out[i].T = b[i].T @
+    a[i].T`` over ``[batch, n, m]``) on the CuTe CTA pairs, for a row-major
+    ``a`` and a ``b`` of either major (``a_strides`` / ``b_strides``: the
+    operands' element strides, ``a_offset`` / ``b_offset`` their storage
+    offsets). helion.inductor asks it before it lowers an ``aten.bmm``
+    (``HelionChoices.transpose_bmm``).
+
+    With N one whole 128-row pair tile of the transposed product (and one N
+    tile as written), both orientations read each matrix's ``a`` once from
+    HBM and its ``b`` from L2 (every tile of the matrix shares it), so the
+    product is memory-bound and its time is the wave quantization of the
+    long side m: as written the pair tiles m in 128- or 256-row steps,
+    transposed in 16-column steps (the aligned widths behind a power-of-two
+    carrier, ``dense_aligned_n``).
+    It transposes where the transposed tiling's modeled time
+    (``dense_aligned_n.batched_transposed_pair_tile_gain``) leads by
+    ``TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN``. bf16 32 x 4096x128x4096 with b
+    stored [K, N]:
+
+        for tile_z, tile_y, tile_x in hl.tile([32, 4096, 128]):
+            ...  # 32 x 16 = 512 tiles of 256x128: 6.74 waves of 76 pairs
+        for tile_z, tile_x, tile_y in hl.tile([32, 128, 4096]):
+            ...  # transposed: 32 x 26 = 832 tiles of 128x160: 10.95 waves
+            # out0 [32, 128, 4096] N-contiguous: its transpose is the result
+
+    modeled 1.019; GB300, CUTLASS's 2-CTA tiles in one process (us, burst /
+    sustained): as written 256x128 170.14 / 167.75, transposed 128x160
+    166.68 / 165.83 (QuACK's swap-AB 128x160 165.01 / 164.07, cuBLAS's
+    128x256 2-CTA tiles 168.40 / 166.36).
+
+    The transposed side counts only the tile its default runs, a clipped
+    aligned width (``dense_aligned_n.batched_transposed_pair_tile_gain``),
+    over an m of whole 64-wide pair tiles, whose search keeps the
+    persistent pairs.
+
+    Where its premise does not hold it keeps the product as written: N
+    under one 128-row pair (the skinny products of
+    ``tcgen05_transposes_skinny_batched_product`` and the one-CTA tiles) or
+    past it (a partial transposed M tile, or the 256-row pairs, unmeasured;
+    past 256 the tiles re-read ``a``), an M under N (a skinny M), a K loop
+    no longer than the pair tile's fixed prologue and epilogue
+    (``TCGEN05_PAIR_TILE_FIXED_KBLOCKS`` K blocks, where the transposed
+    product's column-major epilogue costs more: 512 x [80, 128] @ [128,
+    128] 3% behind transposed, ``tcgen05_batched_pair128_m_edge``), longer
+    than the pair's ``TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES`` K blocks (no
+    aligned-N plan either way round) or ending in a partial K tile, a grid
+    of fewer than ``TCGEN05_EPILOGUE_BOUND_MIN_WAVES`` waves of as-written
+    256-row pair tiles (unmeasured: the model hides each tile's prologue and
+    epilogue under the next one's stream), and operands off TMA's 16-byte
+    rule, by their strides or their base (an operand that TMA cannot load
+    runs no CTA pair either way round). Its transposed widths need a
+    K-major B, a[i].T: an M-major ``a`` would stage only the widths of whole
+    64-byte swizzle atoms.
+    """
+    if batch < 2 or dtype not in (torch.float16, torch.bfloat16) or num_sms < 2:
+        return False
+    if a_strides[2] != 1:
+        return False
+    if not (
+        _tma_strides_aligned(a_strides[1:], dtype.itemsize)
+        and _tma_strides_aligned(b_strides[1:], dtype.itemsize)
+        # (a matrix of its own per batch: an operand expanded over the batch
+        # is read once for all of them, which the model does not price)
+        and min(a_strides[0], b_strides[0]) > 0
+        and all(
+            value * dtype.itemsize % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+            for value in (a_strides[0], b_strides[0], a_offset, b_offset)
+        )
+    ):
+        return False
+    k_blocks, k_tail = divmod(k, DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K)
+    if not (
+        n == TCGEN05_TWO_CTA_BLOCK_M // 2
+        and n <= m
+        # whole 128x64 pair tiles over the transposed product's N: over a
+        # ragged one its search keeps the pairs off (256 x 288x128x320
+        # transposed defaults to a flat 64x16 one-CTA tile)
+        and m % 64 == 0
+        and k_tail == 0
+        and TCGEN05_PAIR_TILE_FIXED_KBLOCKS
+        < k_blocks
+        <= TCGEN05_TWO_CTA_SIXTEEN_BIT_MAX_K_TILES
+        # the steady state the model prices: as many waves of the as-written
+        # 256-row pair tiles as the persistent pair needs to hide each
+        # tile's prologue and epilogue
+        and batch * -(-m // TCGEN05_TWO_CTA_BLOCK_M)
+        >= TCGEN05_EPILOGUE_BOUND_MIN_WAVES * (num_sms // 2)
+    ):
+        return False
+    gain = batched_transposed_pair_tile_gain(
+        batch, m, n, k, sm_pairs=num_sms // 2, b_n_major=b_strides[2] == 1
+    )
+    return gain >= TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 
 
 def batched_pair_matrix(
