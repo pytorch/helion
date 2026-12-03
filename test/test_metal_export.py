@@ -326,8 +326,8 @@ class TestToMLX(unittest.TestCase):
         self.assertEqual(a.to_mlx(name="mine", init_value=None).name, "mine")
 
     def test_scalars_are_baked(self) -> None:
-        """MLX binds arrays only, so a runtime scalar is a constant of the
-        header, and not an input."""
+        """MLX binds arrays only, so a runtime scalar other than a size is a
+        constant of the header, and not an input."""
         x = torch.randn(256)
         (launch,) = capture_metal_launches(shift, (x, 2.0))
         k = launch.to_mlx(init_value=None)
