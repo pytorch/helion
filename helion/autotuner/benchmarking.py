@@ -1977,6 +1977,65 @@ def _estimate_runtime_and_warmup(
     return estimate_ms, max(1, int(warmup / estimate_ms)), False
 
 
+def _bytes_taken_from_device() -> int:
+    """The bytes PyTorch's caching allocator has taken from the current CUDA
+    device since the process started, which the blocks it gave back do not
+    lower: the count rises when an allocation was served by the device (a
+    new segment), and not by a block the allocator held.
+
+    0 where there is no such count: before CUDA is initialized, on another
+    device (XPU), and under another allocator, which is not asked
+    (``cudaMallocAsync`` keeps no such count, and a pluggable allocator
+    raises when it is asked for its statistics). With
+    ``PYTORCH_NO_CUDA_MEMORY_CACHING=1`` (``PYTORCH_NO_HIP_MEMORY_CACHING``
+    on ROCm) PyTorch's allocator holds no blocks and counts nothing: the
+    count stays where it is."""
+    if (
+        not torch.cuda.is_initialized()
+        or torch.cuda.get_allocator_backend() != "native"
+    ):
+        return 0
+    return torch.cuda.memory_stats().get("reserved_bytes.all.allocated", 0)
+
+
+def _settled_estimate_batch(
+    run_batch: Callable[[int], float],
+    count: int,
+    *,
+    process_group_name: str | None,
+) -> float:
+    """``run_batch(count)``, the time of the ``count`` flushed launches that
+    size ``do_bench``'s windows, taken again when the caching allocator took
+    memory from the device while they ran.
+
+    Those launches are the first after ``do_bench`` took its L2 flush buffer,
+    and the buffer can come out of the block the call's output lives in: it
+    is cut from the block that the setup call's larger output just gave
+    back, or it is the whole block a smaller output was cut from. The next
+    call then finds no block for its output, and the allocator asks the
+    device for one while the launch waits on the host, between the two
+    events: a wait of up to hundreds of milliseconds that reads as the
+    kernel's time. A long-kernel probe took it for its sample, and the
+    five-launch estimate was a fifth of it too long per launch, which cut
+    the timed repetitions. A benchmark worker's first two candidates launch
+    into it (after the first, the accuracy check keeps a block of the
+    output's size for its baseline), and so do a later candidate whose call
+    takes a block of a size no call took before (a config with a workspace
+    of its own) and the first timing of any process whose call writes more
+    than the buffer holds. The batch taken again finds the blocks the first
+    one left, and is taken as it reads.
+
+    The ranks of a process group launch in lockstep, so they take the batch
+    again together, when the count of any of them rose. Where no rank's
+    allocator keeps a count (``_bytes_taken_from_device``) the batch is
+    taken once, as it always was."""
+    taken = _bytes_taken_from_device()
+    elapsed = run_batch(count)
+    if not all_ranks_agree(_bytes_taken_from_device() == taken, process_group_name):
+        elapsed = run_batch(count)
+    return elapsed
+
+
 class _TraceEvent(NamedTuple):
     """A CUDA kernel activity of a ``kernel`` window: name, start and end in
     integer nanoseconds (epoch nanoseconds in float microseconds would snap to
@@ -2826,7 +2885,11 @@ def do_bench(
         calls after the initial setup call.
     :param probe_long_kernel: Estimate from a single call first and reuse that
         probe as the timing sample when it already exceeds both timing windows;
-        CuTe flash enables it for multi-second attention candidates.
+        CuTe flash enables it for multi-second attention candidates. Between
+        events, a probe during which the caching allocator of any rank took
+        memory from the device is launched again first, and that launch is
+        the probe (``_settled_estimate_batch``); the ``kernel`` and trace
+        windows read their probe's kernels from the trace and keep it.
     :param pre_warmed: Skip the setup launch when the caller has already run
         and synchronized this exact benchmark callable.
     :param l2_flush_mode: L2 regime of the timed calls (``call``, ``off``,
@@ -3075,19 +3138,25 @@ def do_bench(
         # reads the lines that any member of the pass pinned.
         _release_l2_pins(flush_buffer)
 
+    def flushed_launches_ms(count: int) -> float:
+        batch_start = di.Event(enable_timing=True)
+        batch_end = di.Event(enable_timing=True)
+        batch_start.record()
+        for _ in range(count):
+            clear_cache()
+            benchmark_function()
+        batch_end.record()
+        di.synchronize()
+        return float(batch_start.elapsed_time(batch_end))
+
+    # The launches that size the windows, without the device allocation the
+    # first of them can wait for (``_settled_estimate_batch``).
+    run_estimate_batch = functools.partial(
+        _settled_estimate_batch,
+        flushed_launches_ms,
+        process_group_name=process_group_name,
+    )
     if fixed_repetitions is None and probe_long_kernel:
-
-        def run_estimate_batch(count: int) -> float:
-            batch_start = di.Event(enable_timing=True)
-            batch_end = di.Event(enable_timing=True)
-            batch_start.record()
-            for _ in range(count):
-                clear_cache()
-                benchmark_function()
-            batch_end.record()
-            di.synchronize()
-            return float(batch_start.elapsed_time(batch_end))
-
         estimate_ms, n_warmup, probe_is_sample = _estimate_runtime_and_warmup(
             run_estimate_batch,
             warmup=warmup,
@@ -3111,16 +3180,8 @@ def do_bench(
         n_repeat = max(1, int(rep / estimate_ms))
     elif fixed_repetitions is None:
         # Estimate the runtime of the function
-        start_event = di.Event(enable_timing=True)
-        end_event = di.Event(enable_timing=True)
-        start_event.record()
-        for _ in range(5):
-            clear_cache()
-            benchmark_function()
-        end_event.record()
-        di.synchronize()
         estimate_ms = sync_object(
-            start_event.elapsed_time(end_event) / 5,
+            run_estimate_batch(5) / 5,
             process_group_name=process_group_name,
         )
 
