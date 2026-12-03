@@ -511,8 +511,17 @@ def one_cta_pipeline_smem_bytes(
     (``tcgen05_epi_subtile_n``), as the paired model does.  This function
     does not change any legacy one- or two-CTA allocation model.
     """
+    # Non-power-of-two N widths are the single-CTA aligned-N family's
+    # physical tiles (``dense_aligned_n.one_cta_aligned_n_plan``).
     assert one_cta_pipeline_tile_modeled(
         bm=bm, bn=bn, bk=bk, c_stages=c_stages, acc_stages=acc_stages
+    ) or (
+        bm in (64, 128)
+        and bn % 16 == 0
+        and 64 < bn < 256
+        and bk in (64, 128)
+        and c_stages in (2, 4)
+        and acc_stages in (1, 2)
     )
     assert facts.input_dtype_bytes in (1, 2) and facts.output_dtype_bytes in (2, 4)
     assert ab_stages > 0 and epi_warp_groups >= 1

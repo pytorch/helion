@@ -44,8 +44,10 @@ from ..cute_warp_mma_gemm import warp_mma_tile_reason
 from ..cute_warp_mma_gemm import warp_mma_warp_layout
 from ..dense_aligned_n import ALIGNED_N_CHOICES
 from ..dense_aligned_n import DENSE_ALIGNED_N_SIXTEEN_BIT_BLOCK_K
+from ..dense_aligned_n import ONE_CTA_ALIGNED_N_BLOCK_KS
 from ..dense_aligned_n import TILE_N_KEY
 from ..dense_aligned_n import carrier_n
+from ..dense_aligned_n import one_cta_aligned_n_config
 from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..epilogue_fanout import FANOUT_MODES
 from ..epilogue_fanout import schedule_supported as fanout_schedule_supported
@@ -2940,7 +2942,20 @@ def _normalize_dense_aligned_n(
         raise InvalidConfig(
             "tcgen05_tile_n requires an aligned non-power-of-two N width"
         )
-    if fix_invalid:
+    if (
+        fix_invalid
+        and facts._one_cta_aligned_n_block_m(state) is not None
+        and (
+            one_cta_aligned_n_config(config)
+            or not facts._dense_aligned_n_block_ms(state)
+        )
+    ):
+        # A sample of one CTA per cluster where the search runs the
+        # single-CTA tile (``facts._one_cta_aligned_n_block_m``) keeps it,
+        # and so does a CTA-pair sample where no pair M fits the M bounds
+        # (a 64-row M).
+        _fix_one_cta_aligned_n(state, config, width)
+    elif fix_invalid:
         view = facts._matmul_config_view(state, config)
         block_m = facts._dense_aligned_n_block_m(state)
         m_paired = False
@@ -3018,9 +3033,17 @@ def _normalize_dense_aligned_n(
             "GEMM and both accumulator stages, an "
             "epilogue subtile that divides the physical width, and a "
             "persistent pid type (FP32 outputs with a partial last K tile "
-            "have none)"
+            "have none); or, with tcgen05_cluster_m=1, the single-CTA tile "
+            "(one_cta_aligned_n_plan): a plain 16-bit GEMM over whole 64- or "
+            "128-row M tiles and whole K tiles of 64 or 128, N at least one "
+            "tile wide, the default epilogue tile and a persistent pid type"
         )
-    for key, value in facts._dense_aligned_n_surface(
+    surface = (
+        facts._one_cta_aligned_n_surface
+        if one_cta_aligned_n_config(config)
+        else facts._dense_aligned_n_surface
+    )
+    for key, value in surface(
         state,
         acc_stages=cast("int", config.get("tcgen05_acc_stages", 2)),
         store_mode=cast("str", config.get("tcgen05_c_store_mode", "normal")),
@@ -3036,6 +3059,63 @@ def _normalize_dense_aligned_n(
     config["tcgen05_ab_stages"] = (
         max(1, min(depth, plan.max_ab_stages)) if type(depth) is int else 1
     )
+
+
+def _fix_one_cta_aligned_n(
+    state: CuteTcgen05Config, config: dict[str, object], width: int
+) -> None:
+    """Project a sample of one CTA per cluster at a physical N width onto the
+    single-CTA aligned-N tile (``one_cta_aligned_n_plan``): the family's
+    height and the width's carrier, a K packet that tiles K whole, its
+    pinned schedule and a persistent pid type; the AB depth is clamped by
+    the caller."""
+    dense = state.dense_gemm_facts
+    view = facts._matmul_config_view(state, config)
+    block_m = facts._one_cta_aligned_n_block_m(state)
+    bounds = facts._dense_aligned_n_bounds(state)
+    if view is not None and block_m is not None and dense is not None and bounds:
+        blocks, mi, ni, ki = view
+        blocks = list(blocks)
+        blocks[mi] = block_m
+        blocks[ni] = carrier_n(width)
+        k = dense.shape[2]
+        k_low, k_high = bounds[2]
+        packets = [
+            bk
+            for bk in ONE_CTA_ALIGNED_N_BLOCK_KS
+            if k % bk == 0 and k_low <= bk <= k_high
+        ]
+        if packets and blocks[ki] not in packets:
+            # (the widest K packet that tiles K whole)
+            blocks[ki] = packets[-1]
+        config["block_sizes"] = blocks
+    acc_stages = config.get("tcgen05_acc_stages", 2)
+    if type(acc_stages) is not int or acc_stages not in (1, 2):
+        acc_stages = 2
+    store_mode = config.get("tcgen05_c_store_mode", "normal")
+    if store_mode not in ("normal", "direct") or (
+        store_mode == "direct" and dense is not None and dense.output_column_major
+    ):
+        store_mode = "normal"
+    if config.get("tcgen05_c_stages") not in (2, 4):
+        config["tcgen05_c_stages"] = 2
+    config.update(
+        facts._one_cta_aligned_n_surface(
+            state, acc_stages=acc_stages, store_mode=cast("str", store_mode)
+        )
+    )
+    if config.get("pid_type") not in state.allowed_pid_types or config.get(
+        "pid_type"
+    ) not in ("persistent_interleaved", "persistent_blocked"):
+        config["pid_type"] = facts._preferred_persistent_pid_type(state)
+    # (the default epilogue tile, one epilogue warp group, no K split)
+    for key, value in (
+        (TCGEN05_EPI_SUBTILE_N_CONFIG_KEY, None),
+        (TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY, 1),
+        ("tcgen05_split_k", 1),
+    ):
+        if key in config:
+            config[key] = value
 
 
 def _normalize_grouped_panel_adaptation(
