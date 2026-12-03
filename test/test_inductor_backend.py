@@ -1282,9 +1282,10 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
     parts trimmed to 36 and copied to [16, 16, 3, 4, 36], beside a float sum
     over its first dim. The copy's y of 64 = 16 * k + s, which the stores
     divide by 16 and take modulo 16, is tiled as tile_w of 4 by tile_y of 16
-    (HelionKernel.split_axis()): every load and store of it is a view. With
+    (HelionKernel.split_axes()): every load and store of it is a view. With
     float32 parts transposed in their last two dims, the stores divide x of
-    576 = 16 * d + s instead, which stays whole as the innermost axis."""
+    576 = 16 * d + s instead, the innermost axis, whose runs of 16 float32
+    values the split keeps whole 16-byte packets."""
     for dtype, transposed in ((torch.bfloat16, False), (torch.float32, True)):
         parts = [
             torch.randn(16, 4, 40, 16, device=DEVICE, dtype=dtype).transpose(2, 3)
@@ -1300,15 +1301,51 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
 
         tol = 1e-2 if dtype == torch.bfloat16 else 1e-4
         sources = test.compile(unfold, *parts, tol=tol, backend=backend)
-        split = [source for source in sources if "tile_w" in source]
+        (copy,) = [source for source in sources if "tile_w" in source]
         if transposed:
-            test.assertEqual(split, [])
-            continue
-        (copy,) = split
-        test.assertIn(
-            "for tile_z, tile_w, tile_y, tile_x in hl.tile([16, 4, 16, 36]):", copy
-        )
+            # The innermost x of 576 splits too: each part's runs of 16
+            # float32 values along it stay whole 16-byte packets.
+            test.assertIn(
+                "for tile_z, tile_y, tile_w, tile_x in hl.tile([16, 4, 36, 16]):",
+                copy,
+            )
+        else:
+            test.assertIn(
+                "for tile_z, tile_w, tile_y, tile_x in hl.tile([16, 4, 16, 36]):",
+                copy,
+            )
         test.assertNotIn("//", copy)
+
+
+def check_split_axes(test: InductorBackendTestCase, backend: str) -> None:
+    """MobileViT's fold after a LayerNorm at a small shape: a LayerNorm over 48
+    channels of [128, 16, 48], whose result goes back to patches as
+    view(32, 4, 16, 48).permute(0, 3, 2, 1) and view(-1, 4, 2, 2).permute(0, 2,
+    1, 3). The normalize's store divides z of 128 by 32 and 64 and x of 16 by
+    4, and its per-(z, x) statistics are read in runs of 16 along x: z is tiled
+    as three tiles and x as two (HelionKernel.split_axes()), the runs of four
+    float32 statistics a 16-byte packet each, and every load and store is a
+    view."""
+    x, a = (
+        torch.randn(128, 16, 48, device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
+    )
+    w, b = (torch.randn(48, device=DEVICE, dtype=torch.bfloat16) for _ in range(2))
+
+    def fold(x, a, w, b):
+        h = F.layer_norm((x + a).float(), (48,), w.float(), b.float())
+        h = h.to(torch.bfloat16).view(32, 4, 16, 48)
+        h = h.permute(0, 3, 2, 1).contiguous().view(-1, 4, 2, 2)
+        return h.permute(0, 2, 1, 3).contiguous().view(32, 48, 8, 8)
+
+    sources = test.compile(fold, x, a, w, b, tol=2e-2, backend=backend)
+    (normalize,) = [source for source in sources if "tile_w" in source]
+    test.assertIn(
+        "for tile_v, tile_w, tile_z, tile_y, tile_u, tile_x in "
+        "hl.tile([2, 2, 32, 48, 4, 4]):",
+        normalize,
+    )
+    test.assertNotIn("//", normalize)
+    test.assertNotIn("%", normalize)
 
 
 def max_pool_offsets(x, kernel_size, stride, padding):
@@ -3144,6 +3181,9 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axis(self):
         check_split_axis(self, "cute")
+
+    def test_split_axes(self):
+        check_split_axes(self, "cute")
 
     @looped
     def test_welford(self):
@@ -5783,6 +5823,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_split_axis(self):
         check_split_axis(self, "triton")
+
+    def test_split_axes(self):
+        check_split_axes(self, "triton")
 
     def test_long_rdims_join_dims_split_by_r_invariant_reads(self):
         # An rdim of 2048 over (y, x) = [4, 16], with an r-invariant value of

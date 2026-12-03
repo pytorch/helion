@@ -14,6 +14,7 @@ from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import InputBuffer
 from torch._inductor.utils import sympy_index_symbol
 from torch._inductor.virtualized import V
+import torch.nn.functional as F
 from torch.utils._ordered_set import OrderedSet
 from torch.utils._sympy.functions import FloorDiv
 from torch.utils._sympy.functions import ModularIndexing
@@ -425,16 +426,18 @@ class TestSpanSubscript(TestCase):
 
 @z0_axis
 class TestAxisSplit(TestCase):
-    """HelionKernel.axis_split() and split_axis(): a pointwise axis that the
-    kernel's indices no view reads divide, or take modulo, by one size K that
-    divides its extent is tiled as extent / K by K, over which they are
-    affine."""
+    """HelionKernel.axis_splits() and split_axes(): the pointwise axes that
+    the kernel's indices no view reads divide, or take modulo, by sizes that
+    form a mixed radix of their extents are tiled as one tile per size, over
+    which those indices are affine; where one divided axis cannot be split,
+    none is."""
 
-    def split(self, sizes, *indices, loads=(), cuts=(), then=None):
-        """The split axis_split() takes after the kernel over `sizes` saw the
-        stores' `indices` and the `loads`' (note_axis_divisors()), with `cuts`
+    def split(self, sizes, *indices, loads=(), cuts=(), then=None, itemsize=4):
+        """The splits axis_splits() takes after the kernel over `sizes` saw
+        the stores' `indices` and the `loads`' (note_unit_strides(),
+        note_axis_divisors()), of tensors of `itemsize` bytes, with `cuts`
         axes that segments cut; and `then` over the tile indices once
-        split_axis() took it."""
+        split_axes() took them."""
         graph = GraphLowering(torch.fx.symbolic_trace(lambda x: x + 1))
         with V.set_graph_handler(graph):
             total = 1
@@ -447,19 +450,22 @@ class TestAxisSplit(TestCase):
             for axis in cuts:
                 kernel.axis_cuts[axis] = OrderedSet([1])
             with V.set_kernel_handler(kernel):
-                for index in indices:
-                    kernel.note_axis_divisors(index(**kernel.symbols), True)
-                for index in loads:
-                    kernel.note_axis_divisors(index(**kernel.symbols), False)
-                found = kernel.axis_split()
-                if found is None or then is None:
+                for index, output in [
+                    *((index, True) for index in indices),
+                    *((index, False) for index in loads),
+                ]:
+                    kernel.note_unit_strides(index(**kernel.symbols), itemsize)
+                    kernel.note_axis_divisors(index(**kernel.symbols), output)
+                found = kernel.axis_splits()
+                if not found or then is None:
                     return found, None
                 symbols = dict(kernel.symbols)
-                kernel.split_axis(*found)
+                kernel.split_axes(found)
                 index = kernel.tile_index(then(**symbols))
                 axes = kernel.outer_axes
                 extents = [kernel.extents[axis] for axis in axes]
-                # The index over tile_w (w) and the other tiles, by axis.
+                # The index over tile_w (w), tile_v (v) and the other tiles,
+                # by axis.
                 names = {kernel.symbols[axis]: axis.rstrip("0_") for axis in axes}
                 return found, (
                     str(
@@ -486,7 +492,7 @@ class TestAxisSplit(TestCase):
         found, split = self.split(
             {"z0_": 512, "y": 1024, "x": 36}, store, loads=[load], then=store
         )
-        self.assertEqual(found, ("y", 256))
+        self.assertEqual(found, [("y", [256])])
         self.assertEqual(
             split,
             (
@@ -499,31 +505,116 @@ class TestAxisSplit(TestCase):
         _, split = self.split({"z0_": 512, "y": 1024, "x": 36}, store, then=load)
         self.assertEqual(split[0], "10240*w + x + 40*y + 40960*z")
 
-    def test_declines(self):
+    def test_several_sizes_and_axes(self):
         sizes = {"y": 1024, "x": 36}
-        # Two sizes of one axis: no split makes both affine.
+        # Two sizes of one axis, each dividing the next: y of 1024 is tiled
+        # as tile_v of 4 by tile_w of 2 by tile_y of 128.
         two = lambda y, x: FloorDiv(y, 256) + ModularIndexing(y, 1, 128)  # noqa: E731
-        self.assertIsNone(self.split(sizes, two)[0])
-        # A size that does not divide the extent.
-        self.assertIsNone(self.split(sizes, lambda y, x: FloorDiv(y, 300))[0])
-        # Two outer axes, each divided: one split at most.
+        found, split = self.split(sizes, two, then=two)
+        self.assertEqual(found, [("y", [128, 256])])
+        self.assertEqual(split, ("v + y", ("v_", "w_", "y", "x"), [4, 2, 128, 36]))
+        # Two outer axes, named outermost first.
         both = lambda z0_, y, x: FloorDiv(y, 256) + 7 * ModularIndexing(z0_, 1, 4)  # noqa: E731
-        self.assertIsNone(self.split({"z0_": 64, **sizes}, both)[0])
-        # The innermost axis stays whole: split, its tile would hold runs of
-        # 256 elements instead of the axis's whole runs.
-        inner = lambda y, x: FloorDiv(x, 256) + 7 * ModularIndexing(x, 1, 256)  # noqa: E731
-        self.assertIsNone(self.split({"y": 36, "x": 1024}, inner)[0])
-        # Nor does an outer axis split beside it: the innermost axis's
-        # accesses would stay flat.
-        outer = lambda y, x: FloorDiv(y, 256) + 7 * ModularIndexing(x, 1, 4)  # noqa: E731
-        self.assertIsNone(self.split(sizes, outer)[0])
-        # An axis the segments cut, which they make affine.
-        self.assertIsNone(
-            self.split(sizes, lambda y, x: FloorDiv(y, 256), cuts=["y"])[0]
+        found, split = self.split({"z0_": 64, **sizes}, both, then=both)
+        self.assertEqual(found, [("z0_", [4]), ("y", [256])])
+        self.assertEqual(
+            split, ("v + 7*z", ("w_", "z0_", "v_", "y", "x"), [16, 4, 4, 256, 36])
         )
+        # The innermost axis beside an outer one, where no index reads it
+        # with a unit stride: x of 36 is tiled as 9 by 4.
+        outer = lambda y, x: FloorDiv(y, 256) + 7 * ModularIndexing(x, 1, 4)  # noqa: E731
+        found, split = self.split(sizes, outer, then=outer)
+        self.assertEqual(found, [("y", [256]), ("x", [4])])
+        self.assertEqual(split, ("w + 7*x", ("w_", "y", "v_", "x"), [4, 256, 9, 4]))
         # A size of the whole extent divides nothing: y // 1024 is 0.
         whole = lambda y, x: FloorDiv(y, 1024) + FloorDiv(y, 256)  # noqa: E731
-        self.assertEqual(self.split(sizes, whole)[0], ("y", 256))
+        self.assertEqual(self.split(sizes, whole)[0], [("y", [256])])
+
+    def test_innermost_packets(self):
+        # The per-(z, x) statistics of a LayerNorm that an unfold stores at
+        # 2*(x % 4) + 16*(x // 4): split at 4, x holds runs of four float32
+        # values where a load reads it with a unit stride, one 16-byte
+        # packet, and splits; four bfloat16 values are half a packet.
+        sizes = {"y": 240, "x": 16}
+        store = lambda y, x: (  # noqa: E731
+            2 * ModularIndexing(x, 1, 4) + 16 * FloorDiv(x, 4) + 64 * y
+        )
+        stats = lambda y, x: x + 16 * y  # noqa: E731
+        self.assertEqual(self.split(sizes, store, loads=[stats])[0], [("x", [4])])
+        self.assertEqual(self.split(sizes, store, loads=[stats], itemsize=2)[0], [])
+        # The store alone reads x with a stride of 2, and x splits whatever
+        # the element size.
+        self.assertEqual(self.split(sizes, store, itemsize=2)[0], [("x", [4])])
+        # Runs of 513 float32 values, as the band kernels of a Longformer
+        # graph read x of 512 * 513: odd and misaligned for packets.
+        band = lambda y, x: (  # noqa: E731
+            ModularIndexing(x, 1, 513) + 1024 * FloorDiv(x, 513) + 524288 * y
+        )
+        self.assertEqual(self.split({"y": 4, "x": 512 * 513}, band)[0], [])
+
+    def test_a_view_read_of_the_innermost_axis_keeps_its_packets(self):
+        # check_split_axes()'s fold after a LayerNorm (test_inductor_backend.py),
+        # scaled by g [16] per patch position, which the normalize reads at x
+        # through its own view: four float32 values of g are a 16-byte
+        # packet and the axes split; four bf16 values are half of one, so x
+        # stays whole, and with it the other axes.
+        def fold(x, a, w, b, g):
+            h = F.layer_norm((x + a).float(), (48,), w.float(), b.float())
+            h = (h * g.float().view(1, 16, 1)).to(torch.bfloat16)
+            h = h.view(32, 4, 16, 48).permute(0, 3, 2, 1).contiguous()
+            h = h.view(-1, 4, 2, 2).permute(0, 2, 1, 3).contiguous()
+            return h.view(32, 48, 8, 8)
+
+        args = [
+            *(cuda_tensor(128, 16, 48, dtype=torch.bfloat16) for _ in range(2)),
+            *(cuda_tensor(48, dtype=torch.bfloat16) for _ in range(2)),
+        ]
+        sources = helion_sources(fold, *args, cuda_tensor(16))
+        self.assertTrue(
+            any("hl.tile([2, 2, 32, 48, 4, 4])" in source for source in sources)
+        )
+        sources = helion_sources(fold, *args, cuda_tensor(16, dtype=torch.bfloat16))
+        self.assertFalse(any("tile_w" in source for source in sources))
+
+    def test_declines(self):
+        sizes = {"y": 1024, "x": 36}
+        # Two sizes of one axis, neither dividing the other: no tiles make
+        # both affine.
+        apart = lambda y, x: FloorDiv(y, 256) + ModularIndexing(y, 1, 96)  # noqa: E731
+        self.assertEqual(self.split({"y": 768, "x": 36}, apart)[0], [])
+        # A size that does not divide the extent.
+        self.assertEqual(self.split(sizes, lambda y, x: FloorDiv(y, 300))[0], [])
+        # Where one divided axis cannot be split, neither is the other: its
+        # accesses would stay flat anyway.
+        some = lambda y, x: FloorDiv(y, 256) + 7 * FloorDiv(x, 5)  # noqa: E731
+        self.assertEqual(self.split(sizes, some)[0], [])
+        # An axis the segments cut, which they make affine.
+        self.assertEqual(
+            self.split(sizes, lambda y, x: FloorDiv(y, 256), cuts=["y"])[0], []
+        )
+        # A load that adds a size the store does not divide: Swin's window
+        # partition stores z of 3584 at 7*((z // 2) % 7) + 49*(z % 2)
+        # + 98*(z // 14), and its roll reads z // 28.
+        swin = lambda z0_, y, x: (  # noqa: E731
+            x
+            + 512 * y
+            + 3584 * ModularIndexing(z0_, 2, 7)
+            + 25088 * ModularIndexing(z0_, 1, 2)
+            + 50176 * FloorDiv(z0_, 14)
+        )
+        roll = lambda z0_, y, x: x + 512 * y + 100352 * FloorDiv(z0_, 28)  # noqa: E731
+        self.assertEqual(
+            self.split({"z0_": 3584, "y": 7, "x": 512}, swin, loads=[roll])[0], []
+        )
+        # More sizes than split tiles.
+        many = lambda z0_, y, x: (  # noqa: E731
+            FloorDiv(z0_, 2)
+            + FloorDiv(z0_, 4)
+            + FloorDiv(y, 2)
+            + FloorDiv(y, 4)
+            + FloorDiv(y, 8)
+        )
+        self.assertEqual(self.split({"z0_": 64, **sizes}, many)[0], [])
 
     def test_loads_alone_do_not_split(self):
         # A broadcast copy of [2048, 12, 257] to [8, 256, 12, 257] (G02's
@@ -534,18 +625,19 @@ class TestAxisSplit(TestCase):
         sizes = {"z0_": 2048, "y": 12, "x": 257}
         load = lambda z0_, y, x: x + 257 * ModularIndexing(z0_, 1, 256)  # noqa: E731
         store = lambda z0_, y, x: x + 257 * y + 3084 * z0_  # noqa: E731
-        self.assertIsNone(self.split(sizes, store, loads=[load])[0])
+        self.assertEqual(self.split(sizes, store, loads=[load])[0], [])
         # Two loads dividing y of 768 by 256 (a Longformer band copy), with
         # tile stores: no split either.
 
         def band(y, x):
             return x + 513 * FloorDiv(y, 256) + 2052 * ModularIndexing(y, 1, 256)
 
-        self.assertIsNone(
-            self.split({"y": 768, "x": 513}, lambda y, x: x + 513 * y, loads=[band])[0]
+        self.assertEqual(
+            self.split({"y": 768, "x": 513}, lambda y, x: x + 513 * y, loads=[band])[0],
+            [],
         )
         # The same division in a store splits.
-        self.assertEqual(self.split(sizes, load, loads=[store])[0], ("z0_", 256))
+        self.assertEqual(self.split(sizes, load, loads=[store])[0], [("z0_", [256])])
 
 
 class TestSegmentLoopView(TestCase):
