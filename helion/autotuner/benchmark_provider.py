@@ -164,8 +164,14 @@ _MAX_REFERENCE_BASELINE_ATTEMPTS = 4
 # Configs sampled from the search space and tried for the accuracy baseline
 # when the compiler refuses the autotuning reference config (and every shrink
 # of it): a kernel whose conservative lowering a backend declines can still
-# have configs that run.
+# have configs that run.  A sampled config the backend refuses in code
+# generation (``_refused_in_codegen``) reaches no compiler and does not count.
 _MAX_SAMPLED_BASELINE_ATTEMPTS = 8
+# How many configs the accuracy baseline samples in all, refused ones
+# included: a refusal costs one code generation and no compile, and a count,
+# unlike a time, is reached by every rank of a distributed search together
+# (``_run_reference_or_sampled_baseline``).
+_MAX_SAMPLED_BASELINE_DRAWS = 64
 # The relative L2 difference the execution default's outputs (and the
 # arguments it mutates) may show against the autotuning reference config's
 # before the search is refused (``_compute_reference_baseline``): two correct
@@ -271,6 +277,21 @@ class _BaselineAttemptFailure(NamedTuple):
             back_off=back_off,
             timed_out=self.timed_out,
         )
+
+
+def _refused_in_codegen(error: Exception) -> bool:
+    """Whether ``error``, which this process's ``compile_config`` raised for a
+    baseline attempt (``_compile_baseline_config``), is the backend refusing
+    the config in code generation, before any compiler ran:
+    ``exc.BackendUnsupported`` (the cute backend declines a lane loop whose
+    barrier it cannot place) or ``exc.InvalidConfig`` (a config rule).  It
+    goes by the error's type and by where the error arose:
+    ``classify_autotune_exception`` does not tell a refusal from a bug (the
+    cute backend warns on both, Triton's classification raises on
+    ``exc.BackendUnsupported``), and the same types raised by an attempt's
+    run (at a launch, which can follow its compile) are not code
+    generation's."""
+    return isinstance(error, (exc.BackendUnsupported, exc.InvalidConfig))
 
 
 def _leaf_names(tree: object, prefix: str) -> list[str]:
@@ -1844,7 +1865,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         other points of the search space compile and run; without a baseline
         the search never starts.  Any config that runs is as good an oracle
         as the reference was: both are lowerings of the kernel over its
-        input.  An unrecoverable runtime error, or a failure the backend
+        input.  Up to ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` sampled configs
+        reach the compiler; one the backend refuses in code generation
+        (``_refused_in_codegen``) does not count, up to
+        ``_MAX_SAMPLED_BASELINE_DRAWS`` configs in all, as the search space
+        of such a kernel can be mostly refusals.  The ranks of a distributed
+        search draw the same samples and decide each alike: a sample is the
+        baseline where it ran on every rank, and counts unless every rank
+        refused it.  An unrecoverable runtime error, or a failure the backend
         classifies as a bug rather than a config's (``_can_back_off_baseline``),
         still stops the search right away, as does a reference whose every
         attempt compiled past ``autotune_compile_timeout``: a sampled config
@@ -1872,25 +1900,46 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 raise
             error.__traceback__ = None
             reference_error = error
+        attempts = 0
         for config in self._sampled_baseline_configs(
-            _MAX_SAMPLED_BASELINE_ATTEMPTS, (reference, *tried)
+            _MAX_SAMPLED_BASELINE_DRAWS, (reference, *tried)
         ):
+            refused: list[Exception] = []
+            result: tuple[object, Sequence[object]] | None = None
             try:
                 result = self._run_baseline_config(
-                    config, "Sampled baseline config", shrink=False
+                    config, "Sampled baseline config", shrink=False, refused=refused
                 )
             except Exception as e:
                 if _baseline_failure_is_unrecoverable(e):
                     raise
                 e.__traceback__ = None
                 self.log.warning(f"Sampled baseline config {config} failed ({e})")
-                continue
-            cause = reference_error.__cause__ or reference_error
-            self.log.warning(
-                f"Using the sampled config {config} for the accuracy baseline; "
-                f"the autotuning reference config {reference} failed to run ({cause})"
+            # The ranks decide each sample alike, in one collective: a rank that
+            # decided alone could stop drawing where its peers go on, and each
+            # draw syncs a seed between them (``random_config``).  A rank whose
+            # run hit an unrecoverable error stopped above, without a collective.
+            outcomes = all_gather_object(
+                (result is not None, bool(refused)),
+                process_group_name=self.kernel.env.process_group_name,
             )
-            return result
+            if all(ran for ran, _ in outcomes):
+                assert result is not None
+                cause = reference_error.__cause__ or reference_error
+                self.log.warning(
+                    f"Using the sampled config {config} for the accuracy baseline; "
+                    f"the autotuning reference config {reference} failed to run "
+                    f"({cause})"
+                )
+                return result
+            if result is not None:
+                self.log.warning(
+                    f"Sampled baseline config {config} failed on a peer rank"
+                )
+            if not all(was_refused for _, was_refused in outcomes):
+                attempts += 1
+                if attempts == _MAX_SAMPLED_BASELINE_ATTEMPTS:
+                    break
         raise reference_error
 
     def _sampled_baseline_configs(
@@ -1938,6 +1987,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         *,
         shrink: bool = True,
         failures: list[Exception] | None = None,
+        refused: list[Exception] | None = None,
     ) -> tuple[object, Sequence[object]]:
         """Compile and run ``config`` on cloned arguments for the accuracy
         baseline: ``(output, args)``, the arguments as the run left them.
@@ -1952,13 +2002,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         (``_baseline_failure_is_unrecoverable``).  A config whose compile
         outruns the candidates' deadline or crashes the precompile subprocess
         fails the same way, before it runs here (``_compile_baseline_config``).
-        ``failures`` collects the error of each failed attempt."""
+        ``failures`` collects the error of each failed attempt, ``refused``
+        that of each attempt this process's code generation refused
+        (``_compile_baseline_config``)."""
         if failures is None:
             failures = []
         failure: tuple[Exception, Config, str] | None = None
         shrinks = 0
         while True:
-            compiled = self._compile_baseline_config(config)
+            compiled = self._compile_baseline_config(config, refused=refused)
             # A config that did not compile clones no arguments: after an
             # unrecoverable error the device may be in a bad state.
             new_args: Sequence[object] = (
@@ -2036,9 +2088,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             "to provide a custom baseline function (e.g. PyTorch eager implementation of your kernel)."
         ) from error
 
-    def _compile_baseline_config(self, config: Config) -> CompiledConfig | Exception:
+    def _compile_baseline_config(
+        self, config: Config, *, refused: list[Exception] | None = None
+    ) -> CompiledConfig | Exception:
         """Compile a baseline attempt's ``config``: the compiled function, or
         the error the attempt fails with (code generation's, say).
+        ``refused`` collects the error with which this process's code
+        generation refused the config (``_refused_in_codegen``): what this
+        returns can be a peer rank's failure instead
+        (``_shared_baseline_failure``).
 
         With a precompile pool the backend compile first runs as a
         candidate's does, in an ``autotune_precompile`` subprocess held to
@@ -2075,6 +2133,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             with _searching_candidates():
                 compiled = self.kernel.compile_config(config, allow_print=False)
         except Exception as e:
+            if refused is not None and _refused_in_codegen(e):
+                refused.append(e)
             if not pool or match_unrecoverable_runtime_error(e):
                 # No collective: the device may be in a bad state.
                 return e

@@ -649,9 +649,13 @@ def test_kernel_timer_resets_gradients_before_every_call(traced_windows) -> None
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    ("first_flush_ns", "next_flush_ns", "expected_ms"),
-    [(8_000, 8_000, 0.007), (65_000, 12_000, math.inf)],
-    ids=["stable-period", "faster-second-window"],
+    ("first_flush_ns", "next_flush_ns", "expected_windows", "expected_ms"),
+    [
+        (8_000, 8_000, [20, 301], 0.007),
+        (24_000, 8_000, [20, 146], 0.007),
+        (65_000, 12_000, [20, 63, 238], 0.007),
+    ],
+    ids=["stable-period", "few-settle-second-window", "faster-second-window"],
 )
 def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
     monkeypatch,
@@ -659,10 +663,15 @@ def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
     caplog,
     first_flush_ns: int,
     next_flush_ns: int,
+    expected_windows: list[int],
     expected_ms: float,
 ) -> None:
-    """Resize from the first trace's period. Even the longer second window
-    can end before warmup if its calls arrive much faster."""
+    """Resize from the first trace's period. A second window that settles
+    some calls, even fewer than half (few-settle-second-window: 12 of 64),
+    is read as before and is the last. Even the longer second window can
+    end before warmup if its calls arrive much faster; only then, with
+    neither session having settled a call (where the timer read inf), does
+    a third session, sized by the second's period, run."""
     trace = stand_in_trace(monkeypatch)
     # The estimate times five calls at 1 ms total; both first traces are
     # faster. No fixed retry size fits both cases: at 15 us/call it takes
@@ -686,10 +695,172 @@ def test_kernel_timer_resizes_a_window_whose_estimate_ran_long(
             return_mode="median",
             fixed_repetitions=None,
         )
-    assert len(traced_windows) == 2
-    assert traced_windows[1] > traced_windows[0]
+    # The estimate (0.2 ms per call) sizes the first window: 10 warmup and
+    # 10 timed calls, all inside the 2 ms warmup. The first window's traced
+    # period sizes the second: 15 us per call gives ceil(1.25 * 2 / 0.015) + 1
+    # = 168 warmup and int(2 / 0.015) = 133 timed calls, 72 us gives 36 and 27,
+    # which end inside the warmup at 19 us each; 19 us sizes the third at 133
+    # and 105.
+    assert traced_windows == expected_windows
     assert reading == pytest.approx(expected_ms)
     assert ("traced no settled call" in caplog.text) == math.isinf(expected_ms)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("held_call", "expected_windows", "expected_ms"),
+    [(15, [20], 0.007), (16, [20, 27], 0.007)],
+    ids=["five-settle", "four-settle"],
+)
+def test_kernel_timer_keeps_a_window_once_half_its_timed_calls_settle(
+    monkeypatch,
+    traced_windows,
+    caplog,
+    held_call: int,
+    expected_windows: list[int],
+    expected_ms: float,
+) -> None:
+    """The stable-period case above, with its first session held up once:
+    the session's ``held_call``-th call runs 3 ms, holding up the calls after
+    it as a host stall would on a device. Held before its last five calls,
+    half of its 10 timed calls settle past the warmup, enough for the one
+    window to time them. Held before its last four, too few settle: the
+    second session, sized by a traced period the hold stretched to 0.17 ms
+    per call (16 warmup and 11 timed calls, of 15 us each), ends inside the
+    warmup and settles none, and the first session's four settled calls are
+    the window's reading (no third session: the first one settled calls)."""
+    trace = stand_in_trace(monkeypatch)
+    calls = [0]
+
+    def candidate() -> None:
+        calls[0] += 1
+        # the estimate's calls, then the first session's
+        held = calls[0] == benchmarking._KERNEL_TIMER_ESTIMATE_CALLS + held_call
+        trace.launch("candidate", 3_000_000 if held else 7_000)()
+
+    with caplog.at_level(logging.WARNING, logger=benchmarking.__name__):
+        reading = benchmarking._do_bench_kernel_durations(
+            candidate,
+            trace.launch("flush", 8_000),
+            trace.device,
+            warmup=2,
+            rep=2,
+            quantiles=None,
+            return_mode="median",
+            fixed_repetitions=None,
+        )
+    assert traced_windows == expected_windows
+    assert reading == pytest.approx(expected_ms)
+    assert ("traced no settled call" in caplog.text) == math.isinf(expected_ms)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("quantiles", "expected"),
+    [([0.5], math.inf), ([0.2, 0.8], [math.inf, math.inf]), ([1.1], ValueError)],
+    ids=["one", "two", "out-of-range"],
+)
+def test_an_unreadable_window_reads_inf_at_every_quantile(
+    monkeypatch, quantiles: list[float], expected: object
+) -> None:
+    """A window whose trace does not split into its calls reads inf at every
+    quantile it is asked for (Triton's interpolated quantile of the lone inf
+    sample would be nan), in the shape ``_summarize_statistics`` returns, and
+    an out-of-range quantile still raises as for a readable window."""
+    trace = stand_in_trace(monkeypatch)
+    monkeypatch.setattr(benchmarking, "_kernel_trace_samples", lambda *args: None)
+
+    def read() -> object:
+        return benchmarking._do_bench_kernel_durations(
+            trace.launch("candidate", 7_000),
+            trace.launch("flush", 8_000),
+            trace.device,
+            warmup=2,
+            rep=2,
+            quantiles=quantiles,
+            return_mode="median",
+            fixed_repetitions=None,
+        )
+
+    if expected is ValueError:
+        with pytest.raises(ValueError, match="Quantiles"):
+            read()
+    else:
+        assert read() == expected
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("times", "quantiles", "return_mode", "expected"),
+    [
+        ([1.0, 9.0], [0.0], "mean", 1.0),
+        ([1.0, 9.0], None, "all", [1.0, 9.0]),
+        ([4.0, 1.0, 3.0, 2.0], [0.5], "median", 2.5),
+        ([1.0, 9.0], [0.25, 0.75], "min", [3.0, 7.0]),
+        ([3.0, 1.0, 2.0], None, "mean", 2.0),
+        ([3.0, 1.0, 4.0, 2.0], None, "median", 2.5),
+        ([3.0, 1.0, 2.0], None, "max", 3.0),
+    ],
+)
+def test_the_fallback_summary_is_tritons(
+    times: list[float],
+    quantiles: list[float] | None,
+    return_mode: str,
+    expected: object,
+) -> None:
+    """The timers that do not import Triton summarize their samples as
+    ``triton.testing._summarize_statistics`` does: quantiles win over the
+    mode and interpolate, and ``"all"`` returns the samples (the expected
+    values are Triton's, written out so the check runs without Triton)."""
+    reading = benchmarking._summarize_statistics_fallback(
+        list(times), quantiles, return_mode
+    )
+    if isinstance(expected, list):
+        assert list(reading) == pytest.approx(expected)
+    else:
+        assert reading == pytest.approx(expected)
+    with pytest.raises(ValueError, match="Quantiles"):
+        benchmarking._summarize_statistics_fallback(list(times), [1.5], return_mode)
+
+
+@pytest.mark.cpu_only
+def test_the_fallback_reads_an_unreadable_window_as_inf_at_a_quantile() -> None:
+    # do_bench_generic summarizes an unreadable window as the lone sample inf:
+    # at a quantile it reads inf (Triton's interpolation would read nan).
+    fallback = benchmarking._summarize_statistics_fallback
+    assert fallback([math.inf], [0.5], "median") == math.inf
+    assert list(fallback([math.inf], [0.2, 0.8], "mean")) == [math.inf, math.inf]
+
+
+@trace_test
+def test_kernel_timer_never_times_the_calls_of_its_estimate(
+    traced_windows, caplog
+) -> None:
+    """On a device: the estimate's calls sleep, so the windows are sized by
+    an estimate that ran long. How many windows follow, and whether the last
+    one settles a call, depends on when the host launches the calls (the
+    stand-in tests above pin each outcome), so this pins what holds either
+    way: no sleeping call is timed, and a window that settles none reads
+    infinite and says so."""
+    a = torch.randn(64, 64, device=DEVICE)
+    calls = [0]
+
+    def call() -> None:
+        calls[0] += 1
+        # the setup call and the estimate
+        if calls[0] <= 1 + benchmarking._KERNEL_TIMER_ESTIMATE_CALLS:
+            torch.cuda._sleep(5_000_000)
+        torch.mm(a, a)
+
+    with caplog.at_level(logging.WARNING, logger=benchmarking.__name__):
+        reading = benchmarking.do_bench(call, warmup=20, rep=20, l2_flush_mode="kernel")
+    assert len(traced_windows) in (1, 2, 3)
+    if reading == math.inf:
+        # only a window whose three sessions all settled none reads inf
+        assert len(traced_windows) == 3
+        assert "traced no settled call" in caplog.text
+    else:
+        assert reading < 1.0  # milliseconds: no sleeping call is timed
 
 
 @trace_test
@@ -875,7 +1046,7 @@ def released_pins(monkeypatch) -> list[torch.Tensor]:
 @trace_test
 @pytest.mark.parametrize("probe_long_kernel", [False, True])
 def test_search_timer_traces_every_window_it_is_asked_to(
-    traced_windows, released_pins, probe_long_kernel: bool
+    monkeypatch, traced_windows, released_pins, probe_long_kernel: bool
 ) -> None:
     """With ``trace_kernel_durations`` (a candidate of a search that settled
     on the trace timer, whose estimate also probes for long kernels; the
@@ -884,10 +1055,16 @@ def test_search_timer_traces_every_window_it_is_asked_to(
     work pinned were displaced. The search chose the timer, not the launch:
     a short and a long launch are both traced, in every call, so one config
     never reads on two scales. Without it every launch keeps the event timer
-    and L2 as it is."""
+    and L2 as it is.
+
+    Each window is counted where it starts (``_traced_candidate_window``),
+    and its reading must be one it split from the trace. How many profiling
+    sessions that took is the host's doing: a stall of a few milliseconds
+    inside the window's estimate resizes the window into a second session.
+    The test below pins one session a window where no stall stretches the
+    estimate. The bounds hold on a loaded host too: the trace reads device
+    time alone, and an event pair only grows when the host launches late."""
     small = torch.randn(64, device=DEVICE)
-    # (a few hundred microseconds on a B200: well clear of the short
-    # launch's event reading, which is mostly launch latency)
     large = torch.randn(2048, 2048, device=DEVICE)
 
     def short_call() -> None:
@@ -899,8 +1076,15 @@ def test_search_timer_traces_every_window_it_is_asked_to(
     short_call()
     long_call()
     torch.cuda.synchronize()
-    short_us, long_us = _event_reading_us(short_call), _event_reading_us(long_call)
-    assert long_us > 4 * short_us
+    short_us = _event_reading_us(short_call)
+    windows: list[object] = []
+    window = benchmarking._traced_candidate_window
+
+    def counted(*args: object, **kwargs: object) -> object:
+        windows.append(window(*args, **kwargs))  # type: ignore[arg-type]
+        return windows[-1]
+
+    monkeypatch.setattr(benchmarking, "_traced_candidate_window", counted)
 
     def reading_us(call: Callable[[], object], trace: bool) -> float:
         return 1000.0 * benchmarking.do_bench(  # pyrefly: ignore[unsupported-operation]
@@ -913,20 +1097,113 @@ def test_search_timer_traces_every_window_it_is_asked_to(
             trace_kernel_durations=trace,
         )
 
-    for window in range(1, 4):
-        traced = reading_us(short_call, True)
-        assert len(traced_windows) == window
+    def traced_us(call: Callable[[], object]) -> float:
+        sessions = len(traced_windows)
+        reading = reading_us(call, True)
+        # the window's own reading, split from the trace (None: the window
+        # fell back to the event timer)
+        window_ms = windows[-1]
+        assert isinstance(window_ms, float) and len(traced_windows) > sessions
+        assert reading == 1000.0 * window_ms
+        return reading
+
+    for count in range(1, 4):
+        traced = traced_us(short_call)
+        assert len(windows) == count
         # the 256 MB flush buffer, swept once before each window
-        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * window
+        assert [buffer.numel() for buffer in released_pins] == [1 << 26] * count
         # the kernel's own duration: an event pair also holds the launch latency
         assert 0.0 < traced < short_us
-    assert 0.0 < reading_us(long_call, True) < math.inf
-    assert len(traced_windows) == 4
+    # (a few hundred microseconds on a B200: far longer than the short launch)
+    assert 4 * traced < traced_us(long_call) < math.inf
+    assert len(windows) == 4
     assert len(released_pins) == 4
+    sessions = len(traced_windows)
     assert reading_us(short_call, False) >= traced
     assert reading_us(long_call, False) > 0.0
-    assert len(traced_windows) == 4
+    assert len(windows) == 4
+    assert len(traced_windows) == sessions
     assert len(released_pins) == 4
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("probe_long_kernel", [False, True])
+def test_search_timer_traces_each_window_once_where_its_estimate_holds(
+    monkeypatch, traced_windows, probe_long_kernel: bool
+) -> None:
+    """The windows of the test above on stand-in timestamps, where no stall
+    stretches the estimate: each window asked to be traced is one profiling
+    session, sized by its own launch, after one release of the flush's
+    buffer, and reads the call's own kernel; a window not asked keeps the
+    event timer, traces nothing and releases nothing."""
+    trace = stand_in_trace(monkeypatch)
+    # The stand-in device's clock: every launch takes its time and 10 ns, and
+    # an event pair reads the launches between its two records.
+    clock = [0]
+
+    def launch(name: str, nanoseconds: int) -> Callable[[], None]:
+        traced = trace.launch(name, nanoseconds)
+
+        def run() -> None:
+            clock[0] += nanoseconds + 10
+            traced()
+
+        return run
+
+    class Event:
+        def __init__(self, enable_timing: bool) -> None:
+            self.at = 0
+
+        def record(self) -> None:
+            self.at = clock[0]
+
+        def elapsed_time(self, end: Event) -> float:
+            return (end.at - self.at) / 1e6
+
+    device = SimpleNamespace(Event=Event, synchronize=lambda: None)
+    flush = launch("flush", 50_000)
+    runtime = pytest.importorskip("triton.runtime")
+    monkeypatch.setattr(
+        runtime.driver,
+        "_active",
+        SimpleNamespace(
+            get_device_interface=lambda: device,
+            get_empty_cache_for_benchmark=lambda: "buffer",
+            clear_cache=lambda buffer: flush(),
+        ),
+    )
+    released: list[object] = []
+    monkeypatch.setattr(benchmarking, "_release_l2_pins", released.append)
+    for name in ("HELION_AUTOTUNE_L2_FLUSH", "HELION_BENCHMARK_CUDAGRAPH"):
+        monkeypatch.delenv(name, raising=False)
+
+    def reading_ms(call: Callable[[], None], trace_window: bool) -> object:
+        return benchmarking.do_bench(
+            call,
+            return_mode="median",
+            warmup=1,
+            rep=20,
+            probe_long_kernel=probe_long_kernel,
+            pre_warmed=True,
+            trace_kernel_durations=trace_window,
+        )
+
+    short_call, long_call = launch("short", 2_000), launch("long", 300_000)
+    # A flushed short call reads 0.052 ms between events: its window traces
+    # ceil(1 / 0.052) = 20 warmup and int(20 / 0.052) = 384 timed calls, and
+    # every call from the 20th on settles. The long call's 0.35 ms: 3 and 57.
+    for window in range(1, 4):
+        assert reading_ms(short_call, True) == pytest.approx(0.002)
+        assert traced_windows == [404] * window
+        assert released == ["buffer"] * window
+    assert reading_ms(long_call, True) == pytest.approx(0.3)
+    assert traced_windows == [404, 404, 404, 60]
+    assert released == ["buffer"] * 4
+    # (an event pair here holds no launch latency: the call and its 10 ns)
+    assert reading_ms(short_call, False) == pytest.approx(0.00201)
+    assert reading_ms(long_call, False) == pytest.approx(0.30001)
+    assert traced_windows == [404, 404, 404, 60]
+    assert released == ["buffer"] * 4
 
 
 @trace_test

@@ -1621,24 +1621,39 @@ def _summarize_statistics_fallback(
     quantiles: list[float] | None,
     return_mode: str,
 ) -> float | tuple[float, ...]:
-    """Fallback statistics summarizer when triton.testing._summarize_statistics is unavailable."""
+    """Triton's ``triton.testing._summarize_statistics`` for the timers that
+    do not import Triton (``do_bench_generic``, Metal's): quantiles, when
+    given, win over ``return_mode`` and interpolate between the sorted
+    samples (one quantile alone, several as a list); ``"all"`` returns the
+    samples.  A quantile that falls on a sample reads that sample, where
+    Triton's ``0 * inf`` would read an infinite one (an unreadable window's
+    lone ``inf``) as nan."""
+    if quantiles is not None:
+        ordered = sorted(times)
+        last = len(ordered) - 1
+
+        def quantile(q: float) -> float:
+            if not 0 <= q <= 1:
+                raise ValueError("Quantiles must be in the range [0, 1]")
+            point = q * last
+            lower, upper = math.floor(point), math.ceil(point)
+            t = point - lower
+            if t == 0:
+                return ordered[lower]
+            return (1 - t) * ordered[lower] + t * ordered[upper]
+
+        readings = [quantile(q) for q in quantiles]
+        if len(readings) == 1:
+            return readings[0]
+        return cast("tuple[float, ...]", readings)
+    if return_mode == "all":
+        return cast("tuple[float, ...]", times)
     if return_mode == "min":
         return min(times)
     if return_mode == "max":
         return max(times)
     if return_mode == "mean":
         return statistics.mean(times)
-    if return_mode == "median":
-        return statistics.median(times)
-    # "all" mode
-    if quantiles is not None:
-        sorted_times = sorted(times)
-        n = len(sorted_times)
-        result = []
-        for q in quantiles:
-            idx = min(int(q * n), n - 1)
-            result.append(sorted_times[idx])
-        return tuple(result)
     return statistics.median(times)
 
 
@@ -2159,7 +2174,15 @@ def _do_bench_kernel_durations(
             raise KernelTraceUnreadable(f"kernel timer {reason}")
         # A finalist's window reads infinite, so it cannot win.
         _log.warning("kernel timer %s; the window reads inf", reason)
-        return summarized([math.inf])
+        reading = summarized([math.inf])
+        if quantiles is None:
+            return reading
+        # Triton's interpolated quantile of the lone inf sample is
+        # (1 - 0) * inf + 0 * inf, nan: each quantile reads inf, in the shape
+        # (and after the range check) of ``_summarize_statistics``.
+        if isinstance(reading, (list, tuple)):
+            return cast("float | tuple[float, ...]", [math.inf] * len(reading))
+        return math.inf
 
     def unsplit(events: list[_TraceEvent], calls: int) -> float | tuple[float, ...]:
         return unreadable(
@@ -2202,9 +2225,16 @@ def _do_bench_kernel_durations(
         settle_ms, n_warmup, n_repeat = 0.0, 0, fixed_repetitions
 
     # An estimate that ran long leaves too few settled calls: a second
-    # session is sized by the traced call period.
+    # session is sized by the traced call period.  A stall inside the first
+    # session can stretch that period until the second session ends inside
+    # the warmup too; only where neither session settled a call, a third one
+    # is sized by the second's period, so a window that reads today keeps
+    # its calls and its reading.
     samples: list[float] = []
-    for _session in range(2):
+    first_settled: list[float] = []
+    for session in range(3):
+        if session == 2 and (samples or first_settled):
+            break
         traced_calls = n_warmup + n_repeat
 
         def timed(count: int = traced_calls) -> None:
@@ -2224,6 +2254,8 @@ def _do_bench_kernel_durations(
         samples = [ms for began, ms in traced if began >= settled][:n_repeat]
         if len(samples) * 2 >= n_repeat:
             return summarized(samples)
+        if session == 0:
+            first_settled = samples
         period_ms = max(
             (traced[-1][0] - traced[0][0]) / 1e6 / max(1, traced_calls - 1), 1e-6
         )
@@ -2231,8 +2263,12 @@ def _do_bench_kernel_durations(
         # a little faster than this one's
         n_warmup = math.ceil(1.25 * settle_ms / period_ms) + 1
         n_repeat = min(_KERNEL_TIMER_MAX_CALLS, max(1, int(rep / period_ms)))
-    if samples:
-        return summarized(samples)
+    # The last session's settled calls; where the second settled none after
+    # a stall stretched its period, the first session's settled calls are
+    # still readings of the same window.
+    readings = samples or first_settled
+    if readings:
+        return summarized(readings)
     return unreadable("traced no settled call")
 
 
