@@ -719,13 +719,15 @@ def _seeds(bound: BoundKernel, packet: int) -> list[dict[str, object]]:
 
 def _load_packet_seeds(bound: BoundKernel) -> list[dict[str, object]]:
     """The seeds with the packets on the load's tile: the only ones that
-    name a loop order without a lane unroll (the store-packet seeds), a
-    store policy (the batched ones) or a CTAs-per-SM minimum (the wide-row
-    seeds of the pointwise heuristic)."""
+    name a loop order and lane layouts without a lane unroll (the
+    store-packet seeds), a store policy (the batched ones) or a CTAs-per-SM
+    minimum (the wide-row seeds of the pointwise heuristic).  The pointwise
+    heuristic's row tiles name a loop order and no lane layouts."""
     return [
         dict(seed.config)
         for seed in bound.config_spec.compiler_seed_configs
         if "loop_orders" in seed.config
+        and "cute_lane_layouts" in seed.config
         and not {"cute_lane_unroll", "cute_store_policy", "cute_min_blocks_per_mp"}
         & set(seed.config)
     ]
