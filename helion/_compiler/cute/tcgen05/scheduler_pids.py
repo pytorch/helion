@@ -2184,7 +2184,7 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
         if self._tcgen05_uses_staged_work_tile_mailbox() and not omit_shared_loop:
             raise exc.InvalidConfig(
-                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY}=2 requires omitted "
+                f"{TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY} > 1 requires omitted "
                 "shared-loop full role-local scheduler codegen"
             )
         if use_role_local_body:
@@ -2599,11 +2599,11 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
             )
             plan = self._tcgen05_plan()
             assert plan is not None and (
-                (plan.is_clc_persistent and plan.cluster_m > 1)
+                plan.is_clc_persistent
                 or self._scheduler_family() is SchedulerFamily.GROUPED_MAILBOX
             ), (
-                "staged work-tile mailbox is only validated for clustered CLC "
-                "and the grouped N,M worklist scheduler"
+                "staged work-tile mailbox is only validated for the CLC "
+                "scheduler and the grouped N,M worklist scheduler"
             )
             stage_count = self._tcgen05_sched_stage_count()
             alloc_extent = f"cutlass.Int32({field_count * stage_count})"

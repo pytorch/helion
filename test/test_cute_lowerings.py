@@ -9624,7 +9624,8 @@ class TestCuteLowerings(unittest.TestCase):
             )
 
     def test_tcgen05_sched_stage_count_config_validation(self) -> None:
-        """Two-stage sched mailbox is restricted to clustered CLC scheduling."""
+        """A staged sched mailbox is restricted to role-local CLC scheduling
+        of one CTA or of a 256-row CTA pair."""
 
         config_spec = ConfigSpec(backend=CuteBackend())
         with self.assertRaisesRegex(

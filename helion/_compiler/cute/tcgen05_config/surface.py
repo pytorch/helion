@@ -148,6 +148,8 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CHOICES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_SEARCH_CHOICES
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
+from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
 from ..tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
@@ -919,13 +921,44 @@ def _plain_clc_persistence_search_enabled(state: CuteTcgen05Config) -> bool:
     probe pairs) and on the deep-AB edge family (bf16 5000^3: 883 vs 859),
     matching quack's is_dynamic_persistent=True default. The aux families
     keep their own aux-TMA/CLC regimes.
+
+    Batched GEMMs (a leading batch axis that only offsets each tile's TMA
+    source) over whole 256x256 pair tiles take it too, with a staged
+    work-tile mailbox (``TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT``): their
+    output-bound tiles finish at uneven rates as well (GB300, of QuACK in
+    one process: bf16 32 x 4096x4096x128 on the 256x256 pair 1.006 / 0.994
+    burst / sustained against the static schedule's 0.993 / 0.975; 384 x
+    512x512x64 0.984-0.988 against the static pick's 0.970-0.972).  Other
+    batched shapes, whose pair tiles the CLC candidates
+    (``repair._is_validated_clc_persistence_search_candidate``) do not run,
+    keep their static search, and a grouped GEMM's passthrough is its group
+    loop, scheduled by its own families.
     """
     constraints = state.cluster_m2_search_constraints
     return (
         not state.aux_kernel_detected
-        and not state.matmul_has_leading_passthrough
+        and (
+            not state.matmul_has_leading_passthrough or _batched_whole_pair_tiles(state)
+        )
         and constraints is not None
         and not constraints.one_wave_only
+    )
+
+
+def _batched_whole_pair_tiles(state: CuteTcgen05Config) -> bool:
+    """A batched (not grouped) GEMM whose matrices are whole 256x256 CTA-pair
+    tiles."""
+    extents = state.matmul_compile_time_static_extents
+    if state.grouped_worklist_smem_facts is not None or extents is None:
+        return False
+    m, n, _k = extents
+    return (
+        isinstance(m, int)
+        and isinstance(n, int)
+        and m > 0
+        and n > 0
+        and m % TCGEN05_TWO_CTA_BLOCK_M == 0
+        and n % TCGEN05_TWO_CTA_BLOCK_N == 0
     )
 
 
