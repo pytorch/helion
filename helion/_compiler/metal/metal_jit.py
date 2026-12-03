@@ -39,6 +39,7 @@ import dataclasses
 import functools
 import inspect
 import itertools
+from itertools import starmap
 import math
 import textwrap
 import types
@@ -98,6 +99,14 @@ from .reduction import TG_BUFFER_GLOBAL_PREFIX
 from .reduction import group_path
 from .reduction import group_scratch_slots
 from .tile_sharing import share_tiles
+from .topk import TOPK_PREAMBLE
+from .topk import TOPK_SITE_GLOBAL_PREFIX
+from .topk import Layout as TopkLayout
+from .topk import Site as TopkSite
+from .topk import check_scratch as check_topk_scratch
+from .topk import layout as topk_layout
+from .topk import site_msl
+from .topk import site_scratch_slots as topk_scratch_slots
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -541,8 +550,15 @@ def _generate_msl_kernel(
         FRAGMENT_LOWERING,
         REGISTER_LOWERING,
     )
+    topk_inits = frozenset(
+        f"{fn_globals[name][0]}_init"  # type: ignore[index]
+        for name in fn_globals
+        if name.startswith(TOPK_SITE_GLOBAL_PREFIX)
+    )
     body_stmts = widen_bfloat_lane_arrays(
-        jam_lanes_into_loops(unroll_lane_folds(body_stmts, names_read))
+        jam_lanes_into_loops(
+            unroll_lane_folds(body_stmts, names_read), selections=topk_inits
+        )
     )
     body_stmts = round_bf16_scalar_casts(
         body_stmts,
@@ -564,8 +580,10 @@ def _generate_msl_kernel(
     reduction_at = preamble_at = None
     referenced = names_in(body_stmts)
     reduction_sites = _reduction_sites(fn_globals, referenced, layout)
+    topk_sites = _topk_sites(fn_globals, referenced, layout)
+    _check_selections_run_once(body_stmts, topk_inits)
     body_stmts, threadgroup_buffers = _threadgroup_buffers(
-        body_stmts, fn_globals, referenced, reduction_sites, layout
+        body_stmts, fn_globals, referenced, reduction_sites, layout, topk_sites
     )
     tensor_types = {n: DTYPE_TO_METAL[d] for n, d in tensor_dtypes.items()}
     body_stmts = fuse_multiply_adds(
@@ -606,6 +624,9 @@ def _generate_msl_kernel(
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
         msl_parts.extend(("", "", REDUCTION_PREAMBLE))
+    if topk_sites:
+        msl_parts.append(TOPK_PREAMBLE)
+        msl_parts.extend(starmap(site_msl, topk_sites.values()))
     uses_mpp, uses_fragments, uses_registers = _matmul_kinds(body_stmts)
     if uses_fragments:
         msl_parts.append("#include <metal_simdgroup_matrix>")
@@ -993,12 +1014,65 @@ def _reduction_sites(
     return sites
 
 
+def _topk_sites(
+    fn_globals: dict[str, object],
+    referenced: set[str],
+    threads_per_threadgroup: tuple[int, int, int] | None,
+) -> dict[str, tuple[TopkSite, TopkLayout]]:
+    """Each ``torch.topk`` site the body calls and its layout at the launch
+    (``topk.layout``); written by ``topk.codegen_topk_metal`` as generated
+    module-level globals, like the reduction sites."""
+    sites: dict[str, tuple[TopkSite, TopkLayout]] = {}
+    for name in sorted(fn_globals):
+        if not name.startswith(TOPK_SITE_GLOBAL_PREFIX):
+            continue
+        site_name, axis, span, k, largest, dtype = fn_globals[name]  # type: ignore[misc]
+        if f"{site_name}_push" not in referenced:
+            continue
+        assert threads_per_threadgroup is not None
+        site = TopkSite(
+            str(site_name),
+            int(axis),
+            int(span),
+            int(k),
+            bool(largest),
+            getattr(torch, str(dtype)),
+        )
+        lay = topk_layout(site.axis, site.span, threads_per_threadgroup)
+        check_topk_scratch(site, lay)
+        sites[site.name] = (site, lay)
+    return sites
+
+
+def _check_selections_run_once(body: list[ast.stmt], inits: frozenset[str]) -> None:
+    """Refuse a body in which a lane jam copied a ``torch.topk`` selection
+    per lane (an MPP op's jam around it): the copies would share the site's
+    threadgroup scratch, and the reads after them see one copy's results."""
+    starts = Counter(
+        node.func.id
+        for stmt in body
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in inits
+    )
+    if copied := sorted(name for name, count in starts.items() if count > 1):
+        raise exc.BackendUnsupported(
+            "metal",
+            f"a lane loop jammed around an MPP op copies torch.topk's selection "
+            f"({copied[0].removesuffix('_init')}) once per lane, and the copies "
+            "would share its threadgroup scratch; give the selection's rows "
+            "their own threads (smaller tiles, more num_warps)",
+        )
+
+
 def _threadgroup_buffers(
     body_stmts: list[ast.stmt],
     fn_globals: dict[str, object],
     referenced: set[str],
     reduction_sites: dict[str, tuple[str, int]],
     threads_per_threadgroup: tuple[int, int, int] | None,
+    topk_sites: dict[str, tuple[TopkSite, TopkLayout]],
 ) -> tuple[list[ast.stmt], list[tuple[str, str, int]]]:
     """Collect ``(name, metal_dtype, slots)`` scratch declarations to hoist,
     with MPP tiles that are never live together sharing one
@@ -1028,6 +1102,9 @@ def _threadgroup_buffers(
     def slots(buf_slots: int | str) -> int:
         if isinstance(buf_slots, int):
             return buf_slots
+        if (site_name := buf_slots.partition(".")[0]) in topk_sites:
+            site, lay = topk_sites[site_name]
+            return topk_scratch_slots(site, lay, buf_slots.partition(".")[2])
         path, axis = reduction_sites[buf_slots]
         assert threads_per_threadgroup is not None
         return max(1, group_scratch_slots(path, threads_per_threadgroup, axis))
@@ -1054,7 +1131,12 @@ def _threadgroup_buffers(
         raise exc.BackendUnsupported(
             "metal",
             f"reduction scratch and MPP staging need {used()} bytes of "
-            f"threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})",
+            f"threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            + (
+                f", the scratch of {len(topk_sites)} torch.topk selection(s) included"
+                if topk_sites
+                else ""
+            ),
         )
     return body_stmts, buffers()
 
