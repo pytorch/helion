@@ -5776,6 +5776,7 @@ def _(state: CodegenState) -> ast.AST:
                         site.index_exprs,
                         site.mask_expr,
                         site=store_site,
+                        lane_pos=lane_axis_pos,
                     )
                 )
                 base_ptr_override: str | None = None
@@ -6390,7 +6391,7 @@ def _cute_component_lane_extent(
         or strategy.mma_mode
         or block_id not in strategy.block_ids
         or block_id in strategy.inactive_block_ids
-        or strategy.lane_context(block_id).cluster_n > 1
+        or strategy.lane_cluster_n(block_id) > 1
     ):
         return None
     lane_var = strategy._lane_var_by_block.get(block_id)
@@ -7204,7 +7205,7 @@ def _cute_lane_base_is_vec_aligned(
         return False
     if strategy._elements_per_thread_for_block(block_id) % vec_width != 0:
         return False
-    cluster_n = strategy.lane_context(block_id).cluster_n
+    cluster_n = strategy.lane_cluster_n(block_id)
     if cluster_n > 1 and (static_block // cluster_n) % vec_width != 0:
         return False
     return _cute_tile_begins_at_multiple(owner, block_id, vec_width)
@@ -9380,6 +9381,21 @@ def _cute_scalar_load_through_pointer(
     return f"({pointer}).load()"
 
 
+def cute_first_unit_stride_dim(tensor: torch.Tensor) -> int | None:
+    """The first dim of ``tensor`` with a plain ``int`` stride of 1 (a
+    symbolic stride is not specialized here), or None: the dim along which
+    ``_cute_sinkable_tile_wrapper`` takes a tile access as a packet.  A seed
+    that counts on that packet asks for the same dim."""
+    return next(
+        (
+            dim
+            for dim in range(tensor.ndim)
+            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
+        ),
+        None,
+    )
+
+
 def _cute_sinkable_tile_wrapper(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -9424,15 +9440,7 @@ def _cute_sinkable_tile_wrapper(
         or "None" in index_exprs
     ):
         return None
-    # A plain ``int`` stride of 1: a symbolic stride is not specialized here.
-    stride1_dim = next(
-        (
-            dim
-            for dim in range(tensor.ndim)
-            if isinstance(tensor.stride(dim), int) and tensor.stride(dim) == 1
-        ),
-        None,
-    )
+    stride1_dim = cute_first_unit_stride_dim(tensor)
     if stride1_dim is None:
         return None
     tensor_dim = 0

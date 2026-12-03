@@ -950,6 +950,12 @@ def _cute_register_reduction_unroll_vec_store(
     compile-time list and flushes them with one packet helper after the V-loop
     instead of V scalar stores.
 
+    ``index_exprs[lane_axis_pos]`` is the reduction's coordinate, which the
+    flush takes at the lane base (``CuteVectorAccess.lane_axis_pos``): the
+    last entry for a row-major tensor, an earlier one where the tensor's
+    stride-1 dim is not its last (``dst[:, tile]`` of a column-major view,
+    ``out[tile, :, 0]`` ahead of a unit dim).
+
     ``mask_expr`` predicates the whole flush, so the caller passes only terms
     that are uniform across the V lanes: an outer row mask, the chunk-level
     bounds mask of a roll whose extent is a multiple of V, or the whole-chunk
@@ -1026,16 +1032,12 @@ def _cute_register_tile_unroll_vec_hoist(
     vec_lane_var = context.vec_lane_var
     assert vec_lane_var is not None
     emitter = LanePacketEmitter(context)
-    if context.flat_multi:
-        lane_pos = -1
-    else:
-        # The position is the last entry for a row-major lhs, or the recorded
-        # position for a K-major rhs.
-        lane_pos = (
-            lane_axis_pos
-            if lane_axis_pos is not None
-            else context.lane_axis(index_exprs)
-        )
+    # The position is the last entry for a row-major lhs, or the recorded
+    # position for a K-major rhs.
+    axis_pos = (
+        lane_axis_pos if lane_axis_pos is not None else context.lane_axis(index_exprs)
+    )
+    lane_pos = -1 if context.flat_multi else axis_pos
     base_ptr_expr = emitter.base_pointer(
         tensor_name, index_exprs, lane_pos, lane_base_expr, flat_rows
     )
@@ -1079,6 +1081,7 @@ def _cute_register_tile_unroll_vec_hoist(
             hoist_stmt,
             mask_expr,
             signed_byte_site,
+            lane_pos=axis_pos,
         )
     zero_filled = (
         hoist_var in state.device_function.cute_state.lanes.zero_filled_packets

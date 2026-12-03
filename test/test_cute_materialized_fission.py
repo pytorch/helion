@@ -22,6 +22,7 @@ from helion._compiler.cute.promote_output_axis import _access_tensor
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.target_facts import TargetFacts
 from helion._compiler.device_ir import ForLoopGraphInfo
+from helion._compiler.zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
 from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing.cute_codegen import _HostModules
@@ -90,6 +91,19 @@ def _pointwise_pair(
             middle[row, column] = x[row, column] + 1
         for column in hl.tile(columns):
             out[row, column] = middle[row, column] * scale
+    return out, middle
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _zero_filled_pointwise_pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    rows, columns = x.shape
+    middle = torch.zeros_like(x)
+    out = torch.zeros_like(x)
+    for row in hl.tile(rows):
+        for column in hl.tile(columns):
+            middle[row, column] = x[row, column] + 1
+        for column in hl.tile(columns):
+            out[row, column] = middle[row, column] * 2
     return out, middle
 
 
@@ -626,6 +640,49 @@ def test_general_pointwise_program_and_default_arguments() -> None:
     module = modules.load(source)
     compiled = getattr(module, bound.kernel.name)
     assert inspect.signature(compiled).parameters["scale"].default == 2
+
+
+def test_dependent_launch_stages_leave_zero_fills_to_the_wrapper() -> None:
+    # ``cute_pdl`` launches a kernel's surviving zero fills as fill kernels.
+    # A stage sees the whole host prelude beside its own root: to the second
+    # stage ``middle`` is a zero-filled tensor it only loads.  A fill kernel
+    # launched there would zero what the first stage stored.  The wrapper
+    # allocates and fills the shared tensors once, and no stage fills again.
+    bound = _bind(_zero_filled_pointwise_pair, torch.empty(13, 37))
+    with _cpu_target():
+        config = bound.config_spec.default_config()
+        source = bound.to_code(
+            helion.Config.from_dict({**config.config, "cute_pdl": True})
+        )
+    assert ZERO_FILL_KERNEL_PREFIX not in source
+    (wrapper,) = [
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == bound.kernel.name
+    ]
+    allocations = [
+        ast.unparse(statement)
+        for statement in wrapper.body
+        if isinstance(statement, ast.Assign)
+    ]
+    # Once, whichever factory the dead-fill proof leaves it (the first region
+    # writes all of ``middle``).
+    assert sum(text.startswith("middle = torch.") for text in allocations) == 1
+    stages = _sources(source)
+    assert len(stages) == 2
+    for index, stage in enumerate(stages):
+        kernel = f"_helion__zero_filled_pointwise_pair__region_{index}"
+        assert stage.count("_launcher(") == 1
+        assert f"_launcher({kernel}," in stage
+        assert f"{kernel}._helion_cute_use_pdl = True" in stage
+        # Each stage's kernel waits for the launch before it ahead of
+        # everything else.
+        (definition,) = [
+            node
+            for node in ast.parse(stage).body
+            if isinstance(node, ast.FunctionDef) and node.name == kernel
+        ]
+        assert ast.unparse(definition.body[0]) == "cute.arch.griddepcontrol_wait()"
 
 
 @pytest.mark.parametrize(

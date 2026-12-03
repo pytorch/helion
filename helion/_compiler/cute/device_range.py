@@ -20,6 +20,12 @@ if TYPE_CHECKING:
     from ..device_function import DeviceFunction
 
 
+INT32_RANGE_MESSAGE = (
+    "nested CuTe tile range bounds and the magnitude of the step must fit "
+    "signed Int32; the step must be nonzero"
+)
+
+
 def needs_wide_increment(begin: object, end: object, step: object) -> bool:
     """CuTe walks descending ranges as ascending ranges from end to begin."""
     if not isinstance(step, int):
@@ -42,7 +48,7 @@ def int32_range_guard(
     env = CompileEnvironment.current()
     hi = 2**31 - 1
     checks = []
-    message = "nested CuTe tile range bounds and the magnitude of the step must fit signed Int32; the step must be nonzero"
+    message = INT32_RANGE_MESSAGE
     for bound, value, step in operands:
         # CuTe normalizes a descending loop by negating its step in Int32.
         lo = -hi if step else -hi - 1

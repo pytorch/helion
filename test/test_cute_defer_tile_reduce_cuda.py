@@ -1,6 +1,7 @@
 """GPU tests: ``cute_defer_tile_reduce`` sums every element once, whichever
 way the rows' threads are laid out: exactly where every partial sum is exact,
-and within the rounding of another summation order otherwise."""
+and within the rounding of another summation order otherwise; and a loop that
+runs no tile leaves its carry as it was, a ``-0.0`` included."""
 
 from __future__ import annotations
 
@@ -10,6 +11,8 @@ import torch
 import helion
 from helion._testing import DEVICE
 from helion._testing.split_reduction_kernels import SPLIT_CONFIG
+from helion._testing.split_reduction_kernels import bounded_column_sums
+from helion._testing.split_reduction_kernels import bounded_column_sums_reference
 from helion._testing.split_reduction_kernels import cross_thread_combines
 from helion._testing.split_reduction_kernels import split_column_sums
 from helion._testing.split_reduction_kernels import split_column_sums_reference
@@ -19,7 +22,9 @@ from helion._testing.split_reduction_kernels import split_column_sums_reference
 _ROWS, _ROWS_PER_SPLIT = 4700, 600
 
 
-@pytest.mark.parametrize(
+# The row threads of a tile on one warp, on sixteen warps (they combine
+# through shared memory), and on one warp without the vector-loop sink.
+_LAYOUTS = pytest.mark.parametrize(
     "layout",
     [
         {},
@@ -32,6 +37,9 @@ _ROWS, _ROWS_PER_SPLIT = 4700, 600
     ],
     ids=["one_warp", "shared_memory", "unsunk"],
 )
+
+
+@_LAYOUTS
 def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
     config = {**SPLIT_CONFIG, **layout}
     kernels = [
@@ -74,3 +82,37 @@ def test_deferred_sums_add_every_row_once(layout: dict[str, object]) -> None:
             kernel(x, y, _ROWS_PER_SPLIT), expected, strict=True
         ):
             torch.testing.assert_close(actual.double(), reference, rtol=1e-4, atol=1e-3)
+
+
+@_LAYOUTS
+def test_a_deferred_loop_that_runs_no_tile_keeps_its_carry(
+    layout: dict[str, object],
+) -> None:
+    kernel = helion.kernel(
+        bounded_column_sums.fn,
+        backend="cute",
+        static_shapes=True,
+        config=helion.Config.from_dict(
+            {**SPLIT_CONFIG, **layout, "cute_defer_tile_reduce": True}
+        ),
+    )
+    torch.manual_seed(0)
+    # Small integers: every partial sum is exact in fp32.  The first column
+    # is zero, so its sums are +0.0 wherever a row was added.
+    x = torch.randint(-4, 5, (8, 600, 64), device=DEVICE).to(torch.bfloat16)
+    x[:, :, 0] = 0
+    bound = kernel.bind((x, 600))
+    code = bound.to_code(bound.config_spec.normalized_config(kernel.configs[0]))
+    # The combine stands after the row loop, where a loop that ran no tile
+    # reaches it as well.
+    assert cross_thread_combines(code) == (0, 1)
+    # A bound of 0 runs no tile and leaves the carry at its -0.0, which adding
+    # the combined +0.0 would turn into +0.0; one of 5 runs a partial tile.
+    # The bound is a runtime value: one compiled kernel serves all three.
+    for limit in (0, 5, 600):
+        assert kernel.bind((x, limit)) is bound
+        actual = kernel(x, limit)
+        expected = bounded_column_sums_reference(x, limit)
+        assert torch.equal(actual, expected)
+        assert torch.equal(torch.signbit(actual), torch.signbit(expected))
+        assert bool(torch.signbit(actual).all()) == (limit == 0)
