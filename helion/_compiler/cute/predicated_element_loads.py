@@ -92,7 +92,7 @@ import torch
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from ...language.memory_ops import load
-from ..indexing_strategy import subscript_index_scale
+from ..indexing_strategy import subscript_index_chain
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import is_trace_time_test
 from ._ast_pass_utils import loop_target_names
@@ -129,8 +129,11 @@ def has_masked_gather_sites(env: CompileEnvironment, device_ir: DeviceIR) -> boo
     such a load takes no packets, so its lanes are single elements under
     that mask, the loads ``predicate_element_loads`` rewrites.  Structure
     only, so ``cute_predicated_element_loads`` is offered at every shape of
-    such a kernel.  Only a row offset and a tile index of the subscript's
-    rank take the offer away (``broadcast_terms=False``): a 1-D tile index
+    such a kernel: a multiplier written into the kernel makes a scaled
+    coordinate whatever its value, 1 included
+    (``indexing_strategy.subscript_index_chain``).
+    Only a row offset and a tile index of the subscript's rank take the
+    offer away (``broadcast_terms=False``): a 1-D tile index
     added to a row of higher rank (helion.inductor's flat subscripts) keeps
     it, and with it the search space such kernels had, although
     ``cute_vloop_sink`` loads that gather in packets as well; the offer
@@ -157,8 +160,10 @@ def has_masked_gather_sites(env: CompileEnvironment, device_ir: DeviceIR) -> boo
                 and isinstance(last.meta.get("val"), torch.Tensor)
             ):
                 continue
-            tile, scale = subscript_index_scale(env, last)
-            if tile is not None and scale == 1:
+            # A written multiplier is a scale whatever its value: static
+            # shapes trace a host value such as ``x.size(0) // 128`` as one.
+            tile, scale, multiplied = subscript_index_chain(env, last)
+            if tile is not None and scale == 1 and not multiplied:
                 continue
             tensor = node_tensor(node.args[0])
             if (
