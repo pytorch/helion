@@ -269,6 +269,61 @@ def affine_mm_f16(
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def affine_swiglu_f16(
+    x: torch.Tensor, w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor
+) -> torch.Tensor:
+    """silu(g) * u for [g | u] = x @ W.T, W :func:`affine_mm_f16`'s weight in
+    int16 words with its first N / 2 rows the gate's (an MLP's fused gate and
+    up projection): the gate's and the up projection's ops side by side over
+    the same x tiles, whose results the epilogue reads together at each
+    element (partners, ``mpp_matmul._classify_partner_uses``)."""
+    m, k = x.size()
+    n2, kw = w.size()
+    n = n2 // 2
+    bits = 16 * kw // k
+    group = k // scales.size(1)
+    mask = (1 << bits) - 1
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc_g = hl.zeros([tile_m, tile_n], dtype=F32)
+        acc_u = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            up = (tile_n.index + n)[:, None]
+            bit = tile_k.index * bits
+            grp = tile_k.index // group
+            word = (bit // 16)[None, :]
+            shift = (bit % 16)[None, :]
+            nxt = torch.clamp(bit // 16 + 1, max=kw - 1)
+            lo_g = w[tile_n, bit // 16].to(torch.int32) & 0xFFFF
+            hi_g = w[tile_n, nxt].to(torch.int32) & 0xFFFF
+            lo_u = w[up, word].to(torch.int32) & 0xFFFF
+            hi_u = w[up, nxt[None, :]].to(torch.int32) & 0xFFFF
+            q_g = ((lo_g | (hi_g << 16)) >> shift) & mask
+            q_u = ((lo_u | (hi_u << 16)) >> shift) & mask
+            deq_g = q_g.to(F32) * scales[tile_n, grp].to(F32) + biases[tile_n, grp].to(
+                F32
+            )
+            deq_u = q_u.to(F32) * scales[up, grp[None, :]].to(F32) + biases[
+                up, grp[None, :]
+            ].to(F32)
+            acc_g = torch.addmm(acc_g, x[tile_m, tile_k], deq_g.to(x.dtype).T)
+            acc_u = torch.addmm(acc_u, x[tile_m, tile_k], deq_u.to(x.dtype).T)
+        g = acc_g.to(x.dtype)
+        u = acc_u.to(x.dtype)
+        out[tile_m, tile_n] = g * torch.sigmoid(g) * u
+    return out
+
+
+def swiglu_reference(args: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """:func:`affine_swiglu_f16` in float64 on the CPU, the weight rounded to
+    half as its ops round it."""
+    full = affine_reference(args, torch.float16)
+    n = full.size(1) // 2
+    g, u = full[:, :n], full[:, n:]
+    return g * torch.sigmoid(g) * u
+
+
 def affine_args(
     bits: int,
     group: int,
