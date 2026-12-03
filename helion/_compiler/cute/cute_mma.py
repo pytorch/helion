@@ -14564,11 +14564,15 @@ def _emit_mma_pipeline(
         # same three values a layout override sets, so the plan, the store
         # body and the wrapper's TMA store box agree). The strict normalizer
         # (``epi_subtile_refusal``) admits the knob on the 16-bit default-layout
-        # static-full tile only, with no layout override beside it; whether
-        # that tile takes the TMA-store epilogue is the plan's fact
-        # (``tcgen05_use_tma_store_epilogue`` also needs the output's TMA
-        # legality, which no validator sees), so the knob fails closed here
-        # on the SIMT store body. The layout-override surface alone (not the
+        # static-full tile, and on the partial tiles of an output-edge GEMM's
+        # plain identity store on the persistent 256-row pair
+        # (``repair._partial_output_pair_tiles``), with no layout override
+        # beside it; whether that tile takes the TMA-store epilogue is the
+        # plan's fact (``tcgen05_use_tma_store_epilogue`` also needs the
+        # output's TMA legality, which no validator sees, and on an output
+        # edge ``tcgen05_use_output_edge_tma_store_for_full_tiles``, which
+        # also needs its SMEM fit), so the knob fails closed here on the
+        # SIMT store body. The layout-override surface alone (not the
         # subtile knob below) takes the explicit-store family's no-unroll K
         # loop.
         tcgen05_explicit_epi_tile_overrides = tcgen05_explicit_epi_tile_configured

@@ -623,6 +623,30 @@ TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES = 12
 # (one CTA an SM); 2048 x 1x4096x128 with a K-major b (cuBLASLt 298.8 /
 # 296.4) on its K loop's two 298.4 / 296.0, on four 451.2 / 448.9.
 TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES = 4
+# The epilogue of the CTA-pair seed twins of a plain GEMM whose output rows
+# straddle L2 lines (``seeds.straddled_row_store_seed_configs``): 64-column
+# subtiles, two to a round.
+TCGEN05_STRADDLED_ROW_SUBTILE_N = 64
+TCGEN05_STRADDLED_ROW_ROUND_SUBTILES = 2
+# Bytes per L2 line, the granule a row of whole lines fills: a row off it
+# splits lines between the TMA store rows of neighbouring output rows
+# (``tcgen05_rows_straddle_l2_lines``).
+TCGEN05_L2_LINE_BYTES = 128
+# The row alignment a TMA descriptor needs (global strides in 16-byte units).
+TCGEN05_TMA_ROW_ALIGN_BYTES = 16
+
+
+def tcgen05_rows_straddle_l2_lines(row_bytes: int) -> bool:
+    """Whether output rows of ``row_bytes`` bytes are rows the TMA store
+    addresses (a ``TCGEN05_TMA_ROW_ALIGN_BYTES`` multiple) that are not a
+    whole number of L2 lines, so most rows start inside a line (bf16 N =
+    50264: 100528-byte rows, 48 bytes past a line)."""
+    return (
+        row_bytes % TCGEN05_TMA_ROW_ALIGN_BYTES == 0
+        and row_bytes % TCGEN05_L2_LINE_BYTES != 0
+    )
+
+
 # N tile ceiling of a batched 16-bit GEMM one 64-row tile tall over a short K
 # loop (``search_plan.tcgen05_one_row_tile_batched_narrow_n``).
 TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N = 64

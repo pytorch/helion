@@ -3846,7 +3846,11 @@ def aux_fragment_hoist_admissible(
 
 
 def _standard_tma_epilogue_schedule_refusal(
-    state: CuteTcgen05Config, config: dict[str, object], *, region: int | None = None
+    state: CuteTcgen05Config,
+    config: dict[str, object],
+    *,
+    region: int | None = None,
+    partial_output_tiles: bool = False,
 ) -> str | None:
     """Why ``config`` is not the standard role-local TMA-store epilogue.
 
@@ -3857,7 +3861,11 @@ def _standard_tma_epilogue_schedule_refusal(
     TMA store, register (SIMT) auxiliary reads, static full tiles of a
     rank-2 row-major output and -- clustered -- the 256-row CtaGroup.TWO
     pair. Every other family (grouped, store or C-input warps, the
-    diagnostic layouts) keeps its own epilogue.  A materialized chain's
+    diagnostic layouts) keeps its own epilogue. ``partial_output_tiles``
+    also admits the partial tiles of an output-edge GEMM's plain identity
+    store on the persistent 256-row 2x1 pair, which stores every tile
+    through the clipping TMA store (``_partial_output_pair_tiles``).  A
+    materialized chain's
     GEMM launches run this schedule each (``region``: the launch judged,
     as ``region_launch_config`` projects it); judged on the whole-kernel
     config of a chain (``region`` None) the knobs are refused, as the
@@ -3915,6 +3923,10 @@ def _standard_tma_epilogue_schedule_refusal(
     bm, bn, bk = cast("int", bm), cast("int", bn), cast("int", bk)
     if not facts._static_full_tiles(
         state, bm=bm, bn=_stored_block_n(config, bn), bk=bk, region=region
+    ) and not (
+        partial_output_tiles
+        and region is None
+        and _partial_output_pair_tiles(state, config, bm=bm, bk=bk)
     ):
         return "requires static full output tiles"
     if cluster_m == 2 and not (
@@ -3939,6 +3951,34 @@ def _standard_tma_epilogue_schedule_refusal(
             state, config, region=region, bm=bm, bn=bn, bk=bk
         )
     return None
+
+
+def _partial_output_pair_tiles(
+    state: CuteTcgen05Config, config: dict[str, object], *, bm: int, bk: int
+) -> bool:
+    """Whether every tile of ``config``, partial ones included, stores through
+    the TMA store of the persistent 256-row 2x1 CTA pair: an output-edge
+    GEMM (a ragged M or N over whole K tiles, ``output_edge_persistent_admitted``)
+    whose epilogue is the plain identity store (``facts.plain_identity_store``),
+    on that pair and a persistent pid type. The pair's partial-output store
+    (``cute_mma``'s ``tcgen05_partial_output_tma_store``) clips each
+    subtile's box at M and N, as it does on its default subtile. Other
+    epilogues (several stores, a chain) and the 2x2 cluster are not
+    measured on edge tiles with a configured subtile and stay refused."""
+    extents = state.matmul_compile_time_static_extents
+    pid_type = config.get("pid_type", "flat")
+    return (
+        state.output_edge_persistent_admitted
+        and facts.plain_identity_store(state)
+        and extents is not None
+        and isinstance(extents[2], int)
+        and extents[2] % bk == 0
+        and config.get("tcgen05_cluster_m", 1) == 2
+        and config.get("tcgen05_cluster_n", 1) == 1
+        and bm == TCGEN05_TWO_CTA_BLOCK_M
+        and isinstance(pid_type, str)
+        and pid_type.startswith("persistent")
+    )
 
 
 def _chain_launch_arena_refusal(
@@ -4003,7 +4043,9 @@ def epi_subtile_refusal(
             ),
             aux_only=False,
         )
-    reason = _standard_tma_epilogue_schedule_refusal(state, config, region=region)
+    reason = _standard_tma_epilogue_schedule_refusal(
+        state, config, region=region, partial_output_tiles=True
+    )
     if reason is not None:
         return f"the configured epilogue subtile {reason}"
     rowvec_facts = state.rowvec_aux_facts

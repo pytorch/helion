@@ -73,6 +73,8 @@ from ..tcgen05_constants import TCGEN05_CLC_SEARCH_SCHED_STAGE_COUNT
 from ..tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_OUTPUT_EXCHANGE_SEED_MIN_K_TILES
 from ..tcgen05_constants import TCGEN05_CLUSTER_SPLIT_K_SEED_MIN_K_TILES
+from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FALLBACK_CLUSTER_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_MODE_CONFIG_KEY
@@ -87,6 +89,8 @@ from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
 from ..tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
+from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_ROUND_SUBTILES
+from ..tcgen05_constants import TCGEN05_STRADDLED_ROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_N
@@ -114,6 +118,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ..tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ..tcgen05_constants import tcgen05_cluster_split_k_exchange_smem_bytes
 from ..tcgen05_constants import tcgen05_direct_entry_stage_tuple_allowed
+from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_rowvec_stage_smem_bytes
 from ..tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
 from ..tcgen05_schedule_facts import n_edge_cluster_schedule_defaults
@@ -1704,6 +1709,97 @@ def _batched_one_row_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]
         **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
     }
     return [Config(**seed_config)]
+
+
+def straddled_row_store_seed_configs(
+    state: CuteTcgen05Config, seeds: list[Config]
+) -> list[Config]:
+    """Twins of the static persistent 256x256 2x1 CTA-pair seeds of a GEMM
+    whose epilogue is the plain identity store (``facts.plain_identity_store``:
+    the store lowering builds rounds of subtiles for it alone) and whose
+    output rows straddle L2 lines (``tcgen05_rows_straddle_l2_lines``),
+    storing 64-column epilogue subtiles two to a round, where the strict
+    normalizer admits both (``epi_subtile_refusal``: the role-local
+    TMA-store epilogue, on whole tiles or on an output edge's partial-output
+    store; ``epi_round_subtiles_refusal``), walking a long N sweep in groups
+    of ``TCGEN05_LONG_N_SWEEP_L2_GROUPING`` M tiles as the default does.
+
+    A row of N 16-bit elements that is not a whole number of 128-byte L2
+    lines (N = 50264: 100528 bytes, 48 past a line) starts each (128, 32)
+    subtile row of the default epilogue at a varying offset in its line, so
+    many of its 64-byte box rows write parts of two lines; a 128-byte box row
+    covers more of each line it writes, and a round of two subtiles halves
+    the epilogue's fences, named barriers and bulk commits. Whether that wins
+    depends on the shape, so the twins are seeds the search times, not the
+    default. GB300, bf16 on the 256x256x64 pair (six AB stages, grouped by
+    32), CUDA graphs over cold inputs, us burst / sustained, default
+    epilogue -> twin (cuBLAS):
+
+        16384x50264x768   710.9 / 836.4 -> 699.4 / 813.7  (705.9 / 823.8)
+        16384x50248x768   712.6 / 841.0 -> 699.7 / 812.5  (706.7 / 828.0)
+        16384x50264x512   537.9 / 627.5 -> 520.6 / 610.5  (525.3 / 617.1)
+        16384x3000x768     47.0 /  55.1 ->  46.5 /  54.3  (46.2 / 53.8)
+        8192x10000x768     71.7 /  82.9 ->  72.6 /  83.9  (71.8 / 83.9)
+        16384x50264x1024  903.8 / 1044  -> 914.6 / 1040   (903.8 / 1053)
+
+    Rows of whole lines lose (16384x50240x768: 686.8 / 796.7 -> 690.1 /
+    801.0) and get no twin.
+    """
+    extents = state.matmul_compile_time_static_extents
+    rowvec_facts = state.rowvec_aux_facts
+    if (
+        not state.search_enabled
+        or not facts.plain_identity_store(state)
+        or extents is None
+        or rowvec_facts is None
+        or not all(isinstance(value, int) for value in extents)
+        or len(state.config_spec.l2_groupings) != 1
+    ):
+        return []
+    _m, n, _k = cast("tuple[int, int, int]", extents)
+    if not tcgen05_rows_straddle_l2_lines(n * rowvec_facts.output_itemsize):
+        return []
+    twins: list[Config] = []
+    for seed in seeds:
+        values = seed.config
+        view = facts._matmul_config_view(state, values)
+        if view is None:
+            continue
+        blocks, m_index, n_index, _k_index = view
+        if (
+            values.get("tcgen05_cluster_m") != 2
+            or values.get("tcgen05_cluster_n", 1) != 1
+            or blocks[m_index] != TCGEN05_TWO_CTA_BLOCK_M
+            or blocks[n_index] != TCGEN05_TWO_CTA_BLOCK_N
+            or values.get("pid_type")
+            not in {"persistent_blocked", "persistent_interleaved"}
+            or values.get(
+                TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY,
+                Tcgen05PersistenceModel.STATIC_PERSISTENT.value,
+            )
+            != Tcgen05PersistenceModel.STATIC_PERSISTENT.value
+            or values.get(TCGEN05_EPI_SUBTILE_N_CONFIG_KEY) is not None
+        ):
+            continue
+        twin: dict[str, Any] = {
+            **values,
+            TCGEN05_EPI_SUBTILE_N_CONFIG_KEY: TCGEN05_STRADDLED_ROW_SUBTILE_N,
+            TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY: TCGEN05_STRADDLED_ROW_ROUND_SUBTILES,
+            "l2_groupings": [
+                long_n_sweep_l2_grouping(
+                    -(-n // TCGEN05_TWO_CTA_BLOCK_N),
+                    short=TCGEN05_TWO_CTA_SEED_L2_GROUPING,
+                )
+            ],
+        }
+        if (
+            repair.epi_subtile_refusal(state, twin) is None
+            and repair.epi_round_subtiles_refusal(twin) is None
+        ):
+            config = Config(**twin)
+            if config not in twins:
+                twins.append(config)
+    return twins
 
 
 def batched_unit_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
@@ -3630,6 +3726,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
                 if clc_aux_tma_narrow_n_seed is not None:
                     seeds.append(clc_aux_tma_narrow_n_seed)
     seeds.extend(_fallback_cluster_seed_configs(state, seeds))
+    seeds.extend(straddled_row_store_seed_configs(state, seeds))
     # The deepest one-wave split-K seeds come after every other seed: a
     # search's initial population takes compiler seeds in list order up to
     # its size, so they only fill places no other seed needs.

@@ -962,6 +962,36 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 bound(a, b), (a.float() @ b.float()).to(a.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_partial_tiles_take_the_wide_subtile_rounds(self) -> None:
+        # A plain pair GEMM whose output rows straddle L2 lines (20488
+        # columns: 40976-byte rows) seeds 64-column epilogue subtiles, two to
+        # a round, which its partial-output TMA store clips at N (the last N
+        # tile holds 8 columns) and, over a ragged M, at M.
+        for m, n in ((4096, 20488), (4000, 20488)):
+            a = torch.randn(m, 768, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(n, 768, device=DEVICE, dtype=torch.bfloat16).T
+            out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
+            bound = plain_mm_into.bind((a, b, out))
+            config = helion.Config(
+                block_sizes=[256, 256, 64],
+                pid_type="persistent_interleaved",
+                tcgen05_cluster_m=2,
+                tcgen05_ab_stages=6,
+                l2_groupings=[32],
+                tcgen05_epi_subtile_n=64,
+                tcgen05_epi_round_subtiles=2,
+            )
+            code = bound.to_code(config)
+            self.assertIn("cute.make_layout(64)", code)
+            self.assertIn("PipelineTmaStore.create(num_stages=1,", code)
+            self.assertIn("CtaGroup.TWO", code)
+            bound.set_config(config)
+            out.fill_(float("nan"))
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+            )
+
     def test_one_wave_grid_runs_the_128_row_pair(self) -> None:
         # A one-wave shape (1000 rows clipped, whole N and K tiles) runs the
         # 128-row pair at the 13-stage ring its seed takes.

@@ -1454,6 +1454,22 @@ def optional_fragments(
         fragments[TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY] = EnumFragment(
             TCGEN05_EPI_ROUND_SUBTILES_CHOICES
         )
+    elif seed_rounds := _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_EPI_ROUND_SUBTILES_CHOICES,
+    ):
+        # A compiler seed may carry rounds of several subtiles (the plain
+        # pair's twins over straddled output rows,
+        # ``seeds.straddled_row_store_seed_configs``): the knob encodes the
+        # seeds' values, search-only where they widen it, so the seeds
+        # survive the flat round trip.
+        fragments[TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY] = (
+            _enum_fragment_with_seed_values(
+                (1,), seed_rounds, search_choices=(1,), search_only_if_widened=True
+            )
+        )
     if not for_search or state.grouped_row_union_paired_clc_eligible:
         fragments[STARTUP_PREFILL_KEY] = BooleanFragment()
     if (
@@ -1633,6 +1649,17 @@ def optional_fragments(
         )
         fragments[TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY] = EnumFragment(
             TCGEN05_EPI_WARP_GROUP_CHOICES
+        )
+    elif seed_subtiles := _compiler_seed_values(
+        state.config_spec.compiler_seed_configs,
+        TCGEN05_EPI_SUBTILE_N_CONFIG_KEY,
+        int,
+        lambda value: value in TCGEN05_EPI_SUBTILE_N_CHOICES,
+    ):
+        # Likewise a seed's configured subtile (the same twins) survives the
+        # flat round trip.
+        fragments[TCGEN05_EPI_SUBTILE_N_CONFIG_KEY] = _enum_fragment_with_seed_values(
+            (None,), seed_subtiles, search_choices=(None,), search_only_if_widened=True
         )
     if not for_search:
         fragments["tcgen05_grouped_worklist_orientation"] = EnumFragment(("nm", "mn"))
