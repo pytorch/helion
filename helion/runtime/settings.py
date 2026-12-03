@@ -646,6 +646,9 @@ class _Settings:
     megakernel_timeline: str | None = dataclasses.field(
         default_factory=_get_megakernel_timeline
     )
+    megakernel_timeline_steps: int = dataclasses.field(
+        default_factory=functools.partial(_env_get_int, "HELION_TIMELINE_STEPS", 0)
+    )
     output_origin_lines: bool = dataclasses.field(
         default_factory=functools.partial(
             _env_get_bool, "HELION_OUTPUT_ORIGIN_LINES", True
@@ -1234,6 +1237,21 @@ class Settings(_Settings):
             "config is used as usual. "
             "HELION_LOGS=timeline sets it to ./helion_timeline/timeline and logs "
             "the paths written."
+        ),
+        "megakernel_timeline_steps": (
+            "With megakernel_timeline set, K > 0 makes a Gluon ring megakernel's "
+            "partitions stamp too: per task, the body's task_take, acc_take and "
+            "the bookkeeping after the task (its last release sync done, release "
+            "atomic issued and wait spin ended, until the next task), the "
+            "claimer's task_put, the producers' readiness waits and the MMA "
+            "partition's acc_commit; per ring step of a task's first K (each "
+            "channel), each producer reaching the step and issuing its loads, "
+            "the consumer's full wait ending, a scaled dot's block scales put and "
+            "the dot issued. The files gain part and step lines, a partition "
+            "summary and the plot's parts view. It costs a few relaxed atomics a "
+            "step in each partition: compare times within a timeline. 0 (the "
+            "default) leaves the generated code as without it. "
+            "Set HELION_TIMELINE_STEPS=K."
         ),
         "output_origin_lines": (
             "If True, annotate generated code with source-origin comments. "

@@ -1758,6 +1758,67 @@ class TestGluonRing(TestCase):
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
+    def test_megakernel_timeline_partition_stamps(self) -> None:
+        """With megakernel_timeline_steps every ring partition stamps, the
+        outputs unchanged: each ring task's first steps (producer reached the
+        step <= its put returned; full wait ended <= dot issued; per partition,
+        a step's stamps before the next step's) and a dot task's accumulator
+        commit and take."""
+        x = torch.randn([256, 1024], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([1024, 256], device=DEVICE, dtype=torch.bfloat16)
+        slots = len(scale_then_mm.bind((x, w)).config_spec.range_warp_specialize)
+        ring = {
+            "block_sizes": [128, 64, 128, 64, 64],
+            "pid_type": "persistent_blocked",
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+            "indexing": "tensor_descriptor",
+            "num_stages": 2,
+            "range_warp_specializes": [None] * (slots - 1) + [True],
+            "cross_loop_pipeline": "dynamic",
+        }
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(timeline._buffers, clear=True),
+        ):
+            kernel = helion.kernel(
+                scale_then_mm.fn,
+                static_shapes=True,
+                backend="gluon",
+                megakernel_timeline=os.path.join(directory, "parts"),
+                megakernel_timeline_steps=4,
+            )
+            for launch in range(2):
+                args = (x + launch, w)
+                _, out = code_and_output(kernel, args, **ring)
+                _, expected = code_and_output(scale_then_mm, args, **ring)
+                for got, want in zip(out, expected, strict=True):
+                    torch.testing.assert_close(got, want, atol=0, rtol=0)
+            ((_, recorded),) = check_written(self, launches=2)
+
+        def ordered(*times: float | None) -> None:
+            known = [t for t in times if t is not None]
+            self.assertEqual(known, sorted(known), times)
+
+        self.assertEqual(recorded.steps, 4)
+        for launch in recorded.launches:
+            steps = {(s.root, s.task, s.channel, s.step): s for s in launch.steps}
+            dot_tasks = {(s.root, s.task) for s in launch.steps if s["mma"]}
+            self.assertTrue(dot_tasks)
+            for (root, task, channel, k), s in steps.items():
+                ordered(s["ready0"], s["issue0"])
+                ordered(s["ready1"], s["issue1"])
+                ordered(s["full"], s["mma"])
+                if (later := steps.get((root, task, channel, k + 1))) is not None:
+                    ordered(s["issue0"], later["ready0"])
+                    ordered(s["mma"], later["full"])
+            parts = {(p.root, p.task): p for p in launch.parts}
+            for key in dot_tasks:
+                self.assertIsNotNone(parts[key]["commit"])
+                self.assertIsNotNone(parts[key]["acc"])
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
     def test_shared_slot_skips(self) -> None:
         """Steps of both gating groups share the channel's slots: the gated
         producer waits for the slot of every step it fills nothing of (here the

@@ -8,6 +8,7 @@ body stays the single source of what is loaded, when, and into which slot.
 from __future__ import annotations
 
 import ast
+import collections
 import contextlib
 import dataclasses
 import functools
@@ -104,6 +105,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Set as AbstractSet
 
+    from ..cross_loop_timeline import Timeline
     from ..device_function import DeviceBodyContext
     from ..device_function import SyncRole
     from ..device_function import TensorDescriptorArg
@@ -2376,6 +2378,12 @@ class RingLowering:
             ]
         ]
         mma |= {n for acc in accs for n in acc}
+        timeline = (
+            df.timeline if df.timeline is not None and df.timeline.steps else None
+        )
+        stamps: dict[str, set[str]] = {}
+        if timeline is not None:
+            stamps = _stamp_ring(body.body, timeline, channels, group_puts, mma)
         producers = {
             group: _Slice(df, puts, group == _GATED, tagged=(tagged, group_boxes))
             for group, puts in sorted(group_puts.items())
@@ -2416,6 +2424,9 @@ class RingLowering:
         pace = int(_UNGATED in group_puts and _GATED in group_puts)
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
+        if timeline is not None:
+            for suffix, body_slice in slices:
+                _stamp_slice(body_slice, suffix, stamps, timeline)
         for suffix, body_slice in slices:
             partition_body, read = _partition(body.body, body_slice)
             if body_slice.gated or read:
@@ -2478,6 +2489,11 @@ class RingLowering:
                     " warps",
                 )
         body.body = _without_waits(_without_mma(body.body, mma), df, frozenset())
+        if timeline is not None:
+            foreign = set().union(*(n for r, n in stamps.items() if r != "body"))
+            body.body = _body_stamps(
+                body.body, foreign, timeline, df.sync_names("wait")
+            )
         functions = [body, *partitions]
         # Scale buffers the ring holds are arguments; else ``None``.
         scale_slots = [s.name for s in self.scale_slots.values()]
@@ -3278,8 +3294,24 @@ class _Slice:
         self.waits = device_function.sync_names("wait")
         self.polls = device_function.sync_names("poll")
         self.helpers = {name for name, *_ in device_function.triton_outlined_helpers}
+        # Partition stamps (``_stamp_slice``): the stamps it keeps; for a gated
+        # producer, the stamp after a kept wait spin (in a task or not), and
+        # the task marks' test (the enclosing blocks a mark starts, ``tasks``).
+        self.stamps: AbstractSet[str] = frozenset()
+        self.wait_stamp: Callable[[bool], ast.stmt] | None = None
+        self.is_mark: Callable[[ast.stmt], bool] = lambda statement: False
+        self.tasks = 0
 
     def block(
+        self, body: list[ast.stmt], live: set[str], follows: bool
+    ) -> list[ast.stmt]:
+        task = any(self.is_mark(statement) for statement in body)
+        self.tasks += task
+        kept = self._block(body, live, follows)
+        self.tasks -= task
+        return kept
+
+    def _block(
         self, body: list[ast.stmt], live: set[str], follows: bool
     ) -> list[ast.stmt]:
         kept: list[ast.stmt] = []
@@ -3299,6 +3331,11 @@ class _Slice:
                 and _is_wait(statement, self.waits)
                 and _orders(self.device_function, statement, self.reads, self.named)
             ):
+                if self.wait_stamp is not None and isinstance(statement, ast.While):
+                    stamp = self.wait_stamp(self.tasks > 0)
+                    live -= _stored_names([stamp])
+                    live |= _read_names(stamp)
+                    kept.append(stamp)
                 live |= _names(statement) - _stored_names([statement])
                 kept.append(_scalar_form(statement, self.device_function.sync_roles))
             elif (result := self.statement(statement, live, later)) is not None:
@@ -3411,6 +3448,10 @@ class _Slice:
         self, statement: ast.Assign | ast.AugAssign | ast.AnnAssign, live: set[str]
     ) -> ast.stmt | list[ast.stmt] | None:
         targets = _stored_names([statement])
+        if targets & self.stamps:
+            live -= targets
+            live |= _read_names(statement)
+            return statement
         if (take := _ring_call(statement, "task_take")) is not None:
             # Every partition takes every ticket (the task channel counts them).
             statement = cast("ast.Assign", clone_ast(statement))
@@ -3582,6 +3623,224 @@ def _take_claims(body: list[ast.stmt], names: set[str]) -> dict[int, ast.expr]:
                 index + 1, statement_from_string(f"{_TASK_STEP} = {_TASK_STEP} + 1")
             )
     return claims
+
+
+# ---- partition stamps (``megakernel_timeline_steps``) ---------------------------
+# The body carries every partition's stamps, tagged by role, next to the seeds of
+# that partition: each slice keeps its own (the names they read stay live, so the
+# task marks too), the body drops the others'.
+
+
+def _stamp_ring(
+    body: list[ast.stmt],
+    timeline: Timeline,
+    channels: dict[bool, int],
+    group_puts: dict[int, set[str]],
+    mma: set[str],
+) -> dict[str, set[str]]:
+    """Insert the partitions' stamps into the body: around a step's first put of
+    each producer, after a step's first acquire (its consumer), each dot (a
+    scaled dot's block scales from within) and the accumulator hand-offs, after
+    the release syncs and atomics, and after each ticket take, written at the
+    claimed task's head; at each task mark, the channels' step counts.  Returns
+    each role's stamps (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
+    tags: dict[str, set[str]] = collections.defaultdict(set)
+    consumer = {c: "mma" if issued else "body" for issued, c in channels.items()}
+    step_channel = {_channel("step", c): c for c in channels.values()}
+    group_of = {name: group for group, puts in group_puts.items() for name in puts}
+    releases = timeline.device_function.sync_names("release")
+    taken, posted = timeline.held("taken"), timeline.held("posted")
+    gwaited = {g: timeline.held(f"gwaited{g}") for g in group_puts}
+
+    def tag(role: str, statement: ast.stmt) -> ast.stmt:
+        tags[role] |= _stored_names([statement])
+        return statement
+
+    def first_put(node: ast.AST, group: int) -> bool:
+        return any(
+            _first(call) and group_of.get(_arg_name(call, "NBYTES")) == group
+            for call in _ring_calls(node, "ring_acquire")
+        )
+
+    def walk(block: list[ast.stmt], claimed: bool, top: bool) -> list[ast.stmt]:
+        out: list[ast.stmt] = []
+        acquired: set[tuple[str, str]] = set()  # (full barrier, step counter)
+        task = create(ast.Module, body=block, type_ignores=[])
+        for statement in block:
+            if isinstance(statement, (ast.For, ast.While, ast.If)):
+                inner = (
+                    claimed
+                    if isinstance(statement, ast.If)
+                    else (
+                        isinstance(statement, ast.While)
+                        and any(_ring_call(s, "task_take") for s in statement.body)
+                    )
+                )
+                statement.body = walk(statement.body, inner, False)
+                statement.orelse = walk(statement.orelse, inner, False)
+                out.append(statement)
+                acquired.clear()
+                continue
+            before: list[ast.stmt] = []
+            after: list[ast.stmt] = []
+            value = (
+                statement.value
+                if isinstance(statement, ast.Assign | ast.Expr)
+                else None
+            )
+            call = value if isinstance(value, ast.Call) else None
+            attr = (
+                call.func.attr if call and isinstance(call.func, ast.Attribute) else ""
+            )
+            if timeline.is_mark(statement):
+                after += [
+                    statement_from_string(f"{timeline.first(c)} = {step}")
+                    for step, c in step_channel.items()
+                ]
+                if not top:
+                    after += [
+                        tag(f"producer{g}", timeline.part(f"gwait{g}", gwaited[g]))
+                        for g in group_puts
+                        if first_put(task, g)
+                    ]
+                if claimed:
+                    after.append(tag("body", timeline.part("taken", taken)))
+                    after.append(tag("claimer", timeline.part("posted", posted)))
+            elif attr == "ring_acquire" and call is not None:
+                step = _arg_name(call, "step")
+                c = step_channel[step]
+                group = group_of.get(_arg_name(call, "NBYTES"))
+                if _first(call) and group is not None:
+                    role = f"producer{group}"
+                    put = (
+                        f"{gluon_ops.ALIAS}.stamp_put({timeline.base} + "
+                        f"({timeline.step_word(c, step, f'put{group}')}), "
+                        f"{timeline.capped(c, step)}, {timeline.held(f'ready{group}')})"
+                    )
+                    before.append(tag(role, timeline.hold(f"ready{group}")))
+                    after.append(tag(role, timeline.stamped(put)))
+                if (key := (ast.unparse(_arg(call, "full")), step)) not in acquired:
+                    acquired.add(key)
+                    # Written after the step's dot or register read: a write
+                    # still in flight would hold up a proxy fence of the step.
+                    after.append(tag(consumer[c], timeline.hold(f"full{c}")))
+            elif attr in ("tmem_dot", "tmem_dot_scaled") and call is not None:
+                step = _arg_name(call, "count")
+                c = step_channel[step]
+                role = "mma" if _mma_side(statement, mma) else "body"
+                stamp = (
+                    f"{timeline.base} + ({timeline.step_word(c, step, 'dot')}), "
+                    f"{timeline.capped(c, step)}, {timeline.held(f'full{c}')}"
+                )
+                if attr == "tmem_dot_scaled":
+                    # (Stamped from within, as its block scales are put.)
+                    call.keywords.append(
+                        create(
+                            ast.keyword,
+                            arg="stamp",
+                            value=expr_from_string(f"({stamp})"),
+                        )
+                    )
+                else:
+                    dot = f"{gluon_ops.ALIAS}.stamp_dot({stamp})"
+                    after.append(tag(role, timeline.stamped(dot)))
+            elif (
+                attr == "ring_read"
+                and call is not None
+                and _arg_name(call, "FREE") == "True"
+            ):
+                step = _arg_name(call, "step")
+                c = step_channel[step]
+                full = timeline.held(f"full{c}")
+                after.append(tag(consumer[c], timeline.step(c, step, "full", full)))
+            elif attr == "acc_commit":
+                after.append(tag("mma", timeline.part("commit")))
+            elif attr == "acc_take":
+                after.append(tag("body", timeline.part("acc")))
+            elif attr == "task_take":
+                after += [
+                    tag("body", timeline.hold("taken")),
+                    tag("claimer", timeline.hold("posted")),
+                ]
+            elif _stored_names([statement]) & releases:
+                after.append(tag("body", timeline.part("drained")))
+            elif attr.startswith("atomic") and any(
+                k.arg == "sem" and ast.literal_eval(k.value) in ("release", "acq_rel")
+                for k in cast("ast.Call", call).keywords
+            ):
+                after.append(tag("body", timeline.part("released")))
+            out += [*before, statement, *after]
+            stored = _stored_names([statement])
+            acquired = {key for key in acquired if key[1] not in stored}
+        return out
+
+    body[:] = walk(body, False, True)
+    # The values read ahead of their first assignment.
+    body[:0] = [
+        *(
+            statement_from_string(f"{timeline.first(c)} = tl.full([], 0, tl.int32)")
+            for c in channels.values()
+        ),
+        *(
+            tag(
+                f"producer{g}",
+                statement_from_string(f"{name} = tl.full([], 0, tl.int64)"),
+            )
+            for g, name in gwaited.items()
+        ),
+    ]
+    return tags
+
+
+def _stamp_slice(
+    body_slice: _Slice, role: str, stamps: dict[str, set[str]], timeline: Timeline
+) -> None:
+    """Hand a slice its stamps: its role's (``producer<g>[_<poller>]`` takes
+    ``producer<g>``'s) and, claiming, the claimer's.  A producer keeping a wait
+    spin stamps it: in a task, its word; ahead of one, the clock the task's head
+    writes."""
+    role = role.split("_")[0]
+    roles = {role} | ({"claimer"} if body_slice.claims is not None else set())
+    body_slice.stamps = set().union(*(stamps.get(r, set()) for r in roles))
+    body_slice.is_mark = timeline.is_mark
+    if role.startswith("producer"):
+        group = int(role.removeprefix("producer"))
+        body_slice.wait_stamp = lambda in_task: (
+            timeline.part(f"gwait{group}")
+            if in_task
+            else timeline.hold(f"gwaited{group}")
+        )
+
+
+def _body_stamps(
+    body: list[ast.stmt], foreign: set[str], timeline: Timeline, waits: set[str]
+) -> list[ast.stmt]:
+    """The body without the other partitions' stamps, stamping after each wait
+    spin it keeps (until the next task, its last task's word)."""
+    kept: list[ast.stmt] = []
+    for statement in body:
+        if nested := _rebuilt(
+            statement,
+            functools.partial(
+                _body_stamps, foreign=foreign, timeline=timeline, waits=waits
+            ),
+            copy=False,
+        ):
+            kept.append(nested)
+            if isinstance(statement, ast.While) and _is_wait(statement, waits):
+                kept.append(timeline.part("waited"))
+        elif not _stored_names([statement]) & foreign:
+            kept.append(statement)
+    return kept
+
+
+def _first(acquire: ast.Call) -> bool:
+    first = _arg(acquire, "FIRST")
+    return isinstance(first, ast.Constant) and first.value is True
+
+
+def _arg_name(call: ast.Call, name: str) -> str:
+    return ast.unparse(_arg(call, name))
 
 
 def _mma_side(statement: ast.stmt, mma: set[str]) -> bool:

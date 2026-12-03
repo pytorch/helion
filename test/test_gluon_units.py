@@ -1613,6 +1613,64 @@ class TestRingTimeline(TestCase):
         self.assertRegex(lines[ready - 1], r"inband_word\w*, .* = tl\.inline_asm")
 
 
+class TestPartitionStamps(TestCase):
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_partition_stamps_only_add_statements(self) -> None:
+        """megakernel_timeline_steps: off, no partition stamps (the timeline's
+        own code); on, each producer stamps its puts, the MMA partition its
+        dots (a scaled dot from within) and accumulator commits, the body its
+        accumulator takes, and dropping the timeline's statements leaves the
+        code as off."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        a = torch.empty([256, 256], dtype=torch.uint8)
+        b = torch.empty([256, 32], dtype=torch.uint8)
+        scales = [torch.empty([n, 32], dtype=torch.float8_e4m3fn) for n in (256, 32)]
+        cases = (
+            (scale_then_wx, (x, w), -1, "_helion_gluon.stamp_dot("),
+            (scale_then_wx_and_nvfp4, (x, w, a, scales[0], b, scales[1]), 1, "stamp=("),
+        )
+        for source, args, task_loop, dot in cases:
+            codes = []
+            for steps in (0, 4):
+                kernel = helion.kernel(
+                    source.fn,
+                    static_shapes=True,
+                    backend="gluon",
+                    megakernel_timeline=os.path.join(os.getcwd(), "unused"),
+                    megakernel_timeline_steps=steps,
+                )
+                with gluon_cpu_codegen():
+                    bound = kernel.bind(args)
+                    config = gluon_tail_ring_config(bound, task_loop=task_loop)
+                    codes.append(bound.to_triton_code(helion.Config(**config)))
+            off, on = codes
+            self.assertNotIn("stamp_put(", off)
+            self.assertNotIn("'parts'", off)
+            name = f"_helion_{source.name}"
+            functions = {
+                role: on.split(f"def {name}_{role}(")[1].split("\n@")[0]
+                for role in ("producer0", "producer1", "mma", "body")
+            }
+            for role in ("producer0", "producer1"):
+                self.assertIn("_helion_gluon.stamp_put(", functions[role])
+            self.assertIn(dot, functions["mma"])
+            commit, acc = (f"tile_dependency_timeline_task + {i})" for i in (4, 5))
+            self.assertIn(commit, functions["mma"])
+            self.assertIn(acc, functions["body"])
+
+            def code(text: str) -> list[str]:
+                return [
+                    re.sub(r", stamp=\(.*\)\)$", ")", line)
+                    for line in text.splitlines()
+                    if "tile_dependency_timeline" not in line.split("stamp=")[0]
+                    and "_timeline=" not in line
+                    and not line.lstrip().startswith("#")
+                ]
+
+            self.assertEqual(code(on), code(off))
+
+
 @pytest.mark.usefixtures("fake_group")
 class TestInbandHold(TestCase):
     """Where the in-band scatter hold runs in a ring megakernel: the wait for
