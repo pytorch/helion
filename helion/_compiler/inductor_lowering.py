@@ -53,6 +53,7 @@ from .ast_extension import statement_from_string
 from .aten_lowering import Lowering
 from .aten_lowering import LoweringContext
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import sort_lowering
 from .compile_environment import CompileEnvironment
 from .compile_environment import ConfigValueExpression
 from .compile_environment import FixedBlockSizeSource
@@ -254,6 +255,26 @@ def _rounded_result_dtype(node: Node) -> torch.dtype | None:
     return None
 
 
+# The ops that always lower as a selection along a dim. A stable sort does
+# when a backend takes it to ``sort_lowering``; elsewhere it is Inductor's,
+# which returns a 0-dim value itself, at index 0.
+_SELECTIONS = frozenset({torch.ops.aten.topk.default, torch.ops.aten.sort.default})
+
+
+def _refuse_a_0dim_selection(node: Node) -> None:
+    """A selection (``torch.topk``, ``torch.sort``) runs along a dim, which a
+    0-dim source lacks: refuse it before loop pinning, reduction rolling or
+    a backend's codegen fails on it, as a scalar ``torch.gather`` source is
+    refused."""
+    source = node.args[0]
+    assert isinstance(source, Node)
+    if source.meta["val"].ndim == 0:
+        op = "topk" if node.target is torch.ops.aten.topk.default else "sort"
+        raise exc.BackendUnsupported(
+            CompileEnvironment.current().backend_name, f"torch.{op} of a 0-dim value"
+        )
+
+
 def prepare_node_lowering(
     graph_lowering: GraphLowering,
     node: Node,
@@ -263,6 +284,8 @@ def prepare_node_lowering(
         node.meta["lowering"] = APIFuncLowering(api)
         return
 
+    if node.target in _SELECTIONS:
+        _refuse_a_0dim_selection(node)
     inplace_dtype: torch.dtype | None = None
     if (twin := _functional_twins().get(node.target)) is not None:  # pyrefly: ignore [bad-argument-type]
         # ``x.mul_(y)`` lowers as ``aten.mul``; the in-place result keeps the
@@ -271,6 +294,9 @@ def prepare_node_lowering(
         inplace_dtype = node.meta["val"].dtype
 
     backend_lowering = CompileEnvironment.current().backend.pre_inductor_lowering(node)
+    if backend_lowering is sort_lowering:
+        # A backend that takes a stable sort as a selection (``sort.stable``).
+        _refuse_a_0dim_selection(node)
     if backend_lowering is not None:
         node.meta["lowering"] = backend_lowering
         return

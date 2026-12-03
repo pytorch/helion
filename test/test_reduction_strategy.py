@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import operator
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -176,6 +177,60 @@ def test_gather_rejects_a_scalar_source(dim: int) -> None:
         ),
     ):
         cpu_bind(kernel, (torch.tensor([7.0]), torch.tensor([0]), dim))
+
+
+def _selection_beside_row_sum() -> helion.Kernel:
+    @helion.kernel(**_BIND_ONLY)
+    def kernel(x: torch.Tensor, y: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
+        out = torch.empty_like(x)
+        sums = torch.empty([y.size(0)], dtype=y.dtype, device=y.device)
+        for i in hl.grid(x.size(0)):
+            if op == "topk":
+                values, _ = torch.topk(x[i], 1)
+            elif op == "sort":
+                values, _ = torch.sort(x[i])
+            else:
+                values, _ = torch.sort(x[i], stable=True)
+            out[i] = values
+            sums[i] = y[i, :].sum(-1)
+        return out
+
+    return kernel
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        "topk",
+        "sort",
+        # CuTe takes a stable sort as a selection (``sort_lowering``).
+        pytest.param("stable_sort", marks=skipUnlessBackends(["cute"])),
+    ],
+)
+def test_selection_rejects_a_0dim_source(op: str) -> None:
+    """A selection of a 0-dim value is refused with the reason, not an
+    IndexError in loop pinning or reduction rolling."""
+    with (
+        cpu_render_target(),
+        pytest.raises(exc.BackendUnsupported, match="of a 0-dim value"),
+    ):
+        cpu_bind(_selection_beside_row_sum(), (torch.randn(4), torch.randn(4, 64), op))
+
+
+@skipUnlessBackends(["triton", "metal"])
+def test_inductor_stable_sort_of_a_0dim_value_rolls() -> None:
+    """Inductor's stable sort of a 0-dim value (the value itself, at index
+    0) compiles beside a row reduction rolled in chunks of 16."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _selection_beside_row_sum(),
+            (torch.randn(4), torch.randn(4, 64), "stable_sort"),
+        )
+        config = bound.config_spec.default_config()
+        config.config["reduction_loops"] = [16]
+        code = bound.to_code(config)
+    # The row sum rolls: a loop over the 64 columns in chunks of 16.
+    assert re.search(r"for roffset_\d+ in tl\.range\(0, 64, ", code), code
 
 
 def test_pallas_block_size_slice_keeps_its_extent() -> None:
