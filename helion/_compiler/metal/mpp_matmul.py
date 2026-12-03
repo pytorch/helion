@@ -1779,6 +1779,11 @@ def _plan_matmuls(
             _classify_partner_uses(plan, known)
         else:
             fragment.plan_lines(plan, known)
+            # A fragment group's accumulator elements sit at fixed lane slots
+            # of its grid, so an element-wise op over two groups of one
+            # layout reads both at one slot, as a fold's update reads its
+            # product's (``silu(gate) * up``).
+            _classify_partner_uses(plan, known)
         _link_element_staging(plan)
         _order_memory(plan, live, known)
         _prune_partners(plan)

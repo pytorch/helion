@@ -2628,6 +2628,28 @@ def _chain_subs(loop: ast.For, side: int, state: EmitState) -> dict[str, str]:
     root = state.coop[chain]
     _, cols, flipped = _grid(state, root)
     assert not flipped
+    subs = _chain_root_subs(root, cols, side, state)
+    # A chained side reads its source alone: a read of another group's
+    # result, a partner's (``mpp_matmul._classify_partner_uses``) included,
+    # is refused rather than emitted bare.
+    reads = {n.id for n in ast.walk(loop) if isinstance(n, ast.Name)}
+    others = sorted(
+        name
+        for name in reads - set(subs)
+        if (name in state.coop and state.coop[name] != root) or name in state.held
+    )
+    if others:
+        raise metal_unsupported(
+            f"a chained fragment operand that reads another group's result ({others[0]})"
+        )
+    return subs
+
+
+def _chain_root_subs(
+    root: str, cols: int, side: int, state: EmitState
+) -> dict[str, str]:
+    """:func:`_chain_subs`'s names of one source ``root``: its accumulator's,
+    its row values' and its held values'."""
     if state.nax:
         blocks = cols // 2
         half = "((_fi >> 3) & 1)"
