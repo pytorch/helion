@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import functools
 import hashlib
 import inspect
 import sys
@@ -23,6 +24,7 @@ from test.test_cute_collective_chunk_seeds import _partitioned_matmul
 
 import helion
 from helion._compiler.compile_environment import CompileEnvironment
+from helion._compiler.cute import target_facts
 from helion._compiler.cute.autotune.heuristics.cute_split_k_workspace import (
     CuteSplitKWorkspaceHeuristic,
 )
@@ -30,6 +32,7 @@ from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.split_k_workspace import analyze_split_k_workspace
 from helion._compiler.cute.split_k_workspace import atomic_epilogue_geometry
 from helion._compiler.cute.split_k_workspace import plain_store_chunk
+from helion._compiler.cute.split_k_workspace import workspace_modeled_cost
 from helion._compiler.cute.split_k_workspace import workspace_schedule
 from helion._compiler.cute.split_k_workspace_codegen import REDUCER_GROUP
 from helion._compiler.cute.split_k_workspace_codegen import REDUCER_THREADS
@@ -37,7 +40,12 @@ from helion._compiler.cute.split_k_workspace_codegen import _reducer_source
 from helion._compiler.cute.split_k_workspace_codegen import (
     _rewrite_producer_for_atomic_epilogue,
 )
+from helion._compiler.cute.split_k_workspace_config import CLUSTER_N_KEY
+from helion._compiler.cute.split_k_workspace_config import TILE_N_KEY
+from helion._compiler.cute.split_k_workspace_config import repair_workspace_geometry
 from helion._compiler.cute.state import cute_env_state
+from helion._compiler.cute.target_facts import B200
+from helion._compiler.cute.target_facts import GB300
 from helion._testing import DEVICE
 from helion._testing import default_cute_mma_support
 from helion._testing import import_example
@@ -215,6 +223,21 @@ def _plain_store_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         for inner in hl.tile(k):
             accumulator = torch.addmm(accumulator, a[row, inner], b[inner, column])
         out[row, column] = accumulator.to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _plain_store_rounded_fp32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    # A weight gradient kept for fp32 master weights: the bf16 product,
+    # stored in fp32.
+    m, k = a.shape
+    n = b.size(1)
+    out = torch.empty((m, n), dtype=torch.float32, device=a.device)
+    for row, column in hl.tile((m, n)):
+        accumulator = hl.zeros([row, column], dtype=torch.float32)
+        for inner in hl.tile(k):
+            accumulator = torch.addmm(accumulator, a[row, inner], b[inner, column])
+        out[row, column] = accumulator.to(a.dtype).to(torch.float32)
     return out
 
 
@@ -1522,6 +1545,233 @@ def test_fuller_grid_seeds_fill_the_waves_on_256_row_tiles() -> None:
     assert 3 in pair_tiles and 2 in pair_tiles
 
 
+def test_rounded_fp32_store_reduces_then_rounds_the_sum() -> None:
+    # out = acc.to(bf16).to(fp32), operands MN-major (dY^T and X of a
+    # weight gradient): the reducer rounds the fp32 sum of the partials to
+    # bf16 before the fp32 store, as the source rounds its accumulator.
+    a, b, _out = _major_args(1024, 16384, 1024, "m", "n")
+    with patch_target_facts(num_sm=152):
+        bound = _bind(_plain_store_rounded_fp32, (a, b))
+        proof = _proof(bound)
+        assert proof is not None and proof.rounding_dtype is torch.bfloat16
+        source = bound.to_code(
+            helion.Config.from_dict(
+                _FEW_TILE_WORKSPACE | {"cute_split_k_partitions": 4}
+            )
+        )
+    _producer, reducer = _embedded_sources(source)
+    assert (
+        "converted.store((loaded_0.load() + loaded_1.load() + loaded_2.load()"
+        " + loaded_3.load()).to(cutlass.BFloat16).to(cutlass.Float32))"
+    ) in reducer
+    assert "'rounding_dtype': 'torch.bfloat16'" in source
+
+
+@functools.cache
+def _few_tile_bound() -> BoundKernel:
+    # bf16 2304 x 768 x 25344 with a stored [K, M] and b stored [K, N] (a
+    # weight gradient's MN-major operands): 27 tiles of 256x256, 36 of
+    # 256x192. Bound once per module on the GB300 model (its 36 resident
+    # 4-CTA clusters take the 2x2 producer of 72 units), which every caller
+    # keeps patched around what it renders.
+    with patch_target_facts(GB300):
+        return _bind(_plain_store_into_out0, _major_args(2304, 25344, 768, "m", "n"))
+
+
+_FEW_TILE_WORKSPACE = {
+    "block_sizes": [256, 256, 64],
+    "cute_split_k_workspace": True,
+    "cute_split_k_partitions": 2,
+    "cute_split_k_stages": 6,
+}
+
+
+def test_aligned_producer_width_runs_the_aligned_n_pair_in_2x2_clusters() -> None:
+    # Two partitions of 256x256 tiles run 54 units on GB300's 76 SM pairs
+    # (71% of one wave), three 81 (two waves); two of 256x192 run 72 (95%).
+    # The producer runs the aligned-N pair (``cute_split_k_tile_n``) over its
+    # partition views, and its one wave pairs the N tiles in 2x2 clusters
+    # that share each A stage (``cute_split_k_cluster_n`` absent; 1 keeps the
+    # 2x1 pair).
+    with patch_target_facts(GB300):
+        bound = _few_tile_bound()
+        geometry = bound.config_spec.cute_split_k_workspace_geometry
+        assert geometry is not None and geometry.tile_n_choices == (192,)
+        source = bound.to_code(
+            helion.Config.from_dict(_FEW_TILE_WORKSPACE | {TILE_N_KEY: 192})
+        )
+        pinned = bound.to_code(
+            helion.Config.from_dict(
+                _FEW_TILE_WORKSPACE | {TILE_N_KEY: 192, CLUSTER_N_KEY: 1}
+            )
+        )
+    producer, _reducer = _embedded_sources(source)
+    assert "CtaGroup.TWO, (256, 192), cute.nvgpu.tcgen05.OperandSource" in producer
+    assert "cute.local_tile(tma_tensor_b, (192, 64, 1)" in producer
+    assert "cute.local_tile(tcgen05_tma_store_tensor, (256, 192, 1)" in producer
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in producer
+    assert "torch.empty((2, 2304, 768), dtype=torch.float32" in source
+    assert "'tile': (256, 192, 64), 'cluster_n': 2," in source
+    assert "_helion_cute_cluster_shape = (2, 1, 1)" in _embedded_sources(pinned)[0]
+    assert "'tile': (256, 192, 64), 'ab_stages': 6," in pinned
+
+
+def test_the_2x2_producer_needs_a_resident_cluster_per_n_tile_pair() -> None:
+    # The 2x2 producer pairs its N tiles only where the device co-schedules
+    # a 4-CTA cluster per pair (``target_facts.resident_four_cta_clusters``):
+    # GB300 holds 36, B200 33, an unmodelled device B200's share of its SMs,
+    # and reserved SMs leave at most a quarter of the rest, the launch's cap.
+    assert target_facts.resident_four_cta_clusters((10, 3), 152) == 36
+    assert target_facts.resident_four_cta_clusters((10, 0), 148) == 33
+    assert target_facts.resident_four_cta_clusters((10, 0), 132) == 29
+    assert target_facts.resident_four_cta_clusters((10, 3), 88, reserved_sms=64) == 22
+    # The 36 N tile pairs of 256x192 in two partitions: a 2x2 producer on
+    # GB300; the one-wave 2x1 pair on B200, whose 33 resident 4-CTA clusters
+    # would run the 2x2 producer in two waves.
+    config = helion.Config.from_dict(_FEW_TILE_WORKSPACE | {TILE_N_KEY: 192})
+    for facts, cluster in ((GB300, "(2, 2, 1)"), (B200, "(2, 1, 1)")):
+        with patch_target_facts(facts):
+            bound = _bind(
+                _plain_store_into_out0, _major_args(2304, 25344, 768, "m", "n")
+            )
+            source = bound.to_code(config)
+        producer = _embedded_sources(source)[0]
+        assert f"_helion_cute_cluster_shape = {cluster}" in producer
+
+
+def test_one_wave_power_of_two_producer_pairs_its_n_tiles_over_a_k_tail() -> None:
+    # bf16 512 x 8008 x 512 on 256x256 pairs in four partitions of 32 K
+    # tiles: 16 units, whose two N tiles pair in 2x2 clusters (the
+    # schedule's own choice), the last partition's loads running 184 columns
+    # past K into the TensorMap's zero fill.
+    with patch_target_facts(num_sm=152):
+        bound = _bind(_plain_store_into_out0, _major_args(512, 8008, 512, "k", "n"))
+        source = bound.to_code(
+            helion.Config.from_dict(
+                {
+                    "block_sizes": [256, 256, 64],
+                    "cute_split_k_workspace": True,
+                    "cute_split_k_partitions": 4,
+                    "cute_split_k_stages": 4,
+                }
+            )
+        )
+    producer, _reducer = _embedded_sources(source)
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in producer
+    assert "cute.domain_offset((0, cutlass.Int32(indices_0) * 2048, 0)" in producer
+    assert "'k_offset': True" in source and "'cluster_n': 2" in source
+
+
+def test_aligned_producer_width_needs_its_carrier_and_paired_n_tiles() -> None:
+    with patch_target_facts(GB300):
+        bound = _few_tile_bound()
+        proof = _proof(bound)
+        assert proof is not None
+
+        def schedule(**overrides: object):
+            with bound.env:
+                return workspace_schedule(
+                    proof,
+                    bound.env,
+                    helion.Config.from_dict(_FEW_TILE_WORKSPACE | overrides),
+                    capacity_bytes=232448,
+                )
+
+        aligned = schedule(**{TILE_N_KEY: 192})
+        assert aligned is not None
+        assert (aligned.bn, aligned.cluster_n) == (192, 2)
+        # The width runs behind its power-of-two carrier only.
+        assert schedule(**{TILE_N_KEY: 192, "block_sizes": [256, 128, 64]}) is None
+        # 768 columns are three 256-wide N tiles: no 2x2 cluster pairs them.
+        unpaired = schedule()
+        assert unpaired is not None and unpaired.cluster_n == 1
+        assert schedule(**{CLUSTER_N_KEY: 2}) is None
+        # Four partitions run 144 units: two waves keep the 2x1 pair and
+        # their output-major unit order.
+        two_waves = schedule(**{TILE_N_KEY: 192, "cute_split_k_partitions": 4})
+        assert two_waves is not None and two_waves.cluster_n == 1
+        # The fp32 partials' C ring leaves the 256x192 pair six AB stages.
+        assert schedule(**{TILE_N_KEY: 192, "cute_split_k_stages": 7}) is None
+        # 96 columns stage 32-byte swizzle atoms of an N-major B.
+        with pytest.raises(InvalidConfig, match="cute_split_k_tile_n must be 0"):
+            bound.to_code(
+                helion.Config.from_dict(_FEW_TILE_WORKSPACE | {TILE_N_KEY: 96})
+            )
+
+
+def test_workspace_repair_drops_the_producer_knobs_a_tile_does_not_take() -> None:
+    # A mutated tile keeps the schedule on the power-of-two pair: a width
+    # whose carrier is not the sample's block_n, a 2x2 cluster whose N tiles
+    # do not pair.
+    with patch_target_facts(GB300):
+        bound = _few_tile_bound()
+        spec = bound.config_spec
+        geometry = spec.cute_split_k_workspace_geometry
+        assert geometry is not None
+        max_stages = functools.partial(geometry.max_stages, spec.block_sizes)
+        mutated = _FEW_TILE_WORKSPACE | {
+            "block_sizes": [256, 128, 64],
+            TILE_N_KEY: 192,
+            CLUSTER_N_KEY: 2,
+        }
+        repair_workspace_geometry(mutated, max_stages)
+        assert mutated["cute_split_k_workspace"] is True
+        assert TILE_N_KEY not in mutated and CLUSTER_N_KEY not in mutated
+        odd = _FEW_TILE_WORKSPACE | {CLUSTER_N_KEY: 2}
+        repair_workspace_geometry(odd, max_stages)
+        assert odd["cute_split_k_workspace"] is True and CLUSTER_N_KEY not in odd
+        kept = _FEW_TILE_WORKSPACE | {TILE_N_KEY: 192, CLUSTER_N_KEY: 2}
+        repair_workspace_geometry(kept, max_stages)
+        assert (kept[TILE_N_KEY], kept[CLUSTER_N_KEY]) == (192, 2)
+        off = _FEW_TILE_WORKSPACE | {
+            "block_sizes": [128, 256, 16],
+            TILE_N_KEY: 192,
+            CLUSTER_N_KEY: 2,
+        }
+        repair_workspace_geometry(off, max_stages)
+        assert off["cute_split_k_workspace"] is False
+        assert TILE_N_KEY not in off and CLUSTER_N_KEY not in off
+
+
+def test_few_tile_seeds_rank_partitions_by_their_modeled_waves() -> None:
+    # The small grid's seeds rank a split by the wave-quantized model
+    # (``workspace_modeled_cost``): on 256x256 two partitions (one wave)
+    # reach the seeds and three (81 units: two waves), which the distance to
+    # one cluster per pair ranked first, do not; the 256x192 width runs in
+    # two partitions.
+    with patch_target_facts(GB300):
+        bound = _few_tile_bound()
+        spec = bound.config_spec
+        proof = _proof(bound)
+        assert proof is not None
+        with bound.env:
+            seeds = [
+                config
+                for _flat, config in ConfigGeneration(spec).seed_flat_config_pairs()
+                if config.config.get("cute_split_k_workspace")
+            ]
+
+    def cost(bn: int, partitions: int) -> float:
+        return workspace_modeled_cost(
+            proof, bm=256, bn=bn, partitions=partitions, sm_pairs=76
+        )
+
+    assert cost(192, 2) < cost(256, 2) < cost(256, 3)
+    pair_tiles = [
+        config.config["cute_split_k_partitions"]
+        for config in seeds
+        if config.config["block_sizes"] == [256, 256, 64]
+        and TILE_N_KEY not in config.config
+    ]
+    assert 2 in pair_tiles and 3 not in pair_tiles
+    aligned = {
+        config.config["cute_split_k_partitions"]
+        for config in seeds
+        if config.config.get(TILE_N_KEY) == 192
+    }
+    assert 2 in aligned
+
+
 def test_own_split_k_seeds_keep_one_cluster_per_pair_on_a_fuller_grid() -> None:
     # A kernel that splits K through its own tunable has no wave-fill gate:
     # on a fuller grid (bf16 4096 x 1536 x 16384, 96 tiles of 256x256 on 76
@@ -2137,6 +2387,10 @@ class WorkspaceCase:
     # row-major) or K-major ("k").
     a_major: str = "k"
     b_major: str = "n"
+    # The producer's aligned width and N pairing (``cute_split_k_tile_n``,
+    # ``cute_split_k_cluster_n``; 0 leaves either to the schedule).
+    tile_n: int = 0
+    cluster_n: int = 0
 
 
 WORKSPACE_CASES = (
@@ -2264,6 +2518,44 @@ WORKSPACE_CASES = (
         dtype=torch.bfloat16,
         padding=8,
     ),
+    # The same K tail on the 2x2 producer (16 units of 256x256: the
+    # schedule pairs the two N tiles).
+    WorkspaceCase(
+        "argument-k-tail-2x2-bf16",
+        (512, 8008, 512),
+        (256, 256, 64),
+        "cute_split_k_partitions",
+        4,
+        4,
+        kind="argument",
+        dtype=torch.bfloat16,
+        padding=8,
+    ),
+    # The aligned-N producer (256x192 pairs behind the 256-wide carrier),
+    # its N tile pairs sharing A in 2x2 clusters: 2 x 2 tiles in two
+    # partitions (one wave: the schedule's own pairing), and 8 x 4 in four
+    # (128 units on at most 76 CTA pairs, an explicit 2x2 cluster: the
+    # clustered producer keeps the partition-fastest unit decode).
+    *(
+        WorkspaceCase(
+            f"argument-aligned-n-{name}-bf16",
+            shape,
+            (256, 256, 64),
+            "cute_split_k_partitions",
+            partitions,
+            6,
+            kind="argument",
+            dtype=torch.bfloat16,
+            a_major="m",
+            b_major="n",
+            tile_n=192,
+            cluster_n=cluster_n,
+        )
+        for name, shape, partitions, cluster_n in (
+            ("one-wave", (512, 4096, 384), 2, 0),
+            ("multi-wave", (2048, 4096, 768), 4, 2),
+        )
+    ),
     WorkspaceCase(
         "direct-three-partitions",
         (128, 192, 128),
@@ -2338,6 +2630,8 @@ def workspace_case(case: WorkspaceCase, device: str):
             case.parameter: case.value,
             "cute_split_k_workspace": True,
             "cute_split_k_stages": case.stages,
+            **({TILE_N_KEY: case.tile_n} if case.tile_n else {}),
+            **({CLUSTER_N_KEY: case.cluster_n} if case.cluster_n else {}),
         }
     )
     return kernel._bind_isolated(arguments), config, arguments, (a, b, bias)
@@ -2459,6 +2753,62 @@ def test_native_split_k_workspace_partials_and_poisoned_graph(case: WorkspaceCas
             )
     finally:
         torch.backends.cuda.matmul.allow_tf32 = previous_tf32
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_rounded_fp32_store_rounds_the_sum_of_the_partials() -> None:
+    # bf16 512 x 512 x 4096 weight gradient (MN-major operands) stored in
+    # fp32 after a bf16 rounding, in four partitions of 256x256 tiles (16
+    # units: the producer pairs its two N tiles in 2x2 clusters): the output
+    # is the fp32 sum of the partials in partition order, rounded to bf16.
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("requires SM100-family")
+    torch.manual_seed(2026120300)
+    m, k, n = 512, 4096, 512
+    a = torch.randn((k, m), dtype=torch.bfloat16, device=DEVICE).T
+    b = torch.randn((k, n), dtype=torch.bfloat16, device=DEVICE)
+    bound = _plain_store_rounded_fp32._bind_isolated((a, b))
+    config = helion.Config.from_dict(
+        {
+            "block_sizes": [256, 256, 64],
+            "cute_split_k_workspace": True,
+            "cute_split_k_partitions": 4,
+            "cute_split_k_stages": 6,
+        }
+    )
+    code = bound.to_code(config)
+    assert "_helion_cute_cluster_shape = (2, 2, 1)" in _embedded_sources(code)[0]
+    bound.set_config(config)
+    captured: list[torch.Tensor] = []
+    original_empty = torch.empty
+
+    def capture_empty(*args: Any, **kwargs: Any):
+        result = original_empty(*args, **kwargs)
+        if result.ndim == 3:
+            captured.append(result)
+        return result
+
+    with patch("torch.empty", side_effect=capture_empty):
+        result = bound(a, b)
+    torch.cuda.synchronize()
+    (partials,) = captured
+    chunk = k // 4
+    expected = torch.stack(
+        [
+            a[:, i * chunk : (i + 1) * chunk].float()
+            @ b[i * chunk : (i + 1) * chunk].float()
+            for i in range(4)
+        ]
+    )
+    torch.testing.assert_close(partials, expected, atol=1e-3, rtol=1e-3)
+    assert result.dtype == torch.float32
+    torch.testing.assert_close(
+        result,
+        ordered_reduction(partials, None, torch.bfloat16).float(),
+        atol=0,
+        rtol=0,
+    )
 
 
 @pytest.mark.cuda

@@ -1073,6 +1073,9 @@ def _dense_aligned_n_surface(
     (``_apply_paired_pipeline_surface``)."""
     values = dense_aligned_n_defaults(acc_stages=acc_stages, store_mode=store_mode)
     _drop_inactive_direct_entry_controls(state, values)
+    if state.dense_gemm_facts is not None and state.dense_gemm_facts.leading_batch:
+        # (``dense_aligned_n_plan``: a batch keeps its own grid order)
+        values.pop("loop_orders")
     return values
 
 

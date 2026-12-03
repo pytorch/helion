@@ -33,6 +33,9 @@ from .compile_options import CONFIG_COMPILE_OPTION_KEYS
 from .compile_options import compile_options_keyword
 from .compile_options import config_compile_options
 from .cute_mma import analyze_cute_mma_node
+from .dense_aligned_n import TILE_N_KEY
+from .dense_aligned_n import carrier_n
+from .dense_gemm import prove_dense_gemm_facts
 from .host_zero_fill_launches import zero_fill_kernel_launch
 from .materialized_fission_codegen import _empty_graph
 from .materialized_fission_codegen import _module_source
@@ -47,6 +50,7 @@ from .split_k_workspace import torch_dtype_name
 from .split_k_workspace import workspace_schedule
 from .state import cute_env_state
 from .tcgen05_config import facts
+from .tcgen05_schedule_facts import analyze_native_gemm
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -183,16 +187,36 @@ def _producer_source(
             facts.register_pipeline_smem_facts(
                 child.config_spec._cute_tcgen05_config, pipeline_facts
             )
+            # An aligned width (``cute_split_k_tile_n``) runs the aligned-N
+            # family behind its power-of-two carrier, as ``tcgen05_tile_n``
+            # runs a plain GEMM's: the producer's 256x192 pair renders
+            #     tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 192), ...)
+            #     gB_tma = cute.local_tile(tma_tensor_b, (192, 64, 1), (n_tile, None, partition))
+            # The family's plan reads the dense facts of one partition's GEMM,
+            # which the batch's leading partition axis keeps out of the
+            # default registration (``prove_dense_gemm_facts``).
+            width = schedule.bn if schedule.bn & (schedule.bn - 1) else 0
+            if width:
+                dense = prove_dense_gemm_facts(
+                    analyze_native_gemm(child, host.device_ir), leading_batch=True
+                )
+                if dense is None:
+                    raise exc.BackendUnsupported(
+                        "cute", "native partition producer aligned-N proof declined"
+                    )
+                child.config_spec._cute_tcgen05_config.dense_gemm_facts = dense
             producer_config = Config(
-                block_sizes=[schedule.bm, schedule.bn, schedule.bk],
+                block_sizes=[schedule.bm, carrier_n(schedule.bn), schedule.bk],
                 tcgen05_cta_group="two",
                 tcgen05_cluster_m=2,
-                tcgen05_cluster_n=1,
+                tcgen05_cluster_n=schedule.cluster_n,
                 tcgen05_ab_stages=schedule.stages,
                 tcgen05_acc_stages=2,
                 tcgen05_c_stages=2,
                 pid_type="persistent_blocked",
             )
+            if width:
+                producer_config.config[TILE_N_KEY] = width
             for key in CONFIG_COMPILE_OPTION_KEYS:
                 if key in owner_config:
                     producer_config.config[key] = owner_config[key]
@@ -208,7 +232,14 @@ def _producer_source(
                 * -(-proof.m // schedule.bm)
                 * -(-proof.n // schedule.bn)
             )
-            if units > max(1, (child.config_spec.num_sm or 0) // 2):
+            if (
+                units > max(1, (child.config_spec.num_sm or 0) // 2)
+                and schedule.cluster_n == 1
+            ):
+                # (a 2x2 cluster's two pairs run one partition's N tile pair
+                # of one M tile, which the decode's cluster coordinate
+                # names; the remap would hand them different M tiles under
+                # one multicast A stage)
                 _order_partition_units_output_major(module, schedule, proof)
             if schedule.atomic_epilogue:
                 plans = _rewrite_producer_for_atomic_epilogue(
@@ -354,7 +385,8 @@ def _reducer_source(
 ) -> str:
     """The reducer launch: a thread owns one 4-wide output vector, issues the
     loads of its partitions before the first addition and stores their sum in
-    the output's dtype. For a 768 x 768 bf16 output of two partitions (147456
+    the output's dtype (rounded to the proof's ``rounding_dtype`` first where
+    the source rounds before an fp32 store). For a 768 x 768 bf16 output of two partitions (147456
     vectors, 576 CTAs of 256 threads):
 
         cute.arch.griddepcontrol_launch_dependents()
@@ -391,6 +423,13 @@ def _reducer_source(
     ragged = vectors % REDUCER_THREADS != 0
     bits = proof.output_dtype.itemsize * 8
     output_type = cutlass_dtype_name(proof.output_dtype)
+    # (an fp32 output of a 16-bit rounded sum: ``.to(cutlass.BFloat16)``
+    # before the store's ``.to(cutlass.Float32)``, as the source rounds)
+    rounding = (
+        f".to({cutlass_dtype_name(proof.rounding_dtype)})"
+        if proof.rounding_dtype is not None
+        else ""
+    )
     # 16-bit partials (``cute_split_k_partials="output"``) load four at a time
     # into ``raw_<q>`` and widen to the fp32 ``loaded_<q>`` the sum reads.
     sixteen = schedule.partial_dtype != torch.float32
@@ -476,7 +515,7 @@ def _reducer_source(
     lines.extend(
         (
             f"{indent}converted = cute.make_rmem_tensor((4,), {output_type})",
-            f"{indent}converted.store(({total}).to({output_type}))",
+            f"{indent}converted.store(({total}){rounding}.to({output_type}))",
             f"{indent}store_atom = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), {output_type}, num_bits_per_copy={bits * 4})",
             f"{indent}cute.copy(store_atom, converted, cute.make_tensor(out.iterator + output_begin, cute.make_layout((4,), stride=(1,))))",
         )
@@ -1256,12 +1295,22 @@ def generate_split_k_workspace(
         # modules stay as they were)
         **({"k_offset": True} if schedule.k_offset else {}),
         "tile": (schedule.bm, schedule.bn, schedule.bk),
+        # (recorded where the producer pairs its N tiles, so 2x1 modules
+        # stay as they were)
+        **({"cluster_n": schedule.cluster_n} if schedule.cluster_n != 1 else {}),
         "ab_stages": schedule.stages,
         "partial_dtype": None
         if schedule.atomic_epilogue
         else torch_dtype_name(schedule.partial_dtype),
         "output_dtype": str(proof.output_dtype),
         "bias_partition": 0 if proof.bias is not None else None,
+        # (recorded where the sum is rounded, so other modules stay as they
+        # were)
+        **(
+            {"rounding_dtype": str(proof.rounding_dtype)}
+            if proof.rounding_dtype is not None
+            else {}
+        ),
         "epilogue": "atomic" if schedule.atomic_epilogue else "reducer",
     }
     result = ast.Module(
