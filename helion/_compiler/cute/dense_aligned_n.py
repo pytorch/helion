@@ -499,6 +499,11 @@ def transposed_pair_tile_orientation(
         cost = min(costs)
 
         def warms(width: int, block_m: int) -> bool:
+            # (On a grid of whole tiles, more CTAs than SMs and at most two
+            # tiles per pair, the kernel bulk-prefetches each CTA's first
+            # tile ahead of the release instead of warming every row
+            # (``tcgen05_tma_l2_prefetch_kblocks``): the warm L2 this
+            # predicts, by another prefetch.)
             tiles = -(-rows // block_m) * -(-cols // width)
             return bool(
                 tcgen05_pdl_l2_warmup_kblocks(

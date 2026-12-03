@@ -276,9 +276,11 @@ TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN = 1.03
 # both orientations autotuned on GB300); it takes K loops up to twice that,
 # and longer ones, which nothing measured, stay as written.
 TCGEN05_N_MAJOR_B_ONE_WAVE_MAX_K_BLOCKS = 32
-# The 128-byte lines of A and B rows a one-tile CTA prefetches into L2 ahead
-# of its dependent-launch wait (``cute_mma._tcgen05_operand_l2_prefetch_lines``):
-# 96 KB, what one SM pulls in the ~400 ns its CTA waits for the release.
+# The most 128-byte lines a one-tile CTA's A and B rows may hold for the L2
+# prefetch ahead of its dependent-launch wait
+# (``cute_mma._tcgen05_operand_l2_prefetch_lines``): 96 KB, what one SM pulls
+# in the ~400 ns its CTA waits for the release (a CTA whose K-major rows other
+# tiles share pulls only its turns of them: ``cute_mma._build_operand_l2_prefetch``).
 TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES = 768
 # The warps of a flat one-CTA kernel that prefetch its CTA's operand footprint
 # ahead of the dependent-launch wait (``cute_mma._build_flat_operand_l2_prefetch``):
@@ -311,6 +313,67 @@ TCGEN05_ONE_CTA_L2_PREFETCH_EARLY_GRID_MAX_LINES = 2048
 # and on 70 pairs of 128x80 (1680 lines) 0.910 and 0.809 (GB300, CUDA graphs
 # over cold inputs, the same config back to back).
 TCGEN05_MIXED_MAJOR_PAIR_L2_PREFETCH_MAX_BN = 64
+# How deep into its first tile's K loop the bulk L2 prefetch of a CTA that
+# cannot share its SM with another CTA of its grid reaches, in the CTA's A
+# and B bytes (``tcgen05_tma_l2_prefetch_kblocks``): the tiles reading the
+# same boxes take turns over those k-blocks, so a CTA itself prefetches a
+# share of them.
+TCGEN05_TMA_L2_PREFETCH_MAX_BYTES = 96 * 1024
+
+
+def tcgen05_tma_l2_prefetch_kblocks(
+    *,
+    k_tiles: int,
+    stage_bytes: int,
+    ab_ring_bytes: int,
+    smem_capacity: int,
+    work_ctas: int,
+    num_sm: int,
+) -> int:
+    """The leading k-blocks of its first tile a CTA TMA-prefetches into L2
+    ahead of its dependent-launch wait (``cute_mma._build_tma_l2_prefetch``),
+    0 for none: as many ``stage_bytes`` (the CTA's A and B bytes of one
+    k-block) as ``TCGEN05_TMA_L2_PREFETCH_MAX_BYTES`` holds, at most half of
+    the ``k_tiles`` and at least one, on a grid of at most two tiles per CTA
+    (``work_ctas`` over ``num_sm`` SMs) whose CTAs each fill more than half
+    an SM's shared memory (``ab_ring_bytes``, its A/B ring alone, over
+    ``smem_capacity``), most of whose CTAs start late (``3 * work_ctas > 2 *
+    num_sm``).
+
+    Under a dependent launch, a CTA that cannot share its SM starts only once
+    the previous call's CTA there has exited, a few hundred nanoseconds
+    before the dependency releases, with that CTA's loads done: the lines it
+    prefetches then arrive while little else reads, and its first stages
+    after the release hit L2.  A CTA that fits twice on an SM starts ~1 us
+    earlier, beside the previous call's CTA, and a prefetch issued there runs
+    into that call's own tail instead (see
+    ``cute_mma._build_operand_l2_prefetch``).  The depth is the head of the
+    K loop, not the footprint: the prefetched stages hit L2 while the rest
+    streams behind them, and a deeper burst competes with the very loads it
+    precedes.  GB300, bf16, CUDA graphs over cold inputs, of the best
+    library, 1024x256x1024 on 128 one-CTA [64, 32, 128] tiles with 8 stages
+    (24 KB a k-block, 8 k-blocks), every CTA all of its boxes' first 0, 2,
+    3, 4, 5, 6 and 8 k-blocks: 0.990, 1.023, 1.030, 1.026, 1.003, 0.992,
+    0.953 (burst; sustained 0.986 -> 1.035 at 3); the tiles' turns over the
+    first 3 and 4 (``cute_mma._build_tma_l2_prefetch``): 1.041 and 1.049
+    (1.043 and 1.055).  256x512x512 on 128 one-CTA [64, 16, 128] tiles (4
+    k-blocks of 20 KB), no prefetch 0.983, turns over 2 and 3 1.001 and
+    0.995.  8192x512x512 on persistent [256, 128, 64] pairs (8 stages, one
+    or two tiles per CTA), every CTA its first tile's 2 or 4 k-blocks in
+    place of the PDL warm-up: 0.922 -> 0.949 / 0.952 (0.920 -> 0.949 /
+    0.953); beside the warm-up it gains nothing (0.919)."""
+    if (
+        smem_capacity <= 0
+        or 2 * ab_ring_bytes <= smem_capacity
+        or work_ctas > 2 * num_sm
+        # Most of an early grid starts on the SMs the previous call leaves
+        # idle, a whole kernel ahead of the release, and prefetches its
+        # footprint line by line (``tcgen05_one_cta_l2_prefetch_max_lines``).
+        or 3 * work_ctas <= 2 * num_sm
+        or stage_bytes <= 0
+    ):
+        return 0
+    return max(1, min(k_tiles // 2, TCGEN05_TMA_L2_PREFETCH_MAX_BYTES // stage_bytes))
 
 
 def tcgen05_transposed_pair_prefetch_fits(
@@ -428,12 +491,13 @@ def tcgen05_operand_l2_prefetch_lines(
     cta_rows: int,
     max_lines: int = TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES,
 ) -> int:
-    """The 128-byte lines per row a one-tile CTA whose ``cta_rows`` A and B
-    rows are K-major L2-prefetches ahead of its dependent-launch wait
-    (``cute_mma._tcgen05_operand_l2_prefetch_lines``, which has the study):
-    every line of its K extent where its rows hold at most ``max_lines``
-    lines in all (``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES``, or a one-CTA
-    tile's ``tcgen05_one_cta_l2_prefetch_max_lines``), else none."""
+    """The 128-byte lines per row of a one-tile CTA's ``cta_rows`` K-major A
+    and B rows that are L2-prefetched ahead of its dependent-launch wait
+    (``cute_mma._tcgen05_operand_l2_prefetch_lines``, which has the study),
+    by the CTA and the other tiles sharing the rows in turn: every line of
+    its K extent where its rows hold at most ``max_lines`` lines in all
+    (``TCGEN05_OPERAND_L2_PREFETCH_MAX_LINES``, or a one-CTA tile's
+    ``tcgen05_one_cta_l2_prefetch_max_lines``), else none."""
     lines = -(-k * itemsize // 128)
     return lines if cta_rows * lines <= max_lines else 0
 
@@ -463,7 +527,7 @@ def tcgen05_pdl_l2_warmup_kblocks(
 
     - fewer than ``TCGEN05_PDL_L2_WARMUP_CTAS`` work CTAs (each warming CTA
       takes its own block of ``tcgen05_pdl_l2_warmup_cta_rows`` rows);
-    - a one-tile CTA that prefetches its whole operand footprint itself
+    - a one-tile CTA whose operand footprint the one-tile prefetch covers
       (``tcgen05_operand_l2_prefetch_lines``);
     - fewer idle SMs than warming CTAs in the previous call's last wave
       (``tcgen05_last_wave_idle_sms``), or a ``block_m`` under 256 (the

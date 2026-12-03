@@ -173,6 +173,10 @@ class CuteCodegenState:
         int, tuple[ast.AST | None, dict[str, int | None]]
     ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
+    # emptied when the host wrapper does not bake the tensor layouts
+    # (``CuteBackend.finalize_host_statements``).
+    tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
