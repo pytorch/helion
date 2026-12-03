@@ -756,7 +756,8 @@ def _paired_pipeline_seed_configs(
         return []
     seeds: list[Config] = []
     # A batch of matrices over an M edge, an N edge or a K tail
-    # (``search_plan.batched_pair128_matrix``) seeds a partial (only) M tile,
+    # (``search_plan.batched_pair128_matrix``) seeds a matrix's only, partial
+    # M tile, the partial last M tile of a taller matrix on the 128-row pairs,
     # partial last N tiles and the partial last k-block past the first: the
     # pair's TMA loads zero-fill each matrix's A rows past M, its B rows past
     # N and its K tail, and its 3-D TMA store clips the M and N edges.
@@ -793,7 +794,13 @@ def _paired_pipeline_seed_configs(
                     (
                         pipeline_facts.input_dtype_bytes != 1
                         and extent % value != 0
-                        and not (ragged and axis == 0 and extent < value)
+                        and not (
+                            ragged
+                            and axis == 0
+                            and (
+                                extent < value or value == TCGEN05_TWO_CTA_BLOCK_M // 2
+                            )
+                        )
                         and not (ragged and axis == 1)
                         and not (ragged and axis == 2 and extent > value)
                     )

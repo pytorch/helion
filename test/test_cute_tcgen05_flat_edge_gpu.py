@@ -560,6 +560,57 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
             bound(a, b, out)
             torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
 
+    def test_batched_128_row_pairs_over_tall_ragged_matrices(self) -> None:
+        # The persistent 128-row CTA pairs over matrices taller than one pair
+        # tile whose M neither 64- nor 128-row tiles divide (the planner's
+        # batched_pair128_matrix): every matrix ends in a partial pair tile,
+        # whose A rows past M are zero-filled per matrix (the batch is its
+        # own tensor-map dim) and whose 3-D TMA store clips at M, so no tile
+        # writes into the next matrix. M = 1000 leaves 104 rows in the last
+        # tile (40 on its second CTA) over a K tail (K = 15 x 64 + 40, b
+        # N-major); M = 136 leaves none on the second CTA, whose box is
+        # zero-filled and its store clipped whole; M = 200 sits beside an N
+        # edge (N = 80 on a 128-wide tile) and a K tail (K = 2 x 64 + 8) over
+        # an M-major a. The NaN-filled outputs show that every tile is
+        # written.
+        for batch, m, n, k, a_m_major, b_k_major, block_n, pid_type in (
+            (8, 1000, 64, 1000, False, False, 64, "persistent_interleaved"),
+            (6, 136, 128, 128, False, True, 128, "persistent_blocked"),
+            (6, 200, 80, 136, True, False, 128, "persistent_blocked"),
+        ):
+            if a_m_major:
+                a = torch.randn(batch, k, m, device=DEVICE, dtype=torch.bfloat16)
+                a = a.transpose(1, 2)
+            else:
+                a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            if b_k_major:
+                b = torch.randn(batch, n, k, device=DEVICE, dtype=torch.bfloat16)
+                b = b.transpose(1, 2)
+            else:
+                b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            bound = _bmm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            config.config.update(
+                block_sizes=[1, 128, block_n, 64],
+                pid_type=pid_type,
+                tcgen05_persistence_model="static_persistent",
+                tcgen05_cluster_m=2,
+                tcgen05_cta_group="two",
+                tcgen05_ab_stages=8,
+                tcgen05_batch_raster="batch_slowest",
+            )
+            code = bound.to_code(config)
+            self.assertIn("CtaGroup.TWO", code)
+            self.assertIn("tcgen05_gC3d", code)
+            self.assertNotIn("tcgen05_edge_pred", code)
+            self.assertNotIn("_helion_tcgen05_persistent_total_tiles", code)
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(out, torch.bmm(a, b), rtol=1e-2, atol=1e-1)
+
     def test_ragged_batched_unaligned_rows_take_the_scalar_producer(self) -> None:
         # Rows of 481 bf16 in a 484-element stride (968 bytes, not a 16-byte
         # multiple) fail the TMA proof and sit below the staging floor: the
@@ -2271,6 +2322,38 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
                 torch.bmm(a.float(), b.float()).to(torch.bfloat16),
                 rtol=1e-2,
                 atol=1e-1,
+            )
+
+    def test_tall_ragged_batched_defaults_match_torch(self) -> None:
+        # Small grids of matrices taller than one 128-row tile whose M no
+        # one-CTA tile height divides (the planner's batched_pair128_matrix)
+        # default to the persistent 128-row pairs: 128x64 over 1000 rows (104
+        # in each matrix's last tile) and a K tail, 128x128 over 136 rows (8,
+        # none on the last tile's second CTA), and 128x64 over 200 rows beside
+        # an N edge (80 columns) and a K tail (136). Before, each took a flat
+        # 64x16 tile of the scalar fallback (GB300, CUDA graphs over cold
+        # inputs, of cuBLASLt: 0.006, 0.010 and 0.059; the pairs 0.98, 0.75
+        # and 0.82). NaN-filled outputs show that every tile is written.
+        for (batch, m, n, k), block_sizes in (
+            ((8, 1000, 64, 1000), [1, 128, 64, 64]),
+            ((40, 136, 128, 128), [1, 128, 128, 64]),
+            ((6, 200, 80, 136), [1, 128, 64, 64]),
+        ):
+            a = torch.randn(batch, m, k, device=DEVICE, dtype=torch.bfloat16)
+            b = torch.randn(batch, k, n, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.full(
+                (batch, m, n), float("nan"), device=DEVICE, dtype=torch.bfloat16
+            )
+            bound = _bmm_into.bind((a, b, out))
+            config = bound.config_spec.default_config()
+            self.assertEqual(config.config["block_sizes"], block_sizes)
+            self.assertEqual(config.config["pid_type"], "persistent_blocked")
+            self.assertEqual(config.config["tcgen05_cluster_m"], 2)
+            self.assertEqual(config.config["tcgen05_cta_group"], "two")
+            bound.set_config(config)
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out, torch.bmm(a.float(), b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
     def test_many_small_batched_matrices_match_torch(self) -> None:

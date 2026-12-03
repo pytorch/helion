@@ -3170,6 +3170,26 @@ def test_a_batch_of_unaligned_matrices_keeps_one_cta_tiles() -> None:
     assert not pair_seeded(unaligned)
 
 
+def _pair128_seeds(config_spec: ConfigSpec) -> set[tuple[int, ...]]:
+    """The block sizes of the 128- and 256-row CTA pair seeds."""
+    return {
+        tuple(c.config["block_sizes"])
+        for c in config_spec.compiler_seed_configs
+        if c.config.get("tcgen05_cluster_m") == 2
+        and c.config.get("tcgen05_cta_group") == "two"
+    }
+
+
+def _searches_pairs(config_spec: ConfigSpec) -> bool:
+    """Whether the search samples persistent CTA pairs."""
+    fields = surface.optional_fragments(config_spec.tcgen05, for_search=True)
+    return (
+        2 in fields["tcgen05_cluster_m"].choices
+        and "two" in fields["tcgen05_cta_group"].choices
+        and "persistent_blocked" in config_spec.allowed_pid_types
+    )
+
+
 def test_a_batch_over_an_n_edge_or_k_tail_searches_the_128_row_pairs() -> None:
     """A batch of 128-row matrices over an N no 64-wide pair tile divides
     (bf16 512 x [128, 128] @ [128, 80], b K-major) or a K tail past the first
@@ -3178,9 +3198,9 @@ def test_a_batch_over_an_n_edge_or_k_tail_searches_the_128_row_pairs() -> None:
     on a pair tile as wide as the next power of two (one tile a matrix);
     before, only the flat one-CTA tiles ran either; a K of three k-blocks
     keeps its 128-deep K ceiling. An N of one 32-wide tile (over a K tail
-    too), a K under one k-block (48), a ragged M (200) and an auxiliary
-    epilogue (attention scores plus a mask, whose store below one full N tile
-    stays on the SIMT edge store) keep the families they had."""
+    too), a K under one k-block (48) and an auxiliary epilogue (attention
+    scores plus a mask, whose store below one full N tile stays on the SIMT
+    edge store) keep the families they had."""
     kernel = helion.kernel(batched_gemm, backend="cute", static_shapes=True)
 
     def spec(m: int, n: int, k: int) -> ConfigSpec:
@@ -3191,35 +3211,19 @@ def test_a_batch_over_an_n_edge_or_k_tail_searches_the_128_row_pairs() -> None:
         with gb300_target(), forbid_cuda_work():
             return kernel._bind_isolated(args).config_spec
 
-    def pair128_seeds(config_spec: ConfigSpec) -> set[tuple[int, ...]]:
-        return {
-            tuple(c.config["block_sizes"])
-            for c in config_spec.compiler_seed_configs
-            if c.config.get("tcgen05_cluster_m") == 2
-            and c.config.get("tcgen05_cta_group") == "two"
-        }
-
-    def searches_pairs(config_spec: ConfigSpec) -> bool:
-        fields = surface.optional_fragments(config_spec.tcgen05, for_search=True)
-        return (
-            2 in fields["tcgen05_cluster_m"].choices
-            and "two" in fields["tcgen05_cta_group"].choices
-            and "persistent_blocked" in config_spec.allowed_pid_types
-        )
-
     n_edge = spec(128, 80, 128)
-    assert searches_pairs(n_edge)
+    assert _searches_pairs(n_edge)
     assert n_edge.block_sizes[2].max_size == 128
     # each matrix's N on one 128-wide tile (``batched_pair128_whole_n_tile``),
     # over two 64-deep k-blocks of K = 128 (``batched_pair128_block_k``)
-    assert pair128_seeds(n_edge) == {(1, 128, 128, 64)}
+    assert _pair128_seeds(n_edge) == {(1, 128, 128, 64)}
     k_tail = spec(128, 128, 80)
-    assert searches_pairs(k_tail)
+    assert _searches_pairs(k_tail)
     assert k_tail.block_sizes[3].max_size == 64
-    assert pair128_seeds(k_tail) == {(1, 128, 128, 64)}
+    assert _pair128_seeds(k_tail) == {(1, 128, 128, 64)}
     for config_spec, seeded in (
-        (n_edge, pair128_seeds(n_edge)),
-        (k_tail, pair128_seeds(k_tail)),
+        (n_edge, _pair128_seeds(n_edge)),
+        (k_tail, _pair128_seeds(k_tail)),
     ):
         # the autotuner's seed transfer keeps every seeded pair (no projection
         # onto one CTA)
@@ -3235,12 +3239,12 @@ def test_a_batch_over_an_n_edge_or_k_tail_searches_the_128_row_pairs() -> None:
     # a K of three 64-deep k-blocks keeps its 128-deep K ceiling (two
     # k-blocks, the second partial) beside the pairs
     deep_k = spec(128, 80, 192)
-    assert searches_pairs(deep_k)
+    assert _searches_pairs(deep_k)
     assert deep_k.block_sizes[3].max_size == 128
-    for shape in ((128, 32, 128), (128, 32, 80), (128, 128, 48), (200, 80, 128)):
+    for shape in ((128, 32, 128), (128, 32, 80), (128, 128, 48)):
         config_spec = spec(*shape)
-        assert not searches_pairs(config_spec), shape
-        assert not pair128_seeds(config_spec), shape
+        assert not _searches_pairs(config_spec), shape
+        assert not _pair128_seeds(config_spec), shape
     # (an N under the narrowest pair tile over a K tail keeps the flat tiles)
     assert spec(128, 32, 80).allowed_pid_types == ("flat",)
     (a, b, mask, out), _padded = scaled_bmm_args(
@@ -3248,7 +3252,79 @@ def test_a_batch_over_an_n_edge_or_k_tail_searches_the_128_row_pairs() -> None:
     )
     with gb300_target(), forbid_cuda_work():
         aux = scaled_bmm_into._bind_isolated((a, b, mask, out)).config_spec
-    assert not pair128_seeds(aux)
+    assert not _pair128_seeds(aux)
+
+
+def test_a_batch_of_ragged_matrices_taller_than_one_pair_tile_searches_the_pairs() -> (
+    None
+):
+    """A batch of matrices taller than one 128-row pair tile whose M neither
+    64- nor 128-row tiles divide searches and seeds the persistent 128-row
+    CTA pairs (``batched_pair128_matrix``): bf16 64 x [1000, 1000] @ [1000,
+    64] (b N-major; M = 7 x 128 + 104, K = 15 x 64 + 40), whose N = 64 the
+    256-row pairs leave out (``batched_pair_matrix`` needs N > 128),
+    searched only the flat one-CTA tiles before. Its pair renders the
+    role-local TMA producer, which issues the partial last k-block
+    (zero-filled past K and past each matrix's row 1000), and stores every
+    tile through the 3-D TMA store, which clips the last pair tile at row
+    1000; no host guard. The last pair tile's rows need not reach its second
+    CTA (M = 136: rows 128 to 135 on the first), and an N edge beside the M
+    edge (512 x [200, 128] @ [128, 80]) takes the pairs too. A 48-row M
+    keeps the flat tiles, an M whole in 64-row tiles (576) its one-CTA
+    schedules, and a single matrix (a batch of one) the families of its
+    shape."""
+    kernel = helion.kernel(batched_gemm, backend="cute", static_shapes=True)
+
+    def bind(batch: int, m: int, n: int, k: int) -> BoundKernel:
+        args = (
+            torch.empty((batch, m, k), dtype=torch.bfloat16),
+            torch.empty((batch, k, n), dtype=torch.bfloat16),
+        )
+        with gb300_target(), forbid_cuda_work():
+            return kernel._bind_isolated(args)
+
+    bound = bind(64, 1000, 64, 1000)
+    tall = bound.config_spec
+    assert tall.tcgen05.batched_pair128_matrix
+    assert _searches_pairs(tall)
+    # each matrix's N on one 64-wide tile (``batched_pair128_whole_n_tile``)
+    assert _pair128_seeds(tall) == {(1, 128, 64, 64), (1, 128, 64, 128)}
+    # the autotuner's seed transfer keeps every seeded pair
+    transferred = {
+        tuple(normalized.config["block_sizes"])
+        for _flat, normalized in ConfigGeneration(tall).seed_flat_config_pairs()
+        if normalized.config.get("tcgen05_cluster_m") == 2
+        and normalized.config.get("tcgen05_cta_group") == "two"
+    }
+    assert transferred == _pair128_seeds(tall)
+    config = tall.default_config()
+    config.config.update(
+        block_sizes=[1, 128, 64, 64],
+        pid_type="persistent_interleaved",
+        tcgen05_persistence_model="static_persistent",
+        tcgen05_cluster_m=2,
+        tcgen05_cta_group="two",
+        tcgen05_ab_stages=12,
+        tcgen05_batch_raster="batch_slowest",
+    )
+    with gb300_target(), forbid_cuda_work():
+        code = bound.to_code(config)
+    assert "CtaGroup.TWO" in code
+    assert "tcgen05_gC3d" in code
+    assert "cute.copy(tcgen05_tma_store_atom" in code
+    assert "tcgen05_edge_pred" not in code
+    assert "_helion_tcgen05_persistent_total_tiles" not in code
+    # k-block 15 starts inside K = 1000 and is issued: the ring's lookahead
+    # (12 k-blocks of 64) guards on ``<``, not on the whole-K ``<=``
+    assert "tile_offset_3 + cutlass.Int32(768) < cutlass.Int32(1000)" in code
+    for shape in ((40, 136, 128, 128), (512, 200, 80, 128)):
+        config_spec = bind(*shape).config_spec
+        assert _searches_pairs(config_spec), shape
+        assert _pair128_seeds(config_spec), shape
+    for shape in ((512, 48, 128, 128), (64, 576, 64, 576), (1, 1000, 64, 1000)):
+        kept = bind(*shape).config_spec
+        assert not kept.tcgen05.batched_pair128_matrix, shape
+        assert not _pair128_seeds(kept), shape
 
 
 def test_a_batch_of_matrices_shorter_than_one_pair_tile_searches_the_pairs() -> None:
@@ -3271,28 +3347,12 @@ def test_a_batch_of_matrices_shorter_than_one_pair_tile_searches_the_pairs() -> 
         with gb300_target(), forbid_cuda_work():
             return kernel._bind_isolated(args)
 
-    def pair128_seeds(config_spec: ConfigSpec) -> set[tuple[int, ...]]:
-        return {
-            tuple(c.config["block_sizes"])
-            for c in config_spec.compiler_seed_configs
-            if c.config.get("tcgen05_cluster_m") == 2
-            and c.config.get("tcgen05_cta_group") == "two"
-        }
-
-    def searches_pairs(config_spec: ConfigSpec) -> bool:
-        fields = surface.optional_fragments(config_spec.tcgen05, for_search=True)
-        return (
-            2 in fields["tcgen05_cluster_m"].choices
-            and "two" in fields["tcgen05_cta_group"].choices
-            and "persistent_blocked" in config_spec.allowed_pid_types
-        )
-
     bound = bind(80)
     m_edge = bound.config_spec
-    assert searches_pairs(m_edge)
+    assert _searches_pairs(m_edge)
     assert m_edge.block_sizes[1].max_size == 128
     # (two 64-deep k-blocks of K = 128: ``batched_pair128_block_k``)
-    assert pair128_seeds(m_edge) == {(1, 128, 128, 64)}
+    assert _pair128_seeds(m_edge) == {(1, 128, 128, 64)}
     # the autotuner's seed transfer keeps every seeded pair
     transferred = {
         tuple(normalized.config["block_sizes"])
@@ -3300,7 +3360,7 @@ def test_a_batch_of_matrices_shorter_than_one_pair_tile_searches_the_pairs() -> 
         if normalized.config.get("tcgen05_cluster_m") == 2
         and normalized.config.get("tcgen05_cta_group") == "two"
     }
-    assert transferred == pair128_seeds(m_edge)
+    assert transferred == _pair128_seeds(m_edge)
     config = m_edge.default_config()
     config.config.update(
         block_sizes=[1, 128, 128, 64],
@@ -3317,18 +3377,18 @@ def test_a_batch_of_matrices_shorter_than_one_pair_tile_searches_the_pairs() -> 
     assert "cute.copy(tcgen05_tma_store_atom" in code
     assert "tcgen05_edge_pred" not in code
     for m in (96, 112):
-        assert searches_pairs(bind(m).config_spec), m
+        assert _searches_pairs(bind(m).config_spec), m
     for m in (64, 48):
         config_spec = bind(m).config_spec
-        assert not searches_pairs(config_spec), m
-        assert not pair128_seeds(config_spec), m
+        assert not _searches_pairs(config_spec), m
+        assert not _pair128_seeds(config_spec), m
         assert config_spec.block_sizes[1].max_size == 64, m
     (a, b, mask, out), _padded = scaled_bmm_args(
         512, 80, 128, 128, row=128, device=CPU_DEVICE
     )
     with gb300_target(), forbid_cuda_work():
         aux = scaled_bmm_into._bind_isolated((a, b, mask, out)).config_spec
-    assert not pair128_seeds(aux)
+    assert not _pair128_seeds(aux)
     assert aux.block_sizes[1].max_size == 64
 
 
