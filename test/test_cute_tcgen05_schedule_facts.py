@@ -1077,6 +1077,82 @@ def test_long_n_sweep_defaults_group_by_32() -> None:
     assert plain.config["l2_groupings"] == [32]
 
 
+def test_straddled_output_rows_seed_wide_subtile_rounds() -> None:
+    """A plain pair GEMM whose output rows straddle L2 lines (N = 50264:
+    100528-byte rows, 48 bytes past a line) seeds twins of its static
+    persistent 256x256 pairs that store 64-column subtiles two to a round on
+    the output edge's partial-output store, encoded in the search's flat
+    fields; its default keeps the default subtile, and rows of whole lines
+    (N = 50240) and a non-identity epilogue get no twin."""
+
+    def seeds_of(
+        n: int,
+    ) -> tuple[BoundKernel, dict[str, object], list[dict[str, object]]]:
+        with patch(
+            "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+            return_value=148,
+        ):
+            bound = plain_mm_into._bind_isolated(
+                (
+                    torch.empty((16384, 768), dtype=torch.bfloat16),
+                    torch.empty((n, 768), dtype=torch.bfloat16).T,
+                    torch.empty((16384, n), dtype=torch.bfloat16),
+                )
+            )
+        spec = bound.config_spec
+        with bound.env:
+            generation = ConfigGeneration(spec)
+            return (
+                bound,
+                spec.default_config().config,
+                [
+                    generation.unflatten(flat).config
+                    for flat, _config in generation.seed_flat_config_pairs()
+                ],
+            )
+
+    bound, default, straddled = seeds_of(50264)
+    assert default.get("tcgen05_epi_subtile_n") is None, default
+    twins = [
+        config
+        for config in straddled
+        if config.get("tcgen05_epi_subtile_n") == 64
+        and config["block_sizes"] == [256, 256, 64]
+        and config["tcgen05_epi_round_subtiles"] == 2
+        and config["l2_groupings"] == [32]
+    ]
+    assert twins, straddled
+    # the (128, 64) subtile's TMA store box, and a store pipeline counting
+    # rounds of two subtiles over the two C stages (one stage per round)
+    code = bound.to_code(helion.Config(**twins[0]))
+    assert "cute.make_layout(64)" in code
+    assert "PipelineTmaStore.create(num_stages=1," in code
+    _bound, _default, aligned = seeds_of(50240)
+    assert all(config.get("tcgen05_epi_subtile_n") is None for config in aligned)
+    # A chain step (the ReLU) has no rounds in the store lowering: no twin.
+    with patch(
+        "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
+        return_value=148,
+    ):
+        relu = _relu_mm._bind_isolated(
+            (
+                torch.empty((16384, 768), dtype=torch.bfloat16),
+                torch.empty((50264, 768), dtype=torch.bfloat16).T,
+            )
+        )
+    state = relu.config_spec._cute_tcgen05_config
+    assert state.matmul_compile_time_static_extents == (16384, 50264, 768)
+    with relu.env:
+        pairs = [
+            seed
+            for seed in seeds.autotune_seed_configs(state)
+            if seed.config.get("tcgen05_cluster_m") == 2
+            and seed.config["block_sizes"][:2] == [256, 256]
+        ]
+        assert pairs
+        assert not seeds.straddled_row_store_seed_configs(state, pairs)
+
+
 def test_m_edge_without_a_reachable_pair_keeps_the_flat_search() -> None:
     """An M ragged for every one-CTA tile height runs persistent only
     through the CtaGroup.TWO pairs: bf16 1000x128x2880 has four pairs, under

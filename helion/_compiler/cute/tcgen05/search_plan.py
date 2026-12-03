@@ -47,6 +47,7 @@ from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ..tcgen05_constants import TCGEN05_PAIR_TILE_FIXED_KBLOCKS
 from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
+from ..tcgen05_constants import TCGEN05_TMA_ROW_ALIGN_BYTES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_BATCH_MIN_WAVES
 from ..tcgen05_constants import TCGEN05_TRANSPOSED_PRODUCT_MIN_GAIN
 from ..tcgen05_constants import TCGEN05_TWO_CTA_BLOCK_M
@@ -60,6 +61,7 @@ from ..tcgen05_constants import TCGEN05_TWO_CTA_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS
 from ..tcgen05_constants import TCGEN05_WHOLE_K_TILE_MIN
 from ..tcgen05_constants import tcgen05_edge_pair128_narrow_width_fits
+from ..tcgen05_constants import tcgen05_rows_straddle_l2_lines
 from ..tcgen05_constants import tcgen05_transposed_pair_prefetch_fits
 from ..tcgen05_constants import tcgen05_two_cta_max_k_tiles
 
@@ -452,8 +454,6 @@ def tcgen05_transposes_skinny_product(
 # Bytes per L2 sector: the granule a TMA row's L2 reads and an output row's
 # stores move in.
 TCGEN05_L2_SECTOR_BYTES = 32
-# The row alignment a TMA descriptor needs (global strides in 16-byte units).
-TCGEN05_TMA_ROW_ALIGN_BYTES = 16
 
 
 def _tma_strides_aligned(strides: tuple[int, int], itemsize: int) -> bool:
@@ -905,9 +905,6 @@ def tcgen05_transposes_epilogue_bound_product(
     return tiles >= TCGEN05_EPILOGUE_BOUND_MIN_WAVES * (num_sms // 2)
 
 
-# Bytes per L2 line: the granule whose two halves a misaligned output row
-# splits between two TMA store rows (``tcgen05_transposes_misaligned_batched_output``).
-TCGEN05_L2_LINE_BYTES = 128
 # The longest K under which that rule measured its gain: one 64-wide K block.
 # Deeper K loops hide the epilogue either way round (GB300, bf16 64 x
 # 1000x1000, as written -> transposed: K = 64 0.935 -> 0.994, K = 256 1.068 ->
@@ -986,8 +983,7 @@ def tcgen05_transposes_misaligned_batched_output(
         return False
     if k > TCGEN05_MISALIGNED_OUTPUT_MAX_K:
         return False
-    row_bytes = n * dtype.itemsize
-    if row_bytes % TCGEN05_TMA_ROW_ALIGN_BYTES or not row_bytes % TCGEN05_L2_LINE_BYTES:
+    if not tcgen05_rows_straddle_l2_lines(n * dtype.itemsize):
         # (rows off TMA's 16-byte alignment take the SIMT store either way
         # round; whole-line rows keep the row-major subtiles)
         return False

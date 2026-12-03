@@ -1609,6 +1609,28 @@ def _tcgen05_min_block_n(state: CuteTcgen05Config) -> int:
     return 32 if state.matmul_input_dtype == torch.float32 else 8
 
 
+def plain_identity_store(state: CuteTcgen05Config) -> bool:
+    """Whether the epilogue converts the accumulator and stores it once, to a
+    single row-major 16-bit output, with no chain step (the dense GEMM facts'
+    ``plain_epilogue``), broadcast row or auxiliary operand: the store
+    lowering's rounds of several subtiles (``store_epilogue``'s
+    ``_round_subtile_loop``) take only the plain single-output store with the
+    identity epilogue."""
+    rowvec_facts = state.rowvec_aux_facts
+    dense_facts = state.dense_gemm_facts
+    return (
+        rowvec_facts is not None
+        and rowvec_facts.output_itemsize == 2
+        and rowvec_facts.output_count == 1
+        and not rowvec_facts.rows
+        and not rowvec_facts.exact_aux_itemsizes
+        and not state.aux_kernel_detected
+        and dense_facts is not None
+        and dense_facts.plain_epilogue
+        and not dense_facts.output_column_major
+    )
+
+
 def _plain_narrow_subtile_facts(
     state: CuteTcgen05Config, *, bm: int, bn: int, cluster_m: int
 ) -> bool:
