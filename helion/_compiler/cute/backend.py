@@ -6370,6 +6370,18 @@ class CuteBackend(Backend):
 
         check_lane_loop_nest(state)
 
+    def unroll_grid_lane_loops(
+        self, state: DeviceGridState, body: list[ast.AST]
+    ) -> list[ast.AST]:
+        from ..compile_environment import CompileEnvironment
+
+        runs = CompileEnvironment.current().config_spec.cute_register_run_blocks
+        if not runs or not state.lane_loops:
+            return body
+        from .lane_loops.run_lanes import unroll_register_runs
+
+        return unroll_register_runs(state, body, runs)
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,

@@ -2726,6 +2726,15 @@ class Backend(abc.ABC):
         accesses threads could race on), once the body is complete."""
         return None
 
+    def unroll_grid_lane_loops(
+        self, state: DeviceGridState, body: list[ast.AST]
+    ) -> list[ast.AST]:
+        """Unroll into ``body`` the lane loops of a root body that the backend
+        holds in registers, before the body is placed around the rest
+        (``DeviceGridState.wrap_body``); an unrolled loop leaves
+        ``state.lane_loops``.  The default unrolls none."""
+        return body
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,

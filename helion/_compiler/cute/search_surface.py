@@ -24,6 +24,7 @@ import sympy
 import torch
 
 from ... import exc
+from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.config_spec import CuteLaneLayoutSpec
 from ...autotuner.config_spec import CuteReductionReloadSpec
 from ...autotuner.config_spec import CuteVectorWidthSpec
@@ -944,6 +945,111 @@ def register_reduction_layout_slots(
                 CuteReductionReloadSpec(block_id=rdim.block_id)
             )
             reload_blocks.add(rdim.block_id)
+    if rdims:
+        register_run_thread_slots(env, device_ir, num_thread_blocks)
+
+
+class RegisterRunThreadsSpec(NumThreadsSpec):
+    """The ``num_threads`` slot of a register run axis
+    (``register_run_thread_slots``): 0, a thread per element (what the axis
+    ran on before it had a slot, and what a config without the slot means),
+    or 1, one thread holding every run of its elements
+    (``lane_loops/run_lanes.py``), which only an axis of
+    ``ConfigSpec.cute_register_run_blocks`` takes (``holds_runs``): on any
+    other the value 1 normalizes to 0.  The choices are the same on every
+    axis, so the search space does not depend on the extents."""
+
+    def __init__(self, *, block_id: int, size_hint: int, holds_runs: bool) -> None:
+        super().__init__(block_id=block_id, size_hint=size_hint)
+        self.holds_runs = holds_runs
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        # ``num_threads=[1, 32, 2]``: no choice of the slot.
+        if type(value) is not int or value not in (0, 1):
+            raise exc.InvalidConfig(f"{name} must be 0 or 1, got {value!r}")
+        return value if self.holds_runs else 0
+
+    def _fragment(self, base: ConfigSpec) -> EnumFragment:
+        if base.search_surface.pins_thread_knobs(base, self.block_id):
+            return EnumFragment((0,))
+        return EnumFragment((0, 1))
+
+    def _omitted_from_legacy_configs(self) -> bool:
+        return True
+
+
+def register_run_thread_slots(
+    env: CompileEnvironment, device_ir: DeviceIR, num_thread_blocks: set[int]
+) -> None:
+    """A ``num_threads`` slot (``RegisterRunThreadsSpec``), appended after
+    the others, for each tile axis of a root loop that the kernel reduces
+    over and whose block is a fixed size: a BatchNorm's runs
+    ``x[tile_x, tile_q, :]``, ``Q`` images of ``W`` pixels, summed over the
+    row and then over ``tile_q``.  A thread per run walks the runs' rows
+    apart and combines the run sums across threads; one thread holds every
+    run (``ConfigSpec.cute_register_run_blocks``, ``holds_runs``) where the
+    block covers the whole axis, of static extent, the axis begins at 0 and
+    holds 2 to half the lanes a thread holds (``MAX_VECTOR_ROW_LANES``).
+    The run unroll writes each run's index from the tile's begin taken as 0
+    and runs the block's one tile, so an axis that begins elsewhere
+    (``hl.tile([0, 2], [8, 6], block_size=[None, 4])``), at a begin the
+    iterator does not show, or that its block does not cover keeps a thread
+    per run.  Only the kernel's structure decides whether an axis has the
+    slot, never its extents or bounds: the search space
+    (``structural_fingerprint``) is then the same across shapes, which
+    ``autotune_multi`` requires, and on an axis that cannot hold its runs
+    the slot normalizes to a thread per run."""
+    from ..inductor_lowering import ReductionLowering
+    from .reduction_lanes import MAX_VECTOR_ROW_LANES
+    from .transposed_stores import root_tile_begin
+
+    grid_ids = {
+        env.canonical_block_id(block_id)
+        for block_ids in device_ir.grid_block_ids
+        for block_id in block_ids
+    }
+    reduced = {
+        env.canonical_block_id(lowering.block_index)
+        for graph_info in device_ir.graphs
+        for node in graph_info.graph.nodes
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+    for block_id in sorted((reduced & grid_ids) - num_thread_blocks):
+        info = env.block_sizes[block_id]
+        source = info.block_size_source
+        if info.reduction or not isinstance(source, FixedBlockSizeSource):
+            continue
+        size = _static_int(env, source.value)
+        begin = root_tile_begin(device_ir, block_id)
+        runs = (
+            size
+            if size is not None
+            and size == _static_int(env, info.numel)
+            and begin is not None
+            and begin == 0
+            and 2 <= size <= MAX_VECTOR_ROW_LANES // 2
+            else None
+        )
+        env.config_spec.num_threads.append(
+            RegisterRunThreadsSpec(
+                block_id=block_id, size_hint=size or 1, holds_runs=runs is not None
+            )
+        )
+        if runs is not None:
+            env.config_spec.cute_register_run_blocks[block_id] = runs
+
+
+def _static_int(env: CompileEnvironment, value: object) -> int | None:
+    """``value`` (an int, a SymInt or a sympy expression) as an int, when
+    the specialization fixes it."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, torch.SymInt):
+        value = value._sympy_()
+    if not isinstance(value, sympy.Expr):
+        return None
+    value = env.specialize_expr(value)
+    return int(value) if isinstance(value, (int, sympy.Integer)) else None
 
 
 def admit_register_tile_reduction(

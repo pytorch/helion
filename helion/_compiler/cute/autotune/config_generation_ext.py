@@ -95,6 +95,7 @@ from ..pdl_release import capture_policy_available
 from ..reduction_lanes import THREADED_SEQUENCES
 from ..reduction_lanes import fit_reduction_threads
 from ..reduction_lanes import sequence_tile_holds_warp_lanes
+from ..search_surface import RegisterRunThreadsSpec
 from ..thread_budget import MAX_THREADS_PER_BLOCK
 from ..thread_budget import tile_level_axes
 from ..tile_packing import packed_grid_block
@@ -1173,10 +1174,15 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
             for i, spec in enumerate(config_spec.block_sizes)
             if i < len(block_indices)
         }
+        # A register run axis's slot (``RegisterRunThreadsSpec``) holds 0, a
+        # thread per run, or 1, one thread for every run: no count the repairs
+        # and the shrink may halve or cut.  They take the axis as the
+        # fixed-size axis it is, a thread per run, as before it had the slot.
         num_thread_index_by_id = {
             spec.block_id: num_thread_indices[i]
             for i, spec in enumerate(config_spec.num_threads)
             if i < len(num_thread_indices)
+            and not isinstance(spec, RegisterRunThreadsSpec)
         }
         num_thread_block_pairs = [
             (num_thread_indices[i], block_index_by_id[spec.block_id])
@@ -1339,7 +1345,9 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         lane-loop axis's too (the per-thread planner counts them), and
         normalization halves a tile that leaves a persistent reduction fewer
         than two threads.  An axis asks for its ``num_threads`` (``0``, auto,
-        a thread per element); a fixed-size axis has no slot and is auto.
+        a thread per element); a fixed-size axis has no count and is auto (a
+        register run axis's slot, ``RegisterRunThreadsSpec``, holds 0 or 1,
+        no count, and counts as a thread per run).
         Once halving stops, a launch axis whose threads pass what it takes
         (64 on CUDA's z), which code generation refuses, gets its widest
         count cut to fit (``_cut_to_axis_limits``), and the tile is counted
@@ -1437,7 +1445,8 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
         (the draw's, or one the repair makes explicit), the auto count of a
         tile that two reductions' axes push onto z and a flattened tile's
         threads there can all pass it.  A fixed-size axis has no count to
-        cut."""
+        cut, a register run axis neither: its slot holds 0 or 1
+        (``RegisterRunThreadsSpec``), which a cut would leave invalid."""
         if count.lane_loop:
             return False
         slots = self._threads
@@ -1985,7 +1994,7 @@ class CuteConfigGenerationExtension(ConfigGenerationExtension):
                     if position == len(axes):
                         axes.append({})
                     # A fixed-size axis has no thread count to repair (a
-                    # negative key, no flat slot).
+                    # negative key; a register run axis's slot is no count).
                     index = thread_index_by_id.get(axis.block_id, -1 - axis.block_id)
                     axes[position][index] = axis.extent
             return axes

@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING
 from typing import NamedTuple
 from typing import cast
 
+import sympy
 import torch
 
 from ...language._tracing_ops import _if
@@ -321,19 +322,13 @@ def batched_layout_stores(
     return found
 
 
-def root_tile_begins_at_multiple(
-    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, multiple: int
-) -> bool:
-    """Whether ``block_id`` is a tile of a root loop that begins at a known
-    multiple of ``multiple``: what ``memory_ops._cute_tile_begins_at_multiple``
-    answers from the grid state during codegen, read from the root loop's
-    iterator for a seed.  A tile's packets start at its begin plus multiples
-    of their width, so those of ``hl.tile(3, n)`` all sit off their
-    alignment and the lowering stores scalars.  ``hl.tile(end)`` begins at
-    zero and ``hl.tile(begin, end)`` at the traced ``begin``, which counts
-    when it is zero or a static multiple; a begin read from a tensor is not
-    known, and neither is one of a call that does not spell its ranges out
-    (``hl.tile(*ranges)``).  The tile of a nested loop is not a root's."""
+def root_tile_begin(device_ir: DeviceIR, block_id: int) -> sympy.Expr | None:
+    """The traced begin of ``block_id``'s tiles, read from the iterator of
+    the root loop they tile: 0 for ``hl.tile(end)``, the ``begin`` of
+    ``hl.tile(begin, end)`` (its entry for ``block_id`` where the begins are
+    a list).  None where it is not known: a begin read from a tensor, one of
+    a call that does not spell its ranges out (``hl.tile(*ranges)``), and
+    the tile of a nested loop, which is not a root's."""
     # The heuristics are imported while ``type_info`` still is.
     from ..type_info import IterType
     from ..type_info import SequenceType
@@ -348,8 +343,10 @@ def root_tile_begins_at_multiple(
         block_ids = [cast("TileIndexType", tile).block_id for tile in tiles]
         if block_id not in block_ids:
             continue
+        # ``hl.tile(*ranges)`` spells no begin: the starred argument has no
+        # type to read one from.
         if any(isinstance(arg, ast.Starred) for arg in iterator.args):
-            return False
+            return None
         # ``hl.tile(begin_or_end, end_or_none=None, /, block_size=None)``.
         bounds = []
         for arg in iterator.args[:2]:
@@ -357,12 +354,25 @@ def root_tile_begins_at_multiple(
             assert type_info is not None
             bounds.append(type_info.proxy())
         if len(bounds) < 2 or bounds[1] is None:
-            return True
+            return sympy.Integer(0)
         begins = bounds[0]
         if isinstance(begins, (list, tuple, torch.Size)):
             begins = begins[block_ids.index(block_id)]
         if not isinstance(begins, (int, torch.SymInt)):
-            return False
-        begin = _to_sympy(begins)
-        return begin == 0 or env.known_multiple(begin, multiple)
-    return False
+            return None
+        return _to_sympy(begins)
+    return None
+
+
+def root_tile_begins_at_multiple(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int, multiple: int
+) -> bool:
+    """Whether ``block_id`` is a tile of a root loop that begins at a known
+    multiple of ``multiple``: what ``memory_ops._cute_tile_begins_at_multiple``
+    answers from the grid state during codegen, read from the root loop's
+    iterator for a seed (``root_tile_begin``).  A tile's packets start at
+    its begin plus multiples of their width, so those of ``hl.tile(3, n)``
+    all sit off their alignment and the lowering stores scalars.  The begin
+    counts when it is zero or a static multiple."""
+    begin = root_tile_begin(device_ir, block_id)
+    return begin is not None and (begin == 0 or env.known_multiple(begin, multiple))
