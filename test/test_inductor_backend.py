@@ -5,6 +5,7 @@ import gc
 import importlib
 import importlib.util
 import inspect
+import math
 import os
 import pathlib
 import pickle
@@ -254,6 +255,10 @@ def copies_b(m: int, n: int, k: int) -> bool:
     )
 
 
+# The transposed copy of a pad: one load, one store, nothing computed.
+TRANSPOSED_COPY = re.compile(r"tmp0 = in0\[tile_y, tile_x\][^\n]*\n\s+out0\[")
+
+
 def glu_backward_cat(a0, a1, a2, dtype=torch.bfloat16):
     """A GLU backward's output as better-benchmark's sum_9680481803dd stores
     it, the cat of two halves of a0's channels computed from three inputs,
@@ -424,6 +429,42 @@ class InductorBackendTestCase(TestCase):
         torch._dynamo.reset()
         torch.manual_seed(0)
         return result
+
+    def check_transposed_pads(self, case, backend):
+        """A pad and its transpose of a pointwise value Inductor stores for
+        them (helion.inductor.lowering.transposed_pads): the CE backward is
+        computed into the pad, the transpose copies it, and a
+        third kernel writes the fill; a value the graph returns too stays
+        stored, and one kernel pads it twice."""
+        dtype = torch.float32 if case == "fp32_view" else torch.bfloat16
+        shape = (2, 6) if case == "fp32_view" else (12,)
+        v = 37
+        logits = torch.randn(*shape, 40, device=DEVICE, dtype=dtype)[..., :v]
+        grad = torch.randn(*shape, v, device=DEVICE, dtype=dtype)
+        a, b = (torch.rand(*shape, 1, device=DEVICE) for _ in range(2))
+        label = torch.randint(-1, v, shape, device=DEVICE)
+        scale = torch.rand((), device=DEVICE)
+
+        def fn(logits, grad, a, b, label, scale):
+            iota = torch.arange(v, device=label.device)
+            hot = torch.where(iota == label[..., None], -1.0, 0.0)
+            hot = hot * torch.where(label != -1, scale, 0.0)[..., None]
+            s = hot.sum(-1, keepdim=True)
+            g = grad.float() + (hot - torch.exp(logits.float() - a - b) * s)
+            g = g.to(dtype).view(-1, v)
+            padded = (F.pad(g.t(), (0, 0, 0, 3)), F.pad(g, (0, 3)))
+            return (*padded, g) if case == "returned" else padded
+
+        args = (logits, grad, a, b, label, scale)
+        sources = self.compile(fn, *args, tol=2e-2, backend=backend)
+        reduction = next(source for source in sources if "torch.sum(" in source)
+        self.assertEqual(len(re.findall(r"out\d+\[[^\]]*\] = ", reduction)), 1)
+        if case == "returned":
+            self.assertEqual(len(sources), 2)
+        else:
+            self.assertEqual(len(sources), 3)
+            # The transpose: one load, one store, nothing computed.
+            self.assertTrue(any(TRANSPOSED_COPY.search(source) for source in sources))
 
     def assertUnsupported(self, names, fn, *args, backend="triton"):
         """Check that compiling `fn` fails with Unsupported: `names`."""
@@ -1100,6 +1141,227 @@ def check_split_axis(test: InductorBackendTestCase, backend: str) -> None:
         test.assertNotIn("//", copy)
 
 
+def max_pool_offsets(x, kernel_size, stride, padding):
+    """The int8 offsets of a max pool's maxima within their windows, as
+    Inductor's low-memory max pool stores them: kh * kernel_size + kw."""
+    _, indices = F.max_pool2d(
+        x, kernel_size, stride, padding, ceil_mode=True, return_indices=True
+    )
+    width = x.shape[-1]
+    ph = torch.arange(indices.shape[-2], device=x.device).view(-1, 1)
+    pw = torch.arange(indices.shape[-1], device=x.device).view(1, -1)
+    kh = indices // width - (ph * stride - padding)
+    kw = indices % width - (pw * stride - padding)
+    return (kh * kernel_size + kw).to(torch.int8)
+
+
+def max_pool_gradient(
+    kernel_size, stride, padding, start=0.0, dtype=torch.float32, computed=False
+):
+    """max_pool2d_with_indices_backward as torch._decomp writes it, over the
+    offsets of Inductor's low-memory max pool, then the ReLU backward's where
+    and the bias gradient's sum (better-benchmark's sum_cf864ca94168). An
+    unbatched [C, H, W] mask takes the decomposition's unsqueezed form;
+    `computed` offsets are a value of the graph rather than its input."""
+
+    def fn(grad, offsets, mask):
+        if computed:
+            offsets = offsets.flip(-1).flip(-1)
+        *batch, c, h, w = mask.shape
+        b = batch[0] if batch else 1
+        ph, pw = grad.shape[-2:]
+        indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default(
+            offsets,
+            [kernel_size] * 2,
+            [h, w],
+            [stride] * 2,
+            [padding] * 2,
+            [1, 1],
+        )
+        if not batch:
+            grad, indices = grad.unsqueeze(0), indices.unsqueeze(0)
+        full = torch.full((b * c, h * w), start, dtype=dtype, device=grad.device)
+        g = grad.contiguous().view(b * c, ph * pw).to(dtype)
+        index = indices.contiguous().view(b * c, ph * pw)
+        y = torch.scatter_add(full, 1, index, g).view(*batch, c, h, w)
+        y = y.to(grad.dtype) if dtype.is_floating_point else y.float()
+        y = torch.where(mask, torch.zeros((), dtype=y.dtype, device=y.device), y)
+        return y, y.sum([0, 2, 3] if batch else [1, 2]).float()
+
+    return fn
+
+
+# The max pools whose gradient check_max_pool_gradient() gathers, and those it
+# leaves to the scatter: kernel, stride, padding, input size, the full's fill,
+# the scatter's dtype.
+MAX_POOL_GATHERS = (
+    (2, 2, 0, (2, 16, 8, 8), 0.0, torch.float32),
+    (3, 3, 1, (2, 16, 10, 7), 0.0, torch.float32),
+    (2, 2, 0, (16, 8, 2), 0.0, torch.float32),
+    (2, 2, 0, (1, 16, 4, 4), 0.0, torch.float32),
+)
+MAX_POOL_SCATTERS = (
+    (3, 2, 1, (2, 16, 9, 7), 0.0, torch.float32),
+    (2, 2, 0, (2, 16, 8, 8), 1.0, torch.float32),
+    (2, 2, 0, (2, 16, 8, 8), -0.0, torch.float32),
+    (2, 2, 0, (2, 16, 8, 8), 0, torch.int64),
+)
+
+
+def check_max_pool_gradient(
+    test: InductorBackendTestCase, backend: str, cases: tuple = MAX_POOL_GATHERS
+) -> None:
+    """A max pool's gradient, scattered at its offsets' indices into zeros, is
+    a gather where its windows do not overlap
+    (helion.inductor.lowering.max_pool_gradient): no atomic add. Kernel 2
+    and stride 2 over a channels-last bf16 [2, 16, 8, 8] puts each input
+    position in one window, and the gather sits in the consumers' kernel,
+    beside the where and the sum over [0, 2, 3]; so does kernel 3, stride 3
+    and padding 1 over a non-square [2, 16, 10, 7]; an unbatched [16, 8, 2]
+    takes the decomposition's unsqueezed form; -0.0 gradients come out +0.0,
+    as from the scatter into +0.0. Overlapping windows (kernel 3,
+    stride 2), a scatter into ones, into -0.0 (whose untouched zeros keep
+    their sign) and of int64 values keep Inductor's scatter (cases
+    MAX_POOL_SCATTERS: a test of their own, as each case is a compile)."""
+    cl = torch.channels_last
+    for kernel_size, stride, padding, size, start, dtype in cases:
+        x = torch.randn(*size, device=DEVICE)
+        memory_format = cl if len(size) == 4 else torch.contiguous_format
+        x = x.to(memory_format=memory_format)
+        offsets = max_pool_offsets(x, kernel_size, stride, padding)
+        grad = torch.randn(offsets.shape, device=DEVICE, dtype=torch.bfloat16)
+        mask = torch.rand(*size, device=DEVICE) < 0.5
+        if not dtype.is_floating_point:
+            grad = torch.randint(-100, 100, offsets.shape, device=DEVICE)
+        elif len(size) == 3:
+            # Unbatched, of pooled width 1 and float32 (a graph input whose
+            # strides Inductor knows): a contiguous [16, 4, 1] has stride[1]
+            # 1, which Inductor's lowering reads as channels-last in 4-D.
+            grad = grad.float()
+        elif size[0] == 1:
+            # -0.0 gradients where the mask keeps them: +0.0, as the scatter
+            # added them into +0.0, not -0.0.
+            grad = torch.full(offsets.shape, -0.0, device=DEVICE)
+            mask = torch.zeros(*size, device=DEVICE, dtype=torch.bool)
+        fn = max_pool_gradient(kernel_size, stride, padding, start, dtype)
+        # The index is indirect: no device assert of it, which a Helion kernel
+        # cannot emit (Inductor's check_bounds), for the scatter and the gather.
+        with config.patch(assert_indirect_indexing=False):
+            sources = test.compile(
+                fn,
+                grad.to(memory_format=memory_format),
+                offsets.to(memory_format=memory_format),
+                mask.to(memory_format=memory_format),
+                tol=2e-2,
+                backend=backend,
+            )
+        code = "\n".join(sources)
+        negative_zero = math.copysign(1.0, start) < 0
+        overlapping = stride < kernel_size
+        if start != 0 or negative_zero or overlapping or not dtype.is_floating_point:
+            # The scatter stays: atomic adds, or for int64 an extern scatter.
+            test.assertTrue(
+                "hl.atomic_add(" in code or "aten.scatter_reduce_" in test.code
+            )
+            if negative_zero:
+                expected = fn(grad.float(), offsets, mask)[0]
+                test.assertEqual(test.result[0].signbit(), expected.signbit())
+            continue
+        test.assertNotIn("hl.atomic_add(", code)
+        # The gather compares each window's int8 offset, in int32, with the
+        # position's own offset in its window (window_gather()); the windows of
+        # 2 x 2 pools over even inputs need no clamp (torch.minimum), the
+        # padded kernel 3 / stride 3 pool's do.
+        (gather,) = [s for s in sources if "torch.int32" in s]
+        test.assertIn("torch.where(", gather)
+        test.assertIn("torch.sum(", gather)
+        test.assertEqual("torch.minimum(" in gather, padding > 0)
+        if size[0] == 1:
+            expected = fn(grad, offsets, mask)[0]
+            test.assertEqual(test.result[0].signbit(), expected.signbit())
+            test.assertFalse(test.result[0].signbit().any())
+
+
+def check_max_pool_gradient_computed_offsets(
+    test: InductorBackendTestCase, backend: str
+) -> None:
+    """Offsets that the graph computes, not its input: Inductor's own
+    max_pool2d_with_indices_backward lowering gathers over the decoded
+    indices, clamping each window index (helion.inductor.lowering.
+    max_pool_gradient reads only a graph input's offsets)."""
+    cl = torch.channels_last
+    x = torch.randn(2, 16, 8, 8, device=DEVICE).to(memory_format=cl)
+    offsets = max_pool_offsets(x, 2, 2, 0).to(memory_format=cl)
+    grad = torch.randn(offsets.shape, device=DEVICE, dtype=torch.bfloat16)
+    mask = (torch.rand(2, 16, 8, 8, device=DEVICE) < 0.5).to(memory_format=cl)
+    with config.patch(assert_indirect_indexing=False):
+        sources = test.compile(
+            max_pool_gradient(2, 2, 0, computed=True),
+            grad.to(memory_format=cl),
+            offsets,
+            mask,
+            tol=2e-2,
+            backend=backend,
+        )
+    code = "\n".join(sources)
+    test.assertNotIn("hl.atomic_add(", code)
+    test.assertIn("torch.minimum(", code)
+
+
+def check_max_pool_gradient_written_indices(
+    test: InductorBackendTestCase, backend: str
+) -> None:
+    """A max pool's decoded indices written in place before the full and the
+    scatter_add: a user Triton kernel swaps each pair of windows' indices,
+    which Inductor's reinplacing points at the indices' buffer. The scatter
+    then adds each window's gradient at its neighbor's max, where the gather
+    looks for an input position in its own window alone: the scatter stays,
+    and the result is eager's. (Triton is imported here: the lanes without
+    it, Metal's and TPU's, collect this module too.)"""
+    if backend == "cute" and not _has_cute_dsl():
+        test.skipTest("requires CuTeDSL")
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def swap_index_pairs(ptr, n, BLOCK: tl.constexpr):
+        offsets = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        values = tl.load(ptr + (offsets ^ 1), mask=offsets < n)
+        tl.debug_barrier()
+        tl.store(ptr + offsets, values, mask=offsets < n)
+
+    cl = torch.channels_last
+    x = torch.randn(2, 16, 8, 8, device=DEVICE).to(memory_format=cl)
+    offsets = max_pool_offsets(x, 2, 2, 0).to(memory_format=cl)
+    grad = torch.randn(offsets.shape, device=DEVICE).to(memory_format=cl)
+    mask = (torch.rand(2, 16, 8, 8, device=DEVICE) < 0.5).to(memory_format=cl)
+
+    def fn(grad, offsets, mask):
+        b, c, h, w = mask.shape
+        indices = torch.ops.prims._low_memory_max_pool_offsets_to_indices.default(
+            offsets, [2, 2], [h, w], [2, 2], [0, 0], [1, 1]
+        )
+        index = indices.contiguous().view(b * c, -1)
+        swap_index_pairs[(triton.cdiv(index.numel(), 64),)](
+            index, index.numel(), BLOCK=64
+        )
+        full = torch.full((b * c, h * w), 0.0, device=grad.device)
+        y = torch.scatter_add(full, 1, index, grad.contiguous().view(b * c, -1))
+        y = torch.where(mask, 0.0, y.view(b, c, h, w))
+        return y, y.sum([0, 2, 3])
+
+    expected = fn(grad, offsets, mask)
+    with (
+        helion_config.patch(backend=backend),
+        config.patch(assert_indirect_indexing=False),
+    ):
+        result, codes = run_and_get_code(
+            test.torch_compile(fn, fullgraph=True), grad, offsets, mask
+        )
+    test.assertEqual(result, expected, atol=1e-4, rtol=1e-4)
+    test.assertIn("hl.atomic_add(", "\n".join(codes))
+
+
 # The CuTe lane, where CuTe DSL is installed, runs this.
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -1705,6 +1967,11 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertRegex(first, r"out0\[[^\]]*tile_r[^\]]*\] = ")
         self.assertIn("acc = acc + torch.sum(", first)
 
+    def test_transposed_pads(self):
+        # The CE backward of a padded vocabulary computed into its pad, and
+        # the pad's transposed copy, compiled and run by the CuTe backend.
+        self.check_transposed_pads("bf16", "cute")
+
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
         x = torch.rand(64, 100, device=DEVICE) + 0.5
@@ -1848,6 +2115,18 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_cat_spans(self):
         check_cat_spans(self, "cute")
+
+    def test_max_pool_gradient(self):
+        check_max_pool_gradient(self, "cute")
+
+    def test_max_pool_gradient_declines(self):
+        check_max_pool_gradient(self, "cute", MAX_POOL_SCATTERS)
+
+    def test_max_pool_gradient_written_indices(self):
+        check_max_pool_gradient_written_indices(self, "cute")
+
+    def test_max_pool_gradient_computed_offsets(self):
+        check_max_pool_gradient_computed_offsets(self, "cute")
 
     def test_short_rdims_stay_unsplit(self):
         # 1.6M values over rdims of 1568, which the CuTe backend's unsplit
@@ -3012,6 +3291,119 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertEqual(len(stock), 2)
         self.assertIn("cat", stock[0])
 
+    @parametrize(
+        "case",
+        # The CE backward of a padded vocabulary, whose bf16 gradient Inductor
+        # stores for its pad and transposed pad (it reads more buffers than
+        # realize_reads_threshold): a vocabulary of 37 padded to 40, from
+        # logits sliced out of an rdim of 40; the fp32 gradient computed as
+        # [2, 6, 37] and viewed as [12, 37] before its pads; and a gradient
+        # the graph returns too, which stays stored.
+        ["bf16", "fp32_view", "returned"],
+    )
+    def test_transposed_pads(self, case):
+        self.check_transposed_pads(case, "triton")
+
+    def test_transposed_pads_decline_and_copy(self):
+        # A pad and its transpose of a value six inputs make, which Inductor
+        # stores for them (helion.inductor.lowering.transposed_pads):
+        x = [torch.randn(16, 37, device=DEVICE) for _ in range(6)]
+
+        def value(x):
+            return x[0] + x[1] * x[2] - x[3] / (1 + x[4].abs()) + x[5]
+
+        # a left and right pad comes back from Inductor's lowering
+        # unrealized: it is stored, and the transpose copies it (a copy
+        # Inductor fuses into the pad's kernel), so each input is loaded
+        # once, under the pad's mask, by the kernel that computes the pad,
+        # where a declined lowering loads them unmasked to store the value;
+        def left(*x):
+            z = value(x)
+            return F.pad(z.t(), (0, 0, 1, 2)), F.pad(z, (1, 2))
+
+        sources = self.compile(left, *x, tol=1e-5)
+        self.assertEqual(sum(source.count("hl.load(in0,") for source in sources), 1)
+        self.assertTrue(
+            any(re.search(r"hl\.load\(in5, [^\n]*extra_mask=", s) for s in sources)
+        )
+
+        # the plain pad first in the graph, which Inductor then lowers
+        # first, a right pad (a cat whose part the value is computed into):
+        # the transpose copies the whole stored pad, fill included, where a
+        # declined lowering copies the stored value into each pad's part;
+        def plain_first(*x):
+            z = value(x)
+            pad = F.pad(z, (0, 3))
+            return F.pad(z.t(), (0, 0, 0, 3)), pad
+
+        sources = self.compile(plain_first, *x, tol=1e-5)
+        self.assertTrue(
+            any("hl.tile([40, 16])" in s and TRANSPOSED_COPY.search(s) for s in sources)
+        )
+
+        # fills of either sign: the pads keep their own;
+        def signed(*x):
+            z = value(x)
+            return F.pad(z.t(), (0, 0, 0, 3), value=-0.0), F.pad(z, (0, 3), value=0.0)
+
+        self.compile(signed, *x, tol=1e-5)
+        for r, e in zip(self.result, signed(*x), strict=True):
+            self.assertTrue(torch.equal(torch.signbit(r), torch.signbit(e)))
+
+        # a value Inductor did not store (two reads): the group declines at
+        # whichever pad Inductor lowers first and keeps that answer, so no
+        # pad of it is copied (Inductor computes the cheap value in both);
+        def unstored(*x):
+            z = x[0] + x[1]
+            pad = F.pad(z, (0, 3))
+            return F.pad(z.t(), (0, 0, 0, 3)), pad
+
+        sources = self.compile(unstored, *x, tol=1e-5)
+        self.assertFalse(any(TRANSPOSED_COPY.search(source) for source in sources))
+
+        # pads that only matmuls read, which Inductor would pad in place
+        # (config.inplace_padding): the pad is lowered as a cat, so its fill
+        # is no write into the stored value, and the value is computed once;
+        def matmul_pads(*args):
+            *x, w, h = args
+            z = value(x)
+            return F.pad(z, (0, 3, 0, 0)) @ w, F.pad(z.t(), (0, 0, 0, 3)) @ h
+
+        # the pads Inductor's pad_mm adds for matmuls over a K of 2053.
+        y = [torch.randn(16, 2053, device=DEVICE) for _ in range(6)]
+        w, h = torch.randn(2056, 32, device=DEVICE), torch.randn(16, 32, device=DEVICE)
+        counters.clear()
+        sources = self.compile(matmul_pads, *y, w, h, tol=1e-2)
+        self.assertEqual(counters["inductor"]["inplace_padding"], 0)
+        self.assertEqual(sum("torch.abs" in source for source in sources), 1)
+
+        # a value written in place after a reader (an index_put_ that
+        # reinplacing makes) keeps its write: the pads read the stored value
+        # (an index made in the graph: Helion kernels check no bounds);
+        replacement = torch.full((37,), 100.0, device=DEVICE)
+
+        def written(*args):
+            *x, replacement = args
+            z = value(x)
+            earlier = z * 2
+            index = torch.ones(1, dtype=torch.long, device=replacement.device)
+            z = z.index_put((index,), replacement)
+            return earlier, F.pad(z.t(), (0, 0, 0, 3)), F.pad(z, (0, 3))
+
+        self.compile(written, *x, replacement, tol=1e-5)
+
+        # and a functional scatter (z is read after it, so not in place),
+        # whose lowering stores a copy of its input and writes into it,
+        # keeps its writes too.
+        def scattered(*x):
+            z = value(x)
+            index = torch.zeros(16, 1, dtype=torch.long, device=z.device)
+            scattered = z.scatter(1, index, 100.0)
+            later = z * 2
+            return later, F.pad(scattered.t(), (0, 0, 0, 3)), F.pad(scattered, (0, 3))
+
+        self.compile(scattered, *x, tol=1e-5)
+
     def test_outer_sum(self):
         # A sum over y with an x too large to split, which Inductor hints
         # DEFAULT: its loads read more bytes with a unit stride along x than
@@ -3110,21 +3502,46 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertIn("acc = acc + torch.sum(", first)
 
     def test_split_reduction_keeps_unaligned_producer(self):
-        # An output in the layout of an input whose H and W are swapped
-        # (strides [31360, 1, 40, 1120]), which the split reads with // and %
-        # of its chunk index: the pointwise node keeps its kernel.
+        # A sum over every other W of a returned output, which the split
+        # reads two elements apart: no reindex of the output's loops makes
+        # them the split's, and the pointwise node keeps its kernel.
         self.enterContext(config.patch({"triton.mix_order_reduction": True}))
         f32 = torch.float32
-        a = randn(16, 28, 28, 40, dtype=f32).permute(0, 3, 2, 1)
-        b = randn(16, 40, 28, 28, dtype=f32).to(memory_format=torch.channels_last)
+        a = randn(32, 40, 28, 56, dtype=f32).to(memory_format=torch.channels_last)
+        b = randn(32, 40, 28, 56, dtype=f32).to(memory_format=torch.channels_last)
 
         def fn(a, b):
             y = a + b
-            return y, y.sum([0, 2, 3])
+            return y, y[..., ::2].sum([0, 2, 3])
 
         first, second, _ = self.compile(fn, a, b, tol=1e-3)
         self.assertNotIn("acc", first)
         self.assertIn("acc = acc + torch.sum(", second)
+
+    def test_reduction_in_memory_order(self):
+        # A sum over N, H and W of the returned sum of a channels-last tensor
+        # whose H and W are swapped in memory and another one, reduced over N,
+        # W and H (reduce_in_memory_order()): the split's first kernel reads
+        # the output as tiles, not by // and % of (n, h, w), and
+        # computes, stores and sums it,
+        #     tmp0 = in0[tile_y, tile_r, tile_x].to(torch.float32)
+        #     out0[tile_y, tile_r, tile_x] = tmp2.to(torch.bfloat16)
+        #     acc = acc + torch.sum(tmp2, -2)
+        self.enterContext(config.patch({"triton.mix_order_reduction": True}))
+
+        def fn(a, b):
+            y = a + b
+            return y, y.sum([0, 2, 3]).float()
+
+        cl = torch.channels_last
+        # [64, 48, 14, 14]: a stored as [N, W, H, C], b as [N, H, W, C]
+        a = randn(64, 14, 14, 48).permute(0, 3, 2, 1)
+        b = randn(64, 48, 14, 14).to(memory_format=cl)
+        first, second = self.compile(fn, a, b, tol=2e-2)
+        self.assertIn("in0[tile_y, tile_r, tile_x]", first)
+        self.assertRegex(first, r"out0\[tile_y, tile_r, tile_x\] = ")
+        self.assertIn("acc = acc + torch.sum(", first)
+        self.assertIn("torch.sum(tmp0, -2)", second)
 
     def test_unsplit_reduction_keeps_its_producer(self):
         # A sum over y that Inductor does not split (an x of 16384 over a y
@@ -4142,6 +4559,18 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_cat_spans(self):
         check_cat_spans(self, "triton")
+
+    def test_max_pool_gradient(self):
+        check_max_pool_gradient(self, "triton")
+
+    def test_max_pool_gradient_declines(self):
+        check_max_pool_gradient(self, "triton", MAX_POOL_SCATTERS)
+
+    def test_max_pool_gradient_written_indices(self):
+        check_max_pool_gradient_written_indices(self, "triton")
+
+    def test_max_pool_gradient_computed_offsets(self):
+        check_max_pool_gradient_computed_offsets(self, "triton")
 
     def test_window_spans(self):
         check_window_spans(self, "triton")
