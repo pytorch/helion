@@ -632,21 +632,38 @@ def test_page_touch_probe_reads_the_pagemap_in_pages_of_the_host() -> None:
 
 class _HostDriver:
     """``cuda.bindings.driver``'s managed allocator on the CPU's own memory: an
-    anonymous mapping, handed out ``offset`` bytes into a page."""
+    anonymous mapping, handed out ``offset`` bytes into a page, on a device
+    that answers ``concurrent`` when asked whether it shares managed memory
+    with the CPU."""
 
     CUresult = SimpleNamespace(CUDA_SUCCESS=0)
     CUmemAttach_flags = SimpleNamespace(CU_MEM_ATTACH_GLOBAL=SimpleNamespace(value=1))
+    CUdevice_attribute = SimpleNamespace(
+        CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS="concurrent managed access"
+    )
+    DEVICE = "the current context's device"
 
-    def __init__(self, offset: int) -> None:
+    def __init__(self, offset: int, *, concurrent: int = 1) -> None:
         self.offset = offset
+        self.concurrent = concurrent
+        self.allocated: list[int] = []
         self.freed: list[int] = []
-        # Room for a small tensor's three blocks; no page of it until written.
-        room = 4 * cuda_page_touch.UVM_BLOCK_BYTES
+        # Room for a small tensor's block, its slack and two blocks of margin
+        # on each side; no page of it until written.
+        room = 7 * cuda_page_touch.UVM_BLOCK_BYTES
         self.mapping = mmap.mmap(-1, room, flags=mmap.MAP_PRIVATE)
         self.start = ctypes.addressof(ctypes.c_char.from_buffer(self.mapping))
 
+    def cuCtxGetDevice(self) -> tuple[int, str]:
+        return 0, self.DEVICE
+
+    def cuDeviceGetAttribute(self, attribute: str, device: str) -> tuple[int, int]:
+        assert attribute == "concurrent managed access" and device == self.DEVICE
+        return 0, self.concurrent
+
     def cuMemAllocManaged(self, size: int, flags: int) -> tuple[int, int]:
         assert self.offset + size <= len(self.mapping)
+        self.allocated.append(self.start + self.offset)
         return 0, self.start + self.offset
 
     def cuMemFree(self, pointer: int) -> tuple[int]:
@@ -663,7 +680,7 @@ class _HostDriver:
 class _HostTorch:
     """``torch`` for the probe, its three device calls kept on the CPU."""
 
-    cuda = SimpleNamespace(synchronize=lambda: None)
+    cuda = SimpleNamespace(synchronize=lambda device: None)
 
     def __getattr__(self, name: str) -> object:
         return getattr(torch, name)
@@ -683,29 +700,197 @@ def test_page_touch_probe_reports_the_pages_a_device_takes(
 ) -> None:
     """The whole probe on the CPU's own memory: a stand-in driver allocates
     from an anonymous mapping and takes pages as a device access takes managed
-    ones. The probe reports the pages taken, of the tensor and behind it, in
-    pages of the host."""
+    ones. The probe reports the pages taken, of the tensor, behind it and in
+    front of its first block, in pages of the host. A tensor of one whole
+    block begins on a block's edge, and a control's read of the byte in
+    front of it shows as the page in front."""
     driver = _HostDriver(0)
     monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
     monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+    # The probe's own device reads, one in each margin, take their pages too.
+    read: list[int] = []
+
+    def read_on_device(address: int, device: torch.device) -> None:
+        read.append(address)
+        driver.take(address - address % mmap.PAGESIZE, 1)  # the byte's page
+
+    monkeypatch.setattr(cuda_page_touch, "_read_on_device", read_on_device)
     page = mmap.PAGESIZE
-    untouched = cuda_page_touch.PageTouches(0, 0, 0)
+    block = cuda_page_touch.UVM_BLOCK_BYTES
+    untouched = cuda_page_touch.PageTouches(
+        tensor_pages=0,
+        past_end_pages=0,
+        past_end_reach=0,
+        front_pages=0,
+        front_reach=0,
+        front_seen=True,
+        behind_seen=True,
+    )
     try:
         with cuda_page_touch.tensor_at_block_end((4, 128)) as probe:
+            # One block of margin on each side: the reads are the first page
+            # of the block in front of the tensor's and the last page of the
+            # block behind it.
             assert probe.touches() == untouched
+            assert read == [probe.end - 2 * block, probe.end + block - page]
+            probe.reset()
             driver.take(probe.end - 2 * page, 1)  # before the tensor: not its page
             driver.take(probe.end - page, 1)  # the page the tensor lies in
             driver.take(probe.end + page, 2)  # the second and third behind it
-            assert probe.touches() == cuda_page_touch.PageTouches(
-                tensor_pages=1, past_end_pages=2, past_end_reach=3 * page
+            # In front of the tensor's block: its last page and the one before.
+            driver.take(probe.end - block - 2 * page, 2)
+            assert probe.touches() == dataclasses.replace(
+                untouched,
+                tensor_pages=1,
+                past_end_pages=2,
+                past_end_reach=3 * page,
+                front_pages=2,
+                front_reach=probe.base - (probe.end - block - 2 * page),
             )
             probe.reset()
             assert probe.touches() == untouched
+        read.clear()
+        # Two blocks of margin: the far pages lie two blocks out, and a page
+        # taken there counts on its side.
+        with cuda_page_touch.tensor_at_block_end((4, 128), margin_blocks=2) as probe:
+            driver.take(probe.end - 3 * block, 1)
+            driver.take(probe.end + 2 * block - page, 1)
+            assert probe.touches() == dataclasses.replace(
+                untouched,
+                past_end_pages=1,
+                past_end_reach=2 * block,
+                front_pages=1,
+                front_reach=probe.base - (probe.end - 3 * block),
+            )
+            assert read == [probe.end - 3 * block, probe.end + 2 * block - page]
+        read.clear()
+        # One whole block: the tensor's first byte is its first block's, and
+        # the byte in front of it lies in the page in front of it.
+        with cuda_page_touch.tensor_at_block_end((block,), torch.uint8) as probe:
+            assert probe.base == probe.end - block
+            probe.read_on_device(probe.base - 1)
+            assert probe.touches() == dataclasses.replace(
+                untouched, front_pages=1, front_reach=page
+            )
+            assert read == [
+                probe.base - 1,
+                probe.end - 2 * block,
+                probe.end + block - page,
+            ]
+            # (a control reads the allocation, which is mapped, and no other)
+            with pytest.raises(AssertionError):
+                probe.read_on_device(probe.end + 2 * block)
     except SkipTest as skip:  # the pagemap opens: the probe has to read it
         pytest.fail(f"the probe does not see this host's pages: {skip}")
     finally:
         driver.mapping.close()
-    assert driver.freed == [driver.start]
+    assert driver.freed == [driver.start] * 3
+
+
+@pytest.mark.skipif(not _pagemap_opens(), reason="needs /proc/self/pagemap")
+@pytest.mark.parametrize("unseen", ["front", "behind"])
+def test_page_touch_probe_is_not_observable_where_a_margin_hides_a_read(
+    monkeypatch: pytest.MonkeyPatch, unseen: str
+) -> None:
+    """A count of zero on a side means something only where a device read on
+    that side takes its page from the CPU. A margin that keeps its page under
+    the probe's own read is reported for its side, and the observation is not
+    observable whatever the tensor's pages show: a caller that requires the
+    touches inside the tensor skips. A page that did leave that margin is
+    counted all the same, and the same caller fails."""
+    driver = _HostDriver(0)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+    page = mmap.PAGESIZE
+    try:
+        with cuda_page_touch.tensor_at_block_end((4, 128)) as probe:
+            hidden, stray = probe.end - 2 * cuda_page_touch.UVM_BLOCK_BYTES, page
+            if unseen == "behind":
+                hidden, stray = (
+                    probe.end + cuda_page_touch.UVM_BLOCK_BYTES - page,
+                    -page,
+                )
+
+            def read_on_device(address: int, device: torch.device) -> None:
+                if address != hidden:
+                    driver.take(address, 1)
+
+            monkeypatch.setattr(cuda_page_touch, "_read_on_device", read_on_device)
+            driver.take(probe.end - page, 1)  # the tensor's page
+            touches = probe.touches()
+            assert touches.tensor_pages == 1
+            assert (touches.front_pages, touches.past_end_pages) == (0, 0)
+            assert (touches.front_seen, touches.behind_seen) == (
+                unseen != "front",
+                unseen != "behind",
+            )
+            assert not touches.observable
+            with pytest.raises(SkipTest, match="not observable"):
+                touches.require_inside("the tensor")
+            probe.reset()
+            driver.take(probe.end - page, 1)
+            driver.take(hidden + stray, 1)  # the page next to the hidden one
+            touches = probe.touches()
+            assert (touches.front_pages, touches.past_end_pages) == (
+                int(unseen == "front"),
+                int(unseen == "behind"),
+            )
+            assert not touches.observable
+            with pytest.raises(AssertionError, match="pages left the CPU"):
+                touches.require_inside("the tensor")
+    except SkipTest as skip:  # the pagemap opens: the probe has to read it
+        pytest.fail(f"the probe does not see this host's pages: {skip}")
+    finally:
+        driver.mapping.close()
+
+
+def test_page_touches_fail_on_a_page_outside_before_they_skip() -> None:
+    """``require_inside`` judges the counts first. A page seen outside the
+    tensor fails whatever hides the rest of the observation (the device read
+    of either margin, or the kernel's own reads of the tensor); only counts
+    of zero skip where they say nothing."""
+    clean = cuda_page_touch.PageTouches(
+        tensor_pages=3,
+        past_end_pages=0,
+        past_end_reach=0,
+        front_pages=0,
+        front_reach=0,
+        front_seen=True,
+        behind_seen=True,
+    )
+
+    def judged(touches: cuda_page_touch.PageTouches) -> str:
+        # (a skip that escaped here would skip this test)
+        try:
+            touches.require_inside("the operand")
+        except SkipTest as skip:
+            return f"skips: {skip}"
+        except AssertionError as error:
+            return f"fails: {error}"
+        return "passes"
+
+    hides: list[dict[str, int]] = [
+        {},
+        {"front_seen": False},
+        {"behind_seen": False},
+        {"tensor_pages": 0},
+    ]
+    for hidden in hides:
+        seen = dataclasses.replace(clean, **hidden)
+        assert seen.observable is (not hidden)
+        assert judged(seen) == (
+            "skips: the kernel's page touches are not observable here"
+            if hidden
+            else "passes"
+        )
+        behind = dataclasses.replace(seen, past_end_pages=1, past_end_reach=4096)
+        assert judged(behind) == (
+            "fails: pages left the CPU up to 4096 bytes past the operand"
+        )
+        front = dataclasses.replace(seen, front_pages=2, front_reach=8192)
+        assert judged(front) == (
+            "fails: pages left the CPU up to 8192 bytes in front of the operand"
+        )
 
 
 def test_page_touch_probe_skips_and_frees_memory_off_a_host_page(
@@ -724,3 +909,24 @@ def test_page_touch_probe_skips_and_frees_memory_off_a_host_page(
     finally:
         driver.mapping.close()
     assert driver.freed == [driver.start + 256]
+
+
+def test_page_touch_probe_skips_a_device_that_keeps_managed_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page of managed memory moves to the device that touches it only
+    where the device shares managed memory with the CPU (the driver's
+    ``CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS``). On any other device
+    the driver keeps the storage on one device or in host memory, no access
+    shows in the CPU's page table, and a control that expects a read to show
+    would fail: the probe asks the current context's device first, skips
+    there and allocates nothing."""
+    driver = _HostDriver(0, concurrent=0)
+    monkeypatch.setitem(sys.modules, "cuda.bindings.driver", driver)
+    monkeypatch.setattr(cuda_page_touch, "torch", _HostTorch())
+    try:
+        with pytest.raises(SkipTest, match="does not migrate on access"):
+            cuda_page_touch.BlockEndTensor((4, 128), torch.float32)
+    finally:
+        driver.mapping.close()
+    assert driver.allocated == [] and driver.freed == []
