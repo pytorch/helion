@@ -197,6 +197,7 @@ from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_PID_TYPE
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_STAGE_CONFIGS
 from ..tcgen05_constants import TCGEN05_ONE_CTA_MAX_BLOCK_M
+from ..tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_CHOICES
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
@@ -5569,6 +5570,7 @@ def _fix_cluster_m1_persistent_search_config(
         and isinstance(bk, int)
         and not facts._static_full_tiles(state, bm=bm, bn=bn, bk=bk)
         and not smem.one_cta_n_edge_shape(state, bm=bm, bn=bn, bk=bk)
+        and not _small_n_persistent_zero_fill_sample(state, config, bm=bm, bn=bn)
     ):
         # The output-edge admission's persistent schedules belong to its
         # CtaGroup.TWO pairs; one CTA runs persistent partial tiles only
@@ -5576,6 +5578,24 @@ def _fix_cluster_m1_persistent_search_config(
         # whose epilogue and rings ``fix_search_config`` judges after the
         # later fixups (``_fix_one_cta_n_edge_rings_search_config``).
         config["pid_type"] = "flat"
+
+
+def _small_n_persistent_zero_fill_sample(
+    state: CuteTcgen05Config, config: dict[str, object], *, bm: int, bn: int
+) -> bool:
+    """Whether a persistent one-CTA sample runs a small N's zero-filled
+    8-column tile as measured (``facts.small_n_persistent_zero_fill_tile``):
+    64- or 128-row tiles stored from registers. bf16 4096x1x4096 (a decode
+    GEMV computed transposed) on 64 CTAs of [64, 8, 128] with eleven AB
+    stages and the register-direct store: persistent 8.23 us, flat 9.63
+    (GB300, CUDA graphs, burst; cuBLASLt 8.43); 4096x1x14336 21.21 against
+    24.16 (21.11). The output-edge admission's flattening below took it too."""
+    return (
+        facts.small_n_persistent_zero_fill_tile(state)
+        and bn == facts._tcgen05_min_block_n(state)
+        and bm in (TCGEN05_ONE_CTA_MIN_BLOCK_M, TCGEN05_ONE_CTA_MAX_BLOCK_M)
+        and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY) == TCGEN05_C_STORE_MODE_DIRECT
+    )
 
 
 def _fix_cluster_m1_flat_block_m_search_config(

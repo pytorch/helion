@@ -549,6 +549,16 @@ TCGEN05_BATCHED_ONE_K_TILE_SEED_AB_STAGES = 6
 # 64-deep k-blocks: one 16 KB stage per k-block), 192 KB of operands in flight
 # a CTA beside the tile's four-deep C ring.
 TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES = 12
+# AB stages of a batched single column's seed (``seeds.batched_unit_n_seed_configs``:
+# a decode bmm computed transposed, out[i].T = b[i].T @ a[i].T over a one-row
+# a[i], whose column is one zero-filled 128 x 32 flat tile over 64-deep
+# k-blocks of 20 KB), at most the K loop: two CTAs share an SM at four, and
+# more where the K loop is shorter. GB300, CUDA graphs over cold inputs, us
+# burst / sustained: bf16 2048 x 1x128x4096 with an N-major b (QuACK 290.8 /
+# 287.3) on four stages 290.9 / 289.3, five 290.9 / 289.3, six 296.3 / 294.6
+# (one CTA an SM); 2048 x 1x4096x128 with a K-major b (cuBLASLt 298.8 /
+# 296.4) on its K loop's two 298.4 / 296.0, on four 451.2 / 448.9.
+TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES = 4
 # N tile ceiling of a batched 16-bit GEMM one 64-row tile tall over a short K
 # loop (``search_plan.tcgen05_one_row_tile_batched_narrow_n``).
 TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N = 64
@@ -1334,6 +1344,12 @@ TCGEN05_C_STORE_MODE_DIRECT = "direct"
 # Small-grid seeds up to this N tile get a register-direct twin: at 16-bit
 # output widths a thread's chunk is at most two 16-byte stores per tile.
 TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN = 32
+# The K tile depth, in bytes, an 8-column tile's K-major B stage needs: CuTe
+# refuses an 8-row TMA box of 32-byte K rows (``cute_mma``: "tcgen05 K-major
+# B TMA with block_n=8 needs block_k * itemsize >= 64"); the zero-filled
+# 8-column tile of a small N searches from it (``search_plan``), and the
+# small-grid seeds take 8-wide tiles only at it (``seeds``).
+TCGEN05_SMALL_N_MIN_K_BYTES = 64
 TCGEN05_C_STORE_MODES = (
     TCGEN05_C_STORE_MODE_NORMAL,
     TCGEN05_C_STORE_MODE_DIRECT,

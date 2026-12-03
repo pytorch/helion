@@ -52,6 +52,7 @@ from ..strategies import Tcgen05LayoutStrategy
 from ..strategies import Tcgen05PersistenceModel
 from ..strategies import Tcgen05Strategy
 from ..tcgen05.knobs import epi_subtile_n_knob
+from ..tcgen05_constants import RAGGED_BATCHED_MIN_BLOCK_N
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_L2_GROUPINGS
 from ..tcgen05_constants import TCGEN05_ALIGNED_N_TALL_PAIR_ROWS
 from ..tcgen05_constants import TCGEN05_AUX_FRAGMENT_HOIST_CONFIG_KEY
@@ -65,6 +66,7 @@ from ..tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from ..tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_BATCHED_ONE_K_TILE_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_BATCHED_ONE_ROW_TILE_SEED_AB_STAGES
+from ..tcgen05_constants import TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ..tcgen05_constants import TCGEN05_CLUSTER_N2_SEED_L2_GROUPING
@@ -78,6 +80,7 @@ from ..tcgen05_constants import TCGEN05_PLAIN_NARROW_SUBTILE_N
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPE_INHERIT
 from ..tcgen05_constants import TCGEN05_REGION_PID_TYPES_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SMALL_GRID_DIRECT_STORE_MAX_BN
+from ..tcgen05_constants import TCGEN05_SMALL_N_MIN_K_BYTES
 from ..tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_SPLIT_K_EXCHANGE_OUTPUT
@@ -1101,17 +1104,39 @@ def _small_grid_seed_configs(state: CuteTcgen05Config) -> list[Config]:
         state.aux_kernel_detected and not state.exact_shape_aux_kernel_detected
     )
     seeds: list[Config] = []
+    input_dtype = state.matmul_input_dtype
     wide_rows_admitted = bm_fragment.low <= 128 <= bm_fragment.high and m % 128 == 0
     for bm in (64, 128):
         if not bm_fragment.low <= bm <= bm_fragment.high or m % bm:
             continue
         narrow_rows_need_one_wave = bm == 64 and wide_rows_admitted
-        for bn in (16, 32, 64):
-            if not bn_fragment.low <= bn <= bn_fragment.high or n % bn:
+        for bn in (8, 16, 32, 64):
+            # (a small N's one zero-filled 8-column tile: a decode GEMV
+            # computed transposed, out.T = b.T @ a.T over one to four rows
+            # of a)
+            zero_filled_n = (
+                bn == 8 and n < bn and facts.small_n_persistent_zero_fill_tile(state)
+            )
+            if not bn_fragment.low <= bn <= bn_fragment.high or (
+                n % bn and not zero_filled_n
+            ):
+                continue
+            if bn == 8 and (
+                n > 32
+                or bn < facts._tcgen05_min_block_n(state)
+                or input_dtype is None
+                or bk * input_dtype.itemsize < TCGEN05_SMALL_N_MIN_K_BYTES
+            ):
+                # 8-wide tiles only for a skinny N (the transposed product
+                # of a decode GEMM): bf16 4096x16x4096 runs 128 CTAs of
+                # 64x8x128 in 7.5 us, the 16-wide tile's 64 CTAs in 7.8
+                # (GB300); a wider N fills the SMs with 16 columns.  Their
+                # K rows reach 64 bytes: codegen refuses an 8-row TMA box of
+                # 32-byte K-major B rows (``cute_mma``).
                 continue
             if (
                 narrow_rows_need_one_wave
-                and batch * (m // bm) * (n // bn) > state.device_sm_count
+                and batch * (m // bm) * -(-n // bn) > state.device_sm_count
             ):
                 continue
             block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
@@ -1613,6 +1638,60 @@ def _batched_one_row_tile_seed_configs(state: CuteTcgen05Config) -> list[Config]
         TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
         TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_FASTEST,
         "tcgen05_persistence_model": "static_persistent",
+        "tcgen05_strategy": "role_local_monolithic",
+        "tcgen05_layout_strategy": "default",
+        **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
+    }
+    return [Config(**seed_config)]
+
+
+def batched_unit_n_seed_configs(state: CuteTcgen05Config) -> list[Config]:
+    """The seed of a batched GEMM whose N is one on its zero-filled tile (a
+    decode bmm computed transposed, out[i].T = b[i].T @ a[i].T over a one-row
+    a[i]: ``search_plan``'s ``batched_unit_n``), which the default promotes:
+    the flat tile of 128 rows by ``RAGGED_BATCHED_MIN_BLOCK_N`` columns over
+    64-deep k-blocks, on an AB ring of at most
+    ``TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES`` stages and no deeper than the K
+    loop, so that several CTAs share an SM.
+    """
+    extents = state.matmul_compile_time_static_extents
+    fragments = facts._matmul_block_fragments(state)
+    if (
+        not state.search_enabled
+        or not state.batched_unit_n
+        or "flat" not in state.allowed_pid_types
+        or extents is None
+        or fragments is None
+        or any(not isinstance(value, int) or value <= 0 for value in extents)
+    ):
+        return []
+    m, _n, k = cast("tuple[int, int, int]", extents)
+    bm = TCGEN05_ONE_CTA_MAX_BLOCK_M if m >= TCGEN05_ONE_CTA_MAX_BLOCK_M else 64
+    bn = RAGGED_BATCHED_MIN_BLOCK_N
+    bm_fragment, bn_fragment, bk_fragment = fragments
+    bk = min(64, bk_fragment.high)
+    if not (
+        bm_fragment.low <= bm <= bm_fragment.high
+        and bn_fragment.low <= bn <= bn_fragment.high
+        and bk_fragment.low <= bk
+    ):
+        return []
+    block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
+    if block_sizes is None:
+        return []
+    seed_config: dict[str, Any] = {
+        "block_sizes": block_sizes,
+        "pid_type": "flat",
+        "tcgen05_cta_group": "auto",
+        "tcgen05_cluster_m": 1,
+        "tcgen05_cluster_n": 1,
+        "tcgen05_ab_stages": min(TCGEN05_BATCHED_UNIT_N_SEED_AB_STAGES, -(-k // bk)),
+        "tcgen05_acc_stages": 2,
+        "tcgen05_c_stages": 2,
+        "l2_groupings": [1],
+        TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY: 1,
+        TCGEN05_BATCH_RASTER_CONFIG_KEY: TCGEN05_BATCH_RASTER_FASTEST,
+        "tcgen05_persistence_model": "non_persistent",
         "tcgen05_strategy": "role_local_monolithic",
         "tcgen05_layout_strategy": "default",
         **dict.fromkeys(TCGEN05_LAYOUT_OVERRIDES_KEYS),
@@ -3330,6 +3409,7 @@ def autotune_seed_configs(state: CuteTcgen05Config) -> list[Config]:
     seeds.extend(_batched_multi_tile_seed_configs(state))
     seeds.extend(_batched_one_k_tile_seed_configs(state))
     seeds.extend(_batched_one_row_tile_seed_configs(state))
+    seeds.extend(batched_unit_n_seed_configs(state))
     plain_clc_seed = _plain_clc_seed_config(state)
     if plain_clc_seed is not None:
         seeds.append(plain_clc_seed)

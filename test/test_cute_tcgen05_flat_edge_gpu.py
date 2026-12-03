@@ -220,11 +220,16 @@ class TestCuteTcgen05FlatEdgeGpu(RefEagerTestDisabled, TestCase):
         self._check(_bias_gemm, (a, b, bias), a @ b + bias, [128, 256, 64])
 
     def test_rows_below_the_tile(self) -> None:
-        # Decode-shaped GEMMs: M below the 64-row tile is one zero-filled tile.
-        for rows in (16, 2):
+        # Decode-shaped GEMMs: M below the 64-row tile is one zero-filled tile,
+        # a single row included (its block overshoots the extent of one).
+        for rows in (16, 2, 1):
             a = torch.randn(rows, 4096, device=DEVICE, dtype=torch.bfloat16)
             b = torch.randn(4096, 2048, device=DEVICE, dtype=torch.bfloat16)
             self._check(_gemm, (a, b), a @ b, [64, 64, 64])
+        # ... and a batch of single rows (a decode bmm as written).
+        a = torch.randn(4, 1, 1024, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(4, 1024, 256, device=DEVICE, dtype=torch.bfloat16)
+        self._check(_bmm, (a, b), torch.bmm(a, b), [1, 64, 128, 64])
 
     def test_ragged_batched(self) -> None:
         a = torch.randn(4, 256, 1000, device=DEVICE, dtype=torch.bfloat16)
@@ -1948,6 +1953,48 @@ class TestCuteTcgen05SkinnyTransposedGpu(RefEagerTestDisabled, TestCase):
                 out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
             )
 
+    def test_single_column_runs_one_zero_filled_tile(self) -> None:
+        # A transposed decode GEMV (N = 1): the 8-column tcgen05 tile,
+        # zero-filled past the single column, as written for N = 4 above.
+        m, n, k = 1, 4096, 1024
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
+        out = torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16)
+        bound = plain_mm_into.bind((b.T, a.T, out.T))
+        default = bound.config_spec.default_config()
+        self.assertEqual(default.config["block_sizes"][1], 8)
+        bound.set_config(default)
+        out.fill_(float("nan"))
+        bound(b.T, a.T, out.T)
+        torch.testing.assert_close(
+            out, (a.float() @ b.float()).to(out.dtype), rtol=1e-2, atol=1e-1
+        )
+
+    def test_batched_single_column_default_matches_torch(self) -> None:
+        # A decode bmm computed transposed (out[i].T = b[i].T @ a[i].T, one row
+        # a[i], the product's buffer N-contiguous): its single column is one
+        # zero-filled 32-column tile, for a K-major and an N-major b.
+        for b_k_major in (True, False):
+            a = torch.randn(6, 1, 512, device=DEVICE, dtype=torch.bfloat16)
+            if b_k_major:
+                b = torch.randn(6, 384, 512, device=DEVICE, dtype=torch.bfloat16).mT
+            else:
+                b = torch.randn(6, 512, 384, device=DEVICE, dtype=torch.bfloat16)
+            out = torch.empty(6, 1, 384, device=DEVICE, dtype=torch.bfloat16)
+            args = (b.mT, a.mT, out.mT)
+            bound = _bmm_into.bind(args)
+            default = bound.config_spec.default_config()
+            self.assertEqual(default.config["block_sizes"][2], 32)
+            bound.set_config(default)
+            out.fill_(float("nan"))
+            bound(*args)
+            torch.testing.assert_close(
+                out,
+                torch.bmm(a.float(), b.float()).to(out.dtype),
+                rtol=1e-2,
+                atol=1e-1,
+            )
+
     def test_persistent_one_cta_k_tail(self) -> None:
         # A K tail over whole output tiles (K = 1000) on persistent one-CTA
         # tiles: the role-local producer issues the partial last K tile,
@@ -2148,14 +2195,18 @@ class TestCuteTcgen05DefaultTilesGpu(RefEagerTestDisabled, TestCase):
             )
 
     def test_small_grid_without_a_pair_splits_k(self) -> None:
-        # A 64-row M and a K tail over long K loops: the flat 64x64x64 tile
-        # splits K (four slices, eight) and the last arriving CTA adds the
-        # bias once; a K-major B into 65-column rows (no TensorMap) runs the
-        # tile unsplit over its eight k-blocks.
+        # A 32-row M and a K tail over long K loops: the flat 64x64x64 tile
+        # (zero-filled past the 32 rows) splits K (four slices, eight) and
+        # the last arriving CTA adds the bias once; a K-major B into
+        # 65-column rows (no TensorMap) runs the tile unsplit over its eight
+        # k-blocks. A 64-row M takes the persistent one-CTA tile instead
+        # (``_small_grid_one_cta_default``): 128 [64, 32, 128] tiles, K
+        # unsplit, the bias added by each tile's epilogue.
         for m, n, k, split in (
-            (64, 4096, 4096, 4),
+            (32, 4096, 4096, 4),
             (32, 1280, 4000, 8),
             (96, 65, 512, 1),
+            (64, 4096, 4096, 1),
         ):
             a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
             b = (

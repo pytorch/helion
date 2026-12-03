@@ -290,6 +290,15 @@ class CuteTcgen05Config:
         # ``allow_k_tail_persistent_pid_types``): its persistent one-CTA
         # samples are narrowed to it.
         self.k_tail_persistent_n: int | None = None
+        # A batched GEMM's N of one on its zero-filled tile (``search_plan``'s
+        # ``batched_unit_n``): the seeds and the default take its flat tile
+        # (``seeds.batched_unit_n_seed_configs``).
+        self.batched_unit_n: bool = False
+        # A 16-bit N of one to four columns whose zero-filled 8-column tile
+        # (``search_plan``'s ``small_n_zero_fills``) the planner admits to the
+        # persistent one-CTA schedule (``allow_small_n_persistent_pid_types``;
+        # ``facts.small_n_persistent_zero_fill_tile``).
+        self.small_n_persistent_zero_fill: bool = False
         # A batched 16-bit GEMM whose matrices run on the 128-row CTA pairs
         # over an M edge, an N edge or a K tail
         # (``search_plan.batched_pair128_matrix``): the paired pipeline
