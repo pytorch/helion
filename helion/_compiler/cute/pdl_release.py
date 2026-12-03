@@ -80,7 +80,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from ..zero_fill_kernels import ZERO_FILL_KERNEL_PREFIX
-from ..zero_fill_kernels import zero_fill_kernel_names
+from ..zero_fill_kernels import helper_kernel_names
 from .target_facts import DEFAULT_MAX_SMEM_PER_BLOCK
 
 if TYPE_CHECKING:
@@ -283,13 +283,14 @@ def _is_release(node: ast.AST) -> bool:
 
 def device_kernels(module: ast.Module) -> list[ast.FunctionDef]:
     """The kernels proper among the ``cute.kernel`` functions of a generated
-    module: all but the fill kernels that host zero fills launch as, which
+    module: all but the helper kernels -- the fill kernels that host zero
+    fills launch as and the staging copies of unaligned operands -- which
     always wait and release at entry and say nothing about the release of
-    the kernel they fill for.
+    the kernel they run for.
 
     A function ``<name>`` of the module has the kernel proper
-    ``_helion_<name>``, and its fill kernels are the ones the code
-    generator's own rule names for it (``zero_fill_kernel_names``). A kernel
+    ``_helion_<name>``, and its helper kernels are the ones the code
+    generator's own rule names for it (``helper_kernel_names``). A kernel
     named ``zero_fill_demo`` therefore keeps its kernel proper, whose name
     begins with the fill kernels' prefix, beside its fill kernels. The
     split-K workspace names the fill kernel of its atomic epilogue itself,
@@ -309,15 +310,13 @@ def device_kernels(module: ast.Module) -> list[ast.FunctionDef]:
         if isinstance(node, ast.FunctionDef) and node.name not in names
     ]
     proper = {f"_helion_{function}" for function in functions}
-    fills = {
-        name
-        for function in functions
-        for name in zero_fill_kernel_names(names, function)
+    helpers = {
+        name for function in functions for name in helper_kernel_names(names, function)
     }
     return [
         kernel
         for kernel in kernels
-        if kernel.name not in fills
+        if kernel.name not in helpers
         and (
             kernel.name in proper or not kernel.name.startswith(ZERO_FILL_KERNEL_PREFIX)
         )

@@ -29,7 +29,7 @@ import torch
 from torch.utils._pytree import tree_flatten
 
 from .. import exc
-from .._compiler.zero_fill_kernels import zero_fill_kernel_names
+from .._compiler.zero_fill_kernels import helper_kernel_names
 from ..runtime.precompile_shim import already_compiled
 from ..runtime.precompile_shim import already_compiled_fail
 from ..runtime.precompile_shim import cached_compile_failure_error
@@ -215,15 +215,15 @@ def _serialize_compiled_fn(fn: CompiledConfig) -> SerializedCompiledFunction:
 def _source_hash_globals(
     fn: CompiledConfig, fn_globals: dict[str, object], source_hash: str | None
 ) -> tuple[str, ...]:
-    """The names of the zero-fill kernels of ``fn``'s module
-    (``zero_fill_kernel_names``) that carry ``source_hash``: the kernels the
+    """The names of the helper kernels of ``fn``'s module
+    (``helper_kernel_names``) that carry ``source_hash``: the kernels the
     backend gave the module's hash when it annotated the module. One with a
     hash of its own, or with none, keeps what the module gave it."""
     if source_hash is None:
         return ()
     return tuple(
         name
-        for name in zero_fill_kernel_names(fn_globals, fn.__name__)
+        for name in helper_kernel_names(fn_globals, fn.__name__)
         if getattr(fn_globals[name], "_helion_cute_source_hash", None) == source_hash
     )
 
@@ -363,7 +363,7 @@ def _module_kernels(fn: CompiledConfig, module: types.ModuleType) -> list[object
     each once: the bundle a multi-stage module declares, the kernel named
     after ``fn`` (the only kernel of a module without a bundle, and the
     fallback a conditional bundle keeps beside its stages) and the module's
-    zero-fill kernels (``zero_fill_kernel_names``)."""
+    helper kernels (``helper_kernel_names``)."""
     kernels = getattr(fn, "_helion_cute_kernels", None)
     if not isinstance(kernels, tuple):
         kernels = ()
@@ -373,7 +373,7 @@ def _module_kernels(fn: CompiledConfig, module: types.ModuleType) -> list[object
         module_globals.get(f"_helion_{fn.__name__}"),
         *(
             module_globals[name]
-            for name in zero_fill_kernel_names(module_globals, fn.__name__)
+            for name in helper_kernel_names(module_globals, fn.__name__)
         ),
     )
     found = {id(kernel): kernel for kernel in candidates if kernel is not None}

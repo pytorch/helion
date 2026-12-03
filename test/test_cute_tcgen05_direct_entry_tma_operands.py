@@ -198,8 +198,8 @@ class TestCuteTcgen05DirectEntryTmaOperands(unittest.TestCase):
 
     def test_unaligned_stride_lhs_is_staged(self) -> None:
         """With the staging pass on, the 772-stride A is relaid out to aligned
-        rows on the host, the operands prove TMA-able and the default config
-        keeps the direct-entry seed."""
+        rows on the host (through the module's copy kernel), the operands
+        prove TMA-able and the default config keeps the direct-entry seed."""
         a = torch.randn([8192, 772], device=DEVICE, dtype=torch.bfloat16)[:, :768]
         b = torch.randn([768, 1024], device=DEVICE, dtype=torch.bfloat16)
         bound = _ordinary_gemm.bind((a, b))
@@ -208,7 +208,8 @@ class TestCuteTcgen05DirectEntryTmaOperands(unittest.TestCase):
         self.assertTrue(seeds.full_tile_direct_entry_seed_eligible(spec.tcgen05))
         config = spec.default_config()
         code = bound.to_code(config)
-        self.assertIn("a = torch.constant_pad_nd(", code)
+        self.assertIn("a_staged = torch.empty((8192, 832)", code)
+        self.assertIn("a = a_staged[:, :768]", code)
         bound.set_config(config)
         out = bound(a, b)
         torch.testing.assert_close(out, torch.matmul(a, b), rtol=1e-2, atol=1e-1)
