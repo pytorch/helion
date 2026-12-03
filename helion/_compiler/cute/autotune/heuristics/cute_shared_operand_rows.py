@@ -1,4 +1,5 @@
-"""Seeds of ``cute_share_invariant_operands``: the layout the knob changes.
+"""Seeds of ``cute_share_invariant_operands``: the layout the knob changes
+(on rows over several tile axes, that layout with the knob pinned off).
 
 The knob stages an operand indexed by the reduction lanes alone (a
 LayerNorm's weight and bias) once per CTA of several row groups
@@ -20,7 +21,8 @@ indexed by the reduction dimension alone beside a tiled row,
 kernel has one structural fingerprint (``autotune_multi`` needs it).  The
 family seeds the layout at a shape under two conditions:
 
-* the layout exists.  A kernel of more than one tile axis or reduction, a
+* the layout exists.  A kernel of more than one reduction, rows on
+  several tile axes none of whose static extents 2 or 4 rows divide, a
   row of no static extent, a dtype without a packet of two or more
   elements, a row whose lanes do not hold whole packets (its extent not a
   multiple of a warp's packets), a row past ``MAX_THREAD_LANES`` elements
@@ -39,6 +41,13 @@ family seeds the layout at a shape under two conditions:
   beside two 1024-byte rows is below, where the search with the knob live
   landed worse than without it although staging can win there at equal
   config.
+
+Rows on several tile axes (a LayerNorm over the dims of a permuted view,
+as helion.inductor tiles Swin's windows over [Z, Y, X]) take each group on
+the innermost axis whose static extent it divides, one row on every other
+axis.  The staging pass is proven on one row axis, so the knob stays pinned
+off there and the family seeds the layout alone, under the same two
+conditions.
 
 The knob is live at such a shape
 (``ConfigSpec.cute_share_invariant_operand_fires``) where none of the pass's
@@ -75,7 +84,7 @@ from ...reduction_lanes import WARP_THREADS
 from .cute import _cute_static_block_extent
 from .cute import _cute_tile_inner_block_dtype
 from .cute import _cute_tile_seed_vec_width_for_dtype
-from .cute import _is_sole_row_reduction
+from .cute import _row_tile_axes
 from .cute import _seq_config_list
 
 if TYPE_CHECKING:
@@ -187,12 +196,9 @@ def shared_operand_row_carriers(
     spec = env.config_spec
     if not spec.cute_share_invariant_operand_sites:
         return [], "the kernel loads no operand indexed by the reduction alone"
-    if (
-        not _is_sole_row_reduction(env, device_ir)
-        or len(spec.block_sizes) != 1
-        or len(spec.reduction_loops) != 1
-    ):
-        return [], "its rows are not one tile axis beside a sole row reduction"
+    axes = _row_tile_axes(env, device_ir) if len(spec.reduction_loops) == 1 else None
+    if axes is None:
+        return [], "its rows are not tile axes of one loop beside a sole row reduction"
     rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
     rdim_id = rl_spec.block_id
     extent = _cute_static_block_extent(env, rdim_id)
@@ -230,15 +236,23 @@ def shared_operand_row_carriers(
             f"its staged operands ({staged} bytes) pass the target's "
             f"{limit}-byte per-block shared memory"
         )
-    row_spec = cast("Any", spec.block_sizes[0])
     carriers: list[Config] = []
+    placed = False
     for rows in GROUP_ROWS:
+        axis = _group_axis(env, axes, rows)
+        if axis is None:
+            continue
+        placed = True
+        row_spec = cast("Any", spec.block_sizes.block_id_lookup(axis))
         if not row_spec.min_size <= rows <= row_spec.max_size:
             continue
+        # The rows of the group on one tile axis, one row on each other.
+        blocks = dict.fromkeys(axes, 1)
+        blocks[axis] = rows
         values: dict[str, Any] = {
-            "block_sizes": [rows],
+            "block_sizes": _seq_config_list(spec.block_sizes, blocks),
             "num_threads": _seq_config_list(
-                spec.num_threads, {row_spec.block_id: rows, rdim_id: WARP_THREADS}
+                spec.num_threads, {**blocks, rdim_id: WARP_THREADS}
             ),
             "reduction_loops": [None],
             "cute_vector_widths": _seq_config_list(
@@ -256,12 +270,33 @@ def shared_operand_row_carriers(
         if any(normalized.get(key) != value for key, value in values.items()):
             continue
         carriers.append(Config.from_dict(values))
+    if not placed:
+        return [], (
+            "its rows are on several tile axes, none of whose static extents "
+            "2 or 4 rows divide"
+        )
     if not carriers:
         return [], (
             "normalization keeps neither 2 nor 4 one-warp rows a CTA, "
             "persistent, at its packet"
         )
     return carriers, ""
+
+
+def _group_axis(env: CompileEnvironment, axes: list[int], rows: int) -> int | None:
+    """The tile axis a group of ``rows`` rows takes: the kernel's one row
+    axis, whatever its extent (a last CTA of masked rows, as the family
+    seeded one axis before), or of several (a LayerNorm whose rows a
+    [B, H, W] tiling walks) the innermost whose static extent the group
+    divides, so that no CTA holds a masked row; None where it divides none,
+    which drops the group."""
+    if len(axes) == 1:
+        return axes[0]
+    for block_id in reversed(axes):
+        extent = _cute_static_block_extent(env, block_id)
+        if extent is not None and extent % rows == 0:
+            return block_id
+    return None
 
 
 def record_share_invariant_operand_fires(
@@ -275,7 +310,8 @@ def record_share_invariant_operand_fires(
     Record why not
     (``ConfigSpec.cute_share_invariant_operand_pin_reason``), and return the
     carriers the family seeds: those of a shape that holds the layout and
-    the bytes, live or not."""
+    the bytes, live or not (never live on rows over several tile axes,
+    which the pass does not stage)."""
     # The heuristics load while helion initializes, before the device IR the
     # pass's module imports (as in ``search_surface.register_search_surface``).
     from ...share_row_invariant_operands import staging_declines
@@ -294,7 +330,16 @@ def record_share_invariant_operand_fires(
                 ),
             )
     live = bool(carriers)
-    if live and (declined := staging_declines(device_ir)):
+    axes = _row_tile_axes(env, device_ir) if carriers else None
+    if axes is not None and len(axes) > 1:
+        # Rows on several tile axes take the layout alone: the staging pass
+        # is proven on one row axis (share_row_invariant_operands), so the
+        # knob stays pinned off.
+        live, reason = (
+            False,
+            "its rows are on several tile axes, which the staging pass does not take",
+        )
+    elif live and (declined := staging_declines(device_ir)):
         live, reason = False, declined
     env.config_spec.cute_share_invariant_operand_fires = live
     env.config_spec.cute_share_invariant_operand_pin_reason = reason
