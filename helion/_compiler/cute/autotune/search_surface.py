@@ -1906,12 +1906,36 @@ def predicated_element_loads_offered(config_spec: ConfigSpec) -> bool:
     a kernel with a reduction and no matmul that loads one tensor at
     subscripts a constant apart, the taps of a window
     (``cute_window_tap_sites``; a pointwise kernel keeps the offer #4613
-    measured).  Structure only."""
+    measured), or that is offered ``cute_early_sweep_loads`` and loads
+    through a gathered or computed coordinate or under an ``extra_mask``
+    (``cute_guarded_lane_sites``).  Structure only."""
     if config_spec.pointwise_facts:
         return config_spec.cute_masked_gather_sites
     reductions = config_spec.reduction_kernel_fact
     return (
-        config_spec.cute_window_tap_sites
+        (
+            config_spec.cute_window_tap_sites
+            # The element loads the early sweep loads issue beside the
+            # reductions' own, masked where the reduction pads.
+            or (
+                early_sweep_loads_offered(config_spec)
+                and config_spec.cute_guarded_lane_sites
+            )
+        )
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
+
+
+def early_sweep_loads_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_early_sweep_loads`` is offered: a kernel with a
+    reduction and no matmul that loads a tensor no reduction reads, indexed
+    by the reduction dimension and every dimension of the grid
+    (``early_sweep_loads.has_late_read_operands``).  Structure only."""
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        config_spec.cute_late_read_sites
         and reductions is not None
         and bool(reductions.reductions)
         and not config_spec.matmul_facts
@@ -5530,6 +5554,18 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_early_sweep_loads",
+        enabled=early_sweep_loads_offered(config_spec),
+        requirement=(
+            "a kernel with a reduction and no matmul that loads a tensor no "
+            "reduction reads, indexed by the reduction dimension and every grid "
+            "dimension"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_predicated_element_loads",
         enabled=predicated_element_loads_offered(config_spec),
         requirement=(
@@ -5539,7 +5575,9 @@ def normalize_knobs(
             "that vector lanes load in packets), in a pointwise kernel (no "
             "reduction, matmul or atomic), or, in a kernel with a reduction "
             "and no matmul, loads of one tensor at subscripts a constant "
-            "apart (the taps of a window)"
+            "apart (the taps of a window) or, where cute_early_sweep_loads is "
+            "offered, a load through a gathered or computed coordinate or "
+            "under an extra_mask"
         ),
         fix_invalid=fix_invalid,
         fill=False,
@@ -7338,6 +7376,12 @@ def cute_flat_fields(
             # config whose masked loads are all packets renders its code
             # without the knob.
             fields["cute_predicated_element_loads"] = BooleanFragment()
+        if early_sweep_loads_offered(config_spec):
+            # A later sweep's load of an operand no reduction reads, issued
+            # in the first sweep and held in registers; the same elements
+            # and values.  A config whose register cache does not take the
+            # load renders its code without the knob (``early_sweep_loads``).
+            fields["cute_early_sweep_loads"] = BooleanFragment()
         if config_spec.cute_store_tier_blocks:
             # A lane loop's stores in narrower packets where a row fails the
             # full packet's alignment guard, instead of the scalar loop;
