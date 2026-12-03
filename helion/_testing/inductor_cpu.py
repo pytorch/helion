@@ -186,6 +186,17 @@ def helion_sources(
     """The Helion kernels helion.inductor writes for `fn` over the fake CUDA
     tensors `args` (cuda_tensor()), at autotune effort none, with Inductor's
     `options`."""
+    return SOURCE_RE.findall(helion_output_code(fn, *args, backend=backend, **options))
+
+
+def helion_output_code(
+    fn: Callable[..., Any],
+    *args: torch.Tensor,
+    backend: str = "cute",
+    **options: object,
+) -> str:
+    """The output code (the kernels and the wrapper that calls them)
+    helion.inductor writes for `fn`, as helion_sources() compiles it."""
     from torch._inductor import config as inductor_config
     from torch._inductor.compile_fx import compile_fx
     from torch._inductor.graph import GraphLowering
@@ -206,4 +217,4 @@ def helion_sources(
         with detect_fake_mode(args) or FAKE_MODE:
             gm = make_fx(fn)(*args)
         compile_fx(gm, list(args))
-    return SOURCE_RE.findall("\n".join(codes))
+    return "\n".join(codes)

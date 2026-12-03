@@ -50,6 +50,7 @@ from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import cuda_tensor
+from helion._testing.inductor_cpu import helion_output_code
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import symbolic_size
 
@@ -706,6 +707,66 @@ class TestTransposedPads(TestCase):
         with V.set_graph_handler(graph), config.patch(cuda_backend="triton"):
             self.assertEqual(lowering_of_pads(users)("x", [0, 3]), "padded")
         self.assertEqual(calls, [("x", [0, 3])])
+
+
+class TestComplexOutputs(TestCase):
+    def test_a_real_value_converted_to_complex_is_stored_by_its_producer(self):
+        # A residual LayerNorm whose output the graph returns as it is and as
+        # complex64 (GoogleFnet's): the LayerNorm's kernel stores the complex
+        # output through its real view, the real part and a zero imaginary
+        # part, where Inductor's copy fallback read the output again in a pass
+        # of its own (buf4.copy_(buf3)).
+        def fnet(x, res, w, b):
+            y = F.layer_norm(x + res, (768,), w, b, 1e-12)
+            return y, y.to(torch.complex64)
+
+        args = [cuda_tensor(64, 768), cuda_tensor(64, 768)]
+        args += [cuda_tensor(768), cuda_tensor(768)]
+        code = helion_output_code(fnet, *args)
+        (source,) = helion_sources(fnet, *args)
+        self.assertIn("out1[tile_x, :, 0] = tmp20", source)
+        self.assertIn("out1[tile_x, :, 1] = torch.zeros_like(tmp20)", source)
+        self.assertIn("torch.view_as_real(buf", code)
+        self.assertNotIn(".copy_(", code)
+
+    def test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2(self):
+        # ptxas -O3 miscompiles some configs of GoogleFnet's LayerNorm with
+        # the complex stores (KNOWN_GAPS.md, cute-ptxas-o3-tile-loop-
+        # miscompile): under the CuTe backend that kernel, and no other, sets
+        # cute_ptxas_opt_level=2.
+        def fnet(x, res, w, b):
+            y = F.layer_norm(x + res, (768,), w, b, 1e-12)
+            return y, y.to(torch.complex64)
+
+        args = [cuda_tensor(64, 768), cuda_tensor(64, 768)]
+        args += [cuda_tensor(768), cuda_tensor(768)]
+        (source,) = helion_sources(fnet, *args, backend="cute")
+        (plain,) = helion_sources(lambda *a: fnet(*a)[0], *args, backend="cute")
+        self.assertIn("cute_ptxas_opt_level=2", source)
+        self.assertNotIn("cute_ptxas_opt_level", plain)
+        (source,) = helion_sources(fnet, *args, backend="triton")
+        self.assertNotIn("cute_ptxas_opt_level", source)
+
+    def test_other_conversions_keep_the_copy(self):
+        # Declines: an integer value, and a complex one (a copy of complex
+        # values), keep Inductor's lowering.
+        def to_complex(x):
+            return (x + 1).to(torch.complex64)
+
+        for dtype in (torch.int32, torch.complex64):
+            with self.subTest(dtype=dtype):
+                code = helion_output_code(to_complex, cuda_tensor(64, 32, dtype=dtype))
+                self.assertNotIn("view_as_real", code)
+        # So does a value of one element, 0-d or with every dim of size 1,
+        # whose store has no tile beside the part.
+        for one in (
+            lambda x: x.sum().to(torch.complex64),
+            lambda x: x.sum().reshape(1).to(torch.complex64),
+            lambda x: x.sum(0, keepdim=True).reshape(1, 1).to(torch.complex64),
+        ):
+            code = helion_output_code(one, cuda_tensor(64))
+            self.assertNotIn("view_as_real", code)
+            self.assertNotIn("[(), ", code)
 
 
 class TestCatReductions(TestCase):

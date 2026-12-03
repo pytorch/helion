@@ -1143,8 +1143,9 @@ class Settings(_Settings):
             "CuTe only. The optimization level ptxas assembles the kernel at "
             "(0 to 3, its -O option); None (the default) keeps ptxas's own "
             "default, -O3. Set HELION_CUTE_PTXAS_OPT_LEVEL to apply one to "
-            "every kernel. ptxas -O3 of CUDA 13.0 miscompiles some configs of "
-            "one CuTe kernel shape, which -O2 assembles right (KNOWN_GAPS.md, "
+            "every kernel. helion.inductor sets 2 on the kernels that store "
+            "the parts of a complex output: ptxas -O3 of CUDA 13.0 "
+            "miscompiles some configs of such kernels (KNOWN_GAPS.md, "
             "cute-ptxas-o3-tile-loop-miscompile)."
         ),
         "cute_promote_half_atomic_outputs": (
