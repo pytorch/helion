@@ -35,6 +35,7 @@ from helion._testing.metal import held_partner_relu
 from helion._testing.metal import held_partner_sum
 from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import run_with_msl
+from helion._testing.metal_fragment import GROUPED_KINDS
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
 from helion._testing.metal_fragment import affine_mm_f16
@@ -44,16 +45,21 @@ from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
 from helion._testing.metal_fragment import chained_half
 from helion._testing.metal_fragment import chained_rhs
+from helion._testing.metal_fragment import combine_chunks
 from helion._testing.metal_fragment import e4m3
 from helion._testing.metal_fragment import filled
 from helion._testing.metal_fragment import fp8_rows
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import grouped_scale_args
+from helion._testing.metal_fragment import grouped_scale_attention
+from helion._testing.metal_fragment import grouped_scale_attention_2d
 from helion._testing.metal_fragment import held_bfloat
 from helion._testing.metal_fragment import jagged_args
 from helion._testing.metal_fragment import jagged_rows
 from helion._testing.metal_fragment import k_from_16
+from helion._testing.metal_fragment import matmul2d_copy_repro
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import matmul_softmax_fast
 from helion._testing.metal_fragment import nvfp4_rows
@@ -228,6 +234,68 @@ def _two_ranges(test: unittest.TestCase, knobs: tuple[dict[str, object], ...]) -
             out, msl = _run(two_range_attention, args, config)
             torch.testing.assert_close(out.cpu().double(), ref, atol=1e-2, rtol=1e-2)
             test.assertRegex(msl, r"\n\s*(\w+)\[0\] = acc\[0\];")
+
+
+#: The grouped-scale attention cases Metal's compiler got wrong without
+#: each workaround (``fragment_mma.MMA_FENCE``), and a half one
+#: (:func:`_grouped_scales`): (2-D, key tile, codes of ``GROUPED_KINDS``, V
+#: the same tensors as K, keys, dtype).
+_GROUPED = [
+    # The reported kernel: the 16x16 atom's copies at constant indices.
+    (False, 64, "bytes", False, 4096, torch.bfloat16),
+    # The 8x8 atom's MMA fences.
+    (False, 64, "pairs", False, 4096, torch.bfloat16),
+    # The 16x16 atom's selects in float.
+    (True, 128, "nibbles", False, 4096, torch.bfloat16),
+    (True, 64, "nibbles", False, 4000, torch.float16),
+]
+
+#: More grouped-scale attention cases, all pairs of: the 2-D (``addmm``) or
+#: 3-D (``baddbmm``) form; a key tile of one, two or four 32-deep steps of
+#: P @ V; each of ``GROUPED_KINDS``; V the same tensors as K (whose loads
+#: then stay conditional, ``msl_ast_walker.select_masked_loads``) or not;
+#: and keys a whole number of key tiles per chunk (4096) or not (4000, a K
+#: tail whose selects mask some keys).
+_GROUPED_PAIRS = [
+    (two_d, tile, kind, same, keys, torch.bfloat16)
+    for two_d, tile, kind, same, keys in pairwise(
+        two_d=(False, True),
+        tile=(32, 64, 128),
+        kind=GROUPED_KINDS,
+        same=(False, True),
+        keys=(4096, 4000),
+    )
+]
+
+
+def _grouped_scales(
+    test: unittest.TestCase,
+    cases: list[tuple[bool, int, str, bool, int, torch.dtype]],
+) -> list[tuple[torch.dtype, str]]:
+    """Flash-decoding partials over K and V dequantized per head-dim
+    element, each element's scale gathered through a loaded index row
+    (``grouped_scale_attention``), against float64; each case's dtype and
+    MSL.  Metal's compiler computed some bfloat ones wrong from right MSL
+    until fragment runs made their bfloat selects in float and runs of
+    bfloat fragments over a computed operand copied their elements at
+    constant indices and fenced their MMAs (``fragment_mma.MMA_FENCE``)."""
+    msls = []
+    for two_d, tile, kind, same, keys, dtype in cases:
+        with test.subTest(
+            two_d=two_d, tile=tile, kind=kind, same=same, keys=keys, dtype=dtype
+        ):
+            args, ref = grouped_scale_args(keys, kind, same, dtype, DEVICE)
+            kernel = grouped_scale_attention_2d if two_d else grouped_scale_attention
+            blocks = [16, tile] if two_d else [1, 16, tile]
+            code = GROUPED_KINDS.index(kind)
+            (o, lse), _, msl = run_with_msl(
+                kernel, (*args, 8, code), fragment_config(blocks)
+            )
+            out = combine_chunks(cast("torch.Tensor", o), cast("torch.Tensor", lse))
+            err = ((out - ref).abs().max() / ref.abs().max()).item()
+            test.assertLess(err, 2e-2)
+            msls.append((dtype, msl))
+    return msls
 
 
 @helion.kernel(backend="metal", static_shapes=False)
@@ -500,6 +568,23 @@ class TestFragmentMma(unittest.TestCase):
         32), over 1 and 2 SIMD groups, and with k and v from threadgroup
         tiles that the two loops share, loaded a tile ahead or not."""
         _two_ranges(self, _TWO_RANGE_KNOBS)
+
+    def test_grouped_scales(self) -> None:
+        """:func:`_grouped_scales` on the 8x8 atom: an MMA fence before
+        each step's MMAs of bfloat fragments over a computed operand, which
+        the 3-D kernel over nibbles with a scale and bias per group, at
+        tile 64, needs."""
+        for dtype, msl in _grouped_scales(self, _GROUPED):
+            self._assert_fragments(msl)
+            self.assertEqual(
+                "simdgroup_barrier(mem_flags::mem_none);" in msl,
+                dtype == torch.bfloat16,
+            )
+
+    @pytest.mark.slow
+    def test_grouped_scales_pairs(self) -> None:
+        """:func:`_grouped_scales` over ``_GROUPED_PAIRS`` on the 8x8 atom."""
+        _grouped_scales(self, _GROUPED_PAIRS)
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``): groups of 37, 0, 64 and
@@ -1652,6 +1737,45 @@ class TestFragmentNax(unittest.TestCase):
         """Attention over two key ranges in turn (``two_range_attention``)
         on the 16x16 atom, as on the 8x8 one."""
         _two_ranges(self, _TWO_RANGE_KNOBS)
+
+    def test_grouped_scales(self) -> None:
+        """:func:`_grouped_scales` on the 16x16 atom: in runs of bfloat
+        fragments over a computed operand, every copy into an op's
+        cooperative tensors at a constant index and an MMA fence before each
+        B fragment's ops; in half ones, the copies in loops and no fence."""
+        for dtype, msl in _grouped_scales(self, _GROUPED):
+            self._assert_nax(msl)
+            bf16 = dtype == torch.bfloat16
+            self.assertEqual("for (short _e" in msl, not bf16)
+            self.assertEqual("_nax_b[15] = " in msl, bf16)
+            self.assertEqual("simdgroup_barrier(mem_flags::mem_none);" in msl, bf16)
+
+    @pytest.mark.slow
+    def test_grouped_scales_pairs(self) -> None:
+        """:func:`_grouped_scales` over ``_GROUPED_PAIRS`` on the 16x16
+        atom."""
+        _grouped_scales(self, _GROUPED_PAIRS)
+
+    def test_matmul2d_copy_repro(self) -> None:
+        """The standalone MSL of ``matmul2d_copy_repro`` with the copies at
+        constant indices, as the 16x16 atom's runs make them, against
+        float64 (the copies in loops are wrong there; see its docstring)."""
+        lib = torch.mps.compile_shader(matmul2d_copy_repro("constant"))  # type: ignore[attr-defined]
+        p = torch.rand(16, 64).to(torch.bfloat16)
+        codes = torch.randint(0, 16, (64, 128), dtype=torch.uint8)
+        scales = (torch.rand(64, 4) * 0.2 + 0.05).half()
+        didx = torch.arange(128, dtype=torch.int32)
+        v = codes.double() * scales.double().repeat_interleave(32, 1)
+        ref = p.double() @ v.to(torch.bfloat16).double()
+        out = torch.zeros(16, 128, device=DEVICE)
+        lib.pv_repro(
+            *(t.to(DEVICE) for t in (p, codes, scales, didx)),
+            out,
+            64,
+            threads=32,
+            group_size=32,
+        )
+        self._close(out, ref, tol=1e-4)
 
     def test_causal_attention(self) -> None:
         """``examples/attention.py``'s causal_attention (bfloat), whose mask

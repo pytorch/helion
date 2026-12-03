@@ -288,6 +288,48 @@ def cast_source(metal_type: str, expr: str) -> str:
     return f"static_cast({metal_type}, {expr})"
 
 
+def _cast(metal_type: str, node: ast.expr) -> ast.expr:
+    """``static_cast(metal_type, node)``, as ``cast_source`` writes it."""
+    return ast.Call(
+        ast.Name("static_cast", ast.Load()),
+        [ast.Name(metal_type, ast.Load()), node],
+        [],
+    )
+
+
+def _is_cast(node: ast.expr, metal_type: str) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "static_cast"
+        and isinstance(node.args[0], ast.Name)
+        and node.args[0].id == metal_type
+    )
+
+
+class _FloatSelects(ast.NodeTransformer):
+    def visit_IfExp(self, node: ast.IfExp) -> ast.expr:
+        self.generic_visit(node)
+        if not (_is_cast(node.body, "bfloat") or _is_cast(node.orelse, "bfloat")):
+            return node
+        return _cast(
+            "bfloat",
+            ast.IfExp(
+                node.test, _cast("float", node.body), _cast("float", node.orelse)
+            ),
+        )
+
+
+def float_selects(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """``stmts`` with each select of bfloat values, ``x if m else
+    static_cast(bfloat, 0)`` (a tile mask's ``_mask_to`` or a K tail's, one
+    of its values cast to bfloat), made on their float values and cast
+    back: exact, as every bfloat is a float.  Metal's compiler got bfloat
+    selects wrong in some fragment runs' operand elements, which compute
+    right with the same selects in float (``fragment_mma.MMA_FENCE``)."""
+    return [ast.fix_missing_locations(_FloatSelects().visit(s)) for s in stmts]
+
+
 def parse_msl_expression(text: str) -> ast.expr:
     """The Python AST of the MSL expression *text* (see the module docstring)."""
     return ast.fix_missing_locations(ast.Expression(_Parser(text).parse())).body

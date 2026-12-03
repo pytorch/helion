@@ -1240,6 +1240,14 @@ def _relabels(state: EmitState, atom: Atom) -> bool:
     return True
 
 
+def _capacity(atom: Atom, operand: str, on_gpu: bool) -> int:
+    """How many elements a lane holds of ``atom``'s ``operand`` tensor (its
+    ``get_capacity()``), probed as :func:`operand_lanes` probes them, a
+    device operand's as a cooperative tensor's."""
+    cooperative = dataclasses.replace(atom, left_device=False, right_device=False)
+    return len(layout(cooperative, on_gpu).of(operand)[0])
+
+
 def _runtime_lanes(state: EmitState, atom: Atom, operand: str, count: int) -> CoopLanes:
     """Each of the ``count`` elements' coordinates and validity read in the
     preamble from a cooperative tensor of ``atom``'s ``operand``."""
@@ -1419,10 +1427,15 @@ def emit_register_run(
                 )
             ),
             f"{inner}auto _mr_ones = {atom.tensor(op, 'right')};",
-            f"{inner}#pragma unroll",
-            (
-                f"{inner}for (ushort _e = 0; _e < _mr_ones.get_capacity(); _e++) "
-                f"_mr_ones[_e] = static_cast<{atom.right}>(1.0f);"
+            # Every element at a constant index, the form MLX writes and
+            # the one fragment runs over bfloat operands take: Metal's
+            # compiler got some ops whose input tensors a loop fills wrong
+            # (``fragment_mma._nax_mmas``).  As many as the right input
+            # holds of a lane, a device operand's included.
+            inner
+            + " ".join(
+                f"_mr_ones[{e}] = static_cast<{atom.right}>(1.0f);"
+                for e in range(_capacity(atom, "right", state.on_gpu))
             ),
         ]
         pad, inner = inner, inner + "    "
