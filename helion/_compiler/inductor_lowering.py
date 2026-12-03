@@ -52,7 +52,9 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .aten_lowering import Lowering
 from .aten_lowering import LoweringContext
+from .aten_lowering import alias_lowering
 from .aten_lowering import aten_lowering_dispatch
+from .aten_lowering import is_full_slice
 from .aten_lowering import sort_lowering
 from .compile_environment import CompileEnvironment
 from .compile_environment import ConfigValueExpression
@@ -299,6 +301,11 @@ def prepare_node_lowering(
         _refuse_a_0dim_selection(node)
     if backend_lowering is not None:
         node.meta["lowering"] = backend_lowering
+        return
+
+    if is_full_slice(node):
+        # A no-op view (``aten_lowering.is_full_slice``) passes its input through.
+        node.meta["lowering"] = alias_lowering
         return
 
     if node.target in aten_lowering_dispatch:

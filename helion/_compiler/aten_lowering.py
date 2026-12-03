@@ -4,6 +4,7 @@ import ast
 from collections.abc import Callable
 import dataclasses
 from operator import getitem
+import sys
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -665,6 +666,35 @@ def codegen_alias(ctx: LoweringContext, node: Node) -> object:
     tensor = map_arg(node.args[0], lambda arg: _env_arg(ctx, arg))
     assert isinstance(tensor, ast.AST)
     return tensor
+
+
+def is_full_slice(node: Node) -> bool:
+    """``node`` is an ``aten.slice.Tensor`` that keeps its whole dimension (start 0, an end at or past the size,
+    step 1): a no-op view, which ``codegen_alias`` lowers.  A subscript such as ``tile.index[:, None]`` written in a
+    helper function traces as one (and an ``unsqueeze``); Inductor's slice lowering returns a view of it that the
+    device code cannot hold."""
+    if node.target is not torch.ops.aten.slice.Tensor:
+        return False
+    names = ("self", "dim", "start", "end", "step")
+    values = dict(zip(names, (*node.args,), strict=False))
+    values.update(node.kwargs)
+    source, dim = values.get("self"), values.get("dim", 0)
+    start, end, step = values.get("start"), values.get("end"), values.get("step", 1)
+    if not (
+        isinstance(source, Node)
+        and isinstance(dim, int)
+        and start in (None, 0)
+        and step == 1
+    ):
+        return False
+    if end is None or (isinstance(end, int) and end >= sys.maxsize):
+        return True
+    size = (
+        source.meta["val"].shape[dim]
+        if isinstance(source.meta.get("val"), torch.Tensor)
+        else None
+    )
+    return isinstance(size, int) and isinstance(end, int) and end >= size
 
 
 permute_lowering = register_lowering(
