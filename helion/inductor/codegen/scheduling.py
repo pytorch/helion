@@ -594,20 +594,20 @@ class HelionScheduling(SIMDScheduling):
         # ops.masked() compares so, and so may any member (a where over an
         # iota). The probe that finds the cuts runs for a kernel with a
         # masked part, and for a pointwise kernel of three tile axes, which it
-        # probes for axis_split() anyway.
+        # probes for axis_splits() anyway.
         masked = masked_parts(kernel_features.node_schedule)
         if not kernel.persistent_reduction:
             # A pointwise kernel of three tile axes, all natural_tiling() tiles,
             # may have joined two dims into one that an index no view reads
-            # divides again (HelionKernel.axis_split()); the probe tells.
+            # divides again (HelionKernel.axis_splits()); the probe tells.
             pointwise = not kernel_features.is_reduction()
             wide = pointwise and len(kernel.outer_axes) >= 3
             if not (masked or wide):
                 return [kernel]
             self.probe(kernel_features, kernel)
             final = self.with_pointwise_segments(kernel, kernel_args, kernel_kwargs)
-            if pointwise and (split := kernel.axis_split()) is not None:
-                final.split_axis(*split)
+            if pointwise and (splits := kernel.axis_splits()):
+                final.split_axes(splits)
             return [final]
         # One block holds one run where the runs are a tile (HelionKernel.runs).
         long_rdim = "override_persistent_reduction" not in kernel_kwargs and (
