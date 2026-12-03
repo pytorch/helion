@@ -25,6 +25,7 @@ from test.cute_population_contracts import _cpu_target
 import helion
 from helion._compiler.cute import target_facts
 from helion._compiler.cute.mma_support import CuteMmaSupport
+from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._compiler.cute.tcgen05_constants import tcgen05_cluster_split_k
 from helion._hardware import HardwareInfo
@@ -265,6 +266,29 @@ def _gemm_into_k16(a: torch.Tensor, b: torch.Tensor, out: torch.Tensor) -> None:
         for tile_k in hl.tile(k, block_size=block_k):
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = acc.to(out.dtype)
+
+
+def test_k16_transposed_gemv_default_renders() -> None:
+    """A 16-row transposed GEMV whose K block is pinned at 16: the 8-wide
+    small-grid tile would read 32-byte K-major rows of B, which codegen
+    refuses (an 8-row TMA box needs 64-byte rows), so no 8-wide seed or
+    default appears, and the default renders."""
+    with cpu_codegen_target():
+        weight = torch.empty(4096, 1024, dtype=torch.bfloat16)
+        x = torch.empty(16, 1024, dtype=torch.bfloat16)
+        out = torch.empty(16, 4096, dtype=torch.bfloat16)
+        bound = _gemm_into_k16._bind_isolated((weight, x.T, out.T))
+        config = bound.config_spec.default_config()
+        seeded_widths = {
+            seed.config["block_sizes"][2]
+            for seed in seeds._small_grid_seed_configs(
+                bound.config_spec._cute_tcgen05_config
+            )
+        }
+        bound.to_code(config)
+    # the registered K block comes first: K, M, N
+    assert config.block_sizes[2] != 8, config
+    assert 8 not in seeded_widths, seeded_widths
 
 
 # A tile narrower than the tcgen05 MMA's N (8 columns for 16-bit operands, 32

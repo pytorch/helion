@@ -4049,7 +4049,20 @@ def _analyze_mma_operands(
             # with block_n=8``), which the search's 16-deep default does not
             # have: N=8 and N=24 raised at the default config. 16 columns
             # tile N at 16.
-            or (rhs.matrix_major == "col" and rhs_cols % 16 != 0 and rhs_cols < 32)
+            or (
+                rhs.matrix_major == "col"
+                and rhs_cols % 16 != 0
+                and rhs_cols < 32
+                # (a 16-bit single column, which the search may run as one
+                # zero-filled 32-column tile: ``search_plan``'s
+                # ``batched_unit_n``; where it does not, the planner keeps
+                # the SIMT lowering, as for a rank-2 single column)
+                and not (
+                    rhs_cols == 1
+                    and lhs.mma_dtype in (torch.float16, torch.bfloat16)
+                    and env.settings.cute_flat_edge_tma
+                )
+            )
         ):
             return None
     return _MmaOperandAnalysis(lhs=lhs, rhs=rhs)

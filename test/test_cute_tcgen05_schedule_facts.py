@@ -4303,7 +4303,9 @@ def test_small_grid_default_takes_the_fewest_waves(m: int, n: int, k: int) -> No
     assert config.config["tcgen05_cluster_m"] == 2
 
 
-# Small grids no 128-row pair serves: a 64-row M (64x4096x4096), K tails
+# Small grids no 128-row pair serves: a 32-row M (32x4096x4096; a 64-row M
+# over whole K packets runs the persistent one-CTA tile,
+# ``test_cute_tcgen05_fixed_cost.py``), K tails
 # under 128-row M (K=1000, 16 k-blocks: unsplit, at two per-SM CTA counts;
 # a single ragged edge with 128 rows or more runs the edge family's pairs,
 # ``test_single_edge_k_tail_runs_the_128_row_pair``, and its 64-wide pairs
@@ -4315,12 +4317,12 @@ def test_small_grid_default_takes_the_fewest_waves(m: int, n: int, k: int) -> No
 @pytest.mark.parametrize(
     ("m", "n", "k", "split"),
     (
-        (64, 4096, 4096, 4),
+        (32, 4096, 4096, 4),
         (32, 1280, 1000, 1),
         (128, 1024, 1000, 1),
         (256, 512, 32768, 8),
-        (64, 4096, 1984, 1),
-        (64, 4096, 2048, 4),
+        (32, 4096, 1984, 1),
+        (32, 4096, 2048, 4),
         (64, 13824, 2048, 2),
     ),
 )
@@ -4328,7 +4330,7 @@ def test_small_grid_without_a_pair_splits_k(m: int, n: int, k: int, split: int) 
     """The flat one-CTA 64x64x64 tile, not the flat 64x16 base tile, over a
     K loop of 32 k-blocks or more splitting K into the most slices of at
     least four k-blocks whose CTAs three per SM hold (64 tiles of
-    64x4096x4096: four slices, 256 CTAs); unsplit over 16 k-blocks."""
+    32x4096x4096: four slices, 256 CTAs); unsplit over 16 k-blocks."""
     with patch(
         "helion._compiler.cute.tcgen05.search_plan._cuda_num_sms_or_zero",
         return_value=148,

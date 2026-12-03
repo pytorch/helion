@@ -4880,15 +4880,16 @@ class LoopSpecBlockSizeSource(BlockSizeSource):
         size = block_size_info.size
         specs = env.config_spec.block_sizes
         block_id = block_size_info.block_id
-        # A size-1 dimension tiles by 1 unless the backend's tiles may exceed
-        # it and its block may overshoot (a matmul output dimension).
+        # A size-1 dimension tiles by 1 unless its block may overshoot (a
+        # matmul output dimension) and the backend's tiles may exceed it or
+        # the lowering that overshoots pads it (``pads_unit_extent``).
         if (
             isinstance(size, (int, torch.SymInt))
             and env.known_equal(size, 1)
             and (
-                not env.backend.tiles_exceed_extents
-                or block_id not in specs.valid_block_ids()
-                or specs.block_id_lookup(block_id).max_size <= 1
+                block_id not in specs.valid_block_ids()
+                or (spec := specs.block_id_lookup(block_id)).max_size <= 1
+                or not (env.backend.tiles_exceed_extents or spec.pads_unit_extent)
             )
         ):
             return 1

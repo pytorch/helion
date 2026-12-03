@@ -4853,6 +4853,12 @@ class BlockSizeSpec(_PowerOfTwoBlockIdItem):
         # (``drop_occupancy_floor``).
         self.occupancy_floor: tuple[int, int] | None = None
         self.data_dependent: bool = data_dependent
+        # Set by a lowering whose tile overshoots an extent of one (the
+        # tcgen05 GEMM's zero-filled MMA tile over a single row): the
+        # dimension takes the configured block instead of 1
+        # (``LoopSpecBlockSizeSource.from_config``), as every dimension of a
+        # backend whose tiles may exceed their extents does.
+        self.pads_unit_extent: bool = False
         if self.max_size < self.min_size:
             self.max_size = self.min_size
         assert self.min_size <= self.max_size

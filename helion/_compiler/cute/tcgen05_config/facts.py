@@ -850,6 +850,21 @@ def _matmul_block_fragments(
     )
 
 
+def small_n_persistent_zero_fill_tile(state: CuteTcgen05Config) -> bool:
+    """Whether a small N's zero-filled 8-column tile (an N of one to four
+    columns, ``search_plan``'s ``small_n_zero_fills``) runs on the persistent
+    one-CTA schedule as measured: the planner admits that schedule
+    (``allow_small_n_persistent_pid_types``: the role-local TMA of a K-major
+    A and B over whole M and K tiles), TMA loads the bound operands
+    (``matmul_operands_tma_provable``) and the epilogue stores the product
+    alone (no auxiliary operand)."""
+    return (
+        state.small_n_persistent_zero_fill
+        and state.matmul_operands_tma_provable
+        and not state.aux_kernel_detected
+    )
+
+
 def narrow_n_pair_gemm(state: CuteTcgen05Config) -> bool:
     """A GEMM one narrow N tile wide (``TCGEN05_TWO_CTA_NARROW_BLOCK_N``),
     which runs the 256 x N CtaGroup.TWO pair; M may end in a partial pair
