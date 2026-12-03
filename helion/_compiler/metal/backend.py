@@ -126,6 +126,35 @@ def _widen_k(config: Config, block: int) -> bool:
     return isinstance(size, int) and extent is not None and extent % size == 0
 
 
+def _share_rows(plan: MppPlan) -> tuple[int, int | None] | None:
+    """Under ``metal_fragment_share``, the block the plan's fragment grid
+    rows then lie over, every matmul's M, and its static extent
+    (``MetalKernelFacts.fragment_share_rows``); None unless every matmul can
+    share its rhs (``fragment_mma.can_share``) over one M block, and each
+    one over a ``:`` K takes a K tile no config changes that the 16x16
+    atom a shared run takes admits (``fragment_mma.k_tile_refusal``)."""
+    from ..compile_environment import CompileEnvironment
+    from .fragment_mma import ATOM_NAX
+    from .fragment_mma import _whole_k_tile
+    from .fragment_mma import can_share
+    from .fragment_mma import k_tile_refusal
+    from .fragment_mma import whole_k
+
+    groups = list(plan.by_matmul.values())
+    blocks = {g.m_block for g in groups}
+    if len(blocks) != 1 or not all(can_share(g) for g in groups):
+        return None
+    env = CompileEnvironment.current()
+    for group in groups:
+        if whole_k(group):
+            k = _whole_k_tile(group.k_block)
+            if k is None or k_tile_refusal(k, ATOM_NAX) is not None:
+                return None
+    (block,) = blocks
+    size = env.block_sizes[block].size
+    return block, size if isinstance(size, int) else None
+
+
 def _nibble_k(config: Config, block: int) -> bool:
     """Whether a K loop over ``block`` runs its cooperative ops on 4-bit
     codes (``mpp_matmul._nibble_view``): the config's tile of it is a
@@ -879,6 +908,7 @@ class MetalBackend(Backend):
         from ..host_function import HostFunction
         from .coop_layout import mpp_4bit_formats
         from .fragment_mma import FragmentLowering
+        from .fragment_mma import can_share
         from .fragment_mma import can_stage
         from .fragment_mma import column_loops
         from .fragment_mma import loads_ahead
@@ -886,6 +916,7 @@ class MetalBackend(Backend):
         from .fragment_mma import nax_operands
         from .fragment_mma import row_block
         from .fragment_mma import row_split_refusal
+        from .fragment_mma import whole_k
         from .free_arange import free_arange_blocks
         from .mpp_matmul import has_matmuls
         from .mpp_matmul import plan_mpp_matmuls
@@ -1086,6 +1117,12 @@ class MetalBackend(Backend):
                     can_stage(g, side)
                     for g in plan.by_matmul.values()
                     for side in (0, 1)
+                ),
+                fragment_sharing=any(can_share(g) for g in plan.by_matmul.values()),
+                fragment_share_rows=_share_rows(plan),
+                fragment_share_tiles=tuple(
+                    (g.n_block, None if whole_k(g) else g.k_block)
+                    for g in plan.by_matmul.values()
                 ),
                 tile_pipelined_loops=frozenset(tile_pipes),
                 fragment_hoists=any(
@@ -1318,6 +1355,7 @@ class MetalBackend(Backend):
         from .search_surface import metal_barrier
         from .search_surface import metal_fragment_hoist
         from .search_surface import metal_fragment_row_split
+        from .search_surface import metal_fragment_share
         from .search_surface import metal_fragment_stage
         from .search_surface import metal_matmul
         from .search_surface import mpp_one_simdgroup
@@ -1347,7 +1385,10 @@ class MetalBackend(Backend):
             self.mpp_plan = plan_mpp_matmuls(
                 graphs,
                 threaded,
-                FragmentLowering(hoist=metal_fragment_hoist(config))
+                FragmentLowering(
+                    hoist=metal_fragment_hoist(config),
+                    share=metal_fragment_share(config),
+                )
                 if metal_matmul(config) == "fragment"
                 else None,
                 functools.partial(_widen_k, config),
@@ -1406,6 +1447,17 @@ class MetalBackend(Backend):
                     f"(metal_fragment_row_split={row_split}): {refusal}"
                 )
             self.mpp_plan.row_split = row_split
+        if metal_fragment_share(config) and self.mpp_plan.by_matmul:
+            if not any(g.share for g in self.mpp_plan.groups()):
+                raise metal_unsupported(
+                    "metal_fragment_share: no fragment matmul has a computed rhs "
+                    "beside a device-view lhs for the SIMD groups to share"
+                )
+            if self.mpp_plan.row_split == 1:
+                raise metal_unsupported(
+                    "metal_fragment_share shares the rhs among the SIMD groups "
+                    "that split the rows: it needs metal_fragment_row_split > 1"
+                )
         if metal_fragment_stage(config) and self.mpp_plan.by_matmul:
             if split > 1:
                 raise metal_unsupported(

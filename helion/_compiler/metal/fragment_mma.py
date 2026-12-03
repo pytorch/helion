@@ -462,9 +462,15 @@ def b_transposed(group: MppGroup, atom: FragmentAtom) -> bool:
     of a group transposed for its computed rhs) is a device view, or the
     tile copied from one, whose K is its unit-stride dim, so a lane's four
     adjacent elements are adjacent in memory (attention's ``k`` read as
-    ``k^T``).  A chained or computed B keeps the accumulator's layout."""
+    ``k^T``), or a computed rhs the SIMD groups share (``MppGroup.share``),
+    whose lanes then build four adjacent K positions of a weight row.  A
+    chained or other computed B keeps the accumulator's layout."""
     if not atom.nax:
         return False
+    if group.share:
+        # Built N x K, a lane's four adjacent elements of a weight row along
+        # K, so its packed codes read through windows (``bit_windows``).
+        return True
     side = 0 if transposed(group) else 1
     operand = (group.lhs, group.rhs)[side]
     if operand.elements is not None or operand.hoist is not None:
@@ -501,7 +507,7 @@ def check_fragment_group(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None
         refuse(f"{group.lhs.dtype} operands, which simdgroup_matrix can't hold")
     if group.k_factor != 1:
         refuse("a matmul over a K held as per-thread parts")
-    if not group.levels and not is_tile_product(group):
+    if whole_k(group):
         k = _whole_k_tile(group.k_block)
         if k is not None and (why := k_tile_refusal(k)) is not None:
             refuse(f"a matmul over a ':' K: {why}")
@@ -691,8 +697,15 @@ def transposed(group: MppGroup) -> bool:
     """Whether the group computes ``C^T = B^T A^T``: only its rhs is computed
     by each lane at its elements, which then takes the MMA's A, whose lane
     elements lie in one row.  A rhs built from another group's fragments
-    (a chain, :func:`_chain_refusal`) keeps the orientation."""
-    return group.rhs.staged and group.rhs.elements is None and not group.lhs.staged
+    (a chain, :func:`_chain_refusal`) keeps the orientation, as does a rhs
+    the SIMD groups share through a threadgroup tile (``MppGroup.share``),
+    whose lanes build each element once for all of them."""
+    return (
+        group.rhs.staged
+        and group.rhs.elements is None
+        and not group.lhs.staged
+        and not group.share
+    )
 
 
 #: Most MMA steps in a K tile (a K block of 128).  The steps are unrolled
@@ -841,6 +854,30 @@ def loads_ahead(begin: object, end: object) -> bool:
     return first is not None and first >= 0 and last is not None and last > first
 
 
+def _share_tile(cg: GenerateAST, dtype: torch.dtype, n: int, k: int) -> _Share:
+    """A shared rhs's two threadgroup tiles (:func:`can_share`): their name,
+    a row's pitch in elements (the K tile, padded by :data:`SHARE_PAD`), the
+    SIMD groups that build them, one per row share
+    (``metal_fragment_row_split``, which ``MetalBackend.pre_codegen``
+    requires), and a tile's size; ``n`` is the op's N, a tile's rows.
+    Every SIMD group builds a share of the K tile's B fragments into the
+    tile :data:`SHARE_PHASE` picks and reads all of them back
+    (:func:`_emit_nax_steps`)."""
+    plan = current_plan()
+    if not plan_atom(cg).nax:
+        raise metal_unsupported(
+            "metal_fragment_share builds the 16x16 atom's B fragments; this plan "
+            f"runs the 8x8 atom ({nax_refusal(cg, plan)})"
+        )
+    backend = CompileEnvironment.current().backend
+    pitch = k + SHARE_PAD
+    size = n * pitch
+    buf = alloc_threadgroup_buffer(
+        backend.dtype_str(dtype), 2 * size, prefix=SHARE_PREFIX
+    )
+    return buf, pitch, plan.row_split, size
+
+
 def codegen_fragment_run(
     cg: GenerateAST, group: MppGroup, acc: ast.Name, values: tuple[object, object]
 ) -> ast.AST:
@@ -848,7 +885,7 @@ def codegen_fragment_run(
     of a fragment group: each operand as a view's nine run arguments
     (``view_args``) or the name of its value cast to the operand's dtype,
     and per operand ``(computed, view dims masked, bindings, wide, past,
-    chain, hoisted, tile)``, where the bindings make a lane act as the
+    chain, hoisted, tile, share)``, where the bindings make a lane act as the
     thread holding the element at
     ``(_e_m or _e_n, _e_k)`` of a computed operand, ``wide`` marks a view
     whose indices may pass 2**31 and ``past`` names a computed operand's M
@@ -856,8 +893,9 @@ def codegen_fragment_run(
     (:func:`tile_mask`), for its loads past the tile's loop end
     (:func:`clamp_past_end`); ``chain`` names the result a chained operand
     is built from (:func:`_chain_name`), ``hoisted`` the fragments a hoisted
-    one was built into (:func:`codegen_fragment_hoist`) and ``tile`` the
-    layout of a tile side's copy (:data:`TILE_COPY`).  ``steps`` is the K tile's MMA steps,
+    one was built into (:func:`codegen_fragment_hoist`), ``tile`` the
+    layout of a tile side's copy (:data:`TILE_COPY`) and ``share`` a shared
+    rhs's tiles (:func:`_share_tile`).  ``steps`` is the K tile's MMA steps,
     ``k_live`` its live length, which masks a computed operand's K tail
     (None when every tile is whole), ``facts`` the tile offsets' ``(offset,
     multiple, least, most)`` (:func:`offset_fact`), over which the run
@@ -941,11 +979,14 @@ def codegen_fragment_run(
                     else None
                 )
                 tile = (buf, shape, tile_outer, pitch, vector, size, widen)
+        share = None
+        if side == 1 and group.share:
+            share = _share_tile(cg, operand.dtype, op[group.n_block], k)
         parts += op_parts
         outers.append(f"[{outer}]")
         sides.append(
             f"({int(operand.staged)}, {masks}, [{', '.join(binds)}], {wide}, "
-            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r})"
+            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r})"
         )
     k_live = _k_live(cg, group, k) if group.lhs.staged or group.rhs.staged else "None"
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
@@ -1107,6 +1148,60 @@ def tile_side(group: MppGroup, side: int) -> bool:
     with ``simdgroup_load``: one copy shared by the SIMD groups that split
     the rows, coalesced, in place of each lane's element loads."""
     return current_plan().stage and can_stage(group, side)
+
+
+def can_share(group: MppGroup) -> bool:
+    """Whether the SIMD groups splitting the group's rows can share its rhs
+    through one threadgroup tile (``metal_fragment_share``): a rhs each lane
+    computes at its elements (a dequantized weight; a few-row activation is
+    a view), not chained, beside an lhs device view, both half or bfloat
+    (the 16x16 atom's operands, :func:`nax_operands`), over a K held as one
+    block.  A shared rhs is built at each run, never hoisted
+    (``mpp_matmul._hoist_invariant``).  Its group then keeps the lhs as the
+    MMA's A, its rows (M) split over the SIMD groups, where a transposed
+    group (:func:`transposed`) splits the rhs's rows and has each SIMD group
+    reload the lhs."""
+    rhs, lhs = group.rhs, group.lhs
+    return (
+        rhs.staged
+        and rhs.elements is None
+        and not lhs.staged
+        and lhs.view is not None
+        and group.k_factor == 1
+        and {lhs.dtype, rhs.dtype} in ({torch.float16}, {torch.bfloat16})
+    )
+
+
+def whole_k(group: MppGroup) -> bool:
+    """Whether the group runs once over a ``:`` K (no K loop accumulates it,
+    nor is it a per-K-tile product), whose K tile is the whole extent."""
+    return not group.levels and not is_tile_product(group)
+
+
+def share_operands(plan: MppPlan) -> None:
+    """Mark each group whose rhs the SIMD groups can share (:func:`can_share`)
+    under ``metal_fragment_share``, before the planner reads the groups'
+    orientation.  That is before it links a chained rhs
+    (``mpp_matmul._link_element_staging``), which :func:`can_share` can't see
+    yet: a group marked whose rhs it then chains fails, as any row split of a
+    chained rhs does (:func:`row_split_refusal`)."""
+    for group in plan.groups():
+        if can_share(group):
+            group.share = True
+
+
+#: The threadgroup tiles a shared rhs is built into (:func:`can_share`).
+SHARE_PREFIX = "_frag_share"
+#: Which of the two shared tiles a shared run builds and reads: 0 at the
+#: kernel's start, flipped after every such run.  Every SIMD group runs the
+#: kernel's runs in one order, so it holds one value across them.
+SHARE_PHASE = "_frag_phase"
+#: Halves a shared tile's rows are padded by, so the rows a lane group reads
+#: start in different banks.
+SHARE_PAD = 8
+#: A shared rhs's tiles (:func:`_share_tile`): name, row pitch, building
+#: SIMD groups, a tile's size.
+_Share = tuple[str, int, int, int]
 
 
 def _tile_layout(
@@ -1418,15 +1513,17 @@ def fragment_run(
     chains: list[str | None] = []
     hoists: list[str | None] = []
     tiles: list[ast.expr] = []
+    shares: list[_Share | None] = []
     for i, (side, binds_list) in enumerate(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
         assert isinstance(side, ast.Tuple)
-        staged, masks, wide, past, chain, hoisted = (
-            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6)
+        staged, masks, wide, past, chain, hoisted, share = (
+            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8)
         )
         chains.append(chain)
         hoists.append(hoisted)
+        shares.append(share)
         tile = ast.literal_eval(side.elts[7])
         if tile is not None:
             # Copied into its tile (:func:`emit_tile_copy`) and loaded from
@@ -1493,7 +1590,12 @@ def fragment_run(
             ast.Name("_it", ast.Store()),
             ast.Call(
                 ast.Name(marker, ast.Load()),
-                [ast.Constant(chains[side]), ast.Constant(hoists[side]), tiles[side]],
+                [
+                    ast.Constant(chains[side]),
+                    ast.Constant(hoists[side]),
+                    tiles[side],
+                    _share_arg(shares[side]),
+                ],
                 [],
             ),
             loops[side],
@@ -1721,12 +1823,14 @@ def _run_setup(
 
     sides = make(False)
     # Not in a K loop that loads a tile ahead, whose elements read the
-    # registers loaded the iteration before and take no window.
+    # registers loaded the iteration before and take no window, nor with a
+    # shared B side, whose SIMD groups each build some of its fragments.
     lanes = (
         atom.nax
         and in_order
         and transposed
         and ast.literal_eval(stmt.iter.args[4]) is None
+        and _side_share(b_loop) is None
         and _lane_order(sides, lambda: make(True), n_steps, facts, table_cap, state)
     )
     if lanes:
@@ -1882,11 +1986,26 @@ def emit_fragment_run(
     # steps are one run, whose window loads before the first step (step
     # key -1).
     windows: dict[tuple[int, int], list[str]] = {}
+    share = _side_share(sides[1][0])
+    share_windows: dict[tuple[int, int], list[str]] = {}
     if atom.nax and not early and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
             if not loop.body:
                 continue
             per_step = range(atom.side_elements(count))
+            if side == 1 and share is not None:
+                # A window per B fragment, which its builder loads alone.
+                for s in range(n_steps):
+                    for b in range(count // 2):
+                        keys = [(side, s, i) for i in range(16 * b, 16 * (b + 1))]
+                        bodies, lines = code_windows(
+                            [elements[key] for key in keys], state, expr, False
+                        )
+                        if lines:
+                            share_windows[s, b] = lines
+                            for key, body in zip(keys, bodies, strict=True):
+                                elements[key] = (body, *elements[key][1:])
+                continue
             groups = (
                 [(-1, [(side, s, i) for s in range(n_steps) for i in per_step])]
                 if lanes
@@ -1952,6 +2071,8 @@ def emit_fragment_run(
         atom,
         bool(ast.literal_eval(stmt.iter.args[9])),
         windows,
+        share,
+        share_windows,
     )
     saved = state.put, state.put_type
     if by_fragment:
@@ -1999,6 +2120,13 @@ class _Run:
     #: loaded at the step before its elements (the 16x16 atom's runs), or
     #: before the first step (step -1, a run in lane order).
     windows: dict[tuple[int, int], list[str]]
+    #: The B side's shared tiles (:func:`_side_share`), or None.
+    share: _Share | None = None
+    #: A shared B side's windows of each step and B fragment, loaded by the
+    #: SIMD group that builds the fragment.
+    share_windows: dict[tuple[int, int], list[str]] = dataclasses.field(
+        default_factory=dict
+    )
 
 
 def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> None:
@@ -2079,9 +2207,11 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
 
         def build(side: int, first: int, end: int, step: int = step) -> list[str]:
             """Elements ``first`` to ``end - 1`` of the side's fragments at
-            ``step``: loaded from its tile or computed, or built before the
-            loop."""
-            loop, array, count, _ = run.sides[side]
+            ``step``: loaded from its tile or its shared tile, or computed,
+            or built before the loop."""
+            loop, array, count, decls = run.sides[side]
+            if side == 1 and run.share is not None:
+                return _share_reads(run, array, decls, first, end, inner)
             copy_call = run.copies[side]
             if copy_call is not None:
                 return [
@@ -2111,10 +2241,125 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
             ]
 
         parts += build(0, 0, atom.side_elements(run.sides[0][2]))
+        if run.share is not None and step == 0:
+            parts += _share_writes(run, inner, state)
         for b in range(run.cols // 2):
             parts += build(1, 16 * b, 16 * (b + 1))
             parts += _nax_mmas(run, step, b, inner)
         parts.append(f"{pad}}}")
+    if run.share is not None:
+        # The next run builds the other tile (``_share_writes``).
+        parts.append(f"{pad}{SHARE_PHASE} ^= 1;")
+
+
+def _share_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
+    """A shared B side's builds of the K tile (``MppGroup.share``), at the
+    first step: SIMD group ``b % split`` builds B fragment ``b`` of every
+    step with its lanes, as each SIMD group would build it for itself, its
+    windows included, and writes its elements into the K tile's tile
+    (:func:`_share_at`) at their K and column (``_e_k`` and ``_e_n``, held N
+    x K), four at a time: a shared run's B side (the 16x16 atom's, held
+    transposed, in natural K order: :func:`_share_layout`) gives a lane four
+    adjacent K positions of one column at each four elements ``4 q`` to
+    ``4 q + 3``, the first a multiple of 4, so each four are built into a
+    vector (of a bfloat's bits, :func:`nax_storage`), which one store
+    writes.  The barrier after orders the reads
+    (:func:`_share_reads`) after the writes.  The runs alternate between
+    the two tiles (:data:`SHARE_PHASE`, flipped after each run's reads), so
+    a run's writes reach a tile whose reads, two runs before, every SIMD
+    group finished before the barrier of the run between: one barrier a
+    run, in any loop nest the runs lie in (a persistent launch's tiles, a
+    run over a ``:`` K)."""
+    assert run.share is not None
+    _share_layout(run)
+    _, _, split, *_ = run.share
+    _, _, count, decls = run.sides[1]
+    lines: list[str] = []
+    saved = state.put, state.put_type
+    # Each element writes its slot of the vector, a bfloat as its bits: a
+    # thread array of bfloat is miscompiled (``nax_storage``).
+    bits = run.frag_type == "bfloat"
+    vector = f"{nax_storage(run.frag_type)}4"
+    state.put, state.put_type = "_sv[_fi & 3]", BF16_BITS if bits else None
+    inner = pad + "    "
+    for step in range(run.n_steps):
+        lines += [f"{pad}{{", f"{inner}constexpr short _fs = {step};"]
+        for b in range(count // 2):
+            at = inner + "    "
+            lines.append(f"{inner}if ({SIMDGROUP} == {b % split}) {{")
+            lines += [f"{at}{line}" for line in run.share_windows.get((step, b), [])]
+            for first in range(16 * b, 16 * (b + 1), 4):
+                lines += [f"{at}{{", f"{at}    {vector} _sv;"]
+                for i in range(first, first + 4):
+                    lines += run.element_lines(1, step, i, at + "    ")
+                lines += [
+                    f"{at}    {{",
+                    f"{at}        constexpr short _fi = {first};",
+                    *(f"{at}        int {decl};" for decl in decls),
+                    (
+                        f"{at}        *reinterpret_cast<threadgroup "
+                        f"{vector}*>(&{_share_at(run.share)}) = _sv;"
+                    ),
+                    f"{at}    }}",
+                    f"{at}}}",
+                ]
+            lines.append(f"{inner}}}")
+        lines.append(f"{pad}}}")
+    state.put, state.put_type = saved
+    state.barrier(lines, pad)
+    return lines
+
+
+def _share_layout(run: _Run) -> None:
+    """Check the layout a shared B side has by construction, which its
+    vector stores and loads rely on (:func:`_share_writes`): the 16x16 atom,
+    B held transposed (``b_transposed``), in natural K order (``run_form``)
+    and not lane order (``_run_setup``), whose position declarations
+    (``FragmentAtom.side_decls``) give element ``_fi`` K position ``32 _fs +
+    16 ((_fi >> 3) & 1) + 2 _fn + (_fi & 3)`` with ``_fn`` even; and tiles
+    whose pitch and size are multiples of 4."""
+    assert run.share is not None
+    _, pitch, _, size = run.share
+    k_decl = run.sides[1][3][0]
+    assert run.atom.nax and run.b_trans, (run.atom, run.b_trans)
+    assert k_decl == "_e_k = 32 * _fs + 16 * ((_fi >> 3) & 1) + 2 * _fn + (_fi & 3)", (
+        k_decl
+    )
+    assert pitch % 4 == 0 and size % 4 == 0, (pitch, size)
+
+
+def _share_at(share: _Share) -> str:
+    """The element of a shared tile at a lane element's K and column: in the
+    tile :data:`SHARE_PHASE` picks."""
+    buf, pitch, _, size = share
+    return f"{buf}[{SHARE_PHASE} * {size} + _e_n * {pitch} + _e_k]"
+
+
+def _share_reads(
+    run: _Run, array: str, decls: tuple[str, str], first: int, end: int, pad: str
+) -> list[str]:
+    """A lane's elements ``first`` to ``end - 1`` of a shared B side's
+    fragments, read from the tile its SIMD groups built
+    (:func:`_share_writes`) at the same K and column, four at a time, one
+    vector load each."""
+    assert run.share is not None
+    # A bfloat as its bits, as the fragment holds it (``nax_storage``).
+    vector = f"{nax_storage(run.frag_type)}4"
+    load = f"*reinterpret_cast<threadgroup const {vector}*>(&{_share_at(run.share)})"
+    lines: list[str] = []
+    for i in range(first, end, 4):
+        lines += [
+            f"{pad}{{",
+            f"{pad}    constexpr short _fi = {i};",
+            *(f"{pad}    int {decl};" for decl in decls),
+            f"{pad}    const auto _sv = {load};",
+            *(
+                f"{pad}    {run.atom.element(array, str(i + t))} = _sv[{t}];"
+                for t in range(4)
+            ),
+            f"{pad}}}",
+        ]
+    return lines
 
 
 def _nax_mmas(run: _Run, step: int, b: int, pad: str) -> list[str]:
@@ -2203,6 +2448,33 @@ def _emit_by_fragment(
             ]
             parts.append(f"{inner}}}")
     parts.append(f"{pad}}}")
+
+
+def _share_arg(share: _Share | None) -> ast.expr:
+    """A run side marker's shared tiles (:func:`_side_share`), the tiles as a
+    name, so the kernel's threadgroup declarations, which hold the buffers
+    its body references (``metal_jit._threadgroup_buffers``), hold them."""
+    if share is None:
+        return ast.Constant(None)
+    buf, *rest = share
+    return ast.Tuple(
+        [ast.Name(buf, ast.Load()), *(ast.Constant(v) for v in rest)], ast.Load()
+    )
+
+
+def _side_share(loop: ast.For) -> _Share | None:
+    """A run side's shared tiles (``MppGroup.share``, :func:`_share_tile`);
+    None for a side each lane builds for itself."""
+    assert isinstance(loop.iter, ast.Call)
+    arg = loop.iter.args[3]
+    if isinstance(arg, ast.Constant):
+        assert arg.value is None
+        return None
+    assert isinstance(arg, ast.Tuple)
+    buf, *rest = arg.elts
+    assert isinstance(buf, ast.Name)
+    pitch, split, size = (ast.literal_eval(v) for v in rest)
+    return buf.id, pitch, split, size
 
 
 def _side_tile(loop: ast.For) -> ast.Call | None:
@@ -3047,11 +3319,16 @@ class FragmentLowering:
     to ``elementize``, so :mod:`mpp_matmul`, which this module builds on,
     doesn't import it.  ``hoist`` is the config's ``metal_fragment_hoist``:
     the planner hoists loop-invariant operands
-    (:func:`codegen_fragment_hoist`)."""
+    (:func:`codegen_fragment_hoist`); ``share`` its
+    ``metal_fragment_share`` (:func:`share_operands`)."""
 
     hoist: bool = False
+    #: The config's ``metal_fragment_share``: the planner marks the groups
+    #: whose rhs the SIMD groups share (:func:`share_operands`).
+    share: bool = False
 
     codegen_hoist = staticmethod(codegen_fragment_hoist)
+    share_operands = staticmethod(share_operands)
     plan_lines = staticmethod(plan_fragment_lines)
     plan_holds = staticmethod(plan_fragment_holds)
     check_group = staticmethod(check_fragment_group)
