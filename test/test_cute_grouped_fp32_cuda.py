@@ -191,7 +191,14 @@ def _check_output(
 @pytest.mark.parametrize("mode", _MODES)
 def test_grouped_fp32_modes_numerics_and_graph_replay(mode: str) -> None:
     _require_grouped_native_device()
-    _selection, reduction, columns, groups, offset_dtype = _MODES[mode]
+    selection, reduction, columns, groups, offset_dtype = _MODES[mode]
+    raw_warp = selection.get("cute_mma_f32_conversion") == "warp_raw"
+    if raw_warp and torch.cuda.get_device_capability() != (10, 0):
+        # The raw warp TF32 plan is admitted on sm_100 only
+        # (grouped_warp_tf32_plan); elsewhere the config is refused with
+        # "raw warp TF32 requires a proved aligned direct FP32 TF32
+        # contraction".
+        pytest.skip("raw warp TF32 grouped GEMMs require an sm_100 device")
     lengths = _lengths(groups)
     rows = sum(lengths)
     generator = torch.Generator().manual_seed(7123)

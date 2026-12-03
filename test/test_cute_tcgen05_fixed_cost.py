@@ -1413,6 +1413,7 @@ def _launch_batched_gemm_in_subprocess(
 
 @_sm100_gpu
 @pytest.mark.cuda
+@pytest.mark.slow
 @pytest.mark.parametrize("ab_stages", [1, 2], ids=["ab1", "ab2"])
 def test_narrow_n8_one_shot_chain_completes_with_more_k_tiles_than_stages(
     tmp_path: Path, ab_stages: int
@@ -1443,6 +1444,7 @@ def test_narrow_n8_one_shot_chain_completes_with_more_k_tiles_than_stages(
 
 @_sm100_gpu
 @pytest.mark.cuda
+@pytest.mark.slow
 def test_narrow_n8_one_shot_chain_completes_with_four_k_tiles_over_two_stages(
     tmp_path: Path,
 ) -> None:
