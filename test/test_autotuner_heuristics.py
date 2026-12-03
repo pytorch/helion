@@ -4428,6 +4428,8 @@ _CUTE_HEURISTIC_ORDER = (
     "cute_lane_carry_row",
     "cute_gathered_bf16_mma",
     "cute_fragment_row_carry",
+    "cute_transposed_column_reduction",
+    "cute_gathered_split_column",
 )
 
 

@@ -122,6 +122,7 @@ from .cute import CuteFixedTokenRank1Heuristic
 from .cute import CuteFlashAttentionHeuristic
 from .cute import CuteFlashGatedAttentionHeuristic
 from .cute import CuteFp8GemmSkinnyMHeuristic
+from .cute import CuteGatheredSplitColumnHeuristic
 from .cute import CuteGdnRecurrenceHeuristic
 from .cute import CuteGridLaneJamHeuristic
 from .cute import CuteMaskedRolledClusterHeuristic
@@ -157,6 +158,7 @@ from .cute import CuteTileVecHeuristic
 from .cute import CuteTileVecWarpPerRowHeuristic
 from .cute import CuteTileVecWarpReduceHeuristic
 from .cute import CuteTopKHeuristic
+from .cute import CuteTransposedColumnReductionHeuristic
 from .cute import grouped_full_coverage_configs
 from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
@@ -300,7 +302,9 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteGemvRingMmaHeuristic,
     CuteColumnReductionHeuristic,
     CuteSplitColumnReductionHeuristic,
+    CuteGatheredSplitColumnHeuristic,
     CuteDelinearizedRowReductionHeuristic,
+    CuteTransposedColumnReductionHeuristic,
     CuteSiblingRowHeuristic,
     CuteNestedRowHeuristic,
     CuteResidentRowHeuristic,
