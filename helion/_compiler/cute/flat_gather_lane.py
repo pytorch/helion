@@ -15,6 +15,17 @@ block's own per-element index variable appears in the pointer.  The load
 lowering uses :func:`match_flat_gather_lane` to emit the pointer as
 ``base + X * stride + tile_index * stride`` instead, with the same value
 modulo the index width.
+
+The matcher reads the top add of the index only.  The same sum written
+with the tile index first, ``tile_m.index[None, None, :] + a + b``, traces
+to the chain ``(tile_m.index + a) + b``, which has no node for ``X = a +
+b``: before the graphs are lowered, :func:`reassociate_flat_gather_lanes`
+rewrites each load and store index of a stride-1 dim that is such a chain,
+with a row of whole packets by factors the binding fixes, into ``(a + b) +
+tile_m.index``, the form every caller of the matcher reads.  A lane inside
+a narrower add of the chain (the int32 ``160 + tile_x.index`` of an int64
+sum by a loaded index) joins it where no partial sum of that add can wrap
+(:class:`_PrefixBounds`).
 """
 
 from __future__ import annotations
@@ -37,12 +48,15 @@ from ...language import tile_ops
 from ...language import view_ops
 from ..compile_environment import CompileEnvironment
 from .analysis.match_common import node_tensor
+from .gathered_bounds import _adds_unit_dims
 
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Hashable
     from collections.abc import Sequence
+
+    from torch.fx.node import Argument
 
     from ..device_ir import DeviceIR
 
@@ -195,7 +209,11 @@ def _static_int(
 
 
 def match_flat_gather_lane(
-    index: object, env: CompileEnvironment, *, tile_index_loads: bool = True
+    index: object,
+    env: CompileEnvironment,
+    *,
+    tile_index_loads: bool = True,
+    broadcast_terms: bool = True,
 ) -> FlatGatherLaneSplit | None:
     """Match an integer index tensor ``row + tile_index(block)``.
 
@@ -209,7 +227,9 @@ def match_flat_gather_lane(
     None: callers address the lane with the block's own index.  Without
     ``tile_index_loads`` the views of the tile term are view subscripts
     only, not the ``hl.load`` a root grid tile's ``tile.index[:, None]``
-    traces to.
+    traces to.  Without ``broadcast_terms`` both terms must have the
+    index's rank, where the add otherwise broadcasts a term of lower rank
+    from the right.
     """
     if not isinstance(index, Node) or index.op != "call_function":
         return None
@@ -235,23 +255,725 @@ def match_flat_gather_lane(
         if row_value.dtype not in _INTEGER_DTYPES:
             continue
         ndim = index_value.ndim
-        if lane_value.ndim != ndim or row_value.ndim != ndim:
+        if lane_value.ndim > ndim or row_value.ndim > ndim:
             continue
+        if not broadcast_terms and (lane_value.ndim, row_value.ndim) != (ndim, ndim):
+            continue
+        # The add broadcasts its operands from the right: a 1-D tile index
+        # beside a [tile_z, tile_y, tile_r, 1] row varies along the last dim
+        # (helion.inductor's flat subscripts add the innermost tile's index
+        # unreshaped, HelionKernel.flat_subscript()).
+        lane_shape = (1,) * (ndim - lane_value.ndim) + tuple(lane_value.shape)
+        row_shape = (1,) * (ndim - row_value.ndim) + tuple(row_value.shape)
         lane_dims = [
             dim
             for dim in range(ndim)
-            if not (
-                isinstance(lane_value.shape[dim], int) and lane_value.shape[dim] == 1
-            )
+            if not (isinstance(lane_shape[dim], int) and lane_shape[dim] == 1)
         ]
         if len(lane_dims) != 1:
             continue
         (lane_dim,) = lane_dims
-        row_extent = row_value.shape[lane_dim]
+        row_extent = row_shape[lane_dim]
         if not (isinstance(row_extent, int) and row_extent == 1):
             continue
         return FlatGatherLaneSplit(row=row, lane_block_id=block_id, lane_dim=lane_dim)
     return None
+
+
+def _add_operands(node: object, dtype: torch.dtype) -> tuple[object, object] | None:
+    """The operands of ``node`` when it adds two values (``alpha`` 1) into
+    an integer tensor of ``dtype``; None otherwise."""
+    if (
+        not isinstance(node, Node)
+        or node.op != "call_function"
+        or node.target not in _ADD_TARGETS
+        or len(node.args) != 2
+        or node.kwargs.get("alpha", 1) != 1
+        or set(node.kwargs) - {"alpha"}
+    ):
+        return None
+    value = node_tensor(node)
+    if value is None or value.dtype is not dtype:
+        return None
+    return node.args[0], node.args[1]
+
+
+def _is_one(size: object) -> bool:
+    return isinstance(size, int) and size == 1
+
+
+def _aligned_shape(value: torch.Tensor, ndim: int) -> tuple[int | torch.SymInt, ...]:
+    """``value``'s shape padded on the left to ``ndim`` dims, as an add
+    broadcasts it."""
+    return (1,) * (ndim - value.ndim) + tuple(value.shape)
+
+
+def _broadcast_shape(
+    left: Sequence[int | torch.SymInt], right: Sequence[int | torch.SymInt]
+) -> list[int | torch.SymInt] | None:
+    """The shape an add of values of shapes ``left`` and ``right`` has, or
+    None where two sizes are not plainly equal."""
+    ndim = max(len(left), len(right))
+    shape: list[int | torch.SymInt] = []
+    for a, b in zip(
+        (1,) * (ndim - len(left)) + tuple(left),
+        (1,) * (ndim - len(right)) + tuple(right),
+        strict=True,
+    ):
+        if _is_one(a):
+            shape.append(b)
+        elif (
+            _is_one(b)
+            or a is b
+            or (isinstance(a, int) and isinstance(b, int) and a == b)
+            or (
+                isinstance(a, torch.SymInt)
+                and isinstance(b, torch.SymInt)
+                and a._sympy_() == b._sympy_()
+            )
+        ):
+            shape.append(a)
+        else:
+            return None
+    return shape
+
+
+@dataclass(frozen=True)
+class _AddChain:
+    """An integer add chain at a load or store index
+    (:func:`_flat_gather_chain`)."""
+
+    # The terms, left to right, each with the add it is an operand of.
+    terms: list[tuple[object, Node]]
+    # The adds, the chain's root first.
+    adds: list[Node]
+    # The position in ``terms`` of the lane term.
+    lane: int
+
+
+# The most terms a chain :func:`_flat_gather_chain` reads may hold.  A chain
+# reaches an add it uses twice twice, ``t + t``, so k doublings of a value
+# would give 2**k terms; a longer chain keeps its order.
+_MAX_CHAIN_TERMS = 64
+
+# An interval of integers: its least and its greatest value.
+_Interval = tuple[int, int]
+# How many operations deep :class:`_PrefixBounds` reads a value.
+_MAX_BOUND_DEPTH = 64
+_BOUNDED_ARITHMETIC = (
+    torch.ops.aten.add.Tensor,
+    torch.ops.aten.sub.Tensor,
+    torch.ops.aten.mul.Tensor,
+)
+_BOUNDED_DIVISIONS = (torch.ops.aten.div.Tensor_mode, torch.ops.aten.remainder.Scalar)
+
+
+def _holds_values_of(dtype: torch.dtype, wider: torch.dtype) -> bool:
+    """Whether the integer dtype ``wider`` holds every value of ``dtype``."""
+    narrow, wide = torch.iinfo(dtype), torch.iinfo(wider)
+    return wide.min <= narrow.min and narrow.max <= wide.max
+
+
+def _is_lane_term(term: object, env: CompileEnvironment) -> bool:
+    """Whether ``term`` is a bare tile index, through views that keep its
+    values: a term the matcher may take for the lane."""
+    return _tile_index_block(term, env) is not None and _keeps_index_values(term)
+
+
+class _PrefixBounds:
+    """The interval of an integer value of a traced graph on every lane the
+    masks of the tiles it reads admit, for the narrower adds of an index's
+    add chain (:func:`_flat_gather_chain`).
+
+    A tile's index lies in ``[0, extent)`` on each lane its mask admits (on
+    every lane, where the strategy elides the mask because none reaches the
+    extent) when every loop over its block starts at 0
+    (``DeviceIR.noncanonical_task_origin_block_ids`` names each block a loop
+    starts elsewhere or strides over) and the block's extent is static.  The
+    operations are those ``gathered_bounds._interval`` reads at codegen, read
+    here before the graphs are lowered: constants and specialized sizes;
+    views that keep a value's elements and the dim of each tile it reads
+    (``None`` / ``:`` subscripts, unit dims added, ``_new_var``, a root
+    tile's ``tile.index[:, None]`` load) and integer conversions; ``+``,
+    ``-`` and ``*``; ``//`` and ``%`` of a nonnegative value by a positive
+    constant.  Every node's interval lies inside its own dtype, so no step
+    of it wraps.  Anything else has no interval: a loaded value, an ``int``
+    argument, a dynamic size, a tile that starts elsewhere or has a dynamic
+    or data-dependent extent.  The results are memoized, so a graph's chains
+    are read in time linear in its nodes."""
+
+    def __init__(self, env: CompileEnvironment, noncanonical: Collection[int]) -> None:
+        self._env = env
+        self._noncanonical = noncanonical
+        self._intervals: dict[Node, _Interval | None] = {}
+        self._lanes: dict[Node, bool] = {}
+
+    def flattens(self, node: object, dtype: torch.dtype) -> torch.dtype | None:
+        """The dtype of ``node`` where it is an add of an integer dtype that
+        ``dtype`` holds and is not, with a lane term among the terms of its
+        adds (:meth:`_holds_lane`), and an interval: no partial sum of it
+        and no term leaves its dtype on a lane the masks of its tiles admit,
+        so its terms summed in ``dtype`` give its value there.  None
+        otherwise."""
+        value = node_tensor(node)
+        if (
+            value is None
+            or value.dtype is dtype
+            or value.dtype not in _INTEGER_DTYPES
+            or not _holds_values_of(value.dtype, dtype)
+            or _add_operands(node, value.dtype) is None
+        ):
+            return None
+        assert isinstance(node, Node)
+        if not self._holds_lane(node) or self.interval(node) is None:
+            return None
+        return value.dtype
+
+    def _holds_lane(self, node: Node) -> bool:
+        """Whether a lane term is an operand of the integer add ``node`` or,
+        through adds of its dtype or narrower ones, a term of it.  Walked
+        with an explicit stack and memoized per add, so a chain of adds of
+        any depth takes time linear in its adds and no Python recursion."""
+        stack: list[tuple[Node, bool]] = [(node, False)]
+        while stack:
+            add, expanded = stack.pop()
+            if add in self._lanes:
+                continue
+            value = node_tensor(add)
+            assert value is not None
+            operands = _add_operands(add, value.dtype) or ()
+            inner_adds = [
+                operand
+                for operand in operands
+                if isinstance(operand, Node)
+                and (inner := node_tensor(operand)) is not None
+                and inner.dtype in _INTEGER_DTYPES
+                and _holds_values_of(inner.dtype, value.dtype)
+                and _add_operands(operand, inner.dtype) is not None
+            ]
+            if not expanded:
+                # The adds below first; the graph is acyclic.
+                stack.append((add, True))
+                stack.extend(
+                    (operand, False)
+                    for operand in inner_adds
+                    if operand not in self._lanes
+                )
+                continue
+            self._lanes[add] = any(
+                _is_lane_term(operand, self._env) for operand in operands
+            ) or any(self._lanes[operand] for operand in inner_adds)
+        return self._lanes[node]
+
+    def interval(self, value: object, depth: int = 0) -> _Interval | None:
+        """The interval of the integer ``value`` (a node or an int) on every
+        lane the masks of the tiles it reads admit; None where unknown."""
+        if (constant := _static_int(value, self._env)) is not None:
+            return constant, constant
+        # A chain of 70 adds (``y + 1 + ... + 1``) passes the depth bound.
+        if (
+            not isinstance(value, Node)
+            or value.op != "call_function"
+            or depth > _MAX_BOUND_DEPTH
+        ):
+            return None
+        if value not in self._intervals:
+            # Memoized by node alone: a node first reached deep enough that
+            # its own operands pass ``_MAX_BOUND_DEPTH`` keeps its None for
+            # later, shallower reads too.  That only declines more chains.
+            self._intervals[value] = self._node_interval(value, depth)
+        return self._intervals[value]
+
+    def _node_interval(self, node: Node, depth: int) -> _Interval | None:
+        value = node_tensor(node)
+        # ``(y * 0.5).to(torch.int64)``: a float value bounds no index.
+        if value is None or value.dtype not in _INTEGER_DTYPES:
+            return None
+        info = torch.iinfo(value.dtype)
+        target, args = node.target, node.args
+        result: _Interval | None = None
+        if target is tile_ops.tile_index:
+            result = self._tile_interval(value)
+        elif (
+            _adds_unit_dims(node)
+            if target in (torch.ops.aten.view.default, torch.ops.aten.reshape.default)
+            else _is_broadcast_view(node)
+        ):
+            # Each element of the operand, where each tile's dim takes it; a
+            # conversion keeps the values its dtype holds (checked below).
+            result = self.interval(args[0], depth + 1)
+        elif (
+            target in _BOUNDED_DIVISIONS
+            and len(args) == 2
+            and type(divisor := args[1]) is int
+            and 0 < divisor <= info.max
+            and node.kwargs
+            == (
+                {"rounding_mode": "floor"}
+                if target is torch.ops.aten.div.Tensor_mode
+                else {}
+            )
+        ):
+            # Of a nonnegative dividend, where floor and truncating division
+            # and Python's and C's remainder agree.
+            dividend = self.interval(args[0], depth + 1)
+            if dividend is not None and dividend[0] >= 0:
+                low, high = dividend
+                # ``y // 4`` over [0, 3] is [0, 0]; ``y % 64`` keeps [0, 3],
+                # ``y % 3`` may wrap and spans [0, 2].
+                if target is torch.ops.aten.div.Tensor_mode:
+                    result = low // divisor, high // divisor
+                elif high - low < divisor and low % divisor <= high % divisor:
+                    result = low % divisor, high % divisor
+                else:
+                    result = 0, divisor - 1
+        elif (
+            target in _BOUNDED_ARITHMETIC
+            and len(args) == 2
+            and (
+                not node.kwargs
+                or (
+                    target is not torch.ops.aten.mul.Tensor
+                    and node.kwargs == {"alpha": 1}
+                )
+            )
+        ):
+            left = self.interval(args[0], depth + 1)
+            right = self.interval(args[1], depth + 1)
+            # Each operand converts exactly to the result's dtype (a constant
+            # an int32 add takes must be an int32).
+            if (
+                left is not None
+                and right is not None
+                and info.min <= min(left[0], right[0])
+                and max(left[1], right[1]) <= info.max
+            ):
+                if target is torch.ops.aten.add.Tensor:
+                    result = left[0] + right[0], left[1] + right[1]
+                elif target is torch.ops.aten.sub.Tensor:
+                    result = left[0] - right[1], left[1] - right[0]
+                else:
+                    products = [a * b for a in left for b in right]
+                    result = min(products), max(products)
+        if result is None or result[0] < info.min or result[1] > info.max:
+            return None
+        return result
+
+    def _tile_interval(self, value: torch.Tensor) -> _Interval | None:
+        """``[0, extent)`` for the index of a tile (``value``) every loop over
+        whose block starts at 0, over a static extent."""
+        if value.ndim != 1 or not isinstance(size := value.shape[0], torch.SymInt):
+            return None
+        expr = size._sympy_()
+        # Blocks of one size symbol (a reduction dim allocated over an active
+        # tile's range, a block size fixed to another one's) are one tile
+        # here: the widest extent bounds the one whose index this is.
+        extents: list[int] = []
+        for block_id, info in enumerate(self._env.block_sizes):
+            if not (isinstance(info.var, torch.SymInt) and info.var._sympy_() == expr):
+                continue
+            extent = info.size
+            if isinstance(extent, torch.SymInt):
+                resolved = self._env.specialize_expr(sympy.sympify(extent))
+                extent = int(resolved) if isinstance(resolved, sympy.Integer) else None
+            if (
+                block_id in self._noncanonical
+                or not isinstance(extent, int)
+                or extent < 1
+            ):
+                return None
+            extents.append(extent)
+        return (0, max(extents) - 1) if extents else None
+
+
+def _mentions(value: object, node: Node) -> bool:
+    """Whether the argument ``value`` holds ``node``."""
+    if value is node:
+        return True
+    if isinstance(value, slice):
+        value = (value.start, value.stop, value.step)
+    if isinstance(value, dict):
+        value = tuple(value.values())
+    return isinstance(value, (list, tuple)) and any(
+        _mentions(item, node) for item in value
+    )
+
+
+def _read_as_address(index: Node) -> bool:
+    """Whether every use of ``index`` is an entry of a load's or store's
+    subscript, the access's address alone: not its value, its mask or an
+    argument of a nested graph."""
+    for user in index.users:
+        if (
+            user.op != "call_function"
+            or user.target not in (memory_ops.load, memory_ops.store)
+            or len(user.args) < 2
+            or not isinstance(subscript := user.args[1], (list, tuple))
+            or _mentions([item for item in subscript if item is not index], index)
+            or _mentions((user.args[0], *user.args[2:], user.kwargs), index)
+        ):
+            return False
+    return True
+
+
+def _chain_terms(
+    root: Node, bounds: _PrefixBounds | None
+) -> tuple[list[tuple[object, Node]], list[Node], bool] | None:
+    """The terms of the integer add chain at ``root``, left to right, each
+    with the add that took it; its adds, ``root`` first; and whether it
+    reads through a narrower add.  The chain's adds are those of ``root``'s
+    dtype and, with ``bounds``, each narrower add they take that ``bounds``
+    flattens (:meth:`_PrefixBounds.flattens`), with the adds of its own
+    dtype under it.  None past ``_MAX_CHAIN_TERMS`` terms."""
+    root_value = node_tensor(root)
+    assert root_value is not None
+    root_operands = _add_operands(root, root_value.dtype)
+    assert root_operands is not None
+    terms: list[tuple[object, Node]] = []
+    adds = [root]
+    narrowed = False
+    # Each operand with the add that took it and that add's dtype.
+    pending: list[tuple[object, Node, torch.dtype]] = [
+        (operand, root, root_value.dtype) for operand in reversed(root_operands)
+    ]
+    while pending:
+        # Each pending operand holds at least one term.
+        if len(terms) + len(pending) > _MAX_CHAIN_TERMS:
+            return None
+        node, parent, dtype = pending.pop()
+        operands = _add_operands(node, dtype)
+        if (
+            operands is None
+            and bounds is not None
+            and (narrower := bounds.flattens(node, dtype)) is not None
+        ):
+            operands = _add_operands(node, narrower)
+            dtype = narrower
+            narrowed = True
+        if operands is None:
+            terms.append((node, parent))
+            continue
+        assert isinstance(node, Node)
+        adds.append(node)
+        pending.extend((operand, node, dtype) for operand in reversed(operands))
+    return terms, adds, narrowed
+
+
+def _terms_fit(terms: list[tuple[object, Node]], root_value: torch.Tensor) -> bool:
+    """Whether each term is a scalar or an integer tensor of no more dims
+    than the root, whose dtype holds all its values."""
+    for term, _ in terms:
+        value = node_tensor(term)
+        if value is not None:
+            if (
+                value.dtype not in _INTEGER_DTYPES
+                or not _holds_values_of(value.dtype, root_value.dtype)
+                or value.ndim > root_value.ndim
+            ):
+                return False
+        elif _scalar(term) is None:
+            return False
+    return True
+
+
+def _lane_positions(
+    terms: list[tuple[object, Node]], ndim: int, env: CompileEnvironment
+) -> list[int]:
+    """The positions of the terms the matcher would take for the lane beside
+    the sum of the others: a lane term along a dim on which every other term
+    has size 1, with a tensor among the others."""
+    lanes: list[int] = []
+    for position, (term, _) in enumerate(terms):
+        lane_value = node_tensor(term)
+        if lane_value is None or not _is_lane_term(term, env):
+            continue
+        lane_shape = _aligned_shape(lane_value, ndim)
+        lane_dims = [dim for dim in range(ndim) if not _is_one(lane_shape[dim])]
+        if len(lane_dims) != 1:
+            continue
+        (lane_dim,) = lane_dims
+        others = [
+            value
+            for index, (other, _) in enumerate(terms)
+            if index != position and (value := node_tensor(other)) is not None
+        ]
+        if others and all(
+            _is_one(_aligned_shape(value, ndim)[lane_dim]) for value in others
+        ):
+            lanes.append(position)
+    return lanes
+
+
+def _flat_gather_chain(
+    root: Node,
+    env: CompileEnvironment,
+    vec_width: int,
+    bounds: _PrefixBounds,
+) -> _AddChain | None:
+    """The integer add chain at ``root`` when ``root`` is not
+    :func:`match_flat_gather_lane`'s form but the chain holds one term the
+    matcher would take for the lane beside the sum of the others: a bare
+    tile index (through views that keep its values) along a dim on which
+    every other term has size 1, with a tensor among the others, each of
+    the others a proven multiple of ``vec_width`` (:func:`row_is_multiple_of`).
+    A chain with two such terms (``tile_y.index[:, None] + tile_x.index +
+    64 * z``) has no lane: each one's row would hold the other, a bare
+    index.  The multiples are proven before the binding records the input
+    metadata and ``int`` argument facts, so only factors it fixes count
+    (constants and specialized sizes): a size or an ``int`` argument
+    scaling a term keeps the chain's order, as nothing proves its row whole
+    packets here.
+
+    Every add of the chain has the root's dtype, so the sum is one of a
+    single integer width and any order of its terms gives the same value
+    (adds wrap modulo the width).  A tensor term may be narrower where the
+    root's dtype holds all its values: a loaded index is int64 beside int32
+    tile indices (``tile_x.index + 160 * tmp0 + 20480 * z`` adds in int64
+    from its first add).  The rewritten row starts with a dimensioned term
+    of the root's width, which the chain's other terms then join (one of
+    them at least), so each add keeps that width and each narrower term
+    joins converted exactly, as in the chain: a 0-dim term does not promote
+    a dimensioned one of its category (an int64 scalar load added to an
+    int32 tile term adds in int32), so it cannot start the row, and the
+    rewrite declines where any planned add would promote to another dtype
+    than the root's.  An add of a narrower width is one term: moved out of
+    it, its operands would add in the wider width, which differs where the
+    narrower sum wraps.
+
+    Where the chain holds no lane otherwise, a narrower add with a lane term
+    among its terms (the int32 ``160 + tile_x.index`` that starts an int64
+    sum by a loaded index, as a printer orders it, or ``x + 8 * y`` before
+    ``16 * tmp0``) is read through when ``bounds`` gives it an interval
+    (:class:`_PrefixBounds`): on a lane the masks of its tiles admit no
+    partial sum or term of it leaves its dtype, so its terms summed in the
+    root's width give its value.  On a lane those masks turn off it may
+    wrap, and the rewritten index differ from the chain, so only an index
+    read as the address of loads and stores alone is read so
+    (:func:`_read_as_address`): an access's mask holds the masks of the
+    tiles whose sizes are dims of its index (``_cute_combined_mask``; the
+    ``index < size`` terms ``gathered_bounds.proven_gather_positions``
+    drops rely on it too), and each tile the add reads is one, its views
+    keeping their tiles' dims, so no access reads what such a lane
+    addresses.  A chain of more than ``_MAX_CHAIN_TERMS`` terms is left as
+    it is.  None for anything else."""
+    root_value = node_tensor(root)
+    if root_value is None or root_value.dtype not in _INTEGER_DTYPES:
+        return None
+    dtype = root_value.dtype
+    if (
+        _add_operands(root, dtype) is None
+        or match_flat_gather_lane(root, env) is not None
+    ):
+        return None
+    chain = _chain_terms(root, None)
+    if chain is None or not _terms_fit(chain[0], root_value):
+        return None
+    terms, adds, _ = chain
+    lanes = _lane_positions(terms, root_value.ndim, env)
+    if not lanes and _read_as_address(root):
+        # Only where the chain's own terms hold no lane: one a narrower add
+        # hides would be a second lane beside it.
+        narrowed = _chain_terms(root, bounds)
+        if narrowed is not None and narrowed[2] and _terms_fit(narrowed[0], root_value):
+            terms, adds, _ = narrowed
+            lanes = _lane_positions(terms, root_value.ndim, env)
+    if len(lanes) != 1:
+        return None
+    (lane,) = lanes
+    row = [term for index, (term, _) in enumerate(terms) if index != lane]
+    if not any(
+        (value := node_tensor(term)) is not None
+        and value.dtype is dtype
+        and value.ndim >= 1
+        for term in row
+    ) or not all(row_is_multiple_of(term, vec_width, env) for term in row):
+        return None
+    return _AddChain(terms, adds, lane)
+
+
+# An operand of a planned add: an existing value, or the result of an earlier
+# planned add (its position in the plan).
+_Operand = tuple[str, object]
+
+
+def _reassociate(graph: torch.fx.Graph, root: Node, chain: _AddChain) -> Node | None:
+    """Rewrite ``root`` into ``row + lane`` (:func:`reassociate_flat_gather_lanes`)
+    and return the node that replaces it; None, leaving the graph as it was,
+    where an add's shape is not plain."""
+    from ..merge_reduction_dims import _source_meta
+
+    order = {node: index for index, node in enumerate(graph.nodes)}
+    like = node_tensor(root)
+    assert like is not None
+    lane = chain.terms[chain.lane][0]
+    plan: list[tuple[Node, _Operand, _Operand]] = []
+    row: _Operand | None = None
+    # The terms before the row's first dimensioned term of the root's width:
+    # each joins the row after it, so that every add has that width (a 0-dim
+    # tensor does not promote a dimensioned one of its category, so an int64
+    # scalar load would add to an int32 term in int32).
+    deferred: list[object] = []
+    anchor: Node | None = None
+    for index, (term, parent) in enumerate(chain.terms):
+        if index == chain.lane:
+            continue
+        # The add that took the term comes after its definition, a scalar
+        # node's (``y.size(1)``) included.
+        if anchor is None or order[parent] > order[anchor]:
+            anchor = parent
+        if row is None and (
+            (value := node_tensor(term)) is None
+            or value.dtype is not like.dtype
+            or value.ndim == 0
+        ):
+            deferred.append(term)
+            continue
+        if row is None:
+            row = ("value", term)
+            for item in deferred:
+                plan.append((anchor, row, ("value", item)))
+                row = ("plan", len(plan) - 1)
+        else:
+            plan.append((anchor, row, ("value", term)))
+            row = ("plan", len(plan) - 1)
+    assert row is not None
+    plan.append((root, row, ("value", lane)))
+    shapes: list[list[int | torch.SymInt]] = []
+
+    def shape_of(operand: _Operand) -> Sequence[int | torch.SymInt]:
+        kind, value = operand
+        if kind == "plan":
+            assert isinstance(value, int)
+            return shapes[value]
+        tensor = node_tensor(value)
+        return () if tensor is None else tuple(tensor.shape)
+
+    def dtype_probe(operand: _Operand) -> torch.Tensor | int:
+        # What type promotion reads of an operand: its dtype and whether it
+        # has dims (a plan's result has the root's dtype, checked below).
+        kind, value = operand
+        if kind == "plan":
+            assert isinstance(value, int)
+            return torch.empty(
+                [1] * len(shapes[value]), dtype=like.dtype, device="meta"
+            )
+        tensor = node_tensor(value)
+        if tensor is None:
+            return 1
+        return torch.empty([1] * tensor.ndim, dtype=tensor.dtype, device="meta")
+
+    for _, left, right in plan:
+        shape = _broadcast_shape(shape_of(left), shape_of(right))
+        if shape is None:
+            return None
+        if torch.result_type(dtype_probe(left), dtype_probe(right)) is not like.dtype:
+            return None
+        shapes.append(shape)
+    built: list[Node] = []
+
+    def operand_value(operand: _Operand) -> Argument:
+        kind, value = operand
+        if kind == "plan":
+            assert isinstance(value, int)
+            return built[value]
+        return cast("Argument", value)
+
+    for (anchor_node, left, right), shape in zip(plan, shapes, strict=True):
+        with graph.inserting_before(anchor_node):
+            node = graph.call_function(
+                cast("Callable[..., object]", root.target),
+                (operand_value(left), operand_value(right)),
+            )
+        node.meta = {
+            **_source_meta(anchor_node.meta),
+            **{
+                key: anchor_node.meta[key]
+                for key in ("original_aten",)
+                if key in anchor_node.meta
+            },
+            "val": like.new_empty(shape),
+        }
+        built.append(node)
+    root.replace_all_uses_with(built[-1])
+    # In reverse graph order an add's users in the chain go before it: one
+    # the chain reaches twice or through two others ((x + a) + (a + c)) is
+    # erased once none of them uses it.
+    for add in sorted(set(chain.adds), key=order.__getitem__, reverse=True):
+        if not add.users:
+            graph.erase_node(add)
+    return built[-1]
+
+
+def reassociate_flat_gather_lanes(
+    graph: torch.fx.Graph, device_ir: DeviceIR
+) -> dict[Node, Node]:
+    """Rewrite each load and store index of a graph of ``device_ir`` that adds
+    a flat gather's lane term inside an integer add chain into ``row +
+    lane``; return each rewritten index with the node that replaces it.  A
+    nested graph's ``node_args`` hold the indices it captures: the caller
+    remaps them, as ``graph_cse.cse_device_ir`` does.
+
+    ``x_flat[tile_x.index + 160 * a + 1120 * b]`` traces to ``((tile_x.index
+    + 160 * a) + 1120 * b)``, which :func:`match_flat_gather_lane` does not
+    split: no node holds the row ``160 * a + 1120 * b``.  The other terms are
+    summed in their order into new nodes, each placed before the last add
+    that took one of its terms, and the lane is added last, in place of the
+    chain's root: the graph ``x_flat[(160 * a + 1120 * b) + tile_x.index]``
+    traces to.  The chain's adds have one integer dtype
+    (:func:`_flat_gather_chain`), so the sum is the same in every order.
+    The terms before the first tensor term of that width, scalars and
+    narrower tensors, join it as its right operands in their order
+    (``-64 + 128 * b`` traces to ``add(128 * b, -64)``), so each new add
+    keeps the width too.  The adds the rewrite leaves without users are
+    erased; one used elsewhere stays.  A narrower add that holds the lane
+    (``160 + tile_x.index`` in int32 before an int64 ``32 * tmp0``) gives
+    the chain its terms where the tiles' loops in ``device_ir`` bound its
+    partial sums inside its dtype (:class:`_PrefixBounds`): ``in1[160 +
+    tile_x.index + 32 * tmp0]`` is rewritten into ``in1[(32 * tmp0 + 160) +
+    tile_x.index]``.
+
+    Only an index on a tensor's stride-1 dim moves, with a row of whole
+    packets: every other term must be a multiple, by factors the binding
+    fixes, of the elements of one 16-byte packet of the tensor, the row
+    every caller of the matcher needs before it reads the lane as packets.
+    The lane is exposed where packets form: an index of another dim (the
+    span index of a view of spans, ``x_spans[(-16) + tile_x.index + 160 *
+    y, :]``) has none to gain, and another chain (``-4 + tile_x.index + 364
+    * y`` of bf16, ``tile_x.index + (r % 7)``, or a row scaled by a dynamic
+    size) keeps the order it was written in, and its code.
+    """
+    from .emitters.lane_packets import _CUTE_VECTOR_MAX_BYTES
+
+    env = CompileEnvironment.current()
+    # Each index of a stride-1 dim with the widest element of the tensors it
+    # addresses there.
+    roots: dict[Node, int] = {}
+    for node in graph.nodes:
+        if node.op != "call_function" or node.target not in (
+            memory_ops.load,
+            memory_ops.store,
+        ):
+            continue
+        subscript = node.args[1] if len(node.args) > 1 else None
+        tensor = node_tensor(node.args[0])
+        if not isinstance(subscript, (list, tuple)) or tensor is None:
+            continue
+        # ``None`` subscripts index no dimension of the tensor.
+        dims = [item for item in subscript if item is not None]
+        for dim, item in enumerate(dims[: tensor.ndim]):
+            stride = tensor.stride(dim)
+            if isinstance(item, Node) and isinstance(stride, int) and stride == 1:
+                roots[item] = max(roots.get(item, 0), tensor.dtype.itemsize)
+    replaced: dict[Node, Node] = {}
+    bounds = _PrefixBounds(env, device_ir.noncanonical_task_origin_block_ids)
+    for root, itemsize in roots.items():
+        vec_width = max(1, _CUTE_VECTOR_MAX_BYTES // itemsize)
+        chain = _flat_gather_chain(root, env, vec_width, bounds)
+        if chain is not None and (top := _reassociate(graph, root, chain)) is not None:
+            replaced[root] = top
+    if replaced:
+        graph.lint()
+    return replaced
 
 
 def row_is_multiple_of(

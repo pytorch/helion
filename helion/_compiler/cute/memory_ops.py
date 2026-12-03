@@ -2589,6 +2589,22 @@ def _codegen_cute_store_loaded_index_trailing_slices(
     trailing_store = subscript[indexer_value.ndim :]
     if not all(idx == slice(None) for idx in trailing_store):
         return None
+    env = CompileEnvironment.current()
+    # A trailing slice whose block a lane strategy holds (any full slice's
+    # block that a reduction or a device loop tiles, whether or not a
+    # reduction reads it) is stored a lane at a time by the regular store,
+    # each lane its own elements: a gathered embedding row stored back inside
+    # the LayerNorm that reads it, out1[tile_y, tile_x, :] = in2[tmp6, :],
+    # copied its whole 768-element row in every lane, 768 times the row per
+    # element (GPT-2's embedding + dropout + LayerNorm took 1.46 ms instead
+    # of tens of microseconds). The slice copy below is left for slices no
+    # lane strategy holds.
+    for dim in range(indexer_value.ndim, tensor.ndim):
+        if any(
+            _cute_lane_strategy(state, block_id) is not None
+            for block_id in _matching_block_ids(env, tensor.shape[dim])
+        ):
+            return None
 
     ast_source_subscript = list(
         map_arg(source_subscript_args, lambda arg: state.env[arg])
@@ -2616,7 +2632,6 @@ def _codegen_cute_store_loaded_index_trailing_slices(
     if len(target_prefix) != indexer_value.ndim:
         return None
 
-    env = CompileEnvironment.current()
     index_dtype = env.backend.dtype_str(env.index_dtype)
     source_loop_vars = [
         state.device_function.new_var("slice_idx", dce=True) for _ in trailing_source
@@ -3502,13 +3517,21 @@ def _load_access_site(
         inactive_singleton_slice_expr="0",
     )
     regions = _cute_access_regions(state, subscript, tensor)
-    # Under ``cute_guarded_lanes`` a gathered coordinate that the masks of
-    # its tiles keep inside its dim carries no bound of its own.
+    # Under ``cute_guarded_lanes`` and ``cute_vloop_sink`` a gathered
+    # coordinate that the masks of its tiles keep inside its dim carries no
+    # bound of its own (the sink can then load the gather in packets).
+    guarded = state.config.config.get("cute_guarded_lanes") is True
+    sink = state.config.config.get("cute_vloop_sink") is True
     proven_index_bounds = (
         proven_gather_positions(state, tensor, subscript)
-        if state.config.config.get("cute_guarded_lanes") is True
+        if guarded or sink
         else frozenset()
     )
+    if proven_index_bounds and sink and not guarded:
+        # The knob shaped this mask: where nothing sinks, the kernel is
+        # generated again with the knob off, bounds and all
+        # (``VloopSinkNotApplied``).
+        state.device_function.cute_state.lanes.vloop_sink_shaped_code = True
     # Under ``cute_predicated_element_loads`` neither does one whose bound
     # the load's own ``extra_mask`` states.
     if state.config.config.get("cute_predicated_element_loads") is True:
