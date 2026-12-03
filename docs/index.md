@@ -10,6 +10,7 @@ Backends <backends>
 Examples <./examples/index>
 Tutorials <helion_tutorials>
 api/index
+MoE Grouped GEMM Recipe <grouped_gemm_capacity>
 Deployment <deployment_autotuning>
 TileIR Backend <tileir_backend>
 events
