@@ -37,6 +37,11 @@ decides the combine after the fold (``_ownership``):
 The walk claims the sinks' epilogue sites in order: the first site of the
 accumulator waits for it, the last one releases it
 (``claim_tcgen05_store_site``).
+
+A sink of a stored value rides the tile store that writes it instead
+(``Tcgen05RowReductionRiders``): the store's own loop folds each subtile of
+that value, whatever epilogue inputs produced it, then stores the rows with
+the same three layouts.
 """
 
 from __future__ import annotations
@@ -50,8 +55,14 @@ from ...compile_environment import CompileEnvironment
 from ..device_state import Tcgen05Orientation
 from ..emitters.memory_access import _cute_scalar_pointer_expr
 from ..emitters.memory_access import _cute_tile_begin_expr
+from ..epilogue_fanout import FANOUT_CONFIG_KEY
 from ..math_templates import float_literal
 from ..strategies import tcgen05_resolve_epilogue_tile
+from ..tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_C_STORE_MODE_NORMAL
+from ..tcgen05_constants import TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_EPILOGUE_LAYOUT_NORMAL
 from ..tcgen05_constants import TCGEN05_ROW_REDUCTION_EXCHANGE_BYTES
 
 if TYPE_CHECKING:
@@ -60,6 +71,7 @@ if TYPE_CHECKING:
 
     from ...inductor_lowering import CodegenState
     from ..device_state import CuteTcgen05StoreValue
+    from .row_reduction import Tcgen05RowReductionRide
     from .row_reduction import Tcgen05RowReductionSink
 
 _ROW_MAJOR = "cutlass.utils.layout.LayoutEnum.ROW_MAJOR"
@@ -105,6 +117,18 @@ def _refusal(
     return None
 
 
+def _scalar_partial(
+    value: CuteTcgen05StoreValue, sink: Tcgen05RowReductionSink
+) -> bool:
+    """Whether a rider folds the sink into one scalar, where each thread
+    holds one row: a pairwise tree reduces each subtile's values in a
+    transient fragment. A fragment-wide partial would stay live in registers
+    through the store's whole loop: bf16 16384x768x3072 with LayerNorm
+    statistics on the 256x256 CTA pair (GB300) ran 73.9 us with fragments,
+    63.4 with scalars and 60.9 without the statistics."""
+    return _ownership(value) != "lanes"
+
+
 def _combine(reduction_type: str, partial: str, value: str) -> str:
     """Elementwise combine of two register fragments (``TensorSSA``);
     ``value`` must be a name, which the ``max`` form reads four times."""
@@ -124,6 +148,197 @@ def _combine_scalar(reduction_type: str, partial: str, value: str) -> str:
 def _reduce(reduction_type: str, fragment: str, identity: float) -> str:
     op = "ADD" if reduction_type == "sum" else "MAX"
     return f"{fragment}.reduce(cute.ReductionOp.{op}, {float_literal(identity)}, 0)"
+
+
+def tcgen05_rides_embeddable(state: CodegenState, value: CuteTcgen05StoreValue) -> bool:
+    """Whether the tile stores of ``value`` fold the sinks riding them in
+    their own subtile walks (``Tcgen05RowReductionRide``): the plain TMA or
+    SIMT store loop, without a cluster K split, shared fanout, epilogue
+    rounds or a diagnostic layout, under an epilogue tile as tall as the
+    CTA's rows, so that a thread keeps its rows through every subtile.
+    Otherwise the sinks take their own walk."""
+    config = state.device_function.config
+    rows = value.bm // 2 if value.lifecycle_context.is_two_cta else value.bm
+    return (
+        _refusal(state, value, ()) is None
+        and config.get(FANOUT_CONFIG_KEY, "off") != "shared"
+        and config.get(TCGEN05_EPI_ROUND_SUBTILES_CONFIG_KEY, 1) == 1
+        and config.get(
+            TCGEN05_EPILOGUE_LAYOUT_CONFIG_KEY, TCGEN05_EPILOGUE_LAYOUT_NORMAL
+        )
+        == TCGEN05_EPILOGUE_LAYOUT_NORMAL
+        and config.get(TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL)
+        == TCGEN05_C_STORE_MODE_NORMAL
+        and not value.split_k_cluster_recv
+        and (not value.has_explicit_epilogue_tile or value.explicit_epi_tile_m == rows)
+        # an M-major 16-bit D loads TMEM with the 16-row atom, whose threads
+        # hold four rows each (CUTLASS ``get_tmem_load_op``)
+        and not value.output_column_major
+    )
+
+
+class Tcgen05RowReductionRiders:
+    """The sinks a tile store's subtile walk folds as it passes.
+
+    The store renders, per body (TMA or SIMT store loop), the riders' tile
+    setup before its subtile loop, their fold after each subtile's value,
+    and their row stores after the loop (``render``): each rider folds the
+    subtile's value, in the store's dtype, through its suffix."""
+
+    def __init__(
+        self,
+        state: CodegenState,
+        value: CuteTcgen05StoreValue,
+        sinks: Sequence[Tcgen05RowReductionSink],
+        rides: Sequence[Tcgen05RowReductionRide],
+    ) -> None:
+        env = CompileEnvironment.current()
+        m_block_id, n_block_id = (env.resolve_block_id(s) for s in sinks[0].tile_shape)
+        assert m_block_id is not None and n_block_id is not None
+        m_size = env.block_sizes[m_block_id].size
+        n_size = env.block_sizes[n_block_id].size
+        if type(m_size) is not int or type(n_size) is not int:
+            raise exc.BackendUnsupported(
+                "cute", "a tcgen05 row-reduction epilogue needs static M and N"
+            )
+        self.state, self.value = state, value
+        self.sinks, self.rides = tuple(sinks), tuple(rides)
+        self.m_size, self.n_size = m_size, n_size
+        # The CTA pair's hand-off, shared by the store's TMA and SIMT bodies;
+        # the store returns ``prelude`` ahead of its own statements.
+        self.exchange, self.prelude = _exchange_prelude(state, value, sinks)
+        self.m_index = _cute_tile_begin_expr(state, env.block_sizes[m_block_id].var)
+        self.n_index = _cute_tile_begin_expr(state, env.block_sizes[n_block_id].var)
+
+    def render(
+        self,
+        *,
+        carrier: str,
+        stored: str,
+        tiled_copy_t2r: str,
+        epi_tile: str,
+        retile: str | None,
+        subtile_indent: str,
+    ) -> tuple[str, str, str]:
+        """``(setup, fold, stores)`` sources: ``setup`` and ``stores`` at the
+        subtile loop's level, ``fold`` at ``subtile_indent`` after the line
+        that binds ``stored``, the subtile's value. ``carrier`` holds the
+        subtile's accumulator registers; ``retile`` is the tiled copy whose
+        retiled view ``carrier`` is (``None``: the TMEM load's own)."""
+        df = self.state.device_function
+        env = CompileEnvironment.current()
+        value = self.value
+        bm, bn = value.bm, value.bn
+        active = value.lifecycle_context.epi_active
+        coords = df.new_var("tcgen05_red_tTR_cC")
+        thr_copy = df.new_var("tcgen05_red_thr_t2r")
+        partials = [df.new_var("tcgen05_red") for _ in self.sinks]
+        setup = [
+            f"{thr_copy} = {tiled_copy_t2r}.get_slice({value.epi_tidx})",
+            f"{coords} = cute.local_tile(cute.make_identity_tensor(({self.m_size}, {self.n_size})), ({bm}, {bn}), (({self.m_index}) // cutlass.Int32({bm}), ({self.n_index}) // cutlass.Int32({bn})))",
+            f"{coords} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({value.thr_mma}.partition_C({coords}))",
+            f"{coords} = {thr_copy}.partition_D(cute.flat_divide({coords}, {epi_tile}))",
+            *([f"{coords} = {retile}.retile({coords})"] if retile is not None else []),
+            f"{coords} = cute.group_modes({coords}, 3, cute.rank({coords}))",
+        ]
+        scalar = [_scalar_partial(value, sink) for sink in self.sinks]
+        tree = df.new_var("tcgen05_red_tree")
+        if any(scalar):
+            setup.append(
+                f"{tree} = cute.make_rmem_tensor({carrier}.shape, cutlass.Float32)"
+            )
+        for sink, partial, is_scalar in zip(self.sinks, partials, scalar, strict=True):
+            setup += (
+                [f"{partial} = cutlass.Float32({float_literal(sink.identity)})"]
+                if is_scalar
+                else [
+                    f"{partial} = cute.make_rmem_tensor({carrier}.shape, cutlass.Float32)",
+                    f"{partial}.fill({float_literal(sink.identity)})",
+                ]
+            )
+        fold: list[str] = []
+        col_ok = None
+        if self.n_size % bn:
+            cols = df.new_var("tcgen05_red_cols")
+            col_ok = df.new_var("tcgen05_red_col_ok")
+            fold += [
+                f"{cols} = {coords}[(None, None, None, cutlass.Int32(_tcgen05_subtile))]",
+                f"{col_ok} = cute.make_rmem_tensor({cols}.shape, cutlass.Boolean)",
+                (
+                    f"for _tcgen05_red_i in cutlass.range_constexpr(cute.size({col_ok})):\n"
+                    f"    {col_ok}[_tcgen05_red_i] = {cols}[_tcgen05_red_i][1] < cutlass.Int32({self.n_size})"
+                ),
+            ]
+        for sink, ride, partial, is_scalar in zip(
+            self.sinks, self.rides, partials, scalar, strict=True
+        ):
+            values = stored
+            for op in ride.suffix:
+                step = df.new_var("tcgen05_red_step")
+                fold.append(
+                    f"{step} = {values} * {values}"
+                    if op == "square"
+                    else f"{step} = {values}.to({env.backend.dtype_str(op)})"  # pyrefly: ignore [bad-argument-type]
+                )
+                values = step
+            if col_ok is not None:
+                masked = df.new_var("tcgen05_red_masked")
+                fold.append(
+                    f"{masked} = cute.where({col_ok}.load(), {values}, {float_literal(sink.identity)})"
+                )
+                values = masked
+            if is_scalar:
+                # The transient fragment folds pairwise: the upper half of the
+                # live entries into the lower one (the middle entry of an odd
+                # count stays), five steps for 32 values. bf16 8192x30528x768
+                # row sums of the stored value on the 256x256 CTA pair (GB300)
+                # ran 245.1 us with the tree, 264.5 with ``TensorSSA.reduce``
+                # and 251.5 walking (222.1 without the sums); the row maxima
+                # 254.3 with the tree and 273.1 walking.
+                pair = _combine_scalar(
+                    sink.reduction_type,
+                    f"{tree}[_tcgen05_red_i]",
+                    f"{tree}[_tcgen05_red_i + _tcgen05_red_n - _tcgen05_red_h]",
+                )
+                fold += [
+                    f"{tree}.store({values})",
+                    f"_tcgen05_red_n = cute.size({tree})",
+                    (
+                        "for _tcgen05_red_k in cutlass.range_constexpr(16):\n"
+                        "    if cutlass.const_expr(_tcgen05_red_n > 1):\n"
+                        "        _tcgen05_red_h = _tcgen05_red_n // 2\n"
+                        "        for _tcgen05_red_i in cutlass.range_constexpr(_tcgen05_red_h):\n"
+                        f"            {tree}[_tcgen05_red_i] = {pair}\n"
+                        "        _tcgen05_red_n = _tcgen05_red_n - _tcgen05_red_h"
+                    ),
+                    f"{partial} = {_combine_scalar(sink.reduction_type, partial, f'{tree}[0]')}",
+                ]
+                continue
+            fold.append(
+                f"{partial}.store({_combine(sink.reduction_type, f'{partial}.load()', values)})"
+            )
+        stores = _row_stores(
+            self.state,
+            value,
+            self.sinks,
+            partials,
+            coords,
+            df.new_var("tcgen05_red_row"),
+            self.m_size,
+            f"({self.n_index}) // cutlass.Int32({bn})",
+            self.exchange,
+            scalar,
+        )
+        # Only the epilogue warps store; a role-local tile body runs on them
+        # alone, while every warp runs the flat kernel's.
+        stores_source = "\n".join(stores)
+        if not value.use_role_local_epi:
+            stores_source = f"if {active}:\n" + textwrap.indent(stores_source, "    ")
+        return (
+            "\n".join(setup) + "\n",
+            textwrap.indent("\n".join(fold), subtile_indent) + "\n",
+            stores_source + "\n",
+        )
 
 
 def codegen_tcgen05_row_reductions(
@@ -183,6 +398,10 @@ def codegen_tcgen05_row_reductions(
         )
     }
     partials = [df.new_var("tcgen05_red") for _ in sinks]
+    # The walk keeps a fragment per sink: its loop holds nothing else, and the
+    # fragment's independent adds beat a per-subtile reduction (bf16
+    # 4096x4096x512 relu + row sums, 256x256 CTA pair, GB300: 19.0 us
+    # against 23.6, 18.8 without the sums).
     body = [
         f"{n['tAcc']} = cutlass.utils.gemm.sm100.transform_partitioned_tensor_layout({value.epi_acc_frag_base})",
         f"{n['epi_tile']} = {epi_tile_expr}",
@@ -255,7 +474,16 @@ def codegen_tcgen05_row_reductions(
     column = f"({n_index}) // cutlass.Int32({bn})"
     exchange, prelude = _exchange_prelude(state, value, sinks)
     stores = _row_stores(
-        state, value, sinks, partials, n["tTR_cC"], n["row"], m_size, column, exchange
+        state,
+        value,
+        sinks,
+        partials,
+        n["tTR_cC"],
+        n["row"],
+        m_size,
+        column,
+        exchange,
+        [False] * len(sinks),
     )
     body += stores
     if releases:
@@ -330,9 +558,11 @@ def _row_stores(
     m_size: int,
     column: str,
     exchange: str | None,
+    scalar: Sequence[bool],
 ) -> list[str]:
-    """Reduce each partial fragment to its row(s) and store them; the warp
-    pairs that share rows hand off through ``exchange``."""
+    """Reduce each partial fragment to its row(s) (a ``scalar`` partial is
+    its row's already) and store them; the warp pairs that share rows hand
+    off through ``exchange``."""
     df = state.device_function
     env = CompileEnvironment.current()
 
@@ -350,9 +580,13 @@ def _row_stores(
         return lines + _lane_row_stores(
             state, sinks, partials, coords, row, m_size, store
         )
-    for sink, partial, fold in zip(sinks, partials, folds, strict=True):
+    for sink, partial, fold, is_scalar in zip(
+        sinks, partials, folds, scalar, strict=True
+    ):
         lines.append(
-            f"{fold} = {_reduce(sink.reduction_type, f'{partial}.load()', sink.identity)}"
+            f"{fold} = {partial}"
+            if is_scalar
+            else f"{fold} = {_reduce(sink.reduction_type, f'{partial}.load()', sink.identity)}"
         )
     guard = f"{row} < cutlass.Int32({m_size})"
     barrier = None

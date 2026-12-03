@@ -12,9 +12,14 @@ import torch
 
 from helion._testing import DEVICE
 from helion._testing import skipUnlessBackends
+from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
+from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_row_reduction import configured
+from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
+from helion._testing.cute_row_reduction import mm_acc_stats
 from helion._testing.cute_row_reduction import mm_relu_rowsum
+from helion._testing.cute_row_reduction import mm_res_ln_stats
 from helion._testing.cute_row_reduction import mm_row_stats
 from helion._testing.cute_row_reduction import mm_rowsum
 from helion._testing.cute_row_reduction import mm_rowsum_then_relu
@@ -87,6 +92,31 @@ def test_row_stats_match_torch(case: str) -> None:
     )
 
 
+@pytest.mark.parametrize("case", sorted(_STATS_CASES))
+def test_accumulator_stats_match_torch(case: str) -> None:
+    """The walk's statistics of the accumulator, each partial against its
+    own (row, N tile)."""
+    (m, n, k), overrides = _STATS_CASES[case]
+    x, w = matmul_args(m, n, k, device=DEVICE)
+    probe = mm_acc_stats.bind((x, w, *partials(m, n, 128, 3, device=DEVICE)))
+    config = configured(probe, overrides)
+    block_n = config.config["block_sizes"][1]
+    s1, s2, mx = partials(m, n, block_n, 3, device=DEVICE)
+    bound = mm_acc_stats.bind((x, w, s1, s2, mx))
+    bound.set_config(config)
+    bound(x, w, s1, s2, mx)
+    acc = x.float() @ w.float()
+    torch.testing.assert_close(
+        s1, reference_partials(acc, block_n, "sum"), atol=1e-3, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        s2, reference_partials(acc * acc, block_n, "sum"), atol=1e-3, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        mx, reference_partials(acc, block_n, "max"), atol=1e-4, rtol=1e-5
+    )
+
+
 @pytest.mark.parametrize(
     ("kernel", "dtype"),
     (
@@ -129,3 +159,52 @@ def test_row_sums_alone_match_torch() -> None:
         atol=1e-3,
         rtol=1e-4,
     )
+
+
+@pytest.mark.parametrize("case", sorted(_STATS_CASES))
+def test_ln_stats_of_the_stored_value_match_torch(case: str) -> None:
+    """The store's walk folds the sums of its own ``bias + residual`` value."""
+    (m, n, k), overrides = _STATS_CASES[case]
+    x, w = matmul_args(m, n, k, device=DEVICE)
+    bias, res = ln_args(m, n, device=DEVICE)
+    probe = mm_res_ln_stats.bind(
+        (x, w, bias, res, *partials(m, n, 128, 2, device=DEVICE))
+    )
+    config = configured(probe, overrides)
+    block_n = config.config["block_sizes"][1]
+    s1, s2 = partials(m, n, block_n, 2, device=DEVICE)
+    bound = mm_res_ln_stats.bind((x, w, bias, res, s1, s2))
+    bound.set_config(config)
+    h = bound(x, w, bias, res, s1, s2)
+    g = ((x.float() @ w.float()) + bias.float()).to(torch.bfloat16).float()
+    torch.testing.assert_close(
+        h, (g + res.float()).to(torch.bfloat16), atol=0.0625, rtol=1.6e-2
+    )
+    hf = h.float()
+    torch.testing.assert_close(
+        s1, reference_partials(hf, block_n, "sum"), atol=1e-3, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        s2, reference_partials(hf * hf, block_n, "sum"), atol=1e-3, rtol=1e-4
+    )
+
+
+def test_row_stats_on_an_odd_width_subtile_match_torch() -> None:
+    """The aligned-N pair at physical width 144 stores (128, 48) subtiles,
+    whose 48 values per thread the riders' tree folds."""
+    a, b, _ = bf16_mm_args(1024, 144, 512, device=DEVICE)
+    s1, s2, mx = partials(1024, 144, 256, 3, device=DEVICE)
+    bound = mm_row_stats.bind((a, b, s1, s2, mx))
+    bound.set_config(aligned_n_bf16_config(tcgen05_tile_n=144, tcgen05_ab_stages=6))
+    out = bound(a, b, s1, s2, mx)
+    yf = out.float()
+    torch.testing.assert_close(
+        out, (a.float() @ b.float()).to(torch.bfloat16), atol=0.0625, rtol=1.6e-2
+    )
+    torch.testing.assert_close(
+        s1, reference_partials(yf, 256, "sum"), atol=1e-3, rtol=1e-4
+    )
+    torch.testing.assert_close(
+        s2, reference_partials(yf * yf, 256, "sum"), atol=1e-3, rtol=1e-4
+    )
+    torch.testing.assert_close(mx, reference_partials(yf, 256, "max"), atol=0, rtol=0)

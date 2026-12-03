@@ -889,6 +889,8 @@ class CuteDeviceFunctionState:
         """The row-reduction sink of a registered tcgen05 matmul whose store
         or owned node ``node`` is. A matmul registers before its epilogue
         lowers, so the sinks of each are analyzed once, when first asked."""
+        from .cute_mma import _trace_mma_to_stores
+        from .tcgen05.row_reduction import tcgen05_row_reduction_rides
         from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 
         tcgen05 = self.tcgen05
@@ -898,7 +900,24 @@ class CuteDeviceFunctionState:
             for sink in sinks:
                 for owned in (sink.store, *sink.owned):
                     tcgen05.row_reduction_sink_of[owned] = sink
+            if sinks:
+                rides = tcgen05_row_reduction_rides(
+                    sinks, _trace_mma_to_stores(anchor, list(graphs)) or ()
+                )
+                tcgen05.row_reduction_rides.update(rides)
+                for sink in sinks:
+                    if (ride := rides.get(sink.store)) is not None:
+                        tcgen05.row_reduction_riders.setdefault(ride.store, []).append(
+                            sink
+                        )
         return tcgen05.row_reduction_sink_of.get(node)
+
+    def tcgen05_row_reduction_riders(
+        self, graphs: Sequence[GraphInfo], store: Node
+    ) -> tuple[Tcgen05RowReductionSink, ...]:
+        """The sinks that ride the tile store ``store``'s subtile walk."""
+        self.tcgen05_row_reduction_sink(graphs, store)
+        return tuple(self.tcgen05.row_reduction_riders.get(store, ()))
 
     def veto_collective_lane_loop_suppression(self) -> None:
         self.lanes.collective_lane_loop_suppression_vetoed = True

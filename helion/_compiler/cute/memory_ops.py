@@ -3547,6 +3547,7 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
     sink of it in its graph; the later ones find their store emitted.
     """
     from .tcgen05.row_reduction_epilogue import codegen_tcgen05_row_reductions
+    from .tcgen05.row_reduction_epilogue import tcgen05_rides_embeddable
 
     cute_state = state.device_function.cute_state
     store = state.fx_node
@@ -3555,21 +3556,32 @@ def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
     sink = cute_state.tcgen05_row_reduction_sink(state.codegen.codegen_graphs, store)
     if sink is None or sink.store is not store:
         return None
+    result_var = cute_state.tcgen05.matmul_fx_node_result_vars[sink.anchor]
+    value = cute_state.get_tcgen05_store_value(
+        state.device_function.variable_aliases(result_var)
+    )
+    if value is None:
+        raise exc.BackendUnsupported(
+            "cute", "tcgen05 row-reduction store has no matmul epilogue"
+        )
+    rides = cute_state.tcgen05.row_reduction_rides
+    embedded = tcgen05_rides_embeddable(state, value)
     emitted = cute_state.tcgen05.emitted_row_reduction_stores
+    if embedded and store in rides:
+        # The tile store it rides folds it in its own walk, before or after
+        # this point (``Tcgen05RowReductionRiders``).
+        state.codegen.allow_dead_assignments_owned_by_nodes(
+            _spliced_value_nodes(sink.value, sink.chain)
+        )
+        return ast.Constant(value=None)
     if store not in emitted:
         group = [
             other
             for other in cute_state.tcgen05.row_reduction_sinks[sink.anchor]
-            if other.store.graph is store.graph and other.store not in emitted
+            if other.store.graph is store.graph
+            and other.store not in emitted
+            and not (embedded and other.store in rides)
         ]
-        result_var = cute_state.tcgen05.matmul_fx_node_result_vars[sink.anchor]
-        value = cute_state.get_tcgen05_store_value(
-            state.device_function.variable_aliases(result_var)
-        )
-        if value is None:
-            raise exc.BackendUnsupported(
-                "cute", "tcgen05 row-reduction store has no matmul epilogue"
-            )
         for statement in codegen_tcgen05_row_reductions(state, group, value):
             state.add_statement(statement)
         emitted.update(other.store for other in group)

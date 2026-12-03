@@ -27,6 +27,12 @@ The FX form of a sink, which the store lowering then owns whole
 
 ``_mask_to`` fills the columns past N with the reduction's identity; the
 epilogue does that with the tile's column coordinates.
+
+A sink of a stored value *rides* the tile store that writes it
+(``Tcgen05RowReductionRide``): ``torch.sum(v.to(torch.float32), 1)`` beside
+``h[...] = v`` folds each subtile of the store's rounded value as the store
+computes it, whatever auxiliary loads produced it (the sinks' own walk
+renders none).
 """
 
 from __future__ import annotations
@@ -85,6 +91,66 @@ class Tcgen05RowReductionSink:
     # The nodes only the store lowering emits: the reduction, the
     # ``_mask_to`` of its input and the store's cast of its result.
     owned: frozenset[Node]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05RowReductionRide:
+    """``store``'s subtile walk folds the sink: ``suffix`` (casts to a
+    dtype, ``"square"`` for ``x * x``, in application order) applied to the
+    stored value."""
+
+    store: Node
+    suffix: tuple[torch.dtype | str, ...]
+
+
+def _store_suffix(
+    source: Node, stored: dict[Node, Node]
+) -> tuple[Node, tuple[torch.dtype | str, ...]] | None:
+    """``(store, suffix)`` when ``source`` is casts and squares of the value
+    a store in ``stored`` (value -> store) writes."""
+    suffix: list[torch.dtype | str] = []
+    node = source
+    while node not in stored:
+        if (
+            node.target is torch.ops.prims.convert_element_type.default
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[1] in _SINK_DTYPES
+        ):
+            suffix.append(node.args[1])  # pyrefly: ignore [bad-argument-type]
+        elif (
+            node.target is torch.ops.aten.mul.Tensor
+            and isinstance(node.args[0], torch.fx.Node)
+            and node.args[0] is node.args[1]
+        ):
+            suffix.append("square")
+        else:
+            return None
+        node = node.args[0]  # pyrefly: ignore [bad-assignment]
+    return stored[node], tuple(reversed(suffix))
+
+
+def tcgen05_row_reduction_rides(
+    sinks: Sequence[Tcgen05RowReductionSink], tile_stores: Sequence[Node]
+) -> dict[Node, Tcgen05RowReductionRide]:
+    """The ride of each sink (by its store) on one of ``tile_stores``, the
+    traced tile stores of the sinks' accumulator."""
+    stored = {
+        store.args[2]: store
+        for store in tile_stores
+        if isinstance(store.args[2], torch.fx.Node)
+    }
+    rides = {}
+    for sink in sinks:
+        # A sink of the stored value rides its store (bf16 8192x1024x1024
+        # row sums of the rounded output on the 256x256 CTA pair, GB300:
+        # 19.8 us riding, 21.1 walking, 19.0 without the sums); one of
+        # another chain of the accumulator walks: folding the store's
+        # accumulator load cost more (bf16 4096x4096x512 relu + row sums of
+        # the accumulator: 25.0 us riding, 19.0 walking, 18.8 without).
+        found = _store_suffix(sink.value, stored)
+        if found is not None and found[0].graph is sink.store.graph:
+            rides[sink.store] = Tcgen05RowReductionRide(*found)
+    return rides
 
 
 def _row_reduction(node: Node) -> tuple[str, float, Node] | None:

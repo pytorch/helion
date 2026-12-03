@@ -4,8 +4,9 @@ accumulator per output tile (``tcgen05.row_reduction``).
 ``part[tile_m, tile_n.id] = torch.sum(chain(acc), -1)`` (or ``torch.amax``)
 is a sink of the matmul's epilogue: one walk over the accumulator's TMEM
 subtiles folds every sink into registers and stores one value per row and N
-tile, beside the tile stores or without one. The GPU side is
-``test_cute_tcgen05_row_reduction_gpu``.
+tile, beside the tile stores or without one; a sink of a stored value rides
+that store's own loop instead, whatever epilogue inputs produced the value.
+The GPU side is ``test_cute_tcgen05_row_reduction_gpu``.
 """
 
 from __future__ import annotations
@@ -30,12 +31,17 @@ from helion._compiler.cute.tcgen05_schedule_facts import analyze_native_gemm
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_dense_tcgen05 import aligned_n_bf16_config
+from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import cpu_codegen_target
 from helion._testing.cute_row_reduction import configured
+from helion._testing.cute_row_reduction import ln_args
 from helion._testing.cute_row_reduction import matmul_args
+from helion._testing.cute_row_reduction import mm_acc_stats
+from helion._testing.cute_row_reduction import mm_res_ln_stats
 from helion._testing.cute_row_reduction import mm_row_stats
 from helion._testing.cute_row_reduction import mm_rowsum
 from helion._testing.cute_row_reduction import mm_rowsum_then_relu
+from helion._testing.cute_row_reduction import partials
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -248,11 +254,12 @@ _OWNERSHIP = {
 
 @pytest.mark.parametrize("ownership", sorted(_OWNERSHIP))
 def test_one_walk_stores_every_sink(ownership: str) -> None:
-    """The three sinks share one TMEM walk, which releases the accumulator
-    after the rounded output's store read it; the threads that share a row
-    combine their halves through shared memory or lane shuffles."""
+    """The three sinks of the accumulator share one TMEM walk, which
+    releases the accumulator after the rounded output's store read it; the
+    threads that share a row combine their halves through shared memory or
+    lane shuffles."""
     (m, n, k), block_n, overrides = _OWNERSHIP[ownership]
-    bound = mm_row_stats._bind_isolated(_stats_args(m, n, k, block_n))
+    bound = mm_acc_stats._bind_isolated(_stats_args(m, n, k, block_n))
     code = _code(bound, **overrides)
     walk = _walk(code)
     assert code.count("for _tcgen05_subtile in cutlass.range(tcgen05_red_") == 1
@@ -298,7 +305,7 @@ def test_sinks_alone_store_no_tile(size: int) -> None:
 def test_columns_past_n_read_the_identity(n: int) -> None:
     """Past N the accumulator holds TMA's zeros; the walk replaces them by
     each reduction's identity, and only where an N tile can cross N."""
-    bound = mm_row_stats._bind_isolated(_stats_args(1024, n, 512, 128))
+    bound = mm_acc_stats._bind_isolated(_stats_args(1024, n, 512, 128))
     walk = _walk(
         _code(
             bound,
@@ -428,3 +435,96 @@ def test_the_pair_hand_off_is_charged_on_the_128_row_pair_only() -> None:
             - pipeline_smem_bytes(bare, bm=bm, bn=128, **stages)
             == charged
         )
+
+
+@pytest.mark.parametrize("ownership", sorted(_OWNERSHIP))
+def test_the_store_walk_folds_sinks_of_its_stored_value(ownership: str) -> None:
+    """LayerNorm sums of ``bias + residual``: their chain loads epilogue
+    inputs, which no walk of their own renders, so the stored value's walk
+    folds them right after it computes each subtile (one FP32 sum per
+    thread where a thread holds one row, fragments on the 64-row tile) and
+    stores the rows after its loop, releasing the accumulator itself."""
+    (m, n, k), block_n, overrides = _OWNERSHIP[ownership]
+    x, w = matmul_args(m, n, k, device=CPU_DEVICE)
+    bias, res = ln_args(m, n, device=CPU_DEVICE)
+    parts = [torch.empty(m, -(-n // block_n)) for _ in range(2)]
+    bound = mm_res_ln_stats._bind_isolated((x, w, bias, res, *parts))
+    code = _code(bound, **overrides)
+    assert "tcgen05_red_tAcc" not in code
+    loop = code[code.index("for _tcgen05_subtile in cutlass.range(") :]
+    loop = loop[: loop.index("tcgen05_red_row")]
+    assert "consumer_release" in loop
+    folds = re.findall(r"(tcgen05_red_\d+)\.store\(|(tcgen05_red_\d+) = \2 \+", loop)
+    assert len(folds) == 2
+    assert ("tcgen05_red_exchange" in code) == (ownership == "warp_pair")
+    assert ("shuffle_sync_bfly" in code) == (ownership == "lanes")
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _ln_stats_into(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor,
+    res: torch.Tensor,
+    h: torch.Tensor,
+    s1: torch.Tensor,
+) -> None:
+    m, k = x.size()
+    _, n = w.size()
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        g = (acc + bias[tile_n].to(torch.float32)).to(x.dtype).to(torch.float32)
+        v = (g + res[tile_m, tile_n].to(torch.float32)).to(x.dtype)
+        h[tile_m, tile_n] = v
+        s1[tile_m, tile_n.id] = torch.sum(v.to(torch.float32), 1)
+
+
+def test_sinks_of_a_column_major_value_do_not_ride() -> None:
+    """An M-major 16-bit store loads TMEM with the 16-row atom, whose
+    threads hold four rows: a sink of its value does not ride it, and with
+    epilogue inputs in its chain it is refused."""
+    x, w = matmul_args(1024, 1024, 512, device=CPU_DEVICE)
+    bias, res = ln_args(1024, 1024, device=CPU_DEVICE)
+    h = torch.empty(1024, 1024, dtype=torch.bfloat16).t()
+    bound = _ln_stats_into._bind_isolated((x, w, bias, res, h, torch.empty(1024, 8)))
+    with pytest.raises(exc.BackendUnsupported, match="without auxiliary loads"):
+        bound.to_code(bound.config_spec.default_config())
+
+
+@pytest.mark.parametrize("ownership", sorted(_OWNERSHIP))
+def test_sinks_of_the_stored_value_ride_its_store(ownership: str) -> None:
+    """The statistics of the rounded output ride its store, without
+    epilogue inputs: no walk, and where a thread holds one row each sink
+    folds a pairwise tree of each subtile into one FP32 value; the 64-row
+    tile keeps fragments."""
+    (m, n, k), block_n, overrides = _OWNERSHIP[ownership]
+    bound = mm_row_stats._bind_isolated(_stats_args(m, n, k, block_n))
+    code = _code(bound, **overrides)
+    assert "tcgen05_red_tAcc" not in code
+    loop = code[code.index("for _tcgen05_subtile in cutlass.range(") :]
+    loop = loop[: loop.index("tcgen05_red_row")]
+    assert "consumer_release" in loop
+    trees = re.findall(
+        r"^\s*(tcgen05_red_\d+) = .*\b\1\b.*tcgen05_red_tree_\d+\[0\]",
+        loop,
+        re.MULTILINE,
+    )
+    assert len(trees) == (0 if ownership == "lanes" else 3)
+
+
+def test_an_odd_width_subtile_rides_with_a_tree() -> None:
+    """The 16-bit aligned-N pair at physical width 144 stores (128, 48)
+    subtiles: 48 values per thread, which the riders' pairwise tree folds
+    with its middle entry carried at the odd counts (the GPU module checks
+    the sums)."""
+    a, b, _ = bf16_mm_args(1024, 144, 512)
+    bound = mm_row_stats._bind_isolated(
+        (a, b, *partials(1024, 144, 256, 3, device=CPU_DEVICE))
+    )
+    code = bound.to_code(aligned_n_bf16_config(tcgen05_tile_n=144, tcgen05_ab_stages=6))
+    assert "(cute.make_layout(128), cute.make_layout(48))" in code
+    assert "tcgen05_red_tAcc" not in code
+    assert "tcgen05_red_tree" in code
+    assert "_tcgen05_red_n - _tcgen05_red_h" in code

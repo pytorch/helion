@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.row_reduction import Tcgen05RowReductionRide
     from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .warp_row_unroll import WarpRowUnroll
 
@@ -400,6 +401,14 @@ class CuteTcgen05State:
         default_factory=dict
     )
     emitted_row_reduction_stores: set[Node] = dataclasses.field(default_factory=set)
+    # Each sink's ride on a tile store (by the sink's store), and the sinks
+    # riding each tile store, in graph order.
+    row_reduction_rides: dict[Node, Tcgen05RowReductionRide] = dataclasses.field(
+        default_factory=dict
+    )
+    row_reduction_riders: dict[Node, list[Tcgen05RowReductionSink]] = dataclasses.field(
+        default_factory=dict
+    )
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None
