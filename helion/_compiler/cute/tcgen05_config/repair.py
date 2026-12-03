@@ -3211,12 +3211,12 @@ def _normalize_dense_aligned_n(
                     dense.output_column_major
                     and facts._dense_aligned_n_sixteen_bit(state)
                 )
-                or dense.additive_aux
+                or dense.extended_epilogue
             )
         ):
             # (a 16-bit column-major output, and an epilogue that adds an
-            # auxiliary operand, store through the D ring only,
-            # dense_aligned_n_plan)
+            # auxiliary operand or applies an elementwise op, store through
+            # the D ring only, dense_aligned_n_plan)
             store_mode = "normal"
         # The 16-bit pair admits its own L2 grouping and N pairing; keep a
         # sampled value the plan accepts instead of the family default.
@@ -3274,7 +3274,8 @@ def _normalize_dense_aligned_n(
             "a multiple of 32 over an N-major B, the normal (TMA) store and "
             "one N tile per cluster for a column-major output, the normal (TMA) "
             "store for an epilogue that adds an operand (a residual, a bias row; "
-            "its epi_tma ring on the 256-row pair at 2-4 stages), for the "
+            "its epi_tma ring on the 256-row pair at 2-4 stages) or applies an "
+            "elementwise op to the accumulator, for the "
             "M-paired tile (block_m=512) whole 512-row M tiles of a plain "
             "GEMM and both accumulator stages, an "
             "epilogue subtile that divides the physical width, and a "

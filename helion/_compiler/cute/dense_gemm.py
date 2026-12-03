@@ -1,5 +1,6 @@
 """Prove ordinary dense GEMMs with an owned output and an epilogue of
-multiplicative scales and additive auxiliary operands."""
+multiplicative scales, additive auxiliary operands and elementwise ops of the
+accumulator."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from .cute_epilogue import _AuxiliaryTensorLoadExpr
 from .cute_epilogue import _BinaryTensorExpr
 from .cute_epilogue import _CurrentTensorExpr
 from .cute_epilogue import _RuntimeScalarExpr
+from .cute_epilogue import _UnaryTensorExpr
 from .tcgen05_schedule_facts import prove_full_tile_schedule_facts
 
 if TYPE_CHECKING:
@@ -24,12 +26,13 @@ class DenseGemmFacts:
     """Native input and output facts in the frontend's own M,N coordinates.
 
     These facts prove a single dense MMA and its epilogue chain: FP32
-    multiplicative scales, and additive auxiliary operands (a residual of the
-    output's shape, a row-broadcast bias; ``_additive_aux_supported``).
+    multiplicative scales, additive auxiliary operands (a residual of the
+    output's shape, a row-broadcast bias; ``_additive_aux_supported``) and
+    elementwise ops of the accumulator (a ReLU, a GELU).
     They select neither orientation nor a physical tile; the frontend supplies
     any operand transposes and the output's actual layout remains authoritative.
-    ``plain_epilogue`` records an epilogue without scales or auxiliary
-    operands: the accumulator is converted and stored once.
+    ``plain_epilogue`` records an epilogue without any chain step: the
+    accumulator is converted and stored once.
     """
 
     block_ids: tuple[int, int, int]
@@ -49,6 +52,10 @@ class DenseGemmFacts:
     # default's, which keeps the tile it was measured with
     # (``CuteTcgen05DefaultTileHeuristic``).
     additive_aux: bool = False
+    # The epilogue applies an elementwise op to the accumulator itself: a
+    # ``_UnaryTensorExpr`` over the current value, such as a ReLU or a GELU,
+    # a cast or arithmetic with a scalar literal (``acc * 0.5``, ``acc + 1.0``).
+    pointwise_steps: bool = False
     # The GEMM of each matrix of a leading batch (the split-K workspace
     # producer's partitions): its grid has a third, leading axis, whose
     # loop order the family leaves as the kernel has it.
@@ -62,6 +69,15 @@ class DenseGemmFacts:
     # Each row-reduction sink's partial columns, which an aligned-N tile
     # must take (``pipeline_smem.row_reduction_partials_take``).
     row_reduction_partials: tuple[int | None, ...] = ()
+
+    @property
+    def extended_epilogue(self) -> bool:
+        """An epilogue beyond FP32 scales (an added operand, an elementwise
+        op of the accumulator): the aligned-N family's widths are the
+        search's but not the autotune-off default's
+        (``CuteTcgen05DefaultTileHeuristic``), and it stores through the
+        normal (TMA) store (``dense_aligned_n_plan``)."""
+        return self.additive_aux or self.pointwise_steps
 
     @property
     def matrices(self) -> int:
@@ -185,8 +201,21 @@ def prove_dense_gemm_facts(
     ):
         return None
     additive_aux = False
+    pointwise_steps = False
     for step in gemm.chain.steps:
         expr = step.expr
+        if isinstance(expr, _UnaryTensorExpr) and isinstance(
+            expr.operand, _CurrentTensorExpr
+        ):
+            # An elementwise op of the accumulator reads nothing beside it:
+            #
+            #     out[tile_m, tile_n] = torch.relu(acc).to(out.dtype)
+            #
+            # (the 16-bit pairs only, as for an added operand)
+            if base.dtype not in (torch.float16, torch.bfloat16):
+                return None
+            pointwise_steps = True
+            continue
         addend = _additive_aux(expr)
         if addend is not None:
             # (the 16-bit pairs only: the FP8 pair's N-permuted 64-row D
@@ -244,6 +273,7 @@ def prove_dense_gemm_facts(
         output_column_major=gemm.candidate.output_column_major,
         plain_epilogue=not gemm.chain.steps,
         additive_aux=additive_aux,
+        pointwise_steps=pointwise_steps,
         rhs_k_major=base.rhs_k_major,
         leading_batch=leading_batch,
         exchange_bytes=gemm.exchange_bytes,

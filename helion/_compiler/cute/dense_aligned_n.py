@@ -843,7 +843,7 @@ def dense_aligned_n_plan(
     row_stage_itemsizes: tuple[int, ...] = (),
 ) -> DenseAlignedNPlan | None:
     """Reuse the strict ordinary native epilogue facts (scales, a residual,
-    a bias row: ``DenseGemmFacts``).
+    a bias row, an elementwise op of the accumulator: ``DenseGemmFacts``).
 
     DenseGemmFacts describes the native graph in the frontend's coordinates;
     this family leaves every auxiliary expression and coordinate view unchanged.
@@ -1020,10 +1020,10 @@ def dense_aligned_n_plan(
         ):
             return None
         pinned.pop(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
-    # An added operand is read beside the normal (TMA) store only, the store
-    # its codegen is tested with; the direct (R2G) store keeps the plain and
-    # scaled products.
-    if facts.additive_aux and store_mode != "normal":
+    # An added operand or an elementwise op is applied beside the normal
+    # (TMA) store only, the store its codegen is tested with; the direct
+    # (R2G) store keeps the plain and scaled products.
+    if facts.extended_epilogue and store_mode != "normal":
         return None
     if any(config.get(key, value) != value for key, value in pinned.items()):
         return None

@@ -84,6 +84,7 @@ from helion._testing.cute_dense_tcgen05 import output_reading_mm
 from helion._testing.cute_dense_tcgen05 import plain_bmm_into
 from helion._testing.cute_dense_tcgen05 import plain_mm
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
+from helion._testing.cute_dense_tcgen05 import relu_mm
 from helion._testing.cute_dense_tcgen05 import scaled_args
 from helion._testing.cute_dense_tcgen05 import scaled_bmm_into
 from helion._testing.cute_dense_tcgen05 import scaled_mm
@@ -3692,3 +3693,29 @@ def test_epilogues_outside_the_chain_keep_no_dense_facts(kind):
     state = bound.config_spec._cute_tcgen05_config
     assert state.dense_gemm_facts is None
     assert not seeds.dense_aligned_n_seed_configs(state)
+
+
+def test_pointwise_epilogues_take_the_aligned_pair():
+    # bf16 4096^3 with a ReLU of the accumulator: the dense facts admit the
+    # elementwise op, the search seeds the 256x224 pair (the autotune-off
+    # default keeps its tile), and the pair stores the op's result through
+    # the normal (TMA) store only.
+    a, b, _out = _empty_bf16_mm_args(4096, 4096, 4096)
+    with patch_target_facts(num_sm=152):
+        bound = relu_mm._bind_isolated((a, b))
+    state = bound.config_spec._cute_tcgen05_config
+    dense = state.dense_gemm_facts
+    assert dense is not None
+    assert dense.pointwise_steps and not dense.additive_aux and dense.extended_epilogue
+    assert 224 in _search_seed_widths(bound)
+    assert not bound.config_spec.default_config().config.get("tcgen05_tile_n")
+    config = aligned_n_bf16_config(
+        tcgen05_tile_n=224, tcgen05_ab_stages=6, pid_type="persistent_interleaved"
+    )
+    code = bound.to_code(config)
+    assert "CtaGroup.TWO, (256, 224)" in code
+    assert "cute.where(" in code
+    with pytest.raises(InvalidConfig, match="or applies an elementwise op"):
+        bound.to_code(
+            aligned_n_bf16_config(**{**config.config, "tcgen05_c_store_mode": "direct"})
+        )
