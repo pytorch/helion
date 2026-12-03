@@ -748,6 +748,12 @@ class CuteLaneState:
     # launch with an argument-sized axis.  ``_implicit_pdl_release``
     # estimates the resident CTAs per SM from it.
     launch_block: tuple[int, int, int] | None = None
+    # The ptxas options that launcher call was emitted with, and whether
+    # ``pipeline_inner_loads`` then issued a looped sweep's other row packets
+    # ahead: ``cute_pipeline_row_packets``' register cap joins the options
+    # only then (``launch_attributes.cap_pipelined_row_packets``).
+    launch_ptxas_options: tuple[str, ...] = ()
+    pipelined_row_packets: bool = False
     owned_root_block_dims: tuple[int, int, int] | None = None
     # A folded fragment producer shares the ordinary persistent launch.
     gathered_phase_threads: int | None = None

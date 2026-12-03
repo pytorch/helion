@@ -82,6 +82,7 @@ from ...device_function import TensorArg
 from ...device_function import TensorDescriptorArg
 from ...device_function import TensorPropertyArg
 from ...host_function import HostFunction
+from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
 from ..autotune.search_surface import cute_fragment_mma_fact
 from ..fragment_mma_dot import FRAGMENT_MMA_KEY
 from ..ring_mma_dot import RING_MMA_KEY
@@ -1139,12 +1140,25 @@ def _pipeline_inner_loads(s: _DeviceBodyState) -> None:
     # free of loop-carried writes and skip pipelining.
     from ..pipeline_inner_loads import pipeline_inner_loads
 
+    issued: list[str] = []
     s.kernel_body = pipeline_inner_loads(
         s.kernel_body,
         s.ctx.constexpr_values,
         rename_groups=s.ctx.rename_groups,
         dynamic_trip_counts=s.ctx.dynamic_trip_counts,
+        # ``cute_pipeline_row_packets``: the sweep's other row packets ride
+        # the pipeline too (``_other_packets``), which the pass withholds
+        # without the kernel's tensor arguments.
+        tensor_names=(
+            set(s.ctx.tensor_arg_names)
+            if s.ctx.config.get(PIPELINE_ROW_PACKETS_KEY, False) is not False
+            else None
+        ),
+        disjoint_pairs=s.ctx.proven_disjoint_tensor_pairs,
+        issued=issued,
     )
+    if issued:
+        s.ctx.fn.cute_state.lanes.pipelined_row_packets = True
 
 
 def _async_load_stages(s: _DeviceBodyState) -> int:

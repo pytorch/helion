@@ -1276,6 +1276,10 @@ class ConfigSpec:
         # indexed by the reduction dimension alone (``w[:]``), so the kernel's
         # structure offers ``cute_share_invariant_operands`` at every extent.
         self.cute_share_invariant_operand_sites = False
+        # Set by DeviceIR analysis: a looped sweep (a reduction loop the roller
+        # builds) reads two or more tensors (an add + LayerNorm's input and
+        # residual), so ``cute_pipeline_row_packets`` is tunable.
+        self.cute_pipeline_row_packet_sites = False
         # Set with the compiler seeds (or the coverage groups when automatic
         # seeds are off): whether ``cute_share_invariant_operands`` is live at
         # this shape (its seeded layout exists, the row-invariant operands

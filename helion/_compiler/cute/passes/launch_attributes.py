@@ -6,7 +6,8 @@ the kernel function before its first launch: the device-helper kinds whose
 imports are absent from the generated source, the thread-block cluster
 shape, cooperative launch for spinning grid joins, programmatic dependent
 launch (``cute_pdl``), SASS checks and ptxas's ``minnctapersm``.
-``project_launch_block`` updates the host launch block after device lowering.
+``project_launch_block`` updates the host launch block after device lowering,
+and ``cap_pipelined_row_packets`` its compile options.
 """
 
 from __future__ import annotations
@@ -19,9 +20,12 @@ from ...source_location import SyntheticLocation
 from .._ast_pass_utils import phase_barrier_call
 from ..active_phase_joins import apply_active_joins
 from ..autotune.config_keys import PHASE_PARTICIPATION_KEY
+from ..autotune.config_keys import PIPELINE_ROW_PACKETS_KEY
 from ..autotune.config_keys import STAGED_GRID_KEY
+from ..compile_options import config_compile_options
 from ..pdl_ops import has_explicit_pdl
 from ..thread_block_projection import update_launch_block
+from ..thread_block_projection import update_launch_keyword
 from .pdl import pdl_applies
 
 if TYPE_CHECKING:
@@ -109,6 +113,33 @@ def module_statements(fn: DeviceFunction, fn_def: ast.FunctionDef) -> list[ast.s
             )
         )
     return result
+
+
+def cap_pipelined_row_packets(fn: DeviceFunction) -> None:
+    """Under ``cute_pipeline_row_packets`` at a register count, cap ptxas at
+    it when ``pipeline_inner_loads`` issued a looped sweep's other row packets
+    ahead: the launcher call's compile options, emitted ahead of the device
+    passes (``CuteBackend.launcher_keyword_args``), get the cap then.  A
+    kernel whose sweeps have no other packet to issue (rows without a looped
+    sweep, element loads) keeps the knob-off launch, so every value of the
+    knob renders its code."""
+    registers = fn.config.config.get(PIPELINE_ROW_PACKETS_KEY)
+    lanes = fn.cute_state.lanes
+    if type(registers) is not int or not lanes.pipelined_row_packets:
+        return
+    options = config_compile_options(
+        fn.config,
+        ptxas_options=(
+            *lanes.launch_ptxas_options,
+            f"--override-directive-values --maxrregcount={registers}",
+        ),
+    )
+    assert (
+        update_launch_keyword(
+            fn.codegen.host_statements, fn.name, "cute_compile_options", options
+        )
+        > 0
+    )
 
 
 def project_launch_block(fn: DeviceFunction) -> None:

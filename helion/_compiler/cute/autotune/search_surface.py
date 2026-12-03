@@ -233,6 +233,8 @@ from .config_keys import GRID_INIT_KEY
 from .config_keys import INDEXED_ROW_EPILOGUE_KEY
 from .config_keys import ORDERED_COLUMN_PAIRS_KEY
 from .config_keys import PHASE_PARTICIPATION_KEY
+from .config_keys import PIPELINE_ROW_PACKET_CHOICES
+from .config_keys import PIPELINE_ROW_PACKETS_KEY
 from .config_keys import REUSE_INDEXED_INPUT_KEY
 from .config_keys import ROW_DOT_KEY
 from .config_keys import SELECTION_HANDOFF_KEY
@@ -1680,6 +1682,38 @@ def _normalize_cute_exact_div_form(
         config[key] = "plain"
     if not config_spec.cute_exact_division_sites or config_spec.matmul_facts:
         config.pop(key, None)
+
+
+def _normalize_cute_pipeline_row_packets(
+    config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_pipeline_row_packets`` is ``False`` (a looped sweep's first row
+    packet alone rides the load pipeline), ``True`` (every packet), or the
+    registers per thread ptxas then caps the kernel at (any count from 2 to
+    255, not 1, which equals ``True`` and hashes as it; the search offers
+    ``PIPELINE_ROW_PACKET_CHOICES``).  A kernel
+    without a looped sweep of two or more tensors
+    (``cute_pipeline_row_packet_sites``) has no other packets: there an
+    explicit ``False`` is dropped, as is anything else under
+    ``fix_invalid``, and any other value is an error.  An absent knob stays
+    absent (``False``), so compiler seeds normalize to themselves."""
+    key = PIPELINE_ROW_PACKETS_KEY
+    if key not in config:
+        return
+    value = config[key]
+    if not (type(value) is bool or (type(value) is int and 2 <= value <= 255)):
+        if not fix_invalid:
+            raise InvalidConfig(
+                f"{key} must be a boolean or a register count from 2 to 255, "
+                f"got {value!r}"
+            )
+        config[key] = value = False
+    if not config_spec.cute_pipeline_row_packet_sites:
+        if value is not False and not fix_invalid:
+            raise InvalidConfig(
+                f"{key} requires a looped sweep reading two or more tensors"
+            )
+        config.pop(key)
 
 
 def _normalize_cute_async_load_pipeline(
@@ -5126,6 +5160,7 @@ def normalize_knobs(
     normalize_radix_selection(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_rng_packet(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_vector_reductions(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_cute_pipeline_row_packets(config_spec, config, fix_invalid=fix_invalid)
     _normalize_gated_boolean(
         config,
         "cute_pair_lane_math",
@@ -7049,6 +7084,18 @@ def cute_flat_fields(
             # lanes; bitwise identical, fewer instructions against more
             # registers.
             fields["cute_pair_lane_math"] = BooleanFragment()
+        if config_spec.cute_pipeline_row_packet_sites:
+            # A looped sweep's other row packets issued a trip ahead beside
+            # its first (``pipeline_inner_loads._other_packets``); bitwise
+            # identical, no trip waiting on a load against a register buffer
+            # a packet, which the register counts win back as CTAs an SM.
+            # One knob, so that pipelining under a cap is one move from a
+            # config without it: neither half alone gained (the cap alone
+            # 8.22 us against 8.26 on the add + LayerNorm of
+            # ``PIPELINE_ROW_PACKET_CHOICES``).
+            fields[PIPELINE_ROW_PACKETS_KEY] = EnumFragment(
+                choices=PIPELINE_ROW_PACKET_CHOICES
+            )
         if config_spec.cute_share_invariant_operand_sites:
             # An operand indexed by the reduction dimension alone, loaded
             # once per CTA of several rows into shared memory; bitwise
