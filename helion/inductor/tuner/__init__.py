@@ -375,7 +375,10 @@ class _TunerProcess:
             index = device.index
             assert index is not None
             search = _Search(
-                key=fn.__module__,
+                # PyCodeCache's key, after which the tuner process names its
+                # copy of the module as it is named here: the code generated
+                # for a kernel that reads a module global imports that name.
+                key=sys.modules[fn.__module__].key,
                 path=fn.__code__.co_filename,
                 name=bound_kernel.kernel.name,
                 job=job,

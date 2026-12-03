@@ -35,6 +35,8 @@ from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.shape_propagation import ShapePropagationOpsHandler
 from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import prefix_is_reduction
+from torch._inductor.utils import sympy_product
 from torch._inductor.utils import sympy_subs
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
@@ -416,6 +418,13 @@ RDIM_SEGMENT_MIN = 16
 # (HelionKernel.span_subscript()) must start on: the width of the widest packet
 # a lane loads.
 SPAN_ALIGNMENT = 16
+# The key of the FX node meta that marks a reduction that
+# HelionChoices.reduction_split_factor() splits by its layout (layout_split())
+# with the shape of the split's first kernel, its numel and rdim: that kernel
+# reduces runs of the input, a kernel stock Inductor does not build, and where
+# it is persistent, its Welford takes the loop's scaled mean where the sum of a
+# run overflows (welford(), first_kernel_of_layout_split()).
+SPLIT_LAYOUT = "helion_split_layout"
 # The most segments of a pointwise axis a reduction kernel emits as top-level
 # loops of their own (HelionKernel.codegen_segment_loops()): DenseNet's cats of a
 # block's inputs along channels, 64 + 5 * 32 channels before a BatchNorm,
@@ -3496,7 +3505,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         partials of a split reduction's first kernel. Each block of tile_r is
         reduced to its own weight, mean and m2, welford_reduce's in two sums
         over the block in registers (the mean, then the deviations' spread;
-        four in the corrected two-pass below),
+        three in a layout split's guarded first kernel, four in the corrected
+        two-pass below),
         welford_combine's from its partials (their weights' sum, their weighted
         mean corrected by their deviations from it, their m2 plus the spread of
         their means), and folded into the accumulators acc_mean, acc_m2 and
@@ -3549,8 +3559,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
         # Two sums over each block, as Inductor's welford_reduce_fallback()
         # reduces a persistent rdim: the mean, then m2, the deviations' spread
-        # (four where the corrected two-pass below also sums the squares of
-        # x * s, and the deviations from the mean before m2).
+        # (three where a layout split's first kernel sums x beside x * s under
+        # the guard below; four where the corrected two-pass below also sums
+        # the squares of x * s, and the deviations from the mean before m2).
         # As there, a mean that rounds leaves the deviations a mean of their
         # own: of 100000000 and 100000008 in turn, the mean 100000004 rounds to
         # 100000000, and the deviations 0 and 8 give the variance 32, where
@@ -3610,6 +3621,24 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 )
                 or (self.persistent_reduction and not self.stock_persistent())
             )
+            # The first kernel of a layout split (SPLIT_LAYOUT) reduces runs of
+            # the input, a kernel stock does not build: stock reduces the whole
+            # rdim, or its own chunks of it, which past its persistent bound it
+            # loops over with Welford's updates. Persistent, it keeps the plain
+            # two-pass where the sum of a run is finite and takes the scaled
+            # sum's mean where it overflows: an fp64 [8, 1024, 14, 14] of
+            # 2**1018 over N, H and W summed its runs of 196 values to inf, its
+            # mean was inf and its variance nan, where stock's and eager's mean
+            # is finite. The scaled sum alone would round the values within a
+            # factor next_power_of_2(R) of the subnormal range, whose x * s is
+            # subnormal: runs of randn() * 2**-1018 got means 4.1 float64
+            # spacings off on average, where the plain sum's are 0.53 off and
+            # eager's torch.mean()'s 0.60.
+            guarded = (
+                self.persistent_reduction
+                and not corrected
+                and self.first_kernel_of_layout_split()
+            )
             if self.persistent_reduction:
                 # The rdim is one block of R values: the number 300.0,
                 # rather than the sum of hl.full([], 1.0, ...).expand(rdim),
@@ -3620,7 +3649,7 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 # is exact, as the loop's is.
                 scale = (
                     ops.constant(1.0 / next_power_of_2(rdim), dtype)
-                    if corrected
+                    if corrected or guarded
                     else None
                 )
             else:
@@ -3655,7 +3684,19 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             else:
                 scaled = ops.mul(value, scale)
                 total = block_sum(scaled)
+                # Under the guard, the plain sum too, before either division:
+                # a sum read after one would take a sweep of its own where a
+                # config rolls r, one more pass and one more load slot
+                # (load_eviction_policies), which would change the config spec.
+                plain_total = block_sum(value) if guarded else None
                 mean = ops.truediv(total, ops.mul(weight, scale))
+                if plain_total is not None:
+                    # The plain mean wherever the sum of x is finite, as before;
+                    # the scaled sum's where finite values overflow it, whose
+                    # products x * s are exact at that size.
+                    plain = ops.truediv(plain_total, weight)
+                    overflows = ops.logical_or(ops.isinf(plain), ops.isnan(plain))
+                    mean = ops.where(overflows, mean, plain)
                 if corrected:
                     # The corrected two-pass's test (below): the sum of the
                     # squares of x * s, a fourth block sum beside the first, and
@@ -3887,3 +3928,33 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             return False
         bits = significand_bits(dtype) + (rdim - 1).bit_length()
         return bits <= significand_bits(torch.float32)
+
+    def first_kernel_of_layout_split(self) -> bool:
+        """Whether the node being generated is the first kernel of a layout
+        split: a reduction created while Inductor lowered an FX node that
+        HelionChoices.reduction_split_factor() marked (SPLIT_LAYOUT), of the
+        shape the mark holds, its numel and rdim. Inductor's run_node puts the
+        FX node it lowers first among the origins of the IR nodes it creates
+        (after an enclosing graph's node, in a subgraph), before the origins of
+        the unrealized inputs it inlines: a later reduction that inlines the
+        split's m2 / N, as one that reads its variance does, holds the split's
+        FX node among its origins too, but its own FX node first."""
+        node = self.current_node
+        operation = None if node is None else node.node
+        if operation is None:
+            return False
+        origins = list(operation.get_origins())
+        hint = V.graph.sizevars.optimization_hint
+        numel = sympy_product(
+            size
+            for prefix, size in self.numels.items()
+            if not prefix_is_reduction(prefix)
+        )
+        shape = (hint(numel), hint(self.numels["r0_"]))
+        first: dict[torch.fx.Graph, torch.fx.Node] = {}
+        for origin in origins:
+            first.setdefault(origin.graph, origin)
+        return any(
+            first[origin.graph] is origin and origin.meta.get(SPLIT_LAYOUT) == shape
+            for origin in origins
+        )
