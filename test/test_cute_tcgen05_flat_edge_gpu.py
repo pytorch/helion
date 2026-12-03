@@ -1618,19 +1618,15 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
                 atol=1e-1,
             )
 
-    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
-    def test_multi_wave_l2_warm_up_matches_torch(self) -> None:
-        # A persistent grid with more tiles than CTA pairs warms from the SMs
-        # its previous call's last wave leaves idle
-        # (``_tcgen05_last_wave_idle_sms``): bf16 2048x3072x768 on the 256x256
-        # pair (96 tiles over 74-76 pairs, so each CTA's release arrive
-        # stays at its first tile), two calls back to back in one CUDA graph
-        # over NaN-filled outputs.
-        a = torch.randn(2048, 768, device=DEVICE, dtype=torch.bfloat16)
-        b = torch.randn(3072, 768, device=DEVICE, dtype=torch.bfloat16).T
+    def _multi_wave_pair_graph_code(self, m: int, n: int, k: int) -> str:
+        # bf16 m x n x k on the 256x256 pair with 6 stages, more tiles than
+        # CTA pairs (each CTA's prologue work stays at its first tile), two
+        # calls back to back in one CUDA graph over NaN-filled outputs,
+        # checked against torch; returns the generated code.
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(n, k, device=DEVICE, dtype=torch.bfloat16).T
         outs = [
-            torch.empty(2048, 3072, device=DEVICE, dtype=torch.bfloat16)
-            for _ in range(2)
+            torch.empty(m, n, device=DEVICE, dtype=torch.bfloat16) for _ in range(2)
         ]
         bound = plain_mm_into.bind((a, b, outs[0]))
         config = helion.Config(
@@ -1646,7 +1642,6 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         )
         code = bound.to_code(config)
         self.assertIn("_BLOCK_SIZE_1 = 256", code)
-        self.assertIn("tcgen05_l2_warm_cta < cutlass.Int32(8)", code)
         self.assertIn("advance_to_next_work()", code)
         bound.set_config(config)
         bound(a, b, outs[0])
@@ -1663,6 +1658,27 @@ class TestCuteTcgen05RaggedTwoCtaSearch(RefEagerTestDisabled, TestCase):
         expected = (a.float() @ b.float()).to(torch.bfloat16)
         for out in outs:
             torch.testing.assert_close(out, expected, rtol=1e-2, atol=1e-1)
+        return code
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_multi_wave_l2_warm_up_matches_torch(self) -> None:
+        # A persistent grid with more tiles than CTA pairs warms from the SMs
+        # its previous call's last wave leaves idle
+        # (``_tcgen05_last_wave_idle_sms``): 2000x3072x768, 96 tiles over
+        # 74-76 pairs (an M edge: a grid of whole tiles TMA-prefetches its
+        # own first tile instead, below).
+        code = self._multi_wave_pair_graph_code(2000, 3072, 768)
+        self.assertIn("tcgen05_l2_warm_cta < cutlass.Int32(8)", code)
+
+    @unittest.skipUnless(_promotes_b200_defaults(), "pins B200 default tiles")
+    def test_multi_wave_tma_l2_prefetch_matches_torch(self) -> None:
+        # Whole tiles, 2048x3072x768 (96 tiles as well): each CTA
+        # bulk-prefetches its first tile's leading k-blocks ahead of its
+        # dependent-launch wait (``tcgen05_tma_l2_prefetch_kblocks``), and no
+        # CTA warms every row.
+        code = self._multi_wave_pair_graph_code(2048, 3072, 768)
+        self.assertIn("cute.prefetch(tma_atom_a, tma_gA[None, ", code)
+        self.assertNotIn("tcgen05_l2_warm_", code)
 
     def test_one_tile_operand_l2_prefetch_matches_torch(self) -> None:
         # A one-tile CTA whose A and B rows hold at most 768 lines prefetches

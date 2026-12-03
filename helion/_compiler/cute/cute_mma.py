@@ -255,6 +255,7 @@ from .tcgen05_constants import tcgen05_pdl_l2_warmup_cta_rows
 from .tcgen05_constants import tcgen05_pdl_l2_warmup_kblocks
 from .tcgen05_constants import tcgen05_plain_narrow_subtile_covers_n
 from .tcgen05_constants import tcgen05_role_launch_n_width
+from .tcgen05_constants import tcgen05_tma_l2_prefetch_kblocks
 from .tcgen05_constants import tcgen05_two_cta_max_k_tiles
 from .tcgen05_lifecycle import Tcgen05LifecycleContext
 from .tcgen05_prologue import floordiv_nonneg_expr
@@ -7141,7 +7142,8 @@ def _tcgen05_operand_l2_prefetch_lines(
     ``one_cta_max_lines`` on a one-CTA tile
     (``tcgen05_one_cta_l2_prefetch_max_lines``). With K-major A and B, the
     128-byte lines per operand row: every line of the K extent where the
-    CTA's A and B rows hold at most the budget in all. With an M-major A and
+    CTA's A and B rows hold at most the budget in all (the CTA's footprint,
+    whose lines the tiles sharing a row split among them). With an M-major A and
     an N-major B (``_tcgen05_operand_l2_prefetch_lines_mn_major``) or, on a
     one-CTA tile, mixed majors (``_flat_operand_l2_prefetch_footprint``), the
     footprint's lines in all where they fit the budget: there the count only
@@ -7152,7 +7154,8 @@ def _tcgen05_operand_l2_prefetch_lines(
     first loads then wait on DRAM for ~800 ns. Lines prefetched in that
     window land in L2 instead: one SM pulls ~180 GB/s, so ~72-96 KB per CTA
     arrive before the release, and a footprint that fits runs its whole K
-    loop from L2 (bf16, GB300, CUDA graphs over cold inputs, in one process
+    loop from L2 (as each CTA still prefetched all of its rows' lines:
+    bf16, GB300, CUDA graphs over cold inputs, in one process
     against cuBLAS: 1500x384x384, 128x64 pairs with 576 lines per CTA, 0.95
     -> 1.08; 768x768x384 0.95 -> 1.06; 1500x384x256 +8%, 2000x384x384 +5%).
     A larger footprint competes with the loads it was meant to precede:
@@ -7249,6 +7252,96 @@ def _l2_prefetch_stmt(tensor: str, index: str, dim: int, offset: str) -> str:
     )
 
 
+def _build_tma_l2_prefetch(
+    plan: Tcgen05PipelinePlan,
+    args: _InitialPrefetchTmaArgs,
+    *,
+    kblocks: int,
+    names: Callable[[str], str],
+    fn: DeviceFunction,
+) -> ast.If:
+    """The TMA-load warp prefetches its first tile's leading ``kblocks``
+    k-blocks into L2 ahead of its dependent-launch wait
+    (``tcgen05_tma_l2_prefetch_kblocks``): one bulk tensor prefetch per
+    operand and k-block, of the box its own TMA copy loads (a pair's CTA its
+    half).  The tiles reading the same A box (those along N) take turns over
+    its k-blocks, as do those reading the same B box (along M), as the
+    one-tile line prefetch's sharers do (``_build_operand_l2_prefetch``).
+    1024x256x1024 on one-CTA [64, 32, 128] tiles, 4 k-blocks, A's box read
+    by the 8 tiles along N and B's by the 16 along M::
+
+        if tcgen05_ab_producer_state.count == cutlass.Int32(0):
+            tcgen05_l2_tma_pf_first = _helion_tc_pro.mod_nonneg(
+                _helion_tc_pro.floordiv_nonneg(tile_offset_1, 32), 4
+            )
+            for tcgen05_l2_tma_pf_r in cutlass.range_constexpr(1):
+                tcgen05_l2_tma_pf_k = tcgen05_l2_tma_pf_first + cutlass.Int32(
+                    4
+                ) * cutlass.Int32(tcgen05_l2_tma_pf_r)
+                cute.prefetch(tma_atom_a, tma_gA[None, tcgen05_l2_tma_pf_k])
+            ...  # B: from tile_offset_0 // 64 % 4, cute.prefetch(tma_atom_b, ...)
+
+    The ring's count is 0 until the first stage commits, so a persistent
+    CTA prefetches at its first tile only.  Every CTA prefetching all of its
+    boxes' leading k-blocks instead sends L2 each shared box once per
+    sharer, and loses where the boxes are read by many tiles: 256x512x512 on
+    128 one-CTA [64, 16, 128] tiles (A's box read by 32), no prefetch /
+    every CTA its 2 k-blocks / turns over 2: 0.983 / 0.963 / 1.001 of cuBLAS;
+    1024x256x1024, 3 k-blocks: 0.988 / 1.034 / 1.041, 4 in turns 1.049.
+    One instruction per box: the same bytes by per-line ``prefetch`` (32
+    lanes, one line each) gain less (1024x256x1024, every CTA its 4
+    k-blocks: 1.006 against 1.026).  As ``_build_operand_l2_prefetch``, the
+    prefetch is a cache hint: L2 is the point of coherence, so a line the
+    previous grid writes after it was prefetched holds that write when the
+    loads after the wait read it.
+    """
+    src = [f"if {args.tma_producer_state}.count == cutlass.Int32(0):"]
+    for atom, view, tile_offset, tile, sharers in (
+        (
+            args.tma_atom_a,
+            args.tma_gA,
+            plan.n_offset_var,
+            plan.bn,
+            -(-plan.n_size // plan.bn),
+        ),
+        (
+            args.tma_atom_b,
+            args.tma_gB,
+            plan.m_offset_var,
+            plan.bm,
+            -(-plan.m_size // plan.bm),
+        ),
+    ):
+        first, r, k = (
+            names(f"tcgen05_l2_tma_pf_{field}") for field in ("first", "r", "k")
+        )
+        step = min(sharers, kblocks)
+        turns = -(-kblocks // step)
+        first_src = (
+            mod_nonneg_expr(fn, floordiv_nonneg_expr(fn, tile_offset, tile), step)
+            if step > 1
+            else "cutlass.Int32(0)"
+        )
+        prefetch = f"cute.prefetch({atom}, {view}[None, {k}])"
+        src += [
+            f"    {first} = {first_src}",
+            f"    for {r} in cutlass.range_constexpr({turns}):",
+            f"        {k} = {first} + cutlass.Int32({step}) * cutlass.Int32({r})",
+        ]
+        if turns * step > kblocks:
+            # (the last turn of a tile whose first k-block lies past the
+            # remainder)
+            src += [
+                f"        if {k} < cutlass.Int32({kblocks}):",
+                f"            {prefetch}",
+            ]
+        else:
+            src.append(f"        {prefetch}")
+    stmt = statement_from_string("\n".join(src) + "\n")
+    assert isinstance(stmt, ast.If)
+    return stmt
+
+
 def _build_operand_l2_prefetch(
     plan: Tcgen05PipelinePlan,
     *,
@@ -7259,14 +7352,19 @@ def _build_operand_l2_prefetch(
     fn: DeviceFunction,
 ) -> ast.stmt:
     """The A/B-load warps prefetch the CTA's operand rows into L2
-    (``_tcgen05_operand_l2_prefetch_lines``). bf16 1500x384x384 on the
-    128x64 pair, one A/B-load warp (each CTA 64 A rows and 32 B rows of six
-    lines)::
+    (``_tcgen05_operand_l2_prefetch_lines``), K-major rows read by several
+    tiles of the one-wave grid split among them (below). bf16 1500x384x384
+    on the 128x64 pair, one A/B-load warp (each CTA 64 A rows and 32 B rows
+    of six lines; A's rows read by the 6 tiles along N, B's by the 12 along
+    M, so each tile prefetches one line of each of its rows)::
 
         tcgen05_l2_pf_rank = cute.arch.make_warp_uniform(
             cute.arch.block_idx_in_cluster()
         ) & cutlass.Int32(1)
         tcgen05_l2_pf_lane = cute.arch.lane_idx()
+        tcgen05_l2_pf_line = _helion_tc_pro.mod_nonneg(
+            _helion_tc_pro.floordiv_nonneg(tile_offset_1, 64), 6
+        )
         for tcgen05_l2_pf_i in cutlass.range_constexpr(2):
             tcgen05_l2_pf_row = tcgen05_l2_pf_lane + cutlass.Int32(32) * cutlass.Int32(
                 tcgen05_l2_pf_i
@@ -7279,17 +7377,20 @@ def _build_operand_l2_prefetch(
             if tcgen05_l2_pf_row < cutlass.Int32(
                 64
             ) and tcgen05_l2_pf_index < cutlass.Int32(1500):
-                for tcgen05_l2_pf_k in cutlass.range_constexpr(6):
+                for tcgen05_l2_pf_r in cutlass.range_constexpr(1):
+                    tcgen05_l2_pf_k = tcgen05_l2_pf_line + cutlass.Int32(
+                        6
+                    ) * cutlass.Int32(tcgen05_l2_pf_r)
                     cute.arch.prefetch(
                         (
                             in0.iterator
                             + tcgen05_l2_pf_index * cutlass.Int64(in0.layout.stride[0])
-                            + cutlass.Int32(64) * cutlass.Int32(tcgen05_l2_pf_k)
+                            + cutlass.Int32(64) * tcgen05_l2_pf_k
                         ).llvm_ptr,
                         cache_level="L2",
                     )
         ...  # the same over the 32 B rows of in1 ([K, N] K-major: row n at
-        ...  # n * in1.layout.stride[1])
+        ...  # n * in1.layout.stride[1]), from line tile_offset_0 // 128 % 6
 
     Each row starts at the operand's own row stride, not at K: a K-major
     operand may be padded (``a[:, :384]`` of a 1500x512 tensor), where
@@ -7381,13 +7482,38 @@ def _build_operand_l2_prefetch(
     # prefetch the first rows' lines over and over.
     analysis = plan.analysis
 
-    for tensor, row_stride, offset, extent, cta_rows in (
+    # Every tile of a one-wave grid row reads the same A rows, every tile of
+    # a grid column the same B rows, and all of them are in flight at once:
+    # the sharers of a row take turns over its lines, the tile with index
+    # ``t`` along the sharing axis taking the lines ``j = t % step + step *
+    # r`` (``step``: the sharers, at most the lines per row), so every line
+    # is prefetched by one tile, or by a few where a row has more sharers
+    # than lines.  Each CTA prefetching all of its rows' lines instead sends
+    # L2 every shared line once per sharer (1024x1024x256 on 128x128 pairs:
+    # 8 MB of requests for 1 MB of operands), issued while the previous
+    # call's last CTAs still run, which finish later for it: the prefetch
+    # then costs more than it saves.  GB300, bf16, CUDA graphs over cold
+    # inputs, of the best library, every line of every row / no prefetch /
+    # the sharers' turns (burst; sustained): on 2x2 clusters, 1024x1024x256
+    # on 128x128 pairs 0.932 / 0.977 / 0.985 (0.930 / 0.987 / 0.974),
+    # 768x768x384 on 128x64 pairs 0.909 / 0.934 / 0.979 (0.909 / 0.944 /
+    # 0.975), 1500x384x384 on 128x64 pairs 1.000 / 0.943 / 1.027 (1.003 /
+    # 0.936 / 1.018); 128x768x768 on 96 one-CTA [64, 16, 128] tiles 0.979 /
+    # 0.971 / 1.019 (0.984 / 0.983 / 1.027).  The turns take every sharer to
+    # run in the one wave (``tcgen05_one_tile_per_cta``, which counts SMs):
+    # on a grid of 2x2 clusters a B200 cannot co-schedule all of, a
+    # later-wave tile prefetches its turns only after the release (slower,
+    # never wrong).
+    for tensor, row_stride, offset, extent, cta_rows, tile_offset, tile, sharers in (
         (
             plan.lhs_arg_name,
             _operand_source_dim(None if analysis is None else analysis.lhs, 0),
             plan.m_offset_var,
             plan.m_size,
             plan.tcgen05_mma_bm // pair,
+            plan.n_offset_var,
+            plan.bn,
+            -(-plan.n_size // plan.bn),
         ),
         (
             plan.rhs_arg_name,
@@ -7395,25 +7521,43 @@ def _build_operand_l2_prefetch(
             plan.n_offset_var,
             plan.n_size,
             plan.tcgen05_mma_bn // pair,
+            plan.m_offset_var,
+            plan.bm,
+            -(-plan.m_size // plan.bm),
         ),
     ):
-        i, row, index, k = (
-            names(f"tcgen05_l2_pf_{field}") for field in ("i", "row", "index", "k")
+        i, row, index, first, r, k = (
+            names(f"tcgen05_l2_pf_{field}")
+            for field in ("i", "row", "index", "line", "r", "k")
         )
+        step = min(sharers, lines)
+        turns = -(-lines // step)
         src += [
+            f"{first} = "
+            + (
+                mod_nonneg_expr(fn, floordiv_nonneg_expr(fn, tile_offset, tile), step)
+                if step > 1
+                else "cutlass.Int32(0)"
+            ),
             f"for {i} in cutlass.range_constexpr({-(-cta_rows // threads)}):",
             f"    {row} = {lane} + cutlass.Int32({threads}) * cutlass.Int32({i})",
             f"    {index} = {offset} + {rank} * cutlass.Int32({cta_rows}) + {row}",
             f"    if {row} < cutlass.Int32({cta_rows}) and {index} < cutlass.Int32({extent}):",
-            f"        for {k} in cutlass.range_constexpr({lines}):",
-            "            "
-            + _l2_prefetch_stmt(
-                tensor,
-                index,
-                row_stride,
-                f"cutlass.Int32({line_elems}) * cutlass.Int32({k})",
-            ),
+            f"        for {r} in cutlass.range_constexpr({turns}):",
+            f"            {k} = {first} + cutlass.Int32({step}) * cutlass.Int32({r})",
         ]
+        prefetch = _l2_prefetch_stmt(
+            tensor, index, row_stride, f"cutlass.Int32({line_elems}) * {k}"
+        )
+        if turns * step > lines:
+            # (the last turn of a tile whose first line lies past the
+            # remainder)
+            src += [
+                f"            if {k} < cutlass.Int32({lines}):",
+                "                " + prefetch,
+            ]
+        else:
+            src.append("            " + prefetch)
     return statement_from_string("if True:\n" + textwrap.indent("\n".join(src), "    "))
 
 
@@ -14302,6 +14446,7 @@ def _emit_mma_pipeline(
     tcgen05_hoist_persistent_tma_role = False
     tcgen05_tma_wait_after_first_acquire = False
     tcgen05_operand_l2_prefetch = 0
+    tcgen05_tma_l2_prefetch = 0
     tcgen05_pdl_l2_warmup = 0
     tcgen05_flat_l2_prefetch: tuple[_FlatOperandL2Prefetch, ...] | None = None
     tcgen05_l2_warm_release: str | None = None
@@ -15390,15 +15535,16 @@ def _emit_mma_pipeline(
             tcgen05_flat_l2_prefetch = None
         # The k-blocks per A and B row the grid's first CTAs warm into L2
         # from the SMs the previous call leaves idle
-        # (``_tcgen05_pdl_l2_warmup_kblocks``), 0 for none; a CTA that
-        # prefetches its whole operand footprint itself needs none.
+        # (``_tcgen05_pdl_l2_warmup_kblocks``), 0 for none; a grid whose
+        # one-tile prefetch covers its CTAs' footprints needs none.
         tcgen05_pdl_l2_warmup = (
             _tcgen05_pdl_l2_warmup_kblocks(
                 plan,
                 work_ctas=one_shot_work_ctas,
                 num_sm=env.config_spec.num_sm,
                 # (with the one-tile prefetch's footprint check, which keeps
-                # the warm-up from a CTA that prefetches its operands itself)
+                # the warm-up from a grid whose one-tile prefetch covers its
+                # CTAs' footprints)
                 one_tile_per_cta=tcgen05_one_tile_per_cta,
             )
             if tcgen05_prefetch_shape
@@ -15416,6 +15562,72 @@ def _emit_mma_pipeline(
             )
             else 0
         )
+        # The leading k-blocks of its first tile a CTA that cannot share its
+        # SM with another CTA of its grid TMA-prefetches into L2 ahead of its
+        # dependent-launch wait (``tcgen05_tma_l2_prefetch_kblocks``,
+        # ``_build_tma_l2_prefetch``), 0 for none.  It replaces the one-tile
+        # line prefetch, and the first CTAs' warm-up of a grid of more CTAs
+        # than SMs (more than one wave), which competes with it for the
+        # window before the release and warms the rows of the later waves'
+        # tiles too: 8192x512x512 on 128 tiles of the 256x128 pair, 0.922 of
+        # cuBLASLt with the warm-up, 0.919 with both, 0.949 with the prefetch
+        # alone.  A one-wave grid keeps its warm-up, which starts a whole
+        # kernel ahead on the idle SMs: 1024x512x1024 on 64 pairs of 128x64
+        # (16 stages), 1.054 with it, 1.001 with the prefetch instead (1.028
+        # / 1.002 sustained).
+        if (
+            (
+                not tcgen05_pdl_l2_warmup
+                or (
+                    one_shot_work_ctas is not None
+                    and one_shot_work_ctas > env.config_spec.num_sm
+                )
+            )
+            and tcgen05_prefetch_shape
+            # (K-major A and B, the operands measured)
+            and plan.tcgen05_mma_a_k_major
+            and plan.tcgen05_mma_b_k_major
+            # 32-bit TMA coordinates, which the DSL hands to the bulk tensor
+            # prefetch unconverted, as it does not to TMA copies (with a
+            # 64-bit one NVVM rejects the module; see
+            # ``CuteBackend.finalize_host_statements``, which empties the
+            # prefetch where the host wrapper does not bake the tensor
+            # layouts): whole tiles, whose layouts the launcher bakes (with an
+            # M or N edge, 1000x512x1024 on 128x64 pairs, the coordinates are
+            # runtime 64-bit values), 32-bit tile offsets, and a grouped
+            # program-id count that fits Int32
+            # (``ProgramIDs.grouped_count_dtype``).
+            and plan.tcgen05_static_full_tiles
+            and env.index_type() == env.backend.dtype_str(torch.int32)
+            and one_shot_work_ctas is not None
+            and one_shot_work_ctas * max(plan.knobs.l2_groupings, default=1) < 2**31
+            # (a 2x2 cluster's CTAs each load a slice of the pair's A box,
+            # which the turns along N would not cover)
+            and plan.tcgen05_cluster_n == 1
+            and tcgen05_ab_load_warps == 1
+            and plan.row_profile is None
+            and not plan.tcgen05_grouped_dynamic_ab_tensormaps
+        ):
+            tcgen05_tma_stage_bytes = tcgen05_ab_smem_bytes_per_cta(
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                bk=plan.bk,
+                dtype_bytes=plan.input_dtype.itemsize,
+                ab_stages=1,
+                cluster_m=2 if plan.tcgen05_is_two_cta else 1,
+            )
+            tcgen05_tma_l2_prefetch = tcgen05_tma_l2_prefetch_kblocks(
+                k_tiles=-(-plan.k_total_size // plan.bk),
+                stage_bytes=tcgen05_tma_stage_bytes,
+                ab_ring_bytes=tcgen05_tma_stage_bytes
+                * plan.tcgen05_ab_stage_count_value,
+                smem_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
+                work_ctas=one_shot_work_ctas,
+                num_sm=env.config_spec.num_sm,
+            )
+        if tcgen05_tma_l2_prefetch:
+            tcgen05_operand_l2_prefetch = 0
+            tcgen05_pdl_l2_warmup = 0
         if tcgen05_pdl_l2_warmup:
             # The TMA-load warp arrives on it once its dependent-launch wait
             # returns; the warm-up stops at the first k-block after that
@@ -18771,6 +18983,22 @@ def _emit_mma_pipeline(
                                                 names=df.new_var,
                                                 fn=df,
                                             )
+                                        )
+                                    if tcgen05_tma_l2_prefetch:
+                                        tcgen05_tma_l2_prefetch_stmt = (
+                                            _build_tma_l2_prefetch(
+                                                plan,
+                                                prefetch_args,
+                                                kblocks=tcgen05_tma_l2_prefetch,
+                                                names=df.new_var,
+                                                fn=df,
+                                            )
+                                        )
+                                        cute_codegen_state(cg).tma_l2_prefetches.append(
+                                            tcgen05_tma_l2_prefetch_stmt
+                                        )
+                                        initial_prefetch.append(
+                                            tcgen05_tma_l2_prefetch_stmt
                                         )
                                     initial_prefetch.append(
                                         "cute.arch.griddepcontrol_wait()"

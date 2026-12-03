@@ -6105,6 +6105,7 @@ class CuteBackend(Backend):
     def finalize_host_statements(
         self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
     ) -> tuple[list[ast.AST], list[ast.AST]]:
+        from ...runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
         from ..compile_environment import CompileEnvironment
         from .host_metadata import can_bake_tensor_shapes
         from .host_metadata import post_kernel_metadata_statements
@@ -6123,13 +6124,31 @@ class CuteBackend(Backend):
         # The wrapper plans index the launcher's argument order, so they are
         # resolved before the host passes below rewrite the wrapper.
         metadata = post_kernel_metadata_statements(codegen, host)
-        if not can_bake_tensor_shapes(codegen):
+        bakes_tensor_shapes = can_bake_tensor_shapes(codegen)
+        if not bakes_tensor_shapes:
             statements = [
                 statement_from_string(
                     f"{fn.name}._helion_cute_disable_bake_tensor_shapes = True"
                 ),
                 *statements,
             ]
+        state = cute_codegen_state(codegen)
+        if not (
+            bakes_tensor_shapes
+            and all(
+                wrapper_plan_bakes_tensor_shapes(plan) for plan in state.wrapper_plans
+            )
+        ):
+            # Runtime tensor layouts (either veto: this one, or the
+            # launcher's per plan) make the TMA coordinates 64-bit values,
+            # which the DSL hands to the bulk tensor prefetch (32-bit
+            # coordinates) unconverted, as it does not to TMA copies: NVVM
+            # then rejects the module ("Call parameter type does not match
+            # function signature! ...
+            # @llvm.nvvm.cp.async.bulk.tensor.prefetch.tile.2d(ptr %12, i64
+            # %201, i32 %232, ...)").
+            for prefetch in state.tma_l2_prefetches:
+                prefetch.body = [ast.Pass()]
         statements = lower_host_remainder_fills(
             statements, cute_codegen_state(codegen).remainder_fills
         )
