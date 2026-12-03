@@ -1928,13 +1928,15 @@ these labelled lines.
   toolchain, not of the code Helion generates. A search drops such configs
   (the fault, or its accuracy check against the default config's outputs),
   but a config that passed in the search's process may fail in another.
-  A kernel of this shape reaches it at ptxas's default level, unless it
-  sets `Settings.cute_ptxas_opt_level` to 2.
+  helion.inductor assembles the kernels that store a complex output's parts
+  at -O2 (`Settings.cute_ptxas_opt_level`), so the kernels it writes for
+  GoogleFnet's layers do not reach it; a kernel of this shape written by
+  hand still does, at ptxas's default level, unless it sets the level.
 - Why deferred: the fix is ptxas's. Helion could assemble every CuTe kernel
   at -O2, or unroll every runtime tile loop, but either changes the code or
   the timing of every CuTe kernel (unrolling changed the default or seed
   code of 821 of 1737 better-benchmark training kernels), and an unrolled
   form failed at another config of the same kernel.
-- Pinned by: test_cute_compiler_pipeline.py,
-  `test_ptxas_opt_level_joins_the_ptxas_options` (the level a kernel can
-  set); none for the miscompile itself.
+- Pinned by: test_inductor_passes.py,
+  `test_a_kernel_that_stores_complex_parts_asks_ptxas_for_o2` (the kernels
+  helion.inductor assembles at -O2); none for the miscompile itself.

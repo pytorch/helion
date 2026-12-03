@@ -175,9 +175,9 @@ def my_kernel(x: torch.Tensor) -> torch.Tensor:
    ``3`` (its ``-O`` option, passed as ``--ptxas-options='-O2'`` in the
    launcher's compile options); ``None`` (the default) keeps ptxas's own
    ``-O3``. ``HELION_CUTE_PTXAS_OPT_LEVEL`` applies one to every kernel.
-   ptxas ``-O3`` of CUDA 13.0 miscompiles some configs of a persistent
-   reduction that loops over its tile at runtime, which fault or write wrong
-   values in some processes and not in others; ``-O2`` assembles them right
+   helion.inductor sets ``2`` on the kernels that store the parts of a complex
+   output: ptxas ``-O3`` of CUDA 13.0 miscompiles some configs of such kernels,
+   which fault or write wrong values in some processes and not in others
    (``KNOWN_GAPS.md``, ``cute-ptxas-o3-tile-loop-miscompile``).
 
 .. autoattribute:: Settings.cute_exact_division
@@ -644,7 +644,7 @@ Built-in values for ``HELION_AUTOTUNER`` include ``"LFBOTreeSearch"`` (default),
 | ``HELION_CUTE_RNG_STREAM`` | ``cute_rng_stream`` | CuTe RNG policy: ``auto``, ``word0`` or ``philox4``. |
 | ``HELION_CUTE_GRAPH_CSE`` | ``cute_graph_cse`` | Set to ``0`` to keep duplicate reductions (and the pure chains between them) of the traced device IR as traced on CuTe, for bisecting structural-matcher regressions. Default ``1``; results are bitwise identical either way. |
 | ``HELION_CUTE_EXACT_DIVISION`` | ``cute_exact_division`` | Set to ``1`` for IEEE round-to-nearest fp32 division on CuTe (eager's quotient bit for bit; a division by a loop-invariant scalar goes through the hoisted Markstein sequence). Default ``0``: ``div.full.f32``, within 2 ulp, bit for bit the Triton backend's division. |
-| ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. |
+| ``HELION_CUTE_PTXAS_OPT_LEVEL`` | ``cute_ptxas_opt_level`` | CuTe only. Set to ``0``-``3`` to assemble every CuTe kernel at that ptxas ``-O`` level. Default unset: ptxas's own ``-O3``. helion.inductor sets ``2`` on kernels that store the parts of a complex output. |
 | ``HELION_CUTE_PROMOTE_HALF_ATOMIC_OUTPUTS`` | ``cute_promote_half_atomic_outputs`` | Set to ``1`` to accumulate a fresh float16 ``hl.atomic_add`` output in float32 and cast once on return (more accurate, one extra kernel per call, differs from the Triton backend). Default ``0``: add into the float16 storage with native packed half reductions. |
 | ``HELION_AUTOTUNE_RANDOM_SEED`` | ``autotune_random_seed`` | Seed used for randomized autotuning searches. |
 | ``HELION_AUTOTUNE_MAX_GENERATIONS`` | ``autotune_max_generations`` | Upper bound on generations for Pattern Search and Differential Evolution. |
