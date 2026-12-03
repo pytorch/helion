@@ -2257,6 +2257,44 @@ these labelled lines.
   `test_poison_cached_device_memory_beside_an_expandable_segment` in
   `test/test_autotuner_accuracy.py`.
 
+## autotune-baseline-keeps-clones-past-their-use
+
+- Area: the accuracy baseline of an autotune
+  (`helion/autotuner/benchmark_provider.py`,
+  `helion/autotuner/kernel_args.py`), every backend. The cost is device
+  memory: copies of the kernel's arguments that are alive when the next
+  one is allocated, up to one for each failed attempt, or until the next
+  collection.
+- What is wrong: The baseline runs each attempt on a clone of the kernel's
+  arguments and keeps some clones past their use. With automatic collection
+  off and the fake provider of
+  `test/test_benchmark_provider_reference_baseline.py`, count the earlier
+  clones that are alive at each `_clone_args` of a reference config that
+  fails at block sizes 8, 4 and 2 and runs at 1. A run that raises its
+  error inside an `except` block, without `from`, gives 0, 1, 2, 3: the
+  error keeps the one it handled, whose traceback holds the attempt's
+  frames, and `_drop_tracebacks` follows `__cause__` only. Arguments with a
+  cycle of their own, a dataclass record and a callback that closes over
+  it, give 0, 1 for a config that fails at 8 and runs at 4: the shrink
+  retry leaves the failed clone to the collector, which device allocations
+  do not start. After a successful baseline the first clone of such an
+  argument that the kernel mutates is left to it likewise, beside
+  `baseline_post_args`. One more holder outlives the baseline. `source =
+  torch.arange(4); list(_input_tree_leaves((source, 1))); del source`
+  leaves the tensor alive, because the nested generator `walk` refers to
+  itself and keeps the graph it read; `_compute_baseline` reads the
+  baseline's clone with it for the mutation check.
+- Since: on `main` when the entry was added; each count reproduced at
+  `a5e5b3a09`.
+- Why deferred: The holders sit in the attempt loop and in a tree helper
+  that four callers share, and each fix needs a test with automatic
+  collection off. Before Python 3.11 an `except` block keeps the traceback
+  of the exception it handles until it ends, so what that traceback
+  reaches is freed only after the block; CI does not run Python 3.10. A
+  fix that began with the shrink retry alone grew by a holder in each
+  review round: it is a project of its own.
+- Pinned by: none.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

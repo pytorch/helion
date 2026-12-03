@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
+import gc
 from typing import NamedTuple
 from typing import cast
 import warnings
@@ -636,6 +637,27 @@ def test_mutated_argument_keeps_callback_alias_in_baseline_and_banks(
             _callback_alias_reference(direct, first), captured + 3
         )
     torch.testing.assert_close(x, torch.arange(8, dtype=torch.float32))
+
+
+def test_clone_args_holds_neither_its_source_nor_its_clones():
+    # With automatic collection off, the clones die with the caller's last
+    # reference to them, and the source with its own: the helpers that walk
+    # the arguments leave no cycle behind that holds either.
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        source = torch.arange(4)
+        base = torch.arange(8)
+        cloned = _clone_args((source, base[:4], base[4:]), None)
+        references = [weakref.ref(source), *(weakref.ref(leaf) for leaf in cloned)]
+        del cloned
+        assert [ref() is not None for ref in references] == [True, False, False, False]
+        del source
+        assert references[0]() is None
+    finally:
+        if collecting:
+            gc.enable()
 
 
 def test_selected_callback_preserves_record_cycle_and_ordinary_leaf_positions():

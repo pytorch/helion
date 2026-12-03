@@ -25,6 +25,7 @@ from .kernel import kernel as kernel
 from .pallas.launcher import default_pallas_launcher as default_pallas_launcher
 from .settings import is_pallas_interpret as _module_is_pallas_interpret
 from .triton.launcher import CLUSTER_LAUNCH_REFUSED as _CLUSTER_LAUNCH_REFUSED
+from .triton.launcher import HIP_DISPATCH_REFUSED as _HIP_DISPATCH_REFUSED
 from .triton.launcher import TENSOR_MEMORY_REFUSED as _TENSOR_MEMORY_REFUSED
 from .triton.launcher import check_cluster_device as _check_cluster_device
 from .triton.launcher import default_launcher as _triton_default_launcher
@@ -142,6 +143,7 @@ def default_launcher(
             (
                 "Cross-loop scheduling requires ",
                 _CLUSTER_LAUNCH_REFUSED,
+                _HIP_DISPATCH_REFUSED,
                 _TENSOR_MEMORY_REFUSED,
             )
         ):
