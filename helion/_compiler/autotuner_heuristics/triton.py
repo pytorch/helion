@@ -49,6 +49,7 @@ if TYPE_CHECKING:
     from ...autotuner.config_spec import MatmulFact
     from ...autotuner.config_spec import PointwiseElementwiseFact
     from ...autotuner.config_spec import ReductionDescriptor
+    from ...autotuner.config_spec import ReductionOperand
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
     from .common import HardwareTarget
@@ -4906,6 +4907,12 @@ class TritonReductionHeuristic(AutotunerHeuristic):
     MAX_BLOCK_ADJUSTMENT_PASSES = 20
     ROW_PACK_WORKING_SET = 4096
     MIN_ROW_PACK_WAVES = 8
+    # Grow a small grid tile until a reduction segment fits one warp (see
+    # ``_pack_segments_into_warps``), while every load that grows averages at
+    # most this many bytes a thread. Measured on H100 and B200 with a load that
+    # grows and reads no reduced axis: four rows were faster than one at 32
+    # bytes a thread, and up to 6% slower at 64 (H100, 16 rows).
+    PACKED_LOAD_BYTES_PER_THREAD = 32
 
     @classmethod
     def occupancy_limits_for(cls, env: CompileEnvironment) -> tuple[int, int]:
@@ -5267,6 +5274,181 @@ class TritonReductionHeuristic(AutotunerHeuristic):
         )
 
     @classmethod
+    def _pack_segments_into_warps(
+        cls,
+        env: CompileEnvironment,
+        candidate: _ReductionCandidate,
+        num_warps: int,
+        num_sm: int,
+        *,
+        grid_ids: Sequence[int],
+        reductions: Sequence[ReductionDescriptor],
+        slot_of: Mapping[int, int],
+        maximums: Mapping[int, int],
+        with_axis: Callable[[_ReductionCandidate, int, int], _ReductionCandidate],
+    ) -> _ReductionCandidate:
+        """``candidate`` with its reductions grown to ``num_warps`` segments each.
+
+        Each sized reduction node reads an input tile and leaves an output tile
+        (``ReductionKernelFact.reduction_operands``): under a candidate, the
+        output's elements are the segments one program reduces and the input's
+        over the output's are the elements of one segment. A segment wider than
+        one warp's 32 lanes, with fewer than ``num_warps`` segments a program,
+        spreads over several warps.
+
+        Grow the tunable grid axes of the input tiles until every such
+        reduction that can reach ``num_warps`` segments (within each axis's
+        maximum: ``max_size`` and the padded extent) has them; one that cannot
+        keeps its cross-warp reduction and does not hold the others back. Each
+        step doubles the axis read by the most short reductions (ties:
+        ``grid_ids`` order), so the result does not depend on the order the
+        reductions were recorded.
+
+        Keep the result only within the live budget, without spilling at
+        ``num_warps`` where ``candidate`` did not, and if every load that grew
+        still reads at most ``PACKED_LOAD_BYTES_PER_THREAD`` bytes per thread.
+        That is a byte bound on the loaded tile, not a count of vector
+        accesses; values computed in registers, such as an fp32 upcast, are
+        not counted. Return
+        ``candidate`` instead when a check fails, and when the kernel accesses
+        global memory of no recorded size (``has_unsized_value_or_access``: a
+        value of unknown extent, inline asm, an API other than load, store and
+        prefetch that may take a host tensor), or when a reduction to pack has
+        no load whose value feeds it and that reads its axis across every grid
+        axis of its input that grew, or has such a load that reads the axis in
+        a way that keeps warps on each segment however many rows a program has
+        (not as its last dimension, or with fewer than a segment's elements
+        covered by 32 lanes of one access each: a strided, gathered or
+        misaligned read; ``ReductionKernelFact.load_vectors``), or when a load
+        that grows reads a reduced axis that way. The checks
+        cover the whole result: a reduction whose growth breaks one cancels the
+        packing of the others too.
+        """
+        kf = env.config_spec.reduction_kernel_fact
+        assert kf is not None
+        if kf.has_unsized_value_or_access:
+            # The bounds below cannot size such a value or access.
+            return candidate
+        sized = {(d.graph_id, d.block_id) for d in reductions}
+        # An axis that bounds an inner tile (hl.tile(outer.begin, outer.end))
+        # also grows that tile when normalized, which the bound below cannot
+        # see: it does not grow here.
+        bounding = {block.bounded_by_block_id for block in env.config_spec.block_sizes}
+        grid_ids = [b for b in grid_ids if b not in bounding]
+        operands = [
+            operand
+            for operand in kf.reduction_operands
+            if (operand.graph_id, operand.block_id) in sized
+            and any(b in grid_ids for b in operand.input_tile.dim_block_ids)
+        ]
+        if not operands:
+            return candidate
+
+        resolve_bytes = TritonH100MatmulHeuristic._resolve_tile_bytes
+
+        def numel(tile: LiveTile | None, block_of: dict[int, int]) -> int:
+            return 1 if tile is None else resolve_bytes(tile, block_of) // tile.itemsize
+
+        def short(current: _ReductionCandidate) -> list[ReductionOperand]:
+            block_of = cls._reduction_candidate_block_map(env, current)
+            pending = []
+            for operand in operands:
+                segments = numel(operand.output_tile, block_of)
+                if numel(operand.input_tile, block_of) <= 32 * segments:
+                    continue
+                if segments >= num_warps:
+                    continue
+                reach = math.prod(
+                    maximums[b] // current.block_sizes[slot_of[b]]
+                    for b in operand.input_tile.dim_block_ids
+                    if b is not None and b in grid_ids
+                )
+                if segments * reach >= num_warps:
+                    pending.append(operand)
+            return pending
+
+        packed = short(candidate)
+        grown = candidate
+        while pending := short(grown):
+            counts = {
+                b: sum(b in operand.input_tile.dim_block_ids for operand in pending)
+                for b in grid_ids
+                if grown.block_sizes[slot_of[b]] < maximums[b]
+            }
+            axis = max(counts, key=lambda b: (counts[b], -grid_ids.index(b)))
+            grown = with_axis(
+                grown,
+                axis,
+                min(maximums[axis], grown.block_sizes[slot_of[axis]] * 2),
+            )
+        if grown is candidate or cls._reduction_peak_live_bytes(env, grown) > max(
+            cls.NORMAL_LIVE_BUDGET, cls._reduction_peak_live_bytes(env, candidate)
+        ):
+            return candidate
+        # ``num_warps`` was chosen for ``candidate``'s registers: the grown tile
+        # must not spill at that count where ``candidate`` did not.
+        if cls._reduction_spill_pressure(
+            cls._reduction_resources(env, grown, num_warps, num_sm)
+        ) > max(
+            cls.SPILL_PRESSURE_THRESHOLD,
+            cls._reduction_spill_pressure(
+                cls._reduction_resources(env, candidate, num_warps, num_sm)
+            ),
+        ):
+            return candidate
+        before = cls._reduction_candidate_block_map(env, candidate)
+        after = cls._reduction_candidate_block_map(env, grown)
+        budget = cls.PACKED_LOAD_BYTES_PER_THREAD * 32 * num_warps
+        # Triton hands a tile's lanes, then its warps, to the contiguous last
+        # dimension first: a warp holds whole segments only when its 32 lanes,
+        # each reading one vector, cover a segment. A load reads a segment that
+        # way when the reduced axis is its last dimension and its only reduced
+        # one, and 32 lanes of its vector cover it; read otherwise (strided,
+        # gathered, misaligned, transposed) every warp stays on each segment
+        # however many rows a program has.
+        reduced_ids = {d.block_id for d in reductions}
+        grid_set = set(grid_ids)
+
+        def lanes_cover(tile: LiveTile, vector: int) -> bool:
+            last = tile.dim_block_ids[-1]
+            return (
+                reduced_ids.intersection(tile.dim_block_ids) == {last}
+                and after[cast("int", last)] <= 32 * vector
+            )
+
+        # Each reduction packing serves needs that evidence: a load whose value
+        # feeds it across the rows packing added (spanning its axis and every
+        # grid axis of its input that grew). Such a load grows and reads a
+        # reduced axis, so the loop below holds it to reading segments that way.
+        for operand in packed:
+            grew = {
+                b
+                for b in operand.input_tile.dim_block_ids
+                if b is not None and b in grid_set and after[b] > before[b]
+            }
+            if not any(
+                graph_id == operand.graph_id
+                and operand.index in fed
+                and operand.block_id in tile.dim_block_ids
+                and grew.issubset(tile.dim_block_ids)
+                for graph_id, tile, _vector, fed in kf.load_vectors
+            ):
+                return candidate
+        # Every load packing grows stays within the byte bound, and one that
+        # reads a reduced axis must read segments that way.
+        for _graph_id, tile, vector, _fed in kf.load_vectors:
+            grown_bytes = resolve_bytes(tile, after)
+            if grown_bytes <= resolve_bytes(tile, before):
+                continue
+            if grown_bytes > budget:
+                return candidate
+            if reduced_ids.intersection(tile.dim_block_ids) and not lanes_cover(
+                tile, vector
+            ):
+                return candidate
+        return grown
+
+    @classmethod
     def size_reduction_tiles_liveness(
         cls,
         env: CompileEnvironment,
@@ -5615,6 +5797,32 @@ class TritonReductionHeuristic(AutotunerHeuristic):
                 candidate = persistent_trial
 
         final_warps = cls._choose_reduction_num_warps(env, candidate, pd, num_sm)
+
+        # A grid tile sized for parallelism alone shrinks to one row when the grid
+        # is small (decode-sized M), spreading each reduction segment (a row, a
+        # quantization group) over every warp of the program. Each segment then
+        # pays a shared-memory round trip and a barrier on top of the in-warp
+        # shuffles, which dominate with one or two elements per thread. Grow the
+        # grid axes each reduction reads until ``final_warps`` segments share a
+        # program, one per warp, when every load that grows averages at most
+        # ``PACKED_LOAD_BYTES_PER_THREAD`` a thread. A reduction that cannot reach
+        # the target keeps its cross-warp reduction and its tile.
+        if matches_hardware(env, cls.HARDWARE_TARGETS):
+            candidate = cls._pack_segments_into_warps(
+                env,
+                candidate,
+                final_warps,
+                num_sm,
+                grid_ids=grid_ids,
+                reductions=[
+                    descriptor
+                    for descriptors in descriptors_by_block.values()
+                    for descriptor in descriptors
+                ],
+                slot_of=slot_of,
+                maximums=maximums,
+                with_axis=with_axis,
+            )
         final_widths = dict(candidate.reduction_widths)
         # A rollable axis that no sized reduction reads (a copied full slice)
         # has no width to choose.

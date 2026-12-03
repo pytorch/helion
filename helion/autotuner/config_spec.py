@@ -547,10 +547,29 @@ class ReductionDescriptor(NamedTuple):
     fixed_tile_size_hint: int | None = None
 
 
+class ReductionOperand(NamedTuple):
+    """One reduction node of an original graph: what it reads and what it leaves.
+
+    ``block_id`` and ``graph_id`` match a :class:`ReductionDescriptor`. Under a
+    candidate, ``input_tile``'s elements over ``output_tile``'s are the elements
+    each reduced segment covers, and ``output_tile``'s are the segments one
+    program reduces (``output_tile`` is ``None`` for a reduction to a scalar).
+    """
+
+    graph_id: int
+    block_id: int
+    input_tile: LiveTile
+    output_tile: LiveTile | None
+    # Position among its graph's recorded reductions, which
+    # ``ReductionKernelFact.load_vectors`` names to say what a load feeds.
+    index: int
+
+
 class ReductionKernelFact(NamedTuple):
     """The per-kernel reduction product: reduction descriptors, every tunable off-grid
-    non-reduction loop, parallel grid axes, the complete live-tile timeline, and axes whose
-    contiguous memory access makes them coalescing-sensitive.
+    non-reduction loop, parallel grid axes, the complete live-tile timeline, axes whose
+    contiguous memory access makes them coalescing-sensitive, and each reduction node's
+    input and output tiles.
 
     Built by ``build_reduction_kernel_fact``. ``reductions`` holds every occurrence, GRID_TILE
     and DECLINED ones included, so it is empty only for a kernel without reductions; the
@@ -562,6 +581,15 @@ class ReductionKernelFact(NamedTuple):
     grid_axis_block_ids: tuple[int, ...] = ()
     live_tile_steps: tuple[tuple[LiveTile, ...], ...] = ()
     coalescing_sensitive_block_ids: tuple[int, ...] = ()
+    reduction_operands: tuple[ReductionOperand, ...] = ()
+    # A value or a global memory access has no known per-program size under a
+    # candidate (``GraphAnalysis.has_unsized_value_or_access``).
+    has_unsized_value_or_access: bool = False
+    # Each load of the original graphs: its graph, its value tile, the elements
+    # one thread reads in one 16-byte access along its last dimension (1 when
+    # that cannot be shown), and the ``ReductionOperand.index`` of each
+    # reduction its value feeds.
+    load_vectors: tuple[tuple[int, LiveTile, int, frozenset[int]], ...] = ()
 
 
 class MatmulWithReductionEpilogueFact(NamedTuple):
