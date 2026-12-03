@@ -75,7 +75,10 @@ from ...analysis.match_common import node_tensor
 from ...cutedsl_compat import cp_async_supported
 from ...cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from ...cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
+from ...emitters.lane_packets import _CUTE_BYTE_PACKET_WIDTHS
 from ...emitters.lane_packets import _CUTE_VECTOR_MAX_BYTES
+from ...emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
+from ...emitters.lane_packets import _FLAT_GATHER_SINK_MAX_BYTES
 from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import _tile_index_block
 from ...flat_gather_lane import row_is_multiple_of
@@ -106,6 +109,8 @@ from ...indexing import match_cute_lane_remainder
 from ...loop_nesting import sibling_row_loop_blocks
 from ...loop_nesting import tile_loop_paths
 from ...matmul_utils import cute_matmul_root_placements
+from ...memory_ops import cute_first_unit_stride_dim
+from ...memory_ops import cute_reduction_vector_layout_aligned
 from ...memory_ops import cute_vector_strides_aligned
 from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
@@ -6787,7 +6792,9 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     one vector per row, a 16-byte chunk where the rows are 16-byte aligned
     (else the widest aligned power of two, down to two elements: 4 bytes for
     16-bit types), and the reduction combines across the interleaved tile
-    threads in shared memory.
+    threads in shared memory.  A seed is emitted where codegen takes a load
+    of the tile's columns as packets of the seed's width
+    (``_loads_packets``).
     The autotuner rarely draws that combination (the tile's vector width,
     sinking and a deep lane unroll together), so seed it: 16 or 32 vector
     threads along the contiguous tile (2 or 4 times as many for an 8- or
@@ -6808,7 +6815,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     this one seeds the rolled chunks of a reduction the register tile does
     not take and leaves a reduction the register tile seeds to it (its
     persistent layout beat these seeds 1.6-3.9x on B200 column sums of 128
-    to 1024 bf16 rows).  It registers no specialization: a binding whose
+    to 1024 bf16 rows).  It specializes on no input shape: a binding whose
     extent or strides are not already proven multiples of a two-element
     vector (a dynamic shape) gets no seed rather than recompiling per input
     shape.
@@ -6864,6 +6871,14 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         when even one vector per CTA cannot reach that many CTAs, as long as
         a chunk stays shorter than the ``rows`` reduced);
         ``(tile threads, reduction threads, rows per chunk, lane unroll)``.
+
+        None where the SM count is unknown, for a kernel of several root
+        loops (``_other_block_ctas``), where the first seed's tile already
+        launches the target's CTAs or the widest power of two that does (one
+        vector at least) is no narrower, and where a size hint is zero: sized
+        by its hints, such a grid launches no CTA at any tile width.  Every
+        extent here is its size hint, so an empty axis under a registered
+        block size, which keeps its hint, counts as that hint.
         """
         num_sm = _device_num_sm(env)
         if num_sm is None:
@@ -6875,7 +6890,10 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             return None
         target = cls.NARROW_MIN_CTAS_PER_SM * num_sm
         default_columns = tile_threads * vec
-        if num_sm <= 0 or other_ctas * -(-extent // default_columns) >= target:
+        default_ctas = other_ctas * -(-extent // default_columns)
+        # No CTA to launch (a zero size hint): the grid is not short of CTAs,
+        # and the reduction threads below divide by the narrow tile's CTAs.
+        if num_sm <= 0 or default_ctas == 0 or default_ctas >= target:
             return None
         columns = max(vec, prev_power_of_2(extent * other_ctas // target))
         if columns >= default_columns:
@@ -7128,6 +7146,128 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                     return cast("int", contiguous), rl_spec.block_id, tensor
         return None
 
+    @staticmethod
+    def _tile_slab_loads(
+        env: CompileEnvironment, device_ir: DeviceIR, tile_block_id: int
+    ) -> list[tuple[torch.Tensor, int]] | None:
+        """The loads that can sink the tile's vector loop, as far as their
+        subscripts say: each load that the tile indexes exactly once
+        (codegen takes no packet of a load that it indexes twice) and that
+        has a slice, which puts the load in a loop under the tile's (a load
+        outside every such loop sinks nothing).  A slice that is one
+        element by its literal bounds and a static extent is no loop; one
+        with a traced or symbolic bound is taken for one.  Its tensor and
+        the dim of it that the tile indexes.
+
+        None where the walk cannot read a load's subscript (a tensor index,
+        say: codegen takes a gather along the tile as packets by proofs of
+        its own, ``_cute_flat_gather_sink_pointer``) or the load is of no
+        tensor."""
+        tile = _symint_sympy_expr(env.block_sizes[tile_block_id].var)
+        loads = []
+        for graph_info in device_ir.graphs:
+            for node in graph_info.graph.nodes:
+                if node.op != "call_function" or node.target is not language_load:
+                    continue
+                tensor, subscript = _load_operands(node)
+                if tensor is None or not isinstance(subscript, (list, tuple)):
+                    return None
+                sliced = False
+                tile_dims = []
+                dim = 0
+                for index in subscript:
+                    if isinstance(index, torch.fx.Node):
+                        index = index.meta.get("val")
+                    if index is None:
+                        continue
+                    if dim >= tensor.ndim:
+                        return None
+                    if isinstance(index, slice):
+                        size = tensor.shape[dim]
+                        sliced |= not (
+                            isinstance(size, int)
+                            and all(
+                                bound is None or isinstance(bound, int)
+                                for bound in (index.start, index.stop, index.step)
+                            )
+                            and compute_slice_size(index, size) == 1
+                        )
+                    elif isinstance(index, torch.SymInt):
+                        if _symint_sympy_expr(index) == tile:
+                            tile_dims.append(dim)
+                    elif not isinstance(index, int):
+                        return None
+                    dim += 1
+                if sliced and len(tile_dims) == 1:
+                    loads.append((tensor, tile_dims[0]))
+        return loads
+
+    @staticmethod
+    def _loads_packets(
+        env: CompileEnvironment, tensor: torch.Tensor, tile_dim: int, vec: int
+    ) -> bool:
+        """Whether codegen records a load of ``tensor``, which the tile
+        indexes at ``tile_dim``, as a load of ``vec``-element packets for
+        the sink pass, by what it asks of a tile access
+        (``_cute_sinkable_tile_wrapper``):
+
+        - a dtype with a packet load, and a packet within the byte cap.  A
+          bool load is one: its ``vec`` bytes load as one packed integer of
+          2, 4 or 8 bytes (``_CUTE_BYTE_PACKET_WIDTHS``);
+        - the tile on the tensor's first dim of unit stride, which is
+          codegen's own pick (``cute_first_unit_stride_dim``): ``x[:, 0,
+          tile]`` of strides ``(columns, 1, 1)`` is not on it.  That dim
+          holds more than one element: the tile's index into a dim of one
+          is rendered as 0, which is no packet's;
+        - the layout that codegen proves of a packet
+          (``cute_reduction_vector_layout_aligned``).  Every other stride is
+          a whole number of ``vec`` elements, a static dim of one element
+          exempt.  A second dim of unit stride is not exempt: a fixed index
+          into it (``x[:, tile, 1]`` of two-element unfold windows, whose
+          strides end in ``(1, 1)``) moves the loads by one element.  And
+          the base pointer is a multiple of the packet's bytes: a view that
+          starts at an odd column of fp32 rows takes no packet.  The proof
+          reads the residues of the inputs' pointers, sizes and strides that
+          every binding is keyed on
+          (``register_persistent_vec_alignment_specializations``), a
+          symbolic stride's among them.  The binding records them after
+          its seeds are made: where none is recorded yet, the example
+          inputs are classified for the proof as the binding will classify
+          them, and the earlier state is put back (as for a roll,
+          ``DeviceIR.config_codegen_graphs``).
+
+        The caller has the host function current, where the proof looks a
+        tensor that is no kernel argument up.
+
+        That is the layout of one load.  What the sink pass asks of the
+        body beyond it is not asked here: under an ``extra_mask`` that
+        differs between the lanes of a packet the load stays scalar, as a
+        bool load does under any mask (its packed integer has no predicated
+        load), and another operand of the tile's columns that is no packet
+        load (an fp64 operand multiplied in as loaded) keeps the tile's
+        vector loop where it is.
+        """
+        size = tensor.shape[tile_dim]
+        if not (
+            (
+                tensor.dtype in _CUTE_VECTOR_UNROLL_DTYPES
+                or (tensor.dtype is torch.bool and vec in _CUTE_BYTE_PACKET_WIDTHS)
+            )
+            and vec * tensor.dtype.itemsize <= _FLAT_GATHER_SINK_MAX_BYTES
+            and tile_dim == cute_first_unit_stride_dim(tensor)
+            and not (isinstance(size, int) and size == 1)
+        ):
+            return False
+        residues = env.bound_runtime_input_specialization_results
+        try:
+            if not residues and env.runtime_arg_values_by_name:
+                env.snapshot_runtime_input_specialization_results(
+                    env.runtime_arg_values_by_name
+                )
+            return cute_reduction_vector_layout_aligned(env, tensor, tile_dim, vec)
+        finally:
+            env.bound_runtime_input_specialization_results = residues
+
     @classmethod
     def _plan(
         cls, env: CompileEnvironment, device_ir: DeviceIR
@@ -7136,7 +7276,9 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         width when sinking can fire for this binding: the seed width is the
         widest power of two up to the 16-byte vector that divides the
         contiguous tile's extent and every other stride of ``source`` (rows
-        of 30522 bf16 elements are only 4-byte aligned: two elements)."""
+        of 30522 bf16 elements are only 4-byte aligned: two elements).
+        Whether codegen loads packets of a seed's width is asked of each
+        seed (``get_seed_configs``, ``_loads_packets``)."""
         match = cls._match(env, device_ir)
         if match is None:
             return None
@@ -7151,6 +7293,37 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         if vec < 2:
             return None
         return (*match, vec, full)
+
+    @classmethod
+    def register_facts(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> frozenset[CompilerHeuristicSpecializationFact]:
+        """The SM count, for every kernel with the reduction these seeds lay
+        out.
+
+        The count sizes the narrow seed (``_narrow_tile_shape``), and
+        ``CACHE_SPECIALIZATION_FACTS`` keys only a binding the heuristic
+        fired for.  Where no other seed fits (a tile whose block sizes stop
+        below the measured shapes' columns), the count decides whether the
+        heuristic fires at all: 8192 fp32 columns under blocks of at most 8
+        get the narrow seed on 132 SMs, at 8 columns, and none on 114, at
+        16.  A binding made where it did not fire would otherwise serve a
+        device of the same capability where it does.
+
+        So this returns the count wherever the kernel has the structure
+        (``cute_strided_reduction_sites``, which the search surface
+        records), for more kernels than the count decides for: the seeds'
+        own gates are not asked, since a gate that raised here would fail
+        the bind where the ranked pass skips the heuristic.  It is the one
+        fact this heuristic registers; no input shape is specialized.  With
+        the heuristics disabled nothing seeds, and nothing is returned.
+        """
+        if (
+            env.settings.disable_autotuner_heuristics
+            or not env.config_spec.cute_strided_reduction_sites
+        ):
+            return frozenset()
+        return frozenset({"device_num_sm"})
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
@@ -7281,6 +7454,26 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                 and other_ctas * -(-extent // vec) < num_sm // 2
             ):
                 packet_shapes.append((*narrow, vec // 2, 1))
+        # The seeds' packets, the 16-byte shapes' and the twins', that
+        # codegen loads: a seed of any other renders the code of its config
+        # without ``cute_vloop_sink``.  Every packet stays where a load's
+        # subscript is not read, and none where no load can sink the tile's
+        # loop (``_tile_slab_loads``).  The layout's proof looks a tensor
+        # that is no kernel argument up in the host function, which codegen
+        # has current and the seed heuristics do not.
+        host_function = device_ir.host_function
+        assert host_function is not None
+        tile_loads = cls._tile_slab_loads(env, device_ir, tile_block_id)
+        with host_function:
+            loaded_packets = {
+                packet
+                for packet in {shape[4] for shape in packet_shapes}
+                if tile_loads is None
+                or any(
+                    cls._loads_packets(env, tensor, tile_dim, packet)
+                    for tensor, tile_dim in tile_loads
+                )
+            }
         hint_streams = spec.supports_config_key("load_eviction_policies")
         for (
             tile_threads,
@@ -7290,6 +7483,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             packet,
             row_lanes,
         ) in packet_shapes:
+            if packet not in loaded_packets:
+                continue
             columns = tile_threads * packet
             # A chunk that reaches the reduction's length (a measured shape's
             # over at most 128 rows, the narrow seed's over up to 1024) is

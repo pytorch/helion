@@ -16,9 +16,13 @@ body the hoists and flushes are inserted into, the V-loop node that positions
 them, the per-thread base index and the V-loop variable the extracts read, and
 the packets already placed.  ``LaneLoopContext`` carries them; the strategy
 that opens the lane loop fills it in and registers it under its block id in
-``DeviceFunction.lane_contexts`` (``DeviceFunction.register_lane``; one strategy
-owns a block id, so the map is unambiguous), and an emitter reaches it by block
-id through ``lane_context``.
+``DeviceFunction.lane_contexts`` (``DeviceFunction.register_lane``), and an
+emitter reaches it by block id through ``lane_context``.  The map has one
+context per block id, and tile loops over different block tuples with a block
+in common (``hl.tile(n, block_size=bn)`` beside ``hl.tile([n, k],
+block_size=[bn, bk])``) are separate strategies that share it.  What is
+decided for the loops of one strategy alone, the ``cute_cluster_n`` split, is
+therefore kept on that strategy (``PerThreadNDTileStrategy.lane_cluster_n``).
 
 Facts decided before any lane loop exists stay on the strategies: a
 reduction's vector width and lane extent (``_cute_reduction_vec_width``,
@@ -58,8 +62,8 @@ class LaneLoopContext:
     strategy builds the V-loop.  ``lane_axis_pos`` is the ``index_exprs``
     position of the vectorized axis a load site recorded (the last position
     when unset); ``flat_multi`` marks a flattened multi-block tile whose base
-    is a flat offset; ``cluster_n`` the thread-block-cluster split of the
-    axis; ``chunk_full_var`` a looped reduction's whole-chunk predicate.
+    is a flat offset; ``chunk_full_var`` a looped reduction's whole-chunk
+    predicate.
     ``vec_loads`` caches the hoisted packets by ``(tensor, base pointer,
     guard)`` and ``vec_stores`` records the collected stores in source order.
     """
@@ -72,7 +76,6 @@ class LaneLoopContext:
     vloop: ast.For | None = None
     lane_axis_pos: int | None = None
     flat_multi: bool = False
-    cluster_n: int = 1
     chunk_full_var: str | None = None
     vec_loads: dict[tuple[str, str, str | None], tuple[str, torch.dtype]] = (
         dataclasses.field(default_factory=dict)

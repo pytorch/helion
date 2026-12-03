@@ -379,7 +379,8 @@ class HostFunction:
         self.backend_rewrote_ast = False
         # Whether this host function compiles one stage of a larger host
         # program, which a backend splits into several launches: the other
-        # stages may read what it allocates (``kernel_local_scratch``).
+        # stages may read what it allocates (``kernel_local_scratch``), and
+        # the tensors of its prelude are the whole program's to fill.
         self.partial_program = False
         # Its kernel-local scratch tensors (``find_kernel_local_scratch``).
         self.scratch_tensors: ScratchTensors | None = None

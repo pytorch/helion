@@ -6668,7 +6668,12 @@ class CuteBackend(Backend):
         statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
-        dependent = zero_fill_launches_apply(fn, env, fn.config)
+        # False in a stage of a bundle of separately launched roots, whose
+        # fills are its wrapper's.  A copy kernel in such a stage (none is
+        # built with a staged operand today) then launches as an ordinary
+        # kernel, which the stage's kernel waits for: the order of the
+        # dependent launch without its overlap.
+        dependent = zero_fill_launches_apply(host, fn, env, fn.config)
         if dependent:
             # The zero fills that survive the elision launch as
             # dependent fill kernels ahead of this (``cute_pdl``)

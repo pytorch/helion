@@ -46,7 +46,11 @@ class AutotunerHeuristic:
     # Runtime facts that can change this heuristic's emitted seed configs.  The
     # bound-kernel cache adds these facts only after the heuristic actually
     # fires, so a shape- or SM-sensitive heuristic does not force unrelated
-    # kernels on the same backend to specialize on those facts.
+    # kernels on the same backend to specialize on those facts.  A heuristic
+    # whose eligibility itself reads such a fact (rows that have to fit the
+    # SM count) also returns it from ``register_facts``, for every kernel the
+    # fact can decide for: a binding it did not fire for holds none of these
+    # facts, and would serve a call where the fact differs and it fires.
     #
     # ``device_num_sm`` is the physical count returned by get_num_sm(device).
     # ``config_num_sm`` is ConfigSpec.num_sm, which also applies the kernel's
@@ -88,6 +92,11 @@ class AutotunerHeuristic:
         so a later binding that would register facts cannot reuse it. These
         requirements are independent of ``CACHE_SPECIALIZATION_FACTS``, which
         applies only when this heuristic actually emits seeds.
+
+        A fact that decides whether this heuristic's seeds fire at all (an SM
+        count that the rows have to fit) is returned here as well, for every
+        kernel it can decide for: ``CACHE_SPECIALIZATION_FACTS`` does not
+        reach a binding the heuristic did not fire for.
         """
         return frozenset()
 

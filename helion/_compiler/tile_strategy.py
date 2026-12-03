@@ -3996,13 +3996,9 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         # when the block has a lane loop and its ``elements_per_thread`` is
         # divisible by the picked V (``codegen_device_loop`` then partitions
         # the lane loop into outer (epT/V) x inner constexpr V so memory_ops
-        # can hoist a single ``cute.arch.load(..., V)`` per outer-lane iter),
-        # the V-loop and lane body the memory emitters splice packets into,
-        # and the thread-block-cluster split of the axis (``cute_cluster_n``:
-        # the axis's elements are divided across ``cl`` cluster CTAs in
-        # addition to the CTA's own threads, applied only to a single
-        # lane-looped axis when the tile covers the full extent and all
-        # sibling axes have thread extent 1; see ``_maybe_apply_cluster_split``).
+        # can hoist a single ``cute.arch.load(..., V)`` per outer-lane iter)
+        # and the V-loop and lane body the memory emitters splice packets
+        # into.
         for block_id in block_ids:
             fn.register_lane(block_id)
         # Per-block lane layout ("blocked" | "strided") from the
@@ -4011,6 +4007,17 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
         self._cute_lane_layout_by_block: dict[int, str] = {}
         # Lazy one-shot guard for ``_maybe_apply_cluster_split``.
         self._cute_cluster_checked: bool = False
+        # The thread-block-cluster split of this strategy's loops
+        # (``cute_cluster_n``), block id -> cluster width: the axis's
+        # elements are divided across that many cluster CTAs in addition to
+        # the CTA's own threads, applied only to a single lane-looped axis
+        # when the tile covers the full extent and all sibling axes have
+        # thread extent 1 (see ``_maybe_apply_cluster_split``).  It is kept
+        # here and not in the block's ``LaneLoopContext``, which the
+        # strategies of ``hl.tile(n, block_size=bn)`` and ``hl.tile([n, k],
+        # block_size=[bn, bk])`` share: the split was checked for the loops
+        # of one strategy, and every CTA runs the other's whole.
+        self._cute_cluster_n_by_block: dict[int, int] = {}
         if not mma_mode:
             env_local = CompileEnvironment.current()
             cute_vec_widths_cfg = cast(
@@ -4173,6 +4180,11 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             return
         env.backend.apply_lane_cluster_split(self, state)
 
+    def lane_cluster_n(self, block_id: int) -> int:
+        """Thread-block-cluster width this strategy's loops divide
+        ``block_id`` by, or 1 when they are not cluster-split."""
+        return self._cute_cluster_n_by_block.get(block_id, 1)
+
     def _elements_per_thread_for_block(self, block_id: int) -> int:
         """Elements per thread for *block_id* (derived from num_threads and
         the cluster split)."""
@@ -4186,7 +4198,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             return 1
         bs = self._configured_block_size_int(self.block_size[idx])
         assert isinstance(bs, int)  # validated by _thread_extent_for_axis
-        return max(1, bs // nt) // self.lane_context(block_id).cluster_n
+        return max(1, bs // nt) // self.lane_cluster_n(block_id)
 
     def _thread_extent_for_axis(
         self, block_id: int, block_size: SymIntLike
@@ -4284,7 +4296,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             self.mma_mode
             or block_id not in self.block_ids
             or block_id in self.inactive_block_ids
-            or self.lane_context(block_id).cluster_n > 1
+            or self.lane_cluster_n(block_id) > 1
         ):
             return None
         block_size = self.block_size[self.block_ids.index(block_id)]
@@ -4937,7 +4949,7 @@ class PerThreadNDTileStrategy(_LaneContextOwner, NDTileStrategy):
             # layout applies within the slice unchanged
             # (``_elements_per_thread_for_block`` already divides by the
             # cluster width).
-            lane_cluster_n = self.lane_context(block_idx).cluster_n
+            lane_cluster_n = self.lane_cluster_n(block_idx)
             if lane_cluster_n > 1:
                 assert uses_thread_axis and isinstance(static_extent, int)
                 cluster_block = self._configured_block_size_int(block_size)

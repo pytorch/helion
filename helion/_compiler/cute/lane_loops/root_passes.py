@@ -200,7 +200,10 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
             # Combine a carried tile sum across the threads once, after its
             # device loop, instead of once per tile.
             codegen.device_function.body = defer_tile_reductions(
-                list(codegen.device_function.body), lane_rename_groups
+                list(codegen.device_function.body),
+                lane_rename_groups,
+                constexpr_values=static_constexpr_values(codegen),
+                new_var=codegen.device_function.new_var,
             )
     # Restructure chunked-recurrence ``for chunk: for lane:``
     # nests whose matmul ``dot_acc`` running-sum needs the
@@ -220,6 +223,16 @@ def run_root_lane_passes(codegen: GenerateAST) -> None:
     # per row, V register accumulators, one grouped combine.
     if codegen.device_function.config.config.get("cute_vloop_sink") is True:
         sink_root_vector_loops(codegen)
+
+
+def static_constexpr_values(codegen: GenerateAST) -> dict[str, int]:
+    """The device function's constexprs that are static ints, as its block
+    sizes are, by name."""
+    return {
+        name: value
+        for name in codegen.device_function._constexpr_args
+        if (value := codegen.device_function.resolved_int_constexpr(name)) is not None
+    }
 
 
 def sink_root_vector_loops(codegen: GenerateAST) -> None:
@@ -260,12 +273,7 @@ def sink_root_vector_loops(codegen: GenerateAST) -> None:
             wide_packet_hints=codegen.device_function.config.cute_wide_packet_hints,
             # The static block sizes: the chunk-base proofs read their
             # factors.
-            constexpr_values={
-                name: value
-                for name in codegen.device_function._constexpr_args
-                if (value := codegen.device_function.resolved_int_constexpr(name))
-                is not None
-            },
+            constexpr_values=static_constexpr_values(codegen),
         )
         cute_state.lanes.vloop_sink_unrolled = unrolled
     if not fired and cute_state.lanes.vloop_sink_shaped_code:

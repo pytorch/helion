@@ -62,6 +62,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import find_block_size_symbols
+from ..device_function import substitute_configured_block_sizes
 from ..host_function import HostFunction
 from ..matmul_utils import kernel_has_half_precision_matmul
 from ..matmul_utils import matmul_contraction_block_ids
@@ -95,6 +96,7 @@ from .integer_loop_reduction import defer_collective
 from .iota_utils import cute_arange_index_source
 from .iota_utils import cute_padded_range_length
 from .lane_cluster_split import cluster_split_races
+from .lane_cluster_split import loop_cluster_n
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
 from .lane_loops.markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .lane_loops.markers import _create_lane_loop
@@ -130,6 +132,7 @@ from .unpadded_rows import resident_row_layout
 from .unpadded_rows import unpadded_row_layout
 
 if TYPE_CHECKING:
+    from ...runtime.config import Config
     from ..device_function import DeviceFunction
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
@@ -174,6 +177,27 @@ def _cute_reduction_smem_bytes(num_elements: int, dtype: torch.dtype) -> int:
 
 _CUTE_LOOPED_REDUCTION_MAX_ELEMENTS_PER_THREAD = 256
 _CUTE_WARP_REDUCTION_THREADS = WARP_THREADS
+# One past the largest value a rolled reduction may form in Int32, the type
+# of its range and of the element indexes of its body (``range_str``),
+# whatever the kernel's index type.  The roll forms its counter where that
+# leaves the loop, at the stop rounded up to whole chunks, and the indexes of
+# the chunk after that one, which the load pipeliner prefetches on the last
+# trip under a guard that a wrapped index passes (``pipeline_inner_loads``).
+# So a roll fits while that stop and one more chunk end here or below.
+_CUTE_ROLL_INT32_END = 2**31
+
+
+def _cute_extent_under_config(numel: sympy.Expr, config: Config) -> sympy.Expr:
+    """``numel`` with what ``config`` fixes in the place of its symbols: the
+    block sizes, and the config values that no host variable names, as
+    ``HostFunction.sympy_expr`` resolves them.  An integer where the binding
+    fixes the rest."""
+    extent = HostFunction.current().resolve_tunable_expr(
+        substitute_configured_block_sizes(numel, config), config
+    )
+    if not isinstance(extent, sympy.Expr):
+        return sympy.Integer(extent)
+    return CompileEnvironment.current().config_constants(extent, config)
 
 
 def cute_looped_reduction_block_size(size_hint: int, max_threads: int) -> int:
@@ -291,21 +315,33 @@ def _cute_blocks_share_a_value(
     return False
 
 
+# The accumulator dtypes a cluster exchange carries
+# (``_cute_grouped_reduce_cluster``): its receive buffer holds the partials
+# in the accumulator's own type, four bytes of fp32 or eight of int64 (a
+# count of the valid elements beside an fp32 sum).  The exchange has a remote
+# store for these two types only (``store_shared_remote_f32``,
+# ``store_shared_remote_i64``), so its emitters refuse every other
+# accumulator.
+CLUSTER_EXCHANGE_DTYPES = (torch.float32, torch.int64)
+
+
 def _cute_cluster_reduce_smem_vars(
-    fn: DeviceFunction, group_span: int, cluster_n: int
+    fn: DeviceFunction, group_span: int, cluster_n: int, dtype: torch.dtype
 ) -> tuple[str, str]:
-    """Allocate + initialize the SMEM receive buffer and single-phase
+    """Allocate + initialize the SMEM receive buffer (slots of ``dtype``,
+    one of ``CLUSTER_EXCHANGE_DTYPES``) and single-phase
     mbarrier for one ``_cute_grouped_reduce_cluster`` site in the kernel
     preamble, and count the site so ``codegen_function_def`` emits ONE
     ``mbarrier_init_fence`` + cluster arrive/wait covering every site (a
     per-site cluster barrier costs ~10% of kernel time at cluster_n=16).
     """
+    assert dtype in CLUSTER_EXCHANGE_DTYPES, dtype
     slots = (group_span // 32) * cluster_n
     buf_var = fn.new_var("_cluster_red_buf", dce=False)
     mbar_var = fn.new_var("_cluster_red_mbar", dce=False)
     fn.preamble.append(
         statement_from_string(
-            f"{buf_var} = cute.arch.alloc_smem(cutlass.Float32, {slots})"
+            f"{buf_var} = cute.arch.alloc_smem({_dtype_str(dtype)}, {slots})"
         )
     )
     fn.preamble.append(
@@ -574,24 +610,33 @@ class CuteReductionEmitter(ReductionEmitter[S]):
         sites = strategy.fn.cute_state.lanes.lane_fold_reduce_sites
         sites.setdefault(lane_var, set()).add(fold_site_key(call_text))
 
-    def _lane_reduce_cluster_n(self) -> int:
-        """Thread-block-cluster width of the lane-looped lane_strategy that
-        distributes this reduction block, or 1 when not cluster-split."""
+    def _lane_reduce_cluster_n(self, state: CodegenState) -> int:
+        """Thread-block-cluster width the reduction of ``state``'s node
+        combines across: that of the lane-looped lane_strategy that
+        distributes this reduction block, or 1.
+
+        Inside the block's loop that is the split of the loop.  After the
+        loop has exited, only the sum of a carry that folded the loop's
+        lanes reads what a split divided (``lane_merged_carries``, which
+        records such sums with their loop's width): the loop left each
+        thread the partial of its own CTA's slice, so the sum combines
+        across the cluster as a reduction inside that loop does.  Any other
+        value with the block's dim there (a broadcast) is computed alike by
+        every CTA of the cluster, and its reduction stays within the CTA."""
         strategy = self.strategy
         if not isinstance(strategy, BlockReductionStrategy):
             return 1
         for loops in strategy._codegen.active_device_loops.values():
             for loop_state in loops:
-                if (
-                    isinstance(loop_state, DeviceLoopState)
-                    and strategy.block_index in loop_state.lane_loop_blocks
-                ):
-                    lane_strategy = loop_state.strategy
-                    if isinstance(lane_strategy, PerThreadNDTileStrategy):
-                        return lane_strategy.lane_context(
-                            strategy.block_index
-                        ).cluster_n
-        return 1
+                width = loop_cluster_n(loop_state, strategy.block_index)
+                if width is not None:
+                    return width
+        node = state.fx_node
+        if node is None:
+            return 1
+        widths = strategy.fn.cute_state.lanes.lane_merged_carry_sums.get(node, {})
+        block = CompileEnvironment.current().canonical_block_id(strategy.block_index)
+        return widths.get(block, 1)
 
     def _lane_reduce_threads_in_group(self) -> int | None:
         """Return ``threads_in_group`` for a two-pass lane reduction over this
@@ -2521,6 +2566,12 @@ class CuteLoopedReductionEmitter(
     """Lane loop, vector lattice, cluster split and finalize of a rolled
     reduction."""
 
+    def __init__(self, strategy: LoopedReductionStrategy) -> None:
+        super().__init__(strategy)
+        # Whether ``_check_block_sized_extent`` has run: the sweeps of a
+        # roll share one host check.
+        self._block_sized_extent_checked = False
+
     def plan_max_threads(
         self, fn: DeviceFunction, block_index: int, max_threads: int
     ) -> int:
@@ -2679,9 +2730,20 @@ class CuteLoopedReductionEmitter(
             if static_numel
             else numel_int // cl
         )
-        # Cluster rank-relative begin/end expressions use cutlass.Int32.
+        # Cluster rank-relative begin/end expressions use cutlass.Int32, and
+        # an extent past that range, which a 64-bit index type admits, has
+        # no split: a dynamic one is split exactly, so its last rank's stop
+        # would be the extent itself, wrapped negative, and that CTA would
+        # skip its slice.  Refuse the config instead of keeping the CTA
+        # reduce, whose roll range is Int32 as well.
+        if numel_int > 2**31 - 1:
+            raise exc.BackendUnsupported(
+                "cute",
+                "cute_cluster_n > 1 cannot split a rolled reduction over "
+                f"{numel_int} elements: its slice bounds exceed Int32",
+            )
         # A logical extent can fit while the padded final slice overflows.
-        if static_numel and slice_len * cl > 2**31 - 1:
+        if slice_len * cl > 2**31 - 1:
             return
         # Statements outside the roll loop execute once per cluster CTA —
         # benign only for plain stores of a tensor nothing else accesses.
@@ -2940,13 +3002,12 @@ class CuteLoopedReductionEmitter(
                     f"cute_cluster_n > 1 does not support {reduction_type!r} "
                     "rolled reductions",
                 )
-            if dtype != torch.float32:
-                # The cluster exchange buffers every partial as Float32
-                # (see _cute_grouped_reduce_cluster) — a wider accumulator
-                # would silently lose precision through the round trip.
+            if dtype not in CLUSTER_EXCHANGE_DTYPES:
+                # The cluster exchange has a remote store for these types
+                # only (see _cute_grouped_reduce_cluster).
                 raise exc.BackendUnsupported(
                     "cute",
-                    "cute_cluster_n > 1 requires an fp32 reduction "
+                    "cute_cluster_n > 1 requires an fp32 or int64 reduction "
                     f"accumulator, got {dtype}",
                 )
             return self._emit_rolled_cluster_reduce(
@@ -2957,6 +3018,7 @@ class CuteLoopedReductionEmitter(
                 lane_expr=lane_expr,
                 group_span=group_span,
                 cluster_n=cluster_n,
+                dtype=dtype,
             )
         lane_var = strategy.fn.new_var("looped_reduce_lane", dce=True)
         lane_in_group_var = strategy.fn.new_var("looped_reduce_lane_in_group", dce=True)
@@ -2998,6 +3060,7 @@ class CuteLoopedReductionEmitter(
         lane_expr: str,
         group_span: int,
         cluster_n: int,
+        dtype: torch.dtype,
     ) -> str:
         """Finalize a cluster-split rolled reduction: combine the CTA's
         partial across its warps AND the ``cluster_n`` peer CTAs with one
@@ -3008,7 +3071,7 @@ class CuteLoopedReductionEmitter(
         """
         strategy = self.strategy
         buf_var, mbar_var = _cute_cluster_reduce_smem_vars(
-            strategy.fn, group_span, cluster_n
+            strategy.fn, group_span, cluster_n, dtype
         )
         lane_var = strategy.fn.new_var("looped_reduce_lane", dce=True)
         result_var = strategy.fn.new_var("looped_reduce_result", dce=True)
@@ -3061,6 +3124,7 @@ class CuteLoopedReductionEmitter(
         env = CompileEnvironment.current()
         block_mapping, _ = find_block_size_symbols(numel)
         if block_mapping:
+            self._check_block_sized_extent(state, numel, block_size_var)
             return
         trips_var = f"_REDUCTION_TRIPS_{strategy.block_index}"
         host_numel = HostFunction.current().sympy_expr(
@@ -3070,9 +3134,80 @@ class CuteLoopedReductionEmitter(
             trips_var,
             f"({host_numel} + {block_size_var} - 1) // {block_size_var}",
         )
+        self._emit_roll_launch_check(state, host_numel, trips_var, block_size_var)
         size_hint = shape_env_size_hint(env.shape_env, numel)
         hint_trips = max(1, -(-size_hint // strategy._loop_block_size))
         trips[offset_var] = (hint_trips, trips_var)
+
+    def _emit_roll_launch_check(
+        self, state: CodegenState, host_numel: str, trips: str, block_size_var: str
+    ) -> None:
+        """Have the host refuse a launch whose roll does not fit Int32.
+
+        A binding can serve more than one extent, so the bound that
+        ``rolled_range`` checks for a fixed extent is the host's to check at
+        each launch of a dynamic one, from the trips ``trips`` of the extent
+        ``host_numel`` (host expressions): past the bound the stop would
+        wrap, and the roll would reduce nothing or a part of the row.
+        """
+        message = (
+            "CuTe rolled reduction over %d elements in chunks of %d: its "
+            "loop bounds exceed Int32"
+        )
+        state.codegen.host_statements.append(
+            statement_from_string(
+                f"if ({trips} + 1) * {block_size_var} > {_CUTE_ROLL_INT32_END}:\n"
+                f"    raise RuntimeError({message!r} % "
+                f"({host_numel}, {block_size_var}))"
+            )
+        )
+
+    def _check_block_sized_extent(
+        self, state: CodegenState, numel: sympy.Expr, block_size_var: str
+    ) -> None:
+        """The host check of a roll whose extent depends on a block size.
+
+        Such a roll has no trip count, and its stop is a device value.  The
+        host checks it before the launch, as it checks a trip count, where
+        it has the extent: under the host variable that names the whole
+        extent, or else under the config (``_cute_extent_under_config``),
+        when that leaves only symbols the host can read: those with a host
+        origin, and a config value that stays a symbol there (a float one,
+        which ``HostFunction.sympy_expr`` prints as its literal).  An extent
+        that the config makes an integer is ``rolled_range``'s to refuse.
+        Any other extent has a symbol that is no host value, so the host
+        cannot check it; no kernel is known to reach the roll with one.
+        """
+        if self._block_sized_extent_checked:
+            return
+        self._block_sized_extent_checked = True
+        host = HostFunction.current()
+        config = state.device_function.config
+        extent = _cute_extent_under_config(numel, config)
+        if isinstance(extent, sympy.Integer):
+            return
+        origins = host.expr_to_origin
+
+        def host_reads(symbol: sympy.Basic) -> bool:
+            if symbol in origins:
+                return origins[symbol].origin.is_host()
+            assert isinstance(symbol, sympy.Symbol)
+            selected = host.resolve_tunable_expr(symbol, config)
+            return isinstance(selected, (int, float, bool))
+
+        named = origins.get(numel)
+        if named is not None and named.origin.is_host():
+            host_numel = named.origin.host_str()
+        elif all(map(host_reads, extent.free_symbols)):
+            host_numel = host.sympy_expr(extent, config)
+        else:
+            return
+        self._emit_roll_launch_check(
+            state,
+            host_numel,
+            f"(({host_numel} + {block_size_var} - 1) // {block_size_var})",
+            block_size_var,
+        )
 
     def emit_lane_loop_body(
         self,
@@ -3226,6 +3361,19 @@ class CuteLoopedReductionEmitter(
     ) -> tuple[str, str]:
         strategy = self.strategy
         env = CompileEnvironment.current()
+        chunk = strategy._loop_block_size
+        # The extent under the config: an integer where the binding and
+        # the config fix it.
+        numel = _cute_extent_under_config(
+            env.specialize_expr(env.block_sizes[strategy.block_index].numel),
+            state.device_function.config,
+        )
+        # Where the roll's counter leaves its loop, when that is fixed: the
+        # stop of a static extent, rounded up to whole chunks, or the last
+        # stop of a cluster split.
+        counter_end: int | None = None
+        if isinstance(numel, sympy.Integer):
+            counter_end = -(-int(numel) // chunk) * chunk
         dynamic_trips = (
             state.device_function.cute_state.lanes.dynamic_reduction_trips.get(
                 offset_var
@@ -3247,6 +3395,23 @@ class CuteLoopedReductionEmitter(
             rank_expr = env.backend.program_id_expr(1, index_dtype="cutlass.Int32")
             range_begin = f"{rank_expr} * {slice_len}"
             range_end = f"{rank_expr} * {slice_len} + {slice_len}"
+            # The last rank's stop.  Every slice is whole chunks, of the
+            # extent that the binding of a dynamic split is keyed on.
+            counter_end = slice_len * strategy._cute_rolled_cluster_n
+        # A stop past Int32 wraps modulo 2**32, without an error below
+        # 2**32, and the loop runs the trips of what is left: none, or
+        # those of a part of the row.  A stop inside Int32 whose last
+        # chunk crosses it is worse: the counter wraps where it should
+        # leave the loop, and the loop does not end.  The extent of a
+        # dynamic roll on one CTA is not fixed here: the host checks it at
+        # each launch (``register_dynamic_trip_count``).
+        if counter_end is not None and counter_end + chunk > _CUTE_ROLL_INT32_END:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a rolled reduction over "
+                f"{shape_env_size_hint(env.shape_env, numel)} elements in "
+                f"chunks of {chunk}: its loop bounds exceed Int32",
+            )
         return range_begin, range_end
 
     def emit_packed_argreduce(
@@ -4034,13 +4199,18 @@ class CuteBlockReductionEmitter(
         # happens with one warp per CTA when the block's loop has exited
         # (one row per CTA on 32 column threads: ``acc.mean(dim=1)`` after
         # the loop became each thread's own column), so the shortcut is
-        # only taken by a block with a live thread axis.
+        # only taken by a block with a live thread axis.  Nor is it taken
+        # under a ``cute_cluster_n`` split of the block's lane loop: the
+        # direct warp reduce would combine only the CTA's own slice, so the
+        # split goes on to the refusal below (the cluster exchange needs a
+        # cross-warp group).
         if (
             pre <= 1
             and group_span <= 32
             and num_threads == group_span
             and not surplus_threads
             and strategy._reduction_block_has_live_thread_axis()
+            and self._lane_reduce_cluster_n(state) == 1
         ):
             debug(
                 "skip small direct",
@@ -4093,7 +4263,7 @@ class CuteBlockReductionEmitter(
             state.add_statement(f"{lane_var} = {lane_expr}")
             state.add_statement(f"{lane_in_group_var} = ({lane_var}) % {group_span}")
             state.add_statement(f"{lane_mod_pre_var} = ({lane_in_group_var}) % {pre}")
-        elif self._lane_reduce_cluster_n() > 1:
+        elif self._lane_reduce_cluster_n(state) > 1:
             raise exc.BackendUnsupported(
                 "cute",
                 "cute_cluster_n > 1 requires a cross-warp reduce group; "
@@ -4129,7 +4299,9 @@ class CuteBlockReductionEmitter(
                     raise exc.BackendUnsupported(
                         "cute", "strided reduction exceeds the shared-memory budget"
                     )
-                if self._lane_reduce_cluster_n() > 1 and (pre != 1 or group_count != 1):
+                if self._lane_reduce_cluster_n(state) > 1 and (
+                    pre != 1 or group_count != 1
+                ):
                     # The cluster split covers the whole CTA; an
                     # interleaved / multi-group reduce cannot combine
                     # across the cluster and would silently drop the
@@ -4159,7 +4331,7 @@ class CuteBlockReductionEmitter(
                 raise exc.BackendUnsupported(
                     "cute", "strided reduction exceeds the shared-memory budget"
                 )
-            if self._lane_reduce_cluster_n() > 1:
+            if self._lane_reduce_cluster_n(state) > 1:
                 raise exc.BackendUnsupported(
                     "cute",
                     "cute_cluster_n > 1 is not supported with the "
@@ -4256,7 +4428,7 @@ class CuteBlockReductionEmitter(
             )
         group_params = self._lane_loop_group_params()
         owner_lane = self._lane_reduce_owner(state)
-        cluster_n = self._lane_reduce_cluster_n()
+        cluster_n = self._lane_reduce_cluster_n(state)
         if cluster_n > 1 and group_params is None:
             raise exc.BackendUnsupported(
                 "cute",
@@ -4435,7 +4607,7 @@ class CuteBlockReductionEmitter(
         group_count: int,
     ) -> str:
         strategy = self.strategy
-        cluster_n = self._lane_reduce_cluster_n()
+        cluster_n = self._lane_reduce_cluster_n(state)
         if cluster_n == 1 and defer_collective(
             state,
             block=strategy.block_index,
@@ -4452,17 +4624,16 @@ class CuteBlockReductionEmitter(
             # The reduced axis is additionally split across the CTAs of a
             # thread-block cluster (``cute_cluster_n``): combine within-CTA
             # warps and across the cluster with one DSM exchange.
-            if acc_dtype != torch.float32:
-                # The cluster exchange buffers every partial as Float32
-                # (see _cute_grouped_reduce_cluster) — a wider accumulator
-                # would silently lose precision through the round trip.
+            if acc_dtype not in CLUSTER_EXCHANGE_DTYPES:
+                # The cluster exchange has a remote store for these types
+                # only (see _cute_grouped_reduce_cluster).
                 raise exc.BackendUnsupported(
                     "cute",
-                    "cute_cluster_n > 1 requires an fp32 reduction "
+                    "cute_cluster_n > 1 requires an fp32 or int64 reduction "
                     f"accumulator, got {acc_dtype}",
                 )
             buf_var, mbar_var = _cute_cluster_reduce_smem_vars(
-                strategy.fn, group_span, cluster_n
+                strategy.fn, group_span, cluster_n, acc_dtype
             )
             call = ReduceCall(
                 scope=ReduceScope.CLUSTER,

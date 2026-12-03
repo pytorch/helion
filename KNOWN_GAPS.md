@@ -2964,14 +2964,43 @@ these labelled lines.
   Split the range on the host if its count or counter increments cannot fit.
   A runtime step must also be nonzero; ordinary nested loops without the
   gather check do not validate this precondition.
+
+  Runtime bounds that fit Int32 can still leave the loop without an end.
+  The counter takes one more step after the last tile, and a step past
+  `2**31 - 1` wraps below the stop. `fill(out, 2**31 - 6, 2**31 - 1)`
+  has tiles at `2**31 - 6` and `2**31 - 2`; its counter then wraps to
+  `-2**31 + 2`, and no value it takes from there reaches the stop. The
+  tiles it goes on with have wrapped coordinates, which are below the
+  stop and pass its mask. Offline SM100a compilation shows the loop's
+  only exit: `add.s32` of 4 to the counter, then a signed 32-bit
+  `setp.lt` against the stop. The extent of a tensor is such a bound in
+  a kernel with `static_shapes=False`: a nested `hl.tile(n)` with a
+  block size of 64 over a row of `2**31 - 1` elements compiles to the
+  same exit, with `add.s32` of 64. Neither kernel was launched.
+  Operands that are known at compile time (literals, static shapes, and
+  the tunables and block sizes of the config) are checked there, with
+  `BackendUnsupported`: a bound has to fit Int32, a step has to be
+  nonzero and fit in magnitude, and a range whose begin, end and step
+  are all known is refused when it has two or more tiles and its counter
+  would pass Int32 after the last one (a single such tile compiles to
+  its body, without a loop). Two of these checks are for a loop that is
+  entered and keeps its Int32 counter: the magnitude of a block size
+  that is a number or a `block_sizes` entry, and the counter after the
+  last tile. A range that is known to be empty, or to be inside a loop
+  that is, passes them, and so does the loop of a gather where it counts
+  in Int64. A runtime operand is not checked.
 - Since: reproduced on `main` at `5a17ffd4f` and on the rebased parent
-  `83addb13d`.
+  `83addb13d`; the counter's wrap after the last tile on `main` at
+  `354f13853`.
 - Why deferred: inserting a trapping check before every nested loop
   prevented 202 existing CuTe tests from selecting or compiling their
   schedules, including collective matmuls with bounds read from GPU
   memory. A general fix must preserve those schedules while widening their
-  counters or checking their operands before narrowing.
-- Pinned by: none for the incorrect no-gather result.
+  counters or checking their operands before narrowing. The wrap after
+  the last tile takes the same fix: the Int64 counter that the loop of a
+  gather has, or a check of where the last tile ends.
+- Pinned by: none for the incorrect no-gather result, and none for the
+  loop that does not end.
 
 ## cute-segment-worklist-runs-every-row-of-a-record
 
@@ -3736,6 +3765,62 @@ these labelled lines.
   tile-local indices, [gather each tile
   separately](docs/backends.md#cute-dsl); index zero in a later tile selects
   that tile's first row.
+- Pinned by: none.
+
+## cute-serial-scan-rereads-stored-source
+
+- Area: CuTe `hl.cumsum` / `hl.associative_scan` of a loaded tile in a
+  config whose scan takes the serial fallback (`_cute_codegen_serial_scan`
+  of `helion/_compiler/cute/scan_ops.py`: a blocked lane layout with
+  several elements per thread, and the other geometries the register scan
+  declines), in a kernel that stores to the scanned tensor.
+- What is wrong: The fallback computes each element's prefix by reading
+  the tile's positions from memory again, at the scan. A store that
+  reaches the source before then replaces values the tile had loaded: the
+  statement's own store in an earlier lane of the thread when the scan is
+  stored in place, or any store between the load and the scan.
+
+  ```python
+  import torch
+  import helion
+  import helion.language as hl
+
+  @helion.kernel(
+      backend="cute",
+      static_shapes=True,
+      config=helion.Config(block_sizes=[1, 256], num_threads=[1, 64]),
+  )
+  def cumsum_in_place(x):
+      m, n = x.shape
+      for row in hl.tile(m):
+          for col in hl.tile(n):
+              x[row, col] = hl.cumsum(x[row, col], dim=1)
+      return x
+
+  print(cumsum_in_place(torch.ones(4, 256, device="cuda"))[0])
+  ```
+
+  Each row should hold 1 to 256. On a B200, 764 of the 1024 elements were
+  wrong: every thread walks four elements, and its second lane reads the
+  prefixes that its first lane stored. With `saved = x[row, col]`, then
+  `x[row, col] = saved * 0.0`, then `out[row, col] = hl.cumsum(saved,
+  dim=1)` in the same loops and config, all 1024 elements of `out` were
+  wrong. Both kernels are right with `num_threads=[1, 256]` and with
+  `cute_lane_layouts=["blocked", "strided"]`, which take the register
+  scan. A `cute_cluster_n` split of the scanned axis, which has only the
+  serial fallback, does not reach the defect: `apply_cluster_split`
+  refuses a split whose tile a scan reads again from a tensor the kernel
+  stores to.
+- Since: On main at `377b8f286` when the entry was added.
+- Why deferred: The fallback has only memory to read: the values the tile
+  loaded are in other lanes and, on a thread-split axis, in other threads.
+  Scanning those needs the pass that the register scan lacks for a blocked
+  layout of several elements per thread. Keeping the reread needs a proof
+  that no store reaches the source between the tile's load and the scan:
+  the statement's own store from other lanes and threads, which the lane
+  loop nest check would have to count against a read of the whole tile,
+  and stores of other statements and through other kernel arguments, the
+  proof that `cute-gather-rereads-loaded-tiles` waits for.
 - Pinned by: none.
 
 ## memory-op-facts-behind-new-axis
@@ -4655,6 +4740,77 @@ these labelled lines.
   `test/test_aot_autotuning.py` hold the design (the binding that exports
   last writes the file, which serves the calls of other shapes), and
   `test_dynamic_standalone_checks_baked_inputs` its two checks.
+
+## cute-packet-base-proof-places-views-on-the-stand-in
+
+- Area: the base-pointer proof of the CuTe backend's packets
+  (`CompileEnvironment.tensor_alignment_owner`,
+  `helion/_compiler/compile_environment.py`; `cute_tensor_base_is_aligned`,
+  `helion/_compiler/cute/memory_ops.py`, which the packet lowerings of the
+  backend read), for a tensor that the wrapper of a static-shape kernel
+  views at a storage offset of its own choosing in the storage of an input
+  that is itself a view at a nonzero storage offset.
+- What is wrong: the proof takes the base of a view that the wrapper derives
+  from an input as the input's base, whose residue the binding keys, plus
+  the difference of the two storage offsets in the trace. A static-shape
+  trace stands in for an input with a tensor at storage offset 0
+  (`CompileEnvironment._to_fake_tensor`), so that difference is the view's
+  offset from the start of the storage, not from the input. For a view
+  that is placed by its input's position (a slice, a `view`, an
+  `as_strided` at `x.storage_offset() + k`) the two are the same number.
+  For a view at an absolute offset they differ by the input's own offset:
+
+  ```python
+  @helion.kernel(
+      backend="cute",
+      static_shapes=True,
+      ignore_warnings=[helion.exc.TensorOperationInWrapper],
+  )
+  def column_sum(b):
+      v = b.as_strided((2048, 764), (768, 1), 5)
+      out = torch.empty([764], dtype=torch.float32, device=b.device)
+      for tile_c in hl.tile(764):
+          out[tile_c] = torch.sum(v[:, tile_c], 0)
+      return out
+
+  b = torch.randn(2048 * 768 + 8, device="cuda")[3:]
+  ```
+
+  `b` starts 12 bytes into its storage and `v` 20 bytes into it, which is 4
+  bytes into a 16-byte packet. The trace places `v` 20 bytes past `b`, the
+  binding's residue of `b` is 12, and the proof reads `(12 + 20) % 16 == 0`.
+  Codegen then takes the loads of `v` as 16-byte packets in every config
+  with `cute_vloop_sink` and four-element vectors on the tile, and the
+  first seed of `CuteStridedReductionHeuristic` is one (`block_sizes=[64]`,
+  `num_threads=[16, 8]`, `cute_vector_widths=[1, 4]`,
+  `reduction_loops=[128]`): its code has eight `_cute_load_v16b_if` loads
+  of `v`, and the call stops with `CUDA error: misaligned address`
+  (`CUDA_ERROR_MISALIGNED_ADDRESS`). Measured on `main` at `a5e5b3a09` on a
+  B200 with PyTorch 2.16.0a0 and driver 580.82.07; on CPU the same seed
+  renders the same eight loads there. With `b` the whole tensor the kernel
+  returns the sums.
+
+  The other readers of the proof place such a view the same way; this
+  packet is the one that was measured.
+- Since: on `main` when the entry was added.
+- Why deferred: the trace cannot tell the two kinds of view apart. With
+  the stand-in at offset 0 a slice of the input and an absolute view have
+  the same offset, and the proof is right for the first, which every slice
+  and `view` of an input is. A sound proof needs the input's storage
+  offset. One way is a guard on it for each input one of whose derived
+  views a packet's proof reads, as a TensorMap's view has it
+  (`tensor_descriptor_alignment_key`): that the input starts its storage,
+  or that its offset is a whole number of the widest packet. A binding
+  with such a view then binds, compiles and searches apart for the inputs
+  that fail the guard, and for those its derived views lose their packets
+  in every lowering that reads the proof, the slices included, whose
+  packets are right today. The other way moves the stand-in to the
+  input's offset, which is the change that
+  `dispatch-does-not-key-guarded-values` describes. Either changes the
+  bindings, the generated code and the timing of kernels that view an
+  input at an offset correctly today, across the lowerings that read the
+  proof.
+- Pinned by: none.
 
 ## dispatch-does-not-key-guarded-values
 

@@ -1,9 +1,9 @@
-"""A kernel, its config and a generated-code check shared by the
+"""Kernels, their config and a generated-code check shared by the
 ``cute_defer_tile_reduce`` test modules and the ``cute_tail_peel`` tests of
 sunk reduction nests: per-split column sums walked by an explicit row loop
 with masked loads (better-benchmark's BatchNorm backward partial sums, at
-test sizes), and the count of the cross-thread combines its device loops
-hold."""
+test sizes), column sums over a row loop whose bound is passed in, and the
+count of the cross-thread combines its device loops hold."""
 
 from __future__ import annotations
 
@@ -71,6 +71,29 @@ def split_column_sums_reference(
     a = a.view(splits, rows_per_split, n)
     b = b.view(splits, rows_per_split, n)
     return a.sum(1), (a * (b + 1.0)).sum(1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bounded_column_sums(x: torch.Tensor, limit: int) -> torch.Tensor:
+    """For each batch of ``x``, the column sums of its first ``limit`` rows,
+    carried from ``-0.0`` through a row loop whose bound is a runtime value:
+    with ``limit = 0`` the loop runs no tile and the carry stays ``-0.0``."""
+    batches, _rows, n = x.size()
+    out = torch.empty([batches, n], dtype=torch.float32, device=x.device)
+    for tile_b, tile_n in hl.tile([batches, n]):
+        acc = hl.full([tile_b, tile_n], -0.0, dtype=torch.float32)
+        for tile_r in hl.tile(limit):
+            acc = acc + torch.sum(x[tile_b, tile_r, tile_n].to(torch.float32), dim=1)
+        out[tile_b, tile_n] = acc
+    return out
+
+
+def bounded_column_sums_reference(x: torch.Tensor, limit: int) -> torch.Tensor:
+    """``bounded_column_sums`` in eager PyTorch, one row a trip."""
+    acc = torch.full([x.size(0), x.size(2)], -0.0, dtype=torch.float32, device=x.device)
+    for row in range(limit):
+        acc = acc + x[:, row].to(torch.float32)
+    return acc
 
 
 def _is_combine(node: ast.AST) -> bool:

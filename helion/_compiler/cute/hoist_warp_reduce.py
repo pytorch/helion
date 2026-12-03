@@ -1572,6 +1572,10 @@ def validate_cluster_reduce_placement(
             if isinstance(stmt, ast.For):
                 trips = _static_trip_count(stmt, constexpr_values)
                 inner_multi = multi_trip or trips is None or trips > 1
+            elif isinstance(stmt, ast.While):
+                # A device ``while`` repeats as often as its test says at
+                # run time.
+                inner_multi = True
             if inner_multi:
                 for sub in ast.walk(stmt):
                     if (

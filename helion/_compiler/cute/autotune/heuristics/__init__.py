@@ -510,6 +510,7 @@ def register_seed_facts(
     )
     return (
         computed_fragment_specialization_facts(env, device_ir)
+        | CuteRolledClusterPacketHeuristic.register_facts(env, device_ir)
         | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
         | CuteLaneSplitCtaRowHeuristic.register_facts(env, device_ir)
     )

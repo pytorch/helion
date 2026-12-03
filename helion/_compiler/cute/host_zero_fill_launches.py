@@ -21,7 +21,10 @@ stood, so stream order is the memset's and a host read of the tensor after
 the statement sees zeros exactly as before (11.31 us per call with a
 first-cut fill kernel against 11.98 with the memset).  A plain fill kernel
 is slower than the memset (12.29 us), so without ``cute_pdl`` the fills stay
-memsets.
+memsets.  So do the fills of a bundle of separately launched roots (ordered
+barrier phases, a materialized fission), whose wrapper allocates and fills
+the shared tensors once: no stage of it launches a fill kernel
+(``zero_fill_launches_apply``).
 
 Admitted fills: ``torch.zeros`` / ``torch.zeros_like`` / ``x.new_zeros``
 top-level host assignments whose value is a contiguous tensor on the
@@ -85,7 +88,10 @@ MAX_FILL_NUMEL = 2**31
 
 
 def zero_fill_launches_apply(
-    device_function: DeviceFunction, env: CompileEnvironment, config: Config
+    host: HostFunction,
+    device_function: DeviceFunction,
+    env: CompileEnvironment,
+    config: Config,
 ) -> bool:
     """Whether this kernel's host zero fills launch as dependent kernels:
     the kernel itself launches as a programmatic dependent (``cute_pdl``,
@@ -96,7 +102,20 @@ def zero_fill_launches_apply(
     this kernel's entry wait, and the entry launches its own kernels instead.
     (The native proofs of those plans require a fully covered output, whose
     zero fill ``lower_host_zero_fills`` has already dropped as dead, so in
-    practice such a kernel keeps no fill to rewrite.)"""
+    practice such a kernel keeps no fill to rewrite.)
+
+    Never in one stage of a bundle of separately launched roots
+    (``host.partial_program``: ordered barrier phases, a materialized
+    fission).  Every stage is generated from the whole host prelude, but the
+    tensors that prelude allocates are the bundle's: its wrapper allocates
+    and fills them once, ahead of the first stage, and passes them to every
+    stage (``materialized_fission_codegen._capture_allocations`` drops the
+    stage's own allocation statement, and would leave a fill launch
+    standing).  A fill launched by a later stage would zero what an earlier
+    stage stored: the partial products of a split-K phase ahead of the
+    launch that sums them."""
+    if host.partial_program:
+        return False
     if env.backend_name != "cute" or config.config.get("cute_pdl") is not True:
         return False
     capability = env.config_spec.target_device_capability

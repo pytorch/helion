@@ -28,6 +28,11 @@ Now:
   no bounds mask, so a partially filled row tile never reads rows past the
   tensor.  Static row lengths that do not divide the block take the same
   chunk-level forms instead of scalar accesses.
+* A packet store goes at the lane base of the reduction's coordinate, which
+  is on the stored tensor's stride-1 dim wherever the subscript has it
+  (``lane_packets._cute_register_reduction_unroll_vec_store``): last for
+  row-major rows, first for the rows of a column-major view, in the middle
+  ahead of a unit dim.
 """
 
 from __future__ import annotations
@@ -58,6 +63,7 @@ from helion._testing import code_and_output
 from helion._testing import import_example
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
+from helion._testing import skipIfRefEager
 from helion._testing.binding_state import with_binding_state
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
@@ -169,6 +175,42 @@ def _rms_norm_into_empty_strided(x: torch.Tensor) -> torch.Tensor:
         x_tile = x[tile_m, :].to(torch.float32)
         rms = torch.sqrt(torch.mean(x_tile * x_tile, dim=-1) + 1e-5)
         out[tile_m, :] = (x_tile / rms[:, None]).to(out.dtype)
+    return out
+
+
+def _column_sums_and_copy(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Column sums that also copy every column: the rows the roll walks are
+    the first coordinate of the store."""
+    m, n = x.size()
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        x_tile = x[:, tile_n].to(torch.float32)
+        dst[:, tile_n] = x_tile.to(dst.dtype)
+        out[tile_n] = torch.sum(x_tile, dim=0)
+    return out
+
+
+def _row_sums_and_copy(x: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+    """Row sums that also copy every row."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        x_tile = x[tile_m, :].to(torch.float32)
+        dst[tile_m, :] = x_tile.to(dst.dtype)
+        out[tile_m] = torch.sum(x_tile, dim=-1)
+    return out
+
+
+def _row_sums_and_copy_ahead_of_a_unit_dim(
+    x: torch.Tensor, dst: torch.Tensor
+) -> torch.Tensor:
+    """``_row_sums_and_copy`` into a tensor with a trailing unit dim."""
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        x_tile = x[tile_m, :].to(torch.float32)
+        dst[tile_m, :, 0] = x_tile.to(dst.dtype)
+        out[tile_m] = torch.sum(x_tile, dim=-1)
     return out
 
 
@@ -656,6 +698,47 @@ def test_dtype_punning_view_reads_its_owners_keyed_alignment(
     assert "_cute_store_u16_vec" in code
 
 
+def _dst_pointer(*coordinates: str) -> str:
+    return "dst.iterator + " + " + ".join(
+        f"cutlass.Int32({coordinate}) * cutlass.Int32(dst.layout.stride[{dim}])"
+        for dim, coordinate in enumerate(coordinates)
+    )
+
+
+@pytest.mark.parametrize("layout", ["row_major", "column_major", "unit_dim"])
+def test_packet_store_takes_the_lane_base_at_the_reduction_coordinate(
+    layout: str,
+) -> None:
+    # The roll's lanes run along the stored tensor's stride-1 dim, which the
+    # subscript has last for row-major rows, first for the rows of a
+    # column-major view and in the middle ahead of a unit dim (``torch.empty``
+    # gives both trailing dims of an ``(m, n, 1)`` tensor stride 1).  The
+    # 16-element packet goes at the lane base of that coordinate.  The flush
+    # used to put the lane base in the last coordinate whatever the layout
+    # and leave the reduction's own at the last element of the V-loop, which
+    # sent every packet of the other two layouts to a wrong address: 15
+    # elements off its alignment, and in column ``base`` of the column-major
+    # view, which has fewer columns than rows.
+    x = torch.empty((32, 64), dtype=torch.bfloat16)
+    if layout == "row_major":
+        fn, dst = _row_sums_and_copy, torch.empty_like(x)
+        pointer = _dst_pointer("indices_0", "reduction_lane_base_1")
+    elif layout == "unit_dim":
+        fn = _row_sums_and_copy_ahead_of_a_unit_dim
+        dst = torch.empty((32, 64, 1), dtype=torch.bfloat16)
+        pointer = _dst_pointer("indices_0", "reduction_lane_base_1", "0")
+    else:
+        fn, x = _column_sums_and_copy, x.t().contiguous()
+        dst = torch.empty((32, 64), dtype=torch.bfloat16).t()
+        pointer = _dst_pointer("reduction_lane_base_1", "indices_0")
+    bound, _arguments = _bind(_dynamic_kernel(fn, static_shapes=True), (x, dst))
+    code = bound.to_code(_rolled_config(bound, rows=4, threads=1, vec=16, chunk=32))
+    assert "for reduction_vec_lane_1 in cutlass.range_constexpr(16):" in code
+    assert [line.strip() for line in code.splitlines() if "dst.iterator" in line] == [
+        f"_cute_store_u16_vec({pointer}, _reduction_store_vals_0)"
+    ]
+
+
 def test_a_static_group_straddling_the_guard_is_guarded_whole() -> None:
     # The static ``k`` group's populate sweep runs between the two rolled ``n``
     # sweeps and its consume sweep after them.  Guarding only the ``n`` span
@@ -940,6 +1023,15 @@ def _row_max(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty([m], device=x.device, dtype=torch.float32)
     for tile_m in hl.tile(m):
         out[tile_m] = torch.amax(x[tile_m, :].to(torch.float32), dim=-1)
+    return out
+
+
+def _row_count(x: torch.Tensor) -> torch.Tensor:
+    """Sum of each row in int64: of a row of ones, the elements a roll reached."""
+    m, n = x.size()
+    out = torch.empty([m], device=x.device, dtype=torch.int64)
+    for tile_m in hl.tile(m):
+        out[tile_m] = torch.sum(x[tile_m, :].to(torch.int64), dim=-1)
     return out
 
 
@@ -1466,6 +1558,75 @@ class TestCuteDynamicVectorReduction(TestCase):
             self.assertIn("ir.VectorType.get([8], cutlass.Uint16.mlir_type)", code)
             self.assertIn(predicate, code)
             torch.testing.assert_close(bound(x), x.float().amax(dim=-1))
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    def test_packet_stores_off_the_last_coordinate_match_reference(self) -> None:
+        # The rows of a column-major view and the rows ahead of a unit dim
+        # take their packets along the first and the middle coordinate.  The
+        # 13 columns (or rows) run in tiles of 4, so the last tile holds one
+        # and masks its other threads.  Each destination is a view of a
+        # larger buffer of NaNs: every element of the view must hold its
+        # copy and the rest of the buffer must stay NaN (the packets used to
+        # go to other addresses, past the view).
+        x = torch.randn(13, 64, device=DEVICE, dtype=torch.bfloat16)
+        columns = torch.full((16, 64), float("nan"), device=DEVICE, dtype=x.dtype).t()
+        rows = torch.full((16, 64, 1), float("nan"), device=DEVICE, dtype=x.dtype)
+        for fn, source, buffer, dst, pointer in (
+            (
+                _column_sums_and_copy,
+                x.t().contiguous(),
+                columns,
+                columns[:, :13],
+                _dst_pointer("reduction_lane_base_1", "indices_0"),
+            ),
+            (
+                _row_sums_and_copy_ahead_of_a_unit_dim,
+                x,
+                rows,
+                rows[:13],
+                _dst_pointer("indices_0", "reduction_lane_base_1", "0"),
+            ),
+        ):
+            bound = _kernel(fn, static_shapes=True).bind((source, dst))
+            config = _rolled_config(bound, rows=4, threads=2, vec=8, chunk=32)
+            bound.set_config(config)
+            self.assertIn(f"_cute_store_u16_vec({pointer}, ", bound.to_code(config))
+            torch.testing.assert_close(
+                bound(source, dst), x.float().sum(dim=-1), atol=1e-4, rtol=1e-4
+            )
+            self.assertTrue(torch.equal(dst.reshape(source.shape), source))
+            self.assertEqual(
+                torch.isnan(buffer).sum().item(), buffer.numel() - source.numel()
+            )
+
+    @pytest.mark.cuda
+    @skipIfNotCUDA()
+    @skipIfRefEager("counts the elements the generated roll reaches")
+    def test_roll_reaches_the_last_chunk_below_int32(self) -> None:
+        # The roll's range is Int32, so its longest row ends with the last
+        # whole chunk below 2**31.  A longer row compiles as well, and the
+        # host function refuses its launch.  One byte of storage stands for
+        # a row (stride 0).
+        one = torch.ones((1, 1), device=DEVICE, dtype=torch.int8)
+        longest = 2**31 - 1024
+        kernel = _kernel(_row_count)
+        config = helion.Config(
+            block_sizes=[1], num_threads=[1, 128], reduction_loops=[1024]
+        )
+        row = one.expand(1, longest)
+        bound = kernel.bind((row,))
+        bound.set_config(config)
+        self.assertEqual(bound(row).item(), longest)
+        longer = one.expand(1, longest + 1)
+        bound = kernel.bind((longer,))
+        bound.set_config(config)
+        with self.assertRaisesRegex(
+            RuntimeError, f"^CuTe rolled reduction over {longest + 1} elements"
+        ) as raised:
+            bound(longer)
+        # The host function's own error, not a refusal to compile.
+        self.assertIs(type(raised.exception), RuntimeError)
 
 
 def _single_slot_group(loads: list[str], *uses: str) -> list[ast.stmt]:

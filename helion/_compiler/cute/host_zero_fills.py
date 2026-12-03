@@ -23,7 +23,8 @@ elements, so such a store writes a full prefix of every dimension. When one
 dimension is longer than its tile extent by a constant, a top-level host
 assignment after the device loops must fill exactly that remainder
 (``grad[:, -1, :] = 0`` after a loop over ``L = L_ADD_1 - 1`` rows); no host
-statement may read the tensor's values before that fill. Any view, atomic,
+statement may read the tensor's values before that fill, and no device load
+may read the tensor at all (see the last paragraph). Any view, atomic,
 masked or conditional store keeps the original fill.
 
 A dimension may also be indexed by a root tile's ``.id`` (a split-K
@@ -54,7 +55,11 @@ single dimension.
 Device loads of the tensor are admitted only from a later ``hl.barrier()``
 phase than every store: the grid-wide barrier orders the complete stores
 before the first read, exactly as it does for the original program. A load
-in the same phase as a store (or an earlier one) keeps the fill.
+in the same phase as a store (or an earlier one) keeps the fill.  So does a
+load from any phase when the stores leave a remainder to a host assignment:
+that assignment runs after the kernel, so the phase that loads reads the
+factory's zeros in the remainder (``tmp[-1] = 0`` after a kernel whose first
+phase stores ``tmp[:-1]`` and whose second phase loads ``tmp``).
 """
 
 from __future__ import annotations
@@ -795,8 +800,10 @@ def prove_host_zero_fills(
         if any(remainders):
             # One dimension may stop short of the tensor by a constant when a
             # host assignment after the device loops writes exactly that
-            # remainder, with no value read of the tensor in between.
-            if sum(1 for remainder in remainders if remainder) != 1:
+            # remainder, with no value read of the tensor in between: none on
+            # the host and none on the device, where a later phase's load
+            # runs before that assignment and reads the factory's zeros.
+            if load_phases or sum(1 for remainder in remainders if remainder) != 1:
                 continue
             fill = next(
                 (

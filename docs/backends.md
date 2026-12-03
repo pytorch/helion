@@ -114,15 +114,31 @@ forms and read the wrong elements. To gather from such a source, return the
 selected values from the Helion kernel and call PyTorch's
 `torch.gather` on that output, within each tile if the indices are tile-local.
 
-Ordinary nested CuTe loops use signed 32-bit counters. Literal bounds and
-the magnitude of an explicit step must fit; the step must be nonzero.
+Ordinary nested CuTe loops use signed 32-bit counters. Bounds and steps
+that are known at compile time (literals, static shapes, and the tunables
+and block sizes of the config) are checked then: a bound must fit, and a
+step must be nonzero and fit in magnitude.
+The counter is stepped once more after the last tile, and that value must
+fit as well when a range with known bounds and step has two or more
+tiles: with static shapes, a nested `hl.tile` over a row of `2**31 - 1`
+elements compiles with a block size of 1 and is rejected with a block
+size of 64, whose last tile would end at `2**31`.
+Two of these checks are for a loop that is entered and counts in 32 bits:
+the magnitude of a block size that is a number or a `block_sizes` entry,
+and the counter after the last tile. A range that is known to be empty,
+or to be inside a loop that is, passes them, and so does a gather's loop
+where it counts in 64 bits.
 When a gather reads its source tile again inside such a loop, CuTe also
 checks dynamic bounds and steps it cannot prove safe before entering the
-loop. Floating-point bounds convert toward zero; these checks reject NaN
+loop, and counts in 64 bits where the step after the last tile may not
+fit. Floating-point bounds convert toward zero; these checks reject NaN
 and infinity.
 
 Other ordinary nested loops can silently narrow runtime bounds and do not
-check a runtime step for zero. This applies with 8- or 16-bit storage
+check a runtime step for zero. Nor do they check where the last tile of a
+runtime range ends: when the counter's step after it passes `2**31 - 1`,
+the loop may never end, or may run further tiles at wrapped coordinates
+before it does. This applies with 8- or 16-bit storage
 indices, too: these counters still use 32 bits. For a
 short range with a large origin, pass its length and iterate from zero.
 If you need the absolute coordinate, add the origin in 64-bit arithmetic.

@@ -10,14 +10,19 @@ import numpy as np
 import pytest
 import torch
 
+pytest.importorskip("cutlass")
+
 import helion
 from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_codegen import cpu_bind
+from helion._testing.cute_offline import compile_offline
 from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
+from helion.autotuner.config_fragment import IntegerFragment
 import helion.language as hl
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 
 pytestmark = [
     pytest.mark.cpu_only,
@@ -262,3 +267,374 @@ def test_uint32_nested_tile_masks_lanes_at_the_signed_boundary(threads: int) -> 
             code, args, int32=np.int32, expected_writes=2
         )
     torch.testing.assert_close(got, torch.tensor([[-11, -11, 7, -11]] * 2))
+
+
+def test_static_nested_range_requires_a_representable_last_increment() -> None:
+    """The Int32 counter of a nested range takes one more step after the last
+    iteration.  A static range of several iterations is refused when that
+    step passes Int32: the counter would wrap below the stop, and the loop
+    would not end there.  A range of one iteration has no counter to step."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def fill(out, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(2):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def stepped(x, out, lo: hl.constexpr, hi: hl.constexpr, step: hl.constexpr):
+        for row in hl.grid(x.size(0)):
+            for col in hl.grid(lo, hi, step=step):
+                out[row, col] = x[row, col] + 1
+        return out
+
+    top = 2**31
+    # Two tiles: the counter leaves the second one at 2**31 + 2.
+    with pytest.raises(
+        helion.exc.BackendUnsupported, match="increment after its last iteration"
+    ):
+        _render(fill, torch.empty(2, 4), top - 6, top - 1)
+    # One tile, which the counter leaves at 2**31 - 1, the stop itself.
+    args = (torch.full((2, 4), -1.0), top - 5, top - 1)
+    code = _render(fill, *args)
+    assert f"range(cutlass.Int32({top - 5}), cutlass.Int32({top - 1})," in code
+    result, _ = execute_pointwise_thread_program(code, args)
+    torch.testing.assert_close(result, torch.full((2, 4), 7.0))
+    # One padded tile, whose step would pass Int32, is no loop in the device
+    # code: the DSL compiles a single static iteration to its body.
+    code = _render(fill, torch.empty(2, 4), top - 2, top - 1)
+    assert f"range(cutlass.Int32({top - 2}), cutlass.Int32({top - 1})," in code
+    # A bool is the integer it stands for.
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=rf"range\(0, {top - 1}, 4\): the counter's increment after",
+    ):
+        _render(fill, torch.empty(2, 4), False, top - 1)
+
+    # One byte of storage stands in for a row of 2**31 - 1 columns.
+    x = torch.zeros((1, 1), dtype=torch.int8).expand(1, top - 1)
+    # CuTe walks a descending range as an ascending one from its stop, so
+    # the counter of the second range passes Int32 at the range's start.
+    for lo, hi, step in ((0, top - 1, 3), (top - 2, -1, -3)):
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="increment after its last iteration"
+        ):
+            _render(stepped, x, x, lo, hi, step)
+    # The counters of these end at 2**31 - 2 and 2**31 - 3.
+    for lo, hi, step in ((0, top - 2, 3), (top - 3, -1, -3)):
+        code = _render(stepped, x, x, lo, hi, step)
+        assert (
+            f"range(cutlass.Int32({lo}), cutlass.Int32({hi}), cutlass.Int32({step}))"
+            in code
+        )
+
+
+def test_nested_block_size_must_fit_int32() -> None:
+    """A block size is the step of its range.  Past Int32 it is another step
+    once narrowed, Int32(2**31) being -2**31: the range is walked downwards
+    and the tiles it should run are skipped, whatever its bounds.  A range
+    that is known to be empty is left alone."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def one_tile(out, lo: hl.constexpr, hi: hl.constexpr, block: hl.constexpr):
+        for row in hl.grid(2):
+            for tile in hl.tile(lo, hi, block_size=block):
+                out[row] = tile.begin + 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def runtime_end(out, n, block: hl.constexpr):
+        for row in hl.grid(2):
+            for tile in hl.tile(0, n, block_size=block):
+                out[row] = tile.begin + 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def tunable_block(out):
+        width = hl.register_tunable("width", IntegerFragment(0, 2**31, 4))
+        for row in hl.grid(2):
+            for tile in hl.tile(0, 1, block_size=width):
+                out[row] = tile.begin + 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def tunable_gather(x, ids, out):
+        width = hl.register_tunable("width", IntegerFragment(1, 2**31, 4))
+        for row in hl.grid(2):
+            for tile in hl.tile(0, 1, block_size=width):
+                out[row, tile.index - tile.begin] = torch.gather(
+                    x[row, tile], 0, ids[row, tile]
+                )
+        return out
+
+    top = 2**31
+    marks = torch.zeros(2, dtype=torch.int32)
+    refused = pytest.raises(
+        helion.exc.BackendUnsupported, match="magnitude of the step must fit"
+    )
+    # The second begins below zero, where the counter's own step would fit.
+    for lo, hi in ((0, 1), (-1, 0)):
+        with refused:
+            _render(one_tile, marks, lo, hi, top)
+        assert "cutlass.Int32(_BLOCK_SIZE_1)" in _render(
+            one_tile, marks, lo, hi, top - 1
+        )
+    with refused:
+        _render(runtime_end, marks, 1, top)
+    assert "cutlass.Int32(_BLOCK_SIZE_1)" in _render(runtime_end, marks, 1, top - 1)
+    # No tile to run, with any step.
+    assert "cutlass.Int32(_BLOCK_SIZE_1)" in _render(one_tile, marks, 0, 0, top)
+
+    # A block size that the kernel takes from a tunable is an expression of
+    # the config, not a number: it is refused where it is resolved, and so
+    # is a value of zero, which would not advance the counter.
+    bound = cpu_bind(tunable_block, (marks,))
+    for width in (top, 0):
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="the step must be nonzero"
+        ):
+            bound.to_code(helion.Config(block_sizes=[], width=width))
+    assert "cutlass.Int32(_BLOCK_SIZE_1)" in bound.to_code(
+        helion.Config(block_sizes=[], width=4)
+    )
+    # A gather narrows such a block size as the range does.
+    bound = cpu_bind(
+        tunable_gather,
+        (
+            torch.tensor([[7.0], [9.0]]),
+            torch.tensor([[0], [0]]),
+            torch.full((2, 4), -1.0),
+        ),
+    )
+    with refused:
+        bound.to_code(helion.Config(block_sizes=[], width=top))
+    assert "gather_step = cutlass.Int64(cutlass.Int32(_BLOCK_SIZE_1))" in (
+        bound.to_code(helion.Config(block_sizes=[], width=4))
+    )
+
+
+def _loops_back(ptx: str) -> bool:
+    """Whether a branch of ``ptx`` goes to a label above it."""
+    labels: set[str] = set()
+    for line in ptx.splitlines():
+        words = line.strip().rstrip(";").split()
+        if len(words) == 1 and words[0].endswith(":"):
+            labels.add(words[0][:-1])
+        elif any(w.startswith("bra") for w in words) and words[-1] in labels:
+            return True
+    return False
+
+
+@pytest.mark.cpu_render(forbid_native=False)
+def test_single_static_iteration_compiles_without_a_loop(tmp_path: Path) -> None:
+    """What the refusal above exempts a range of one iteration for: compiled
+    the way a launch compiles it, offline, its tile is stored once and
+    nothing branches back, although the counter's step would pass Int32."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def fill(out, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(2):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    args = (torch.empty(2, 4), 2**31 - 2, 2**31 - 1)
+    bound = cpu_bind(fill, args)
+    source = bound.to_code(helion.Config(block_sizes=[]))
+    ptx = compile_offline(bound, args, source, tmp_path).ptx
+    assert "st.global" in ptx and "ret;" in ptx
+    assert not _loops_back(ptx)
+    assert _loops_back("$L__BB0_1:\n\tadd.s32 \t%r5, %r5, 4;\n\tbra.uni \t$L__BB0_1;")
+
+
+def test_nested_range_fixed_by_the_config_is_checked_as_a_literal_is() -> None:
+    """A tunable is a constant in the device code, like a literal: a range
+    with one is refused for the config whose value a literal would be
+    refused for."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def fill(out, lo: hl.constexpr):
+        hi = hl.register_tunable("hi", IntegerFragment(1, 2**31, 2**31 - 1))
+        for row in hl.grid(2):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def stepped(out):
+        step = hl.register_tunable("step", IntegerFragment(0, 2**31, 1))
+        for row in hl.grid(2):
+            for col in hl.grid(0, 4, step=step):
+                out[row, col] = 1
+        return out
+
+    top = 2**31
+    two_tiles = cpu_bind(fill, (torch.empty(2, 4), top - 6))
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=rf"range\({top - 6}, {top - 1}, 4\): the counter's increment after",
+    ):
+        two_tiles.to_code(helion.Config(block_sizes=[], hi=top - 1))
+    # A stop past Int32, which would narrow to -2**31.
+    with pytest.raises(helion.exc.BackendUnsupported, match="bounds and the magnitude"):
+        two_tiles.to_code(helion.Config(block_sizes=[], hi=top))
+    # Whole tiles under another value of the tunable, and one tile.
+    code = two_tiles.to_code(helion.Config(block_sizes=[], hi=top - 2))
+    assert f"range(cutlass.Int32({top - 6}), cutlass.Int32(cutlass.Int32(hi))," in code
+    one_tile = cpu_bind(fill, (torch.empty(2, 4), top - 5))
+    code = one_tile.to_code(helion.Config(block_sizes=[], hi=top - 1))
+    assert f"range(cutlass.Int32({top - 5}), cutlass.Int32(cutlass.Int32(hi))," in code
+
+    bound = cpu_bind(stepped, (torch.empty(2, 4),))
+    for step in (0, top):
+        with pytest.raises(
+            helion.exc.BackendUnsupported, match="the step must be nonzero"
+        ):
+            bound.to_code(helion.Config(block_sizes=[], step=step))
+    assert "cutlass.Int32(cutlass.Int32(step))" in bound.to_code(
+        helion.Config(block_sizes=[], step=3)
+    )
+
+
+def test_nested_range_that_never_runs_is_not_refused() -> None:
+    """The refusal is for a counter that is stepped.  A range inside a loop
+    that is known to have no iteration is not entered: the launcher starts
+    no CTA for an empty root, and the DSL drops an empty nested loop with
+    what is in it."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def under_root(out, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(out.size(0)):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def under_tunable_root(out, lo: hl.constexpr, hi: hl.constexpr):
+        rows = hl.register_tunable("rows", IntegerFragment(0, 2, 2))
+        for row in hl.grid(rows):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def under_shifted_root(out, lo: hl.constexpr, hi: hl.constexpr):
+        rows = hl.register_tunable("rows", IntegerFragment(1, 3, 3))
+        for row in hl.grid(1, rows):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = 7
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def under_nested(out, n: hl.constexpr, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(2):
+            for outer in hl.grid(n):
+                for tile in hl.tile(lo, hi, block_size=4):
+                    out[row, tile.index - tile.begin] = outer
+        return out
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def two_axes(out, n: hl.constexpr, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(2):
+            for outer, col in hl.grid([0, lo], [n, hi], [1, 4]):
+                out[row, col - lo] = outer
+        return out
+
+    top = 2**31
+    lo, hi = top - 6, top - 1  # Two tiles of four.
+    refused = pytest.raises(
+        helion.exc.BackendUnsupported, match="increment after its last iteration"
+    )
+    header = f"range(cutlass.Int32({lo}), cutlass.Int32({hi}),"
+    assert header in _render(under_root, torch.empty(0, 4), lo, hi)
+    with refused:
+        _render(under_root, torch.empty(2, 4), lo, hi)
+    # A root whose extent the config sets.
+    bound = cpu_bind(under_tunable_root, (torch.empty(2, 4), lo, hi))
+    assert header in bound.to_code(helion.Config(block_sizes=[], rows=0))
+    with refused:
+        bound.to_code(helion.Config(block_sizes=[], rows=2))
+    # A count that the host computes at launch is not known here: the range
+    # is refused although this root starts no CTA either.
+    bound = cpu_bind(under_shifted_root, (torch.empty(4, 4), lo, hi))
+    with refused:
+        bound.to_code(helion.Config(block_sizes=[], rows=1))
+    assert header in _render(under_nested, torch.empty(2, 4), 0, lo, hi)
+    with refused:
+        _render(under_nested, torch.empty(2, 4), 1, lo, hi)
+    # The first axis of a nested grid is its outer loop.
+    assert header in _render(two_axes, torch.empty(2, 8), 0, lo, hi)
+    with refused:
+        _render(two_axes, torch.empty(2, 8), 1, lo, hi)
+    # With the axes exchanged the wrapping counter is the outer one: it is
+    # stepped around an inner loop of no iteration.
+    with refused:
+        cpu_bind(two_axes, (torch.empty(2, 8), 0, lo, hi)).to_code(
+            helion.Config(block_sizes=[], loop_orders=[[1, 0]])
+        )
+
+
+@pytest.mark.cpu_render(reduction_smem_budget_bytes=232448)
+def test_nested_tile_block_must_end_its_extent_inside_int32() -> None:
+    """Whether a nested tile loop over a static extent near 2**31 can end
+    depends on its block size: the last tile's end, the extent rounded up to
+    whole blocks, is where the Int32 counter leaves the loop."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def row_sums(x):
+        m, n = x.size()
+        out = torch.empty([m], dtype=torch.float32, device=x.device)
+        for tile_m in hl.tile(m):
+            acc = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_n in hl.tile(n):
+                acc = acc + x[tile_m, tile_n].to(torch.float32).sum(-1)
+            out[tile_m] = acc
+        return out
+
+    top = 2**31
+    # One byte of storage stands in for the row.
+    byte = torch.zeros((1, 1), dtype=torch.int8)
+    longest = cpu_bind(row_sums, (byte.expand(1, top - 1),))
+    whole_blocks = cpu_bind(row_sums, (byte.expand(1, top - 64),))
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match=rf"range\(0, {top - 1}, 64\): the counter's increment after",
+    ):
+        longest.to_code(helion.Config(block_sizes=[1, 64]))
+    # A block of one ends at the extent itself, and 2**31 - 64 is 64s.
+    for bound, extent, block in ((longest, top - 1, 1), (whole_blocks, top - 64, 64)):
+        code = bound.to_code(helion.Config(block_sizes=[1, block]))
+        assert (
+            f"for tile_offset_1 in range(cutlass.Int32(0), cutlass.Int32({extent})"
+            in code
+        )
+
+
+def test_gather_widens_a_static_range_whose_last_increment_passes_int32() -> None:
+    """The range that an ordinary nested loop is refused for compiles around
+    a gather, which gives its loop an Int64 counter."""
+
+    @helion.kernel(backend="cute", static_shapes=True)
+    def gather(x, ids, out, lo: hl.constexpr, hi: hl.constexpr):
+        for row in hl.grid(2):
+            for tile in hl.tile(lo, hi, block_size=4):
+                out[row, tile.index - tile.begin] = torch.gather(
+                    x[row, tile], 0, ids[row, tile]
+                )
+        return out
+
+    top = 2**31
+    code = _render(
+        gather,
+        torch.tensor([[7.0], [9.0]]),
+        torch.tensor([[0], [3]]),
+        torch.full((2, 4), -1.0),
+        top - 6,
+        top - 1,
+    )
+    assert (
+        f"for gather_counter in range(cutlass.Int64(cutlass.Int32({top - 6})), "
+        f"cutlass.Int64(cutlass.Int32({top - 1})), 4):" in code
+    )
+    assert "tile_offset_1 = cutlass.Int32(gather_counter)" in code
