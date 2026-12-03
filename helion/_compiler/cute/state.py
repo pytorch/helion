@@ -101,6 +101,7 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .warp_row_unroll import WarpRowUnroll
 
 
@@ -389,6 +390,16 @@ class CuteTcgen05State:
     rejected_fragment_epilogue_plans: set[tuple[Node, int, int, int]] = (
         dataclasses.field(default_factory=set)
     )
+    # The row-reduction sinks (``tcgen05.row_reduction``) of each registered
+    # matmul, in graph order, the sink of each store and owned node, and the
+    # sink stores whose accumulator walk was emitted.
+    row_reduction_sinks: dict[Node, tuple[Tcgen05RowReductionSink, ...]] = (
+        dataclasses.field(default_factory=dict)
+    )
+    row_reduction_sink_of: dict[Node, Tcgen05RowReductionSink] = dataclasses.field(
+        default_factory=dict
+    )
+    emitted_row_reduction_stores: set[Node] = dataclasses.field(default_factory=set)
     matmul_plan: CuteTcgen05MatmulPlan | None = None
     # The FX graph of the K loop whose product registered ``matmul_plan``.
     matmul_plan_graph: torch.fx.Graph | None = None

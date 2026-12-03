@@ -3259,7 +3259,9 @@ def _normalize_dense_aligned_n(
             "have none); or, with tcgen05_cluster_m=1, the single-CTA tile "
             "(one_cta_aligned_n_plan): a plain 16-bit GEMM over whole 64- or "
             "128-row M tiles and whole K tiles of 64 or 128, N at least one "
-            "tile wide, the default epilogue tile and a persistent pid type"
+            "tile wide, the default epilogue tile and a persistent pid type; "
+            "either tile with each row-reduction sink's partial buffer "
+            "holding one column per physical N tile"
         )
     surface = (
         facts._one_cta_aligned_n_surface

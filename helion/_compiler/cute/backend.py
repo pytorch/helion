@@ -2394,8 +2394,15 @@ class CuteBackend(Backend):
         operand_env: Mapping[torch.fx.Node, object],
     ) -> object | None:
         from .device_state import DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
+        from .device_state import DEFERRED_TCGEN05_ROW_REDUCTION
 
         cute_state = cg.device_function.cute_state
+        if cute_state.tcgen05.matmul_fx_nodes and node.op == "call_function":
+            sink = cute_state.tcgen05_row_reduction_sink(
+                cg.device_function.codegen.codegen_graphs, node
+            )
+            if sink is not None and node in sink.owned:
+                return DEFERRED_TCGEN05_ROW_REDUCTION
         if cute_state.has_tcgen05_fragment_epilogue_plan:
             if cute_state.is_deferred_tcgen05_fragment_epilogue_node(node):
                 return DEFERRED_TCGEN05_FRAGMENT_EPILOGUE

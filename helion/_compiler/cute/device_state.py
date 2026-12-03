@@ -34,6 +34,7 @@ if TYPE_CHECKING:
     import torch
     from torch.fx.node import Node
 
+    from ..device_ir import GraphInfo
     from .aux_tensor import Tcgen05AuxTensorDescriptor
     from .cache_policy_loads import CachePolicy
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
@@ -48,6 +49,7 @@ if TYPE_CHECKING:
     from .published_scalars import PublishedScalarRequest
     from .register_producers import RegisterProducerRequest
     from .signed_bitfield import SignedBytePacket
+    from .tcgen05.row_reduction import Tcgen05RowReductionSink
     from .tcgen05_lifecycle import Tcgen05LifecycleContext
 
 
@@ -762,6 +764,11 @@ def is_deferred_tcgen05_fragment_epilogue(value: object) -> bool:
     return value is DEFERRED_TCGEN05_FRAGMENT_EPILOGUE
 
 
+# Stand-in codegen result for a node of a tcgen05 row-reduction sink, which
+# the sink's store emits (``tcgen05.row_reduction``).
+DEFERRED_TCGEN05_ROW_REDUCTION = object()
+
+
 class CuteDeviceFunctionState:
     """CuTe-owned state for one DeviceFunction codegen instance.
 
@@ -875,6 +882,23 @@ class CuteDeviceFunctionState:
     def is_deferred_tcgen05_fragment_epilogue_node(self, node: Node) -> bool:
         plan = self.tcgen05.fragment_epilogue_plan
         return plan is not None and node in plan.owned_nodes
+
+    def tcgen05_row_reduction_sink(
+        self, graphs: Sequence[GraphInfo], node: Node
+    ) -> Tcgen05RowReductionSink | None:
+        """The row-reduction sink of a registered tcgen05 matmul whose store
+        or owned node ``node`` is. A matmul registers before its epilogue
+        lowers, so the sinks of each are analyzed once, when first asked."""
+        from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
+
+        tcgen05 = self.tcgen05
+        for anchor in tcgen05.matmul_fx_nodes - tcgen05.row_reduction_sinks.keys():
+            sinks = tcgen05_row_reduction_sinks(graphs, anchor)
+            tcgen05.row_reduction_sinks[anchor] = sinks
+            for sink in sinks:
+                for owned in (sink.store, *sink.owned):
+                    tcgen05.row_reduction_sink_of[owned] = sink
+        return tcgen05.row_reduction_sink_of.get(node)
 
     def veto_collective_lane_loop_suppression(self) -> None:
         self.lanes.collective_lane_loop_suppression_vetoed = True

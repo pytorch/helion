@@ -162,6 +162,7 @@ from .tcgen05.knobs import cluster_m_knob
 from .tcgen05.knobs import cluster_n_knob
 from .tcgen05.knobs import epi_subtile_n_knob
 from .tcgen05.knobs import int_knob
+from .tcgen05.row_reduction import tcgen05_row_reduction_sinks
 from .tcgen05_config import facts
 from .tcgen05_config import knobs
 from .tcgen05_config import parse_tcgen05_grouped_static_problem_signature
@@ -8599,6 +8600,33 @@ def _trace_mma_to_stores(
     epilogue writes, for its store protocol, TMA legality and C rings. The
     adoption's alias proof reads the bound arguments, so a kernel with such
     a store must be traced inside its host function."""
+    stores = _trace_mma_tile_stores(mma_node, graphs)
+    if not stores:
+        return None
+    # A store of epilogue inputs alone beside the accumulator's
+    # (``out1[tile] = in2[tile].to(torch.float32)``) is one of the epilogue's
+    # output stores: it walks the same subtiles with its own C ring, waits
+    # for the accumulator as the first store and releases it as the last.
+    traced = tuple(stores)
+    return traced + tuple(
+        store
+        for store, _chain in tcgen05_aux_only_epilogue_stores(graphs, mma_node, traced)
+    )
+
+
+def tcgen05_sinks_only(graphs: list[GraphInfo], mma_node: Node) -> bool:
+    """Whether every store ``mma_node``'s accumulator reaches is one of its
+    row-reduction sinks (``tcgen05.row_reduction``): an epilogue that stores
+    no tile."""
+    return _trace_mma_tile_stores(mma_node, graphs) == set() and bool(
+        tcgen05_row_reduction_sinks(graphs, mma_node)
+    )
+
+
+def _trace_mma_tile_stores(mma_node: Node, graphs: list[GraphInfo]) -> set[Node] | None:
+    """The stores ``mma_node``'s accumulator reaches through traced ops, its
+    row-reduction sinks left out; ``None`` past an op the trace does not
+    follow."""
     import operator
 
     from ...language import _tracing_ops
@@ -8621,6 +8649,13 @@ def _trace_mma_to_stores(
     if mma_node.graph not in graph_id_of:
         return None
 
+    # A row-reduction sink is an epilogue site but no tile store: the trace
+    # ends at its reduction.
+    sink_nodes = {
+        node
+        for sink in tcgen05_row_reduction_sinks(graphs, mma_node)
+        for node in sink.owned
+    }
     stores: set[Node] = set()
     visited: set[Node] = set()
     stack: list[Node] = [mma_node]
@@ -8630,6 +8665,8 @@ def _trace_mma_to_stores(
             continue
         visited.add(cur)
         for user in cur.users:
+            if user in sink_nodes:
+                continue
             if user.op == "output":
                 graph_id = graph_id_of.get(cur.graph)
                 if graph_id is None:
@@ -8668,18 +8705,7 @@ def _trace_mma_to_stores(
                 stack.append(user)
                 continue
             return None
-
-    if not stores:
-        return None
-    # A store of epilogue inputs alone beside the accumulator's
-    # (``out1[tile] = in2[tile].to(torch.float32)``) is one of the epilogue's
-    # output stores: it walks the same subtiles with its own C ring, waits
-    # for the accumulator as the first store and releases it as the last.
-    traced = tuple(stores)
-    return traced + tuple(
-        store
-        for store, _chain in tcgen05_aux_only_epilogue_stores(graphs, mma_node, traced)
-    )
+    return stores
 
 
 def _trace_mma_to_store_dtypes(
@@ -8822,6 +8848,12 @@ def _analyze_mma_output_stores(
                 explicit_epi_tile_compatible=False,
                 output_column_major=False,
                 requires_fragment_epilogue=True,
+            )
+        if tcgen05_sinks_only(graphs, mma_node):
+            # Row-reduction sinks alone: no output tile, so neither an
+            # explicit epilogue tile nor the TMA-store direct-entry path.
+            return _MmaOutputStoreAnalysis(
+                explicit_epi_tile_compatible=False, output_column_major=False
             )
         return None
     env = CompileEnvironment.current()
@@ -11804,8 +11836,13 @@ def plan_tcgen05_pipeline(
             for store in tcgen05_traced_output_stores
         )
     )
+    # An epilogue of row-reduction sinks alone stores no tile: no D TensorMap.
+    tcgen05_sinks_only_value = fx_node is not None and tcgen05_sinks_only(
+        cg.codegen_graphs, fx_node
+    )
     tcgen05_use_tma_store_epilogue = (
         mma_impl == "tcgen05"
+        and not tcgen05_sinks_only_value
         and (row_union_plan is None or row_profile is not None)
         and tcgen05_use_tma_pipeline
         and not prefer_simt_narrow_store
@@ -14879,8 +14916,14 @@ def _emit_mma_pipeline(
         )
         df.cute_state.tcgen05.matmul_fx_nodes.add(fx_node)
         # Every output store this accumulator reaches (``None`` when the
-        # fanout is untraced, which the store lowering limits to one store).
+        # fanout is untraced, which the store lowering limits to one store),
+        # then its row-reduction sinks: epilogue sites without a C ring.
         tcgen05_output_stores_value = plan.tcgen05_traced_output_stores
+        if sinks := tcgen05_row_reduction_sinks(cg.codegen_graphs, fx_node):
+            tcgen05_output_stores_value = (
+                *(tcgen05_output_stores_value or ()),
+                *(sink.store for sink in sinks),
+            )
         aux_tensor_descriptors_value = discover_tcgen05_aux_tensor_descriptors(
             cg, fx_node
         )
@@ -15014,8 +15057,9 @@ def _emit_mma_pipeline(
             and plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_is_two_cta
             and not aux_tensor_descriptors_value
-            and tcgen05_output_stores_value is not None
-            and len(tcgen05_output_stores_value) == 1
+            # one tile store; its row-reduction sinks allocate no C ring
+            and plan.tcgen05_traced_output_stores is not None
+            and len(plan.tcgen05_traced_output_stores) == 1
             and plan.input_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
             and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
         )
@@ -15459,9 +15503,11 @@ def _emit_mma_pipeline(
             and plan.tcgen05_static_full_tiles
             and plan.tcgen05_use_tma_store_epilogue
             and plan.tcgen05_m_subtile_count == 1
+            # one tile store; the accumulator's last site frees TMEM, whether
+            # that store or a row-reduction sinks' walk
             and (
-                tcgen05_output_stores_value is None
-                or len(tcgen05_output_stores_value) == 1
+                plan.tcgen05_traced_output_stores is None
+                or len(plan.tcgen05_traced_output_stores) == 1
             )
             and plan.knobs.c_store_mode == TCGEN05_C_STORE_MODE_NORMAL
             and plan.knobs.epilogue_layout == TCGEN05_EPILOGUE_LAYOUT_NORMAL

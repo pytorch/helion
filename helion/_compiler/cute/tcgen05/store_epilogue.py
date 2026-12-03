@@ -813,6 +813,16 @@ def _codegen_cute_store_tcgen05_tile(
     # only after every store has read TMEM, preventing the next persistent
     # tile's producer from overwriting the stage during fanout. The matmul
     # drain / TMEM-free teardown is emitted once.
+    # A row-reduction sinks' walk (``tcgen05.row_reduction``) may claim the
+    # accumulator's first site: this store then skips the accumulator wait
+    # but still names the plan's TMA store descriptor, which only a second
+    # tile store renames.
+    after_tile_store = any(
+        site is None
+        or df.cute_state.tcgen05_row_reduction_sink(state.codegen.codegen_graphs, site)
+        is None
+        for site in df.cute_state.tcgen05.emitted_store_nodes.get(id(tcgen05_value), ())
+    )
     is_secondary_store, is_final_store = df.cute_state.claim_tcgen05_store_site(
         tcgen05_value, store_node
     )
@@ -844,7 +854,7 @@ def _codegen_cute_store_tcgen05_tile(
         raise exc.BackendUnsupported(
             "cute", "tcgen05 fragment epilogues require one output store"
         )
-    if is_secondary_store and tcgen05_value.use_tma_store_epilogue:
+    if after_tile_store and tcgen05_value.use_tma_store_epilogue:
         tcgen05_value = dataclasses.replace(
             tcgen05_value,
             tma_store_atom=df.new_var("tcgen05_tma_store_atom"),
@@ -4931,8 +4941,22 @@ def _codegen_cute_store_tcgen05_tile(
     # variant below that drops, splits or duplicates the t2r region is
     # excluded there, so the free is emitted exactly once and the post-loop
     # teardown (``render_store_post_loop_lines``) skips its own.
+    # The sites beside one tile store may be row-reduction sinks, which store
+    # no tile: the accumulator's last site frees TMEM, this store or the
+    # sinks' walk.
+    tile_store_fanout = has_store_fanout and (
+        tcgen05_value.output_stores is None
+        or sum(
+            df.cute_state.tcgen05_row_reduction_sink(
+                state.codegen.codegen_graphs, store
+            )
+            is None
+            for store in tcgen05_value.output_stores
+        )
+        > 1
+    )
     assert not tcgen05_lifecycle.free_tmem_in_epilogue or not (
-        has_store_fanout
+        tile_store_fanout
         or has_store_warp
         or compact_fragment_store
         or diagnose_skip_epilogue_store

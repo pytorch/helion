@@ -48,6 +48,11 @@ class DenseGemmFacts:
     # operands; ``shape`` is one matrix's), None for a rank-2 GEMM: its tiles
     # stop at each matrix's edges, as the batch is its own TMA dim.
     batch: int | None = None
+    # The row-reduction sinks' hand-off on the bm=128 CTA pair.
+    exchange_bytes: int = 0
+    # Each row-reduction sink's partial columns, which an aligned-N tile
+    # must take (``pipeline_smem.row_reduction_partials_take``).
+    row_reduction_partials: tuple[int | None, ...] = ()
 
     @property
     def matrices(self) -> int:
@@ -161,6 +166,8 @@ def prove_dense_gemm_facts(
         plain_epilogue=not gemm.chain.steps,
         rhs_k_major=base.rhs_k_major,
         leading_batch=leading_batch,
+        exchange_bytes=gemm.exchange_bytes,
+        row_reduction_partials=gemm.row_reduction_partials,
     )
 
 

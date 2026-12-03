@@ -670,6 +670,12 @@ def default_layout_smem_bytes(
         + stage_bytes
         + aux_ring_bytes
         + mailbox_bytes
+        # the bm=128 pair's row-reduction hand-off
+        + (
+            state.pipeline_smem_facts.exchange_bytes
+            if state.pipeline_smem_facts is not None and cluster_m == 2 and bm == 128
+            else 0
+        )
         + tcgen05_fixed_smem_overhead_bytes(
             ab_stages=ab_stages, acc_stages=acc_stages, cluster_m=cluster_m
         )

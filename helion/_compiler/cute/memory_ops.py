@@ -3540,6 +3540,48 @@ def _try_splice_tcgen05_aux_only_epilogue(
     return ast.Constant(value=None)
 
 
+def _try_codegen_tcgen05_row_reduction(state: CodegenState) -> ast.AST | None:
+    """Emit the store of a tcgen05 row-reduction sink (``tcgen05.row_reduction``).
+
+    The first sink store of an accumulator emits the walk that stores every
+    sink of it in its graph; the later ones find their store emitted.
+    """
+    from .tcgen05.row_reduction_epilogue import codegen_tcgen05_row_reductions
+
+    cute_state = state.device_function.cute_state
+    store = state.fx_node
+    if store is None or not cute_state.tcgen05.matmul_fx_nodes:
+        return None
+    sink = cute_state.tcgen05_row_reduction_sink(state.codegen.codegen_graphs, store)
+    if sink is None or sink.store is not store:
+        return None
+    emitted = cute_state.tcgen05.emitted_row_reduction_stores
+    if store not in emitted:
+        group = [
+            other
+            for other in cute_state.tcgen05.row_reduction_sinks[sink.anchor]
+            if other.store.graph is store.graph and other.store not in emitted
+        ]
+        result_var = cute_state.tcgen05.matmul_fx_node_result_vars[sink.anchor]
+        value = cute_state.get_tcgen05_store_value(
+            state.device_function.variable_aliases(result_var)
+        )
+        if value is None:
+            raise exc.BackendUnsupported(
+                "cute", "tcgen05 row-reduction store has no matmul epilogue"
+            )
+        for statement in codegen_tcgen05_row_reductions(state, group, value):
+            state.add_statement(statement)
+        emitted.update(other.store for other in group)
+        # The chain's scalar lowering read the accumulator placeholder; the
+        # walk recomputes it from TMEM.
+        for other in group:
+            state.codegen.allow_dead_assignments_owned_by_nodes(
+                _spliced_value_nodes(other.value, other.chain)
+            )
+    return ast.Constant(value=None)
+
+
 def _try_codegen_tcgen05_fragment_epilogue(
     state: CodegenState,
     tensor: object,
@@ -3838,6 +3880,8 @@ def _(state: CodegenState) -> ast.AST:
                 state, tensor, subscript, state.ast_arg(2), rebound
             )
             raw_value = exchanged
+    if (row_reduction := _try_codegen_tcgen05_row_reduction(state)) is not None:
+        return row_reduction
     if (
         planned := _try_codegen_tcgen05_fragment_epilogue(
             state, tensor, subscript, ast_subscript, extra_mask
