@@ -1399,6 +1399,62 @@ class TestFragmentNax(unittest.TestCase):
         self.assertIn("simdgroup_multiply_accumulate(", msl)
         self.assertNotIn("matmul2d", msl)
 
+    def test_shared_rhs(self) -> None:
+        """A dequantized weight shared through threadgroup tiles
+        (``metal_fragment_share``): 4-bit codes at group 32, 5- and 6-bit
+        ones, which straddle words, at groups 64 and 128, M tails (100, 77
+        and 300 rows), 2 and 4 SIMD groups splitting the rows, 32- and
+        64-deep K tiles (one and two steps) and a bfloat x, against float64
+        with the weight rounded to x's dtype, and against the same tiles
+        unshared (the group transposed, each SIMD group building its own
+        weight elements), whose K order the 32-deep tiles keep: equal
+        outputs; and a persistent launch over an odd count of K tiles.  The
+        tiles are written and read four elements at a time (vector stores
+        and loads)."""
+        cases = [
+            (4, 32, 100, 256, 512, [64, 64, 32], 4, torch.float16, True),
+            (6, 128, 77, 192, 512, [64, 64, 32], 4, torch.float16, True),
+            (5, 64, 64, 128, 256, [32, 64, 32], 2, torch.float16, False),
+            (6, 128, 300, 256, 1024, [128, 64, 64], 4, torch.float16, False),
+            (4, 32, 96, 128, 512, [64, 64, 32], 4, torch.bfloat16, False),
+        ]
+        for bits, group, rows, n, k, blocks, split, dtype, unshared in cases:
+            with self.subTest(bits=bits, group=group, rows=rows, blocks=blocks):
+                x, *weight = affine_args(bits, group, rows, n, k, DEVICE)
+                args = (x.to(dtype), *weight)
+                config = fragment_config(
+                    blocks, metal_fragment_row_split=split, metal_fragment_share=True
+                )
+                out, msl = _run(affine_mm_f16, args, config)
+                # The output rounds to x's dtype: bfloat keeps 8 bits.
+                tol = 2e-3 if dtype == torch.float16 else 1e-2
+                self._close(out, affine_reference(args, dtype), tol=tol)
+                self._assert_nax(msl)
+                self.assertFalse(fragment_transposed(msl))
+                self.assertIn("_frag_share[", msl)
+                self.assertIn("_sv = ", msl)
+                if unshared:
+                    plain, plain_msl = _run(
+                        affine_mm_f16,
+                        args,
+                        fragment_config(blocks, metal_fragment_row_split=split),
+                    )
+                    self.assertTrue(fragment_transposed(plain_msl))
+                    self.assertTrue(torch.equal(out, plain))
+        with self.subTest(persistent=True):
+            # Threadgroups that run the K loop once per output tile, over 3
+            # K tiles: the runs' phase, not the K tile, alternates the tiles.
+            args = affine_args(4, 32, 1024, 1024, 96, DEVICE)
+            config = fragment_config(
+                [64, 64, 32],
+                metal_fragment_row_split=4,
+                metal_fragment_share=True,
+                pid_type="persistent_blocked",
+                num_sm_multiplier=1,
+            )
+            out, _ = _run(affine_mm_f16, args, config)
+            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+
     def test_code_windows(self) -> None:
         """3-, 5- and 6-bit codes, which straddle words, on the 16x16 atom:
         in lane order (``fragment_mma._lane_order``) a lane's run of codes

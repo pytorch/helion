@@ -71,6 +71,17 @@ METAL_FRAGMENT_ROW_SPLIT_CHOICES = (1, 2, 4, 8)
 #: coalesced loads; off, the default, as before the key.
 METAL_FRAGMENT_STAGE = "metal_fragment_stage"
 
+#: Whether the SIMD groups that split a fragment grid's rows
+#: (``metal_fragment_row_split``) share a matmul's computed rhs, a
+#: dequantized weight, through one threadgroup tile: each builds some of a
+#: step's B fragments, as it would for itself, into the tile, and all read
+#: them back (``fragment_mma.can_share``), so each element is built once per
+#: threadgroup, and the group keeps the lhs view as the MMA's A, its rows (M)
+#: split, rather than the SIMD groups splitting the rhs's rows and each
+#: reloading the lhs.  One barrier per K tile, over two alternating tiles;
+#: off, the default, as before the key.
+METAL_FRAGMENT_SHARE = "metal_fragment_share"
+
 #: How an ``hl.barrier()`` between two roots orders them where each phase-1
 #: tile reads only its own tile's phase-0 results (``tile_completion.py``):
 #: ``"per_tile"``, the default, runs a tile's phase-1 task in the phase-0
@@ -133,6 +144,21 @@ class MetalKernelFacts:
     #: ``metal_fragment_stage`` can load from a threadgroup tile
     #: (``fragment_mma.can_stage``).
     fragment_staging: bool = False
+    #: Whether a fragment matmul's computed rhs is one the SIMD groups
+    #: splitting the rows can share (``metal_fragment_share``,
+    #: ``fragment_mma.can_share``).
+    fragment_sharing: bool = False
+    #: Under ``metal_fragment_share``, the block the grid rows lie over then,
+    #: every matmul's M (``fragment_mma.row_block``), and its static extent
+    #: (None when known only at runtime), as ``fragment_row_block`` and
+    #: ``fragment_row_extent`` give them unshared; None when not every
+    #: matmul can share or their M blocks differ.
+    fragment_share_rows: tuple[int, int | None] | None = None
+    #: Every fragment matmul's N block and K block, None for one over a ``:``
+    #: K (``fragment_mma.whole_k``, whose extent ``fragment_share_rows``
+    #: checks), whose config tiles decide whether a shared run takes the
+    #: 16x16 atom (``_fit_share``).
+    fragment_share_tiles: tuple[tuple[int, int | None], ...] = ()
     #: Whether the kernel's ``hl.barrier()`` separates two roots, one per
     #: phase, which ``metal_barrier`` can order per tile.
     tile_barrier: bool = False
@@ -210,6 +236,11 @@ def metal_fragment_hoist(config: Mapping[str, object]) -> bool:
 def metal_fragment_stage(config: Mapping[str, object]) -> bool:
     """The config's ``metal_fragment_stage``, False when it has none."""
     return config.get(METAL_FRAGMENT_STAGE, False) is True
+
+
+def metal_fragment_share(config: Mapping[str, object]) -> bool:
+    """The config's ``metal_fragment_share``, False when it has none."""
+    return config.get(METAL_FRAGMENT_SHARE, False) is True
 
 
 def metal_fragment_row_split(config: Mapping[str, object]) -> int:
@@ -556,12 +587,21 @@ def fit_threads(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     config["num_threads"] = counts
 
 
-def fits_row_split(facts: MetalKernelFacts, block: int, split: int) -> bool:
+def fits_row_split(
+    facts: MetalKernelFacts, block: int, split: int, share: bool = False
+) -> bool:
     """Whether ``split`` SIMD groups each take whole 8-row fragments of the
     grid rows an op over a row block of ``block`` holds
     (``fragment_mma.fragment_grid``): the block cut to the row block's
-    extent (:func:`op_dim`), not the block itself."""
-    rows = op_dim(block, facts.fragment_row_extent) // 8
+    extent (:func:`op_dim`), not the block itself; under
+    ``metal_fragment_share`` (``share``), whole 16-row blocks of M
+    (``fragment_share_rows``), which the 16x16 atom a shared run takes needs
+    (``fragment_mma.nax_refusal``)."""
+    if share:
+        assert facts.fragment_share_rows is not None
+        rows = op_dim(block, facts.fragment_share_rows[1], 16) // 16
+    else:
+        rows = op_dim(block, facts.fragment_row_extent) // 8
     return rows > 0 and rows % split == 0
 
 
@@ -586,6 +626,11 @@ def _fit_row_split(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     the block or the split don't land on configs codegen refuses."""
     facts = kernel_facts(config_spec)
     block_id = facts.fragment_row_block
+    share = metal_fragment_share(config) and facts.fragment_share_rows is not None
+    if share:
+        # The rows a shared rhs's groups split (``fragment_mma.can_share``).
+        assert facts.fragment_share_rows is not None
+        block_id = facts.fragment_share_rows[0]
     split = config.get(METAL_FRAGMENT_ROW_SPLIT)
     blocks = config.get("block_sizes")
     if (
@@ -600,13 +645,54 @@ def _fit_row_split(config_spec: ConfigSpec, config: dict[str, object]) -> None:
     fits = [
         w
         for w in METAL_FRAGMENT_ROW_SPLIT_CHOICES
-        if w <= split and fits_row_split(facts, size, w)
+        if w <= split and fits_row_split(facts, size, w, share)
     ]
     best = max(fits, default=1)
-    if best == 1:
+    if share and best == 1:
+        # No split leaves each SIMD group whole 16-row blocks of M: unshared,
+        # the rows lie over the other block again.
+        config.pop(METAL_FRAGMENT_SHARE, None)
+        _fit_row_split(config_spec, config)
+    elif best == 1:
         config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
     else:
         config[METAL_FRAGMENT_ROW_SPLIT] = best
+
+
+def _fit_share(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Drop a searched config's ``metal_fragment_share`` where codegen would
+    refuse it, before :func:`_fit_row_split` fits the split to the rows it
+    leaves: without a row split, where not every matmul can share, or off
+    the 16x16 atom (``fragment_mma.nax_refusal``): the GPU's or the
+    operands', or a matmul's N tile not whole 16-column blocks or its K
+    tile one the atom refuses (``fragment_mma.k_tile_refusal``; a ``:`` K's,
+    ``fragment_share_rows`` checks)."""
+    # fragment_mma imports this module.
+    from .fragment_mma import ATOM_NAX
+    from .fragment_mma import k_tile_refusal
+
+    facts = kernel_facts(config_spec)
+    if not metal_fragment_share(config):
+        return
+    blocks = config.get("block_sizes")
+    valid = config_spec.block_sizes.valid_block_ids()
+
+    def size(block: int) -> int | None:
+        if block not in valid or not isinstance(blocks, list):
+            return None
+        return int(cast("int", config_spec.block_sizes.config_get(blocks, block, 1)))
+
+    tiles = [
+        (size(n), None if k is None else size(k)) for n, k in facts.fragment_share_tiles
+    ]
+    if (
+        metal_fragment_row_split(config) == 1
+        or not facts.fragment_nax
+        or facts.fragment_share_rows is None
+        or any(n is not None and n % 16 for n, _ in tiles)
+        or any(k is not None and k_tile_refusal(k, ATOM_NAX) for _, k in tiles)
+    ):
+        config.pop(METAL_FRAGMENT_SHARE, None)
 
 
 def _fit_stages(config_spec: ConfigSpec, config: dict[str, object]) -> None:
@@ -633,6 +719,7 @@ class MetalSearchSurface(BackendSearchSurface):
             METAL_FRAGMENT_HOIST,
             METAL_FRAGMENT_ROW_SPLIT,
             METAL_FRAGMENT_STAGE,
+            METAL_FRAGMENT_SHARE,
             METAL_BARRIER,
         }
     )
@@ -644,8 +731,10 @@ class MetalSearchSurface(BackendSearchSurface):
         ``metal_fragment_hoist`` where a fragment operand is invariant in its
         loop; ``metal_fragment_row_split`` where SIMD groups can split the
         fragment grids' rows; ``metal_fragment_stage`` where a fragment
-        operand is a device view a threadgroup tile can hold; and
-        ``metal_barrier`` where an ``hl.barrier()`` separates two roots."""
+        operand is a device view a threadgroup tile can hold;
+        ``metal_fragment_share`` where every matmul's computed rhs can be
+        shared on the 16x16 atom; and ``metal_barrier`` where an
+        ``hl.barrier()`` separates two roots."""
         fields: dict[str, ConfigSpecFragment] = {}
         if kernel_facts(config_spec).tile_barrier:
             fields[METAL_BARRIER] = EnumFragment(METAL_BARRIER_CHOICES)
@@ -665,6 +754,16 @@ class MetalSearchSurface(BackendSearchSurface):
             )
         if kernel_facts(config_spec).fragment_staging:
             fields[METAL_FRAGMENT_STAGE] = EnumFragment((False, True))
+        facts = kernel_facts(config_spec)
+        if (
+            facts.fragment_sharing
+            and facts.fragment_nax
+            and facts.fragment_share_rows
+            and facts.fragment_row_block is not None
+        ):
+            # On the 16x16 atom only (``fragment_mma._share_tile``), and where
+            # SIMD groups can split the rows.
+            fields[METAL_FRAGMENT_SHARE] = EnumFragment((False, True))
         return fields
 
     def trim_reference_config(self, config_spec: ConfigSpec, config: Config) -> None:
@@ -684,6 +783,8 @@ class MetalSearchSurface(BackendSearchSurface):
             config.config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
         if not metal_fragment_stage(config.config):
             config.config.pop(METAL_FRAGMENT_STAGE, None)
+        if not metal_fragment_share(config.config):
+            config.config.pop(METAL_FRAGMENT_SHARE, None)
         stages = config.config.get("range_num_stages", [])
         assert isinstance(stages, list)
         if not any(stages):
@@ -830,7 +931,7 @@ class MetalSearchSurface(BackendSearchSurface):
                     f"{key} must be one of {choices}, got {config[key]!r}"
                 )
             del config[key]
-        for key in (METAL_FRAGMENT_HOIST, METAL_FRAGMENT_STAGE):
+        for key in (METAL_FRAGMENT_HOIST, METAL_FRAGMENT_STAGE, METAL_FRAGMENT_SHARE):
             value = config.get(key)
             if value is not None and not isinstance(value, bool):
                 if not fix_invalid:
@@ -843,6 +944,7 @@ class MetalSearchSurface(BackendSearchSurface):
             config.pop(METAL_FRAGMENT_HOIST, None)
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
+            config.pop(METAL_FRAGMENT_SHARE, None)
         if metal_matmul(config) == "fragment" and (
             "num_warps" not in config
             or (fix_invalid and not kernel_facts(config_spec).fragment_splits)
@@ -861,6 +963,7 @@ class MetalSearchSurface(BackendSearchSurface):
             # config fails, saying why.
             config.pop(METAL_FRAGMENT_ROW_SPLIT, None)
             config.pop(METAL_FRAGMENT_STAGE, None)
+            config.pop(METAL_FRAGMENT_SHARE, None)
 
     def normalize_before_sequences(
         self, config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
@@ -903,6 +1006,7 @@ class MetalSearchSurface(BackendSearchSurface):
             # empty range_num_stages, which this drops.
             config.pop("range_num_stages", None)
         if fix_invalid:
+            _fit_share(config_spec, config)
             _fit_row_split(config_spec, config)
             _fit_stages(config_spec, config)
         if fix_invalid and kernel_facts(config_spec).thread_loops:
