@@ -40,6 +40,10 @@ class DenseGemmFacts:
     rhs_k_major: bool
     output_column_major: bool = False
     plain_epilogue: bool = False
+    # The GEMM of each matrix of a leading batch (the split-K workspace
+    # producer's partitions): its grid has a third, leading axis, whose
+    # loop order the family leaves as the kernel has it.
+    leading_batch: bool = False
 
 
 def _scale_view_supported(
@@ -67,11 +71,18 @@ def _scale_view_supported(
     )
 
 
-def prove_dense_gemm_facts(gemm: NativeGemm | None) -> DenseGemmFacts | None:
+def prove_dense_gemm_facts(
+    gemm: NativeGemm | None, *, leading_batch: bool = False
+) -> DenseGemmFacts | None:
+    """``leading_batch``: the split-K workspace producer's batch of
+    partition GEMMs (``prove_full_tile_schedule_facts``), the facts those of
+    one matrix of the batch."""
     # A 16-bit pair may also store FP32 (a weight gradient's accumulator);
     # its C ring is priced at the stored width.
     base = prove_full_tile_schedule_facts(
-        gemm, output_dtypes=(torch.float16, torch.bfloat16, torch.float32)
+        gemm,
+        output_dtypes=(torch.float16, torch.bfloat16, torch.float32),
+        leading_batch=leading_batch,
     )
     if (
         base is None
@@ -86,7 +97,9 @@ def prove_dense_gemm_facts(gemm: NativeGemm | None) -> DenseGemmFacts | None:
         # The FP8 instruction stores a BF16 D ring.
         or (base.dtype == torch.float8_e4m3fn and gemm.output.dtype != torch.bfloat16)
         # The TMA store clips at the destination's edge, not at the problem's.
-        or tuple(gemm.output.shape) != gemm.shape[:2]
+        or tuple(gemm.output.shape[-2:]) != gemm.shape[:2]
+        # (the producer's batch stores its accumulators unscaled)
+        or (leading_batch and bool(gemm.chain.steps))
     ):
         return None
     for step in gemm.chain.steps:
@@ -133,4 +146,5 @@ def prove_dense_gemm_facts(gemm: NativeGemm | None) -> DenseGemmFacts | None:
         output_column_major=gemm.candidate.output_column_major,
         plain_epilogue=not gemm.chain.steps,
         rhs_k_major=base.rhs_k_major,
+        leading_batch=leading_batch,
     )

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import operator
 from typing import TYPE_CHECKING
+from typing import cast
 
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
@@ -16,6 +17,7 @@ from ...split_k_workspace_config import PARTIALS_KEY
 from ...split_k_workspace_config import PARTIALS_OUTPUT
 from ...split_k_workspace_config import PARTITIONS_KEY
 from ...split_k_workspace_config import STAGES_KEY
+from ...split_k_workspace_config import TILE_N_KEY
 from ...split_k_workspace_config import WORKSPACE_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_D_STORE_BOX_N_KEY
 from ...strategies import TCGEN05_LAYOUT_OVERRIDES_EPI_TILE_M_KEY
@@ -30,6 +32,7 @@ if TYPE_CHECKING:
     from ....compile_environment import CompileEnvironment
     from ....compile_environment import ConfigValueExpression
     from ....device_ir import DeviceIR
+    from ...split_k_workspace import WorkspaceGeometry
 
 
 def _config_keys(expression: ConfigValueExpression | int) -> set[str]:
@@ -77,7 +80,9 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
             )
             env.config_spec.cute_split_k_workspace_geometry = (
                 WorkspaceGeometry.of(
-                    proof, target_facts.per_cta_smem_capacity_bytes(env.device)
+                    proof,
+                    target_facts.per_cta_smem_capacity_bytes(env.device),
+                    env.config_spec.num_sm,
                 )
                 if proof is not None
                 else None
@@ -99,8 +104,9 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        from ...dense_aligned_n import carrier_n
         from ...split_k_workspace import analyze_split_k_workspace
-        from ...split_k_workspace import wave_fill
+        from ...split_k_workspace import workspace_modeled_cost
         from ...split_k_workspace import workspace_schedule
 
         if not cls.is_eligible(env, device_ir):
@@ -170,29 +176,38 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                 {key: value} for value in values if type(value) is int and value > 0
             ]
         facts = Tcgen05PipelineSmemFacts(2, 4, capacity)
-        small_grid = (
-            -(-proof.m // 256) * -(-proof.n // 256) * 2 < (spec.num_sm or 1) // 2
+        geometry_facts = cast("WorkspaceGeometry", spec.cute_split_k_workspace_geometry)
+        # The power-of-two tiles, and a plain store's aligned widths
+        # (``cute_split_k_tile_n``) on the 256-row pair behind their carrier
+        # ``block_n``, on the 64-deep K blocks the 16-bit aligned-N family
+        # runs: the widths fill the pairs' waves where no power-of-two tile
+        # count does (bf16 2304 x 768 x 25344: 27 tiles of 256x256, 36 of
+        # 256x192).
+        tiles = [
+            (bm, bn, bk, 0)
+            for bm in (128, 256)
+            for bn in (64, 128, 256)
+            for bk in (64, 128)
+            if proof.m % bm == proof.n % bn == 0
+            # (a plain store's partitions run whole K tiles past K:
+            # ``plain_store_chunk``)
+            and (proof.store or proof.k % bk == 0)
+        ]
+        tiles.extend(
+            (256, carrier_n(width), 64, width)
+            for width in geometry_facts.tile_n_choices
         )
         geometry = sorted(
-            (
-                (bm, bn, bk)
-                for bm in (128, 256)
-                for bn in (64, 128, 256)
-                for bk in (64, 128)
-                if proof.m % bm == proof.n % bn == 0
-                # (a plain store's partitions run whole K tiles past K:
-                # ``plain_store_chunk``)
-                and (proof.store or proof.k % bk == 0)
-            ),
+            tiles,
             key=lambda tile: (
-                abs(math.log2(tile[0] / tile[1])),
+                abs(math.log2(tile[0] / (tile[3] or tile[1]))),
                 tile[0],
                 tile[2],
-                tile[1],
+                tile[3] or tile[1],
             ),
         )
         result: list[Config] = []
-        for bm, bn, bk in geometry:
+        for bm, bn, bk, width in geometry:
             overrides = {
                 proof.m_block_id: bm,
                 proof.n_block_id: bn,
@@ -212,11 +227,6 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                 block_sizes.append(value)
             if not valid:
                 continue
-            maximum = max_pipeline_ab_stages(
-                facts, bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
-            )
-            if maximum <= 0:
-                continue
             # Where the 16-bit output may take them (``partials_admissible``:
             # torch's default reduced-precision split-K flags), the seeds keep
             # their partials in the output dtype: half the bytes the producer
@@ -231,6 +241,26 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                 if spec.cute_split_k_partials_available
                 else {}
             )
+            if width:
+                # the aligned-N plan's ring (``workspace_tile_max_stages``)
+                maximum = (
+                    geometry_facts.max_stages(
+                        spec.block_sizes,
+                        {
+                            "block_sizes": block_sizes,
+                            TILE_N_KEY: width,
+                            **partials,
+                            **(variations[0] if variations else {}),
+                        },
+                    )
+                    or 0
+                )
+            else:
+                maximum = max_pipeline_ab_stages(
+                    facts, bm=bm, bn=bn, bk=bk, c_stages=2, acc_stages=2
+                )
+            if maximum <= 0:
+                continue
             candidates: list[tuple[float, int, Config]] = []
             for variation in variations:
                 candidate = Config.from_dict(
@@ -244,35 +274,48 @@ class CuteSplitKWorkspaceHeuristic(AutotunerHeuristic):
                         STAGES_KEY: maximum,
                         "cute_collective_mma": False,
                     }
+                    | ({TILE_N_KEY: width} if width else {})
                 )
                 schedule = workspace_schedule(
                     proof, env, candidate, capacity_bytes=capacity
                 )
                 if schedule is None:
                     continue
-                # On a grid that leaves half the SMs idle, target about one
-                # native cluster per SM pair; on a plain store's fuller grid
-                # (admitted where its waves run short:
-                # ``plain_store_partition_choices``) the units that fill the
-                # pairs' waves best, the fewer partitions on a tie: bf16 4096
-                # x 2048 x 50264 has 128 tiles of 256x256, 84% of two waves of
-                # 76 pairs, and 512 units in four partitions fill 96% of seven
-                # (1.003 of cuBLAS against 0.936 in two partitions, 0.911 in
-                # three). A kernel that splits K through its own tunable has
-                # no such gate and keeps the one-cluster-per-pair target on
-                # any grid: ranked by wave fill, its finest split would win
-                # (bf16 4096 x 1536 x 16384: 256 one-tile partitions, 6.4 GB
-                # of fp32 partials). Retain the two best partition counts so
-                # traffic and occupancy can trade off in the initial
-                # population. The parameter's spelling and numerical values
-                # come only from its compiler expression.
-                clusters = (proof.m // bm) * (proof.n // bn) * schedule.partitions
+                # A plain store ranks its partition counts by the modeled
+                # time of the schedule (``workspace_modeled_cost``): the
+                # wave-quantized producer grid plus the partials' traffic.
+                # On a fuller grid (admitted where its waves run short:
+                # ``plain_store_partition_choices``) that ranks the units
+                # that fill the pairs' waves best first, the fewer
+                # partitions on a tie: bf16 4096 x 2048 x 50264 has 128
+                # tiles of 256x256, 84% of two waves of 76 pairs, and 512
+                # units in four partitions fill 96% of seven (1.003 of cuBLAS
+                # against 0.936 in two partitions, 0.911 in three). On a grid
+                # that leaves half the SMs idle it keeps a split from
+                # spilling one unit set into a second wave: bf16 2304 x 768 x
+                # 25344 on 256x256 ranks two partitions (54 units, one wave)
+                # ahead of three (81 units, two waves), which the distance to
+                # one cluster per pair ranked first. A kernel that splits K
+                # through its own tunable keeps that one-cluster-per-pair
+                # target on any grid: ranked by wave fill, its finest split
+                # would win (bf16 4096 x 1536 x 16384: 256 one-tile
+                # partitions, 6.4 GB of fp32 partials). Retain the two best
+                # partition counts so traffic and occupancy can trade off in
+                # the initial population. The parameter's spelling and
+                # numerical values come only from its compiler expression.
                 num_sm = spec.num_sm or 1
-                distance = (
-                    -wave_fill(clusters, num_sm)
-                    if proof.store and not small_grid
-                    else abs(math.log2(clusters / max(1, num_sm // 2)))
-                )
+                if proof.store:
+                    distance = workspace_modeled_cost(
+                        proof,
+                        bm=bm,
+                        bn=width or bn,
+                        partitions=schedule.partitions,
+                        sm_pairs=max(1, num_sm // 2),
+                        partial_bytes=schedule.partial_dtype.itemsize,
+                    )
+                else:
+                    clusters = (proof.m // bm) * (proof.n // bn) * schedule.partitions
+                    distance = abs(math.log2(clusters / max(1, num_sm // 2)))
                 candidates.append((distance, schedule.partitions, candidate))
             chosen: set[int] = set()
             for _distance, partitions, candidate in sorted(

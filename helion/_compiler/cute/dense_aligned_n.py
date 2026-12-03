@@ -749,6 +749,10 @@ def dense_aligned_n_plan(
     pinned = dense_aligned_n_defaults(
         acc_stages=acc_stages, store_mode=cast("str", store_mode)
     )
+    if facts.leading_batch:
+        # (the batch's grid order is the kernel's: a rank-two order would
+        # not name its leading axis)
+        pinned.pop("loop_orders")
     # The family's producer is the role-local TMA producer, which one or two
     # A/B-load warps run (``cute_mma._build_shared_ring_producer``).
     pinned.pop("tcgen05_warp_spec_ab_load_warps")

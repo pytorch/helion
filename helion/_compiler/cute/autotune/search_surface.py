@@ -180,6 +180,7 @@ from ..split_k_workspace_config import STAGES_KEY as SPLIT_K_STAGES_KEY
 from ..split_k_workspace_config import WORKSPACE_KEY as SPLIT_K_WORKSPACE_KEY
 from ..split_k_workspace_config import normalize_workspace_config
 from ..split_k_workspace_config import workspace_search_fields
+from ..split_k_workspace_config import workspace_tile_n_choices_of
 from ..target_facts import widest_packet_bytes
 from ..tcgen05_config import CuteTcgen05Config
 from ..tcgen05_config import repair
@@ -4863,6 +4864,7 @@ def normalize_knobs(
         partition_choices=config_spec.cute_split_k_partition_choices,
         atomic_epilogue_available=config_spec.cute_split_k_atomic_epilogue_available,
         partials_available=config_spec.cute_split_k_partials_available,
+        tile_n_choices=workspace_tile_n_choices_of(config_spec),
     )
     normalize_grouped_rna_config(
         config,
