@@ -433,6 +433,37 @@ def _from_channels_last(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _fold_center(
+    x: torch.Tensor, mean: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """MobileViT's fold, centered by a per-patch-position statistic: the
+    loads run along y, the store along w, of two elements (no 16-byte
+    packet), the statistic along x."""
+    for tile_v, tile_w, tile_z, tile_y, tile_u, tile_x in hl.tile(out.shape):
+        m = mean[tile_v, tile_w, tile_z, tile_u, tile_x]
+        v = x[tile_v, tile_w, tile_z, tile_y, tile_u, tile_x].to(torch.float32)
+        out[tile_v, tile_w, tile_z, tile_y, tile_u, tile_x] = (
+            v - m[:, :, :, None, :, :]
+        ).to(out.dtype)
+    return out
+
+
+def _fold_args(
+    device: torch.device | str = "cpu", z: int = 8, y: int = 64, u: int = 4, x: int = 4
+) -> tuple[torch.Tensor, ...]:
+    """[v 2, w 2, z, y, u, x] views (by default [2, 2, 8, 64, 4, 4]): the
+    input stride-1 along y, the statistic along x, the output along w."""
+    inp = torch.randn(z, 2, 2, u, x, y, device=device).to(torch.bfloat16)
+    mean = torch.randn(z, 2, 2, u, x, device=device)
+    out = torch.empty(z, y, u, 2, x, 2, dtype=torch.bfloat16, device=device)
+    return (
+        inp.permute(1, 2, 0, 5, 3, 4),
+        mean.permute(1, 2, 0, 3, 4),
+        out.permute(3, 5, 0, 1, 2, 4),
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _channels_last_into(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     """``_to_channels_last`` into a tensor of the caller."""
     n, channels, plane = x.shape
@@ -1688,6 +1719,71 @@ def test_batched_seeds_leave_the_search_space_as_it_was() -> None:
         )
 
 
+def test_a_store_tile_without_a_packet_seeds_staged_loads_of_the_loads_packets() -> (
+    None
+):
+    """The fold's store runs along w, two elements, which no 16-byte packet
+    divides: the staged-load seed puts one 32-byte packet of y per thread,
+    the threads on x, u and z from the innermost out (128 of them), y first
+    in the loop order and the others innermost first; the staged pass then
+    images the statistic and relabels the threads for the stores.  A 3-D
+    layout change whose whole power-of-two tiles leave fewer than a warp
+    (49 positions of 4 images) gets no such seed."""
+    with cpu_render_target():
+        bound = cpu_bind(_fold_center, _fold_args())
+        spec = bound.config_spec
+        staged = [
+            dict(seed.config)
+            for seed in spec.compiler_seed_configs
+            if seed.config.get("cute_staged_load")
+        ]
+        assert len(staged) == 1, staged
+        (seed,) = staged
+        assert seed["block_sizes"] == [1, 1, 8, 16, 4, 4]
+        assert seed["num_threads"] == [1, 1, 8, 1, 4, 4]
+        assert seed["cute_vector_widths"] == [1, 1, 1, 16, 1, 1]
+        assert seed["loop_orders"] == [[3, 5, 4, 2, 1, 0]]
+        generation = spec.create_config_generation()
+        transferred = [
+            dict(config.config) for _, config in generation.seed_flat_config_pairs()
+        ]
+        assert any(seed.items() <= config.items() for config in transferred)
+        code = bound.to_code(spec.normalized_config(helion.Config(**seed)))
+        assert "_cta_image" in code
+        assert "block=(4, 4, 8)" in code
+        bound = cpu_bind(
+            _from_channels_last, (torch.empty(4, 49, 96, dtype=torch.bfloat16),)
+        )
+        assert not any(
+            seed.config.get("cute_staged_load")
+            for seed in bound.config_spec.compiler_seed_configs
+        )
+
+
+def test_a_staged_load_packet_seed_keeps_block_floors_and_three_thread_axes() -> None:
+    """The fold at twice the z of MobileViT's: its grid raises the floor of
+    z's block to 16 (raise_grid_block_minimums), more than the 8 threads x and
+    u would leave it; the seed reserves z's floor first and u takes fewer
+    threads, so the CTA still holds 128.  At [2, 2, 4, 64, 2, 2] the tiles
+    that take threads beyond the launch's three axes would run as lane
+    loops, and the three that get axes hold 16 threads, below a warp: no
+    such seed, while the heuristic's batched seeds stay."""
+    with cpu_render_target():
+        bound = cpu_bind(_fold_center, _fold_args(z=256, y=240))
+        seeds = [dict(seed.config) for seed in bound.config_spec.compiler_seed_configs]
+        staged = [seed for seed in seeds if seed.get("cute_staged_load")]
+        assert len(staged) == 1, staged
+        (seed,) = staged
+        assert seed["num_threads"] == [1, 1, 16, 1, 2, 4]
+        assert seed["block_sizes"] == [1, 1, 16, 16, 2, 4]
+        bound = cpu_bind(_fold_center, _fold_args(z=4, u=2, x=2))
+        assert _batched_seeds(bound)
+        assert not any(
+            seed.config.get("cute_staged_load")
+            for seed in bound.config_spec.compiler_seed_configs
+        )
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 @onlyBackends(["cute"])
@@ -1911,3 +2007,17 @@ class TestCuteTransposedStoreSeeds(TestCase):
         expected = torch.zeros(3, 50, 128, device=DEVICE, dtype=bf16)
         expected[:, :, 3:99] = values.permute(0, 2, 1)[:, :, 3:99]
         torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+    @skipIfCudaCapabilityLessThan((10, 0), reason="32-byte packets need SM100")
+    def test_the_staged_load_packet_seed_is_bitwise_torch(self) -> None:
+        args = _fold_args(DEVICE)
+        (seed,) = [
+            dict(seed.config)
+            for seed in _fold_center.bind(args).config_spec.compiler_seed_configs
+            if seed.config.get("cute_staged_load")
+        ]
+        x, mean, out = args
+        code, result = code_and_output(_fold_center, args, **seed)
+        assert "_cta_image" in code
+        expected = (x.float() - mean[:, :, :, None, :, :]).to(torch.bfloat16)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
