@@ -4261,6 +4261,15 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
             return re.findall(r"def (triton_\w+)\(", "\n".join(codes))
 
         registered = triton_kernels()
+        # Registering composes HelionChoices with
+        # config.inductor_choices_class, which fbtriton sets to its
+        # TLXInductorChoices: the handler this process had comes back when the
+        # test ends, or later tests compile under
+        # _ComposedInductorChoices([TLXInductorChoices, HelionChoices]), which
+        # loops reductions that HelionChoices reads whole (for tile_r in
+        # hl.tile(256): in0[tile_x, tile_q, tile_r] in place of
+        # in0[tile_x, tile_q, :]).
+        self.enterContext(V.set_choices_handler(V.choices))
         unregister_inductor_choices("helion")
         try:
             stock = triton_kernels()
