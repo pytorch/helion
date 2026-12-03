@@ -33,6 +33,7 @@ if not requires_torch_version("2.16"):
 
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
+from helion._testing.inductor_cpu import FAKE_MODE
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_sources
 from helion._testing.inductor_cpu import inductor_names_z0
@@ -825,6 +826,74 @@ class TestPersistentLoad(TestCase):
                 "cute_reduction_reloads": ["register"],
             }
             self.assertIn("_helion_kernel", bound.to_code(helion.Config(**lanes)))
+
+    def test_short_rdim_is_named_by_an_input(self):
+        # A softmax over rdims of 9 (ConvBert's dynamic convolution), its
+        # bias read at (r + 9*x) % 54: no factory names an rdim of under 16
+        # that is no power of two, hl.zeros([tile_x, 9]).size(1) being 9, so
+        # the kernel looped over tile_r in one block of 16, twice,
+        #     for tile_r in hl.tile(9):
+        #         tmp0 = in0[tile_x, tile_r].to(torch.float32)
+        #     ...
+        #     for tile_r in hl.tile(9):
+        #         tmp31 = in0[tile_x, tile_r].to(torch.float32)
+        # reading x from memory again for the normalize pass. Named by the
+        # input's full rdim, the reduction is persistent.
+        def softmax(x, b):
+            y = (x + b.to(torch.bfloat16)).view(-1, 9).float()
+            return torch.softmax(y, -1).to(torch.bfloat16)
+
+        args = cuda_tensor(512, 54, dtype=torch.bfloat16), cuda_tensor(54)
+        (source,) = helion_sources(softmax, *args)
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+        self.assertIn("tmp0 = in0[tile_x, :].to(torch.float32)", source)
+        self.assertNotIn("tile_r", source)
+
+        # A sum over rdims of 12 needs no name: one block too.
+        def total(x):
+            return x.view(-1, 12).float().sum(-1)
+
+        (source,) = helion_sources(total, cuda_tensor(512, 48))
+        self.assertIn("tmp0 = in0[tile_x, :]", source)
+        self.assertNotIn("tile_r", source)
+
+        # No input reads the full rdim, which the flip gathers at 8 - r, and
+        # the kernel names it (hl.arange(rdim)): the loop stays.
+        def flipped(x):
+            return torch.softmax(x.view(-1, 9).flip(-1).float(), -1)
+
+        (source,) = helion_sources(flipped, cuda_tensor(512, 54, dtype=torch.bfloat16))
+        self.assertIn("for tile_r in hl.tile(9):", source)
+
+        # A Welford reduction over rdims of 9 keeps its loop, whose mean is the
+        # scaled sum's (9 values of 2**126 keep a finite mean there and overflow
+        # summed), and so do the runs of 12 of a sum over the first and last
+        # dims (rdim_runs()).
+        def var_mean(x):
+            return torch.var_mean(x.view(-1, 9), -1)
+
+        (source,) = helion_sources(var_mean, cuda_tensor(512, 54))
+        self.assertIn("for tile_r in hl.tile(9):", source)
+
+        def runs(x):
+            return x.sum([0, 2])
+
+        sources = helion_sources(runs, cuda_tensor(3, 16, 12))
+        self.assertTrue(any("for tile_r in hl.tile(12):" in s for s in sources))
+
+        # A BatchNorm's statistics over a channels-last [128, 64, 147, 147]:
+        # the split var_mean's last kernel combines 14 partials per channel
+        # (welford_combine) as one block, reading them as in0[:, tile_x],
+        # rather than a loop over tile_r in hl.tile(14).
+        x = cuda_tensor(128, 64, 147, 147, dtype=torch.bfloat16)
+        with FAKE_MODE:
+            x = x.contiguous(memory_format=torch.channels_last)
+        stats = helion_sources(
+            lambda x: torch.var_mean(x.float(), (0, 2, 3), correction=0), x
+        )
+        self.assertEqual(len(stats), 3)
+        self.assertIn("tmp0 = in0[:, tile_x]", stats[2])
+        self.assertNotIn("tile_r", stats[2])
 
 
 # A persistent kernel that reads its rdim as 2 runs of a tile of the runs

@@ -37,6 +37,7 @@ from ..support import MIX_ORDER_REDUCTION
 from ..support import ONLINE_SOFTMAX
 from ..support import UPCAST_TO_FP32
 from ..support import dot_rows_on_x
+from ..support import factory_names_rdim
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
@@ -615,22 +616,42 @@ class HelionScheduling(SIMDScheduling):
                 kernel.extents["r0_"], UNROLLED_RDIM_MAX
             )
         )
+        # An rdim of under 16 that is no power of two, which no factory names
+        # (factory_names_rdim()): a kernel that names it needs an input's full
+        # rdim to (HelionKernel.codegen_rdim()), ConvBert's softmax over
+        # rdims of 9,
+        #     rdim = in0[tile_x, :].size(1)
+        #     tmp1 = in1[((hl.arange(rdim) + 9*tile_x.index.reshape([tile_x, 1])) % 54)]
+        # and loops over tile_r without one.
+        short_rdim = (
+            "override_persistent_reduction" not in kernel_kwargs
+            and kernel.runs is None
+            and not factory_names_rdim(int(kernel.extents["r0_"]))
+        )
         group, earlier = self.trailing_nodes(kernel_features.node_schedule)
         cuttable = any(node._body.subblocks for node in group)
-        if not long_rdim and not masked:
+        if not long_rdim and not short_rdim and not masked:
             return [kernel]
         self.probe(kernel_features, kernel)
         if (
-            long_rdim
-            and kernel.uses_rdim
+            kernel.uses_rdim
             and kernel.rdim_anchor is None
-            and not self.rolls_factory_rdim(
-                kernel, masked, self.late_reads(group, earlier, kernel)
+            and (
+                short_rdim
+                or (
+                    long_rdim
+                    and not self.rolls_factory_rdim(
+                        kernel, masked, self.late_reads(group, earlier, kernel)
+                    )
+                )
             )
         ):
-            # An rdim past UNROLLED_RDIM_MAX that the kernel names (rdim) but no
-            # input's full rdim does (HelionKernel.rdim_anchor) has a factory's
-            # dim, which Helion cannot roll where it is a power of two:
+            # A short rdim that the kernel names (rdim) but no input's full
+            # rdim does (HelionKernel.rdim_anchor) has no name at all (no
+            # factory's dim names it, factory_names_rdim()), and loops. An rdim
+            # past UNROLLED_RDIM_MAX that the kernel names but no input's full
+            # rdim does has a factory's dim, which Helion cannot roll where it
+            # is a power of two:
             # x.flip(-1).sum(-1) over rdims of 131072 would read each rdim as
             # one block of 131072 lanes. Such a kernel loops over the rdim, as
             # Triton's rule has it, unless rolls_factory_rdim() says one block

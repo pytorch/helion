@@ -25,6 +25,7 @@ from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.dependencies import MemoryDep
 from torch._inductor.dependencies import extract_read_writes
 from torch._inductor.dtype_propagation import DtypePropagationOpsHandler
+from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import FixedLayout
 from torch._inductor.ir import IRNode
 from torch._inductor.ir import MutationLayoutSHOULDREMOVE
@@ -49,6 +50,7 @@ from torch.utils._sympy.value_ranges import bound_sympy
 from .. import config as helion_config
 from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import dot_rows_on_x
+from ..support import factory_names_rdim
 from ..support import names_rdim
 from ..support import split_k_reduction
 from .overrides import HelionOverrides
@@ -76,7 +78,6 @@ if TYPE_CHECKING:
     from typing_extensions import Self
 
     from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
-    from torch._inductor.ir import ComputedBuffer
     from torch._inductor.ops_handler import ReductionType
 
 
@@ -1087,6 +1088,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         a persistent one."""
         return self.in_reduction and not self.persistent_reduction
 
+    def welford_reduces(self) -> bool:
+        """Whether the kernel has a welford_reduce (Welford's reduction of its
+        input, var_mean's)."""
+        return any(
+            isinstance(node.node, ComputedBuffer)
+            and node.node.get_reduction_type() == "welford_reduce"
+            for node in self.features.scheduler_nodes()
+        )
+
     def should_use_persistent_reduction(self) -> bool:
         """Whether the reduction reads each rdim as one block (a persistent
         reduction) instead of in a loop over tile_r. e / e.sum(-1, keepdim=True)
@@ -1107,12 +1117,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         names)."""
         # An rdim that rdim_code() cannot name keeps its loop, whatever the
         # InductorChoices class in use decides; with its runs a tile
-        # (rdim_runs()), one block holds one run.
+        # (rdim_runs()), one block holds one run. A short rdim, which no
+        # factory's dim names (factory_names_rdim()), is one block only where
+        # an input's full rdim names it (codegen_rdim(); create_kernel_choices()
+        # loops otherwise), and keeps its loop as a tile's run and under
+        # welford_reduce, whose loop takes the mean from the scaled sum (9
+        # values of 2**126 keep a finite mean there, and overflow summed). A
+        # split's welford_combine over a short count of partials is one block:
+        # it computes the block's mean and m2 as the loop's one trip does,
+        # which only merged them into empty accumulators.
         rnumel = (
             self.features.reduction_numel
             if self.runs is None
             else sympy.Integer(self.runs[1])
         )
+        if (
+            names_rdim(rnumel)
+            and not factory_names_rdim(int(rnumel))
+            and (self.runs is not None or self.welford_reduces())
+        ):
+            return False
         return (
             self.inside_reduction
             and names_rdim(rnumel)
@@ -1203,8 +1227,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         one that reduces a value broadcast along a run or along the runs
         (broadcast_runs()), which would reach the rdim by a broadcast alone
         (KNOWN_GAPS.md, reduction-over-a-broadcast-rdim). The kernel loops
-        over a run where it is not persistent: where names_rdim() or
-        should_use_persistent_reduction() says no, or it is built with
+        over a run where it is not persistent: where
+        should_use_persistent_reduction() says no (a run no factory's dim
+        names, factory_names_rdim(), among others), or it is built with
         override_persistent_reduction False. Decided here, before
         SIMDKernel.__init__, which an override_persistent_reduction keeps
         from asking should_use_persistent_reduction()."""
@@ -1231,8 +1256,8 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         def persistent() -> bool:
             if override_persistent_reduction is not None:
                 return override_persistent_reduction
-            return names_rdim(
-                sympy.Integer(runs[1])
+            return factory_names_rdim(
+                runs[1]
             ) and V.choices.should_use_persistent_reduction(features, False)
 
         if "welford_reduce" in types and (
@@ -2319,17 +2344,26 @@ class HelionKernel(SIMDKernel[CSEVariable]):
 
     def codegen_rdim(self, code: IndentedBuffer, tile: str) -> None:
         """Define rdim (rdim_code()): for an rdim of more than UNROLLED_RDIM_MAX
-        elements, the dim of the first full rdim the kernel reads, as in rdim =
-        in0[tile_x, :].size(1), whose load Helion drops as only its size is
-        used; else the dim of a factory beside `tile`, hl.zeros([tile_x,
+        elements, or one no factory's dim names (factory_names_rdim(): under 16
+        and no power of two), the dim of the first full rdim the kernel reads,
+        as in rdim = in0[tile_x, :].size(1), whose load Helion drops as only its
+        size is used; else the dim of a factory beside `tile`, hl.zeros([tile_x,
         300]).size(1), which the rdim shares but Helion cannot roll. A mix-order
         kernel defines rdim outside its loop over tile_x, where an rdim of an
         operand has no tile_x to read it at."""
         if not self.uses_rdim:
             return
         # One run in a kernel whose runs are a tile (rdim_runs()).
-        rolled = self.extents["r0_"] > UNROLLED_RDIM_MAX
-        if self.rdim_anchor is not None and not self.mix_order_reduction and rolled:
+        extent = self.extents["r0_"]
+        rolled = extent > UNROLLED_RDIM_MAX
+        # An rdim of under 16 that is no power of two has no factory dim
+        # (factory_names_rdim()): only an input's full rdim names it.
+        short = not factory_names_rdim(int(extent))
+        if (
+            self.rdim_anchor is not None
+            and not self.mix_order_reduction
+            and (rolled or short)
+        ):
             ref, coordinates = self.rdim_anchor
             dim = coordinates.index(":")
             code.writeline(f"rdim = {ref}[{', '.join(coordinates)}].size({dim})")
