@@ -35,6 +35,7 @@ DEVICE_BODY_PROLOGUE_NAMES = [
 ]
 
 DEVICE_BODY_PASS_NAMES = [
+    "insert_deferred_barriers",
     "finalize_shared_reduce_groups",
     "fuse_two_pass_loads",
     "unroll_proved_warp_rows",

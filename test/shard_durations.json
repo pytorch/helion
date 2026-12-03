@@ -313,6 +313,7 @@
  "test/test_cute_phase_liveness.py": 90.7,
  "test/test_cute_phase_two_cta_regions_cuda.py": 55.7,
  "test/test_cute_pipeline_inner_loads.py": 1.8,
+ "test/test_cute_placeholder_barriers.py": 21.8,
  "test/test_cute_pointwise_vec.py": 11.3,
  "test/test_cute_predicated_element_loads_cuda.py": 76.3,
  "test/test_cute_published_scalars.py": 14.5,

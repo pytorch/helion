@@ -109,7 +109,7 @@ def _affine_sum_graph(
 def test_factors_affine_sum_when_fast_math_is_enabled() -> None:
     graph, original_reduction = _affine_sum_graph()
 
-    assert factor_affine_reductions(graph, fast_math=True) == 1
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 1
 
     output = next(node for node in graph.nodes if node.op == "output")
     factored = output.args[0]
@@ -130,7 +130,7 @@ def test_factors_affine_sum_when_fast_math_is_enabled() -> None:
 def test_does_not_factor_without_fast_math() -> None:
     graph, original_reduction = _affine_sum_graph()
 
-    assert factor_affine_reductions(graph, fast_math=False) == 0
+    assert len(factor_affine_reductions(graph, fast_math=False)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -138,7 +138,7 @@ def test_does_not_factor_without_fast_math() -> None:
 def test_requires_direct_prelowering_sum_input() -> None:
     graph, original_reduction = _affine_sum_graph(mask_value=0)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -146,7 +146,7 @@ def test_requires_direct_prelowering_sum_input() -> None:
 def test_requires_fp32_arithmetic() -> None:
     graph, original_reduction = _affine_sum_graph(dtype=torch.float16)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -156,7 +156,7 @@ def test_rejects_sum_dtype_override() -> None:
     original_reduction.kwargs = {"dtype": torch.float64}
     original_reduction.meta["val"] = torch.empty(4, dtype=torch.float64)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 
@@ -173,7 +173,7 @@ def test_scalar_sum_does_not_crash_dimension_normalization() -> None:
     )
     graph.output(reduction)
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
 
 def test_requires_direction_invariant_over_retained_dims() -> None:
@@ -188,7 +188,7 @@ def test_requires_direction_invariant_over_retained_dims() -> None:
     assert isinstance(direction_view, torch.fx.Node)
     direction_view.args = (direction_view.args[0], [slice(None), slice(None)])
 
-    assert factor_affine_reductions(graph, fast_math=True) == 0
+    assert len(factor_affine_reductions(graph, fast_math=True)) == 0
 
     assert original_reduction in graph.nodes
 

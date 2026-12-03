@@ -701,6 +701,12 @@ def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
     )
 
 
+def _insert_deferred_barriers(s: _DeviceBodyState) -> None:
+    from ..lane_loops.barriers import insert_deferred_barriers
+
+    s.kernel_body = insert_deferred_barriers(s.kernel_body)
+
+
 def _has_simt_cluster(s: _DeviceBodyState) -> bool:
     return s.fn.cute_state.lanes.simt_cluster_n > 1
 
@@ -1833,6 +1839,14 @@ DEVICE_BODY_PROLOGUE: tuple[DeviceBodyPass, ...] = (
 )
 
 DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
+    # First: the CTA barriers the barrier pass deferred past a persistent
+    # nest's lane reductions (lane_loops/barriers.py), before any pass moves
+    # the expanded nest's statements.
+    DeviceBodyPass(
+        "insert_deferred_barriers",
+        _always,
+        _insert_deferred_barriers,
+    ),
     DeviceBodyPass(
         "finalize_shared_reduce_groups",
         _has_exact_thread_block_dims,
