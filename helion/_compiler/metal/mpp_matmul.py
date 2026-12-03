@@ -134,6 +134,7 @@ from .mask_elision import MppLinesUnavailable
 from .matmul_ops import scalar_contraction
 from .msl_expr import DEVICE_BARRIER
 from .msl_expr import PURE_CALLS
+from .msl_expr import float_selects
 from .msl_reduction import REDUCTION_NAMESPACE
 from .reduction import alloc_threadgroup_buffer
 from .search_surface import op_dim
@@ -6139,7 +6140,7 @@ def elementize(
         loop = ast.For(
             target=ast.Name("_it", ast.Store()),
             iter=ast.Call(ast.Name(FRAG_HOIST_LOOP, ast.Load()), form, []),
-            body=[*head, put],
+            body=float_selects([*head, put]),
             orelse=[],
         )
         ast.fix_missing_locations(loop)
