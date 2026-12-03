@@ -69,6 +69,7 @@ from ....autotuner_heuristics.registry import AutotunerHeuristic
 from ...reduction_lanes import MAX_VECTOR_ROW_LANES
 from ...reduction_lanes import WARP_THREADS
 from .cute import CuteRolledRowLoadsFirstHeuristic
+from .cute import CuteRowRunsHeuristic
 from .cute import _dependent_launch
 from .cute import _rolled_row_sweeps
 from .cute import _seq_config_list
@@ -194,12 +195,10 @@ def _hand_indexed_layouts(
         )
     fragment = spec.reduction_loops[0]._fragment(spec)
     if fragment.low <= trip <= fragment.high:
-        max_threads = spec.max_reduction_threads or MAX_ROW_THREADS
-        vec = packet
-        while vec >= 2:
-            if WARP_THREADS <= trip // vec <= max_threads:
-                layouts.append(_Layout(trip // vec, vec, 1, trip, None, None, True))
-            vec //= 2
+        layouts.extend(
+            _Layout(threads, vec, 1, trip, None, None, True)
+            for threads, vec in CuteRowRunsHeuristic.packet_layouts(spec, trip, packet)
+        )
     return layouts
 
 
