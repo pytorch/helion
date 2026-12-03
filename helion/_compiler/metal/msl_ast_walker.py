@@ -788,9 +788,10 @@ def _staged_view(
     args: list[ast.expr], dtype: str, var: str, blocks: tuple[int, int]
 ) -> str:
     """The handle of a staged tile (``mpp_matmul._stage``), written row-major,
-    from ``tile, (0, extent, rows, cols), (0, extent, cols, 1)``: each extent
-    is a live length, capped at the tile, since a K extent runs from the
-    tile's offset to the loop's end."""
+    from ``tile, (0, extent, rows, cols), (0, extent, cols, 1)``, or K-major
+    (``mpp_matmul._Operand.k_major``), from ``tile, (0, extent, rows, 1),
+    (0, extent, cols, rows)``: each extent is a live length, capped at the
+    tile, since a K extent runs from the tile's offset to the loop's end."""
 
     def extent(e: ast.expr, block: int) -> str:
         msl = _ast_expr_to_msl(e)
@@ -801,6 +802,17 @@ def _staged_view(
         )
 
     rows, cols = blocks
+    if _ast_expr_to_msl(args[4]) == "1":
+        # K-major: the rows at unit stride, which the op's descriptor reads
+        # transposed.  A row-major tile's row stride is its column count,
+        # never 1: a staged operand's M or N of 1 is refused
+        # (``mpp_matmul._acc_expr``), and K is a multiple of 16.
+        return (
+            f"auto {var} = tensor<threadgroup {dtype}, dextents<int32_t, 2>, tensor_inline>("
+            f"{_typed(_ast_expr_to_msl(args[0]), 'threadgroup', dtype)}, "
+            f"dextents<int32_t, 2>({extent(args[2], rows)}, "
+            f"{extent(args[6], cols)}), metal::array<int32_t, 2>({{1, {rows}}}));"
+        )
     return (
         f"auto {var} = tensor<threadgroup {dtype}, dextents<int32_t, 2>, tensor_inline>("
         f"{_typed(_ast_expr_to_msl(args[0]), 'threadgroup', dtype)}, "

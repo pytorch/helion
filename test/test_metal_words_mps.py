@@ -22,6 +22,7 @@ from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
 
 # Metal kernels on macOS only: other backends' suites skip the module.
@@ -159,3 +160,30 @@ class TestStackedOperands(unittest.TestCase):
         ):
             with self.subTest(config=config):
                 _exact(_run_mpp(words_rhs_k, (q, words), config), ref)
+        # A wide op (256 rows) over the K-major staged rhs, q [300, 128].
+        q = _signs(300, 128, seed=8)
+        config = _mpp(block_sizes=[256, 32], num_warps=4)
+        with self.subTest(config=config):
+            ref = q.to(F64) @ codes_of(words).to(F64).T
+            _exact(_run_mpp(words_rhs_k, (q, words), config), ref)
+
+
+@_requires_mps
+class TestKMajor(unittest.TestCase):
+    """Stacked rhs operands merged into K, against float64 products: from a
+    ``:`` slice, staged K-major and read transposed
+    (``TestStackedOperands.test_parts_over_k``); over a K loop's tile, staged
+    row-major (``mpp_matmul._stacked_from_slice``)."""
+
+    def test_tiled_k(self) -> None:
+        """Codes stacked into a K loop's tile of words, x [37, 8 KW], staged
+        row-major: a K tail (KW = 13) and whole K tiles, at two tiles."""
+        for kw, config in (
+            (16, _mpp(block_sizes=[4, 16, 32], num_warps=4)),
+            (13, _mpp(block_sizes=[4, 16, 32], num_warps=4)),
+            (16, _mpp(block_sizes=[2, 16, 16], num_warps=2)),
+        ):
+            x, words = _signs(37, 8 * kw, seed=kw), _words(kw, 40, seed=kw + 1)
+            ref = x.to(F64) @ codes_of(words.T).T.to(F64)
+            with self.subTest(kw=kw, config=config):
+                _exact(_run_mpp(words_rhs_k_tiled, (x, words), config), ref)
