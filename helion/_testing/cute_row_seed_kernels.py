@@ -376,3 +376,44 @@ def masked_softmax_backward_rows(
         masked = row_mask.reshape([tile_z, 1, tile_x, rdim])  # pyrefly: ignore
         out[tile_z, tile_y, tile_x, :] = torch.where(masked, 0.0, dx).to(out.dtype)
     return out
+
+
+def batch_norm_training_flat_runs(
+    x: torch.Tensor,
+    running_var: torch.Tensor,
+    running_mean: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    out: torch.Tensor,
+) -> None:
+    """A BatchNorm in training over a flat bf16 ``[32, 512, 4, 4]`` input with
+    a LeakyReLU, as helion.inductor emits it (better-benchmark
+    var_mean_3b8a231721ed): each channel's 512 elements, 32 runs of 16, read
+    and written through a flat index of the channel and of the row's
+    ``rdim`` (no reduction loop rolls the row), the running statistics read
+    ahead of the reductions and updated in place behind them."""
+    for tile_x in hl.tile(512):
+        rdim = hl.zeros([tile_x, 512]).size(1)
+        index = (
+            16 * tile_x.index.reshape([tile_x, 1])  # pyrefly: ignore
+            + 8192 * (hl.arange(rdim) // 16)
+            + hl.arange(rdim) % 16
+        )
+        v = x[index].to(torch.float32)
+        old_var = running_var[tile_x]
+        old_mean = running_mean[tile_x]
+        w = weight[tile_x]
+        b = bias[tile_x]
+        m = torch.sum(v, -1) / 512.0
+        centred = v - m.reshape([tile_x, 1])  # pyrefly: ignore
+        var = torch.sum(centred * centred, -1) / 512.0
+        r = torch.rsqrt(var + 1e-05)
+        y = centred * r.reshape([tile_x, 1]) * w.reshape([tile_x, 1])  # pyrefly: ignore
+        y = y + b.reshape([tile_x, 1])  # pyrefly: ignore
+        out[index] = torch.where(y > 0.0, y, y * 0.2).to(torch.bfloat16)
+        mean[tile_x] = m
+        rstd[tile_x] = r
+        running_var[tile_x] = var * 1.0019569471624266 * 0.1 + old_var * 0.9
+        running_mean[tile_x] = m * 0.1 + old_mean * 0.9

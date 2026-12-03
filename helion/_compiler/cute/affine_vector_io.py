@@ -60,13 +60,15 @@ from ..ast_read_writes import ReadWrites
 from ..compile_environment import CompileEnvironment
 from ._ast_pass_utils import COMPARISON_CALLS
 from ._ast_pass_utils import _bound_names
+from ._ast_pass_utils import name_assignment
+from ._ast_pass_utils import statement_lists
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
 from .cache_policy_loads import LOAD_POLICY_KEYWORDS
 from .cache_policy_loads import MASKED_PACKET_LOAD_HELPERS
 from .cache_policy_loads import CachePolicy
 from .cache_policy_loads import element_packet_policy
 from .lane_invariant_division import LaunchExtents
-from .lane_invariant_division import divided_vector_loops
+from .lane_invariant_division import uniform_load_predicates
 from .memory_ops import tensor_proven_base_alignment
 from .packet_access import render_masked_packet_load
 from .packet_access import render_packet_load
@@ -89,13 +91,14 @@ from .scalar_recipe import PURE_HELPERS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
     from ..device_function import DeviceFunction
     from .bounded_loop_cache import OwnedFragment
 
 # A flat tile's V-loop is named for every block id it joins (``vec_lane_0_1``).
-_LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+(?:_\d+)*)")
+_LANE = re.compile(r"(?:vec_lane_|synthetic_lane_)(\d+(?:_\d+)*)(?:_v)?")
 # The compile-time list a lane-packet store fills in its V-loop and flushes
 # after it (``LanePacketEmitter``: ``_tile_store_vals_1_0.append(v)``, then one
 # ``_cute_store_u16_vec``): an append is no memory access, and the vector path
@@ -307,6 +310,44 @@ class _Decline(Exception):
     pass
 
 
+def _register_tensor_accesses(
+    body: list[ast.stmt], parameters: Iterable[str] = ()
+) -> frozenset[str]:
+    """The subscripts of the kernel's thread-private register tensors.
+
+    A name bound once, to ``cute.make_rmem_tensor(...)``, names registers of
+    its own thread (the register cache ``fuse_two_pass_loads`` fills in a
+    reduction's first pass and reads in the next ones, ``_fuse_cache_0[lane]
+    = load``): its reads and writes touch no memory another access can see,
+    so a loop that caches its loads there vectorizes them as one without the
+    cache would.  ``body`` is the kernel's body and ``parameters`` its
+    parameters, whose binding counts: a parameter bound to registers in the
+    body names the parameter's tensor before that.  A name bound more than
+    once, or to anything else (an alias of a register tensor, a shared-memory
+    tensor other threads read), keeps every subscript of it an unknown
+    access."""
+    tree = ast.Module(body=body, type_ignores=[])
+    bindings: Counter[str] = Counter(parameters)
+    tensors: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bindings[node.id] += 1
+        if (
+            (assignment := name_assignment(node)) is not None
+            and isinstance(assignment[1], ast.Call)
+            and ast.unparse(assignment[1].func) == "cute.make_rmem_tensor"
+        ):
+            tensors.add(assignment[0])
+    registers = {name for name in tensors if bindings[name] == 1}
+    return frozenset(
+        ast.dump(node, include_attributes=False)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in registers
+    )
+
+
 def _loaded_vector_register_reads(body: list[ast.stmt]) -> frozenset[str]:
     """Recognize extracts from immutable, already loaded MLIR vectors.
 
@@ -495,24 +536,6 @@ def _conjunction(values: list[ast.expr]) -> ast.expr | None:
             result = ast.BoolOp(op=ast.And(), values=[value, result])
         return result
     return ast.BoolOp(op=ast.And(), values=terms)
-
-
-def _masked_packet(
-    pointer: str, predicate: str, width: int, dtype: str, priority: str = ""
-) -> str:
-    """The packet of ``width`` elements of ``dtype`` (a ``_DTYPE_INFO`` key)
-    at ``pointer`` where ``predicate`` holds, zeros where it does not
-    (``masked_packet_load``), loaded as its store carrier's integers with
-    the cache hint ``priority`` (``CachePolicy.masked_priority``)."""
-    carrier, itemsize, _ = _DTYPE_INFO[dtype]
-    return render_masked_packet_load(
-        MASKED_PACKET_LOAD_HELPERS[width * itemsize],
-        pointer,
-        predicate,
-        width,
-        carrier,
-        priority,
-    )
 
 
 def _expression_reads(value: ast.expr) -> frozenset[str]:
@@ -778,6 +801,7 @@ class _Vectorizer:
         integer_parameters: frozenset[str] = frozenset(),
         integer_tensors: frozenset[str] = frozenset(),
         private_accesses: frozenset[str] = frozenset(),
+        storage: frozenset[str] = frozenset(),
         register_accesses: frozenset[str] = frozenset(),
         unshadowed_abs: bool = False,
         store_tiers: bool = False,
@@ -788,7 +812,7 @@ class _Vectorizer:
         # ``CuteDeviceFunctionState.element_packet_policies``: the hint of a
         # 2-byte tensor's loads, which its element loads cannot carry.
         self.packet_policies = dict(packet_policies or {})
-        # ``lane_invariant_division.divided_vector_loops``: the copy of a
+        # ``lane_invariant_division.uniform_load_predicates``: the copy of a
         # vector loop whose lane quotients and remainders divide the lane
         # base, by the ``id`` of the loop, tried where the loop declines.
         self.divided = dict(divided or {})
@@ -828,6 +852,9 @@ class _Vectorizer:
             )
         )
         self.private_accesses = private_accesses
+        # Private register fragments, storage the definition snapshots never
+        # freeze (``_definition_snapshots``).
+        self.storage = storage
         self.register_accesses = register_accesses
         # Definitions are frozen clones that no pass mutates, so their read
         # sets can be memoized by node identity for the scope invalidation.
@@ -882,7 +909,7 @@ class _Vectorizer:
         )
 
     def snapshots(self, body: list[ast.stmt]) -> list[dict[str, ast.expr]] | None:
-        return _memory_definition_snapshots(body)
+        return _memory_definition_snapshots(body, storage=self.storage)
 
     def memory_width(self, width: int, itemsize: int) -> int:
         # Lanes per memory transaction: a lane loop wider than sixteen bytes
@@ -1529,11 +1556,14 @@ class _Vectorizer:
                                     kwargs=policy.load_kwargs,
                                 )
                                 if predicate is None
-                                else _masked_packet(
+                                # Zeros where the predicate fails
+                                # (``masked_packet_load``).
+                                else render_masked_packet_load(
+                                    MASKED_PACKET_LOAD_HELPERS[memory_width * itemsize],
                                     pointer,
                                     ast.unparse(predicate),
                                     memory_width,
-                                    dtype,
+                                    carrier,
                                     policy.masked_priority,
                                 )
                             )
@@ -1762,8 +1792,10 @@ class _Vectorizer:
                 if (
                     isinstance(statement.target, ast.Name)
                     and isinstance(statement.iter, ast.Call)
-                    and isinstance(statement.iter.func, ast.Name)
-                    and statement.iter.func.id == "range"
+                    # A constexpr loop's index is a compile-time integer (the
+                    # vectors of a split chunked lane loop, _split_chunked_lanes).
+                    and ast.unparse(statement.iter.func)
+                    in ("range", "cutlass.range_constexpr")
                 ):
                     args = statement.iter.args
                     if len(args) in (1, 2, 3):
@@ -1806,6 +1838,117 @@ class _Vectorizer:
         return result
 
 
+def _chunked_lane_mapping(loop: ast.For) -> tuple[int, int, int, str] | None:
+    """``(E, V, S, base)`` of a persistent reduction's lane loop over several
+    vectors (``reduction_emitter``'s chunked lanes): ``for L in
+    cutlass.range_constexpr(E)`` whose first statement is ``index = base +
+    cutlass.Int32(L // V * S + L % V)``, each vector V contiguous lanes, the
+    vectors S apart (the thread count times V), ``E // V`` of them; ``base``
+    is the source of the base."""
+    extent = _range_extent(loop)
+    if (
+        extent is None
+        or not isinstance(loop.target, ast.Name)
+        or _LANE.fullmatch(loop.target.id) is None
+        or not loop.body
+        or not isinstance(loop.body[0], ast.Assign)
+        or len(loop.body[0].targets) != 1
+        or not isinstance(loop.body[0].targets[0], ast.Name)
+    ):
+        return None
+    lane = loop.target.id
+    value = loop.body[0].value
+    match = re.fullmatch(
+        rf"(.+) \+ cutlass\.Int32\({lane} // (\d+) \* (\d+) \+ {lane} % (\d+)\)",
+        ast.unparse(value),
+    )
+    if match is None or match.group(2) != match.group(4):
+        return None
+    width, step = int(match.group(2)), int(match.group(3))
+    if width not in _LANE_EXTENTS or extent % width or extent == width or step % width:
+        return None
+    return extent, width, step, match.group(1)
+
+
+def _split_chunked_lanes(body: list[ast.stmt]) -> dict[int, ast.For]:
+    """Split each chunked lane loop of ``body`` (``_chunked_lane_mapping``) in
+    place into a loop over its vectors around a vector loop of V lanes::
+
+        for L_chunk in cutlass.range_constexpr(E // V):
+            for L_v in cutlass.range_constexpr(V):
+                L = L_chunk * V + L_v
+                index = base + cutlass.Int32(L_chunk * S) + cutlass.Int32(L_v)
+                ...
+
+    Both loops unroll as the DSL traces them, in the same lane order, so
+    the traced code is the original's.  The vector loop is a plain one: its
+    lane offset is a base, a multiple of V where ``base`` and S are, plus the
+    lane, which ``uniform_load_predicates`` and the vectorizer read (an index
+    gathered through ``// c`` and ``% c`` with V dividing c stays contiguous
+    over the vector).  Returns the original loop by the id of each split
+    loop, for ``_unsplit_chunked_lanes``."""
+    originals: dict[int, ast.For] = {}
+    # The names a split binds must be new to the kernel: one it already uses
+    # would be captured.  Sibling loops of one lane split under the same
+    # names, each loop binding them afresh.
+    used = {
+        node.id
+        for statement in body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Name)
+    }
+
+    # Nested lists first: a split copies a loop with its inner loops split.
+    for stmts in statement_lists(body):
+        for index, stmt in enumerate(stmts):
+            if not isinstance(stmt, ast.For):
+                continue
+            mapping = _chunked_lane_mapping(stmt)
+            if mapping is None:
+                continue
+            extent, width, step, base = mapping
+            assert isinstance(stmt.target, ast.Name)
+            lane = stmt.target.id
+            chunk, vec = f"{lane}_chunk", f"{lane}_v"
+            if chunk in used or vec in used:
+                continue
+            first = stmt.body[0]
+            assert isinstance(first, ast.Assign)
+            copy = ast.parse(ast.unparse(stmt)).body[0]
+            assert isinstance(copy, ast.For)
+            index_name = ast.unparse(first.targets[0])
+            split = ast.parse(
+                f"for {chunk} in cutlass.range_constexpr({extent // width}):\n"
+                f"    for {vec} in cutlass.range_constexpr({width}):\n"
+                f"        {lane} = {chunk} * {width} + {vec}\n"
+                f"        {index_name} = {base} + cutlass.Int32({chunk} * {step})"
+                f" + cutlass.Int32({vec})\n"
+            ).body[0]
+            assert isinstance(split, ast.For) and isinstance(split.body[0], ast.For)
+            split.body[0].body.extend(copy.body[1:])
+            for node in ast.walk(split):
+                if isinstance(node, (ast.stmt, ast.expr)):
+                    ast.copy_location(node, stmt)
+            originals[id(split)] = stmt
+            stmts[index] = split
+    return originals
+
+
+def _unsplit_chunked_lanes(body: list[ast.stmt], originals: dict[int, ast.For]) -> None:
+    """Put back, in place, each split loop whose vector loop the vectorizer
+    left as it was: the split is kept only where it packs a load."""
+
+    # Outer lists first: a split put back takes its inner splits with it.
+    for stmts in statement_lists(body, outer_first=True):
+        for index, stmt in enumerate(stmts):
+            original = originals.get(id(stmt))
+            if original is not None and not any(
+                isinstance(node, ast.Name) and node.id.startswith(AFFINE_PACKET_NAME)
+                for node in ast.walk(stmt)
+            ):
+                stmts[index] = original
+
+
 def vectorize_affine_tile_lanes(
     body: list[ast.stmt],
     device_function: DeviceFunction,
@@ -1820,7 +1963,7 @@ def vectorize_affine_tile_lanes(
     """``store_tiers`` (``cute_store_packet_tiers``): a fragment that fails
     a store's alignment guard stores narrower packets instead of scalars
     (see the module docstring).  ``launch``: the launch's proven extents,
-    which bound the lane offsets ``divided_vector_loops`` proves
+    which bound the lane offsets ``uniform_load_predicates`` proves
     nonnegative."""
     from ..device_function import TensorArg
     from ..device_function import TensorPropertyArg
@@ -1863,6 +2006,7 @@ def vectorize_affine_tile_lanes(
         # Keep the location fix-up the full path applies: later passes unparse
         # statements the packetizer created without locations.
         return ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])).body
+    originals = _split_chunked_lanes(body)
     private_accesses: frozenset[str] = frozenset()
     renames = {
         name: aliases[0] for name, aliases in device_function._variable_renames.items()
@@ -1905,6 +2049,12 @@ def vectorize_affine_tile_lanes(
         from .bounded_loop_cache import private_fragment_accesses
 
         private_accesses = private_fragment_accesses(body, private_fragments)
+    # Imported here like the bounded cache's: fuse_two_pass_loads reaches
+    # this module through sweep_values and pure_lane_packets.
+    from .fuse_two_pass_loads import private_register_caches
+
+    caches = private_register_caches(body)
+    private_accesses = private_accesses.union(*caches.values())
     vectorizer = _Vectorizer(
         body,
         strides=strides,
@@ -1923,7 +2073,12 @@ def vectorize_affine_tile_lanes(
             if renames.get(name, name) not in renamed_writes
         ),
         private_accesses=private_accesses,
-        register_accesses=register_accesses | _loaded_vector_register_reads(body),
+        storage=frozenset(caches),
+        register_accesses=register_accesses
+        | _loaded_vector_register_reads(body)
+        | _register_tensor_accesses(
+            body, (argument.name for argument in device_function.arguments)
+        ),
         # Only the compiler-emitted scalar builtin is pure here. A parameter
         # or any generated module reference with this name keeps the refusal.
         unshadowed_abs=(
@@ -1937,13 +2092,13 @@ def vectorize_affine_tile_lanes(
         ),
         store_tiers=store_tiers,
         packet_policies=packet_policies,
-        divided=divided_vector_loops(
+        divided=uniform_load_predicates(
             body,
             constexpr_values=constexpr_values,
             rename_groups=renames,
             launch=launch,
         ),
     )
-    return ast.fix_missing_locations(
-        ast.Module(body=vectorizer.body(body), type_ignores=[])
-    ).body
+    result = vectorizer.body(body)
+    _unsplit_chunked_lanes(result, originals)
+    return ast.fix_missing_locations(ast.Module(body=result, type_ignores=[])).body

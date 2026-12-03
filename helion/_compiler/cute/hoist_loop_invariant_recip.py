@@ -1737,7 +1737,9 @@ def _value_reads(node: ast.AST) -> set[str]:
     }
 
 
-def _select_derived_names(body: list[ast.stmt]) -> set[str]:
+def _select_derived_names(
+    body: list[ast.stmt], unselected_packets: Collection[str] = ()
+) -> set[str]:
     """Canonical names whose value may come from a per-thread conditional
     expression (``... if mask else cutlass.Float32(0)``: the packet form of
     a masked load or register-cache reload, the masked operand of a
@@ -1761,7 +1763,10 @@ def _select_derived_names(body: list[ast.stmt]) -> set[str]:
     so a masked divisor fires the redo for all of them alike.  The scalar
     spelling of a masked load (``(t.iterator + i).load() if mask else 0``)
     already failed closed because ``_kind`` knows no ``.load()``; this is
-    the same rule for every spelling."""
+    the same rule for every spelling.  ``unselected_packets`` are packets
+    whose masked-off lanes take no select, because no consumer observes
+    them (``CuteLaneState.unselected_packets``): they hold the anchor's
+    bytes there instead of the zero, and count as selected."""
     assigns = [
         node
         for stmt in body
@@ -1778,7 +1783,7 @@ def _select_derived_names(body: list[ast.stmt]) -> set[str]:
                     bound.update(_canonical(n) for n in names_read(sub.value))
         reads = {_canonical(n) for n in _value_reads(stmt.value)}
         facts.append((_contains_select(stmt.value), reads, bound))
-    tainted: set[str] = set()
+    tainted = {_canonical(name) for name in unselected_packets}
     changed = True
     while changed:
         changed = False
@@ -1893,6 +1898,7 @@ def _infer_scalar_kinds(
     *,
     float_scalar_names: Collection[str],
     tensor_dtypes: Mapping[str, str],
+    unselected_packets: Collection[str] = (),
 ) -> _CanonicalKinds:
     """Forward dataflow over every assignment of the kernel body.  A name
     keeps a kind only if all of its assignments agree (loop-carried fp32
@@ -1900,7 +1906,7 @@ def _infer_scalar_kinds(
     augmented is unknown).  The names a masked select may reach are
     recorded separately (``_select_derived_names``)."""
     kinds = _CanonicalKinds()
-    kinds.selected = _select_derived_names(body)
+    kinds.selected = _select_derived_names(body, unselected_packets)
     for name in float_scalar_names:
         kinds.kinds[_canonical(name)] = "fp32"
     seeded = set(kinds.kinds)
@@ -2741,6 +2747,7 @@ def hoist_exact_invariant_divisions(
     tensor_dtypes: Mapping[str, str] | None = None,
     argument_names: Collection[str] = (),
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+    unselected_packets: Collection[str] = (),
 ) -> list[ast.stmt]:
     """Sub-pass 2' (exact arithmetic): see the section comment above.
 
@@ -2750,8 +2757,9 @@ def hoist_exact_invariant_divisions(
     write of the divisor).  ``argument_names`` (every kernel parameter:
     bound before any statement, so one a sweep rebinds is rolled back) and
     ``proven_disjoint_tensor_pairs`` feed the redo eligibility test; a
-    division in no loop the redo form can take is left as written.  The
-    ``plain`` form of ``cute_exact_div_form`` skips this pass altogether.
+    division in no loop the redo form can take is left as written.
+    ``unselected_packets`` count as masked selects (``_select_derived_names``).
+    The ``plain`` form of ``cute_exact_div_form`` skips this pass altogether.
 
     The caller runs this LAST among the structural passes (right before the
     rename): the Markstein helper calls, the fmin/fmax trackers and the
@@ -2783,7 +2791,10 @@ def hoist_exact_invariant_divisions(
         # an earlier pass have placed one statement object in two sweeps.
         dealias_shared_nodes(body)
         kinds = _infer_scalar_kinds(
-            body, float_scalar_names=float_scalar_names, tensor_dtypes=tensor_dtypes
+            body,
+            float_scalar_names=float_scalar_names,
+            tensor_dtypes=tensor_dtypes,
+            unselected_packets=unselected_packets,
         )
         _EXACT_CTX[0] = _ExactContext(
             body,

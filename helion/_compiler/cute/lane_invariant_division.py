@@ -1050,12 +1050,12 @@ def uniform_load_predicates(
     *,
     constexpr_values: Mapping[str, int],
     rename_groups: Mapping[str, str] | None = None,
-    load_predicate: Callable[[ast.IfExp], bool],
+    load_predicate: Callable[[ast.IfExp], bool] | None = None,
     launch: LaunchExtents | None = None,
 ) -> dict[int, ast.For]:
     """Copies of ``body``'s vector loops in which the proof rewrote a
-    statement (a lane quotient anywhere, a recorded load's predicate), by
-    the ``id`` of the loop each replaces.
+    statement (a lane quotient or remainder anywhere, a recorded load's
+    predicate), by the ``id`` of the loop each replaces.
 
     For the V-loop sink, which runs before ``divide_vector_bases`` and
     declines a load under a mask that differs between the lanes: in a copy
@@ -1064,46 +1064,19 @@ def uniform_load_predicates(
     conditional expression ``load_predicate`` accepts compares the base (a
     window or padding mask ``(i // d) % s + k`` of a gather at ``i + d * k``
     and the gather's own bound are then one value per aligned chunk of
-    ``i``).  ``body`` is left as it was; only the loops with a statement the
-    proof changed are returned.
-    """
-    return _rewritten_copies(
-        body, constexpr_values, rename_groups, load_predicate, launch
-    )
+    ``i``).
 
+    For the affine vectorizer (``affine_vector_io``, no ``load_predicate``),
+    which runs before ``divide_vector_bases`` too and needs each pointer's
+    lane coefficient: an NCHW tensor read through a flat tile over (n, h, w),
+    at ``c * HW + (i // HW) * C * HW + i % HW``, has its lane under the
+    ``//`` and the ``%`` of every lane's pointer, which the copy's ``base //
+    HW`` and ``(base % HW) + lane`` leave with coefficient one (``HW`` a
+    multiple of the width).
 
-def divided_vector_loops(
-    body: list[ast.stmt],
-    *,
-    constexpr_values: Mapping[str, int],
-    rename_groups: Mapping[str, str] | None = None,
-    launch: LaunchExtents | None = None,
-) -> dict[int, ast.For]:
-    """Copies of ``body``'s vector loops in which ``divide_vector_bases``
-    rewrote a lane quotient or remainder, by the ``id`` of the loop each
-    replaces.
-
-    For the affine vectorizer (``affine_vector_io``), which runs before
-    ``divide_vector_bases`` and needs each pointer's lane coefficient: an
-    NCHW tensor read through a flat tile over (n, h, w), at ``c * HW + (i //
-    HW) * C * HW + i % HW``, has its lane under the ``//`` and the ``%`` of
-    every lane's pointer, which the copy's ``base // HW`` and ``(base % HW)
-    + lane`` leave with coefficient one (``HW`` a multiple of the width).
     ``body`` is left as it was; only the loops with a statement the proof
     changed are returned.
     """
-    return _rewritten_copies(body, constexpr_values, rename_groups, None, launch)
-
-
-def _rewritten_copies(
-    body: list[ast.stmt],
-    constexpr_values: Mapping[str, int],
-    rename_groups: Mapping[str, str] | None,
-    load_predicate: Callable[[ast.IfExp], bool] | None,
-    launch: LaunchExtents | None = None,
-) -> dict[int, ast.For]:
-    """The vector loops of a copy of ``body`` that a rewriter with
-    ``load_predicate`` changed, by the ``id`` of the loop each replaces."""
     if not _supported_body(body):
         return {}
     copies = [deep_clone(statement) for statement in body]
