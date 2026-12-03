@@ -229,6 +229,7 @@ from .cute_split_k_cluster import register_cluster_coverage
 from .cute_split_k_workspace import CuteSplitKWorkspaceHeuristic
 from .cute_tcgen05_default import CuteTcgen05DefaultTileHeuristic
 from .cute_tcgen05_schedule import CuteTcgen05ScheduleHeuristic
+from .cute_thread_tiles import CuteThreadTileHeuristic
 from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
@@ -799,6 +800,16 @@ def postprocess_seed_configs(
     if runs:
         configs.extend(runs)
         env.config_spec.autotuner_heuristics.append(CuteRegisterRunsHeuristic.name)
+    # One element per thread for a kernel whose lanes cannot be ordered,
+    # after every other family: the seeds a kernel had keep their positions.
+    thread_tiles = [
+        seed
+        for seed in CuteThreadTileHeuristic.get_seed_configs(env, device_ir)
+        if seed not in configs
+    ]
+    if thread_tiles:
+        configs.extend(thread_tiles)
+        env.config_spec.autotuner_heuristics.append(CuteThreadTileHeuristic.name)
     return configs
 
 
