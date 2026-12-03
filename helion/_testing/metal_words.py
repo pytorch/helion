@@ -314,3 +314,41 @@ def words_attention(
         o[tile_c.begin, gi, tile_r, :] = acc / torch.where(l_i > 0, l_i, 1.0)[:, None]
         lse[tile_c.begin, gi, tile_r] = m_i + torch.log2(l_i)
     return o, lse
+
+
+@helion.kernel(**S)
+def words_attention_whole(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    ks: torch.Tensor,
+    vc: torch.Tensor,
+    vs: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Attention of q [G, R, D] over all S keys of a 4-bit cache in words
+    (``words_attention``'s layout, q41), K and V stacked into the head dim, in
+    one key range of static bounds: S a multiple of the key tile makes every
+    tile whole, and its loads unmasked."""
+    g, r, d = q.size()
+    s = kc.size(0)
+    hl.specialize(d)
+    o = torch.empty([g, r, d], dtype=F32, device=q.device)
+    qk_scale = scale * 1.44269504
+    for tile_g, tile_r in hl.tile([g, r], block_size=[1, None]):
+        gi = tile_g.begin
+        m_i = hl.full([tile_r], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_r], dtype=F32)
+        acc = hl.zeros([tile_r, d], dtype=F32)
+        for tile_n in hl.tile(s):
+            qt = q[gi, tile_r, :]
+            kdt = _deq_words(kc[tile_n, gi, :], ks, gi, tile_n, False, q.dtype, True)
+            qk = hl.dot(qt, kdt, out_dtype=F32) * qk_scale
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, None])
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            vd = _deq_words(vc[tile_n, gi, :], vs, gi, tile_n, False, q.dtype, False)
+            acc = torch.addmm(acc * alpha[:, None], p.to(q.dtype), vd)
+            m_i = m_ij
+        o[gi, tile_r, :] = acc / l_i[:, None]
+    return o

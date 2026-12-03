@@ -21,6 +21,7 @@ from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
 from helion._testing.metal_words import words_attention
+from helion._testing.metal_words import words_attention_whole
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
 from helion._testing.metal_words import words_rhs_k_tiled
@@ -274,3 +275,89 @@ class TestLaneSink(unittest.TestCase):
                 err = ((merged - ref).abs().max() / ref.abs().max()).item()
                 self.assertLess(err, 5e-4)
                 torch.testing.assert_close(merged_lse, ref_lse, rtol=0, atol=2e-3)
+
+
+def _random_cache(
+    slots: int, g: int, qat: bool, seed: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """K and V words [slots, g, 16] and fp16 pairs [slots, g, 8]: scales in
+    [0.01, 0.05], biases in [-0.5, 0.5) (q41) or offsets in (-8, 0] (qat)."""
+    gen = torch.Generator().manual_seed(seed)
+    out: list[torch.Tensor] = []
+    for i in range(2):
+        a = torch.rand(slots, g, 4, 1, generator=gen) * 0.04 + 0.01
+        b = torch.rand(slots, g, 4, 1, generator=gen)
+        b = -8 * b if qat else b - 0.5
+        pairs = torch.cat([a, b], -1).reshape(slots, g, 8).to(torch.float16)
+        out += [_words(slots, g, 16, seed=seed + 1 + i), pairs]
+    kc, ks, vc, vs = out
+    return kc, ks, vc, vs
+
+
+def _reference(
+    q: torch.Tensor,
+    cache: tuple[torch.Tensor, ...],
+    live: int,
+    scale: float,
+    qat: bool,
+) -> torch.Tensor:
+    """float64 attention of q over the first ``live`` keys' values."""
+    kc, ks, vc, vs = cache
+    k = _cache_values(kc, ks, qat).to(F64)[:live]
+    v = _cache_values(vc, vs, qat).to(F64)[:live]
+    scores = torch.einsum("grd,sgd->grs", q.to(F64), k) * scale
+    return torch.einsum("grs,sgd->grd", scores.softmax(-1), v)
+
+
+def _relative(out: torch.Tensor, ref: torch.Tensor) -> float:
+    return ((out.to(F64) - ref).abs().max() / ref.abs().max()).item()
+
+
+@_requires_mps
+class TestPipelinedLoads(unittest.TestCase):
+    """Staging loads issued a stage early (``mpp_matmul._pipeline_loads``),
+    against float64 attention over the dequantized cache."""
+
+    def test_tiles_and_a_tail(self) -> None:
+        """One key range of 80 keys: 3 tiles of 32 (the last of 16) or 2 of
+        64, so the next tile's loads after the last tile hit the end mask,
+        and so do the first tile's at the 16-key tail."""
+        g, r, d, slots, live = 2, 16, 128, 96, 80
+        scale = d**-0.5
+        gen = torch.Generator().manual_seed(20)
+        q = (torch.randn(g, r, d, generator=gen) * 2).to(torch.float16)
+        pos = torch.tensor([live - 1])
+        for qat, config in (
+            (False, _mpp(block_sizes=[16, 32], num_warps=2)),
+            (True, _mpp(block_sizes=[16, 64], num_warps=4)),
+        ):
+            cache = _random_cache(slots, g, qat, seed=21)
+            ref = _reference(q, cache, live, scale, qat)
+            with self.subTest(qat=qat, config=config):
+                args = (q, *cache, pos)
+                out, _, msl = run_with_msl(
+                    words_attention,
+                    (*(t.to(DEVICE) for t in args), scale, 1, qat, True),
+                    config,
+                )
+                assert "__p0u" in msl, msl
+                assert isinstance(out, tuple)
+                self.assertLess(_relative(out[0][0].cpu(), ref), 5e-4)
+
+    def test_whole_tiles(self) -> None:
+        """All 256 keys in whole tiles of 32, whose unmasked loads stay in
+        their stage, and 300 keys, a tail that masks them."""
+        g, r, d = 2, 16, 128
+        scale = d**-0.5
+        gen = torch.Generator().manual_seed(30)
+        q = (torch.randn(g, r, d, generator=gen) * 2).to(torch.float16)
+        config = _mpp(block_sizes=[16, 32], num_warps=2)
+        for s in (256, 300):
+            cache = _random_cache(s, g, False, seed=31)
+            ref = _reference(q, cache, s, scale, False)
+            with self.subTest(keys=s):
+                args = (*(t.to(DEVICE) for t in (q, *cache)), scale)
+                out, _, msl = run_with_msl(words_attention_whole, args, config)
+                assert ("__p0u" in msl) is (s == 300), msl
+                assert isinstance(out, torch.Tensor)
+                self.assertLess(_relative(out.cpu(), ref), 5e-4)

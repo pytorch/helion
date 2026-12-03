@@ -24,6 +24,7 @@ from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
 from helion._testing.metal_words import words_attention
+from helion._testing.metal_words import words_attention_whole
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
 from helion._testing.metal_words import words_rhs_k_tiled
@@ -340,7 +341,12 @@ class TestLaneSink:
             assert msl.count("matmul2d<") == 2, msl
             assert f"matmul2d_descriptor(16, {bn}, 128, false, true, " in msl, msl
             assert "__lane" not in msl, msl
-            assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
+            if stack_v:
+                # Both staging nests unrolled, their loads issued a stage
+                # early (``_pipeline_loads``).
+                assert "__p0u" in msl and "__p1u" in msl, msl
+            else:
+                assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
 
 
 def _lane_loop(source: str) -> ast.For:
@@ -486,3 +492,146 @@ class TestLaneDistribution:
             ),
         ):
             assert self._sink(source, coop) is None, source
+
+
+class TestPipelinedLoads:
+    """An MPP K loop's staging nests issue their loads a stage early
+    (``mpp_matmul._pipeline_loads``): V's after K's writes, and K's for the
+    next K tile after V's, with the first tile's ahead of the loop."""
+
+    @staticmethod
+    def _cache(s: int) -> tuple[torch.Tensor, ...]:
+        words = torch.zeros(s, 2, 16, dtype=I32)
+        pairs = torch.zeros(s, 2, 8, dtype=torch.float16)
+        return torch.zeros(2, 16, 128, dtype=torch.float16), words, pairs, words, pairs
+
+    def test_loads_a_stage_early(self) -> None:
+        q, kc, ks, vc, vs = self._cache(320)
+        args = (q, kc, ks, vc, vs, torch.tensor([299]), 0.088, 4, False, True)
+        msl = render_msl(words_attention, args, _mpp(block_sizes=[16, 32], num_warps=2))
+        k_loop = msl.index("for (int offset_")
+        qk_run, pv_run = (m.start() for m in re.finditer(r"_mpp_op_\d\.run\(", msl))
+        # The first K tile's codes and pairs, ahead of the loop.
+        assert re.search(r"auto load_\w+ = \(mask_\w+ \? kc\[", msl[:k_loop]), msl
+        # V's loads after K's staging writes, before the QK op.
+        v_loads = [m.start() for m in re.finditer(r"\? vc\[", msl)]
+        assert v_loads and k_loop < v_loads[0] and v_loads[-1] < qk_run, msl
+        assert msl.rindex("_mpp_tile[", 0, v_loads[0]) > k_loop, msl
+        # The next K tile's, after V's staging writes, before the PV op.
+        nxt = [
+            m.start()
+            for m in re.finditer(r"\n\s+load_\w+ = \(mask_\w+ \? kc\[", msl[k_loop:])
+        ]
+        assert nxt, msl
+        assert msl.rindex("_mpp_tile[", 0, pv_run) < k_loop + nxt[0] < pv_run, msl
+
+    def test_whole_tiles_keep_their_loads(self) -> None:
+        # Over whole key tiles the loads have no mask, which the next tile's
+        # loads past the last tile would need: not issued early.  A tail
+        # masks them, and they are.
+        config = _mpp(block_sizes=[16, 32], num_warps=2)
+        for s, early in ((256, False), (300, True)):
+            q, kc, ks, vc, vs = self._cache(s)
+            msl = render_msl(words_attention_whole, (q, kc, ks, vc, vs, 0.088), config)
+            assert msl.count("matmul2d<") == 2, msl
+            assert ("__p0u" in msl) is early, msl
+
+    def test_copies_capped_over_the_whole_nest(self) -> None:
+        # The nest's copies are its loops' extents multiplied: 4 x 4 unrolls,
+        # 8 x 4 is over the cap of 16.
+        for outer, unrolled in ((4, True), (8, False)):
+            nest = _lane_loop(
+                f"""
+                for lane_0 in range({outer}):
+                    for lane_1 in range(4):
+                        v = tl.load(x + lane_0 * 4 + lane_1, None)
+                        _helion_mpp_stage(_mpp_tile, lane_0 * 4 + lane_1, v, True, ())
+                """
+            )
+            flat = mpp_matmul._unroll_nest(nest, "p0u", {})
+            assert (flat is not None) is unrolled, outer
+
+    def test_next_tile_loads_need_a_bound(self) -> None:
+        # A mask that reads the K index but doesn't bound it below the loop's
+        # end (a user mask such as tile.index >= 1) doesn't keep the next
+        # tile's loads inside the tensor.
+        end = ast.parse("static_cast(uint, v_8)", mode="eval").body
+        for mask, bounded in (
+            ("indices_1 >= 1", False),
+            ("(indices_1 - 1) < v_8", False),
+            ("(indices_1 >= offset_1) & (indices_1 < v_8)", True),
+        ):
+            sl = ast.parse(
+                textwrap.dedent(
+                    f"""
+                    lane_0 = tid[0] + 0
+                    indices_1 = offset_1 + lane_0
+                    mask_1 = {mask}
+                    load_1 = tl.load(x + indices_1, mask_1, other=0)
+                    """
+                )
+            ).body
+            assert mpp_matmul._bounded_on(sl, "offset_1", end) is bounded, mask
+        # A bound on a K-derived name that doesn't advance with K (j = i % 16)
+        # leaves the next tile's rows unbounded.
+        sl = ast.parse(
+            textwrap.dedent(
+                """
+                lane_0 = tid[0] + 0
+                i = offset_1 + lane_0
+                j = i % 16
+                load_1 = tl.load(x + i * 16 + j, j < v_8, other=0)
+                """
+            )
+        ).body
+        assert not mpp_matmul._bounded_on(sl, "offset_1", end)
+        # An offset that may be negative lets i < end hold one tile past it.
+        sl = ast.parse(
+            textwrap.dedent(
+                """
+                lane_0 = tid[0] + 0
+                i = offset_1 + (lane_0 - 1)
+                load_1 = tl.load(x + i + 1, i < v_8, other=0)
+                """
+            )
+        ).body
+        assert not mpp_matmul._bounded_on(sl, "offset_1", end)
+        # A name assigned twice has no one value to judge by.
+        for src in (
+            """
+            lane_0 = tid[0] + 0
+            i = offset_1 + lane_0
+            j = offset_1 + lane_0
+            j = j % 16
+            load_1 = tl.load(x + i * 16 + j, j < v_8, other=0)
+            """,
+            """
+            l = tid[0] + 0
+            l = l - 1
+            i = offset_1 + l
+            load_1 = tl.load(x + i + 1, i < v_8, other=0)
+            """,
+        ):
+            sl = ast.parse(textwrap.dedent(src)).body
+            assert not mpp_matmul._bounded_on(sl, "offset_1", end), src
+        # A mask built from itself: followed once, not forever.
+        sl = ast.parse(
+            textwrap.dedent(
+                """
+                lane_0 = tid[0] + 0
+                indices_1 = offset_1 + lane_0
+                mask_1 = indices_1 < v_8
+                mask_1 = mask_1 & (indices_1 >= 0)
+                load_1 = tl.load(x + indices_1, mask_1, other=0)
+                """
+            )
+        ).body
+        assert not mpp_matmul._bounded_on(sl, "offset_1", end)
+
+    def test_nested_load_stays(self) -> None:
+        # A load inside another load's address isn't a whole-statement load:
+        # the nest keeps its loads in place.
+        flat = ast.parse(
+            "v = tl.load(x + tl.load(p + lane_0, None), None, other=0)"
+        ).body
+        assert mpp_matmul._load_slices(flat, {"p"}, frozenset()) is None
