@@ -13444,9 +13444,12 @@ class TestTritonReductionHeuristic(TestCase):
 
         # Pin the Hopper target and SM count: meta inputs have no physical device.
         # The narrow fallback on other hardware covers only standard reductions.
+        # Binding raises the grid floor from the live device's SM count, which a
+        # small GPU would lift to two rows.
         with (
             patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
             patch("helion.runtime.get_num_sm", return_value=132),
+            patch("helion.autotuner.config_spec.num_compute_units", return_value=132),
         ):
             bound = kernel.bind(args)
 
@@ -13488,6 +13491,71 @@ class TestTritonReductionHeuristic(TestCase):
         self.assertEqual(seed["num_stages"], 1)
         # User-tiled reductions emit through block_sizes, never reduction_loops.
         self.assertNotIn("reduction_loops", seed)
+
+    def _meta_seed(self, body: object, *shapes: tuple[int, ...]) -> dict[str, object]:
+        """The Hopper reduction seed of ``body`` bound to meta fp32 tensors."""
+        args = tuple(
+            torch.empty(shape, device="meta")  # @ignore-device-lint
+            for shape in shapes
+        )
+        with (
+            patch("helion._hardware.get_hardware_info", return_value=HOPPER_HARDWARE),
+            patch("helion.runtime.get_num_sm", return_value=132),
+            patch("helion.autotuner.config_spec.num_compute_units", return_value=132),
+        ):
+            bound = helion.kernel(body, backend="triton", static_shapes=True).bind(args)
+            assert bound.host_function is not None
+            with bound.env:
+                seed = TritonReductionHeuristic.get_seed_config(
+                    bound.env, bound.host_function.device_ir
+                )
+        assert seed is not None
+        return seed.config
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_copied_full_slice_keeps_the_seed(self) -> None:
+        # The second root only copies 2**21-wide rows: its rollable axis is read
+        # by no reduction, so the allocator chooses no chunk for it. The seed
+        # is still produced, and the copy keeps the default chunk the
+        # allocator budgeted rather than a persistent 8 MiB row.
+        def sum_and_copy(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m, _ = x.shape
+            sums = torch.empty([m], device=x.device, dtype=x.dtype)
+            for tile_m in hl.tile(m):
+                sums[tile_m] = x[tile_m, :].sum(-1)
+            for tile_k in hl.tile(y.size(0)):
+                y[tile_k, :] = y[tile_k, :] * 2
+            return sums
+
+        seed = self._meta_seed(sum_and_copy, (1024, 128), (2, 2**21))
+        reduction_loops = cast("list[int | None]", seed["reduction_loops"])
+        self.assertEqual(reduction_loops[0], None)
+        self.assertIsNotNone(reduction_loops[1])
+        assert reduction_loops[1] is not None
+        self.assertLessEqual(reduction_loops[1], 4096)
+
+    @onlyBackends(["triton"])
+    @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
+    def test_rolled_reduction_beside_a_fixed_tile_keeps_its_chunk(self) -> None:
+        # A 262144-wide sum tiled by a fixed 128 is the primary; the 131072-wide
+        # full-row sum beside it is rolled, and keeps the chunk the allocator
+        # chose instead of becoming a persistent 512 KiB row.
+        def two_sums(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            m = x.size(0)
+            out = torch.empty([m], device=x.device, dtype=torch.float32)
+            for tile_m in hl.tile(m):
+                acc = hl.zeros([tile_m], dtype=torch.float32)
+                for tile_n in hl.tile(x.size(1), block_size=128):
+                    acc = acc + x[tile_m, tile_n].sum(-1)
+                out[tile_m] = acc + y[tile_m, :].sum(-1)
+            return out
+
+        seed = self._meta_seed(two_sums, (64, 262144), (64, 131072))
+        (chunk,) = cast("list[int | None]", seed["reduction_loops"])
+        self.assertIsNotNone(chunk)
+        assert chunk is not None
+        self.assertLess(chunk, 131072)
 
     @onlyBackends(["triton"])
     @skipIfRefEager("Compiler reduction facts are not collected in ref eager mode")
