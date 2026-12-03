@@ -56,6 +56,7 @@ from typing import TypeGuard
 from typing import TypeVar
 from typing import cast
 
+from ..ast_extension import _STATEMENT_LIST_FIELDS
 from ..ast_extension import ExtendedAST
 from ..ast_extension import expr_from_string
 from ..ast_read_writes import ReadWrites
@@ -67,6 +68,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Collection
     from collections.abc import Iterable
+    from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -683,6 +685,16 @@ def dealias_shared_nodes(body: list[ast.stmt]) -> None:
 
     for index, stmt in enumerate(body):
         body[index] = cast("ast.stmt", fresh(stmt))
+
+
+def own_nodes(statement: ast.stmt) -> Iterator[ast.AST]:
+    """The nodes of ``statement`` outside the statement lists it holds."""
+    for field, value in ast.iter_fields(statement):
+        if field in _STATEMENT_LIST_FIELDS:
+            continue
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, ast.AST):
+                yield from ast.walk(item)
 
 
 def statement_lists(
