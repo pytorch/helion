@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import itertools
 import pickle
+import random
 import tempfile
 from types import SimpleNamespace
 from typing import ClassVar
@@ -41,6 +43,7 @@ from helion.autotuner.config_fragment import NumThreadsFragment
 from helion.autotuner.config_fragment import NumWarpsFragment
 from helion.autotuner.config_fragment import PermutationFragment
 from helion.autotuner.config_fragment import PowerOfTwoFragment
+from helion.autotuner.config_fragment import _same_search_value
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 import helion.language as hl
@@ -464,6 +467,70 @@ class TestConfigFragmentCardinality(TestCase):
         self.assertIsNone(
             ListOf(EnumFragment(("a", "b", "c")), length=4).search_values()
         )
+
+    def test_list_of_neighbors_match_the_pairwise_dedup(self) -> None:
+        # ListOf's uniform lists are deduplicated by a lookup of keys; the
+        # neighbors and their order are those of the pairwise comparison with
+        # every earlier neighbor.  Pinned for enum, boolean and power-of-two
+        # inner fragments at radius 1 and 2, at lengths 2 (every uniform list
+        # one move or none away) and 24, at random currents and currents one
+        # move or none from a uniform list, and at two list subclasses: one
+        # whose copy is a plain list and one whose copy keeps its type.
+        def pairwise(
+            fragment: ListOf, current: list[object], radius: int
+        ) -> list[object]:
+            neighbors: list[object] = []
+            for i in range(fragment.length):
+                for value in fragment.inner.pattern_neighbors(current[i], radius):
+                    neighbor = current.copy()
+                    neighbor[i] = value
+                    neighbors.append(neighbor)
+            default = fragment.inner.default()
+            values: list[object] = []
+            for value in [default, *fragment.inner.pattern_neighbors(default, radius)]:
+                if not any(_same_search_value(value, prior) for prior in values):
+                    values.append(value)
+            for value in values:
+                uniform = [value] * fragment.length
+                if not _same_search_value(uniform, current) and not any(
+                    _same_search_value(uniform, prior) for prior in neighbors
+                ):
+                    neighbors.append(uniform)
+            return neighbors
+
+        class PlainCopy(list):
+            pass
+
+        class OwnCopy(list):
+            def copy(self) -> OwnCopy:
+                return OwnCopy(self)
+
+        rng = random.Random(0)
+        inners = (
+            EnumFragment(("", "first", "last", "streaming")),
+            BooleanFragment(),
+            PowerOfTwoFragment(1, 64, 8),
+        )
+        for inner, length, radius in itertools.product(inners, (2, 24), (1, 2)):
+            fragment = ListOf(inner, length=length)
+            default = inner.default()
+            other = inner.pattern_neighbors(default)[0]
+            choices = inner.search_values()
+            assert choices is not None
+            currents: list[list[object]] = [
+                [rng.choice(choices) for _ in range(length)],
+                [rng.choice(choices) for _ in range(length)],
+                [default] * length,
+                [default] * (length - 1) + [other],
+                [other] * (length - 1) + [default],
+            ]
+            currents += [PlainCopy(c) for c in currents[2:4]]
+            currents += [OwnCopy(c) for c in currents[2:4]]
+            for current in currents:
+                expected = pairwise(fragment, current, radius)
+                got = fragment.pattern_neighbors(current, radius)
+                self.assertEqual(got, expected)
+                self.assertEqual([type(n) for n in got], [type(n) for n in expected])
 
     def test_power_of_two_fragment_off_grid_seed(self) -> None:
         fragment = PowerOfTwoFragment(1, 128)
