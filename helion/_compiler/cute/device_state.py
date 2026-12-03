@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from .aux_tensor import Tcgen05AuxTensorDescriptor
+    from .cache_policy_loads import CachePolicy
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
     from .cute_mma import _Tcgen05AuxPipelinePlan
     from .cute_mma import _Tcgen05SchedPipelinePlan
@@ -807,6 +808,13 @@ class CuteDeviceFunctionState:
         # takes no hint: one of its 2-byte element loads spells out a policy
         # of its own (``spelled_hint_excludes_element_hints``).
         self.element_load_hints: dict[str, tuple[str, str] | None] = {}
+        # Tensor name -> the cache policy every load of a bf16, fp16 or int16
+        # tensor names, or None once two of its loads name different ones
+        # (``cache_policy_loads.record_element_packet_policy``), under any
+        # config: the packets that load such a tensor's elements in place of
+        # its element loads after lowering take it, as those element loads
+        # have no placeholder to carry it.
+        self.element_packet_policies: dict[str, CachePolicy | None] = {}
         # Merging / splitting reshapes lowered so far: True when each thread
         # holds the element at its own coordinates (proven by
         # ``cute_reshape._chain_keeps_thread_elements``), False when the

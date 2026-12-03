@@ -1714,3 +1714,51 @@ these labelled lines.
   own, of about two thousand lines with its tests, in which five rounds of
   review each found further cases.
 - Pinned by: none.
+
+## cute-lane-fold-carries-across-lanes
+
+- Area: CuTe backend, the cross-lane reduction fold
+  (`fold_lane_reductions`) on lane bodies without an `if` of their own, at
+  configs with several packets a thread along a reduced axis.
+- What is wrong: the fold splits a lane loop into one lane loop per
+  reduction, and a per-lane statement whose value a later per-lane
+  statement of the body leaves for the next lane runs in a lane loop that
+  hands it the value from before the loop instead. For names the fold
+  refuses that. For an element of a register cache it keeps the lane
+  body's order only where the body has one reduction, every statement
+  before it per lane and none after it (the trailing loop's store then runs
+  in the reduction's lane loop); elsewhere it does not. Here the first
+  reduction's lane loop reads the element that a statement after that
+  reduction stores:
+
+  ```python
+  cache = cute.make_rmem_tensor((1,), cutlass.Float32)
+  cache[0] = cutlass.Float32(5)
+  for lane_1 in cutlass.range_constexpr(2):
+      acc = cutlass.Float32(0)
+      acc = acc + cache[0] * cutlass.Float32(lane_1 + 1)
+      red = cute.arch.warp_reduction_sum(acc)
+      cache[0] = cutlass.Float32(lane_1)
+      acc2 = cutlass.Float32(0)
+      acc2 = acc2 + cutlass.Float32(lane_1)
+      red2 = cute.arch.warp_reduction_sum(acc2)
+  ```
+
+  The lanes add 5 and 0 into `red`, 5; the folded code adds 5 and 10, 15
+  (`red2` is right). The same holds, with one reduction too, when the read
+  goes through another name than the store, one that holds the same
+  registers (`alias = cache`, a view such as `cache[None]`, or one a call
+  returns).
+  Measured with an interpreter of the pass's input and output (one thread)
+  on `main` at db6889215, and the same with "[cutedsl] Pack NCHW flat
+  tiles, channel operands, bool bytes and jammed stores". A lane body with
+  an `if` of its own refuses all of these.
+- Since: on `main` (db6889215) when this entry was added.
+- Why deferred: deciding which element a read and a later store reach, in
+  which of the split lane loops, and which names hold the same registers
+  (views, calls, subscripts of runtime indices), needs an element-level
+  flow and alias analysis of the lane body that the fold's guard does not
+  have: a redesign of the guard. A per-cache refusal would refuse folds
+  that are right today, such as a cache each lane fills before it reads
+  it.
+- Pinned by: none.

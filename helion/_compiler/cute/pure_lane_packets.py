@@ -29,7 +29,10 @@ from .scalar_recipe import _PureExpression
 from .scalar_recipe import _read_names
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
+
+    from .cache_policy_loads import CachePolicy
 
 _PACKET_GLOBALS = _GLOBALS | {"ir"}
 _PTX_ARITHMETIC = frozenset(
@@ -271,6 +274,7 @@ class _PacketVectorizer(_Vectorizer):
         dtypes: dict[str, str],
         disjoint: set[frozenset[str]],
         constexpr: dict[str, int],
+        packet_policies: Mapping[str, CachePolicy | None] | None = None,
     ) -> None:
         super().__init__(
             body,
@@ -279,6 +283,7 @@ class _PacketVectorizer(_Vectorizer):
             dtypes=dtypes,
             disjoint=disjoint,
             constexpr=constexpr,
+            packet_policies=packet_policies,
         )
         self.read_counts = Counter(
             node.id

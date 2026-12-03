@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     from ...device_function import DeviceBodyContext
     from ...device_function import DeviceFunction
     from ..bounded_loop_cache import OwnedFragment
+    from ..lane_invariant_division import LaunchExtents
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -767,10 +768,15 @@ def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
             s.ctx.constexpr_values,
             private_fragments=s.private_fragments,
             store_tiers=store_tiers,
+            launch=_launch_extents(s),
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
-            s.kernel_body, s.fn, s.ctx.constexpr_values, store_tiers=store_tiers
+            s.kernel_body,
+            s.fn,
+            s.ctx.constexpr_values,
+            store_tiers=store_tiers,
+            launch=_launch_extents(s),
         )
 
 
@@ -1309,6 +1315,22 @@ def _merge_unproven_peels(s: _DeviceBodyState) -> None:
     s.kernel_body = merge_unproven_peels(s.kernel_body)
 
 
+def _launch_extents(s: _DeviceBodyState | _KernelDefState) -> LaunchExtents:
+    """The launch's thread block and block grid where proven, which bound
+    its coordinates for ``lane_invariant_division``'s sign proofs."""
+    from ..lane_invariant_division import LaunchExtents
+
+    grid = s.ctx.block_grid_dims
+    return LaunchExtents(
+        threads=s.ctx.exact_thread_block_dims,
+        blocks=(
+            cast("tuple[int, int, int]", grid)
+            if s.ctx.exact_grid and None not in grid
+            else None
+        ),
+    )
+
+
 def _divide_vector_bases(s: _DeviceBodyState) -> None:
     from ..lane_invariant_division import divide_vector_bases
 
@@ -1317,6 +1339,7 @@ def _divide_vector_bases(s: _DeviceBodyState) -> None:
         constexpr_values=s.ctx.constexpr_values,
         rename_groups=s.ctx.rename_groups,
         compare_bases=s.ctx.config.config.get("cute_uniform_lane_compares") is True,
+        launch=_launch_extents(s),
     )
 
 
@@ -1908,7 +1931,7 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         "vectorize_affine_tile_lanes",
         _always,
         _vectorize_affine_tile_lanes,
-        requires=("private_fragments",),
+        requires=("private_fragments", LAUNCH_SHAPE),
     ),
     DeviceBodyPass("merge_literal_offset_loads", _always, _merge_literal_offset_loads),
     DeviceBodyPass("fuse_fp4_pair_dot", _always, _fuse_fp4_pair_dot),
@@ -2016,7 +2039,12 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         # Needs the proved private recurrence and the generic fp32 pairs.
         requires=(LAUNCH_SHAPE, "state_loads_pipelined", "fp32_loops_packed"),
     ),
-    DeviceBodyPass("divide_vector_bases", _always, _divide_vector_bases),
+    DeviceBodyPass(
+        "divide_vector_bases",
+        _always,
+        _divide_vector_bases,
+        requires=(LAUNCH_SHAPE,),
+    ),
     DeviceBodyPass(
         "peel_partial_chunks",
         _config_flag("cute_proven_bounds"),
