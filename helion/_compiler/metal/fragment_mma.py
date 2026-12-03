@@ -142,6 +142,8 @@ from .operand_elements import static_int
 from .operand_elements import static_loop
 from .operand_elements import tile_mask
 from .operand_elements import tiles_in_range
+from .operand_elements import true_masks
+from .operand_elements import unmask_loads
 from .reduction import alloc_threadgroup_buffer
 from .search_surface import fragment_stages
 from .search_surface import metal_tabulate_max_entries
@@ -854,6 +856,26 @@ def loads_ahead(begin: object, end: object) -> bool:
     return first is not None and first >= 0 and last is not None and last > first
 
 
+def whole_masks(cg: GenerateAST, dims: Iterable[tuple[int, int]]) -> list[str]:
+    """The tile masks of the ``(block, op extent)`` dims of a computed operand
+    whose every position lies inside its loop's range at every tile
+    (:func:`tiles_in_range`): the loop's begin and end are known at codegen
+    and its last tile ends by the end.  A lane's elements lie inside the
+    op's tile and act as a thread inside the Scalar layout's
+    (``virtual_thread``), so each such mask holds at every element, which
+    builds it as true (``operand_elements.true_masks``) instead of comparing
+    its index."""
+    names = []
+    for block, size in dims:
+        mask = cg.mask_var(block)
+        loop = static_loop(cg, block)
+        if mask is None or loop is None:
+            continue
+        if tiles_in_range(cg, block, size, static_int(loop[0].end_expr)):
+            names.append(mask)
+    return names
+
+
 def _share_tile(cg: GenerateAST, dtype: torch.dtype, n: int, k: int) -> _Share:
     """A shared rhs's two threadgroup tiles (:func:`can_share`): their name,
     a row's pitch in elements (the K tile, padded by :data:`SHARE_PAD`), the
@@ -885,7 +907,8 @@ def codegen_fragment_run(
     of a fragment group: each operand as a view's nine run arguments
     (``view_args``) or the name of its value cast to the operand's dtype,
     and per operand ``(computed, view dims masked, bindings, wide, past,
-    chain, hoisted, tile, share)``, where the bindings make a lane act as the
+    chain, hoisted, tile, share, whole)``, where the bindings make a lane act
+    as the
     thread holding the element at
     ``(_e_m or _e_n, _e_k)`` of a computed operand, ``wide`` marks a view
     whose indices may pass 2**31 and ``past`` names a computed operand's M
@@ -894,9 +917,11 @@ def codegen_fragment_run(
     (:func:`clamp_past_end`); ``chain`` names the result a chained operand
     is built from (:func:`_chain_name`), ``hoisted`` the fragments a hoisted
     one was built into (:func:`codegen_fragment_hoist`), ``tile`` the
-    layout of a tile side's copy (:data:`TILE_COPY`) and ``share`` a shared
-    rhs's tiles (:func:`_share_tile`).  ``steps`` is the K tile's MMA steps,
-    ``k_live`` its live length, which masks a computed operand's K tail
+    layout of a tile side's copy (:data:`TILE_COPY`), ``share`` a shared
+    rhs's tiles (:func:`_share_tile`) and ``whole`` the masks of a computed
+    operand's blocks whose every tile is whole (:func:`whole_masks`).
+    ``steps`` is the K tile's MMA steps, ``k_live`` its live length, which
+    masks a computed operand's K tail
     (None when every tile is whole), ``facts`` the tile offsets' ``(offset,
     multiple, least, most)`` (:func:`offset_fact`), over which the run
     folds its elements' index arithmetic, ``tables`` the
@@ -929,6 +954,7 @@ def codegen_fragment_run(
             chain = _chain_name(cg, group, side, plan, op, k)
         hoisted = None if operand.hoist is None else hoist_name(group, side)
         tile = None
+        whole: list[str] = []
         if view is None:
             assert isinstance(value, ast.AST)
             name = cg.lift(backend.cast_ast(value, operand.dtype), prefix="_mpp_fv")
@@ -939,7 +965,13 @@ def codegen_fragment_run(
                 cg, ((blocks[1 - k_pos], e), (group.k_block, "_e_k"))
             )
             outer = ""
+            whole = whole_masks(
+                cg, ((blocks[1 - k_pos], op[blocks[1 - k_pos]]), (group.k_block, k))
+            )
             past = tile_mask(cg, blocks[1 - k_pos])
+            if past is not None and past[0] in whole:
+                # No load of the tile passes its loop's end.
+                past = None
         else:
             op_parts, op_anchors, _, view_outer = view_args(
                 cg, view, group.k_block, value
@@ -986,7 +1018,7 @@ def codegen_fragment_run(
         outers.append(f"[{outer}]")
         sides.append(
             f"({int(operand.staged)}, {masks}, [{', '.join(binds)}], {wide}, "
-            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r})"
+            f"{past!r}, {chain!r}, {hoisted!r}, {tile!r}, {share!r}, {whole!r})"
         )
     k_live = _k_live(cg, group, k) if group.lhs.staged or group.rhs.staged else "None"
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
@@ -1518,8 +1550,8 @@ def fragment_run(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
         assert isinstance(side, ast.Tuple)
-        staged, masks, wide, past, chain, hoisted, share = (
-            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8)
+        staged, masks, wide, past, chain, hoisted, share, whole = (
+            ast.literal_eval(side.elts[j]) for j in (0, 1, 3, 4, 5, 6, 8, 9)
         )
         chains.append(chain)
         hoists.append(hoisted)
@@ -1577,6 +1609,8 @@ def fragment_run(
             name, expr = b.elts
             binds[cast("str", ast.literal_eval(name))] = expr
         stmts = rerun(binds, names_read(put), [value])
+        if whole:
+            stmts = unmask_loads(true_masks(stmts, set(whole)), set(whole))
         if past is not None:
             mask, tile_index, offset = past
             position = index[0] if i == 0 else index[1]
@@ -1959,7 +1993,9 @@ def emit_fragment_run(
         frag_type = "simdgroup_float8x8"
     else:
         frag_type = f"simdgroup_matrix<{elem_type}, 8, 8>"
-    k, early, elements = state.prefetch.get(stmt, ("", {}, {}))
+    k, early, elements, early_sides = state.prefetch.get(
+        stmt, ("", {}, {}, frozenset())
+    )
     elements = dict(elements)
     for step in range(n_steps):
         for side, (loop, _, count, decls) in enumerate(sides):
@@ -1978,19 +2014,20 @@ def emit_fragment_run(
     )
     # Each computed side's packed codes of a step, read from windows of
     # words loaded once at the step (``bit_windows``): the 16x16 atom gives
-    # a lane four adjacent K positions of each fragment row.  Not where the
-    # elements read registers a prefetch loaded, or go fragment by fragment,
-    # nor on the 8x8 atom, whose K order puts a lane's codes of a row
-    # ``n_steps`` positions apart.
+    # a lane four adjacent K positions of each fragment row.  Not on a side
+    # whose elements read registers a prefetch loaded (``prefetch_loads``
+    # loads none of a side whose codes take windows), nor where the
+    # elements go fragment by fragment, nor on the 8x8 atom, whose K order
+    # puts a lane's codes of a row ``n_steps`` positions apart.
     # In lane order (``_lane_order``) a lane's codes of a row over the
     # steps are one run, whose window loads before the first step (step
     # key -1).
     windows: dict[tuple[int, int], list[str]] = {}
     share = _side_share(sides[1][0])
     share_windows: dict[tuple[int, int], list[str]] = {}
-    if atom.nax and not early and not by_fragment:
+    if atom.nax and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
-            if not loop.body:
+            if not loop.body or side in early_sides:
                 continue
             per_step = range(atom.side_elements(count))
             if side == 1 and share is not None:
@@ -3151,22 +3188,42 @@ def prefetch_loads(
         early: dict[EarlyLoad, str] = {}
         # The elements built here, which the run's emission reuses.
         elements: dict[tuple[int, int, int], ElementBody] = {}
-        per_unit = state_atom(state).side_elements(1)
+        atom = state_atom(state)
+        per_unit = atom.side_elements(1)
         for s in range(n_steps):
             for side, (loop, _, count, decls) in enumerate(sides):
                 for i in range(per_unit * count):
-                    element = element_body(loop, decls, s, i, facts, tables, state)
-                    elements[side, s, i] = element
-                    stmts, env, element_facts = element
+                    elements[side, s, i] = element_body(
+                        loop, decls, s, i, facts, tables, state
+                    )
+        early_sides: set[int] = set()
+        for side, (loop, _, count, _) in enumerate(sides):
+            per_step = [
+                [elements[side, s, i] for i in range(per_unit * count)]
+                for s in range(n_steps)
+            ]
+            # A shared side's SIMD groups each build some of its fragments
+            # (``_share_writes``), and on the 16x16 atom a side whose codes
+            # read windows of words (``bit_windows``) would take none if its
+            # own loads went early: their loads stay at the elements.
+            if _side_share(loop) is not None or (
+                atom.nax and any(_takes_windows(group, state) for group in per_step)
+            ):
+                continue
+            for group in per_step:
+                for stmts, env, element_facts in group:
                     for line, unstable in zip(
                         stmts, _assigned_from(stmts), strict=True
                     ):
                         for node in ast.walk(line):
                             key = _early_load(node, env, element_facts, k, unstable)
-                            if key is not None and key not in early:
+                            if key is None:
+                                continue
+                            early_sides.add(side)
+                            if key not in early:
                                 early[key] = f"_early_{state.early_count + len(early)}"
         # The emission reuses the elements whether or not any load moves.
-        state.prefetch[stmt] = (k, early, elements)
+        state.prefetch[stmt] = (k, early, elements, frozenset(early_sides))
         if not early:
             continue
         next_tile = f"{loop_var} + {step * simdgroups} < {end}"
@@ -3192,6 +3249,25 @@ def prefetch_loads(
     if next_tile is not None:
         top += [f"{pad}    if ({next_tile}) {{", *ahead, f"{pad}    }}"]
     return before, top
+
+
+def _takes_windows(elements: list[ElementBody], state: EmitState) -> bool:
+    """Whether a step's elements of a side read packed codes that windows of
+    words would take (``bit_windows.code_windows``, which a 16x16 atom's run
+    builds for a side none of whose loads issue early)."""
+    # The finder adds the facts of the floor terms it resolves, to copies:
+    # the elements' own stay as the emission builds them.
+    filled = [dict(facts) for _, _, facts in elements]
+    codes = [
+        find_codes(body, env, facts, state.tensor_types)
+        for (body, env, _), facts in zip(elements, filled, strict=True)
+    ]
+    if not any(codes):
+        return False
+    merged: dict[str, Fact] = {}
+    for facts in filled:
+        merged.update(facts)
+    return bool(plan_windows(codes, merged, lambda: "_w"))
 
 
 def _run_split(stmt: ast.For) -> tuple[str, int] | None:

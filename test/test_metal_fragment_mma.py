@@ -122,6 +122,38 @@ def _run(
     return cast("torch.Tensor", out), msl
 
 
+def _whole_masks(test: unittest.TestCase) -> None:
+    """A dequantized weight whose N and K tiles are whole, which builds its
+    masks true (``fragment_mma.whole_masks``), and with a tail along N or
+    K, which keeps them, on the GPU against float64 with the weight
+    rounded to half: 4-bit codes at N = 128 and K = 512 in tiles of 64 and
+    32 and at N = 96, and 6-bit codes, which straddle words, at K = 576 in
+    tiles of 128; and over whole tiles at ``range_num_stages=2``, whose K
+    loop loads the weight's words a tile early, 4- and 6-bit."""
+    for bits, group, rows, n, k, blocks, stages in (
+        (4, 32, 40, 128, 512, [32, 64, 32], 0),
+        (4, 32, 40, 96, 512, [32, 64, 32], 0),
+        (6, 64, 40, 128, 576, [32, 64, 128], 0),
+        (4, 32, 40, 128, 512, [32, 64, 32], 2),
+        (6, 128, 40, 128, 512, [32, 64, 64], 2),
+    ):
+        with test.subTest(bits=bits, n=n, k=k, stages=stages):
+            args = affine_args(bits, group, rows, n, k, DEVICE)
+            config = fragment_config(blocks, range_num_stages=[stages])
+            out, msl = _run(affine_mm_f16, args, config)
+            if stages and bits == 4:
+                # The weight's words load a tile early (whole tiles); a code
+                # that straddles words reads its next word clamped, which no
+                # load issued early holds.
+                test.assertRegex(msl, r"auto _early_\d+_next = w\[")
+            torch.testing.assert_close(
+                out.cpu().double(),
+                affine_reference(args, torch.float16),
+                atol=2e-3,
+                rtol=2e-3,
+            )
+
+
 def _partner_held_values(test: unittest.TestCase) -> None:
     """``held_partner_sum`` and ``held_partner_relu`` on the GPU, on the atom
     the test class sets, against float64: values held over one accumulator
@@ -1025,6 +1057,11 @@ class TestFragmentMma(unittest.TestCase):
         (partners): over 8 to 40 rows and SIMD groups splitting the K loop."""
         _partner_epilogue(self)
 
+    def test_whole_masks(self) -> None:
+        """A computed weight's masks over whole N and K tiles built true, and
+        kept over a tail along N or K (:func:`_whole_masks`)."""
+        _whole_masks(self)
+
     def test_partner_held_values(self) -> None:
         """Values held over one partner's elements that read the other."""
         _partner_held_values(self)
@@ -1296,6 +1333,10 @@ class TestFragmentNax(unittest.TestCase):
         """:meth:`TestFragmentMma.test_partner_epilogue` on the 16x16 atom."""
         _partner_epilogue(self)
 
+    def test_whole_masks(self) -> None:
+        """:meth:`TestFragmentMma.test_whole_masks` on the 16x16 atom."""
+        _whole_masks(self)
+
     def test_partner_held_values(self) -> None:
         """:meth:`TestFragmentMma.test_partner_held_values` on the 16x16 atom."""
         _partner_held_values(self)
@@ -1408,9 +1449,9 @@ class TestFragmentNax(unittest.TestCase):
         with the weight rounded to x's dtype, and against the same tiles
         unshared (the group transposed, each SIMD group building its own
         weight elements), whose K order the 32-deep tiles keep: equal
-        outputs; and a persistent launch over an odd count of K tiles.  The
-        tiles are written and read four elements at a time (vector stores
-        and loads)."""
+        outputs; a K loop loading a tile ahead; and a persistent launch over
+        an odd count of K tiles.  The tiles are written and read four
+        elements at a time (vector stores and loads)."""
         cases = [
             (4, 32, 100, 256, 512, [64, 64, 32], 4, torch.float16, True),
             (6, 128, 77, 192, 512, [64, 64, 32], 4, torch.float16, True),
@@ -1441,6 +1482,21 @@ class TestFragmentNax(unittest.TestCase):
                     )
                     self.assertTrue(fragment_transposed(plain_msl))
                     self.assertTrue(torch.equal(out, plain))
+        with self.subTest(stages=2):
+            # A K loop loading a tile ahead: x's loads issue early, the
+            # shared side's stay at the SIMD group building them.  Whole M
+            # tiles: past an M tail x's rows are clamped, which no early
+            # load holds.
+            args = affine_args(4, 32, 128, 256, 512, DEVICE)
+            config = fragment_config(
+                [64, 64, 32],
+                metal_fragment_row_split=4,
+                metal_fragment_share=True,
+                range_num_stages=[2],
+            )
+            out, msl = _run(affine_mm_f16, args, config)
+            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+            self.assertIn("_early_", msl)
         with self.subTest(persistent=True):
             # Threadgroups that run the K loop once per output tile, over 3
             # K tiles: the runs' phase, not the K tile, alternates the tiles.

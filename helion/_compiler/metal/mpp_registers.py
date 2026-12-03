@@ -133,6 +133,7 @@ from .operand_elements import static_int
 from .operand_elements import static_loop
 from .operand_elements import tile_mask
 from .operand_elements import tiles_in_range
+from .operand_elements import true_masks
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1094,7 +1095,7 @@ def register_run(
         stmts = rerun(binds, names_read(put), [value])
         if kind == "tile":
             # A grid run's staged operand: its tiles are whole.
-            stmts = _true_masks(stmts, set(ast.literal_eval(side.elts[3])))
+            stmts = true_masks(stmts, set(ast.literal_eval(side.elts[3])))
         if past is not None:
             mask, index, offset = past
             position = "_e_m" if i == 0 else "_e_n"
@@ -1130,27 +1131,6 @@ def register_run(
     )
     ast.fix_missing_locations(loop)
     return loop
-
-
-def _true_masks(stmts: list[ast.stmt], masks: set[str]) -> list[ast.stmt]:
-    """``stmts`` with each assignment to a name in ``masks`` assigning True:
-    the masks of tiles that every element lies inside (a launch of several
-    SIMD groups masks each thread against the layout and each index against
-    its end, as ``mask_1 = (tid[1] < 16) & (indices_1 < n)``)."""
-
-    class Fold(ast.NodeTransformer):
-        def visit_Assign(self, node: ast.Assign) -> ast.Assign:
-            if (
-                len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and node.targets[0].id in masks
-            ):
-                return ast.copy_location(
-                    ast.Assign(node.targets, ast.Constant(True)), node
-                )
-            return node
-
-    return [Fold().visit(stmt) for stmt in stmts]
 
 
 # MSL emission (msl_ast_walker).
