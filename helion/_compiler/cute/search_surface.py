@@ -213,6 +213,22 @@ def register_tile_vector_slots(env: CompileEnvironment) -> None:
         )
 
 
+def _roots_launch_separately(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether every root of the kernel can be a launch of its own: a fission
+    plan, dependent phases (``dependent_phase_plan``), or ordered
+    ``hl.barrier()`` phases, which ``pid_type="flat"`` launches one after
+    another."""
+    state = cute_env_state(env)
+    if state.fission_plan is not None or state.dependent_phase_plan is not None:
+        return True
+    if not env.has_barrier or len(device_ir.phases) < 2:
+        return False
+    from ..host_function import HostFunction
+    from .ordered_phases import ordered_phases_supported
+
+    return ordered_phases_supported(HostFunction.current(), device_ir)
+
+
 def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> None:
     """Enable the CuTe knob families this kernel can use (``CuteBackend.
     register_search_surface``, after ``register_rollable_reductions``):
@@ -561,11 +577,30 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                         continue
                     cast_candidates.append(candidate)
                 mma_candidates.append((candidate, lhs, rhs, node))
-        if cast_candidates and len(mma_candidates) != 1:
+        from .cute_warp_mma_gemm import warp_mma_body_reason
+
+        def one_gemm_body() -> bool:
+            """Whether the kernel is one GEMM body the register-MMA family
+            may lower under some config."""
+            return (
+                len(mma_candidates) == 1
+                and warp_mma_body_reason(
+                    device_ir,
+                    mma_candidates[0][3],
+                    separate_launches=_roots_launch_separately(env, device_ir),
+                )
+                is None
+            )
+
+        gemm_body = one_gemm_body()
+        if cast_candidates and not gemm_body:
+            # Only the register-MMA family lowers a cast operand, and only
+            # for a kernel of one GEMM body.
             mma_candidates = [
                 item for item in mma_candidates if item[0] not in cast_candidates
             ]
             cast_candidates = []
+            gemm_body = one_gemm_body()
         supports_small_n_role_local_tma = bool(mma_candidates) and all(
             candidate.supports_small_n_role_local_tma
             for candidate, _lhs, _rhs, _node in mma_candidates
@@ -669,7 +704,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 # The register-MMA family replaces the whole device
                 # body of ONE GEMM (its root tile loop around its K
                 # loop); kernels with several matmuls keep tcgen05.
-                warp_mma_plain_kernel=len(mma_candidates) == 1,
+                warp_mma_plain_kernel=gemm_body,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
                 plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),

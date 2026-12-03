@@ -59,12 +59,14 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from ..device_function import DeviceFunction
+    from ..device_ir import DeviceIR
     from ..device_ir import ForLoopGraphInfo
     from ..device_ir import GraphInfo
     from ..generate_ast import GenerateAST
     from .cute_epilogue import Tcgen05UnaryEpilogueChain
     from .cute_epilogue import _AuxiliaryTensorLoadExpr
     from .cute_epilogue import _LeafBindings
+    from .cute_mma import _CuteMmaNode
 
 WARP_MMA_FAMILY_KEY = "cute_matmul_family"
 MATMUL_FAMILY_TCGEN05 = "tcgen05"
@@ -221,11 +223,12 @@ def warp_mma_admission_reason(
 
     The structural facts here are the ones the search plan knows before the
     kernel body is analyzed; the body match (``detect_warp_mma_gemm``) is the
-    second, complete gate.  Fissioned kernels are admitted when their GEMM
-    region is one plain matmul (the caller passes ``warp_mma_plain_kernel`` =
-    exactly one matmul candidate, regardless of how many fission regions the
-    kernel has): the family lowers that region's root tile loop and leaves the
-    other regions to their own launches.
+    second, complete gate.  The caller passes ``warp_mma_plain_kernel``:
+    exactly one matmul candidate, and a device body the detector's
+    structural gates accept (``warp_mma_body_reason``).  Fissioned kernels
+    are admitted when the region of the GEMM is one plain matmul, whatever
+    the other regions hold: the family lowers that region's root tile loop
+    and leaves the other regions to their own launches.
     """
     kind = warp_mma_dtype_kind(dtype)
     if kind is None:
@@ -437,7 +440,6 @@ def detect_warp_mma_gemm(
     """
     from ..host_function import HostFunction
     from .cute_mma import _tcgen05_tma_matrix_major
-    from .cute_mma import analyze_cute_mma_node
 
     env = CompileEnvironment.current()
     device_ir = HostFunction.current().device_ir
@@ -450,19 +452,7 @@ def detect_warp_mma_gemm(
     k_block_id = env.canonical_block_id(block_ids[0])
 
     graphs = fn.codegen.codegen_graphs
-    candidates = []
-    for graph_info in graphs:
-        if getattr(graph_info, "block_ids", None) != block_ids:
-            continue
-        for node in graph_info.graph.nodes:
-            candidate = analyze_cute_mma_node(
-                node, graphs=graphs, allow_integer_casts=True
-            )
-            if (
-                candidate is not None
-                and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
-            ):
-                candidates.append((node, candidate))
+    candidates = _k_loop_candidates(env, graphs, block_ids)
     if not candidates and len(root) == 3:
         # ``for g in hl.grid(G): for tile_m, tile_n in hl.tile([M_g, N]):``
         # flattens to one (group, m, n) root grid whose matmul reads the
@@ -938,6 +928,96 @@ def warp_mma_store_matches(
             )
         )
     return tuple(stores)
+
+
+def _k_loop_candidates(
+    env: CompileEnvironment, graphs: Sequence[GraphInfo], block_ids: list[int]
+) -> list[tuple[Node, _CuteMmaNode]]:
+    """The dense matmuls over the K block of the loops over ``block_ids``."""
+    from .cute_mma import analyze_cute_mma_node
+
+    k_block_id = env.canonical_block_id(block_ids[0])
+    candidates = []
+    for graph_info in graphs:
+        if getattr(graph_info, "block_ids", None) != block_ids:
+            continue
+        for node in graph_info.graph.nodes:
+            candidate = analyze_cute_mma_node(
+                node, graphs=graphs, allow_integer_casts=True
+            )
+            if (
+                candidate is not None
+                and env.canonical_block_id(candidate.operands.k_block_id) == k_block_id
+            ):
+                candidates.append((node, candidate))
+    return candidates
+
+
+def warp_mma_body_reason(
+    device_ir: DeviceIR, mma_node: Node, *, separate_launches: bool
+) -> str | None:
+    """Why the family declines the dense device body around ``mma_node``
+    under every config (None: it may lower it), from the graphs of the bind:
+    the gates of ``detect_warp_mma_gemm`` and ``_require_complete_root`` that
+    read no config. The detector reads the codegen graphs, the sides of a
+    branch a config folds away included, so a second product or loop over
+    the K block, a K loop the root does not call, a branch in that root, or
+    a second root tile grid declines every config of the family.
+    ``separate_launches``: each root is its own launch (a fission plan,
+    dependent phases, or ordered barrier phases under ``pid_type="flat"``),
+    and the detector reads the region of the K loop alone. A root of three
+    tile axes without a dense product is the grouped row union, which the
+    detector sends to ``detect_warp_mma_grouped_gemm``: the dense body is
+    declined here, and the grouped admission
+    (``register_grouped_row_union_warp_mma``) decides the family."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import RootGraphInfo
+    from ..device_ir import control_flow_child_graph_ids
+    from .cute_mma import _is_tracing_for_loop_node
+
+    env = CompileEnvironment.current()
+    loop = next(
+        (info for info in device_ir.graphs if info.graph is mma_node.graph), None
+    )
+    if not isinstance(loop, ForLoopGraphInfo) or len(loop.block_ids) != 1:
+        return "the K reduction must be one device loop"
+    block_ids = list(loop.block_ids)
+    graphs: list[GraphInfo] = list(device_ir.graphs)
+    if separate_launches:
+        # The graphs a root that calls the K loop reaches.
+        reached: set[int] = set()
+        pending = [
+            info.graph_id
+            for info in graphs
+            if isinstance(info, RootGraphInfo)
+            and any(
+                _is_tracing_for_loop_node(node) and node.args[0] == loop.graph_id
+                for node in info.graph.nodes
+            )
+        ]
+        while pending:
+            graph_id = pending.pop()
+            if graph_id not in reached:
+                reached.add(graph_id)
+                for node in device_ir.graphs[graph_id].graph.nodes:
+                    pending.extend(control_flow_child_graph_ids(node))
+        graphs = [info for info in graphs if info.graph_id in reached]
+    elif len(device_ir.grid_block_ids) != 1:
+        return "the kernel must have one root tile grid"
+    try:
+        candidates = _k_loop_candidates(env, graphs, block_ids)
+        if len(candidates) != 1:
+            raise _decline("the K loop must hold exactly one dense matmul")
+        node, candidate = candidates[0]
+        stores = warp_mma_store_matches(graphs, node, candidate.operands, env=env)
+        _require_complete_root(
+            graphs,
+            k_block_ids=block_ids,
+            store_nodes={store.store_node for store in stores},
+        )
+    except exc.BackendUnsupported as error:
+        return str(error)
+    return None
 
 
 def _require_complete_root(
