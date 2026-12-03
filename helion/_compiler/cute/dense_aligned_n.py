@@ -840,6 +840,7 @@ def dense_aligned_n_plan(
     sm_count: int = 0,
     batched_partial_tiles: bool = True,
     smem_facts: Tcgen05PipelineSmemFacts | None = None,
+    row_stage_itemsizes: tuple[int, ...] = (),
 ) -> DenseAlignedNPlan | None:
     """Reuse the strict ordinary native epilogue facts (scales, a residual,
     a bias row: ``DenseGemmFacts``).
@@ -859,6 +860,9 @@ def dense_aligned_n_plan(
     N edge, a K tail), which its pairs take on the flat-edge TMA path only
     (``cute_flat_edge_tma``: ``cute_mma._ragged_batched_tcgen05_config``
     declines them without it, and the tile takes the generic lowering).
+    ``row_stage_itemsizes``: the element sizes of the epilogue's row-vector
+    operands, each of which the staged ring over a clipped last N tile
+    stages beside its rings (below).
     """
     width = config.get(TILE_N_KEY, 0)
     if (
@@ -1155,8 +1159,28 @@ def dense_aligned_n_plan(
             else {}
         ),
     )
+    # The staged ring over a clipped last N tile runs every tile through the
+    # partial-output TMA store (``cute_mma``'s
+    # ``tcgen05_partial_output_tma_store``), whose row-vector operands (a bias
+    # row beside the residual) stage each N tile through the predicated row
+    # copy (``store_epilogue``'s ``stage_partial_tma_rowvec``), one
+    # physical-width row of each at 128-byte alignment; bf16 4096^3 + bias +
+    # residual on the 256x224 pair:
+    #
+    #     tcgen05_aux_rowvec_smem_layout_0 = cute.make_layout((224,), stride=(1,))
+    #     tcgen05_aux_rowvec_smem_ptr_0 = cute.arch.alloc_smem(cutlass.BFloat16, cute.cosize(tcgen05_aux_rowvec_smem_layout_0), alignment=128)
+    #
+    # (512 bytes priced beside six AB, two C and two aux stages).
+    row_stage_bytes = (
+        sum(-(-width * size // 128) * 128 for size in row_stage_itemsizes)
+        if staged_aux and n % width
+        else 0
+    )
     maximum = deepest_fitting_ab_stages(
-        lambda stages: ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n),
+        lambda stages: (
+            ring_bytes(ab_stages=stages, epi_subtile_n=store_subtile_n)
+            + row_stage_bytes
+        ),
         facts.capacity_bytes,
         max_stages=max_stages,
     )
