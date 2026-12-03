@@ -13355,11 +13355,17 @@ class TestCuteBackend(TestCase):
             # one 256x256 CTA pair over a 160 x 256 matrix, two over 300 x
             # 256), whose role-local TMA producer and 3-D TMA store clip each
             # matrix's edges (test_cute_tcgen05_flat_edge_gpu.py's
-            # test_ragged_batched_matrices_run_one_pair_each); a matrix 128
-            # columns wide keeps the flat pipeline alone.
+            # test_ragged_batched_matrices_run_one_pair_each). A matrix 128
+            # columns wide whose M neither 64- nor 128-row tiles divide opens
+            # the CTA pairs too (the planner's batched_pair128_matrix): the
+            # 128-row pairs through the paired pipeline (three pair tiles over
+            # 300 rows, test_batched_128_row_pairs_over_tall_ragged_matrices)
+            # and the narrow-N 256x128 pair through the full-tile cluster_m=2
+            # search, whose choices this asserts.
             ragged_spec = search_spec(300, 128, 128)
             self.assertTrue(ragged_spec.tcgen05.search_enabled)
-            self.assertEqual(ragged_spec.tcgen05.cluster_m_search_choices, (1,))
+            self.assertTrue(ragged_spec.tcgen05.batched_pair128_matrix)
+            self.assertEqual(ragged_spec.tcgen05.cluster_m_search_choices, (1, 2))
             pair_spec = search_spec(160, 256, 128)
             self.assertTrue(pair_spec.tcgen05.search_enabled)
             self.assertEqual(pair_spec.tcgen05.cluster_m_search_choices, (1, 2))

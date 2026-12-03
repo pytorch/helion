@@ -1396,6 +1396,7 @@ def batched_pair128_matrix(
     static_n: int | None,
     static_k: int | None,
     ab_tma: bool,
+    batch: int | None,
 ) -> bool:
     """Whether a batched 16-bit GEMM runs its matrices on the persistent
     128-row CTA pairs (``tcgen05_cta_group="two"`` on ``block_m=128``: each
@@ -1403,15 +1404,32 @@ def batched_pair128_matrix(
     tail: matrices whole in 128-row tiles whose N no 64-wide pair tile
     divides (wider than one, and ``batched_pair_matrix``'s 256-row pairs not
     taking them), or whose K ends in a tail past the first 64-deep k-block,
-    or matrices shorter than one pair tile whose rows reach the pair's
-    second CTA (``tcgen05_batched_pair128_m_edge``). The role-local TMA
-    producer zero-fills each matrix's A rows past M, its B rows past N and
-    its K tail (the batch is its own tensor-map dim), and the pair's 3-D TMA
-    store clips the tile at the matrix's M and N edges. bf16 512 x [128,
-    128] @ [128, 80] (b K-major) runs one 128x128 pair per matrix, as cuBLAS
-    runs one 2-CTA pair of 128x80; before, only the flat one-CTA tiles ran
-    it (the surface's paired pipeline takes whole 64-wide N and K tiles
-    only).
+    or matrices whose M no 128-row tile divides: shorter than one pair tile
+    with rows for the pair's second CTA (``tcgen05_batched_pair128_m_edge``),
+    or, in a batch of two or more (``batch``), taller with an M that no
+    one-CTA tile height (64, 128 rows) divides (``_one_cta_heights_miss_m``),
+    over several pair tiles the last of which is partial. The role-local TMA
+    producer zero-fills each matrix's A rows
+    past M, its B rows past N and its K tail (the batch is its own
+    tensor-map dim), and the pair's 3-D TMA store clips the tile at the
+    matrix's M and N edges. bf16
+    512 x [128, 128] @ [128, 80] (b K-major) runs one 128x128 pair per
+    matrix, as cuBLAS runs one 2-CTA pair of 128x80; before, only the flat
+    one-CTA tiles ran it (the surface's paired pipeline takes whole 64-wide N
+    and K tiles only). A taller ragged matrix runs the same pairs, a
+    partial last pair tile per matrix whose second CTA may hold no row (its
+    A box is zero-filled whole and its store clipped whole, as on the
+    256-row pairs over 300-row matrices). An M whole in 64-row tiles keeps
+    its one-CTA schedules alone: bf16 64 x [576, 576] @ [576, 64] would
+    default to the persistent 64x64 tile at 0.75 of cuBLASLt against the
+    flat one's 0.94; a single matrix (a batch of one) keeps the families of
+    its shape as well. bf16 64 x [1000, 1000] @ [1000, 64] (b N-major, M =
+    7 x 128 + 104, K = 15 x 64 + 40), whose N no 256-row pair tile takes
+    (``batched_pair_matrix`` needs N > 128), ran only flat one-CTA tiles,
+    the full-effort pick 128x64 at 26.43 us; 76 persistent
+    128x64 pairs at nine or ten AB stages run it in 24.77-24.78 us, where
+    cuBLASLt's best takes 24.72 (GB300, CUDA graphs over cold inputs, burst;
+    the pairs and cuBLASLt in one process).
 
     ``ab_tma`` as for ``batched_pair_matrix``: without TMA the pair would be
     the shared scalar-copy kernel (``_ragged_batched_pair_config``)."""
@@ -1422,18 +1440,24 @@ def batched_pair128_matrix(
         and static_m is not None
         and static_n is not None
         and static_k is not None
-        and (
-            static_m % TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK == 0
-            or tcgen05_batched_pair128_m_edge(static_m)
-        )
     ):
+        return False
+    # a matrix shorter than one pair tile, or a taller one of a batch whose M
+    # no one-CTA tile height divides (its last pair tile partial)
+    m_edge = tcgen05_batched_pair128_m_edge(static_m) or (
+        static_m > TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK
+        and _one_cta_heights_miss_m(static_m)
+        and batch is not None
+        and batch > 1
+    )
+    if not (m_edge or static_m % TCGEN05_TWO_CTA_EDGE_PAIR128_BLOCK == 0):
         return False
     pair_k = TCGEN05_TWO_CTA_EDGE_K_TAIL_DEEP_BLOCK_K
     pair_n = min(TCGEN05_TWO_CTA_PAIR128_ONE_WAVE_BLOCK_NS)
     n_edge = static_n % pair_n != 0 and static_n > pair_n
     k_tail = static_k % pair_k != 0 and static_k > pair_k
     return (
-        (tcgen05_batched_pair128_m_edge(static_m) or n_edge or k_tail)
+        (m_edge or n_edge or k_tail)
         # the narrowest pair tile is 64 wide: under it (N = 32) no pair tile
         # fits the search's N range, and the admission's persistent schedules
         # would only reach the one-CTA tiles
@@ -1783,6 +1807,11 @@ def _plan_cute_tcgen05_search_candidate(
             static_n=static_n,
             static_k=static_k,
             ab_tma=batched_ab_tma,
+            batch=(
+                _static_problem_extent(env, (lhs if lhs.ndim == 3 else rhs).shape[0])
+                if lhs.ndim == 3 or rhs.ndim == 3
+                else None
+            ),
         )
     )
     max_search_k = (
@@ -2237,7 +2266,7 @@ def enable_cute_tcgen05_search(
             not m_edge
             or max_search_m >= TCGEN05_TWO_CTA_BLOCK_M
             # the 128-row pairs clip a matrix's M edge too
-            # (``tcgen05_batched_pair128_m_edge``)
+            # (``batched_pair128_matrix``)
             or batched_pair128
         )
         whole_k_tile = static_k & -static_k
@@ -2520,7 +2549,7 @@ def enable_cute_tcgen05_search(
         and _one_cta_heights_miss_m(static_m)
         and not allow_cluster_m2_search
         # (the batched 128-row pairs reach a ragged M through the paired
-        # pipeline: ``tcgen05_batched_pair128_m_edge``)
+        # pipeline: ``batched_pair128_matrix``)
         and not batched_pair128
     ):
         # An M ragged for every one-CTA tile height runs persistent only
