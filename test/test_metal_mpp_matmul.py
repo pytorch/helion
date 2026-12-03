@@ -8421,16 +8421,19 @@ class TestMppLaneJam(unittest.TestCase):
     ) -> None:
         """Run ``kernel`` and compare each ``(got, ref)``: a tensor argument
         the kernel writes, or the index of one of its outputs.  The lanes
-        run as copies or rolled loops (with ``lanes``; without, the kernel
-        has no Scalar work for them) beside one ``run`` per op, which no
-        lane loop encloses."""
+        run as copies, rolled loops or a staging nest's unrolled copies
+        (``_pipeline_loads``; with ``lanes``; without, the kernel has no
+        Scalar work for them) beside one ``run`` per op, which no lane loop
+        encloses."""
         with self.subTest(kernel=kernel.name, config=config):
             out, _, msl = _run(kernel, args, config)
             outs = out if isinstance(out, tuple) else (out,)
             for got, ref in refs:
                 _close(outs[got] if isinstance(got, int) else got, ref)
             if lanes:
-                self.assertRegex(msl, r"__lane1|for \(int lane_\d+ = 0")
+                self.assertRegex(
+                    msl, r"__lane1|for \(int lane_\d+ = 0|lane_\d+__p\d+u\d+"
+                )
             self.assertEqual(msl.count(".run("), runs)
             for match in re.finditer(r"\.run\(", msl):
                 loops = _open_loops(msl, match.start())
