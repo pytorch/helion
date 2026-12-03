@@ -21,6 +21,8 @@ import triton.language as tl
 
 import helion
 from helion._compat import gluon_api_available
+from helion._compiler.cross_loop_timeline import PART_NAMES
+from helion._compiler.cross_loop_timeline import record_words
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import code_and_output
@@ -1763,7 +1765,8 @@ class TestGluonRing(TestCase):
         outputs unchanged: each ring task's first steps (producer reached the
         step <= its put returned; full wait ended <= dot issued; per partition,
         a step's stamps before the next step's) and a dot task's accumulator
-        commit and take."""
+        commit and take.  A step word left from before the clock's low 33 bits
+        wrapped (larger than any later one) is replaced by the next launch."""
         x = torch.randn([256, 1024], device=DEVICE, dtype=torch.bfloat16)
         w = torch.randn([1024, 256], device=DEVICE, dtype=torch.bfloat16)
         slots = len(scale_then_mm.bind((x, w)).config_spec.range_warp_specialize)
@@ -1789,6 +1792,15 @@ class TestGluonRing(TestCase):
                 megakernel_timeline_steps=4,
             )
             for launch in range(2):
+                for buffer, meta, *_ in timeline._buffers.values() if launch else ():
+                    first, size = meta["parts"]["first"], record_words(4)
+                    sections = buffer.view(-1, meta["section"])
+                    # The sections no launch wrote yet (the next launch's).
+                    for section in (~sections.any(1)).nonzero().flatten().tolist():
+                        records = sections[section, first:].view(-1, size)
+                        steps = records[:, len(PART_NAMES) :].unflatten(1, (-1, 4))
+                        # The put and dot words: the clock's low 33 bits on top.
+                        steps[:, :, [0, 1, 3]] = 0x1FFFFFFFF << 30
                 args = (x + launch, w)
                 _, out = code_and_output(kernel, args, **ring)
                 _, expected = code_and_output(scale_then_mm, args, **ring)
