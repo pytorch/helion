@@ -2,7 +2,9 @@
 (``test_cute_predicated_element_loads.py`` on CPU,
 ``test_cute_predicated_element_loads_cuda.py`` on the GPU): loads under an
 ``extra_mask`` that gather along their tensor's last dim, so their lanes are
-single elements under a mask at every config."""
+single elements under a mask at every config, and the taps of a window
+(``pooled_channel_means``: loads of one tensor at subscripts a constant
+apart, masked where the reduction's tile pads)."""
 
 from __future__ import annotations
 
@@ -180,3 +182,39 @@ def interior_or_fill_reference(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor
     value = torch.full_like(x, -1.0, dtype=torch.float32)
     value[:, 1:-1, 1:-1] = x[:, 1:-1, 1:-1].to(torch.float32)
     return (value + y.to(torch.float32)).to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def pooled_channel_means(x: torch.Tensor, out: torch.Tensor) -> None:
+    """The mean over its two images and 7 x 7 positions of each channel of a
+    2 x 2 average pool of ``x`` (two [C, 14, 14] images, flattened): the
+    loads helion.inductor emits for an avg_pool2d that feeds a BatchNorm's
+    statistics, four taps of the window per image, eight loads of ``x`` a
+    constant apart, each masked where the 49 positions pad their tile."""
+    channels = out.size(0)
+    for tile_c in hl.tile(channels):
+        rdim = hl.zeros([tile_c, 49]).size(1)
+        r = hl.arange(rdim)
+        base = (
+            2 * (r % 7) + 28 * (r // 7) + 196 * tile_c.index.reshape([tile_c, 1])  # pyrefly: ignore
+        )
+        image = 196 * channels
+        first = (
+            x[base].to(torch.float32)
+            + x[base + 1].to(torch.float32)
+            + x[base + 14].to(torch.float32)
+            + x[base + 15].to(torch.float32)
+        )
+        second = (
+            x[base + image].to(torch.float32)
+            + x[base + image + 1].to(torch.float32)
+            + x[base + image + 14].to(torch.float32)
+            + x[base + image + 15].to(torch.float32)
+        )
+        out[tile_c] = (first / 4.0 + second / 4.0).sum(-1) / 98.0
+
+
+def pooled_channel_means_reference(x: torch.Tensor, channels: int) -> torch.Tensor:
+    """What ``pooled_channel_means`` stores, in eager PyTorch."""
+    images = x.view(2, channels, 14, 14).to(torch.float32)
+    return torch.nn.functional.avg_pool2d(images, 2).mean(dim=(0, 2, 3))

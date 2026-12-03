@@ -1845,9 +1845,20 @@ def predicated_element_loads_offered(config_spec: ConfigSpec) -> bool:
     """Whether ``cute_predicated_element_loads`` is offered: a pointwise
     kernel with a load under an ``extra_mask`` that gathers single elements
     along its tensor's last dim at every config, through a scaled or loaded
-    coordinate (``predicated_element_loads.has_masked_gather_sites``).
-    Structure only."""
-    return config_spec.cute_masked_gather_sites and bool(config_spec.pointwise_facts)
+    coordinate (``predicated_element_loads.has_masked_gather_sites``), or
+    a kernel with a reduction and no matmul that loads one tensor at
+    subscripts a constant apart, the taps of a window
+    (``cute_window_tap_sites``; a pointwise kernel keeps the offer #4613
+    measured).  Structure only."""
+    if config_spec.pointwise_facts:
+        return config_spec.cute_masked_gather_sites
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        config_spec.cute_window_tap_sites
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
 
 
 def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
@@ -5239,7 +5250,9 @@ def normalize_knobs(
             "or gathered coordinate (not a tile or a tile shifted by a "
             "constant, nor a row offset plus a tile's index into a tensor "
             "that vector lanes load in packets), in a pointwise kernel (no "
-            "reduction, matmul or atomic)"
+            "reduction, matmul or atomic), or, in a kernel with a reduction "
+            "and no matmul, loads of one tensor at subscripts a constant "
+            "apart (the taps of a window)"
         ),
         fix_invalid=fix_invalid,
         fill=False,

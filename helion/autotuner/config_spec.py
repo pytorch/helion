@@ -1420,6 +1420,11 @@ class ConfigSpec:
         # (``predicated_element_loads.has_masked_gather_sites``), so
         # ``cute_predicated_element_loads`` is tunable at every extent.
         self.cute_masked_gather_sites = False
+        # Set by DeviceIR analysis: one tensor loaded at subscripts a constant
+        # apart, the taps of a window (``predicated_element_loads.
+        # has_window_taps``), so ``cute_predicated_element_loads`` is tunable
+        # at every extent of a kernel with a reduction and no matmul.
+        self.cute_window_tap_sites = False
         self.cute_scaled_mma_available = False
         self.cute_mxfp8_fused_scales_available = False
         self.cute_mxfp8_sf_tma_available = False
