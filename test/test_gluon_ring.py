@@ -2148,15 +2148,15 @@ class TestGluonRing(TestCase):
 
     def _check_tails(
         self,
-        cases: list[tuple[helion.Kernel, tuple[torch.Tensor, ...], dict, int, int]],
+        cases: list[
+            tuple[helion.Kernel, tuple[torch.Tensor, ...], dict, list[int], int, int]
+        ],
     ) -> None:
-        """Each case (kernel, args, config, its tail_fill count, the first
-        weight's tiles or 0) bit for bit as without tails, every candidate
-        loop enabled."""
-        for kernel, args, config, fills, tiles in cases:
-            bound = kernel.bind(args)
-            tails = [True] * len(bound.config_spec.cross_loop_tmem_prefetch)
-            with self.subTest(kernel=kernel.name, fills=fills, tiles=tiles):
+        """Each case (kernel, args, config, its candidate loops' tail tiles, its
+        tail_fill count, the first weight's tiles or 0) bit for bit as without
+        tails."""
+        for kernel, args, config, tails, fills, tiles in cases:
+            with self.subTest(kernel=kernel.name, tails=tails):
                 code, outs = code_and_output(
                     kernel, args, **config, cross_loop_tmem_prefetch=tails
                 )
@@ -2210,10 +2210,10 @@ class TestGluonRing(TestCase):
         )
         self._check_tails(
             [
-                (scale_then_wx, (x, many), ring, 1, 14),
-                (scale_then_wx, short[:2], paced, 1, 2),
-                (scale_then_two_wx, short, two_ring, 2, 0),
-                (scale_then_wx_and_f16_vx, mixed, mixed_ring, 2, 4),
+                (scale_then_wx, (x, many), ring, [14], 1, 14),
+                (scale_then_wx, short[:2], paced, [2], 1, 2),
+                (scale_then_two_wx, short, two_ring, [2, 2], 2, 0),
+                (scale_then_wx_and_f16_vx, mixed, mixed_ring, [4, 8], 2, 4),
             ]
         )
 
@@ -2252,11 +2252,11 @@ class TestGluonRing(TestCase):
         chunked_ring = gluon_tail_ring_config(scale_then_chunked_wx.bind(chunked))
         self._check_tails(
             [
-                (scale_then_ewx, (x, stacked), ring, 1, 14),
-                (scale_then_chunked_wx, chunked, chunked_ring, 1, 8),
-                (scale_then_w13x, (x, w, w3), ring, 1, 0),
-                (scale_then_nested_wx, (x, w, v), nested_ring, 1, 0),
-                (scale_then_wx_and_nvfp4, nvfp4, nvfp4_ring, 1, 9),
+                (scale_then_ewx, (x, stacked), ring, [14], 1, 14),
+                (scale_then_chunked_wx, chunked, chunked_ring, [8], 1, 8),
+                (scale_then_w13x, (x, w, w3), ring, [12], 1, 0),
+                (scale_then_nested_wx, (x, w, v), nested_ring, [12, 0], 1, 0),
+                (scale_then_wx_and_nvfp4, nvfp4, nvfp4_ring, [9], 1, 9),
             ]
         )
 

@@ -1223,12 +1223,15 @@ class TestTmemPrefetch(TestCase):
     def test_a_tail_streams_a_k_loops_last_steps(self) -> None:
         """The K loop behind its task's gate, its weight (operand A) streamed
         ungated, is a candidate; the key is a hand-set override (no search
-        dimension, no default entry, an all-off entry dropped). Enabled, its
-        last 14 of 16 steps (448 columns beside the accumulator ring's 64; 2
-        with three CTAs an SM, 128 columns each) read A from tensor memory: the
-        MMA partition copies them in a fill loop, the gated producer skips the
-        fill steps ahead of its dependency wait, and only the producer's put of
-        a step past the fill takes ``HEAD`` (paced or not)."""
+        dimension, no default entry, an all-off entry dropped: 0, None or
+        False; True a deprecated alias that warns), a tile count a loop. With 14, its last 14 of 16 steps (448 columns beside the
+        accumulator ring's 64: all there are; 2 with three CTAs an SM, 128
+        columns each) read A from tensor memory: the MMA partition copies them
+        in a fill loop, the gated producer skips the fill steps ahead of its
+        dependency wait, and only the producer's put of a step past the fill
+        takes ``HEAD`` (paced or not). A count the tensor memory or the loop
+        cannot hold is an invalid config: the compiler takes exactly the
+        count."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -1240,24 +1243,50 @@ class TestTmemPrefetch(TestCase):
                 {d.name for d in spec.iter_search_dimensions()},
             )
             self.assertNotIn("cross_loop_tmem_prefetch", spec.default_config().config)
-            for entry, kept in (([True], True), ([False], False)):
+            for entry, kept in (
+                ([14], True),
+                ([0], False),
+                ([None], False),
+                ([False], False),
+            ):
                 config = self._ring(bound, cross_loop_tmem_prefetch=entry).config
                 spec.normalize(config)
                 self.assertEqual("cross_loop_tmem_prefetch" in config, kept)
+            with self.assertRaisesRegex(helion.exc.InvalidConfig, "tile count"):
+                spec.normalize(self._ring(bound, cross_loop_tmem_prefetch=[-1]).config)
+            # True, the pre-count form, still loads: a deprecated alias for as many
+            # as fit (a saved config keeps working; nothing shipped states it).
+            config = self._ring(bound, cross_loop_tmem_prefetch=[True]).config
+            with self.assertWarnsRegex(FutureWarning, "deprecated"):
+                spec.normalize(config)
+            self.assertEqual(config["cross_loop_tmem_prefetch"], [True])
             plain = bound.to_triton_code(self._ring(bound))
             code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, cross_loop_tmem_prefetch=[14])
             )
             shared = bound.to_triton_code(
-                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[2])
             )
+            for extra, error in (
+                ({"cross_loop_tmem_prefetch": [15]}, "480 tensor-memory columns, 448"),
+                (
+                    {"num_sm_multiplier": 3, "cross_loop_tmem_prefetch": [3]},
+                    "96 tensor-memory columns, 64",
+                ),
+                ({"cross_loop_tmem_prefetch": [17]}, "loop 4 has 16 steps"),
+            ):
+                with (
+                    self.subTest(**extra),
+                    self.assertRaisesRegex(helion.exc.InvalidConfig, error),
+                ):
+                    bound.to_triton_code(self._ring(bound, **extra))
             # The first root loading x by pointer: the weight producer paces its
             # first fill (``ring_put_paced``).
             paced = bound.to_triton_code(
                 self._ring(
                     bound,
                     indexing=["pointer", *["tensor_descriptor"] * 4],
-                    cross_loop_tmem_prefetch=[True],
+                    cross_loop_tmem_prefetch=[14],
                 )
             )
         self.assertNotIn("tail_fill(", plain)
@@ -1285,9 +1314,7 @@ class TestTmemPrefetch(TestCase):
         w = torch.empty([256, 2, 512], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
             bound = scale_then_chunked_wx.bind((x, w))
-            code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[True])
-            )
+            code = bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[8]))
         self.assertEqual(code.count("tail_fill("), 1)
         self.assertIn("tail_buffers(w_ring_desc, 8, 128, 64)", code)
 
@@ -1306,9 +1333,10 @@ class TestTmemPrefetch(TestCase):
                 config = self._ring(bound, cross_loop_tmem_prefetch=entry).config
                 spec.normalize(config)
                 self.assertEqual("cross_loop_tmem_prefetch" in config, kept)
-            code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[True])
-            )
+            with self.assertWarnsRegex(FutureWarning, "deprecated"):
+                code = bound.to_triton_code(
+                    self._ring(bound, cross_loop_tmem_prefetch=[True])
+                )
             self.assertEqual(
                 bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[14])),
                 code,
@@ -1368,7 +1396,7 @@ class TestTmemPrefetch(TestCase):
                     "loop 4: cross_loop_pipeline is 'barrier'",
                 ),
             ):
-                config = self._ring(bound, **extra, cross_loop_tmem_prefetch=[True])
+                config = self._ring(bound, **extra, cross_loop_tmem_prefetch=[4])
                 with (
                     self.subTest(**extra),
                     contextlib.redirect_stderr(io.StringIO()) as logs,
@@ -1377,7 +1405,7 @@ class TestTmemPrefetch(TestCase):
                     self.assertNotIn("tail_fill(", code)
                     self.assertIn(reason, logs.getvalue())
             pair = _w1x_then_w3x.bind((x, w, torch.empty_like(w)))
-            config = self._ring(pair, task_loop=1, cross_loop_tmem_prefetch=[True] * 2)
+            config = self._ring(pair, task_loop=1, cross_loop_tmem_prefetch=[4] * 2)
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = pair.to_triton_code(config)
             self.assertIn(
@@ -1393,7 +1421,7 @@ class TestTmemPrefetch(TestCase):
             config = self._ring(
                 guarded,
                 indexing=[*pointers[:2], "pointer", *["tensor_descriptor"] * 3],
-                cross_loop_tmem_prefetch=[True],
+                cross_loop_tmem_prefetch=[4],
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = guarded.to_triton_code(config)
@@ -1407,7 +1435,7 @@ class TestTmemPrefetch(TestCase):
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
                 code = selected.to_triton_code(
-                    self._ring(selected, cross_loop_tmem_prefetch=[True])
+                    self._ring(selected, cross_loop_tmem_prefetch=[4])
                 )
             self.assertIn(
                 "loop 4: A's coordinates follow a dependency wait",
@@ -1423,7 +1451,7 @@ class TestTmemPrefetch(TestCase):
                 [[4], [5]],
             )
             with contextlib.redirect_stderr(io.StringIO()) as logs:
-                for entry, fills in (([True, True], 1), ([False, True], 0)):
+                for entry, fills in (([4, 4], 1), ([0, 4], 0)):
                     config = self._ring(
                         nested, task_loop=1, cross_loop_tmem_prefetch=entry
                     )
@@ -1433,7 +1461,7 @@ class TestTmemPrefetch(TestCase):
             # Once a kernel: both configs turn the inner loop away.
             self.assertEqual(
                 logs.getvalue().count(
-                    "cross_loop_tmem_prefetch[1]=True, which this kernel drops: "
+                    "cross_loop_tmem_prefetch[1]=4, which this kernel drops: "
                     "loop 5: inside another loop of its task."
                 ),
                 1,
@@ -1448,7 +1476,7 @@ class TestTmemPrefetch(TestCase):
                 "this kernel lowers no ring for this config",
             ):
                 bound.to_triton_code(
-                    self._ring(bound, num_stages=1, cross_loop_tmem_prefetch=[True])
+                    self._ring(bound, num_stages=1, cross_loop_tmem_prefetch=[4])
                 )
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
@@ -1457,7 +1485,8 @@ class TestTmemPrefetch(TestCase):
         memory beside the two accumulator rings (2 x 64 columns): a buffer per
         ring slot of each (``slot_scales``), 96 columns (four slots of a_scale's
         [128, 16] of 16 and b_scale's [32, 16] of 8: Triton spreads each over all
-        128 lanes), leave 288, 9 tiles of 32 (12 without them)."""
+        128 lanes), leave 288: 9 tiles of 32 fit, 10 do not (12 would without
+        them)."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         a = torch.empty([256, 256], dtype=torch.uint8)
@@ -1468,8 +1497,14 @@ class TestTmemPrefetch(TestCase):
         with gluon_cpu_codegen():
             bound = scale_then_wx_and_nvfp4.bind((x, w, a, a_scale, b, b_scale))
             code = bound.to_triton_code(
-                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[True])
+                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[9])
             )
+            with self.assertRaisesRegex(
+                helion.exc.InvalidConfig, "320 tensor-memory columns, 288 left"
+            ):
+                bound.to_triton_code(
+                    self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[10])
+                )
         self.assertIn("_helion_gluon.tmem_dot_scaled(", code)
         self.assertEqual(code.count("tail_fill("), 1)
         self.assertEqual(code.count("slot_scales("), 2)
@@ -1494,7 +1529,7 @@ class TestTmemPrefetch(TestCase):
                     tasks,
                     block_sizes=[32, 64, *[128, 32, 64] * 2],
                     range_warp_specializes=[None, True, None, True, None],
-                    cross_loop_tmem_prefetch=[True, True],
+                    cross_loop_tmem_prefetch=[14, 14],
                 )
             )
             mixed = scale_then_wx_and_f16_vx.bind(
@@ -1510,7 +1545,7 @@ class TestTmemPrefetch(TestCase):
                     mixed,
                     task_loop=2,
                     block_sizes=[32, 64, 32, 64, 128, 32, 64, 64],
-                    cross_loop_tmem_prefetch=[True, True],
+                    cross_loop_tmem_prefetch=[4, 8],
                 )
             )
         fills = re.findall(r"tail_fill\(.*", shared)

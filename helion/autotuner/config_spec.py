@@ -14,6 +14,7 @@ from typing import Callable
 from typing import Iterator
 from typing import NamedTuple
 from typing import cast
+import warnings
 
 import torch
 from torch._inductor.runtime.runtime_utils import next_power_of_2
@@ -1560,8 +1561,8 @@ class ConfigSpec:
         self.range_flattens: BlockIdSequence[RangeFlattenSpec] = BlockIdSequence()
         self.static_ranges: BlockIdSequence[StaticRangeSpec] = BlockIdSequence()
         # The cross-loop K loops whose ungated weight stream may prefetch into
-        # tensor memory ahead of their task's dependency wait (``gluon_ring``):
-        # a hand-set override the search never proposes.
+        # tensor memory ahead of their task's dependency wait, a tile count each
+        # (``gluon_ring``): a hand-set override the search never proposes.
         self.cross_loop_tmem_prefetch: BlockIdSequence[CrossLoopTmemPrefetchSpec] = (
             BlockIdSequence()
         )
@@ -3200,7 +3201,7 @@ class ConfigSpec:
                 continue
             # A hand-set override only (never searched): all off is no entry.
             if name == "cross_loop_tmem_prefetch" and not any(
-                cast("list[bool]", value or [])
+                cast("list[int]", value or [])
             ):
                 value = None
             if not value:
@@ -5655,26 +5656,31 @@ class StaticRangeSpec(_BoolSpec):
 
 
 class CrossLoopTmemPrefetchSpec(_BlockIdItem):
-    """A candidate K loop (``Backend.tmem_prefetch_candidates``): its last steps'
-    weight tiles stream into the tensor memory its accumulators leave.  True
-    takes as many as fit; a tile count (0: none) takes exactly that many, and
-    a count past the loop's steps or what fits is an invalid config.  The
-    search space stays boolean (the entry is a hand override)."""
+    """A candidate K loop (``Backend.tmem_prefetch_candidates``): how many of its
+    last steps' weight tiles stream into tensor memory (0, False or None: none).
+    Codegen takes exactly that many: a count past the loop's steps or the tensor
+    memory the CTA has beside its accumulators is an invalid config.  True, the
+    pre-count form, still loads (saved configs keep working) as a deprecated alias
+    for as many as fit, with a FutureWarning; no shipped config states it and the
+    search never proposes the key (a hand-set override)."""
 
-    def _fragment(self, base: ConfigSpec) -> BooleanFragment:
-        return BooleanFragment()
-
-    def _normalize(self, name: str, value: object) -> bool | int:
-        if isinstance(value, bool):
-            return value
-        if not isinstance(value, int) or value < 0:
-            raise InvalidConfig(
-                f"{name} must be a boolean or a tile count (>= 0), got {value!r}"
+    def _normalize(self, name: str, value: object) -> int | bool:
+        if value is None or value is False:
+            return 0
+        if value is True:
+            warnings.warn(
+                f"{name}=True is deprecated: state the tile count (as many as fit "
+                "is the tail_buffers count in the generated code)",
+                FutureWarning,
+                stacklevel=2,
             )
+            return True
+        if not isinstance(value, int) or value < 0:
+            raise InvalidConfig(f"{name} must be a tile count (>= 0), got {value!r}")
         return value
 
-    def _fill_missing(self) -> bool:
-        return False
+    def _fill_missing(self) -> int:
+        return 0
 
 
 def _product(seq: Sequence[int]) -> int:

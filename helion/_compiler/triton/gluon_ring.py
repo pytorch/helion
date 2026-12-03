@@ -75,6 +75,7 @@ from ..cross_loop_dsmem import cluster_entry
 from ..cross_loop_dsmem import cluster_exit
 from ..cross_loop_dsmem import config_fallback
 from ..cross_loop_dsmem import dsmem_transports
+from ..device_function import DeviceFunction
 from ..device_function import RingFallback
 from ..device_function import RingFillFallback
 from ..device_ir import ForLoopGraphInfo
@@ -104,7 +105,6 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from ..device_function import DeviceBodyContext
-    from ..device_function import DeviceFunction
     from ..device_function import SyncRole
     from ..device_function import TensorDescriptorArg
     from ..device_ir import DeviceIR
@@ -972,10 +972,10 @@ class _Site:
 
 @dataclasses.dataclass(eq=False)
 class _Tail:
-    """A K loop whose last steps read operand A (an ungated slot) from tensor
-    memory (``cross_loop_tmem_prefetch``): A's load (its site's key), the slot
-    its acquire names (the body is rewritten after codegen: names identify), and
-    the loop's offsets (``start`` + i * ``stride``, ``trip`` steps)."""
+    """A K loop whose last ``tiles`` steps read operand A (an ungated slot) from
+    tensor memory (``cross_loop_tmem_prefetch``): A's load (its site's key), the
+    slot its acquire names (the body is rewritten after codegen: names identify),
+    and the loop's offsets (``start`` + i * ``stride``, ``trip`` steps)."""
 
     load: torch.fx.Node
     slot: str
@@ -983,6 +983,10 @@ class _Tail:
     stride: int
     trip: int
     block_id: int
+    tiles: int
+    # True (the deprecated pre-count entry): as many as fit, resolved per buffer in
+    # ``_emit_tails`` (``tiles`` holds the trip until then).
+    fit: bool = False
 
 
 @dataclasses.dataclass
@@ -1400,7 +1404,7 @@ class RingLowering:
             # A tail's fill steps run on the MMA channel between the body's
             # waits (no accumulator take after them): past 2 * depth of them
             # the body's parity wait for its slot would alias.
-            or any(cast("list[bool]", df.config.config.get(_TAIL_KEY) or []))
+            or any(cast("list[int]", df.config.config.get(_TAIL_KEY) or []))
             or node.target is dot_scaled
             or not self._issuable(interp, node)
             or not gluon_ops.tmem_dot_supported(df, node)
@@ -1776,8 +1780,9 @@ class RingLowering:
         if len(block_ids) != 1 or block_ids[0] not in spec.valid_block_ids():
             return None
         (block_id,) = block_ids
-        enabled = cast("list[bool]", df.config.config.get(_TAIL_KEY, []))
-        if not spec.config_get(enabled, block_id, False):
+        counts = cast("list[int]", df.config.config.get(_TAIL_KEY, []))
+        tiles = spec.config_get(counts, block_id, 0)
+        if not tiles:
             return None
         graph = HostFunction.current().device_ir.tile_dependency_graph
         assert graph is not None
@@ -1825,13 +1830,22 @@ class RingLowering:
         # (``gluon_ops.fresh_accumulator``).
         (start,), (end,) = cast("tuple[list[int], list[int]]", parent.args[1:3])
         stride = cast("int", env.block_sizes[block_id].from_config_assert(df.config))
+        trip = -(-(end - start) // stride)
+        fit = tiles is True
+        if not fit and tiles > trip:
+            raise exc.InvalidConfig(
+                f"{_TAIL_KEY}[{spec.block_id_to_index(block_id)}]={tiles}: loop "
+                f"{block_id} has {trip} steps"
+            )
         return _Tail(
             load,
             self.acquires[load],
             start,
             stride,
-            -(-(end - start) // stride),
+            trip,
             block_id,
+            trip if fit else tiles,
+            fit,
         )
 
     @staticmethod
@@ -1966,18 +1980,20 @@ class RingLowering:
     def _emit_tails(
         self, body: ast.FunctionDef
     ) -> list[tuple[str, str, int, int, int]]:
-        """Give the tails the tensor memory the accumulators leave a CTA, a buffer
-        of tiles per tile shape, in program order (a fill follows the loop that
-        last read its buffer: ``_emit_tail``); returns the buffers (name,
+        """Give each tail its configured tiles: a buffer per tile shape, of the
+        most its loops take, in program order (a fill follows the loop that last
+        read its buffer: ``_emit_tail``), in the tensor memory a CTA has beside
+        the accumulator rings, block-scale buffers and the dots' own (a count it
+        cannot hold is an invalid config); returns the buffers (name,
         descriptor, tiles, a tile's rows and columns)."""
         # An enabled loop whose dot never reached ``_tail`` read no ring slot
         # (``codegen_node`` lowers such a dot as without the ring).
         spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
-        enabled = cast(
-            "list[bool | int]", self.device_function.config.config.get(_TAIL_KEY)
+        counts = cast(
+            "list[int | bool]", self.device_function.config.config.get(_TAIL_KEY)
         )
-        for block_id in spec.valid_block_ids() if enabled else ():
-            if spec.config_get(enabled, block_id, False) and (
+        for block_id in spec.valid_block_ids() if counts else ():
+            if spec.config_get(counts, block_id, 0) and (
                 block_id not in self.tail_loops
             ):
                 _turn_away(block_id, "its dot reads no ring slot")
@@ -1992,29 +2008,33 @@ class RingLowering:
             assert site.descriptor is not None
             dtype, rows, cols = cast("tuple[torch.dtype, int, int]", site.tile)
             tile = _tmem_columns([(rows, cols * dtype.itemsize // 4)])
-            steps = [_tail_steps(enabled, t, left // tile) for t in tails]
-            if max(steps) < 1:
-                for tail in tails:
-                    _turn_away(
-                        tail.block_id,
-                        f"{left} tensor-memory columns left, a tile takes {tile}",
-                    )
-                continue
             buffer = f"_helion_ring_tail{len(buffers)}"
+            for tail in tails:
+                if tail.fit:  # True (deprecated): every step that fits beside the rest
+                    tail.tiles = min(tail.trip, left // tile)
+                    if not tail.tiles:
+                        _turn_away(
+                            tail.block_id,
+                            f"{left} tensor-memory columns left, a tile takes {tile}",
+                        )
             emitted = [
-                n
-                for tail, n in zip(tails, steps, strict=True)
-                if self._emit_tail(body, tail, n, buffer)
+                t.tiles for t in tails if t.tiles and self._emit_tail(body, t, buffer)
             ]
-            if emitted:
-                left -= max(emitted) * tile
-                buffers.append((buffer, site.descriptor.name, max(emitted), rows, cols))
+            if not emitted:
+                continue
+            tiles = max(emitted)
+            if tiles * tile > left:
+                raise exc.InvalidConfig(
+                    f"{_TAIL_KEY}: {tiles} tiles of {site.descriptor.name} take "
+                    f"{tiles * tile} tensor-memory columns, {left} left beside the "
+                    "accumulator rings, block-scale buffers and the dots' own"
+                )
+            left -= tiles * tile
+            buffers.append((buffer, site.descriptor.name, tiles, rows, cols))
         return buffers
 
-    def _emit_tail(
-        self, body: ast.FunctionDef, tail: _Tail, tiles: int, buffer: str
-    ) -> bool:
-        """The loop's last ``tiles`` steps read A from ``buffer``: ring steps of
+    def _emit_tail(self, body: ast.FunctionDef, tail: _Tail, buffer: str) -> bool:
+        """The loop's last ``tail.tiles`` steps read A from ``buffer``: ring steps of
         their own fill it (A's producer loads the tiles through the slots, the
         other producers skip, the MMA partition copies each into tensor memory),
         and in the loop A's producer only arrives on those steps.  The fill goes
@@ -2071,9 +2091,13 @@ class RingLowering:
             return False
         block, point = where
         log.info(
-            "%s: loop %d: %d of %d steps", _TAIL_KEY, tail.block_id, tiles, tail.trip
+            "%s: loop %d: %d of %d steps",
+            _TAIL_KEY,
+            tail.block_id,
+            tail.tiles,
+            tail.trip,
         )
-        split = tail.start + (tail.trip - tiles) * tail.stride
+        split = tail.start + (tail.trip - tail.tiles) * tail.stride
         stop = tail.start + tail.trip * tail.stride
         index = f"({var} - {split}) // {tail.stride}"
         self.dots[tail] = fill
@@ -2745,27 +2769,12 @@ class RingLowering:
         return buffers, views, box
 
 
-def _tail_steps(enabled: list[bool | int], tail: _Tail, fit: int) -> int:
-    """The steps a tail takes when ``fit`` tiles fit beside the accumulators:
-    True, every step that fits; a count, exactly that many (more than the loop
-    has or than fit is an invalid config)."""
-    spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
-    count = spec.config_get(enabled, tail.block_id, False)
-    if count is True:
-        return min(tail.trip, fit)
-    if count > min(tail.trip, fit):
-        raise exc.InvalidConfig(
-            f"{_TAIL_KEY}[{spec.block_id_to_index(tail.block_id)}]: {count} tiles, "
-            f"loop {tail.block_id} has {tail.trip} steps and tensor memory holds {fit}"
-        )
-    return count
-
-
 def _turn_away(block_id: int, reason: str) -> None:
     """Warn why an enabled loop takes no tail (the entry is a hand override)."""
     spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
     index = spec.block_id_to_index(block_id)
-    warn_dropped(f"{_TAIL_KEY}[{index}]", True, f"loop {block_id}: {reason}")
+    tiles = cast("list[int]", DeviceFunction.current().config.config[_TAIL_KEY])[index]
+    warn_dropped(f"{_TAIL_KEY}[{index}]", tiles, f"loop {block_id}: {reason}")
 
 
 def _operand_a(dot: torch.fx.Node) -> torch.fx.Node:
@@ -4070,7 +4079,7 @@ def finalize_ring(fn_def: ast.FunctionDef, ctx: DeviceBodyContext) -> list[ast.s
         # tails, its claim groups): without a ring (none lowered, or it
         # fell back) they would be ignored silently.
         config = df.config.config
-        tails = cast("list[bool]", config.get(_TAIL_KEY) or [])
+        tails = cast("list[int]", config.get(_TAIL_KEY) or [])
         for key, what, given in (
             (
                 "worker_registers",
