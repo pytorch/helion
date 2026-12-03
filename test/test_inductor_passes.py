@@ -83,6 +83,7 @@ from helion.inductor.lowering.mm import _computed_in_kernel
 from helion.inductor.lowering.mm import _read_past
 from helion.inductor.lowering.mm import _slices_keep
 from helion.inductor.lowering.mm import _zero_pad_source
+from helion.inductor.lowering.padded_softmax import ONLINE
 from helion.inductor.lowering.reduction_order import REDUCTIONS
 from helion.inductor.lowering.reduction_order import memory_order_permutation
 from helion.inductor.lowering.transposed_pads import PAD
@@ -446,7 +447,7 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD]
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
@@ -767,6 +768,86 @@ class TestComplexOutputs(TestCase):
             code = helion_output_code(one, cuda_tensor(64))
             self.assertNotIn("view_as_real", code)
             self.assertNotIn("[(), ", code)
+
+
+class TestPaddedSoftmax(TestCase):
+    """A padded softmax compiled on the CPU
+    (helion.inductor.lowering.padded_softmax): one kernel over the padded
+    rdims, or the two of the declines."""
+
+    def sources(self, fn, *shapes, dtype=torch.float32):
+        return helion_sources(fn, *(cuda_tensor(*s, dtype=dtype) for s in shapes))
+
+    def test_swin_softmax_pad(self):
+        # Swin's windowed attention: the softmax over rdims of 10 of scores a
+        # bias and a mask are added to, made bfloat16, its batch dims merged
+        # and padded to 13 x 12: one kernel over rdims of 13.
+        def fn(scores, bias, mask):
+            x = scores[:, :, :10, :10] + bias + mask[:, None]
+            p = torch.softmax(x.float(), -1).to(torch.bfloat16)
+            return F.pad(p.reshape(-1, 10, 10), [0, 3, 0, 2])
+
+        (source,) = self.sources(
+            fn, (6, 4, 12, 12), (4, 10, 10), (6, 10, 10), dtype=torch.bfloat16
+        )
+        self.assertIn("torch.amax(", source)
+        self.assertIn("out0[tile_z, tile_y, tile_x, :]", source)
+
+    def test_pad_value_and_dims(self):
+        # A pad of the rdim alone, of the leading dims alone, at both ends,
+        # with another value, through an expand to its own shape; over fp16.
+        for pads, value in (([0, 4], 0.0), ([0, 0, 2, 1], -1.5), ([1, 2, 3, 0], 2.0)):
+            fn = functools.partial(self.padded, pads, value)
+            with self.subTest(pads=pads):
+                self.assertEqual(len(self.sources(fn, (3, 7, 9))), 1)
+        half = functools.partial(self.padded, [0, 3], 0.0)
+        self.assertEqual(len(self.sources(half, (3, 7, 9), dtype=torch.float16)), 1)
+
+    @staticmethod
+    def padded(pads, value, x):
+        p = torch.softmax(x, -1).expand(x.shape)
+        return F.pad(p, pads, value=value)
+
+    @staticmethod
+    def shared(x):
+        p = torch.softmax(x, -1)
+        return F.pad(p, [0, 2]), p * 2
+
+    def test_declines(self):
+        # A crop (negative pad), a softmax over another dim than the last,
+        # a softmax another op reads too, a view that merges the rdim, and
+        # probabilities made integers: the reductions' kernel and the pad's.
+        fns = [
+            lambda x: F.pad(torch.softmax(x, -1), [0, -2]),
+            lambda x: F.pad(torch.softmax(x, 1), [0, 2]),
+            self.shared,
+            lambda x: F.pad(torch.softmax(x, -1).reshape(4, 48), [0, 2]),
+            lambda x: F.pad(torch.softmax(x, -1).to(torch.int64), [0, 2], value=3),
+        ]
+        for i, fn in enumerate(fns):
+            with self.subTest(i):
+                self.assertGreater(len(self.sources(fn, (4, 6, 8))), 1)
+
+    def test_scores_written_into_decline(self):
+        # Scores something writes into before the pad (an index_put into them
+        # after the softmax, in place), and scores a scatter computed (it
+        # writes into the buffer it stores): the padded softmax would read
+        # that buffer, so the pad pads the lowered softmax (no masked load).
+        def written_after(x, v):
+            s = x * 2
+            p = torch.softmax(s, -1)
+            s[torch.arange(0, 4, 2, device=x.device)] = v
+            return F.pad(p, [0, 3]), s
+
+        def scattered(x, v):
+            idx = torch.arange(0, 4, 2, device=x.device)
+            s = (x * 2).index_put((idx,), v)
+            return F.pad(torch.softmax(s, -1), [0, 3]), s
+
+        for fn in (written_after, scattered):
+            with self.subTest(fn.__name__):
+                sources = self.sources(fn, (4, 6, 8), (6, 8))
+                self.assertNotIn("extra_mask", "\n".join(sources))
 
 
 class TestCatReductions(TestCase):
