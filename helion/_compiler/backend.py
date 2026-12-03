@@ -1447,6 +1447,22 @@ class Backend(abc.ABC):
         window by default rather than interleaved with its rivals."""
         return False
 
+    def final_selection_seed_spread(self) -> float | None:
+        """The factor (at least 1) of the search's best reading within which
+        a pinned compiler seed is shortlisted for the autotuner's final
+        selection, or ``None`` to shortlist every pinned seed.
+
+        A pinned seed reaches the final selection whatever the search read
+        for it, so that one noisy reading cannot drop a seed that is a few
+        percent ahead, and every shortlisted config costs a screen window of
+        about a second. A backend whose heuristics plant many seeds returns
+        a factor: the seeds the search read beyond it lose that place
+        (``PopulationBasedSearch._shortlisted_pinned``, which keeps the best
+        few seeds whatever they read and every config pinned for another
+        reason: the user's seed configs, a caller's best-available seeds,
+        the autotuning reference config)."""
+        return None
+
     def probe_long_autotune_kernels(self, config_spec: ConfigSpec) -> bool:
         """Whether candidate timing should first probe for a long-running kernel.
 
@@ -1474,12 +1490,19 @@ class Backend(abc.ABC):
         of those readings as a tie (``PatternSearch._reading_tolerance``), as
         the early stop of a differential-evolution search counts such a move
         of its best reading as no improvement
-        (``DifferentialEvolutionSearch._stop_tolerance``). A
-        search whose best initial reading is at or above it (unless it is
-        behind a benchmark prelude, ``helion.autotuner.benchmark_prelude``,
-        where it moves to the trace whatever that reading), and every
-        search with ``None``, keeps the event timer and the fixed
-        ``min_improvement_delta``. A backend answers ``None`` for a search
+        (``DifferentialEvolutionSearch._stop_tolerance``). A search
+        that times its candidates in its own process (no benchmark worker,
+        where alone the trace is read) moves to batched CUDA graph replays
+        in the same way and with the same ties, and its bound is the
+        returned number or one replay batch of kernel time
+        (``benchmarking.SEARCH_REPLAY_BATCH_US``), whichever is larger
+        (``PopulationBasedSearch._settle_on_graph_replays``). A
+        search whose best initial reading is at or above its bound (unless
+        it is behind a benchmark prelude,
+        ``helion.autotuner.benchmark_prelude``, where it moves to the trace
+        whatever that reading), and every search with ``None``, keeps the
+        event timer and the fixed ``min_improvement_delta``. A backend
+        answers ``None`` for a search
         that re-times its members with another timer than the benchmark
         worker's (CuTe: the flash search, whose terminal refinement compares
         members by mirrored wall-clock sweeps in this process).

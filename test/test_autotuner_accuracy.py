@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from contextlib import redirect_stderr
 import csv
 import dataclasses
@@ -12,9 +13,13 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import random
+import subprocess
+import sys
 import tempfile
+import textwrap
 from types import SimpleNamespace
 from typing import Callable
+from typing import Iterator
 from typing import Sequence
 import unittest
 from unittest.mock import Mock
@@ -37,14 +42,19 @@ from helion._testing import onlyOn
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfRocm
 from helion._testing import skipIfXPU
 from helion._testing.search_harness import mock_search
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
+from helion.autotuner import benchmark_provider
+from helion.autotuner.accuracy import ACCURACY_POISON_BYTE
+from helion.autotuner.accuracy import _free_block_sizes
 from helion.autotuner.accuracy import accuracy_poison_value
 from helion.autotuner.accuracy import poison_cached_device_memory
 from helion.autotuner.accuracy import relative_l2_disagreement
+from helion.autotuner.accuracy import unlisted_allocator_backend
 from helion.autotuner.base_search import BaseSearch
 from helion.autotuner.base_search import PopulationMember
 from helion.autotuner.benchmark_provider import _MAX_REFERENCE_BASELINE_ATTEMPTS
@@ -59,6 +69,101 @@ from helion.autotuner.random_search import RandomSearch
 import helion.language as hl
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
+
+
+def _default_allocator() -> bool:
+    # (evaluated when the module is imported: a torch build without CUDA
+    # support has no binding that names the allocator backend)
+    if not torch.cuda.is_available():
+        return False
+    read_settings = getattr(torch._C, "_accelerator_getAllocatorSettings", None)
+    return (
+        torch.cuda.memory.get_allocator_backend() == "native"
+        and read_settings is not None
+        and read_settings() == ""
+    )
+
+
+# The device tests that change the allocator's settings start from its
+# default configuration: torch's own caching allocator (not
+# ``backend:cudaMallocAsync`` or a pluggable one) in a process that set
+# nothing, with the binding that reads and sets the settings.
+skipUnlessDefaultAllocator = unittest.skipUnless(
+    _default_allocator(),
+    "needs torch's caching allocator, unconfigured, and the binding of its settings",
+)
+# The tests that count on the poison need the allocator it is written into:
+# under ``backend:cudaMallocAsync`` or a pluggable allocator there is none.
+skipUnlessNativeAllocator = unittest.skipUnless(
+    unlisted_allocator_backend() is None,
+    "needs torch's caching allocator: another backend's free memory is not poisoned",
+)
+
+
+@contextmanager
+def _allocator_settings(settings: str) -> Iterator[None]:
+    """The CUDA caching allocator under ``settings`` (the syntax of
+    ``PYTORCH_ALLOC_CONF``) inside the block, and under the settings it had
+    afterwards.  An empty string resets the sizes (rounding, the split
+    limit) and leaves ``expandable_segments`` as it was: that one is turned
+    off by name."""
+    before = torch._C._accelerator_getAllocatorSettings()
+    torch._C._accelerator_setAllocatorSettings(settings)
+    try:
+        yield
+    finally:
+        torch._C._accelerator_setAllocatorSettings(before)
+
+
+@contextmanager
+def _reported_allocator(
+    settings: str | None, backend: str = "native"
+) -> Iterator[None]:
+    """What torch reports of the CUDA allocator inside the block: its
+    ``backend``, and ``settings`` as its settings string (None: a torch
+    without the binding that reports them)."""
+    with (
+        patch.object(
+            torch._C,
+            "_accelerator_getAllocatorSettings",
+            None if settings is None else Mock(return_value=settings),
+            create=True,
+        ),
+        patch.object(torch.cuda.memory, "get_allocator_backend", return_value=backend),
+    ):
+        yield
+
+
+def _expandable_segments(
+    device: torch.device, segments: Sequence[dict[str, object]] | None = None
+) -> bool:
+    """Whether the caching allocator holds an expandable segment on ``device``."""
+    index = torch.cuda.current_device() if device.index is None else device.index
+    if segments is None:
+        segments = torch.cuda.memory_snapshot()
+    return any(s["is_expandable"] for s in segments if s["device"] == index)
+
+
+def _unused_stream(device: torch.device) -> torch.cuda.Stream:
+    """A stream of ``device`` that owns no memory of the caching allocator.
+
+    ``torch.cuda.Stream`` hands out the pooled streams of a device in turn
+    (32 of them), and the allocator keeps the blocks freed on a stream for
+    that stream: a scene that counts on the layout of its own blocks needs
+    a stream on which no earlier test left any.
+    """
+    torch.cuda.empty_cache()
+    segments = torch.cuda.memory_snapshot()
+    if _expandable_segments(device, segments):
+        # (the helper takes its conservative path on such a device, on
+        # every stream: the scenes would expect the wrong claims)
+        raise unittest.SkipTest("the device holds an expandable segment")
+    owners = {segment["stream"] for segment in segments}
+    for _ in range(64):
+        stream = torch.cuda.Stream(device)
+        if stream.cuda_stream not in owners:
+            return stream
+    raise AssertionError("every pooled stream of the device owns cached memory")
 
 
 @onlyBackends(["triton", "cute"])
@@ -82,6 +187,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         )
 
     @skipIfNotCUDA()
+    @skipUnlessNativeAllocator
     def test_poison_cached_device_memory_fills_free_blocks(self) -> None:
         # A freed block's next owner reads the poison, in every dtype a
         # finite value far from any answer.
@@ -100,6 +206,404 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         )
 
     @skipIfNotCUDA()
+    @skipUnlessDefaultAllocator
+    def test_poison_cached_device_memory_fills_the_block_its_probe_split(self) -> None:
+        # The probe that finds the stream and the pool is split from the
+        # smallest free block, here the one an earlier output left: a fresh
+        # output of that size reads poison in every byte, the last 512
+        # included. (A stream that owns no memory holds no other free block:
+        # the allocator keeps the blocks of every stream apart.)
+        device = torch.device(DEVICE)
+        for size in (128 * 1024, 2560):
+            with (
+                self.subTest(size=size),
+                _allocator_settings(""),
+                torch.cuda.stream(_unused_stream(device)),
+            ):
+                earlier = torch.full([size], 0x11, device=device, dtype=torch.uint8)
+                # (keeps the freed block from joining the rest of its segment)
+                neighbour = torch.empty([512], device=device, dtype=torch.uint8)
+                address = earlier.data_ptr()
+                del earlier
+                reserved = torch.cuda.memory_reserved(device)
+                for _ in range(3):
+                    poison_cached_device_memory(device)
+                recycled = torch.empty([size], device=device, dtype=torch.uint8)
+                self.assertEqual(recycled.data_ptr(), address)
+                stale = (recycled.cpu() != ACCURACY_POISON_BYTE).nonzero().flatten()
+                self.assertEqual(stale.tolist(), [])
+                # every claim was served from the stream's one segment
+                self.assertEqual(torch.cuda.memory_reserved(device), reserved)
+                del recycled, neighbour
+
+    @skipIfNotCUDA()
+    @skipUnlessDefaultAllocator
+    def test_poison_cached_device_memory_under_allocator_rounding(self) -> None:
+        # KNOWN_GAPS.md, poison-claims-under-configured-allocator: where the
+        # allocator rounds requests up, the claims are those of the blocks
+        # free while the probe is alive, and they miss. The block the probe
+        # was split from (2560 bytes) is claimed without the probe's bytes
+        # and keeps its last 512; the rest of the segment behind its first
+        # MiB (1045504 bytes) is claimed by a request the allocator rounds
+        # to 1 MiB, which takes a new segment on every call.
+        device = torch.device(DEVICE)
+        with _allocator_settings(""), torch.cuda.stream(_unused_stream(device)):
+            earlier = torch.full([2560], 0x11, device=device, dtype=torch.uint8)
+            neighbour = torch.empty([512], device=device, dtype=torch.uint8)
+            address = earlier.data_ptr()
+            del earlier
+            reserved = [torch.cuda.memory_reserved(device)]
+            with _allocator_settings("roundup_power2_divisions:2"):
+                for _ in range(3):
+                    poison_cached_device_memory(device)
+                    reserved.append(torch.cuda.memory_reserved(device))
+                # the fallback's call claims nothing here
+                before = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+                poison_cached_device_memory(device, only_exact=True)
+                after = torch.cuda.memory_stats(device)["allocation.all.allocated"]
+            recycled = torch.empty([2560], device=device, dtype=torch.uint8)
+            self.assertEqual(recycled.data_ptr(), address)
+            stale = (recycled.cpu() != ACCURACY_POISON_BYTE).nonzero().flatten()
+            self.assertEqual(stale.tolist(), list(range(2048, 2560)))
+            self.assertEqual(
+                [b - a for a, b in itertools.pairwise(reserved)], [2 << 20] * 3
+            )
+            self.assertEqual(after, before)
+            del recycled, neighbour
+
+    @skipIfNotCUDA()
+    @skipUnlessDefaultAllocator
+    @skipIfRocm("expandable segments are made with CUDA's virtual memory calls")
+    def test_poison_cached_device_memory_beside_an_expandable_segment(self) -> None:
+        # KNOWN_GAPS.md, poison-claims-under-configured-allocator: once
+        # ``expandable_segments`` is off again, the allocator serves no
+        # request from the free blocks of the expandable segments it made,
+        # though a snapshot lists them. The claim for such a block (here
+        # 1 MiB) is served from the stream's other free blocks, and the
+        # last claim for those takes a new segment on every call. The
+        # settings do not tell (they are empty again): a call with
+        # only_exact stops at its probe, which took the stream's first
+        # ordinary segment, when the snapshot shows the expandable one.
+        device = torch.device(DEVICE)
+        with _allocator_settings(""), torch.cuda.stream(_unused_stream(device)):
+            with (
+                _allocator_settings("expandable_segments:False"),
+                _allocator_settings("expandable_segments:True"),
+            ):
+                kept = torch.empty([1 << 20], device=device, dtype=torch.uint8)
+                freed = torch.empty([1 << 20], device=device, dtype=torch.uint8)
+                del freed
+            reserved = [torch.cuda.memory_reserved(device)]
+            try:
+                for only_exact in (True, True, True, True, False, False, False):
+                    poison_cached_device_memory(device, only_exact=only_exact)
+                    reserved.append(torch.cuda.memory_reserved(device))
+            finally:
+                del kept
+                torch.cuda.empty_cache()
+        self.assertEqual(
+            [b - a for a, b in itertools.pairwise(reserved)],
+            [2 << 20, 0, 0, 0, 2 << 20, 2 << 20, 2 << 20],
+        )
+        # (no later test finds an expandable segment on this device)
+        self.assertFalse(_expandable_segments(device))
+
+    @pytest.mark.cpu_only
+    def test_poison_lists_the_probes_block_with_the_free_blocks_beside_it(
+        self,
+    ) -> None:
+        # The blocks are listed while the probe is alive; once it is
+        # released, the allocator joins its block with its free neighbours.
+        def block(size: int, state: str) -> dict[str, object]:
+            return {"size": size, "state": state}
+
+        segment = {
+            "address": 4096,
+            "blocks": [
+                block(1024, "inactive"),
+                block(512, "active_allocated"),
+                block(512, "active_allocated"),  # the probe, at 5632
+                block(2048, "inactive"),
+                block(512, "active_pending_free"),
+                block(1536, "inactive"),
+            ],
+        }
+        self.assertEqual(list(_free_block_sizes(segment, 5632)), [1024, 2560, 1536])
+        # a probe that took its block whole
+        segment["blocks"][3] = block(2048, "active_allocated")
+        self.assertEqual(list(_free_block_sizes(segment, 5632)), [1024, 512, 1536])
+        # another segment's probe
+        self.assertEqual(list(_free_block_sizes(segment, 1 << 40)), [1024, 1536])
+
+    @pytest.mark.cpu_only
+    def test_poison_claims_by_allocator_configuration(self) -> None:
+        # One stream's free blocks, as a memory snapshot lists them while
+        # the probe (at 5632) is alive: in the small segment 1024 bytes,
+        # 2048 behind the probe and the segment's rest, in the large segment
+        # 17 MiB. In the allocator's default configuration (torch's own
+        # allocator without a setting, its own pool, no expandable segment
+        # on the device) the probe's block is claimed whole (2560). In every
+        # other configuration the claims are the listed blocks' (2048), and
+        # a call with only_exact makes none: it returns before the probe
+        # where the settings tell, and after an unfilled probe where only
+        # the snapshot does.
+        mib = 1 << 20
+        rest = 2 * mib - 4608
+        own, callers = (0, 0), (0, 7)
+
+        def block(size: int, state: str) -> dict[str, object]:
+            return {"size": size, "state": state}
+
+        def snapshot(
+            pool: tuple[int, int], expandable: bool
+        ) -> list[dict[str, object]]:
+            common = {
+                "device": 0,
+                "stream": 0,
+                "segment_pool_id": pool,
+                "is_expandable": False,
+            }
+            return [
+                {
+                    **common,
+                    "address": 4096,
+                    "total_size": 2 * mib,
+                    "segment_type": "small",
+                    "blocks": [
+                        block(1024, "inactive"),
+                        block(512, "active_allocated"),
+                        block(512, "active_allocated"),  # the probe
+                        block(2048, "inactive"),
+                        block(512, "active_allocated"),
+                        block(rest, "inactive"),
+                    ],
+                },
+                {
+                    **common,
+                    "address": 1 << 30,
+                    "total_size": 20 * mib,
+                    "segment_type": "large",
+                    "blocks": [
+                        block(3 * mib, "active_allocated"),
+                        block(17 * mib, "inactive"),
+                    ],
+                },
+                # another stream's segment: none of the probe's stream's
+                # blocks, but a segment of the device
+                {
+                    **common,
+                    "stream": 9,
+                    "is_expandable": expandable,
+                    "address": 1 << 40,
+                    "total_size": 2 * mib,
+                    "segment_type": "small",
+                    "blocks": [block(2 * mib, "inactive")],
+                },
+            ]
+
+        def claims(
+            settings: str | None,
+            pool: tuple[int, int] = own,
+            expandable: bool = False,
+            *,
+            only_exact: bool = False,
+        ) -> tuple[str | None, list[object]]:
+            made: list[tuple[str, object]] = []
+            probe = Mock()
+            probe.data_ptr.return_value = 5632
+
+            def allocation(how: str) -> Callable[..., Mock]:
+                def allocate(size: object, *args: object, **kwargs: object) -> Mock:
+                    made.append((how, size))
+                    return probe
+
+                return allocate
+
+            with (
+                _reported_allocator(settings),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch, "full", side_effect=allocation("filled")),
+                patch.object(torch, "empty", side_effect=allocation("unfilled")),
+                patch.object(
+                    torch.cuda,
+                    "memory_snapshot",
+                    return_value=snapshot(pool, expandable),
+                ),
+            ):
+                poison_cached_device_memory(
+                    torch.device("cuda", 0), only_exact=only_exact
+                )
+            # the first allocation is the probe, the others are the claims
+            return (made[0][0] if made else None), [size for _, size in made[1:]]
+
+        exact = [17 * mib, mib, rest - mib, 2560, 1024]
+        listed = [17 * mib, mib, rest - mib, 2048, 1024]
+        self.assertEqual(claims(""), ("filled", exact))
+        self.assertEqual(claims("", only_exact=True), ("unfilled", exact))
+        for settings, pool, expandable, probe in (
+            # a setting of any name, whatever it changes
+            ("roundup_power2_divisions:2", own, False, None),
+            ("max_split_size_mb:64", own, False, None),
+            ("expandable_segments:False", own, False, None),
+            # a torch that does not report its settings
+            (None, own, False, None),
+            # what only the snapshot shows
+            ("", callers, False, "unfilled"),
+            ("", own, True, "unfilled"),
+        ):
+            with self.subTest(settings=settings, pool=pool, expandable=expandable):
+                self.assertEqual(claims(settings, pool, expandable), ("filled", listed))
+                self.assertEqual(
+                    claims(settings, pool, expandable, only_exact=True), (probe, [])
+                )
+
+    @pytest.mark.cpu_only
+    def test_poison_is_skipped_under_an_allocator_that_lists_no_blocks(self) -> None:
+        # An allocator that is not torch's own (backend:cudaMallocAsync, a
+        # pluggable one) refuses the memory snapshot the blocks are listed
+        # from. Neither call allocates or asks for the snapshot: the run
+        # that follows is judged without the poison, as runs were before the
+        # poison existed, instead of failing with torch's error.
+        refused = RuntimeError("no snapshot with this allocator")
+        device = torch.device("cuda", 0)
+        for settings, backend in (
+            ("backend:cudaMallocAsync", "cudaMallocAsync"),
+            ("", "pluggable"),
+        ):
+            for only_exact in (False, True):
+                with (
+                    self.subTest(backend=backend, only_exact=only_exact),
+                    _reported_allocator(settings, backend),
+                    patch.object(torch.cuda, "is_available", return_value=True),
+                    patch.object(torch, "full") as filled,
+                    patch.object(torch, "empty") as unfilled,
+                    patch.object(
+                        torch.cuda, "memory_snapshot", side_effect=refused
+                    ) as snapshot,
+                ):
+                    self.assertEqual(unlisted_allocator_backend(device), backend)
+                    self.assertEqual(unlisted_allocator_backend(), backend)
+                    poison_cached_device_memory(device, only_exact=only_exact)
+                    self.assertEqual(
+                        (filled.call_count, unfilled.call_count, snapshot.call_count),
+                        (0, 0, 0),
+                    )
+        # torch's own allocator lists its blocks, and a device that is not
+        # CUDA's has no such allocator
+        with patch.object(torch.cuda, "is_available", return_value=True):
+            with _reported_allocator(""):
+                self.assertIsNone(unlisted_allocator_backend(device))
+            with _reported_allocator("", "pluggable"):
+                self.assertIsNone(unlisted_allocator_backend(torch.device("cpu")))
+
+    @pytest.mark.cpu_only
+    def test_a_search_says_once_that_the_poison_is_skipped(self) -> None:
+        # Under an allocator that lists no blocks the provider names the
+        # backend before its baseline, where the accuracy check is on. It is
+        # said once per process: the next search's provider says nothing.
+        def provider(check: bool) -> LocalBenchmarkProvider:
+            stub = object.__new__(LocalBenchmarkProvider)
+            stub.kernel = SimpleNamespace(  # type: ignore[assignment]
+                env=SimpleNamespace(
+                    device=torch.device("cuda", 0), process_group_name=None
+                )
+            )
+            stub.settings = SimpleNamespace(  # type: ignore[assignment]
+                autotune_accuracy_check=check,
+                autotune_baseline_fn=lambda x: x + 1,
+                autotune_baseline_accuracy_check_fn=None,
+            )
+            stub.args = (torch.zeros(2),)
+            stub.log = Mock()
+            return stub
+
+        unchecked, first, second = provider(False), provider(True), provider(True)
+        with (
+            _reported_allocator("backend:cudaMallocAsync", "cudaMallocAsync"),
+            patch.object(torch.cuda, "is_available", return_value=True),
+            patch.object(benchmark_provider, "synchronize_device"),
+            patch.object(benchmark_provider, "_unpoisoned_allocator_warned", False),
+        ):
+            for stub in (unchecked, first, second):
+                stub._compute_baseline()
+        unchecked.log.warning.assert_not_called()
+        first.log.warning.assert_called_once_with(
+            "Freed-memory poisoning before the accuracy-checked runs of this "
+            "process is skipped: its CUDA allocator backend 'cudaMallocAsync' "
+            "lists no blocks."
+        )
+        second.log.warning.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_poison_cached_device_memory_leaves_a_full_device_alone(self) -> None:
+        # The probe is the poison's own allocation: a device without room for
+        # it is left as it is, and the run that follows is not charged with
+        # the poison's failure.
+        no_room = torch.OutOfMemoryError("no room")
+        for only_exact in (False, True):
+            with (
+                self.subTest(only_exact=only_exact),
+                _reported_allocator(""),
+                patch.object(torch.cuda, "is_available", return_value=True),
+                patch.object(torch, "full", side_effect=no_room) as filled,
+                patch.object(torch, "empty", side_effect=no_room) as unfilled,
+                patch.object(torch.cuda, "memory_snapshot") as snapshot,
+            ):
+                poison_cached_device_memory(
+                    torch.device("cuda", 0), only_exact=only_exact
+                )
+            self.assertEqual(
+                (filled.call_count, unfilled.call_count),
+                (0, 1) if only_exact else (1, 0),
+            )
+            snapshot.assert_not_called()
+
+    @pytest.mark.cpu_only
+    def test_in_process_accuracy_fallback_poisons_before_its_run(self) -> None:
+        # A check the benchmark worker cannot make (None: a custom accuracy
+        # function, a kernel whose arguments or function do not reach the
+        # worker) is made in this process, and the launch it judges finds
+        # poison in the buffers it recycles, like every other judged run,
+        # where the poison's claims are exact (only_exact).
+        provider = LocalBenchmarkProvider.__new__(LocalBenchmarkProvider)
+        provider.settings = Settings(autotune_accuracy_check=True)
+        provider.config_spec = SimpleNamespace(
+            compiler_seed_timeout_retry_repetitions=None
+        )
+        provider.log = Mock()
+        provider.args = (torch.zeros(4),)
+        provider.mutated_arg_indices = []
+        device = torch.device("cpu")
+        provider.kernel = SimpleNamespace(
+            env=SimpleNamespace(device=device, process_group_name=None)
+        )
+        steps: list[object] = []
+
+        def poison(device: torch.device, *, only_exact: bool) -> None:
+            steps.append((device, only_exact))
+
+        def launch(*args: object) -> torch.Tensor:
+            steps.append("launch")
+            return torch.ones(4)
+
+        with (
+            patch.object(provider, "_run_subprocess_benchmark_job", return_value=2.5),
+            patch.object(
+                provider, "_run_subprocess_accuracy_check_job", return_value=None
+            ),
+            patch(
+                "helion.autotuner.benchmark_provider.poison_cached_device_memory",
+                side_effect=poison,
+            ),
+            patch.object(provider, "_validate_against_baseline", return_value=True),
+            patch.object(provider, "_clear_jit_fast_path_caches"),
+        ):
+            latency = provider._benchmark_function_subprocess(helion.Config(), launch)
+        self.assertEqual(latency, 2.5)
+        self.assertEqual(steps, [(device, True), "launch"])
+
+    @skipIfNotCUDA()
+    @skipUnlessNativeAllocator
     def test_poison_cached_device_memory_fills_the_callers_mem_pool(self) -> None:
         # Under ``torch.cuda.use_mem_pool`` a fresh output comes from that
         # pool's free blocks, so those are the ones to poison.
@@ -174,6 +678,72 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         search._prepare()
         self.assertLessEqual(torch.cuda.memory_reserved(DEVICE), reserved - (256 << 20))
 
+    @pytest.mark.slow
+    @skipIfNotCUDA()
+    def test_searches_run_without_the_poison_under_cuda_malloc_async(self) -> None:
+        # In an interpreter of its own: the allocator backend is chosen
+        # before CUDA starts. This backend lists no blocks, and a search with
+        # the default accuracy check used to fail at its baseline with
+        # torch's snapshot error. Two searches run to their winner without
+        # the poison, and the first one says so. The kernel is in a file (a
+        # bind reads its source) and the searches run under the main guard
+        # (the benchmark worker's interpreter imports that file).
+        source = textwrap.dedent(
+            """
+            import torch
+
+            import helion
+            from helion.autotuner.finite_search import FiniteSearch
+            import helion.language as hl
+
+            configs = [helion.Config(block_sizes=[32]), helion.Config(block_sizes=[64])]
+
+
+            @helion.kernel(configs=configs)
+            def add_one(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile in hl.tile(x.size(0)):
+                    out[tile] = x[tile] + 1
+                return out
+
+
+            if __name__ == "__main__":
+                x = torch.arange(256, device="cuda", dtype=torch.float32)
+                for _ in range(2):
+                    bound = add_one.bind((x,))
+                    best = FiniteSearch(bound, (x,), configs=configs).autotune()
+                    torch.testing.assert_close(bound.compile_config(best)(x), x + 1)
+                print("backend", torch.cuda.memory.get_allocator_backend())
+            """
+        )
+        backend = "backend:cudaMallocAsync"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "search_under_cuda_malloc_async.py"
+            script.write_text(source)
+            done = subprocess.run(
+                [sys.executable, str(script)],
+                env={
+                    **os.environ,
+                    "PYTHONPATH": os.pathsep.join(sys.path),
+                    "PYTORCH_ALLOC_CONF": backend,
+                    "PYTORCH_CUDA_ALLOC_CONF": backend,
+                },
+                capture_output=True,
+                text=True,
+                timeout=600,
+            )
+        self.assertEqual(done.returncode, 0, done.stderr[-4000:])
+        self.assertIn("backend cudaMallocAsync", done.stdout)
+        self.assertEqual(
+            done.stderr.count(
+                "Freed-memory poisoning before the accuracy-checked runs of this "
+                "process is skipped: its CUDA allocator backend 'cudaMallocAsync' "
+                "lists no blocks."
+            ),
+            1,
+            done.stderr[-4000:],
+        )
+
     # The accuracy checks through the benchmark worker spawn a worker each
     # (seconds of startup): the slow tier, except the smoke tests
     # test_accuracy_check_filters_bad_config_wrong_output,
@@ -181,6 +751,7 @@ class TestAutotunerAccuracy(AutotunerTestCase):
     # test_autotuner_search relies on for the worker path.
     @skipIfNotCUDA()
     @pytest.mark.slow
+    @skipUnlessNativeAllocator
     def test_accuracy_check_runs_candidates_on_poisoned_memory(self) -> None:
         # ``out`` is read before it is written: the kernel is only "correct"
         # when its fresh buffer already holds the right numbers.  The autotuner

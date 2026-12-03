@@ -1850,14 +1850,19 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
     @pytest.mark.cpu_only
     def test_hybrid_best_is_the_second_stages_once_it_reads_the_trace(self):
         """The LLM stage reads with CUDA events, and a second stage that
-        moved to the CUDA activity trace reads every config (the seed
-        again) without the launch latency those carry.  The hybrid's best
-        is then the second stage's, not the lower of two numbers on
-        different scales, and the stage summary says which timer the second
-        stage's objective is on.  With both stages on the events the lower
-        reading is the best, as before."""
-        for traced, best in ((True, 0.0080), (False, 0.0076)):
-            with self.subTest(traced=traced):
+        moved to the CUDA activity trace, or in its own process to batched
+        graph replays, reads every config (the seed again) without what an
+        event pair adds to a launch.  The hybrid's best is then the second
+        stage's, not the lower of two numbers on different scales, and the
+        stage summary says which timer the second stage's objective is on.
+        With both stages on the events the lower reading is the best, as
+        before."""
+        for traced, replayed, best in (
+            (True, False, 0.0080),
+            (False, True, 0.0080),
+            (False, False, 0.0076),
+        ):
+            with self.subTest(traced=traced, replayed=replayed):
                 llm_stage = SimpleNamespace(
                     best_perf_so_far=0.0076, _autotune_metrics=AutotuneMetrics()
                 )
@@ -1865,6 +1870,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 second_stage.best_perf_so_far = 0.0080
                 second_stage._autotune_metrics = AutotuneMetrics()
                 second_stage.traces_candidates = traced
+                second_stage.replays_candidates = replayed
                 hybrid = LLMSeededSearch.__new__(LLMSeededSearch)
                 hybrid._autotune_metrics = AutotuneMetrics()
                 hybrid.second_stage_algorithm = "LFBOTreeSearch"
@@ -1874,6 +1880,7 @@ class TestLLMSeededLFBOTreeSearch(TestCase):
                 self.assertEqual(hybrid.best_perf_so_far, best)
                 breakdown = hybrid.hybrid_stage_breakdown
                 self.assertIs(breakdown["second_stage_traced"], traced)
+                self.assertIs(breakdown["second_stage_replayed"], replayed)
                 self.assertEqual(breakdown["llm_seed_objective"], 0.0076)
                 self.assertEqual(breakdown["second_stage_objective"], 0.0080)
 

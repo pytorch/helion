@@ -36,6 +36,7 @@ from torch.utils._pytree import tree_map_only
 from .. import exc
 from ..runtime.config import Config
 from ..runtime.config import _config_key
+from ..runtime.config import _ConfigObjectIdentity
 from ..runtime.config_cache import ConfigCache
 from ..runtime.config_cache import ConfigSet
 from ..runtime.config_cache import _stored_config
@@ -52,6 +53,7 @@ from .accuracy import is_fp8_dtype
 from .accuracy import poison_cached_device_memory
 from .accuracy import relative_l2_disagreement
 from .accuracy import tensor_dtypes
+from .accuracy import unlisted_allocator_backend
 from .benchmark_job import AccuracyCheckJob
 from .benchmark_job import AccuracyCheckResult
 from .benchmark_job import BenchmarkJob
@@ -73,13 +75,16 @@ from .benchmark_worker import job_phase
 from .benchmarking import _BATCH_MEMORY_FRACTION
 from .benchmarking import _BENCHMARK_CUDAGRAPH_ENV
 from .benchmarking import PRELUDE_REGIMES
+from .benchmarking import SEARCH_REPLAY_BATCH_US
 from .benchmarking import KernelTraceUnreadable
+from .benchmarking import ReplayTimerArgs
 from .benchmarking import _resolve_l2_flush_mode
 from .benchmarking import clear_jit_fast_path_caches
 from .benchmarking import do_bench
 from .benchmarking import do_bench_generic
 from .benchmarking import final_selection_l2_flush_mode
 from .benchmarking import final_selection_second_regime
+from .benchmarking import interleaved_bench
 from .benchmarking import l2_flush_sweep_enabled
 from .benchmarking import synchronize_device
 from .input_banks import InputBankError
@@ -176,6 +181,9 @@ _COMPILER_SEED_TIMEOUT_RETRY_LIMIT = 1
 # the kernel's ConfigSpec sets no compiler-seed retry count of its own.
 _DEFAULT_CONFIG_TIMEOUT_RETRY_REPETITIONS = 3
 _COMPILE_CONFIG_FAILURE_SOURCE_DOMAIN = b"helion.compile_config_failure.v1\0"
+# An allocator backend whose accuracy-judged runs get no poison is named
+# once per process (``LocalBenchmarkProvider._warn_unpoisoned_allocator``).
+_unpoisoned_allocator_warned = False
 # How many configs the accuracy baseline may try, counting the autotuning
 # reference config itself, before giving up (see _compute_reference_baseline).
 _MAX_REFERENCE_BASELINE_ATTEMPTS = 4
@@ -1024,6 +1032,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # (``PopulationBasedSearch._settle_candidate_timer``), so every later
     # reading of the search is on one scale. False: CUDA events time them.
     trace_search_candidates: bool = False
+    # Whether the in-process timer reads the search's candidates from batched
+    # CUDA graph replays (``do_bench``'s ``default_cudagraph`` with batches
+    # of ``SEARCH_REPLAY_BATCH_US``): a search whose candidates are timed in
+    # this process sets it once, after its initial population
+    # (``PopulationBasedSearch._settle_candidate_timer``). An event pair
+    # around one launch also holds the launch's time on the host, which a
+    # replay leaves out. False: CUDA events time them.
+    replay_search_candidates: bool = False
     # Whether the benchmark worker was asked for a profiling session (the
     # trace probe, a traced window, a ``kernel`` window) since
     # ``restart_profiled_benchmark_worker`` last gave it a new process. A
@@ -1667,6 +1683,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         - Otherwise, run the kernel with its execution default, backing off to
           the conservative autotuning reference (see _compute_reference_baseline)
         """
+        if self.settings.autotune_accuracy_check:
+            # Before the first run the check judges, and outside the output
+            # captures the later ones run in.
+            self._warn_unpoisoned_allocator()
         # Use custom baseline function if provided
         if self.settings.autotune_baseline_fn is not None:
             new_args = _clone_args(self.args, self.kernel.env.process_group_name)
@@ -1724,6 +1744,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 baseline_output, mutated_arg_idxs, baseline_post_args
             )
         return baseline_output, mutated_arg_idxs, baseline_post_args
+
+    def _warn_unpoisoned_allocator(self) -> None:
+        """Say once per process that the runs this process checks get no
+        poison under its allocator backend, which lists no blocks
+        (``unlisted_allocator_backend``): they may pass on values an earlier
+        run left in the memory they recycle. The backend is a process's own:
+        one chosen in ``PYTORCH_ALLOC_CONF`` is the benchmark worker's too,
+        an allocator installed with
+        ``torch.cuda.memory.change_current_allocator`` is not, and the
+        candidates that worker checks are then poisoned as usual."""
+        global _unpoisoned_allocator_warned
+        if _unpoisoned_allocator_warned:
+            return
+        backend = unlisted_allocator_backend(self.kernel.env.device)
+        if backend is None:
+            return
+        _unpoisoned_allocator_warned = True
+        self.log.warning(
+            "Freed-memory poisoning before the accuracy-checked runs of this "
+            f"process is skipped: its CUDA allocator backend {backend!r} "
+            "lists no blocks."
+        )
 
     def _warn_about_nan_baseline(
         self,
@@ -1899,11 +1941,21 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         reference, and each of the ``_MAX_SAMPLED_BASELINE_ATTEMPTS`` would
         wait out the deadline and the kill's grace period again.  ``tried``
         holds a config that already failed (the execution default), which
-        the sampled configs skip, as they skip ``reference``."""
+        the seeds among the sampled configs skip, as they skip ``reference``
+        and the smaller block sizes that were tried for it; a random draw
+        is compared with none of them.  The reference config and the
+        execution default are the kernel's own and compile as they are; the
+        sampled configs are a search's candidates, under its overrides and
+        through its filter."""
         failures: list[Exception] = []
+        # The reference config and the smaller block sizes tried for it.
+        attempted: list[Config] = []
         try:
             return self._run_baseline_config(
-                reference, "Autotuning reference config", failures=failures
+                reference,
+                "Autotuning reference config",
+                failures=failures,
+                attempted=attempted,
             )
         except exc.InvalidConfig as error:
             cause = error.__cause__
@@ -1921,7 +1973,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             reference_error = error
         attempts = 0
         for config in self._sampled_baseline_configs(
-            _MAX_SAMPLED_BASELINE_DRAWS, (reference, *tried)
+            _MAX_SAMPLED_BASELINE_DRAWS, (*attempted, *tried)
         ):
             refused: list[Exception] = []
             result: tuple[object, Sequence[object]] | None = None
@@ -1971,33 +2023,115 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         of configs that lower the kernel well, where a random point of a
         search space most of which a backend refuses (lane-loop and tile
         limits) seldom runs, and a random draw that fails (no valid point
-        found) ends the configs without dropping the seeds."""
-        from .config_generation import ConfigGeneration
+        found) ends the configs without dropping the seeds.
 
+        They are candidates of the search and come as its candidates do:
+        from the generation a search builds (``PopulationBasedSearch``:
+        under ``autotune_config_overrides``, with the advanced-controls
+        files of ``autotune_search_acf``, and with the compiler's coverage
+        choices frozen where ``disable_autotuner_heuristics`` freezes them),
+        and through the user's ``autotune_config_filter`` and the backend's
+        screen (``_baseline_candidate``).  They are built under the
+        overrides; the user's filter may then rewrite or drop each, and the
+        backend's screen rules out what the filter returns, as for the
+        search's candidates (``BaseSearch._apply_config_filter``).  Two
+        seeds the filter rewrites into one config are one candidate, and so
+        are a seed and a config ``tried`` that the spec normalizes alike
+        (``_baseline_config_key``).
+
+        A seed that the filter or the screen drops, or that repeats a
+        config, is none of the ``count``: the seeds are a list that ends.
+        A random draw is one of the ``count`` also where the filter or the
+        screen drops it, so a filter that takes no config ends the draws.
+        The caller decides each config in one collective of the ranks of a
+        distributed search (``_run_reference_or_sampled_baseline``), which
+        are handed the same configs in the same order: the seeds, the
+        filter and the screen do not depend on the rank, the ranks that
+        fall back tried the same configs for the reference, and each draw
+        syncs a seed (``random_config``)."""
         try:
-            generation = ConfigGeneration(
-                self.config_spec,
+            generation = self.config_spec.create_config_generation(
+                overrides=self.settings.autotune_config_overrides or None,
+                advanced_controls_files=self.settings.autotune_search_acf or None,
                 process_group_name=self.kernel.env.process_group_name,
+                compiler_coverage_enabled=(
+                    not self.settings.disable_autotuner_heuristics
+                ),
             )
         except Exception as e:
             self.log.warning(f"No sampled baseline configs: {e}")
             return
         # The seed transfer skips seeds the spec can't hold itself; an error
         # past it is a bug, which surfaces.
-        known = {_config_key(config) for config in tried}
-        seeds = [
-            config
-            for _, config in generation.seed_flat_config_pairs()
-            if _config_key(config) not in known
-        ][:count]
-        yield from seeds
-        for _ in range(count - len(seeds)):
+        known = {self._baseline_config_key(config) for config in tried}
+        seeds = 0
+        for _, seed in generation.seed_flat_config_pairs():
+            if seeds >= count:
+                return
+            config = self._baseline_candidate(seed)
+            if config is None:
+                continue
+            key = self._baseline_config_key(config)
+            if key in known:
+                continue
+            known.add(key)
+            seeds += 1
+            yield config
+        for _ in range(count - seeds):
             try:
                 config = generation.random_config()
             except exc.InvalidConfig as e:
                 self.log.warning(f"No more sampled baseline configs: {e}")
                 return
-            yield config
+            candidate = self._baseline_candidate(config)
+            if candidate is not None:
+                yield candidate
+
+    def _baseline_config_key(self, config: Config) -> object:
+        """What tells two baseline configs apart: the key of ``config`` as
+        the spec normalizes it (``ConfigSpec.normalized_config``), which is
+        the copy that ``BoundKernel.compile_config`` takes before any
+        render of it.  A key that the compile drops, one that a filter
+        added, say, makes no second config of one that was tried.  A config
+        whose render rolled (``BoundKernel.render_rolled_fallback``) is
+        keyed by the form it had before, not by the rolled form that
+        compiled: a seed equal to the rolled form is compiled again, and
+        takes an attempt where it fails past code generation.  A config
+        that the spec cannot normalize, or that cannot be keyed, is
+        compared as it is: by its own key, or, where a value of it has none
+        (a set, say), by identity, as a candidate of its own.  The spec's
+        error may be of any type, since a filter can write any value, also
+        one that the spec computes with: on a target that takes
+        ``maxnreg``, a ``num_warps`` of zero beside a ``maxnreg`` is a
+        division by zero.  No such error may end the baseline here, outside
+        any attempt: the compile runs the same normalization and raises the
+        same error in the config's attempt, where the fallback judges it
+        like every other error of a config."""
+        try:
+            return _config_key(self.config_spec.normalized_config(config))
+        except Exception:
+            pass
+        try:
+            return _config_key(config)
+        except TypeError:
+            return _ConfigObjectIdentity(config)
+
+    def _baseline_candidate(self, config: Config) -> Config | None:
+        """A sampled baseline ``config`` as the search would try it, or None
+        where the search would not: what the user's
+        ``autotune_config_filter`` makes of it (the filter may rewrite a
+        config or drop it), unless the backend's screen rules that out
+        (``Backend.autotune_config_is_viable``).  The search passes every
+        candidate through both before it compiles it
+        (``BaseSearch._apply_config_filter``)."""
+        config_filter = self.settings.autotune_config_filter
+        candidate = config_filter(config) if config_filter is not None else config
+        if candidate is None or not self.config_spec.backend.autotune_config_is_viable(
+            self.config_spec, candidate
+        ):
+            self.log.debug(lambda: f"Sampled baseline config {config} is filtered out")
+            return None
+        return candidate
 
     def _run_baseline_config(
         self,
@@ -2007,6 +2141,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         shrink: bool = True,
         failures: list[Exception] | None = None,
         refused: list[Exception] | None = None,
+        attempted: list[Config] | None = None,
     ) -> tuple[object, Sequence[object]]:
         """Compile and run ``config`` on cloned arguments for the accuracy
         baseline: ``(output, args)``, the arguments as the run left them.
@@ -2023,12 +2158,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         fails the same way, before it runs here (``_compile_baseline_config``).
         ``failures`` collects the error of each failed attempt, ``refused``
         that of each attempt this process's code generation refused
-        (``_compile_baseline_config``)."""
+        (``_compile_baseline_config``), and ``attempted`` every config that
+        was tried: ``config`` and its smaller block sizes."""
         if failures is None:
             failures = []
         failure: tuple[Exception, Config, str] | None = None
         shrinks = 0
         while True:
+            if attempted is not None:
+                attempted.append(config)
             compiled = self._compile_baseline_config(config, refused=refused)
             # A config that did not compile clones no arguments: after an
             # unrecoverable error the device may be in a bad state.
@@ -3855,6 +3993,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         process_group_name=self.kernel.env.process_group_name,
                         probe_long_kernel=self._probe_long_kernel(),
                         pre_warmed=True,
+                        **self.replay_timer_kwargs(benchmark_runner, candidate=True),
                     )
                 else:
                     res = benchmark_runner(
@@ -4083,6 +4222,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 working_args = self.args
             try:
                 with capture_output():
+                    # As before every run the accuracy check judges, where
+                    # the poison's claims are exact (the allocator's default
+                    # configuration). Elsewhere this run is judged without
+                    # the poison, as it always was, rather than made to
+                    # reserve memory on every call (KNOWN_GAPS.md,
+                    # poison-claims-under-configured-allocator).
+                    poison_cached_device_memory(self.kernel.env.device, only_exact=True)
                     output = fn(*working_args)
                     synchronize_device()
                 if not self._validate_against_baseline(config, output, working_args):
@@ -4336,6 +4482,43 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             f"Benchmark worker could not load the generated wrapper; "
             f"falling back in-process: {error}"
         )
+
+    def replay_timer_kwargs(
+        self, timer: object, *, candidate: bool = False
+    ) -> ReplayTimerArgs:
+        """What ``do_bench`` or ``interleaved_bench`` (``timer``) takes to
+        read a call from the batched graph replays of a search that settled
+        on them (``replay_search_candidates``); nothing for another timer or
+        search.
+
+        A reading that the search compares with others it holds (a
+        re-timing, a final-selection window) comes from such a batch or is
+        none, ``inf``: ``replay_batch_only`` of ``do_bench``, and what
+        ``interleaved_bench`` does with ``replay_batch_us``. The first
+        reading of a ``candidate`` is the exception. One whose launch
+        cannot be captured is read with CUDA events (``do_bench``,
+        ``_maybe_cudagraph_replay``), above the replays by the launch's
+        host time, and one whose batch cannot be captured from single
+        replays, above them by a graph launch, never below: the candidate
+        has a reading and ranks behind where its kernel would. One whose
+        first flushed replay outlasts the timer's windows, where the
+        backend probes for long kernels (``_probe_long_kernel``), is read
+        from that replay, with its flush and its graph launch: above a
+        launch of 50 ms or more by what one flush takes (about 0.04 ms on
+        a GB300, under a thousandth of the launch), which no batch of a
+        short kernel comes near."""
+        if not self.replay_search_candidates or timer not in (
+            do_bench,
+            interleaved_bench,
+        ):
+            return {}
+        kwargs: ReplayTimerArgs = {
+            "default_cudagraph": True,
+            "replay_batch_us": SEARCH_REPLAY_BATCH_US,
+        }
+        if timer is do_bench and not candidate:
+            kwargs["replay_batch_only"] = True
+        return kwargs
 
     def benchmark_worker_started(self) -> bool:
         """Whether this provider runs its jobs in a benchmark worker: one
