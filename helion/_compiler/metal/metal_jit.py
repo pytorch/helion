@@ -60,6 +60,8 @@ from .fma_fusion import fuse_multiply_adds
 from .fragment_mma import FRAGMENT_LOWERING
 from .fragment_mma import LANE
 from .fragment_mma import LANE_PREAMBLE
+from .fragment_mma import SHARE_PHASE
+from .fragment_mma import SHARE_PREFIX
 from .fragment_mma import TILE_COPY
 from .fragment_mma import TILE_PREFIX
 from .fragment_mma import is_fragment_acc
@@ -687,10 +689,15 @@ def _generate_msl_kernel(
     # ``fragment_mma.row_split_refusal``): their threadgroup memory would take writes
     # from all of them.
     # The fragment runs' tiles take every thread's copy and barriers
-    # (``fragment_mma.emit_tile_copies``).
+    # (``fragment_mma.emit_tile_copies``), and a shared rhs's tile each SIMD
+    # group's share of the writes between barriers
+    # (``fragment_mma._share_writes``).
     assert simdgroups == 1 or not (
         uses_reductions
-        or any(not n.startswith(TILE_PREFIX) for n, _, _ in threadgroup_buffers)
+        or any(
+            not n.startswith((TILE_PREFIX, SHARE_PREFIX))
+            for n, _, _ in threadgroup_buffers
+        )
     )
     if uses_reductions:
         reduction_at, preamble_at = len(msl_parts), len(msl_parts) + 2
@@ -827,6 +834,9 @@ def _generate_msl_kernel(
         prologue.append(f"    constexpr uint {site} = {GROUP_PATHS.index(path)};")
     if uses_fragments:
         prologue.extend(f"    {line}" for line in LANE_PREAMBLE)
+    if any(n.startswith(SHARE_PREFIX) for n, _, _ in threadgroup_buffers):
+        # The shared tile a shared rhs's run takes (``fragment_mma._share_at``).
+        prologue.append(f"    ushort {SHARE_PHASE} = 0;")
     if simdgroups > 1:
         # Each SIMD group's lanes take the layout's threads, in launch order.
         assert layout is not None
