@@ -8695,20 +8695,24 @@ class TestMetalLaneFold(unittest.TestCase):
     def test_chained_dots_past_the_jam(self) -> None:
         """At four warps, the threads left for d make the lane loop around
         the second op run 80 copies of its Scalar work, more than a jam
-        holds; the scalar contraction compiled these."""
+        holds; the scalar contraction compiled it.  ``dot_uniform_k``'s lane
+        loop holds no row sum before its K loop, so it moves into that loop,
+        around both ops."""
         config = helion.Config(block_sizes=[16, 16], num_threads=[4, 16], num_warps=4)
         q = torch.randn(32, 40, device=DEVICE)
         kt = torch.randn(40, 64, device=DEVICE)
         v = torch.randn(64, 40, device=DEVICE)
-        for kernel in (dot_chained_minus_rowsum, dot_uniform_k):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported,
-                    "a lane loop around an MPP op would run 80 copies",
-                ),
-            ):
-                run_with_msl(kernel, (q, kt, v), config)
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported,
+            "a lane loop around an MPP op would run 80 copies",
+        ):
+            run_with_msl(dot_chained_minus_rowsum, (q, kt, v), config)
+        out, _, msl = run_with_msl(dot_uniform_k, (q, kt, v), config)
+        self.assertEqual(msl.count("matmul2d<"), 2)
+        self.assertNotIn("__lane1", msl)
+        # Every p is 0.5 * d = 20.
+        ref = (20.0 * v.cpu().double().sum(0)).expand(32, 40)
+        torch.testing.assert_close(out.cpu().double(), ref, atol=1e-4, rtol=1e-5)
 
     def test_dot_k_beside_another_reduction_dim_rejects(self) -> None:
         c = torch.randn(64, 128, device=DEVICE, dtype=torch.float16)

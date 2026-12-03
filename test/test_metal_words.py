@@ -4,13 +4,16 @@
 
 from __future__ import annotations
 
+import ast
 import re
+import textwrap
 
 import pytest
 import torch
 
 import helion
 from helion import exc
+from helion._compiler.metal import mpp_matmul
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_words import S
@@ -20,10 +23,12 @@ from helion._testing.metal_words import stacked_k_batched
 from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
+from helion._testing.metal_words import words_attention
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
 from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
+from helion._testing.metal_words import words_two_matmuls
 import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
@@ -263,3 +268,221 @@ class TestKMajor:
                 rf"metal::array<int32_t, 2>\(\{{1, {bn}\}}\)\);",
                 msl,
             ), msl
+
+
+def _dealt(msl: str, axis: int, extent: int) -> list[str]:
+    """The lane loops dealt over thread axis ``axis`` (``_Replicas``):
+    ``for (int l = tid[axis]; l < extent; l += threads)``."""
+    return re.findall(
+        rf"for \(int (\w+) = tid\[{axis}\]; \1 < {extent}; \1 \+= \d+\)", msl
+    )
+
+
+class TestLaneSink:
+    """A ``:`` dim's lanes around a kernel's body, whose K loop holds the MPP
+    ops, run inside the K loop, distributed around the ops
+    (``mpp_matmul._sink_lane_loop``, ``_distribute_lane_loop``), and a
+    staging nest of two lane loops is dealt over two thread axes
+    (``_Replicas.spread_nest``)."""
+
+    def test_sunk_into_the_k_loop(self) -> None:
+        # The words' lanes, which the jam copied 16 times per K tile, run in
+        # a loop inside the K loop, before the op.
+        args = (
+            torch.zeros(37, 100, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        msl = render_msl(words_rhs_n, args, _mpp(block_sizes=[16, 16], num_warps=4))
+        assert "__lane" not in msl, msl
+        k_loop = msl.index("for (int offset_1 = 0; offset_1 < 100;")
+        words = re.search(r"for \(int slice_lane_\d+ = 0; slice_lane_\d+ < 16;", msl)
+        assert words is not None, msl
+        assert k_loop < words.start() < msl.index(".run(_mpp_a, _mpp_b"), msl
+
+    def test_two_ops_in_the_k_loop(self) -> None:
+        # QK and PV over word tiles: the key words' staging nest is dealt
+        # over both thread axes, its writes without an owner test.
+        args = (
+            torch.zeros(37, 128, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        for config, bn in (
+            (_mpp(block_sizes=[16, 32], num_warps=4), 32),
+            (_mpp(block_sizes=[16, 64], num_warps=4), 64),
+            (_mpp(block_sizes=[16, 32], num_warps=2), 32),
+        ):
+            msl = render_msl(words_two_matmuls, args, config)
+            assert msl.count("matmul2d<") == 2, msl
+            assert "__lane" not in msl, msl
+            assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
+            assert re.search(
+                r"if \(\(\(indices_\d+ - 0\) < 16\)\) \{ _mpp_tile\[\(\(\(indices_\d+ - "
+                r"offset_\d+\) \* 128\) \+ \(\(8 \* \(indices_\d+ - 0\)\) \+ 7\)\)\]",
+                msl,
+            ), msl
+
+    def test_attention(self) -> None:
+        # The 4-bit KV cache attention: K's words stacked into the head dim
+        # (K-major), V stacked or gathered at hl.arange(d), on MPP at both
+        # tiles the benchmark runs.
+        g, r, d, s = 2, 16, 128, 320
+        q = torch.zeros(g, r, d, dtype=torch.float16)
+        words = torch.zeros(s, g, 16, dtype=I32)
+        pairs = torch.zeros(s, g, 8, dtype=torch.float16)
+        pos = torch.tensor([s - 21])
+        for qat, stack_v, config, bn in (
+            (False, False, _mpp(block_sizes=[16, 32], num_warps=2), 32),
+            (True, True, _mpp(block_sizes=[16, 64], num_warps=4), 64),
+        ):
+            args = (q, words, pairs, words, pairs, pos, 0.088, 4, qat, stack_v)
+            msl = render_msl(words_attention, args, config)
+            assert msl.count("matmul2d<") == 2, msl
+            assert f"matmul2d_descriptor(16, {bn}, 128, false, true, " in msl, msl
+            assert "__lane" not in msl, msl
+            assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
+
+
+def _lane_loop(source: str) -> ast.For:
+    loop = ast.parse(textwrap.dedent(source)).body[0]
+    assert isinstance(loop, ast.For)
+    return loop
+
+
+def _unparse(stmts: list[ast.stmt] | None) -> str | None:
+    if stmts is None:
+        return None
+    return ast.unparse(ast.fix_missing_locations(ast.Module(stmts, [])))
+
+
+class TestLaneDistribution:
+    """``mpp_matmul._distribute_lane_loop`` and ``_sink_lane_loop`` on
+    hand-built lane loops: what moves, what repeats, and what they leave to
+    the jam (None)."""
+
+    @staticmethod
+    def _distribute(source: str) -> str | None:
+        return _unparse(
+            mpp_matmul._distribute_lane_loop(_lane_loop(source), "slice_lane_0", set())
+        )
+
+    @staticmethod
+    def _sink(source: str, coop: set[str]) -> str | None:
+        return _unparse(
+            mpp_matmul._sink_lane_loop(_lane_loop(source), "slice_lane_0", coop)
+        )
+
+    def test_repeats_a_load(self) -> None:
+        # A load of a tensor the loop never stores reads the same value
+        # anywhere in it, so the run that needs it repeats it.
+        assert self._distribute(
+            """
+            for slice_lane_0 in range(4):
+                q = tl.load(x + slice_lane_0)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
+                tl.store(out + slice_lane_0, q)
+            """
+        ) == textwrap.dedent(
+            """\
+            _mpp_acc_0 = _helion_mpp_acc(0, a)
+            for slice_lane_0 in range(4):
+                q = tl.load(x + slice_lane_0)
+                tl.store(out + slice_lane_0, q)"""
+        )
+
+    def test_moves_a_fresh_accumulator_ahead(self) -> None:
+        # An accumulator filled with a constant reads no lane and writes no
+        # memory, so it goes ahead of the run before it, which then runs on
+        # with the statements after it in one lane loop.
+        assert self._distribute(
+            """
+            for slice_lane_0 in range(4):
+                i = slice_lane_0 * 16
+                i = i + 1
+                tl.store(y + i, 1.0)
+                _mpp_acc_0 = _helion_mpp_acc(0, None)
+                tl.store(out + i, 2.0)
+            """
+        ) == textwrap.dedent(
+            """\
+            _mpp_acc_0 = _helion_mpp_acc(0, None)
+            for slice_lane_0 in range(4):
+                i = slice_lane_0 * 16
+                i = i + 1
+                tl.store(y + i, 1.0)
+                tl.store(out + i, 2.0)"""
+        )
+
+    def test_repeats_what_a_run_reads_before_it_assigns(self) -> None:
+        # i = i + 1 reads the first run's i, which it then replaces: the later
+        # run repeats the definition that stood when it began.
+        assert self._distribute(
+            """
+            for slice_lane_0 in range(4):
+                i = slice_lane_0 * 16
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
+                i = i + 1
+                tl.store(out + i, 2.0)
+            """
+        ) == textwrap.dedent(
+            """\
+            _mpp_acc_0 = _helion_mpp_acc(0, a)
+            for slice_lane_0 in range(4):
+                i = slice_lane_0 * 16
+                i = i + 1
+                tl.store(out + i, 2.0)"""
+        )
+
+    def test_reassigned_after_a_read_declines(self) -> None:
+        # A later run would rebuild i from its last assignment, which reads
+        # the earlier one: not repeated, so the jam takes the loop.
+        for source in (
+            """
+            for slice_lane_0 in range(4):
+                i = slice_lane_0 * 16
+                tl.store(y + i, 1.0)
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
+                i = i + 1
+                tl.store(out + i, 2.0)
+            """,
+            """
+            for slice_lane_0 in range(4):
+                i = slice_lane_0
+                j = i + 1
+                _mpp_acc_0 = _helion_mpp_acc(0, a)
+                i = j + 1
+                tl.store(out + slice_lane_0, i)
+            """,
+        ):
+            assert self._distribute(source) is None, source
+
+    def test_sink_declines(self) -> None:
+        # The K loop assigns x after its repeated start, so a store after the
+        # loop reads the loop's value; and an assignment under an if that may
+        # not run leaves s carried across K iterations.
+        for source, coop in (
+            (
+                """
+                for slice_lane_0 in range(4):
+                    x = 0.0
+                    for offset_1 in range(4):
+                        _mpp_acc_0 = _helion_mpp_acc(0, a)
+                        x = slice_lane_0 + offset_1
+                    tl.store(out + slice_lane_0, x)
+                """,
+                set(),
+            ),
+            (
+                """
+                for slice_lane_0 in range(4):
+                    s = 0.0
+                    for offset_0 in tl.range(0, 2):
+                        if offset_0 == 0:
+                            s = slice_lane_0 + 1.0
+                        _helion_mpp_stage(tile, slice_lane_0, s, True, ())
+                        acc = _helion_mpp_run(acc)
+                """,
+                {"acc"},
+            ),
+        ):
+            assert self._sink(source, coop) is None, source

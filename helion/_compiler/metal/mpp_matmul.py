@@ -6602,7 +6602,8 @@ def _split_schedulable(loop: ast.For, coop: set[str]) -> bool:
     split would move ahead of the lanes that write the tile, no lane fold
     (``lane_reduction`` emits them directly in the loop), whose readers need
     every lane of the same iteration folded first, and no staged vector
-    written after the op (:func:`_vec_staged_after_op`)."""
+    written after the op (:func:`_vec_staged_after_op`) or per lane
+    (:func:`_vec_staged_per_lane`)."""
     if sum(map(_is_run, loop.body)) != 1:
         return False
     for s in loop.body:
@@ -6626,7 +6627,7 @@ def _split_schedulable(loop: ast.For, coop: set[str]) -> bool:
             or _is_coop_stmt(s, coop)
         ):
             return False
-    return not _vec_staged_after_op(loop)
+    return not _vec_staged_after_op(loop) and not _vec_staged_per_lane(loop)
 
 
 def _is_vec_stage(s: ast.stmt) -> bool:
@@ -6645,6 +6646,19 @@ def _vec_staged_after_op(loop: ast.For) -> bool:
     that it may read, where the jam keeps body order."""
     at = next(i for i, s in enumerate(loop.body) if _is_run(s))
     return any(map(_is_vec_stage, loop.body[at + 1 :]))
+
+
+def _vec_staged_per_lane(loop: ast.For) -> bool:
+    """Whether a staged vector's write reads the loop's lane or a name a
+    lane-variant statement assigns, as in a lane loop over M or N moved into
+    its K loop (:func:`_sink_lane_loop`): the split runs its lane loop after
+    the statements before the op that read the vector (an update's element
+    loop), so the vector must be the same in every lane."""
+    variant = {cast("ast.Name", loop.target).id}
+    for s in loop.body:
+        if (t := assign_target(s)) is not None and names_read(s) & variant:
+            variant.add(t)
+    return any(_is_vec_stage(s) and names_read(s) & variant for s in loop.body)
 
 
 def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]:
@@ -6849,6 +6863,222 @@ def _store_tensor(s: ast.stmt) -> str:
     return tensor
 
 
+def _exposed(body: list[ast.stmt]) -> set[str]:
+    """The names ``body`` reads before it assigns them, in body order, a
+    nested loop's or ``if``'s own reads after their own assignments
+    excepted (a nested loop's reads of names its later statements assign
+    count: they carry across its iterations).  Only an assignment made on
+    every path counts as made (:func:`_always_defines`)."""
+    seen: set[str] = set()
+    exposed: set[str] = set()
+    for s in body:
+        if isinstance(s, ast.For) and not _is_elements(s):
+            inner = _exposed(s.body) - _defines(s.target)
+            exposed |= (names_read(s.iter) | inner) - seen
+        elif isinstance(s, ast.If):
+            inner = _exposed(s.body) | _exposed(s.orelse)
+            exposed |= (names_read(s.test) | inner) - seen
+        else:
+            exposed |= names_read(s) - seen
+        seen |= _always_defines(s)
+    return exposed
+
+
+def _always_defines(s: ast.stmt) -> set[str]:
+    """The names ``s`` assigns on every path through it: those both branches
+    of an ``if`` assign, none of a loop's, which may run no iteration."""
+    if isinstance(s, ast.If):
+        return set().union(*map(_always_defines, s.body)) & set().union(
+            *map(_always_defines, s.orelse)
+        )
+    if isinstance(s, (ast.For, ast.While)):
+        return set()
+    return _defines(s)
+
+
+def _body_outputs(body: list[ast.stmt]) -> list[set[str]]:
+    """The names each statement of ``body`` leaves assigned for the others:
+    every name a simple statement assigns, and of a loop's or an ``if``'s
+    only those an earlier statement assigned too or that it reads before it
+    assigns them (carried through it).  A name a nested body assigns first
+    is that block's own variable in the emitted MSL, which declares it there:
+    a nested lane loop's index and mask, though a later loop reuses the
+    name, are not the earlier loop's results."""
+    out: list[set[str]] = []
+    before: set[str] = set()
+    for s in body:
+        defs = _defines(s)
+        if isinstance(s, (ast.For, ast.If)) and not _is_elements(s):
+            defs = defs & (before | _exposed([s]))
+        out.append(defs)
+        before |= _defines(s)
+    return out
+
+
+def _carried(body: list[ast.stmt]) -> set[str]:
+    """The names a loop body reads before it assigns them in the same
+    iteration: the values its iterations carry."""
+    return _exposed(body) & set().union(*map(_defines, body))
+
+
+def _variant_names(stmts: list[ast.stmt], lane: str, coop: set[str]) -> set[str]:
+    """The lane-variant names of a lane loop's body, statement by statement
+    through its nested loops and ``if``s: the lane, and to a fixpoint every
+    name a statement assigns when it reads a lane-variant name or runs under
+    a loop or an ``if`` whose bounds or test read one.  A cooperative value
+    (``coop``) is held by its op's layout, not per lane, so it is not."""
+    variant = {lane}
+    changed = True
+
+    def add(names: set[str]) -> None:
+        nonlocal changed
+        new = names - coop - variant
+        if new:
+            variant.update(new)
+            changed = True
+
+    def visit(ss: list[ast.stmt], under: bool) -> None:
+        for s in ss:
+            if isinstance(s, ast.For) and not _is_elements(s):
+                inner = under or bool(names_read(s.iter) & variant)
+                if inner:
+                    add(_defines(s.target))
+                visit(s.body, inner)
+            elif isinstance(s, ast.If):
+                inner = under or bool(names_read(s.test) & variant)
+                visit(s.body, inner)
+                visit(s.orelse, inner)
+            elif under or names_read(s) & variant:
+                add(_defines(s))
+
+    while changed:
+        changed = False
+        visit(stmts, False)
+    return variant
+
+
+def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] | None:
+    """Move a lane loop into the one device loop of its body that holds the
+    cooperative statements (a ``:`` dim's lanes around a kernel's whole
+    body, whose K loop holds the ops), the jam's order with each copy rolled
+    back into a loop: every iteration of the device loop runs every lane of
+    its body, before the next iteration, as the jam runs every lane's copy
+    of a statement before the next statement.  The statements before the
+    device loop run once when they read no lane-variant name; a lane-variant
+    one must be an assignment the lane loops that need it can repeat
+    (:func:`_repeatable`), which doesn't read its target nor a name a
+    statement after it assigns, so each copy reads the values it read.  The
+    statements after it run once, or in a lane loop of their own when they
+    read only the lane and such repeated names that neither the device loop
+    nor a statement after it assigns again.  None (the jam takes the loop)
+    when another device loop holds an op or a lane-variant statement is
+    cooperative, when the device loop carries a lane-variant name from one
+    iteration to the next, which one register can't hold per lane, or when a
+    statement after it reads a lane-variant value the loop assigns.
+
+    A name is lane-variant if it is the lane or a statement reading a
+    lane-variant name assigns it, to a fixpoint; a cooperative value (the
+    ops' accumulators and results, ``coop``) is held by the op's layout, not
+    per lane, so it is not."""
+    holders = [
+        i
+        for i, s in enumerate(loop.body)
+        if isinstance(s, ast.For)
+        and not is_lane_loop(s)
+        and not _is_elements(s)
+        and _is_coop_stmt(s, coop)
+    ]
+    if len(holders) != 1:
+        return None
+    (at,) = holders
+    inner = loop.body[at]
+    assert isinstance(inner, ast.For)
+    variant = _variant_names(loop.body, lane, coop)
+    never_stored = {name for x in _stmts(loop) for name in _loaded(x)} - {
+        _store_tensor(x) for x in _stmts(loop) if _is_store(x)
+    }
+    pure: list[ast.stmt] = []
+    pure_names: set[str] = set()
+    before: list[ast.stmt] = []
+    for i, s in enumerate(loop.body[:at]):
+        if not (names_read(s) | _defines(s)) & variant:
+            before.append(s)
+            continue
+        assigned = _assigned(s)
+        if (
+            assigned is None
+            or assigned[0] in names_read(assigned[1])
+            or not _repeatable(assigned[1], never_stored)
+            or _is_coop_stmt(s, coop)
+            or names_read(assigned[1]) & _defines_all(loop.body[i + 1 :])
+        ):
+            return None
+        pure.append(s)
+        pure_names.add(assigned[0])
+    if _carried(inner.body) & variant:
+        return None
+    # A repeated name the device loop or a statement after it assigns again
+    # holds that value after the loop, not the one its copy would give.
+    repeated = pure_names - _defines_all(loop.body[at:])
+    after: list[ast.stmt] = []
+    for s in loop.body[at + 1 :]:
+        reads = names_read(s) | _defines(s)
+        if not reads & variant:
+            after.append(s)
+            continue
+        if _is_coop_stmt(s, coop) or (names_read(s) & variant) - repeated - {lane}:
+            return None
+        after.append(
+            ast.For(loop.target, loop.iter, [*copy.deepcopy(pure), s], [], None)
+        )
+    body: list[ast.stmt] = [
+        ast.For(loop.target, loop.iter, [*copy.deepcopy(pure), *inner.body], [], None)
+    ]
+    sunk = ast.For(inner.target, inner.iter, body, inner.orelse, None)
+    return [*before, sunk, *after]
+
+
+def _fresh_acc(s: ast.stmt) -> bool:
+    """Whether ``s`` declares an op's accumulator from a constant fill (no
+    seed value): it reads no lane and writes no memory, so it runs as well
+    ahead of a run of lane-variant statements as after it."""
+    assigned = _assigned(s)
+    if assigned is None or call_name(assigned[1]) != ACC:
+        return False
+    seed = cast("ast.Call", assigned[1]).args[-1]
+    return isinstance(seed, ast.Constant) and seed.value is None
+
+
+def _defines_all(ss: list[ast.stmt]) -> set[str]:
+    return set().union(*map(_defines, ss)) if ss else set()
+
+
+#: Call prefixes whose result depends on their arguments alone: Metal's and
+#: c10's math functions.
+_PURE_CALL_PREFIXES = ("metal.", "c10.metal.")
+
+
+def _repeatable(value: ast.expr, never_stored: set[str]) -> bool:
+    """Whether a lane loop may evaluate ``value`` again where it is needed:
+    its calls are pure (``PURE_CALLS``, Metal's and c10's math functions)
+    or load a tensor nothing in the loop stores (``never_stored``), which
+    reads the same value at any point of the loop."""
+    for x in ast.walk(value):
+        if not isinstance(x, ast.Call):
+            continue
+        if isinstance(x.func, ast.Name) and x.func.id in PURE_CALLS:
+            continue
+        func = ast.unparse(x.func)
+        if func.startswith(_PURE_CALL_PREFIXES):
+            continue
+        if (load := tl_load(x)) is not None and (
+            pointer_base(load.args[0]) in never_stored
+        ):
+            continue
+        return False
+    return True
+
+
 def _distribute_lane_loop(
     loop: ast.For, lane: str, coop: set[str]
 ) -> list[ast.stmt] | None:
@@ -6867,52 +7097,69 @@ def _distribute_lane_loop(
     it assigns is per lane too; and a lane fold's partial is lane-dependent,
     so what reads it stays after the fold.  A lane-invariant statement then
     reads and assigns no name a lane-variant one assigns, which is why it
-    may run once, ahead of a run's loop or between runs.  None
-    (the jam takes the loop) when a lane-variant statement holds a
-    cooperative op, assigns a name an earlier statement read (carried across
-    lanes), or a run reads a lane-variant name an earlier run assigned that
-    it can't recompute: only a name whose last assignment is call-free,
-    doesn't read its own target, and reads only such names that are
-    lane-variant is repeated.  Its inputs still hold the values it saw: a
-    lane-variant one reassigned later would be carried across lanes, and
-    the planner reads a lane-invariant name that a device loop reassigns
-    through an ``_mpp_snap`` copy.  Also None when a tensor the run stores
-    is touched by any other statement of the run, or is loaded by the
-    statement that stores it: the run's lanes go one after another, so one
-    lane's access would meet another lane's store in an order the jam,
-    which runs every lane's copy of a statement before the next, doesn't
-    have.  Within a run, a lane-invariant store of a tensor the run doesn't
-    touch moves after the run's loop, and a lane-invariant assignment, or a
-    line loop that fills row values, moves ahead of it when neither the run
-    nor those deferred stores read the name it assigns or store a tensor it
-    reads."""
+    may run once, ahead of a run's loop or between runs; an accumulator
+    filled with a constant (:func:`_fresh_acc`) moves ahead of the run
+    before it, which then runs on.  None (the jam takes the loop) when a
+    lane-variant statement holds a cooperative op, assigns a name an earlier
+    statement read (carried across lanes), or a run reads a lane-variant
+    name an earlier run assigned that it can't recompute: only a name whose
+    last assignment is repeatable (:func:`_repeatable`: pure math, or a load
+    of a tensor the loop never stores), doesn't read its own target, and
+    reads only such names that are lane-variant is repeated.  Its inputs
+    still hold the values it saw: a lane-variant one reassigned later would
+    be carried across lanes, and the planner reads a lane-invariant name
+    that a device loop reassigns through an ``_mpp_snap`` copy.  Also None
+    when a tensor the run stores is touched by any other statement of the
+    run, or is loaded by the statement that stores it: the run's lanes go
+    one after another, so one lane's access would meet another lane's store
+    in an order the jam, which runs every lane's copy of a statement before
+    the next, doesn't have.  Within a run, a lane-invariant store of a
+    tensor the run doesn't touch moves after the run's loop, and a
+    lane-invariant assignment, or a line loop that fills row values, moves
+    ahead of it when neither the run nor those deferred stores read the name
+    it assigns or store a tensor it reads."""
     variant = {lane}
+    ins = [_exposed([s]) for s in loop.body]
+    outs = _body_outputs(loop.body)
     changed = True
     while changed:
         changed = False
-        for s in loop.body:
-            names = _defines(s)
-            if names - variant and (names_read(s) | names) & variant:
-                variant |= names
+        for i, o in zip(ins, outs, strict=True):
+            if o - variant and (i | o) & variant:
+                variant |= o
                 changed = True
-    flags = [bool((names_read(s) | _defines(s)) & variant) for s in loop.body]
+    flags = [bool((i | o) & variant) for i, o in zip(ins, outs, strict=True)]
+    # A statement that assigns a name an earlier statement read moves that
+    # read away from the value it read: a later lane's, or this lane's
+    # earlier one a run rebuilt from the wrong assignment.  A nested
+    # block's own names (a nested lane loop's target and indices), which it
+    # assigns before it reads them, are neither read nor left assigned for
+    # the others (``ins``, ``outs``); a statement reading its own target
+    # (``s = s + v``) keeps its carry in its run.
     read: set[str] = set()
-    for s, v in zip(loop.body, flags, strict=True):
-        if v and (_is_coop_stmt(s, coop) or _defines(s) & read):
+    for k, (s, v) in enumerate(zip(loop.body, flags, strict=True)):
+        if v and (_is_coop_stmt(s, coop) or outs[k] & read):
             return None
-        read |= names_read(s)
+        read |= ins[k]
     if not any(
         not v and _is_coop_stmt(s, coop) for s, v in zip(loop.body, flags, strict=True)
     ):
         return None
     pure: dict[str, ast.stmt] = {}
+    never_stored = {name for x in _stmts(loop) for name in _loaded(x)} - {
+        _store_tensor(x) for x in _stmts(loop) if _is_store(x)
+    }
     out: list[ast.stmt] = []
     run: list[ast.stmt] = []
     deferred: list[ast.stmt] = []
+    # The repeatable assignments as the current run began, before its own
+    # assignments replaced any of them, and where in the body it began.
+    run_pure: dict[str, ast.stmt] = {}
+    run_start = 0
 
     def repeat(names: set[str], have: set[str], prefix: list[ast.stmt]) -> bool:
         for name in sorted(names - have - {lane}):
-            d = pure.get(name)
+            d = run_pure.get(name)
             if d is None or not repeat(names_read(d) & variant, have, prefix):
                 return False
             have.add(name)
@@ -6929,16 +7176,22 @@ def _distribute_lane_loop(
         nonlocal run, deferred
         effects = [s for s in run if assign_target(s) not in pure]
         if effects:
-            have = set().union(*map(_defines, run))
+            # What the run reads before it assigns it from an earlier run:
+            # its definition as the run began, repeated ahead of it.  A name
+            # only the run assigns in the body it carries itself, from the
+            # value it held before the lane loop.
+            earlier = _defines_all(loop.body[:run_start])
             prefix: list[ast.stmt] = []
-            if not repeat(set().union(*map(names_read, run)) & variant, have, prefix):
+            if not repeat(_exposed(run) & variant & earlier, set(), prefix):
                 return False
             out.append(ast.For(loop.target, loop.iter, [*prefix, *run], [], None))
         out.extend(deferred)
         run, deferred = [], []
         return True
 
-    for s, v in zip(loop.body, flags, strict=True):
+    for k, (s, v) in enumerate(zip(loop.body, flags, strict=True)):
+        if v and not run:
+            run_pure, run_start = dict(pure), k
         written = _defines(s)
         for name in written & pure.keys():
             del pure[name]
@@ -6954,19 +7207,15 @@ def _distribute_lane_loop(
             if (
                 assigned is not None
                 and assigned[0] not in names_read(assigned[1])
-                and not any(
-                    isinstance(x, ast.Call)
-                    and not (isinstance(x.func, ast.Name) and x.func.id in PURE_CALLS)
-                    for x in ast.walk(assigned[1])
-                )
+                and _repeatable(assigned[1], never_stored)
             ):
                 pure[assigned[0]] = s
         elif (
             run
-            and not _is_coop_stmt(s, coop)
+            and (not _is_coop_stmt(s, coop) or _fresh_acc(s))
             and (assigned := _assigned(s)) is not None
             and assigned[0] not in set().union(*map(names_read, [*run, *deferred]))
-            and not names_read(s) & stored([*run, *deferred])
+            and not names_read(s) & (stored([*run, *deferred]) | _defines_all(run))
         ):
             # Ahead of the run's loop and the stores deferred after it: none
             # of them reads what it assigns or stores to a tensor it reads.
@@ -7318,10 +7567,27 @@ class _Replicas:
         per_lane = {cast("ast.Name", loop.target).id}
         pinned: set[tuple[int, ...]] = set()
         read: set[str] = set()
-        for s in loop.body:
+        # A name bound again to the value it holds (the same expression of
+        # names no statement assigned since) is no new binding: lanes stay
+        # independent.
+        bound: dict[str, tuple[str, int]] = {}
+        stamp: dict[str, int] = {}
+        for i, s in enumerate(loop.body):
             read |= names_read(s)
             if (assigned := _assigned(s)) is not None:
-                if _cross_thread(assigned[1], self.tg_buffers) or assigned[0] in read:
+                prior = bound.get(assigned[0])
+                again = (
+                    prior is not None
+                    and prior[0] == ast.dump(assigned[1])
+                    and all(
+                        stamp.get(n, -1) < prior[1] for n in names_read(assigned[1])
+                    )
+                )
+                bound[assigned[0]] = (ast.dump(assigned[1]), i)
+                stamp[assigned[0]] = i
+                if _cross_thread(assigned[1], self.tg_buffers) or (
+                    assigned[0] in read and not again
+                ):
                     return loop
                 if names_read(assigned[1]) & per_lane:
                     per_lane.add(assigned[0])
@@ -7377,6 +7643,161 @@ class _Replicas:
             [],
             None,
         )
+
+    def spread_nest(self, loop: ast.For) -> ast.For:
+        """:meth:`spread`, or for a nest of two lane loops whose staging
+        writes pin two axes of more than one thread (an operand over blocks
+        that hold no threads, a ``:`` dim's parts beside a lane-only tile),
+        each loop's lanes dealt out over one of those axes: thread ``(t_a,
+        t_b)`` runs the outer lanes ``t_a, t_a + n_a, ...`` and in each the
+        inner lanes ``t_b, t_b + n_b, ...``, so each element is still
+        written once.  The outer body is register work ahead of the inner
+        loop, which :meth:`spread`'s conditions hold for but its writes'
+        two axes; else *loop* itself."""
+        dealt = self.spread(loop)
+        if dealt is not loop or self.tg_size is None:
+            return dealt
+        *pre, inner = loop.body
+        if not (
+            isinstance(inner, ast.For)
+            and is_lane_loop(inner)
+            and _const_range(loop) is not None
+            and _const_range(inner) is not None
+        ):
+            return loop
+        # The names each loop's lane decides, through the assignments that
+        # read them: every staging write's index must read both lanes, so
+        # that the threads dealt different lanes write different elements.
+        outer_lane = {cast("ast.Name", loop.target).id}
+        inner_lane = {cast("ast.Name", inner.target).id}
+
+        def follow(value: ast.expr, name: str) -> None:
+            for lanes in (outer_lane, inner_lane):
+                if names_read(value) & lanes:
+                    lanes.add(name)
+                else:
+                    lanes.discard(name)
+
+        read: set[str] = set()
+        for x in pre:
+            assigned = _assigned(x)
+            read |= names_read(x)
+            if (
+                assigned is None
+                or _cross_thread(assigned[1], self.tg_buffers)
+                or assigned[0] in read
+            ):
+                return loop
+            follow(assigned[1], assigned[0])
+        pinned: set[tuple[int, ...]] = set()
+        inner_read: set[str] = set()
+        for x in inner.body:
+            inner_read |= names_read(x)
+            if (assigned := _assigned(x)) is not None:
+                if (
+                    _cross_thread(assigned[1], self.tg_buffers)
+                    # The outer body read it: a carry from one outer lane to
+                    # the next.
+                    or assigned[0] in read
+                    or (
+                        assigned[0] in inner_read
+                        and assigned[0] not in _stmts_bound(inner.body, x)
+                    )
+                ):
+                    return loop
+                follow(assigned[1], assigned[0])
+            elif isinstance(x, ast.Expr) and call_name(x.value) == STAGE:
+                call = cast("ast.Call", x.value)
+                owner = _conjuncts(call.args[3])[-1]
+                index = names_read(call.args[1])
+                if not (
+                    isinstance(owner, ast.Name)
+                    and self.owner_axes(owner.id) == ast.literal_eval(call.args[4])
+                    and index & outer_lane
+                    and index & inner_lane
+                    and not any(
+                        _cross_thread(a, self.tg_buffers) for a in call.args[1:4]
+                    )
+                ):
+                    return loop
+                pinned.add(ast.literal_eval(call.args[4]))
+            else:
+                return loop
+        if len(pinned) != 1:
+            return loop
+        big = [a for a in pinned.pop() if self.tg_size[a] > 1]
+        if len(big) != 2:
+            return loop
+        outer_axis, inner_axis = big
+        if any({outer_axis, inner_axis} & self.reads_axes(x) for x in pre):
+            return loop
+        body: list[ast.stmt] = []
+        for x in inner.body:
+            x = copy.deepcopy(x)
+            if isinstance(x, ast.Expr) and call_name(x.value) == STAGE:
+                call = cast("ast.Call", x.value)
+                *terms, _owner = _conjuncts(call.args[3])
+                call.args[3] = (
+                    ast.BoolOp(ast.And(), terms)
+                    if len(terms) > 1
+                    else terms[0]
+                    if terms
+                    else ast.Constant(True)
+                )
+                call.args[4] = ast.Tuple([], ast.Load())
+            if {outer_axis, inner_axis} & self.reads_axes(x):
+                return loop
+            body.append(x)
+
+        def dealt_range(of: ast.For, axis: int) -> ast.expr:
+            extent = _const_range(of)
+            n = self.tg_size[axis]  # pyrefly: ignore[unsupported-operation]
+            return cast(
+                "ast.expr", expr_from_string(f"range(tid[{axis}], {extent}, {n})")
+            )
+
+        new_inner = ast.For(
+            inner.target, dealt_range(inner, inner_axis), body, [], None
+        )
+        return ast.For(
+            loop.target,
+            dealt_range(loop, outer_axis),
+            [*copy.deepcopy(pre), new_inner],
+            [],
+            None,
+        )
+
+
+def _const_range(loop: ast.For) -> int | None:
+    """The extent of a ``range(n)`` loop of a literal ``n``, else None."""
+    extent = loop.iter
+    if (
+        isinstance(extent, ast.Call)
+        and len(extent.args) == 1
+        and isinstance(extent.args[0], ast.Constant)
+        and isinstance(extent.args[0].value, int)
+    ):
+        return extent.args[0].value
+    return None
+
+
+def _stmts_bound(body: list[ast.stmt], upto: ast.stmt) -> set[str]:
+    """Names a statement before *upto* in *body* binds to the value *upto*
+    binds again (an identical re-binding, as :meth:`_Replicas.spread`
+    allows)."""
+    target = _assigned(upto)
+    if target is None:
+        return set()
+    for x in body:
+        if x is upto:
+            break
+        if (
+            (a := _assigned(x)) is not None
+            and a[0] == target[0]
+            and ast.dump(a[1]) == ast.dump(target[1])
+        ):
+            return {a[0]}
+    return set()
 
 
 def _conjuncts(test: ast.expr) -> list[ast.expr]:
@@ -7438,7 +7859,7 @@ def _run_lane_loops_once(
                     elif _split_schedulable(s, coop):
                         for part in _split_lane_loop(s, lane, coop):
                             if is_lane_loop(part):
-                                dealt = replicas.spread(part) if uniform else part
+                                dealt = replicas.spread_nest(part) if uniform else part
                                 if dealt is part:
                                     split.append(part)
                                 part = dealt
@@ -7447,9 +7868,13 @@ def _run_lane_loops_once(
                         distributed := _distribute_lane_loop(s, lane, coop)
                     ) is not None:
                         out += [
-                            replicas.spread(x) if uniform and is_lane_loop(x) else x
+                            replicas.spread_nest(x)
+                            if uniform and is_lane_loop(x)
+                            else x
                             for x in distributed
                         ]
+                    elif (sunk := _sink_lane_loop(s, lane, coop)) is not None:
+                        out += splice(sunk, uniform)
                     else:
                         if folded_lanes(s.body) - {lane}:
                             raise metal_unsupported(
