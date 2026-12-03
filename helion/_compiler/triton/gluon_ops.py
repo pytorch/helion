@@ -1610,6 +1610,7 @@ def tmem_dot_scaled(
     SYNC: gl.constexpr,
     a_slots=None,
     b_slots=None,
+    stamp=None,
 ):
     """``tm += (a * a_scale) @ (b * b_scale)`` (``=`` while ``fresh``).  A ring
     channel's dot (``done`` / ``count`` / ``S`` the channel's) puts each step's
@@ -1620,7 +1621,9 @@ def tmem_dot_scaled(
     registers or by tcgen05.cp (PTX orders a cp after an MMA only from ISA 9.5).
     Otherwise (no slots: ``None``) the dot allocates its scales and waits for its
     MMA right away; so does a restaged operand (one buffer: the next call's
-    restage), as ``SYNC``."""
+    restage), as ``SYNC``.  A ``stamp`` (a timeline word, its mask and the
+    step's full clock, ``megakernel_timeline_steps``) takes ``stamp_dot`` with
+    the clocks as the A and B scales were put."""
     A_RESTAGED: gl.constexpr = _restaged(a.type.layout, a_format, b_format, False)  # pyrefly: ignore [bad-assignment]
     WAIT: gl.constexpr = (
         # pyrefly: ignore [bad-assignment]
@@ -1638,7 +1641,11 @@ def tmem_dot_scaled(
         a_sc = _scales(a_scale.dtype, a_scale.shape)  # pyrefly: ignore [bad-argument-count]
         b_sc = _scales(b_scale.dtype, b_scale.shape)  # pyrefly: ignore [bad-argument-count]
     _scale_put(a_scale, A_COPY, a_sc)  # pyrefly: ignore [bad-argument-count]
+    if stamp is not None:
+        a_put = _now()
     _scale_put(b_scale, B_COPY, b_sc)  # pyrefly: ignore [bad-argument-count]
+    if stamp is not None:
+        b_put = _now()
     tcgen05_mma_scaled(
         a,
         b,
@@ -1650,8 +1657,56 @@ def tmem_dot_scaled(
         use_acc=fresh == 0,
         mbarriers=[done.index(s)],
     )
+    if stamp is not None:
+        stamp_dot(stamp[0], stamp[1], stamp[2], a_put, b_put)  # pyrefly: ignore [bad-argument-count, unbound-name]
     if WAIT or not RING:
         mbarrier.wait(done.index(s), (count // S) & 1)
+
+
+@gluon.jit
+def _now():
+    return gl.inline_asm_elementwise(
+        "mov.u64 $0, %globaltimer;", "=l", [], gl.int64, False, 1
+    )
+
+
+@gluon.jit
+def _back(issued, clock):
+    """``clock`` 8 ns units before ``issued`` (at most 1022; 1023: none)."""
+    if clock is None:
+        back = 1023
+    else:
+        back = gl.minimum((issued - clock) >> 3, 1022)
+    return back
+
+
+# Timeline step words (``megakernel_timeline_steps``) take one write a step and
+# partition: a write in flight holds up the partition's next proxy fence or
+# releasing arrive.  A word is the clock's low 33 bits, then 30 bits of earlier
+# clocks of the step (``helion.runtime.timeline`` reads them back).
+
+
+@gluon.jit
+def stamp_dot(word, mask, full, a_put=None, b_put=None):
+    """A dot's word: the clock as it issued, then 10 bits each for when its
+    step's full wait ended and its block scales A and B were put (``_back``)."""
+    issued = _now()
+    value = (issued & 0x1FFFFFFFF) << 30
+    value |= _back(issued, full) << 20  # pyrefly: ignore [bad-argument-count]
+    value |= _back(issued, a_put) << 10  # pyrefly: ignore [bad-argument-count]
+    value |= _back(issued, b_put)  # pyrefly: ignore [bad-argument-count]
+    gl.atomic_max(word, value, mask=mask, sem="relaxed", scope="gpu")
+    return value
+
+
+@gluon.jit
+def stamp_put(word, mask, ready):
+    """A producer's word: the clock as its put returned (the slot free, the
+    loads issued), then the ns since it reached the step (``ready``)."""
+    issued = _now()
+    value = (issued & 0x1FFFFFFFF) << 30 | gl.minimum(issued - ready, 0x3FFFFFFF)
+    gl.atomic_max(word, value, mask=mask, sem="relaxed", scope="gpu")
+    return value
 
 
 # ---- the compiler side ---------------------------------------------------------

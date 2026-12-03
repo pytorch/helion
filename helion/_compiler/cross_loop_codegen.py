@@ -3314,7 +3314,8 @@ def emit_cross_loop_schedule(
     root_barrier_counter_arg = state_section(root_barrier_state_offset)
     claim_counter_arg = state_section(claim_state_offset)
 
-    timeline_prefix = CompileEnvironment.current().settings.megakernel_timeline
+    settings = CompileEnvironment.current().settings
+    timeline_prefix = settings.megakernel_timeline
     if timeline_prefix is not None:
 
         def register_timeline(numel: str) -> tuple[str, int]:
@@ -3345,6 +3346,7 @@ def emit_cross_loop_schedule(
                 )
             },
             register=register_timeline,
+            steps=settings.megakernel_timeline_steps,
         )
     timeline = device_function.timeline
 
