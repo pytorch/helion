@@ -147,14 +147,16 @@ class EmitState:
     #: fragment (``fragment_mma``'s ``by_fragment``).
     by_fragment: set[str] = dataclasses.field(default_factory=set)
     #: Each fragment run's K offset, the loads its K loop issues a tile
-    #: early, to the registers holding them, and the elements built to find
-    #: them (``fragment_mma``'s ``prefetch_loads``), by the run's loop.
+    #: early, to the registers holding them, the elements built to find
+    #: them and the sides whose loads those are (``fragment_mma``'s
+    #: ``prefetch_loads``), by the run's loop.
     prefetch: dict[
         ast.For,
         tuple[
             str,
             dict[EarlyLoad, str],
             dict[tuple[int, int, int], ElementBody],
+            frozenset[int],
         ],
     ] = dataclasses.field(default_factory=dict)
     #: How many prefetch registers the kernel has named, which keeps their
