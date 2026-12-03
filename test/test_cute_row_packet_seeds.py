@@ -532,6 +532,32 @@ def iota_indexed_rows(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def pooled_row_batchnorm(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A BatchNorm over the 2 x 2 average pool of ``x`` (NCHW, 32 x 4 x 16 x
+    16; DenseNet's transitions): each of the 4 channels' 32 x 64 pooled
+    elements averages a window whose four elements its row gathers two
+    apart, at ``2 * (a % 8) + 32 * ((a // 8) % 8) + 256 * c + 1024 * (a //
+    64)`` plus 0, 1, 16 and 17."""
+    for tile in hl.tile(4):
+        rdim = hl.zeros([tile, 2048]).size(1)
+        a = hl.arange(rdim)
+        c = tile.index.reshape([tile, 1])
+        base = 2 * (a % 8) + 32 * ((a // 8) % 8) + 256 * c + 1024 * (a // 64)
+        window = (
+            x[base].to(torch.float32)
+            + x[base + 1].to(torch.float32)
+            + x[base + 16].to(torch.float32)
+            + x[base + 17].to(torch.float32)
+        ) / 4.0
+        mean = torch.sum(window, -1) / 2048.0
+        d = window - mean.reshape([tile, 1])
+        rstd = torch.rsqrt(torch.sum(d * d, -1) / 2048.0 + 1e-5)
+        out[64 * c + 256 * (a // 64) + a % 64] = (d * rstd.reshape([tile, 1])).to(
+            out.dtype
+        )
+    return out
+
+
 def gathered_row_argmax(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
     """The index of the largest element of each row of ``x``, read through
     ``hl.arange`` as ``gathered_row_layernorm`` reads its rows."""
@@ -2062,6 +2088,25 @@ def test_loopless_rows_take_one_vector_per_thread() -> None:
         (128, 8),
         (64, 16),
     ]
+
+
+def test_rows_gathered_lanes_apart_take_the_thread_budget() -> None:
+    # The pooled BatchNorm's row gathers its window's elements two apart: no
+    # packet forms, so its one seed is the row on the 1024-thread budget, two
+    # elements a thread (3.29 us at a BatchNorm of 88 such channels, where
+    # 256 threads of 8 read 4.64).  The rows that gather consecutive elements
+    # keep their packet rows (test_loopless_rows_take_one_vector_per_thread).
+    pooled = _bound(pooled_row_batchnorm, (32 * 4 * 16 * 16,), (32 * 4 * 64,))
+    assert not pooled.config_spec.reduction_loops
+    seeds = _seeds(CuteLooplessVectorRowHeuristic, pooled)
+    assert _row_layouts(pooled, seeds) == [(1024, 2)]
+    (seed,) = seeds
+    assert seed.config["cute_reduction_reloads"] == ["register_prefetch"]
+    assert "block=(1024, 1, 1)" in _render(pooled, seed)
+    assert _row_layouts(
+        _gathered_rows(2048),
+        _seeds(CuteLooplessVectorRowHeuristic, _gathered_rows(2048)),
+    ) == [(256, 8), (128, 16)]
 
 
 def test_loopless_rows_decline_without_the_layout() -> None:
