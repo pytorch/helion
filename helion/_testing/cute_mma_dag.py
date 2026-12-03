@@ -13,8 +13,10 @@ from __future__ import annotations
 import hashlib
 from typing import TYPE_CHECKING
 
+import pytest
 import torch
 
+from . import in_ref_eager_mode
 import helion
 import helion.language as hl
 
@@ -204,6 +206,18 @@ def assert_tf32_bf16_dot(
 
 
 CPU_DEVICE = "cpu"
+
+
+def compiled_path_mark() -> pytest.MarkDecorator:
+    """The mark of the tests that launch pinned compiled configs on a device:
+    ref eager mode compiles nothing, and a host without CUDA launches nothing.
+
+    A function, so that importing this module does not ask for CUDA: the test
+    module that marks its tests calls it."""
+    return pytest.mark.skipif(
+        in_ref_eager_mode() or not torch.cuda.is_available(),
+        reason="runtime checks require native CUDA and pinned compiled configs",
+    )
 
 
 def _ordinary_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:

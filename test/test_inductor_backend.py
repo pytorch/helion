@@ -39,6 +39,7 @@ from helion._compat import requires_torch_version
 from helion._testing import DEVICE
 from helion._testing import _has_cute_dsl
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import skipIfFbTriton
 from helion._testing import skipIfFn
@@ -760,10 +761,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor, out1: torch
                 ((False, True), "accumulator"),
                 ((False, False), "none"),
             ):
-                if (
-                    flags == (False, False)
-                    and os.environ.get("HELION_INTERPRET") == "1"
-                ):
+                if flags == (False, False) and in_ref_eager_mode():
                     # Ref mode runs the kernel's 16-bit mm eagerly, which torch
                     # refuses with allow_splitk=False outside its cuBLASLt backend.
                     continue

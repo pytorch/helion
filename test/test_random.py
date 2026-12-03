@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import importlib
-import os
 import unittest
 
 import pytest
@@ -15,6 +14,7 @@ from helion._testing import DEVICE
 from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfMTIA
@@ -35,7 +35,7 @@ except ModuleNotFoundError:
 
 
 def _assert_uses_philox(testcase: TestCase, code: str) -> None:
-    if os.environ.get("HELION_INTERPRET") == "1":
+    if in_ref_eager_mode():
         return
     testcase.assertTrue(
         ("3528531795" in code and "3449720151" in code)
