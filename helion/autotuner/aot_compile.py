@@ -25,14 +25,12 @@ import ast
 import contextlib
 import importlib.util
 import inspect
-import io
 import logging
 from pathlib import Path
 import re
 import symtable
 import tempfile
 import textwrap
-import tokenize
 from typing import TYPE_CHECKING
 
 import torch
@@ -41,14 +39,18 @@ from .._compiler.compile_environment import (
     tensor_descriptor_runtime_alignment_signature,
 )
 from .._compiler.output_code_utils import _check_kernel_name_not_shadowed
+from .._compiler.output_code_utils import class_fallback_reads
 from .._compiler.output_code_utils import dependency_free_runtime_names
 from .._compiler.output_code_utils import dependency_free_runtime_source
+from .._compiler.output_code_utils import host_functions_read
 from .._compiler.triton.backend import TritonBackend
 from ..runtime.kernel import _dynamic_tensor_width_key
 from ..runtime.kernel import _tensor_index_class
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
+    from collections.abc import Iterator
 
     from ..runtime.structural_policy import StructuralPolicy
     from .aot_structural_export import RuntimeGuard
@@ -200,30 +202,399 @@ def _rename_config_symbols(body: str, kernel_name: str, config_idx: int) -> str:
     """
     Rename module-level symbols so multiple configs coexist in one file.
 
-    Appends ``_c<N>`` to: ``_helion_<kernel>``, the host wrapper
-    ``def <kernel>(``, and every ``tl.constexpr`` constant.
+    Rename the module-level host and device entry points, including
+    references such as the wrapper's CuTe kernel attachments.
+    ``_separate_config_names`` separates other bindings only when they differ.
     """
     suffix = f"_c{config_idx}"
     device_name = f"_helion_{kernel_name}"
-    constexpr_names = set(
-        re.findall(r"^(_[A-Z][A-Z0-9_]*)\s*=\s*tl\.constexpr\(", body, re.MULTILINE)
-    )
-    tokens = []
-    for token in tokenize.generate_tokens(io.StringIO(body).readline):
-        name = token.string
-        if token.type == tokenize.NAME:
-            if name == device_name or name.startswith(f"{device_name}_"):
-                name = device_name + suffix + name[len(device_name) :]
-            elif name in constexpr_names:
-                name += suffix
-            elif (
-                name == kernel_name
-                and token.start[1] == 4
-                and token.line.startswith("def ")
+    rename = {kernel_name: f"_{kernel_name}{suffix}"}
+    for name in _module_bindings(body):
+        if name == device_name or name.startswith(f"{device_name}_"):
+            rename[name] = device_name + suffix + name[len(device_name) :]
+    for old, new in rename.items():
+        body = _rename_module_name(body, old, new)
+    return body
+
+
+def _postponed(body: str) -> tuple[str, str]:
+    """
+    ``body`` behind the future statement that the file starts with, and the
+    name that the statement binds here, which is one that ``body`` does not
+    hold. Under the statement an annotation is text: ``symtable`` has neither
+    a scope nor a name for one, so the passes below see the code that the file
+    runs, in every version of Python alike.
+    """
+    alias = "_annotations"
+    while alias in body:
+        alias += "_"
+    return f"from __future__ import annotations as {alias}\n{body}", alias
+
+
+def _symbol_tables(text: str) -> Iterator[symtable.SymbolTable]:
+    """The symbol table of the module ``text``, then those of its nested scopes."""
+    todo = [symtable.symtable(text, "<config>", "exec")]
+    while todo:
+        table = todo.pop()
+        yield table
+        todo.extend(table.get_children())
+
+
+def _module_bindings(body: str) -> dict[str, list[str]]:
+    """
+    The statements that bind each name of ``body`` at module level, as text
+    to compare: an assignment, a definition or an import in the module's
+    scope or, under a ``global`` declaration, in a nested one. A function
+    that only reads a name under such a declaration binds nothing. An
+    assignment expression in a comprehension of the module's scope binds
+    there too; since Python 3.12 that comprehension has no scope to ask, and
+    ``symtable`` has the name as declared ``global`` in the module's scope
+    alone.
+    """
+    bindings: dict[str, list[str]] = {}
+    for stmt in ast.parse(body).body:
+        text, future = _postponed(ast.unparse(stmt))
+        module, *nested = _symbol_tables(text)
+        walrus = {
+            node.target.id for node in ast.walk(stmt) if isinstance(node, ast.NamedExpr)
+        }
+        bound: set[str] = set()
+        for symbol in module.get_symbols():
+            name = symbol.get_name()
+            if (
+                symbol.is_assigned()
+                or symbol.is_imported()
+                or (
+                    symbol.is_declared_global()
+                    and name in walrus
+                    and not any(name in table.get_identifiers() for table in nested)
+                )
             ):
-                name = f"_{name}{suffix}"
-        tokens.append(token._replace(string=name))
-    return tokenize.untokenize(tokens)
+                bound.add(name)
+        for table in nested:
+            for symbol in table.get_symbols():
+                if symbol.is_declared_global() and (
+                    symbol.is_assigned() or symbol.is_imported()
+                ):
+                    bound.add(symbol.get_name())
+        bound.discard(future)
+        for name in bound:
+            bindings.setdefault(name, []).append(ast.dump(stmt))
+    return bindings
+
+
+class _ModuleNamePlaces:
+    """
+    Where the code of a module names its module-level name ``old``: the line
+    and the byte column of each identifier that binds it or reads it.
+
+    The syntax tree gives the identifiers and ``symtable`` says which variable
+    one is: in a function that has a parameter or a variable of the spelling,
+    the identifier is that one and stays. A scope of the tree has the symbol
+    table of its name and line; several of one name on one line are taken in
+    the order in which Python's own pass meets them, which visits a
+    function's defaults and decorators, and a comprehension's first iterable,
+    in the enclosing scope. A keyword argument, an attribute and the text of
+    a string are no identifiers (including the label of an f-string's
+    ``=`` specifier). An annotation is text in the
+    file (``_postponed``) and is renamed for whoever evaluates it
+    (``annotation``). The lines are those of ``_postponed``, one more than
+    the module's.
+    """
+
+    def __init__(self, body: str, old: str) -> None:
+        self.old = old
+        self.text, _ = _postponed(body)
+        self.lines = [line.encode() for line in self.text.split("\n")]
+        self.places: set[tuple[int, int]] = set()
+        self.taken: dict[tuple[int, str, int], int] = {}
+        self.fstring: ast.JoinedStr | None = None
+        self.fstring_reads: dict[ast.JoinedStr, list[ast.Name]] = {}
+        self.class_fallbacks: dict[tuple[str, int], set[str]] | None = None
+        # The first line of the text that the tables of the scopes count from.
+        self.first_line = 1
+        module = symtable.symtable(self.text, "<config>", "exec")
+        for stmt in ast.parse(self.text).body:
+            self.visit(stmt, module)
+
+    def refuse(self, why: str) -> ValueError:
+        return ValueError(
+            f"standalone AOT file: cannot give a config its own {self.old!r}, "
+            f"which the configs bind differently at module level: {why}"
+        )
+
+    def is_module_name(self, table: symtable.SymbolTable) -> bool:
+        if table.get_type() == "module":
+            return True
+        return (
+            self.old in table.get_identifiers() and table.lookup(self.old).is_global()
+        )
+
+    def scope(
+        self, table: symtable.SymbolTable, name: str, lineno: int
+    ) -> symtable.SymbolTable | None:
+        key = (table.get_id(), name, lineno)
+        tables = [
+            child
+            for child in table.get_children()
+            if child.get_name() == name
+            and child.get_lineno() == lineno - self.first_line + 1
+        ]
+        index = self.taken.get(key, 0)
+        self.taken[key] = index + 1
+        return tables[index] if index < len(tables) else None
+
+    def function_scope(
+        self, table: symtable.SymbolTable, name: str, lineno: int
+    ) -> symtable.SymbolTable:
+        scope = self.scope(table, name, lineno)
+        if scope is None:
+            raise self.refuse(f"the scope of {name!r} is not one that the pass follows")
+        return scope
+
+    def definition(
+        self,
+        node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef,
+        table: symtable.SymbolTable,
+    ) -> None:
+        """The name of a ``def`` or a ``class``, which binds it in the scope
+        around the statement."""
+        if node.name == self.old and self.is_module_name(table):
+            keyword = re.match(
+                rb"(?:async\s+)?(?:def|class)\s+",
+                self.lines[node.lineno - 1][node.col_offset :],
+            )
+            assert keyword is not None
+            self.place(node.lineno, node.col_offset + keyword.end())
+
+    def annotation(self, node: ast.expr | None) -> None:
+        """An annotation is text in the file. Whoever evaluates it
+        (``inspect.signature`` with ``eval_str``, as CuTe DSL does for its
+        functions, or ``typing.get_type_hints``) reads its names from the
+        module, whatever scope the function is in: the annotation is a module
+        of its own to ``symtable``, which knows the scopes inside it."""
+        if isinstance(node, ast.Starred):
+            node = node.value
+        if node is None or not any(
+            isinstance(inner, ast.Name) and inner.id == self.old
+            for inner in ast.walk(node)
+        ):
+            return
+        source = ast.get_source_segment(self.text, node)
+        table = symtable.symtable(f"({source})", "<annotation>", "eval")
+        # The walk of an annotation is on its own: its lines count from the
+        # annotation's first, and its scopes are taken from the first on.
+        outer = self.first_line, self.taken
+        self.first_line, self.taken = node.lineno, {}
+        self.visit(node, table)
+        self.first_line, self.taken = outer
+
+    def place(self, lineno: int, column: int) -> None:
+        self.places.add((lineno, column))
+
+    def visit_all(
+        self, nodes: Iterable[ast.AST | None], table: symtable.SymbolTable
+    ) -> None:
+        for node in nodes:
+            if node is not None:
+                self.visit(node, table)
+
+    def visit(self, node: ast.AST, table: symtable.SymbolTable) -> None:
+        if isinstance(node, ast.Name):
+            if node.id != self.old:
+                return
+            if table.get_type() != "module" and node.id not in table.get_identifiers():
+                # Not a variable of the scope that the pass took the
+                # identifier to be in.
+                raise self.refuse(f"the pass cannot place line {node.lineno - 1}")
+            if self.is_module_name(table):
+                if self.fstring is not None:
+                    # Preserve the literal parts while rewriting expressions.
+                    # Older Python only places the full f-string reliably.
+                    self.fstring_reads.setdefault(self.fstring, []).append(node)
+                else:
+                    self.place(node.lineno, node.col_offset)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            self.definition(node, table)
+            arguments = node.args
+            self.visit_all(
+                [*arguments.defaults, *arguments.kw_defaults, *node.decorator_list],
+                table,
+            )
+            for argument in (
+                *arguments.posonlyargs,
+                *arguments.args,
+                arguments.vararg,
+                *arguments.kwonlyargs,
+                arguments.kwarg,
+            ):
+                if argument is not None:
+                    self.annotation(argument.annotation)
+            self.annotation(node.returns)
+            self.visit_all(
+                node.body, self.function_scope(table, node.name, node.lineno)
+            )
+        elif isinstance(node, ast.ClassDef):
+            self.definition(node, table)
+            self.visit_all([*node.bases, *node.keywords, *node.decorator_list], table)
+            inner = self.function_scope(table, node.name, node.lineno)
+            if (
+                self.old in inner.get_identifiers()
+                and inner.lookup(self.old).is_local()
+                and inner.lookup(self.old).is_referenced()
+            ):
+                if self.class_fallbacks is None:
+                    self.class_fallbacks = class_fallback_reads(self.text)
+                first = min([node.lineno, *(dec.lineno for dec in node.decorator_list)])
+                if self.old in self.class_fallbacks.get((node.name, first), ()):
+                    raise self.refuse(
+                        f"the class {node.name!r} has an attribute of that name"
+                    )
+            self.visit_all(node.body, inner)
+        elif isinstance(node, ast.Lambda):
+            self.visit_all([*node.args.defaults, *node.args.kw_defaults], table)
+            self.visit(node.body, self.function_scope(table, "lambda", node.lineno))
+        elif isinstance(
+            node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+        ):
+            first, *rest = node.generators
+            self.visit(first.iter, table)
+            # Since Python 3.12 a comprehension has no symbol table of its own.
+            inner = self.scope(table, _COMPREHENSIONS[type(node)], node.lineno) or table
+            self.visit_all([first.target, *first.ifs, *rest], inner)
+            if isinstance(node, ast.DictComp):
+                self.visit_all([node.key, node.value], inner)
+            else:
+                self.visit(node.elt, inner)
+        elif isinstance(node, ast.AnnAssign):
+            self.visit(node.target, table)
+            class_local = (
+                table.get_type() == "class"
+                and self.old in table.get_identifiers()
+                and table.lookup(self.old).is_local()
+                and table.lookup(self.old).is_assigned()
+            )
+            if not class_local:
+                self.annotation(node.annotation)
+            self.visit_all([node.value], table)
+        elif isinstance(node, ast.Global):
+            if self.old in node.names:
+                # The statement holds its names as text: the keyword, then
+                # the names between commas, over the lines of the statement.
+                assert node.end_lineno is not None
+                assert node.end_col_offset is not None
+                for lineno in range(node.lineno, node.end_lineno + 1):
+                    line = self.lines[lineno - 1]
+                    if lineno == node.end_lineno:
+                        line = line[: node.end_col_offset]
+                    start = node.col_offset if lineno == node.lineno else 0
+                    row = line[start:].decode()
+                    for match in re.finditer(r"[^\s,\\]+", row):
+                        if match.group() == self.old:
+                            column = start + len(row[: match.start()].encode())
+                            self.place(lineno, column)
+        elif isinstance(node, ast.JoinedStr):
+            outer = self.fstring
+            self.fstring = outer if outer is not None else node
+            self.visit_all(ast.iter_child_nodes(node), table)
+            self.fstring = outer
+        else:
+            self.visit_all(ast.iter_child_nodes(node), table)
+
+
+_COMPREHENSIONS: dict[type, str] = {
+    ast.ListComp: "listcomp",
+    ast.SetComp: "setcomp",
+    ast.DictComp: "dictcomp",
+    ast.GeneratorExp: "genexpr",
+}
+
+
+def _rename_module_name(body: str, old: str, new: str) -> str:
+    """
+    Rename the module-level name ``old`` of ``body``, where the module binds
+    it and where its code reads it (``_ModuleNamePlaces``).
+    """
+    finder = _ModuleNamePlaces(body, old)
+    target = old.encode()
+    source = finder.text.encode()
+    line_offsets = [0]
+    for line in finder.lines:
+        line_offsets.append(line_offsets[-1] + len(line) + 1)
+    edits: list[tuple[int, int, bytes]] = []
+    for lineno, column in finder.places:
+        start = line_offsets[lineno - 1] + column
+        end = start + len(target)
+        if source[start:end] != target:
+            raise finder.refuse(f"line {lineno - 1} does not hold it as written")
+        edits.append((start, end, new.encode()))
+    for fstring, names in finder.fstring_reads.items():
+        assert fstring.end_lineno is not None
+        assert fstring.end_col_offset is not None
+        start = line_offsets[fstring.lineno - 1] + fstring.col_offset
+        end = line_offsets[fstring.end_lineno - 1] + fstring.end_col_offset
+        for name in names:
+            name.id = new
+        edits.append((start, end, ast.unparse(fstring).encode()))
+    chunks = []
+    cursor = 0
+    for start, end, replacement in sorted(edits):
+        assert cursor <= start
+        chunks.extend((source[cursor:start], replacement))
+        cursor = end
+    chunks.append(source[cursor:])
+    renamed = b"".join(chunks).partition(b"\n")[2].decode()
+    for table in _symbol_tables(_postponed(renamed)[0]):
+        if old in table.get_identifiers() and (
+            table.get_type() == "module" or table.lookup(old).is_global()
+        ):
+            # A binding that the syntax tree holds as text: an import, the
+            # name of ``except ... as``, a capture of a ``match`` statement.
+            raise finder.refuse("a statement binds it without an identifier")
+    return renamed
+
+
+def _separate_config_names(bodies: list[str], kernel_name: str) -> list[str]:
+    """
+    Give each config its own name for what the configs bind differently.
+
+    ``_rename_config_symbols`` covers the names that every module has. A
+    module can bind more at module level: a CuTe module its inlined constants
+    (``_BLOCK_SIZE_0 = 32``) and the modules of the device kernels of a
+    split-K kernel (``_helion_split_k_native = PyCodeCache.load(...)``), a
+    Triton module the loop helpers that a cross-loop pipeline outlines
+    (``tile_dependency_root_0``). The code of a config reads such a name when
+    it is compiled or called, and by then the binding of the file's last
+    config stands for all of them. A name that several configs bind with
+    statements that differ gets a name per config; one that they bind alike
+    (shared user code, a combine function) is left alone.
+    """
+    bodies = list(bodies)
+    while True:
+        bindings = [_module_bindings(body) for body in bodies]
+        forms: dict[str, set[tuple[str, ...]]] = {}
+        for binding in bindings:
+            for name, statements in binding.items():
+                forms.setdefault(name, set()).add(tuple(statements))
+        differing = sorted(name for name, seen in forms.items() if len(seen) > 1)
+        if not differing:
+            return bodies
+        # Renaming one name changes the statements that read it, which can
+        # make their own names differ: hence the loop.
+        # A fresh name is one that no module has, an annotation included:
+        # without the future statement the tables hold those names too.
+        used = {kernel_name}
+        for body in bodies:
+            for table in _symbol_tables(body):
+                used.update(table.get_identifiers())
+        for name in differing:
+            for index, binding in enumerate(bindings):
+                if name in binding:
+                    fresh = f"{name}_c{index}"
+                    while fresh in used:
+                        fresh += "_"
+                    used.add(fresh)
+                    bodies[index] = _rename_module_name(bodies[index], name, fresh)
 
 
 def _referenced_globals(table: symtable.SymbolTable) -> set[str]:
@@ -401,7 +772,8 @@ def generate_standalone_file(
     Backends with a dependency-free launcher produce Helion-free output. CuTe
     currently retains its Helion runtime launcher import.
 
-    Each config's symbols get a ``_c<N>`` suffix to avoid collisions. Static
+    Each config's symbols get a ``_c<N>`` suffix to avoid collisions
+    (``_rename_config_symbols``, ``_separate_config_names``). Static
     shape variants can provide ``dispatch_keys`` so the public function rejects
     uncompiled call signatures instead of applying a shape-incompatible config.
 
@@ -481,6 +853,7 @@ def generate_standalone_file(
     runtime_source: str | None = None
     runtime_references: set[str] = set()
     has_helion_deps = False
+    imports_helion = False
 
     for i, code in enumerate(triton_codes):
         imports, body = _split_imports_and_body(code)
@@ -489,10 +862,11 @@ def generate_standalone_file(
                 if imp == "import helion.language as hl":
                     # The generated module postpones annotations. Retain the
                     # usual refusal if hl is also read by executable code.
-                    table = symtable.symtable(
-                        "from __future__ import annotations\n" + body, "<child>", "exec"
-                    )
-                    if "hl" not in _referenced_globals(table):
+                    source = "from __future__ import annotations\n" + body
+                    table = symtable.symtable(source, "<child>", "exec")
+                    if "hl" not in _referenced_globals(table) and not any(
+                        "hl" in names for names in class_fallback_reads(source).values()
+                    ):
                         continue
                 if "default_cute_launcher" in imp:
                     # CuTe does not yet expose a dependency-free launcher. Keep
@@ -507,16 +881,28 @@ def generate_standalone_file(
                     )
                 if "default_launcher" in imp:
                     needs_runtime = True
+                imports_helion = imports_helion or imp == "import helion"
                 continue
             all_imports.add(imp)
         references = _runtime_references(body)
         runtime_references.update(references)
         needs_runtime = needs_runtime or bool(references)
         bodies.append(_rename_config_symbols(body, kernel_name, i))
+    if n > 1:
+        bodies = _separate_config_names(bodies, kernel_name)
+    if has_helion_deps and imports_helion:
+        # A file that imports its launcher from Helion has the package: the
+        # host code of its kernel may call it (``helion.cdiv``).
+        all_imports.add("import helion")
     if dispatch_keys is not None:
         all_imports.add("import inspect")
         all_imports.add("import torch")
 
+    if not has_helion_deps and host_functions_read(ast.parse("\n".join(bodies))):
+        # The host code of a kernel may call functions of the package
+        # (``helion.cdiv``). A file without the package gets them from the
+        # shim's namespace, so it has the shim.
+        needs_runtime = True
     if needs_runtime:
         launcher_info = TritonBackend().dependency_free_launcher_info
         if unknown := runtime_references.difference(
@@ -526,7 +912,9 @@ def generate_standalone_file(
                 "unsupported Helion runtime helper in standalone AOT input: "
                 f"{', '.join(sorted(unknown))}"
             )
-        runtime_source = dependency_free_runtime_source(launcher_info)
+        runtime_source = dependency_free_runtime_source(
+            launcher_info, ast.parse("\n".join(bodies))
+        )
         all_imports.add("import types")
     embedded = TritonBackend().embedded_helper_source("\n".join(bodies))
     if embedded:

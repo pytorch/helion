@@ -59,6 +59,8 @@ def kernel(value):
         "def kernel(*, x=source.default):\n    return x",
         "class Wrapper(source.Base):\n    pass",
         "class Wrapper:\n    value = source.factor",
+        "class Wrapper:\n    value = source.factor\n    source = None",
+        "class Wrapper:\n    source: object\n    value = source.factor",
         "def kernel(x):\n    return [v for v in source.values]",
         "def kernel(x: source.Tensor):\n    return x",
         'def kernel(x: "source.Tensor"):\n    return x',
@@ -89,6 +91,19 @@ def test_only_unused_aliases_are_dropped() -> None:
     )
     assert "original_kernel" not in closed
     assert "import torch" in closed
+
+
+def test_function_local_annotation_is_not_a_dependency() -> None:
+    source = (
+        "from __future__ import annotations\n"
+        "import original_kernel as source\n"
+        "def kernel(x):\n    scratch: source.Type\n    return x\n"
+    )
+    closed = close_artifact_source(source)
+    assert "import original_kernel" not in closed
+    namespace = {}
+    exec(closed, namespace)
+    assert namespace["kernel"](7) == 7
 
 
 @pytest.mark.parametrize(
@@ -127,6 +142,8 @@ def test_dynamic_namespace_access_is_rejected(source: str) -> None:
 def test_unbound_global_is_rejected() -> None:
     with pytest.raises(ValueError, match="unbound global names: factor"):
         close_artifact_source("def kernel(x):\n    return x * factor\n")
+    with pytest.raises(ValueError, match="unbound global names: factor"):
+        close_artifact_source("class Wrapper:\n    value = factor\n    factor = 1\n")
 
 
 @pytest.mark.parametrize(
@@ -147,7 +164,9 @@ def test_process_local_torch_operator_registry_is_rejected(body: str) -> None:
 def test_native_runtime_shim_remains_closed() -> None:
     source = (
         "from __future__ import annotations\nimport types\n"
-        + dependency_free_runtime_source(TritonBackend().dependency_free_launcher_info)
+        + dependency_free_runtime_source(
+            TritonBackend().dependency_free_launcher_info, ast.parse("")
+        )
         + "\ndef kernel(x):\n    return _default_launcher\n"
     )
     closed = close_artifact_source(source)
@@ -177,13 +196,19 @@ def test_embedded_triton_helpers_support_dependency_hashing() -> None:
 
 
 def test_standalone_host_helpers_execute_canonical_implementations() -> None:
-    source = (
-        "from __future__ import annotations\nimport types\n"
-        + dependency_free_runtime_source(TritonBackend().dependency_free_launcher_info)
-        + "\ndef block_size(k, split_k):\n"
+    body = (
+        "def block_size(k, split_k):\n"
         "    return helion.next_power_of_2(helion.cdiv(k, split_k))\n"
         "\ndef grid_size(begin, end, step):\n"
         "    return helion.runtime._grid_range_length(begin, end, step)\n"
+    )
+    source = (
+        "from __future__ import annotations\nimport types\n"
+        + dependency_free_runtime_source(
+            TritonBackend().dependency_free_launcher_info, ast.parse(body)
+        )
+        + "\n"
+        + body
     )
     namespace = {}
     exec(close_artifact_source(source), namespace)
@@ -228,6 +253,8 @@ def test_aot_variants_share_runtime_and_host_helpers() -> None:
 
 def test_static_dispatch_preserves_literals_when_renaming_symbols() -> None:
     source = """
+import types
+
 class tl:
     constexpr = int
 
@@ -236,8 +263,12 @@ _BLOCK_SIZE_0 = tl.constexpr(32)
 def _helion_example():
     return _BLOCK_SIZE_0, "_helion_example", "_BLOCK_SIZE_0", b"_helion_example"
 
+region = types.SimpleNamespace(**{"_helion_example__region_0": _helion_example})
+
 def example(tag):
-    return _helion_example(), tag
+    return region._helion_example__region_0(), tag
+
+example._helion_cute_kernels = (_helion_example,)
 """
     tags = ("_helion_example", "_BLOCK_SIZE_0")
     with tempfile.TemporaryDirectory() as directory:
@@ -251,11 +282,52 @@ def example(tag):
         closed = close_artifact_source(path.read_text())
     namespace = {}
     exec(closed, namespace)
-    for tag, size in zip(tags, (32, 64), strict=True):
+    for index, (tag, size) in enumerate(zip(tags, (32, 64), strict=True)):
         assert namespace["example"](tag) == (
             (size, "_helion_example", "_BLOCK_SIZE_0", b"_helion_example"),
             tag,
         )
+        assert namespace[f"_example_c{index}"]._helion_cute_kernels == (
+            namespace[f"_helion_example_c{index}"],
+        )
+
+
+def test_standalone_keeps_constexpr_reads_in_fstrings(tmp_path: Path) -> None:
+    source = """
+class tl:
+    constexpr = int
+
+_BLOCK_SIZE_0 = tl.constexpr(32)
+
+def example(tag):
+    return f"{tag}: {_BLOCK_SIZE_0}"
+"""
+    path = generate_standalone_file(
+        "example",
+        [source, source.replace("constexpr(32)", "constexpr(64)")],
+        "",
+        tmp_path,
+        dispatch_keys=[_standalone_call_key((tag,)) for tag in ("size", "block")],
+    )
+    namespace = {}
+    exec(path.read_text(), namespace)
+    assert namespace["example"]("size") == "size: 32"
+    assert namespace["example"]("block") == "block: 64"
+
+
+def test_standalone_preserves_class_attribute_named_like_entrypoint(
+    tmp_path: Path,
+) -> None:
+    source = (
+        "class Label:\n    example = 7\n    hint: example\n"
+        "    if example > 0:\n        value = example\n"
+        "def example(x):\n    return Label.value\n"
+    )
+    path = generate_standalone_file("example", [source], "", tmp_path)
+    namespace = {}
+    exec(path.read_text(), namespace)
+    assert namespace["example"](None) == 7
+    assert namespace["Label"].__annotations__["hint"] == "example"
 
 
 @pytest.mark.parametrize(
@@ -272,7 +344,9 @@ def example(tag):
 def test_unsupported_helion_namespace_is_rejected(expression: str) -> None:
     source = (
         "import types\n"
-        + dependency_free_runtime_source(TritonBackend().dependency_free_launcher_info)
+        + dependency_free_runtime_source(
+            TritonBackend().dependency_free_launcher_info, ast.parse("")
+        )
         + f"\ndef kernel(x):\n    return {expression}\n"
     )
     with pytest.raises(ValueError, match="unsupported Helion namespace"):
@@ -281,7 +355,7 @@ def test_unsupported_helion_namespace_is_rejected(expression: str) -> None:
 
 def test_modified_runtime_shim_does_not_get_runtime_exemption() -> None:
     source = "import types\n" + dependency_free_runtime_source(
-        TritonBackend().dependency_free_launcher_info
+        TritonBackend().dependency_free_launcher_info, ast.parse("")
     )
     tree = ast.parse(source)
     runtime = next(node for node in tree.body if isinstance(node, ast.FunctionDef))

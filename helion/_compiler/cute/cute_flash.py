@@ -12985,8 +12985,9 @@ def _flash_flex_split_arg(
 
     The host expression runs inside the generated launch on every call and
     is cached per device and stream (allocated afresh, uncached, under
-    CUDA-graph capture); the counters reset themselves, so no per-call
-    clearing is launched.
+    CUDA-graph capture); the arrival counters reset themselves and the tail
+    split's generation and rank words are compared, never cleared, so no
+    per-call clearing is launched.
     """
     env = CompileEnvironment.current()
     with env.fake_mode:
@@ -19930,13 +19931,21 @@ def _softmax_wait_s_ready(ctx: FlashBodyContext, stage: str) -> str:
 
 def _flex_tail_softmax_merge(ctx: FlashBodyContext, stage: str) -> str:
     """The tail split's merge protocol in a tail unit's softmax warps of
-    ``stage`` (after the final publish).  Every warp waits for its own
-    unit's arrival rank (written by the unit's correction warp of its
-    32-row group after the partial stores: the one wait on another warp
-    of the same CTA, never on another CTA); the unit whose rank is ``k``
-    is the item's last arriver, whose correction warp also wrote the
-    stage's generation-and-claims word with the new generation and no
-    claim bit.  A warp polls that word with an atomic OR of its own
+    ``stage`` (after the final publish).  A warp that runs out of polls
+    waits for its own unit's arrival rank (written by the unit's correction
+    warp of its 32-row group after the partial stores: the one wait on
+    another warp of the same CTA, never on another CTA); the unit whose
+    rank is ``k`` is the item's last arriver, whose correction warp also
+    wrote the stage's generation-and-claims word with the new generation
+    and no claim bit (the warp polls until it reads that generation, and
+    so does not rest on the order in which its correction warp's two
+    stores become visible to it).  The rank word carries that new generation above
+    bit 12, as the claims word does, so the warp takes the rank of this launch
+    and no other: a rank that an earlier launch left in the workspace has
+    an older generation, and no warp has to reset the word (a reset by the
+    softmax warp could land before the correction warp's store and leave
+    the rank for the next launch to read).  A warp polls the claims word
+    with an atomic OR of its own
     claim bit, at most ``flash_flex_tail_spin_polls()`` times (the units
     of an item are co-resident on a whole device and the bump comes
     within microseconds, but under MPS or a green context fewer SMs than
@@ -20004,9 +20013,8 @@ def _flex_tail_softmax_merge(ctx: FlashBodyContext, stage: str) -> str:
         # reads the last arriving unit's id out of the word.  Only when
         # the polls run out does the warp wait for its unit's own
         # arrival rank (the one wait, on a warp of the same CTA): the
-        # last arriver's correction warp made the bump before writing
-        # the rank, so one more poll then sees it, and any other unit
-        # gives its slice up.
+        # last arriver then polls on until it sees its own correction
+        # warp's bump, and any other unit gives its slice up.
         "flash_split_word = flash_split_gen0 << cutlass.Int32(12)",
         f"if {lane_zero}:",
         "    flash_split_polls = cutlass.Int32(0)",
@@ -20019,24 +20027,32 @@ def _flex_tail_softmax_merge(ctx: FlashBodyContext, stage: str) -> str:
         "            cutlass.Int32(1) << flash_split_sid,",
         '            sem="acq_rel", scope="gpu"))',
         "        flash_split_polls += cutlass.Int32(1)",
+        # The rank of this launch: the word's upper bits are the generation
+        # that the last arriver's bump writes (compared in place, above bit
+        # 12, so that the counter's wrap is the word's own).  Nobody resets
+        # the word: a rank of an earlier launch has another generation.
         "    if (flash_split_word >> cutlass.Int32(12)) == flash_split_gen0:",
         "        flash_split_rank = cutlass.Int32(cute.arch.atomic_add(",
         f"            _flash_mSplitCntS.iterator + ({rank_index}), cutlass.Int32(0),",
         '            sem="acquire", scope="gpu"))',
-        "        while flash_split_rank == 0:",
+        (
+            "        while (flash_split_rank & cutlass.Int32(-4096))"
+            " != ((flash_split_gen0 + cutlass.Int32(1)) << cutlass.Int32(12)):"
+        ),
         "            flash_split_rank = cutlass.Int32(cute.arch.atomic_add(",
         f"                _flash_mSplitCntS.iterator + ({rank_index}), cutlass.Int32(0),",
         '                sem="acquire", scope="gpu"))',
-        f"        if flash_split_rank == {k}:",
-        "            flash_split_word = cutlass.Int32(cute.arch.atomic_or(",
-        f"                _flash_mSplitCntS.iterator + ({word_index}),",
-        "                cutlass.Int32(1) << flash_split_sid,",
-        '                sem="acq_rel", scope="gpu"))',
-        # The rank word is reset for the next launch by whoever read it;
-        # a unit that saw the bump in its polls never reads it, so the
-        # store below resets it unconditionally (the correction warp
-        # wrote it before the bump the poll acquired).
-        f"    _flash_mSplitCntS[{rank_index}] = cutlass.Int32(0)",
+        # The last arriver: its correction warp has issued the bump, ahead
+        # of the rank's store in the warp's program order.  The poll repeats
+        # until it reads the new generation, so that it does not rest on the
+        # order in which this warp sees the two stores: a wait on a store of
+        # the same CTA, as the wait for the rank is.
+        f"        if (flash_split_rank & cutlass.Int32(4095)) == {k}:",
+        "            while (flash_split_word >> cutlass.Int32(12)) == flash_split_gen0:",
+        "                flash_split_word = cutlass.Int32(cute.arch.atomic_or(",
+        f"                    _flash_mSplitCntS.iterator + ({word_index}),",
+        "                    cutlass.Int32(1) << flash_split_sid,",
+        '                    sem="acq_rel", scope="gpu"))',
         "flash_split_bumped = cutlass.Int32(0)",
         "flash_split_mine = cutlass.Int32(0)",
         "flash_split_lastu = cutlass.Int32(0)",
@@ -22812,12 +22828,19 @@ def _corr_epi_kv_split(
         # others') resets the counter and writes each live stage's
         # generation-and-claims word with the new generation and no
         # claim bit; then every warp publishes its arrival rank per live
-        # stage for its unit's softmax warp of that stage, which runs the
-        # merge protocol (``_flex_tail_softmax_merge``).  The words and
-        # the ranks are plain stores behind one gpu-scope fence (a
-        # release pattern the softmax warps' acquiring polls pair with):
-        # none waits for a round trip, and a word's coherence order still
-        # puts the pollers' claim ORs before or after its bump.
+        # stage, under that new generation, for its unit's softmax warp of
+        # that stage, which runs the merge protocol
+        # (``_flex_tail_softmax_merge``).  The words and
+        # the ranks are relaxed gpu-scope stores behind one gpu-scope
+        # fence: a release pattern that the softmax warps' acquiring
+        # polls pair with, and strong writes beside the atomics that read
+        # the same words (a plain store is a weak one under the PTX
+        # memory model: it makes no pattern with the fence, and it races
+        # with those atomics).  None waits for a round trip, and a word's
+        # coherence order still puts the pollers' claim ORs before or
+        # after its bump.  The counter's reset stays a plain store: every
+        # unit of the item has arrived by then, and no warp of the launch
+        # reads the counter after it.
         if stage == "0":
             return "\n".join(lines) + "\n"
         bank = items_ws * 2 * 4
@@ -22836,11 +22859,15 @@ def _corr_epi_kv_split(
             return [
                 f"if flash_split_old == cutlass.Int32({splits - 1}):",
                 (
-                    f"    _flash_mSplitCnt[{word_index}] = "
+                    f"    cute.arch.store(_flash_mSplitCnt.iterator + ({word_index}), cutlass.Int32("
                     f"((flash_corr_gen0_{word_stage} + cutlass.Int32(1)) << cutlass.Int32(12))"
-                    " | (flash_split_sid << cutlass.Int32(8))"
+                    ' | (flash_split_sid << cutlass.Int32(8))), sem="relaxed", scope="gpu")'
                 ),
-                f"_flash_mSplitCnt[{rank_index}] = flash_split_old + cutlass.Int32(1)",
+                (
+                    f"cute.arch.store(_flash_mSplitCnt.iterator + ({rank_index}), cutlass.Int32("
+                    f"((flash_corr_gen0_{word_stage} + cutlass.Int32(1)) << cutlass.Int32(12))"
+                    ' | (flash_split_old + cutlass.Int32(1))), sem="relaxed", scope="gpu")'
+                ),
             ]
 
         shared: list[str] = [
@@ -27657,7 +27684,8 @@ def flash_flex_tail_banks(splits: int) -> int:
     int32 words (per item, stage and 32-row group): the arrival counters,
     the generation-and-claims words (the generation above bit 12, the last
     arriving unit's split id in bits 8..11, one claim bit per split unit
-    below) and ``splits`` arrival ranks (one word per split unit)."""
+    below) and ``splits`` arrival ranks (one word per split unit: the rank
+    in the low 12 bits under the generation of the launch that wrote it)."""
     return 2 + splits
 
 

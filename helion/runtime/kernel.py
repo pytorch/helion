@@ -73,6 +73,8 @@ from .._compiler.compile_environment import (
     tensor_descriptor_layout_signature_from_strides,
 )
 from .._compiler.generate_ast import generate_ast
+from .._compiler.host_function import ReproValues
+from .._compiler.host_function import repro_symbol_value
 from .._compiler.inductor_lowering_extra import patch_inductor_lowerings
 from .._compiler.kernel_compiler import KernelCompiler
 from .._compiler.output_header import assert_no_conflicts
@@ -1330,9 +1332,11 @@ def _make_prepared_arg_guard(
     # (``_walk_input_tensors``), or both are empty, so they overlap nothing.
     # Checked after the structural checks (``_append_tensor_alias_checks``).
     identity_checks: list[tuple[str, bool]] = []
-    # Plain tensors whose dtype / device / shape / stride one C++ guard
-    # (dynamo's ``TensorGuards``) checks in front of the Python checks: ~0.1
-    # us per tensor against ~0.5 us for the four attribute comparisons.
+    # Tensors whose dtype / device / shape / stride one C++ guard (dynamo's
+    # ``TensorGuards``) checks in front of the Python checks: ~0.1 us per
+    # tensor against ~0.5 us for the four attribute comparisons.  A
+    # ``Parameter`` is one of them: the guard pins each argument's exact
+    # type, and a Parameter reads its metadata as the tensor it wraps does.
     cxx_tensor_paths: list[tuple[str, torch.Tensor]] = []
 
     def append_checks(
@@ -1374,7 +1378,7 @@ def _make_prepared_arg_guard(
                 )
             tensor_paths.append((prefix, weakref.ref(value)))
             static_indices = getattr(value, "_dynamo_static_indices", None)
-            if value_type is torch.Tensor and static_indices is None:
+            if static_indices is None:
                 # (The C++ guard also pins requires_grad and the dispatch
                 # keys: a change there falls back to the full dispatch.)
                 cxx_tensor_paths.append((prefix, value))
@@ -1552,10 +1556,11 @@ def _make_prepared_arg_guard(
 def _prepared_cxx_tensor_check(
     tensors: Sequence[torch.Tensor],
 ) -> Callable[..., bool] | None:
-    """One C++ check of every tensor's type, dtype, device, requires_grad,
-    dispatch keys, sizes and strides against these tensors' (dynamo's
-    ``TensorGuards``), or None when the guard is unavailable or does not
-    accept them (the Python checks then stand alone)."""
+    """One C++ check of every tensor's exact type (``torch.Tensor`` or
+    ``Parameter``), dtype, device, requires_grad, dispatch keys, sizes and
+    strides against these tensors' (dynamo's ``TensorGuards``), or None when
+    the guard is unavailable or does not accept them (the Python checks then
+    stand alone)."""
     try:
         from torch._C._dynamo.guards import TensorGuards
     except ImportError:  # pragma: no cover - older torch
@@ -4039,6 +4044,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             for name, value in zip(self.kernel.signature.parameters, args, strict=False)
             if type(value) is bool or type(value) is float
         }
+        # The parameters that the call gave as ``hl.constexpr(...)``: a repro
+        # script that is written from the trace wraps their values again.
+        self._constexpr_wrapped_args = frozenset(
+            name
+            for name, value in zip(self.kernel.signature.parameters, args, strict=False)
+            if isinstance(value, ConstExpr)
+        )
         self._first_compile_lock = threading.RLock()
         self._backward_compiled: (
             tuple[Kernel[object], str, BoundKernel[object]] | None
@@ -4566,7 +4578,19 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self.format_kernel_decorator(requested_config, self.settings),
                 exc_info=True,
             )
-            self.maybe_log_repro(log.warning, self.fake_args, config=requested_config)
+            if self.settings.print_repro:
+                # The arguments of the trace, with the bool and float values
+                # that the binding has in place of their symbols, and with
+                # ``hl.constexpr(...)`` around the values that the call gave so.
+                repro_args = [
+                    ConstExpr(fake)
+                    if name in self._constexpr_wrapped_args
+                    else self._runtime_scalar_args_by_name.get(name, fake)
+                    for name, fake in zip(
+                        self.kernel.signature.parameters, self.fake_args, strict=True
+                    )
+                ]
+                self.maybe_log_repro(log.warning, repro_args, config=requested_config)
             raise
         if allow_print:
             log.info("Output code written to: %s", module.__file__)
@@ -5896,7 +5920,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                     if rebound is not self:
                         return rebound(*args)
                     assert self._run is not None
-                    self.maybe_log_repro(log.warning, args)
+                    self.maybe_log_repro(log.warning, self.kernel.normalize_args(*args))
 
         result = self._run(*args)
         if not is_compiling and self._cache_managed:
@@ -6057,29 +6081,43 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
         # Generate caller function
         if args:
+            sig_param_names = list(self.kernel.signature.parameters.keys())
+            assert len(args) == len(sig_param_names)
+            values = ReproValues({self.kernel.name, *sig_param_names})
+
+            def _render_tensor(value: torch.Tensor) -> str:
+                shape = tuple(int(d) for d in value.shape)
+                stride = tuple(int(s) for s in value.stride())
+                device = str(value.device)
+                dtype = str(value.dtype)
+                return f"rand_strided({shape!r}, {stride!r}, dtype={dtype}, device={device!r})"
+
+            def _render_leaf(value: object) -> str:
+                # A tensor inside a list, a tuple or a dictionary.
+                if isinstance(value, torch.Tensor):
+                    grad = ".requires_grad_(True)" if value.requires_grad else ""
+                    return _render_tensor(value) + grad
+                if isinstance(value, ConstExpr):
+                    return f"hl.constexpr({values.render(value.value, _render_leaf)})"
+                # The script of a failed code generation has the binding's
+                # trace for arguments.
+                if isinstance(value, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                    return values.render(
+                        repro_symbol_value(value, self.env), _render_leaf
+                    )
+                return repr(value)
 
             def _render_input_arg_assignment(name: str, value: object) -> list[str]:
                 if isinstance(value, torch.Tensor):
-                    shape = tuple(int(d) for d in value.shape)
-                    stride = tuple(int(s) for s in value.stride())
-                    device = str(value.device)
-                    dtype = str(value.dtype)
-
-                    lines = [
-                        f"{name} = rand_strided({shape!r}, {stride!r}, dtype={dtype}, device={device!r})"
-                    ]
+                    lines = [f"{name} = {_render_tensor(value)}"]
 
                     if value.requires_grad:
                         lines.append(f"{name}.requires_grad_(True)")
                     return lines
 
-                return [f"{name} = {value!r}"]
+                return [f"{name} = {values.render(value, _render_leaf)}"]
 
-            sig_param_names = list(self.kernel.signature.parameters.keys())
-            assert len(args) == len(sig_param_names)
-
-            output_lines.extend(["", "def helion_repro_caller():"])
-            output_lines.append("    torch.manual_seed(0)")
+            caller_lines: list[str] = []
             arg_names: list[str] = []
 
             for i, value in enumerate(args):
@@ -6088,7 +6126,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
 
                 # Add assignment lines with indentation
                 for line in _render_input_arg_assignment(var_name, value):
-                    output_lines.append(f"    {line}")
+                    caller_lines.append(f"    {line}")
+
+            output_lines.extend(["", "def helion_repro_caller():"])
+            output_lines.append("    torch.manual_seed(0)")
+            if values.import_line is not None:
+                output_lines.append(f"    {values.import_line}")
+            output_lines.extend(caller_lines)
 
             # Add return statement
             call_args = ", ".join(arg_names)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import json
 from types import SimpleNamespace
+from typing import Any
 from typing import cast
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._compiler.device_ir import GraphInfo
@@ -18,6 +20,7 @@ from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._compiler.device_ir import RolledReductionInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import control_flow_child_graph_ids
+from helion._compiler.roll_reduction import ReductionRoller
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
@@ -235,3 +238,46 @@ def test_apply_rolling_preserves_root_phase_metadata() -> None:
     assert rolled_root1.phase_index == 1
     assert device_ir.graphs[device_ir.root_ids[0]] is root0
     assert root0.phase_index == 0
+
+
+@pytest.mark.parametrize("rolls_topk", [False, True])
+def test_topk_rolls_where_the_backend_merges_chunks(rolls_topk: bool) -> None:
+    """A backend whose top-k merges across a reduction loop's chunks
+    (``Backend.rolls_topk``) rolls the top-k's dim like a reduction's; a sort
+    never rolls its dim, nor a top-k whose results span the dim again, nor a
+    top-k on any other backend."""
+    graph = torch.fx.Graph()
+    source = graph.placeholder("source")
+    source.meta["val"] = torch.empty(5, 9)
+    topk = graph.call_function(torch.ops.aten.topk.default, (source, 3, -1))
+    whole = graph.call_function(torch.ops.aten.topk.default, (source, 9, -1))
+    sort = graph.call_function(torch.ops.aten.sort.default, (source, -1))
+    env = SimpleNamespace(
+        get_block_id=lambda size: {5: 0, 9: 1}.get(size),
+        # A literal extent resolves to the reduction block of that extent.
+        resolve_block_id=lambda size: {9: 1}.get(size),
+        backend=SimpleNamespace(rolls_topk=lambda: rolls_topk),
+    )
+    roller = ReductionRoller(
+        cast("DeviceIR", None), cast("Any", SimpleNamespace(block_id=1, size=9)), {}
+    )
+    # Under dynamic shapes the rolled dim's size is symbolic: the results'
+    # literal extent still resolves to its block.
+    symbolic = ReductionRoller(
+        cast("DeviceIR", None),
+        cast("Any", SimpleNamespace(block_id=1, size=object())),
+        {},
+    )
+    with patch.object(CompileEnvironment, "current", return_value=env):
+        assert roller.is_reduction(topk) is rolls_topk
+        assert symbolic.is_reduction(topk) is rolls_topk
+        assert not symbolic.is_reduction(whole)
+        if rolls_topk:
+            assert roller.should_go_in_inner_graph(topk)
+        else:
+            with pytest.raises(NotImplementedError, match="selection axes"):
+                roller.should_go_in_inner_graph(topk)
+        for node in (whole, sort):
+            assert not roller.is_reduction(node)
+            with pytest.raises(NotImplementedError, match="selection axes"):
+                roller.should_go_in_inner_graph(node)

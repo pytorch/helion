@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 from dataclasses import dataclass
+import functools
 import logging
 import math
 import operator
@@ -26,6 +27,8 @@ from typing import NoReturn
 from typing import cast
 
 import torch
+
+from .arg_signature import scalar_of_cache_value
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -68,8 +71,9 @@ class CuteFastRelaunch:
     4. launches: a C-API ``JitExecutor`` is entered directly through its
        ``capi_func`` with a fastpath-owned copy of the packed ``void*``
        array it would build from ``exe_args`` on every call (the pointer
-       and stream slots are written into that copy in steps 2-3), and its
-       ``cuda_result`` is checked as ``run_compiled_program`` would; any
+       and stream slots are written into that copy in steps 2-3), and the
+       status that the entry leaves in the copy's own ``cuda_result`` cell
+       is checked as ``run_compiled_program`` checks the executor's; any
        other executor still goes through ``run_compiled_program``.
 
     Slot discovery is probe-verified at build time: tensor slots by
@@ -112,6 +116,7 @@ class CuteFastRelaunch:
         "pointer_slots",
         "raw_grid",
         "raw_kwargs",
+        "relaunch",
         "scalar_fast",
         "scalar_guards",
         "tensor_guard",
@@ -157,9 +162,7 @@ class CuteFastRelaunch:
             (
                 guard.index,
                 SCALAR_TYPES[guard.scalar_kind],
-                float.fromhex(cast("str", guard.scalar_value))
-                if guard.scalar_kind == "float"
-                else guard.scalar_value,
+                scalar_of_cache_value(guard.scalar_kind, guard.scalar_value),
             )
             for guard in scalar_guards
         )
@@ -220,6 +223,16 @@ class CuteFastRelaunch:
             self.capi_func = packed_launch.capi_func
             self.cuda_result = packed_launch.cuda_result
             self.cuda_error = packed_launch.cuda_error
+        # What ``launch`` runs, called with the state: this launch's own
+        # straight-line code where its shape allows (``compile_relaunch``),
+        # else the general method.  A plain function, and one that does not
+        # hold the state: a bound method here, or the state among the
+        # generated function's globals, would be a reference cycle, and
+        # dropping the state (``launch_caches.drop_relaunch_state``) would
+        # leave its executor to the cyclic collector.
+        self.relaunch: Callable[
+            [CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]
+        ] = compile_relaunch(self) or CuteFastRelaunch.launch_general
 
     def try_launch(
         self,
@@ -235,7 +248,7 @@ class CuteFastRelaunch:
             or compile_options != self.compile_options
         ):
             return FASTPATH_MISS
-        return self.launch(args)
+        return self.relaunch(self, args)
 
     def try_launch_raw(
         self,
@@ -251,18 +264,32 @@ class CuteFastRelaunch:
             or len(args) != self.arg_count
         ):
             return FASTPATH_MISS
-        return self.launch(args)
+        return self.relaunch(self, args)
 
     def launch(self, args: tuple[object, ...]) -> tuple[bool, object]:
         """Guards, then the relaunch, for a launch whose grid / block /
         options and argument count already matched."""
+        return self.relaunch(self, args)
+
+    def launch_general(
+        self, args: tuple[object, ...], guarded: bool | None = None
+    ) -> tuple[bool, object]:
+        """``launch`` for every shape of launch, read from the state at each
+        call (``relaunch`` is this method, or the code that
+        ``compile_relaunch`` writes for one shape).  ``guarded`` is the C++
+        guard's answer for ``args`` where the caller has asked it, so that a
+        launch asks it once."""
         # One C++ check of every tensor (``cxx_tensor_guards``); when it
-        # is absent or misses, the compiled metadata guard (dtype, shape,
-        # stride, device, compiled pointer alignment) decides.
-        cxx_check = self.cxx_check
-        if (
-            cxx_check is None or not cxx_check(*self.pick_tensors(args))
-        ) and not self.tensor_guard(args):
+        # is absent or misses (a negative view misses it, unless the caller
+        # excluded the Negative dispatch key, under which eager PyTorch reads
+        # the raw storage too; it is absent for a relaunch built while the key
+        # was included), the compiled metadata guard (dtype, shape,
+        # stride, device, not a negative view, compiled pointer alignment)
+        # decides.
+        if guarded is None:
+            cxx_check = self.cxx_check
+            guarded = cxx_check is not None and cxx_check(*self.pick_tensors(args))
+        if not guarded and not self.tensor_guard(args):
             return FASTPATH_MISS
         for position, (index, kind, value) in enumerate(self.scalar_fast):
             arg = args[index]
@@ -330,6 +357,123 @@ class CuteFastRelaunch:
             raise cast("Any", self.cuda_error)(error_code)
 
 
+def compile_relaunch(
+    state: CuteFastRelaunch,
+) -> Callable[[CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]] | None:
+    """``CuteFastRelaunch.launch_general`` as straight-line code for the
+    launch that ``state`` serves at every call: tensors that the C++ guard
+    accepts, scalars equal to the pinned ones, pointers poked into the
+    packed arguments of a C-API entry.  None for a state without the C++
+    guard or the packed arguments, or with an alias guard: those take the
+    general method.  The function takes the state as its first argument and
+    holds none of it but what the state itself holds (its lock, cells and
+    entry), so the two form no cycle.
+
+    The general method reads the launch's shape from the state at each
+    call: a loop over the scalars, the pointers gathered into a list and
+    tested through ``map``, a loop over the writers, an attribute of the
+    state per step.  For a memory-bound kernel of tens of microseconds that
+    is host time the device waits for.  Here the same steps are written out
+    for this state's tensors and scalars, in the general method's order and
+    with its answers: an argument that the C++ guard or a scalar's exact
+    comparison does not accept goes to the general method with the C++
+    guard's answer, and that method decides as before (the Python metadata
+    guard, a scalar's normalizing guard).  What a test or a caller may
+    replace after construction is still read at the call:
+    ``state.cxx_check`` and the stream accessor of ``torch._C``.
+    """
+    if (
+        state.cxx_check is None
+        or state.packed_args is None
+        or state.alias_guard is not None
+    ):
+        return None
+    namespace: dict[str, object] = {
+        "general": CuteFastRelaunch.launch_general,
+        "pick": state.pick_tensors,
+        "miss": FASTPATH_MISS,
+        "torch": torch,
+        "device_index": state.device_index,
+        "lock": state.lock,
+        "packed": state.packed_args,
+        "capi": state.capi_func,
+        "result": state.cuda_result,
+        "cuda_error": state.cuda_error,
+        "crash": raise_direct_launch_crash,
+        "copysign": math.copysign,
+        "hit_none": (True, None),
+        "hit_zero": (True, 0),
+    }
+    lines = [
+        "def relaunch(state, args):",
+        "    cxx_check = state.cxx_check",
+        "    if cxx_check is None or not cxx_check(*pick(args)):",
+        "        return general(state, args, False)",
+    ]
+    for position, (index, kind, value) in enumerate(state.scalar_fast):
+        namespace[f"kind{position}"] = kind
+        namespace[f"value{position}"] = value
+        test = (
+            f"type(scalar := args[{index}]) is not kind{position}"
+            f" or scalar != value{position}"
+        )
+        if kind is float and value == 0.0:
+            # -0.0 == 0.0, but a float travels by value and is pinned in the
+            # argument array: the sign of a zero must match too.
+            namespace[f"sign{position}"] = math.copysign(1.0, cast("float", value))
+            test += f" or copysign(1.0, scalar) != sign{position}"
+        lines += [f"    if {test}:", "        return general(state, args, True)"]
+    for position, index in enumerate(state.pointer_indices):
+        lines.append(f"    pointer{position} = args[{index}].data_ptr()")
+    # The compiled schema's pointer alignment (no pointer equality): one
+    # test for the pointers of each alignment.
+    aligned: dict[int, list[str]] = {}
+    for position, mask in enumerate(state.pointer_masks):
+        if mask:
+            aligned.setdefault(mask, []).append(f"pointer{position}")
+    if aligned:
+        tests = " or ".join(
+            f"({' | '.join(pointers)}) & {mask}" for mask, pointers in aligned.items()
+        )
+        lines += [f"    if {tests}:", "        return miss"]
+    lines += [
+        "    raw = torch._C._cuda_getCurrentRawStream(device_index)",
+        "    with lock:",
+    ]
+    for position, writer in state.pointer_writers:
+        namespace[f"writer{position}"] = writer
+        lines.append(f"        writer{position}.value = pointer{position}")
+    for position, slot in state.pointer_slots:
+        lines.append(f"        packed[{slot}] = pointer{position}")
+    lines += [
+        "        if raw != state.last_raw:",
+        "            for stream_writer in state.by_ref_writers:",
+        "                stream_writer.value = raw",
+        "            for stream_slot in state.by_val_slots:",
+        "                packed[stream_slot] = raw",
+        "            state.last_raw = raw",
+        "        try:",
+        "            capi(packed)",
+        "        except Exception as error:",
+        "            crash(error)",
+    ]
+    if state.cuda_result is None:
+        lines.append("    return hit_none")
+    else:
+        lines += [
+            "        error_code = result.value",
+            "    if error_code == 0:",
+            "        return hit_zero",
+            "    raise cuda_error(error_code)",
+        ]
+    exec("\n".join(lines), namespace)
+    # (Out of its own globals: a function that they name is a cycle too.)
+    return cast(
+        "Callable[[CuteFastRelaunch, tuple[object, ...]], tuple[bool, object]]",
+        namespace.pop("relaunch"),
+    )
+
+
 SCALAR_TYPES: dict[str, type] = {"bool": bool, "int": int, "float": float}
 
 
@@ -365,6 +509,13 @@ def cxx_tensor_guards(
     (a module's weight passed to a kernel) is guarded as one: it reads its
     metadata as a plain tensor does.  Any other subclass may answer for its
     metadata itself and stays with the Python guards, which ask it.
+
+    None, too, while the Negative dispatch key is included in thread-local
+    state: the guard records the keys after that state applies, so every
+    tensor's keys would carry Negative and a lazily negated view would pass
+    it on any later launch.  The Python guards check ``is_neg()`` instead.
+    (A guard built without the key misses every tensor under a later
+    inclusion, so the build is the only point to check.)
     """
     try:
         from torch._C._dynamo.guards import TensorGuards
@@ -372,6 +523,8 @@ def cxx_tensor_guards(
         return None
     tensors = [args[guard[0]] for guard in tensor_guards]
     if not tensors or not all(type(t) in CXX_GUARDED_TYPES for t in tensors):
+        return None
+    if torch._C._dispatch_tls_is_dispatch_key_included(torch._C.DispatchKey.Negative):
         return None
     try:
         # (The stub types the per-tensor lists as flat; the binding takes
@@ -403,6 +556,15 @@ class PackedLaunch:
     C entry point is invoked directly.  The copy is private: the executor's
     thread-local buffer is rewritten by any slow-path launch of the same
     kernel, which would otherwise clobber the cached scalar slots.
+
+    So is the cell that the entry writes the launch's CUDA status into
+    (``cuda_result``).  The executor has one cell for every thread, and the
+    relaunch reads the status after the entry has returned: a launch of the
+    same executor on another thread, which the relaunch's lock does not
+    hold back when it goes through ``run_compiled_program``, could write
+    its own status in between, and a failed launch would read as a
+    successful one.  ``cuda_error`` names a status as that method does, by
+    the runtime API's enumeration.
     """
 
     packed_args: object
@@ -422,18 +584,32 @@ def packed_launch(executor: object, exe_args: list[object]) -> object | None:
     if jit_executor is None or not isinstance(executor, jit_executor.JitExecutor):
         return None
     try:
-        create_cuda_runtime_error = sys.modules[
-            "cutlass.base_dsl.runtime.cuda"
-        ].create_cuda_runtime_error
+        runtime_cuda = sys.modules["cutlass.base_dsl.runtime.cuda"]
         source = executor._get_invoke_packed_args(list(exe_args))
         total = len(exe_args) + executor._num_extra_args
         packed_args = (ctypes.c_void_p * total)()
         ctypes.memmove(packed_args, source, ctypes.sizeof(ctypes.c_void_p) * total)
+        cuda_result = executor.cuda_result
+        if cuda_result is not None:
+            # The executor packs the address of its one status cell behind
+            # the arguments; the copy points that slot at a cell of its own.
+            slot = len(exe_args)
+            if packed_args[slot] != ctypes.addressof(cuda_result):
+                log.debug("CuTe direct C-API launch unavailable: no status slot")
+                return None
+            cuda_result = type(cuda_result)()
+            packed_args[slot] = ctypes.addressof(cuda_result)
         return PackedLaunch(
             packed_args=packed_args,
             capi_func=executor.capi_func,
-            cuda_result=executor.cuda_result,
-            cuda_error=create_cuda_runtime_error,
+            cuda_result=cuda_result,
+            # (As ``run_compiled_program`` raises it: the entry's status is
+            # the runtime API's, and the helper's default names the
+            # driver's.)
+            cuda_error=functools.partial(
+                runtime_cuda.create_cuda_runtime_error,
+                cuda_error_type=runtime_cuda.cudart.cudaError_t,
+            ),
         )
     except Exception:
         # A packing-internals change in cutlass gives up only the direct C
@@ -448,8 +624,11 @@ def compile_fastpath_tensor_guard(
     """Fold the per-tensor metadata checks into one straight-line expression.
 
     Same facts as the tuple form (dtype, shape, stride, device, compiled
-    pointer alignment); evaluating them as a single generated lambda avoids
-    the per-tensor loop and tuple unpacking on every relaunch.
+    pointer alignment), and that the tensor is not a lazily negated view,
+    whose data pointer holds its unnegated values (the slow path refuses one:
+    ``launcher._cute_refuse_negative_views``); evaluating them as a single
+    generated lambda avoids the per-tensor loop and tuple unpacking on every
+    relaunch.
     """
     namespace: dict[str, object] = {"Tensor": torch.Tensor}
     checks: list[str] = []
@@ -477,6 +656,7 @@ def compile_fastpath_tensor_guard(
             f"{tensor}.size() == shape_{index}",
             f"{tensor}.stride() == stride_{index}",
             f"{tensor}.device == device_{index}",
+            f"not {tensor}.is_neg()",
         ]
         if alignment > 1:
             item.append(f"{tensor}.data_ptr() % {int(alignment)} == 0")

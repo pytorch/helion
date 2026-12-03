@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shlex
+import struct as _standalone_struct
 import types
 from typing import TYPE_CHECKING
 from typing import Any
@@ -62,9 +63,27 @@ def _standalone_num_sm(device: torch.device, *, reserved_sms: int = 0) -> int:
     )
 
 
+# Frozen copies of ``helion.cdiv`` and ``helion.next_power_of_2``, which the
+# host code of a kernel may call (a test keeps them equal).
+def _standalone_cdiv(a: int, b: int) -> int:
+    return (a + b - 1) // b
+
+
+def _standalone_next_power_of_2(n: int) -> int:
+    if n <= 0:
+        return 1
+    return 1 << (n - 1).bit_length()
+
+
 helion = types.SimpleNamespace(
-    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm)
+    cdiv=_standalone_cdiv,
+    next_power_of_2=_standalone_next_power_of_2,
+    runtime=types.SimpleNamespace(get_num_sm=_standalone_num_sm),
 )
+
+
+def _standalone_float_key(value: float) -> object:
+    return _standalone_struct.pack("!d", value) if value != value else value.hex()
 
 
 def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
@@ -83,10 +102,13 @@ def _standalone_validate(arg: object, entry: tuple[Any, ...]) -> None:
     elif kind in ("constant", "scalar_constexpr"):
         expected = entry[-1]
         # Bools and floats match exactly, type included, like the launcher's
-        # constexpr keys: floats by ``hex``, to the sign of zero, with every
-        # NaN equal to every NaN.
+        # keys: floats by ``hex``, to the sign of zero, and a NaN, of which
+        # ``hex`` has neither the sign nor the payload, by its bits.  (A
+        # pinned NaN is ``float("nan")``: the export refuses any other.)
         if type(expected) is float:
-            mismatch = type(arg) is not float or arg.hex() != expected.hex()
+            mismatch = type(arg) is not float or _standalone_float_key(
+                arg
+            ) != _standalone_float_key(expected)
         elif type(expected) is bool:
             mismatch = type(arg) is not bool or arg != expected
         else:
@@ -279,6 +301,15 @@ def _default_cute_launcher(
         kind = entry[0]
         if kind == "tensor":
             assert isinstance(arg, torch.Tensor)
+            if arg.is_neg():
+                # The launch passes the data pointer, which holds the unnegated
+                # values (a tensor the host code reads only for its metadata
+                # never reaches here).
+                raise ValueError(
+                    "Argument is a negative view, whose data pointer holds the "
+                    "unnegated values: pass tensor.resolve_neg() (for a tensor the "
+                    "kernel writes, copy the result back into the view afterwards)"
+                )
             _, dtype, rank, shape, strides, alignment = entry
             devices.add(arg.device)
             launch_args.append(

@@ -13,6 +13,8 @@ from itertools import starmap
 import math
 import os
 from pathlib import Path
+import struct
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -27,11 +29,13 @@ from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.utils._pytree import tree_leaves
 
 from ...runtime.cute.arg_signature import normalize_scalar
+from ...runtime.cute.arg_signature import scalar_cache_value
 from ...runtime.cute.launch_descriptor import STAGED_OPERAND_ALIGNMENT
 from ...runtime.cute.launcher import _create_cute_wrapper
 from ...runtime.cute.launcher import _cute_kernel_param_is_constexpr
 from ...runtime.cute.launcher import _cute_staged_plan_operands
 from ..compile_environment import _replay_tensor_input_source
+from ..host_function import ReproValues
 from ..output_code_utils import _check_kernel_name_not_shadowed
 from ..output_code_utils import _GlobalToNonlocal
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
@@ -62,6 +66,18 @@ def _bound_names(statement: ast.stmt) -> set[str]:
             for target in targets
             for node in ast.walk(target)
             if isinstance(node, ast.Name)
+        }
+    if isinstance(statement, ast.Try):
+        # ``try: from ... import name`` / ``except ImportError: name = None``:
+        # whichever branch runs binds the names, so the statement is theirs.
+        blocks = (
+            statement.body,
+            *(handler.body for handler in statement.handlers),
+            statement.orelse,
+            statement.finalbody,
+        )
+        return {
+            name for block in blocks for inner in block for name in _bound_names(inner)
         }
     return set()
 
@@ -185,7 +201,10 @@ class _Helpers:
     def __init__(self) -> None:
         self.needed: dict[str, set[str]] = {}
         self.packages: dict[str, str | None] = {}
-        self.bindings: dict[str, dict[str, ast.stmt]] = {}
+        # The statements that bind a name of a helper module, in order: the
+        # last one that binds it whatever happens, and the ``try`` statements
+        # behind it, which may leave the name as it was.
+        self.bindings: dict[str, dict[str, list[ast.stmt]]] = {}
 
     def require(self, module_name: str, names: set[str]) -> str:
         if module_name in (
@@ -203,11 +222,14 @@ class _Helpers:
             self.packages[module_name] = module.__package__
             source = inspect.getsource(module)
             statements = ast.parse(source).body
-            self.bindings[module_name] = {
-                name: statement
-                for statement in statements
-                for name in _bound_names(statement)
-            }
+            bound: dict[str, list[ast.stmt]] = {}
+            for statement in statements:
+                for name in _bound_names(statement):
+                    if isinstance(statement, ast.Try):
+                        bound.setdefault(name, []).append(statement)
+                    else:
+                        bound[name] = [statement]
+            self.bindings[module_name] = bound
             self.needed[module_name] = set()
         bindings = self.bindings[module_name]
         pending = list(names)
@@ -220,9 +242,9 @@ class _Helpers:
                     f"Cannot export CuTe helper {module_name}.{name}"
                 )
             self.needed[module_name].add(name)
-            statement = bindings[name]
             pending.extend(
                 node.id
+                for statement in bindings[name]
                 for node in ast.walk(statement)
                 if isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
@@ -309,7 +331,11 @@ class _Helpers:
                 symbols = frozenset(self.needed[name])
                 if resolved.get(name) == symbols:
                     continue
-                selected = {self.bindings[name][symbol] for symbol in self.needed[name]}
+                selected = {
+                    statement
+                    for symbol in self.needed[name]
+                    for statement in self.bindings[name][symbol]
+                }
                 whole = ast.Module(
                     body=copy.deepcopy(
                         sorted(
@@ -443,12 +469,45 @@ def _argument_schema(
     raise NotImplementedError(f"Unsupported standalone CuTe argument type: {type(arg)}")
 
 
+def _constexpr_schema(arg: object) -> tuple[Any, ...]:
+    """The schema entry of a launch's Constexpr scalar, whose value the
+    launch wrapper holds: the launcher's own entry
+    (``ScalarArgFact.schema_entry``), with the scalar's cache value before
+    the value.  Two launches of one device function must have one schema
+    (``_capture_launches``), and the values alone do not tell ``0.0`` from
+    ``-0.0``, which are equal: the cache value does.
+
+    A float that no literal spells (an infinity, a NaN) is refused: the
+    launcher's wrapper reads such a value from its module's globals
+    (``_create_cute_wrapper``), and an export holds the wrapper's source
+    alone."""
+    kind, value = normalize_scalar(arg)
+    if kind == "float" and not math.isfinite(cast("float", value)):
+        raise NotImplementedError(
+            "Standalone CuTe export cannot write a non-finite Constexpr scalar"
+        )
+    return ("scalar_constexpr", kind, scalar_cache_value(kind, value), value)
+
+
+_NAN_BITS = struct.pack("!d", float("nan"))
+
+
 def _schema_repr(value: object) -> str:
-    """Render nested schemas as Python expressions, including non-finite floats."""
+    """Render nested schemas as Python expressions, including non-finite floats.
+
+    A NaN is written as ``float("nan")``, which is one NaN: a constant that
+    is a NaN of another sign or payload is refused, since the file would hold
+    another value than the one the kernel was exported with (the exported
+    launcher compares a call's NaN with the constant by its bits)."""
     if isinstance(value, tuple):
         items = ", ".join(_schema_repr(item) for item in value)
         return f"({items}{',' if len(value) == 1 else ''})"
     if isinstance(value, float):
+        if value != value and struct.pack("!d", value) != _NAN_BITS:
+            raise NotImplementedError(
+                "Standalone CuTe export cannot write the sign and payload of "
+                "a NaN constant"
+            )
         return constant_repr(value)
     return repr(value)
 
@@ -628,8 +687,7 @@ def _capture_launches(
         schema: list[tuple[Any, ...]] = []
         for index, arg in enumerate(args):
             if index < len(flags) and flags[index]:
-                kind, value = normalize_scalar(arg)
-                schema.append(("scalar_constexpr", kind, value, value))
+                schema.append(_constexpr_schema(arg))
             else:
                 schema.append(_argument_schema(arg, pointer_residues))
         _check_staged_operand_alignment(_cute_staged_plan_operands(kernel), schema)
@@ -830,7 +888,21 @@ def _fit_repro_call(
 ) -> None:
     """Fit the repro caller (``emit_repro_caller``) to the entry point: drop
     the arguments it omits and pass the hard-coded scalars their values
-    instead of placeholders."""
+    instead of placeholders, written as the caller writes its other values
+    (``ReproValues``: its variables have the parameters' names, which may be
+    ``float``)."""
+    values = ReproValues(
+        {
+            kernel_name,
+            *(
+                target.id
+                for statement in call.body
+                if isinstance(statement, ast.Assign)
+                for target in statement.targets
+                if isinstance(target, ast.Name)
+            ),
+        }
+    )
     body: list[ast.stmt] = []
     for statement in call.body:
         if (
@@ -841,7 +913,9 @@ def _fit_repro_call(
             if target.id in dropped:
                 continue
             if target.id in pinned:
-                statement.value = _constant_expr(pinned[target.id])
+                statement.value = ast.parse(
+                    values.render(pinned[target.id], repr), mode="eval"
+                ).body
         elif (
             isinstance(statement, ast.Expr)
             and isinstance(statement.value, ast.Call)
@@ -854,7 +928,25 @@ def _fit_repro_call(
                 if not (isinstance(arg, ast.Name) and arg.id in dropped)
             ]
         body.append(statement)
+    if values.import_line is not None:
+        unpack = ast.parse(values.import_line).body[0]
+        if not any(ast.dump(statement) == ast.dump(unpack) for statement in body):
+            body.insert(0, unpack)
     call.body = body
+
+
+def _module_identifiers(statements: list[ast.stmt]) -> set[str]:
+    """Every name of a module of ``statements``, in any of its scopes.
+    ``symtable`` has them all, also the ones that the syntax tree holds as
+    text (the name of ``except ... as``, a capture of ``match``)."""
+    module = ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[]))
+    tables = [symtable.symtable(ast.unparse(module), "<standalone>", "exec")]
+    names: set[str] = set()
+    while tables:
+        table = tables.pop()
+        names.update(table.get_identifiers())
+        tables.extend(table.get_children())
+    return names
 
 
 def build_standalone_code(
@@ -956,13 +1048,6 @@ def build_standalone_code(
         )
         for name, arg in kept
     )
-    host.body[:0] = [
-        *ast.parse(
-            f"_standalone_validate_args(({', '.join(name for name, _ in kept)},), "
-            f"{_schema_repr(argument_specs)})"
-        ).body,
-        *guards,
-    ]
     runtime_path = (
         Path(__file__).parents[2] / "runtime" / "cute" / "standalone_launcher.py"
     )
@@ -983,8 +1068,31 @@ def build_standalone_code(
         + "\n}"
     )
     import_lines[:] = [ast.unparse(statement) for statement in imports]
+    # The schema of the arguments is a value of the module, ahead of the
+    # kernel's definition and under a name that nothing in the module has.
+    # Written into the entry point, the constant of a hard-coded infinity,
+    # ``float('inf')``, would call a parameter that is named ``float``.
+    helper_statements = helpers.emit()
+    taken = _module_identifiers([*runtime, *helper_statements, *body, *wrappers])
+    schema_name = "_STANDALONE_ARGUMENTS"
+    while schema_name in taken:
+        schema_name += "_"
+    host.body[:0] = [
+        *ast.parse(
+            f"_standalone_validate_args(({', '.join(name for name, _ in kept)},), "
+            f"{schema_name})"
+        ).body,
+        *guards,
+    ]
     body_root = ast.Module(
-        body=[*runtime, *helpers.emit(), *body, *wrappers, *ast.parse(table).body],
+        body=[
+            *runtime,
+            *helper_statements,
+            *ast.parse(f"{schema_name} = {_schema_repr(argument_specs)}").body,
+            *body,
+            *wrappers,
+            *ast.parse(table).body,
+        ],
         type_ignores=[],
     )
     ast.fix_missing_locations(body_root)

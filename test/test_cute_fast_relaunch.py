@@ -136,6 +136,75 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
                 torch.testing.assert_close(add_pair(x, plain), x + plain)
                 self.assertEqual(hits, [True, False])
 
+    def test_negative_views_are_refused_on_every_launch(self) -> None:
+        """A lazily negated view (``torch._neg_view``) has its storage's data
+        pointer, which a CuTe launch passes, and its metadata, which the launch
+        caches key on.  A first launch refuses it, and so does a launch after a
+        plain call built the fast relaunch: the C++ check misses a negative view
+        and the Python guard does too, also when the C++ check is absent."""
+        add_pair = _make_add_pair()
+        x = torch.randn(256, device=DEVICE)
+        y = torch.randn_like(x)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, "negative view"):
+            add_pair(torch._neg_view(x), y)
+        torch.testing.assert_close(add_pair(x, y), x + y)
+        fastpath = _cute_kernel(add_pair.bind((x, y)))._helion_cute_fastpath  # type: ignore[attr-defined]
+        self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, "negative view"):
+            add_pair(x, torch._neg_view(y))
+        negative = (x, torch._neg_view(y), torch.empty_like(x))
+        self.assertFalse(fastpath.tensor_guard(negative))
+        # The kernel and its relaunch are shared with the other tests of the
+        # process (one module per source text): restore the C++ check.
+        with patch.object(fastpath, "cxx_check", None):
+            self.assertEqual(
+                fastpath.try_launch(
+                    negative, fastpath.grid, fastpath.block, fastpath.compile_options
+                ),
+                FASTPATH_MISS,
+            )
+        torch.testing.assert_close(add_pair(x, y), x + y)
+
+    def test_a_relaunch_built_under_an_included_negative_key_refuses_negative_views(
+        self,
+    ) -> None:
+        """Dynamo's C++ guard records each tensor's dispatch keys after the
+        thread-local state applies, so a relaunch built while the Negative key
+        is included would take a negative view for a plain tensor later.  Such
+        a relaunch keeps the Python guards alone, and a negative view is
+        refused outside the inclusion and inside it."""
+        add_pair = _make_add_pair()
+        x = torch.randn(256, device=DEVICE)
+        y = torch.randn_like(x)
+        torch.testing.assert_close(add_pair(x, y), x + y)
+        cute_kernel = _cute_kernel(add_pair.bind((x, y)))
+        # The kernel is shared with the other tests of the process: give it
+        # back its relaunch afterwards.
+        self.addCleanup(
+            setattr,
+            cute_kernel,
+            "_helion_cute_fastpath",
+            cute_kernel._helion_cute_fastpath,  # type: ignore[attr-defined]
+        )
+        # Rebuild the relaunch from a launch under the inclusion; fresh
+        # allocations miss the pointer-keyed launch cache.
+        cute_kernel._helion_cute_fastpath = None  # type: ignore[attr-defined]
+        a = torch.randn_like(x)
+        b = torch.randn_like(x)
+        with torch._C._IncludeDispatchKeyGuard(torch._C.DispatchKey.Negative):
+            torch.testing.assert_close(add_pair(a, b), a + b)
+        fastpath = cute_kernel._helion_cute_fastpath  # type: ignore[attr-defined]
+        self.assertIsInstance(fastpath, cute_launcher._CuteFastRelaunch)
+        self.assertIsNone(fastpath.cxx_check)
+        with self.assertRaisesRegex(helion.exc.BackendUnsupported, "negative view"):
+            add_pair(x, torch._neg_view(y))
+        with (
+            torch._C._IncludeDispatchKeyGuard(torch._C.DispatchKey.Negative),
+            self.assertRaisesRegex(helion.exc.BackendUnsupported, "negative view"),
+        ):
+            add_pair(x, torch._neg_view(y))
+        torch.testing.assert_close(add_pair(x, y), x + y)
+
     def test_host_code_runs_with_a_cuda_context_on_a_new_thread(self) -> None:
         """Launches that set function attributes need a current context; the
         first launch on a new thread, here of a module reloaded from the disk

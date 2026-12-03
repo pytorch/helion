@@ -496,7 +496,7 @@ class TestKernelArtifact(RefEagerTestDisabled, TestCase):
         namespace = {"torch": torch, "types": types}
         exec(
             dependency_free_runtime_source(
-                TritonBackend().dependency_free_launcher_info
+                TritonBackend().dependency_free_launcher_info, wrapper
             ),
             namespace,
         )

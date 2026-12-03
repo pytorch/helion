@@ -85,6 +85,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..._compiler.cute.paged_attention_partition_bounds import RECORD_COUNTER_BYTES
+from ..triton.launcher import stream_queue
 from .graph_lease import cuda_driver
 from .graph_lease import graph_lease_ended
 from .graph_lease import lease_capturing_graph
@@ -110,8 +111,10 @@ _THREAD_LOCAL = 1
 
 # Records and the bytes of each: what lays a buffer out.
 _Geometry = tuple[int, int]
-# A capture's buffer: device, stream, capture id and geometry.
-_Captured = tuple[int, int, int, _Geometry]
+# A capture's buffer: device, stream, capture id and geometry.  A stream
+# here and in the eager keys is its queue (``stream_queue``): the raw
+# handle, with the thread on CUDA's per-thread stream.
+_Captured = tuple[int, object, int, _Geometry]
 
 
 class _Workspaces:
@@ -127,7 +130,7 @@ class _Workspaces:
         self.lock = threading.Lock()
         # Keys end in the geometry, ``(ctas, record_bytes)``. In order of
         # last use, the most recent last.
-        self.eager: OrderedDict[tuple[int, int, _Geometry], torch.Tensor] = (
+        self.eager: OrderedDict[tuple[int, object, _Geometry], torch.Tensor] = (
             OrderedDict()
         )
         # A captured graph embeds the buffer's address, so the entry lives
@@ -153,7 +156,7 @@ def _zeroed(device: torch.device, geometry: _Geometry) -> torch.Tensor:
 
 
 def _eager_workspace(
-    state: _Workspaces, key: tuple[int, int, _Geometry], device: torch.device
+    state: _Workspaces, key: tuple[int, object, _Geometry], device: torch.device
 ) -> torch.Tensor:
     """A zeroed buffer for the stream of ``key``, which has none yet; the
     streams used least recently beyond ``EAGER_STREAMS`` lose theirs."""
@@ -165,7 +168,10 @@ def _eager_workspace(
         same = [other for other in state.eager if other[::2] == key[::2]]
         # An evicted buffer returns to the allocator's pool of the stream it
         # was used on, so its reuse is ordered behind any launch still
-        # running there.
+        # running there.  (Torch keeps one pool for CUDA's per-thread stream,
+        # whose queues are per thread: a buffer evicted there, by sixteen
+        # other threads that launched after its own, is ordered behind
+        # nothing.)
         evicted = [
             state.eager.pop(other)
             for other in same[: max(0, len(same) - EAGER_STREAMS)]
@@ -379,7 +385,11 @@ def paged_partition_workspace(
     if not _capturing(index):
         # The raw handle: constructing a Stream object costs more than the
         # rest of this lookup.
-        key = (index, torch._C._cuda_getCurrentRawStream(index), geometry)
+        key = (
+            index,
+            stream_queue(torch._C._cuda_getCurrentRawStream(index)),
+            geometry,
+        )
         with state.lock:
             workspace = state.eager.get(key)
             if workspace is not None:

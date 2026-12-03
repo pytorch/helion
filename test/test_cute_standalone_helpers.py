@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import ast
+import builtins
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import copy
 import dataclasses
 import importlib.util
 import inspect
 import math
+import struct
 import sys
 import textwrap
 import types
@@ -20,13 +23,19 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 import helion
 from helion._compiler.cute.standalone import _check_staged_operand_alignment
 from helion._compiler.cute.standalone import _concretize_needed_scalars
+from helion._compiler.cute.standalone import _constexpr_schema
 from helion._compiler.cute.standalone import _drop_parameters
 from helion._compiler.cute.standalone import _fit_repro_call
 from helion._compiler.cute.standalone import _Helpers
+from helion._compiler.cute.standalone import _module_identifiers
 from helion._compiler.cute.standalone import _pin_defaults
+from helion._compiler.cute.standalone import _schema_repr
+from helion._compiler.output_code_utils import _HOST_FUNCTIONS
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 import helion.language as hl
+from helion.runtime.cute import standalone_launcher
+from helion.runtime.cute.arg_signature import ScalarArgFact
 from helion.runtime.cute.arg_signature import normalize_scalar
 from helion.runtime.cute.standalone_launcher import _standalone_validate
 
@@ -101,6 +110,33 @@ def test_late_dependency_keeps_every_required_symbol(
         assert exported[consumer].consume() == 14
 
 
+def test_a_stream_queue_names_no_builtin_in_an_export(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exported module defines its kernel after the copied helpers, under
+    the kernel's own name, which may be a builtin's.  The key of a stream's
+    queue (the Triton launcher's ``stream_queue``, which the host helpers of
+    the CuTe runtime import) is made without naming a builtin, in a thread's
+    first call as well."""
+    helpers = _Helpers()
+    launcher = helpers.require("helion.runtime.triton.launcher", {"stream_queue"})
+    with _standalone_helpers(helpers, {}, monkeypatch) as exported:
+        stream_queue = exported[launcher].stream_queue
+
+        def taken(*args: object, **kwargs: object) -> None:
+            raise AssertionError("a copied helper named a builtin")
+
+        # Every builtin's name is the kernel's.
+        exported.update(
+            {name: taken for name in dir(builtins) if not name.startswith("_")}
+        )
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            mine = stream_queue(2)
+            theirs = worker.submit(stream_queue, 2).result()
+        assert stream_queue(2) == mine != theirs
+        assert stream_queue(7) == 7
+
+
 def test_shared_dependency_initializes_before_its_consumers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -135,6 +171,47 @@ def test_shared_dependency_initializes_before_its_consumers(
         assert exported[dependency].OFFSET == 5
         assert exported[left].value() == 6
         assert exported[right].value() == 7
+
+
+def test_a_name_that_a_try_statement_binds_is_exported_with_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # As ``reduce_helpers`` imports an optional part of the CuTe DSL.
+    sources = {
+        "helion._standalone_test_optional": """
+            try:
+                from math import no_such_function as fast
+            except ImportError:
+                fast = None
+
+            try:
+                from math import fsum as total
+            except ImportError:
+                from builtins import sum as total
+
+            FAST_AVAILABLE = fast is not None
+
+            # A default, and a ``try`` statement that binds the name only
+            # when its import succeeds: both statements are the name's.
+            exact = None
+            try:
+                from math import no_such_function as exact
+            except ImportError:
+                pass
+
+            def add(values):
+                if exact is not None:
+                    return exact(values)
+                return fast(values) if FAST_AVAILABLE else total(values)
+        """,
+    }
+    _load_helper_modules(sources, tmp_path, monkeypatch)
+    helpers = _Helpers()
+    optional = helpers.require("helion._standalone_test_optional", {"add"})
+
+    with _standalone_helpers(helpers, sources, monkeypatch) as exported:
+        assert exported[optional].FAST_AVAILABLE is False
+        assert exported[optional].add([0.5, 1.5]) == 2.0
 
 
 def test_dataclass_field_types_are_not_strings(
@@ -355,6 +432,59 @@ def test_unaliased_dotted_helion_import_is_rejected(
         helpers.emit()
 
 
+def test_standalone_launcher_holds_the_host_functions_of_helion() -> None:
+    """A kernel's host code may call ``helion.cdiv`` and
+    ``helion.next_power_of_2``, and an export keeps the calls as written. The
+    standalone launcher is Helion-free: its ``helion`` namespace holds copies
+    of the functions, which compute what the package's do."""
+    assert {fn.__name__ for fn in _HOST_FUNCTIONS} == {"cdiv", "next_power_of_2"}
+    exported = standalone_launcher.helion
+    for numerator in range(-3, 70):
+        assert exported.next_power_of_2(numerator) == helion.next_power_of_2(numerator)
+        for denominator in range(1, 9):
+            assert exported.cdiv(numerator, denominator) == helion.cdiv(
+                numerator, denominator
+            )
+
+
+def test_module_identifiers_include_names_held_as_text() -> None:
+    """The export puts the schema of its arguments under a name that nothing
+    in the module has. The syntax tree holds some names as text; one of them
+    in a host function would make the schema's name a variable of it."""
+    module = ast.parse(
+        "import os.path as located\n"
+        "def host(x, *rest, flag=None):\n"
+        "    global counted\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError as caught:\n"
+        "        pass\n"
+        "    match x:\n"
+        "        case [first, *others]:\n"
+        "            pass\n"
+        "        case {'key': value, **more}:\n"
+        "            pass\n"
+        "        case whole:\n"
+        "            pass\n"
+        "    return [item for item in rest]\n"
+    )
+    assert _module_identifiers(module.body) >= {
+        "located",
+        "host",
+        "x",
+        "rest",
+        "flag",
+        "counted",
+        "caught",
+        "first",
+        "others",
+        "value",
+        "more",
+        "whole",
+        "item",
+    }
+
+
 def test_under_aligned_staged_operands_are_refused() -> None:
     """The exported launcher cannot stage an under-aligned operand the way
     ``default_cute_launcher`` does, so export refuses one; an unstaged
@@ -386,27 +516,36 @@ def test_drop_parameters_keeps_defaults_aligned() -> None:
 
 def test_repro_caller_fits_the_entry_point() -> None:
     """The repro caller stops passing dropped callables and passes the
-    hard-coded scalars their values instead of placeholders."""
+    hard-coded scalars their values instead of placeholders. Its variables
+    have the parameters' names: the value of one named ``float`` is written
+    without that name."""
     call = ast.parse(
         textwrap.dedent("""
             def call():
                 from torch._dynamo.testing import rand_strided
-                x = rand_strided(size=(8,), stride=(1,), dtype=torch.float32, device='cuda')
+                x = rand_strided(size=(8,), stride=(1,), dtype=torch.float32, device='cpu')
                 fn = "UNSUPPORTED TYPE - REPLACE"
                 check = False
-                scale = 1.1
+                float = 1.1
                 shift = 1.1
-                kernel(x, fn, check, scale, shift)
+                kernel(x, fn, check, float, shift)
         """)
     ).body[0]
     assert isinstance(call, ast.FunctionDef)
-    _fit_repro_call(call, "kernel", {"fn"}, {"check": True, "scale": float("inf")})
+    _fit_repro_call(call, "kernel", {"fn"}, {"check": True, "float": -math.inf})
     lines = ast.unparse(call).splitlines()
     assert "    fn = 'UNSUPPORTED TYPE - REPLACE'" not in lines
     assert "    check = True" in lines
-    assert "    scale = float('inf')" in lines
     assert "    shift = 1.1" in lines
-    assert lines[-1] == "    kernel(x, check, scale, shift)"
+    assert lines[-1] == "    kernel(x, check, float, shift)"
+    seen = []
+    namespace = {"torch": torch, "kernel": lambda *args: seen.append(args[1:])}
+    exec(
+        compile(ast.Module(body=[call], type_ignores=[]), "<repro>", "exec"),
+        namespace,
+    )
+    namespace["call"]()
+    assert seen == [(True, -math.inf, 1.1)]
 
 
 def test_only_scalars_host_guards_need_are_made_concrete() -> None:
@@ -532,9 +671,49 @@ def test_pinned_scalars_default_to_their_values() -> None:
     )
 
 
+_PAYLOAD_NAN = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
+
+
+def test_a_nan_that_the_file_cannot_hold_is_not_exported() -> None:
+    """An export writes a NaN as ``float("nan")``, which is one NaN: a
+    constant that is a NaN of another sign or payload is refused, where the
+    file would hold another value than the kernel was exported with."""
+    assert _schema_repr((("constant", float("nan")),)) == (
+        """(('constant', float("nan")),)"""
+    )
+    function = ast.parse("def kernel(x, scale=1.0):\n    pass").body[0]
+    assert isinstance(function, ast.FunctionDef)
+    for value in (-float("nan"), _PAYLOAD_NAN):
+        assert value != value
+        with pytest.raises(NotImplementedError, match="sign and payload of a NaN"):
+            _schema_repr((("constant", value),))
+        with pytest.raises(NotImplementedError, match="sign and payload of a NaN"):
+            _pin_defaults(function, {"scale": value})
+    assert ast.unparse(function.args) == "x, scale=1.0"
+
+
+def test_a_non_finite_constexpr_scalar_is_not_exported() -> None:
+    """The launch wrapper holds a Constexpr scalar's value.  No literal
+    spells an infinity or a NaN, which the launcher's wrapper reads from its
+    globals: an export has the wrapper's source alone, and refuses."""
+    assert _constexpr_schema(7) == ("scalar_constexpr", "int", 7, 7)
+    assert _constexpr_schema(True) == ("scalar_constexpr", "bool", True, True)
+    # The launcher's own entry, with the cache value before the value: two
+    # launches of a device function must have one schema, and the values
+    # alone do not tell the two zeros apart.
+    for value in (2.5, 0.0, -0.0):
+        entry = ScalarArgFact(0, "float", value, is_constexpr=True).schema_entry()
+        assert _constexpr_schema(value) == entry
+        assert entry == ("scalar_constexpr", "float", value.hex(), value)
+    assert _constexpr_schema(0.0) != _constexpr_schema(-0.0)
+    for value in (float("inf"), -float("inf"), float("nan"), _PAYLOAD_NAN):
+        with pytest.raises(NotImplementedError, match="non-finite Constexpr scalar"):
+            _constexpr_schema(value)
+
+
 def test_float_constants_match_exactly() -> None:
-    """A pinned bool or float matches like the launcher's constexpr keys: by
-    type, and floats to the sign of zero, with every NaN matching NaN."""
+    """A pinned bool or float matches like the launcher's keys: by type,
+    floats to the sign of zero, and a NaN by its bits."""
     _standalone_validate(0.0, ("constant", 0.0))
     _standalone_validate(float("nan"), ("constant", float("nan")))
     _standalone_validate(True, ("constant", True))
@@ -546,6 +725,9 @@ def test_float_constants_match_exactly() -> None:
         (0, ("scalar_constexpr", "float", -0.0, -0.0)),
         (1, ("constant", True)),
         (1.0, ("constant", True)),
+        (-float("nan"), ("constant", float("nan"))),
+        (_PAYLOAD_NAN, ("constant", float("nan"))),
+        (float("inf"), ("constant", float("nan"))),
     ):
         with pytest.raises(ValueError, match="does not match the exported CuTe"):
             _standalone_validate(arg, entry)

@@ -13,6 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
+import struct
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -646,6 +647,12 @@ def cute_strided_warp_reduce_routing(
     own compiled launchers, so its launch traces the dispatcher whichever
     test ran first in the process."""
     _strided_warp_reduce_rows(inp, out, ref, reduction, fp32_redux)
+
+
+@cute.kernel
+def cute_store_constexpr_float(out, value: cutlass.Constexpr):
+    if cute.arch.thread_idx()[0] == 0:
+        out[0] = cutlass.Float64(value)
 
 
 @helion.kernel(backend="cute")
@@ -18210,6 +18217,32 @@ class TestCuteBackend(TestCase):
         self.assertEqual(ensure_arch.call_count, 1)
         self.assertEqual(first, ("launched", ("launch-arg", "stream")))
         self.assertEqual(second, first)
+
+    def test_cute_launcher_launches_a_constexpr_float_that_no_literal_spells(
+        self,
+    ) -> None:
+        """An infinity and a NaN are names in ``repr``, not literals, and no
+        literal has a NaN's sign and payload: the wrapper of such a Constexpr
+        float compiles, the kernel gets the value bit for bit, and an equal
+        value that is another float object finds its wrapper again."""
+        kernel = cute_store_constexpr_float
+        payload = struct.unpack("!d", bytes.fromhex("7ff8000000000001"))[0]
+        outs = []
+        for value in (float("inf"), -float("nan"), payload):
+            out = torch.zeros(1, dtype=torch.float64, device=DEVICE)
+            default_cute_launcher(kernel, (1,), out, value, block=(32, 1, 1))
+            self.assertEqual(struct.pack("!d", out.item()), struct.pack("!d", value))
+            outs.append(out)
+        wrappers = kernel._helion_cute_compiled_launchers
+        self.assertEqual(len(wrappers), 3)
+        # Another tensor, so that the launch is not one that was kept: the
+        # compiled wrapper is looked up by its schema.
+        out = torch.zeros(1, dtype=torch.float64, device=DEVICE)
+        default_cute_launcher(kernel, (1,), out, -float("nan"), block=(32, 1, 1))
+        self.assertEqual(
+            struct.pack("!d", out.item()), struct.pack("!d", -float("nan"))
+        )
+        self.assertEqual(len(wrappers), 3)
 
     def test_cute_launcher_constexpr_float_cache_distinguishes_signed_zero(
         self,

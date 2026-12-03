@@ -99,10 +99,38 @@ def test_pointwise(tmp_path: Path, layout: str) -> None:
         exported._pointwise(x[:1], 2.0)
     with pytest.raises(ValueError, match="scalar type"):
         exported._pointwise(x, 2)
+    with pytest.raises(ValueError, match="negative view"):
+        exported._pointwise(torch._neg_view(x), 2.0)
     if layout == "contiguous":
         with pytest.raises(ValueError, match="tensor layout"):
             exported._pointwise(torch.randn(129, device=DEVICE)[1:], 2.0)
         _check_new_thread_relaunch(exported, x)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _fill(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = 1.0
+    return out
+
+
+def test_negative_view_read_only_for_its_metadata(tmp_path: Path) -> None:
+    """An export refuses a negative view it launches (``test_pointwise``), as
+    the Helion launcher does, but not one whose metadata alone the host code
+    reads: ``_fill`` launches no pointer of ``x``."""
+    x = torch.randn(128, device=DEVICE)
+    bound = _fill.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    path = tmp_path / "native_fill.py"
+    path.write_text(code)
+    exported = _load(path)
+    negative = torch._neg_view(x)
+    torch.testing.assert_close(exported._fill(negative), torch.ones_like(x))
+    torch.testing.assert_close(_fill(negative), torch.ones_like(x))
 
 
 def _check_new_thread_relaunch(exported: ModuleType, x: torch.Tensor) -> None:
@@ -195,6 +223,65 @@ def test_only_host_branched_floats_are_hard_coded(
 
 
 @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _host_branch_on_float(x: torch.Tensor, float: float) -> torch.Tensor:  # noqa: A002
+    assert float > 0
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] * float
+    return out
+
+
+def test_hard_coded_parameter_named_float(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The export checks a call's arguments against a schema that holds the
+    scalars it hard-codes. The schema is a value of the module: written into
+    the entry point, an infinity's ``float('inf')`` would call the parameter
+    of a kernel that names one ``float``."""
+    monkeypatch.setenv("HELION_CUTE_EXPORT_HARDCODE_SCALARS", "1")
+    x = torch.randn(128, device=DEVICE)
+    bound = _host_branch_on_float.bind((x, math.inf))
+    path = tmp_path / "native_float.py"
+    path.write_text(
+        bound.to_code(
+            bound.config_spec.default_config(),
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+    )
+    exported = _load(path)
+    torch.testing.assert_close(
+        exported._host_branch_on_float(x, math.inf), x * math.inf, equal_nan=True
+    )
+    with pytest.raises(ValueError, match="constant"):
+        exported._host_branch_on_float(x, 2.0)
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+def _first_chunk(x: torch.Tensor) -> torch.Tensor:
+    n = helion.next_power_of_2(helion.cdiv(x.size(0), 3))
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(n):
+        out[tile] = x[tile]
+    return out
+
+
+def test_host_code_calls_functions_of_helion(tmp_path: Path) -> None:
+    """A kernel's host code may call ``helion.cdiv`` and
+    ``helion.next_power_of_2``. The export keeps the calls as written, and
+    the ``helion`` namespace of its launcher holds the two functions."""
+    x = torch.randn(100, device=DEVICE)
+    bound = _first_chunk.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    assert "helion.next_power_of_2(helion.cdiv(" in code
+    path = tmp_path / "native_first_chunk.py"
+    path.write_text(code)
+    torch.testing.assert_close(_load(path)._first_chunk(x), x[:64])
+
+
+@helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
 def _constant(x: torch.Tensor, scale: float) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size()):
@@ -221,6 +308,26 @@ def test_constant_guard(tmp_path: Path, scale: float) -> None:
     torch.testing.assert_close(exported._constant(x, scale), x * scale, equal_nan=True)
     with pytest.raises(ValueError, match="constant"):
         exported._constant(x, 3.0)
+
+
+def test_repro_caller_of_a_hard_coded_parameter_named_float(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The repro caller's variables have the parameters' names, and the
+    export passes a scalar that it hard-codes its value there: an infinity
+    is written without the name ``float``, which is the caller's variable."""
+    monkeypatch.setenv("HELION_CUTE_EXPORT_HARDCODE_SCALARS", "1")
+    x = torch.randn(128, device=DEVICE)
+    bound = _host_branch_on_float.bind((x, math.inf))
+    path = tmp_path / "native_float_repro.py"
+    path.write_text(
+        bound.to_code(
+            bound.config_spec.default_config(),
+            emit_repro_caller=True,
+            options=helion.OutputCodeOptions(allow_helion_deps=False),
+        )
+    )
+    _load(path).call()
 
 
 @pytest.mark.usefixtures("hinted_packets_render")
@@ -254,6 +361,34 @@ def test_sass_checked_kernels_are_not_exported() -> None:
     with pytest.raises(NotImplementedError, match="SASS"):
         bound.to_code(hinted, options=options)
     assert "_helion_cute_sass_checks" not in bound.to_code(plain, options=options)
+
+
+def test_reduction_helpers_bring_their_optional_import(tmp_path: Path) -> None:
+    """The helper that reduces within a warp reads a flag of its module,
+    which a ``try`` statement around an optional import of the CuTe DSL
+    decides: the export copies that statement with the names it binds."""
+
+    @helion.kernel(backend="cute", autotune_effort="none", static_shapes=True)
+    def _row_max(x: torch.Tensor) -> torch.Tensor:
+        m, n = x.size()
+        out = torch.empty([m], dtype=x.dtype, device=x.device)
+        for tile_m in hl.tile(m):
+            acc = hl.full([tile_m], -math.inf, dtype=x.dtype)
+            for tile_n in hl.tile(n):
+                acc = torch.maximum(acc, x[tile_m, tile_n].amax(-1))
+            out[tile_m] = acc
+        return out
+
+    x = torch.randn(64, 256, device=DEVICE)
+    bound = _row_max.bind((x,))
+    code = bound.to_code(
+        bound.config_spec.default_config(),
+        options=helion.OutputCodeOptions(allow_helion_deps=False),
+    )
+    assert "_REDUX_SYNC_AVAILABLE = prims is not None" in code
+    path = tmp_path / "native_row_max.py"
+    path.write_text(code)
+    torch.testing.assert_close(_load(path)._row_max(x), x.amax(-1))
 
 
 def test_dynamic_shapes_rejected() -> None:
@@ -618,7 +753,14 @@ def test_flex_attention_backward(
     assert not {"score_mod", "score_mod_bwd", "block_mask_mask_mod"} & set(names)
     validate = entry.body[0]
     assert isinstance(validate, ast.Expr) and isinstance(validate.value, ast.Call)
-    specs = dict(zip(names, ast.literal_eval(validate.value.args[1]), strict=True))
+    # The entry point names the schema, which is a value of the module.
+    schema = next(
+        node.value
+        for node in ast.parse(code).body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == ast.unparse(validate.value.args[1])
+    )
+    specs = dict(zip(names, ast.literal_eval(schema), strict=True))
     assert specs["enable_gqa"] == ("constant", False)
     assert specs["scale"] == ("scalar", "float")
     (tmp_path / "native_flex_bwd.py").write_text(code)

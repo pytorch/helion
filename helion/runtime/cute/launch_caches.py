@@ -8,7 +8,8 @@ through :func:`cute_cuda_graph` embeds the raw pointers of those entries, so
 :class:`CudaGraphResources` ties them to the graph's lifetime; raw
 ``torch.cuda.graph`` captures are retained conservatively.
 :func:`cuda_stream_capture_context` is the ``(stream, capture id)`` pair that
-isolates mutable or capture-owned launch tensors per stream.
+isolates mutable or capture-owned launch tensors per stream (per thread as
+well on CUDA's per-thread stream: the launcher's ``stream_queue``).
 :func:`drop_relaunch_state` forgets what a kernel keeps of its last launch.
 :func:`capture_may_be_active` tells code that runs at arbitrary points (a
 finalizer) whether a driver call could land in a capture, and
@@ -34,6 +35,7 @@ import weakref
 import torch
 
 from ... import exc
+from ..triton.launcher import stream_queue
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -47,7 +49,7 @@ LAUNCH_ARG_CACHE_LIMIT = 8
 GROUPED_STATIC_METADATA_CACHE_LIMIT = 8
 DYNAMIC_TENSORMAP_WORKSPACE_CACHE_LIMIT = 8
 
-GroupedLaunchContext = tuple[str, int | None, int, int | None]
+GroupedLaunchContext = tuple[str, int | None, object, int | None]
 
 # The attributes of a kernel object in which the launcher keeps the state of
 # its fast relaunch: the last launch's marshalled arguments with the compiled
@@ -413,8 +415,12 @@ class LaunchArgCacheEntry:
     owned_tensors: tuple[torch.Tensor, ...]
 
 
-def cuda_stream_capture_context(device: torch.device) -> tuple[int, int | None]:
-    """Return the current stream and its active capture ID, if any."""
+def cuda_stream_capture_context(device: torch.device) -> tuple[object, int | None]:
+    """Return the current stream and its active capture ID, if any.
+
+    The stream is a key for state kept per stream (``stream_queue``): its
+    raw handle, with the calling thread on CUDA's per-thread stream.
+    """
     cuda_runtime = importlib.import_module("cuda.bindings.runtime")
     with torch.cuda.device(device):
         stream_handle = int(torch.cuda.current_stream().cuda_stream)
@@ -429,9 +435,9 @@ def cuda_stream_capture_context(device: torch.device) -> tuple[int, int | None]:
             f"failed to query the CUDA stream capture context: {error}",
         )
     if status == cuda_runtime.cudaStreamCaptureStatus.cudaStreamCaptureStatusNone:
-        return stream_handle, None
+        return stream_queue(stream_handle), None
     if status == cuda_runtime.cudaStreamCaptureStatus.cudaStreamCaptureStatusActive:
-        return stream_handle, int(capture_info[2])
+        return stream_queue(stream_handle), int(capture_info[2])
     raise exc.BackendUnsupported(
         "cute", "the current CUDA stream capture has been invalidated"
     )

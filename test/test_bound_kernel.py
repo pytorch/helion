@@ -87,6 +87,17 @@ def get_num_sm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(config=helion.Config(block_sizes=[32]), static_shapes=False)
+def first_chunk(x: torch.Tensor) -> torch.Tensor:
+    """Host code that calls functions of ``helion`` on a size of the call. An
+    export keeps the calls as written."""
+    n = helion.next_power_of_2(helion.cdiv(x.size(0), 3))
+    out = torch.empty([n], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(n):
+        out[tile] = x[tile]
+    return out
+
+
 def _write(tmp: str, code: str) -> str:
     path = Path(tmp) / "generated.py"
     path.write_text(code)
@@ -152,11 +163,37 @@ class TestToCodeTriton(TestCase):
         self.assertNotIn("import helion", code)
         self.assertNotIn("from helion", code)
         self.assertIn("def default_launcher(", code)
+        self.assertIn(
+            "helion = types.SimpleNamespace(runtime=_make_helion_runtime())", code
+        )
+        self.assertIn("_default_launcher = helion.runtime.default_launcher", code)
+        self.assertIn("def add(", code)
+
+    def test_host_code_calls_functions_of_helion(self) -> None:
+        """A kernel's host code may call ``helion.cdiv`` and
+        ``helion.next_power_of_2``. The export keeps the calls as written, so
+        its ``helion`` namespace carries the two functions; the export of a
+        kernel that calls neither has the namespace as before."""
+        x = torch.randn([100], device=DEVICE)
+        code = first_chunk.bind((x,)).to_code(options=_FREE)
+        self.assertNotIn("import helion", code)
         self.assertIn("helion = _make_helion_namespace()", code)
         self.assertIn("def cdiv(", code)
         self.assertIn("def next_power_of_2(", code)
-        self.assertIn("_default_launcher = helion.runtime.default_launcher", code)
-        self.assertIn("def add(", code)
+        self.assertIn("helion.next_power_of_2(helion.cdiv(", code)
+        name = "exported_first_chunk"
+        with tempfile.TemporaryDirectory() as tmp:
+            exported = _import_code(code, name, tmp)
+            try:
+                for size, chunk in ((100, 64), (20, 8)):
+                    y = torch.randn([size], device=DEVICE)
+                    torch.testing.assert_close(exported.first_chunk(y), y[:chunk])
+            finally:
+                sys.modules.pop(name, None)
+        y = torch.randn([64, 64], device=DEVICE)
+        self.assertNotIn(
+            "_make_helion_namespace", add.bind((y, y)).to_code(options=_FREE)
+        )
 
     @pytest.mark.slow  # spawns an interpreter
     def test_standalone_runs_without_helion(self) -> None:
