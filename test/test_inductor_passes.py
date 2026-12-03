@@ -44,6 +44,7 @@ from helion._compiler.cute.backend import CuteBackend
 from helion._compiler.inductor_matmul import MatmulFacts
 from helion._testing import TestCase
 from helion._testing import skipIfPallasTpu
+from helion._testing import skipUnlessCuteAvailable
 from helion._testing import skipUnlessPackageMetadata
 from helion._testing.inductor_cpu import cuda_tensor
 from helion._testing.inductor_cpu import helion_sources
@@ -1611,6 +1612,27 @@ class TestLayoutSplit(TestCase):
         # int").
         s0 = sympy.Symbol("s0", integer=True, positive=True)
         self.assertIsNone(memory_order(c + 64 * r, [c, r], {c: 64, r: 4 * s0}))
+
+    @skipUnlessCuteAvailable("reads_runs() asks reads_reduction() under CuTe")
+    def test_reads_reduction_gives_up_past_its_cap(self):
+        # A sum over N and W of [4, 1024, 512] reads its 4 runs as a tile in
+        # one kernel; past READS_REDUCTION_NODES ops before it (80, a chain
+        # of x * 1.0001 + 0.5), reads_reduction() counts it as reading a
+        # reduction, and the sum takes the layout split.
+        def chain(n):
+            def fn(x):
+                for _ in range(n):
+                    x = x * 1.0001 + 0.5
+                return x.sum((0, 2))
+
+            return fn
+
+        x = cuda_tensor(4, 1024, 512)
+        (source,) = helion_sources(chain(4), x)
+        self.assertIn("for tile_x, tile_q in hl.tile([1024, 4]", source)
+        sources = helion_sources(chain(40), x)
+        self.assertEqual(len(sources), 2)
+        self.assertFalse(any("tile_q" in source for source in sources))
 
     def test_dynamic_cat_declines(self):
         # A cat over a dynamic dim and its sum: helion.inductor declines the

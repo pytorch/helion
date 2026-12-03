@@ -13,6 +13,7 @@ from torch._inductor import config as inductor_config
 from torch._inductor.choices import FusionScore
 from torch._inductor.choices import InductorChoices
 from torch._inductor.choices import Sortable
+from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
 from torch._inductor.ir import BaseView
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.ir import InputBuffer
@@ -43,6 +44,8 @@ from .._compiler.inductor_matmul import MatmulPlan
 from . import config
 from .codegen.kernel import RDIM_SEGMENT_MIN
 from .codegen.kernel import RDIM_SEGMENTS_MAX
+from .codegen.kernel import HelionKernel
+from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
 from .support import mix_order_split
@@ -54,7 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
-    from torch._inductor.codegen.simd_kernel_features import SIMDKernelFeatures
+    from torch._inductor.codegen.simd import SIMDScheduling
     from torch._inductor.ir import IRNode
     from torch._inductor.scheduler import Scheduler
 
@@ -77,33 +80,42 @@ LOOPED_REDUCTIONS = OrderedSet(
 
 # The longest rdim of an online-softmax reduction that the CuTe backend reads as
 # one block all the same, in a kernel that reads each rdim again after it
-# (rereads_softmax_rdim()): its max, its sum of exps and the rest each pass over
-# an rdim the autotuner can keep in registers (cute_reduction_reloads), or in a
+# (rereads_rdim()): its max, its sum of exps and the rest each pass over an rdim
+# the autotuner can keep in registers (cute_reduction_reloads), or in a
 # cluster's, where the loop reads it twice. Rdims of 262144 (a softmax over
 # [8192, 262144] bf16) are the longest measured faster so.
 PERSISTENT_SOFTMAX_RDIM = 2**18
+# The same for a Welford reduction, as a LayerNorm's var_mean before the pass
+# that normalizes each element: one block computes the mean, then the sum of
+# squared deviations from it and the normalized values, each over an rdim the
+# autotuner can keep in registers, where the loop reads the rdim twice (its
+# Welford pass, then the normalize pass). A LayerNorm with dropout over rdims
+# of 1536 ([4096, 1536] bf16, its RNG draws in the normalize pass) took half
+# the time of the loop (GB300).
+PERSISTENT_WELFORD_RDIM = 2**18
 
 
-def rereads_softmax_rdim(features: SIMDKernelFeatures) -> bool:
-    """Whether a kernel with an online softmax reads each rdim again after it:
-    another reduction over the rdim or a value of each element of it that
-    depends on the softmax's results, as the output of softmax(x, -1) or the
-    sum of it. Its loop then reads the rdim twice, where one block reads it
-    once; a kernel that only reduces the rdim, as cross-entropy's max and
-    log-sum-exp, reads it once either way, and one block of 262144 lanes is
-    slower than the loop for them. So does one that also writes a
-    value of each element the softmax's results do not reach, as the logits
-    y = x * 2 that a cross-entropy of y returns beside its loss: the loop
-    writes it in the pass that reduces the rdim."""
+def rereads_rdim(features: SIMDKernelFeatures, reduction_type: str) -> bool:
+    """Whether a kernel with a reduction of ``reduction_type`` (an online
+    softmax or a Welford reduction) reads each rdim again after it: another
+    reduction over the rdim or a value of each element of it that depends on
+    the reduction's results, as the output of softmax(x, -1) or the sum of it,
+    or a LayerNorm's normalized values. Its loop then reads the rdim twice,
+    where one block reads it once; a kernel that only reduces the rdim, as
+    cross-entropy's max and log-sum-exp, reads it once either way, and one
+    block of 262144 lanes is slower than the loop for them. So does one that
+    also writes a value of each element the reduction's results do not reach,
+    as the logits y = x * 2 that a cross-entropy of y returns beside its loss:
+    the loop writes it in the pass that reduces the rdim."""
     total = sympy.Mul(features.numel, features.reduction_numel)
     nodes = features.scheduler_nodes()
-    # The buffers the softmax's results reach, in kernel order: its own, then
+    # The buffers the reduction's results reach, in kernel order: its own, then
     # those of the nodes that read one of them.
     reached = OrderedSet(
         name
         for node in nodes
         if isinstance(node.node, ComputedBuffer)
-        and node.node.get_reduction_type() == "online_softmax_reduce"
+        and node.node.get_reduction_type() == reduction_type
         for name in node.get_buffer_names()
     )
     for node in nodes:
@@ -145,6 +157,18 @@ MIN_LAYOUT_SPLIT_VALUES = 2**20
 # values the split wins ([18, 512, 16, 16] 10.06 vs 7.58).
 WIDE_LAYOUT_SPLIT_VALUES = 2**21
 MAX_UNSPLIT_RDIM = 8192
+# The reductions HelionKernel reads as a tile of their runs (rdim_runs()):
+# those whose partials of the runs combine as their blocks' do.
+RUN_REDUCTIONS = OrderedSet(
+    [
+        torch.ops.aten.sum,
+        torch.ops.aten.mean,
+        torch.ops.aten.prod,
+        torch.ops.aten.amax,
+        torch.ops.aten.amin,
+        torch.ops.aten.any,
+    ]
+)
 
 # The most chunks a layout split takes where no count of them is within a
 # factor of 2 of Inductor's split, as a multiple of that split
@@ -766,15 +790,37 @@ def looped_split_first_kernel(node: BaseSchedulerNode) -> bool:
     )
 
 
+def reads_long_runs(node: BaseSchedulerNode) -> bool:
+    """Whether `node` holds reductions whose kernel reads their runs as a
+    tile, runs of more than UNROLLED_RDIM_MAX values that it reads in a loop
+    or in a block Helion rolls, as a looped split's first kernel reads its
+    chunks: HelionKernel.rdim_runs(), asked of the kernel of the nodes of
+    `node` (a kernel with a Welford or an argmax reads the flat rdim)."""
+    if not node.is_reduction() or isinstance(node, FusedMixOrderReductions):
+        return False
+    # masked_into_looped_split() asks on a CUDA device with cuda_backend
+    # "helion": HelionScheduling, a SIMD backend, whose group is the node's
+    # numel and reduction numel.
+    scheduling = cast(
+        "SIMDScheduling", V.graph.scheduler.get_backend(node.get_device())
+    )
+    numel, rnumel = cast("tuple[sympy.Expr, sympy.Expr]", node.group[1])
+    node_schedule = scheduling.generate_node_schedule(node.get_nodes(), numel, rnumel)
+    features = SIMDKernelFeatures(node_schedule, numel, rnumel)
+    runs = HelionKernel.rdim_runs(features)
+    return runs is not None and runs[1] > UNROLLED_RDIM_MAX
+
+
 def masked_into_looped_split(
     node1: BaseSchedulerNode, node2: BaseSchedulerNode
 ) -> bool:
     """Whether fusing node1 and node2 puts the cat of equal parts a pointwise
-    node computes under masks (segments_masked_parts()) into a split's first
-    kernel that loops over its chunks (looped_split_first_kernel()). The
-    pointwise kernel emits a cat's equal parts as segments of their axis,
-    whose loads carry no mask and serve every part
-    (HelionScheduling.with_pointwise_segments()); the loop
+    node computes under masks (segments_masked_parts()) into a reduction
+    kernel that loops over chunks or runs of more than UNROLLED_RDIM_MAX
+    values, a split's first kernel (looped_split_first_kernel()) or a
+    reduction over runs (reads_long_runs()). The pointwise kernel emits a
+    cat's equal parts as segments of their axis, whose loads carry no mask
+    and serve every part (HelionScheduling.with_pointwise_segments()); the loop
     evaluates each part's masked loads per element, and each part's own:
     sum_9680481803dd's GLU backward, the cat of two [4, 64, 95696] halves
     computed from three inputs and its sum over N and W, took 100.9 us in one
@@ -782,9 +828,14 @@ def masked_into_looped_split(
     11.0 us for the split's first kernel reading its output (GB300). A
     persistent first kernel, of chunks of up to UNROLLED_RDIM_MAX, emits the
     parts as segments too: sum_456bcf55ec29's cat of two [4, 1024, 372]
-    halves stays in its split's first kernel. A pad's source, or a cat of
-    unequal parts, keeps its masked loads in a kernel of its own as well, and
-    fuses: the loop then saves the pass that reads its output back."""
+    halves stays in its split's first kernel. A reduction over runs reads
+    them the same way: the GLU backward of sum_39ea00f83135, the cat of two
+    [4, 256, 5802] halves and its sum over N and W, took 29.1 us with the cat
+    in the kernel that reads the 4 runs of 5802 of each channel as a tile,
+    where the layout split's first kernel had taken 24.06 us with it. A
+    pad's source, or a cat of unequal parts, keeps its masked loads in a
+    kernel of its own as well, and fuses: the loop then saves the pass that
+    reads its output back."""
     # HelionChoices handles every compile once helion.inductor is imported:
     # stock Inductor keeps its fusion.
     device = node1.get_device()
@@ -794,9 +845,60 @@ def masked_into_looped_split(
         and inductor_config.cuda_backend == "helion"
     ):
         return False
-    return (segments_masked_parts(node1) and looped_split_first_kernel(node2)) or (
-        segments_masked_parts(node2) and looped_split_first_kernel(node1)
+    return any(
+        segments_masked_parts(pointwise)
+        and (looped_split_first_kernel(reduction) or reads_long_runs(reduction))
+        for pointwise, reduction in ((node1, node2), (node2, node1))
     )
+
+
+# The aten reductions of a post-grad graph (reads_reduction()).
+REDUCTIONS_OF_GRAPH = OrderedSet(
+    [
+        *RUN_REDUCTIONS,
+        torch.ops.aten.var,
+        torch.ops.aten.var_mean,
+        torch.ops.aten.std,
+        torch.ops.aten.std_mean,
+        torch.ops.aten.max,
+        torch.ops.aten.min,
+        torch.ops.aten.argmax,
+        torch.ops.aten.argmin,
+        torch.ops.aten.logsumexp,
+        torch.ops.prims.var,
+    ]
+)
+# The FX nodes reads_reduction() looks through before it gives up (and
+# answers yes).
+READS_REDUCTION_NODES = 64
+
+
+def reads_reduction(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` computes on the result of a reduction: one
+    among the nodes its inputs are computed from, followed through up to
+    READS_REDUCTION_NODES nodes (a graph that has more counts as one that
+    does)."""
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    stack = list(node.all_input_nodes)
+    while stack:
+        current = stack.pop()
+        if current in seen or current.op != "call_function":
+            continue
+        if len(seen) >= READS_REDUCTION_NODES:
+            # Past the cap, as 80 ops (x * 1.0001 + 0.5, 40 times) before
+            # x.sum((0, 2)) of [4, 1024, 512]: counted as reading one, the
+            # sum takes the layout split's two kernels, where the walk to its
+            # end would find none and read the runs as a tile in one kernel.
+            return True
+        seen.add(current)
+        target = current.target
+        if (
+            isinstance(target, torch._ops.OpOverload)
+            and target.overloadpacket in REDUCTIONS_OF_GRAPH
+        ):
+            return True
+        stack.extend(current.all_input_nodes)
+    return False
 
 
 class HelionChoices(InductorChoices):
@@ -1030,12 +1132,12 @@ class HelionChoices(InductorChoices):
         test_split_reduction_loops); a chunk past UNROLLED_RDIM_MAX that no
         input's full rdim names loops anyway
         (HelionScheduling.create_kernel_choices()). With the CuTe backend, an
-        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM is one block all
-        the same in a kernel that reads
-        each rdim again after it (rereads_softmax_rdim()), which the autotuner can
-        keep in registers across those passes; a kernel that only reduces the
-        rdim, as cross-entropy's, keeps the loop, which reads it once. Other
-        devices and backends keep Triton's rule, and
+        online-softmax rdim of up to PERSISTENT_SOFTMAX_RDIM, and a Welford rdim
+        of up to PERSISTENT_WELFORD_RDIM, is one block all the same in a kernel
+        that reads each rdim again after it (rereads_rdim()), which the
+        autotuner can keep in registers across those passes; a kernel that only
+        reduces the rdim, as cross-entropy's, keeps the loop, which reads it
+        once. Other devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
         keeps an rdim it cannot write as one block in a loop, whatever this says
         (names_rdim()), and so does an rdim past UNROLLED_RDIM_MAX that no
@@ -1054,14 +1156,15 @@ class HelionChoices(InductorChoices):
             and not cooperative_reduction
         ):
             looped = LOOPED_REDUCTIONS
-            if (
-                config.backend == "cute"
-                and V.graph.sizevars.statically_known_leq(
-                    features.reduction_numel, PERSISTENT_SOFTMAX_RDIM
-                )
-                and rereads_softmax_rdim(features)
-            ):
-                looped = looped - OrderedSet(["online_softmax_reduce"])
+            if config.backend == "cute":
+                for reduction_type, longest in (
+                    ("online_softmax_reduce", PERSISTENT_SOFTMAX_RDIM),
+                    ("welford_reduce", PERSISTENT_WELFORD_RDIM),
+                ):
+                    if V.graph.sizevars.statically_known_leq(
+                        features.reduction_numel, longest
+                    ) and rereads_rdim(features, reduction_type):
+                        looped = looped - OrderedSet([reduction_type])
             if not any(
                 isinstance(node.node, ComputedBuffer)
                 and (
@@ -1141,8 +1244,8 @@ class HelionChoices(InductorChoices):
         pointwise node and a reduction that access a buffer in different
         orders share no data either until the pointwise node is reindexed onto
         the reduction's loops (reindex_onto_reduction()). A pointwise node
-        computing a cat of equal parts stays out of a split's first kernel
-        that loops over its chunks (masked_into_looped_split())."""
+        computing a cat of equal parts stays out of a reduction kernel that
+        loops over long chunks or runs (masked_into_looped_split())."""
         if masked_into_looped_split(node1, node2):
             return False
         if HelionChoices.mix_order_reductions(node1, node2):
@@ -1225,7 +1328,10 @@ class HelionChoices(InductorChoices):
         layout = HelionChoices.layout_split(reduction_numel_hint, numel_hint, split)
         if layout is not None and (
             split > 1
-            or HelionChoices.layout_split_pays(reduction_numel_hint, numel_hint)
+            or (
+                HelionChoices.layout_split_pays(reduction_numel_hint, numel_hint)
+                and not HelionChoices.reads_runs(layout)
+            )
         ):
             return layout
         if split <= 1 or reduction_numel_hint % split == 0:
@@ -1254,6 +1360,32 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
+    def reads_runs(runs: int) -> bool:
+        """Whether the reduction V.graph.current_node lowers, over `runs` runs
+        of its input (layout_split()), is one HelionKernel reads as a tile of
+        its runs (HelionKernel.rdim_runs()): a sum, mean, prod, amax, amin or
+        any over at most REDUCTION_RUNS_MAX runs. Where Inductor would not split
+        such a reduction and the layout split would pay (layout_split_pays()),
+        it keeps its one kernel rather than take the layout split: the sum over
+        N and W of a [4, 1024, 364] bf16 tensor beside its masked copy (Demucs's
+        sum_a05c10ed018a, whose 1.5M values over rdims of 1456
+        layout_split_pays() now leaves unsplit under the CuTe backend before
+        this is asked) read the runs side by side in one kernel of 2.30 us on a
+        GB300, where the split's two kernels took 1.82 and 1.09 us and a launch.
+        Under the CuTe backend, not one whose input reads another reduction (the
+        sum of (x - x.mean(...)) ** 2, a variance): HelionKernel.rdim_runs()
+        leaves such a kernel to the flat rdim there, and the layout split, where
+        it pays, reads its runs as views."""
+        node = V.graph.current_node
+        return (
+            runs <= REDUCTION_RUNS_MAX
+            and node is not None
+            and isinstance(node.target, torch._ops.OpOverload)
+            and node.target.overloadpacket in RUN_REDUCTIONS
+            and not (config.backend == "cute" and reads_reduction(node))
+        )
+
+    @staticmethod
     def layout_split(reduction_numel: int, numel: int, split: int) -> int | None:
         """The split of the reduction V.graph.current_node lowers into chunks
         of one contiguous run of its input each (contiguous_run()), as
@@ -1270,13 +1402,15 @@ class HelionChoices(InductorChoices):
 
         rather than in0[3136*tile_x + 802816*(tile_r.index // 3136) + ...],
         whose division and remainder keep the loads from being vectors. The
-        split is asked of whether Inductor would split (Helion cannot reduce
-        over N and H * W apart in one kernel; reduction_split_factor() takes
-        it where Inductor would not only where layout_split_pays()), but not
-        of the second reduction, over the partials, nor of another reduction
-        than the node's own: None then, and when the run is the whole
-        reduction (a contiguous rdim), shorter than MIN_SPLIT_RUN, or the
-        input's layout is not static.
+        split is asked of whether Inductor would split (one kernel reduces
+        over N and H * W apart only as a tile of their runs,
+        HelionKernel.rdim_runs(); reduction_split_factor() takes the split
+        where Inductor would not only where layout_split_pays(), and not
+        where the kernel reads the runs as that tile,
+        reads_runs()), but not of the second reduction, over the partials,
+        nor of another reduction than the node's own: None then, and when the
+        run is the whole reduction (a contiguous rdim), shorter than
+        MIN_SPLIT_RUN, or the input's layout is not static.
 
         Where Inductor's `split` asks for more chunks than there are runs,
         each run is cut into equal pieces (split_runs()): the first kernel
