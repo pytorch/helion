@@ -68,6 +68,7 @@ from ...tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from ...tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ...tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
@@ -399,6 +400,42 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
         )
         return Config(**values)
+
+    @staticmethod
+    def _batched_aligned_n_default(state: CuteTcgen05Config) -> Config | None:
+        """The 16-bit pair at the clipped aligned width a batch of matrices
+        runs best (``facts.batched_aligned_n_lead``), at its deepest AB ring
+        and batches slowest (``facts._dense_aligned_n_proved_plans``), where
+        the batched pair-tile model prices it
+        ``TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN`` ahead of every reference width
+        (the power-of-two ones and the aligned widths that divide N) in the
+        regime that model was measured in: an HBM-bound tile at a width the
+        seeds take (``dense_aligned_n.batched_aligned_n_default_tile``, the
+        tiles the lead ranks). The family pins its own CTA
+        pair (``tcgen05_cluster_m=2`` with ``tcgen05_tile_n``), which the
+        search samples whatever its power-of-two pairs' cluster choices.
+        bf16 32 x [128, 4096] transposed products of K = 4096
+        (out[i].T of 32 x 4096x128x4096) run 832 tiles of 128x160, 10.95
+        waves of 76 pairs (modeled 1.019 ahead of 128- and 256-wide tiles):
+        GB300, one process, in us (burst / sustained), the 160-wide pair at
+        twelve AB stages 165.85 / 165.04 (QuACK 165.47 / 164.60, cuBLAS
+        168.41 / 166.51), at eight 175.93 / 175.06, the 256-wide pair 168.91
+        / 166.66; the one-CTA 128x128 tile the default took before was not
+        timed. A compute-bound tile stays with the generic choice below, as
+        the rank-2 aligned-N seeds take a clipped width only from
+        ``TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN``."""
+        lead = facts.batched_aligned_n_lead(state)
+        if lead is None or lead[1] < TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN:
+            return None
+        plan = next(facts._dense_aligned_n_proved_plans(state, lead[0]), None)
+        if plan is None:
+            return None
+        values, proved = plan
+        return Config(
+            **_promoted_values(
+                Config.from_dict(values | {"tcgen05_ab_stages": proved.max_ab_stages})
+            )
+        )
 
     @staticmethod
     def _edge_k_tail_default(state: CuteTcgen05Config) -> Config | None:
@@ -1332,11 +1369,15 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             if one_cta_tile is not None:
                 return one_cta_tile
             return cls._split_k_default(env, m, n, k)
+        batched_aligned_n = cls._batched_aligned_n_default(state)
+        if batched_aligned_n is not None:
+            return batched_aligned_n
         constraints = state.cluster_m2_search_constraints
         if (
             constraints is not None
             and constraints.allow_edge_k_tail_family
             and state.dense_gemm_facts is not None
+            and state.dense_gemm_facts.batch is None
             and state.dense_gemm_facts.plain_epilogue
         ):
             # The edge + K-tail family proves its own schedule (no paired-
@@ -1363,11 +1404,18 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         best: tuple[tuple[float, int, int], Config, int] | None = None
         best_tile = (0, 0, 0)
         one_cta = cls._one_cta_candidates(env, m, n, k)
+        dense = state.dense_gemm_facts
         for seed in [
             *seeds.autotune_seed_configs(state),
             *one_cta,
             *cls._pair_m_edge_candidate(env, m, n, k),
-            *seeds.dense_aligned_n_seed_configs(state),
+            # (a batch's aligned widths are the default's only in the regime
+            # the batched model was measured in: ``_batched_aligned_n_default``)
+            *(
+                seeds.dense_aligned_n_seed_configs(state)
+                if dense is None or dense.batch is None
+                else ()
+            ),
         ]:
             values: dict[str, Any] = seed.config
             view = _promotable_seed_view(state, values)

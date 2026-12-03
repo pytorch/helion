@@ -1518,6 +1518,34 @@ class TestMatmulPlan(TestCase):
         self.assertIsNone(expanded.stage[1])
         self.assertIsNotNone(strided.stage[1])
 
+    def test_bmm_transposes_where_its_long_side_tiles_finer(self):
+        # A batch of 32 4096x128x4096 products over a row-major a and an
+        # N-major b: as written 512 pair tiles of 256x128 are 6.74 waves of
+        # GB300's 76 SM pairs, transposed 832 of 128x160 are 10.95
+        # (tcgen05_transposes_wave_quantized_batched_product); B200's 74
+        # pairs fill 6.92 waves as written.
+        def transposes(sm_count, a_strides=(4096 * 4096, 4096, 1)):
+            return inductor_plan.matmul_plan(
+                MatmulFacts(
+                    dtype=torch.bfloat16,
+                    out_dtype=torch.bfloat16,
+                    tf32=False,
+                    major=10,
+                    sm_count=sm_count,
+                    rank=3,
+                    batch=32,
+                    m=4096,
+                    n=128,
+                    k=4096,
+                    a_strides=a_strides,
+                    b_strides=(4096 * 128, 128, 1),
+                )
+            ).transpose
+
+        self.assertTrue(transposes(152))
+        self.assertFalse(transposes(148))
+        self.assertFalse(transposes(152, a_strides=(4096 * 4096, 1, 4096)))
+
 
 class TestWelfordMerges(TestCase):
     def test_looped_var_mean_carries_its_merges(self):

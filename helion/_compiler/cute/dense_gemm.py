@@ -44,6 +44,15 @@ class DenseGemmFacts:
     # producer's partitions): its grid has a third, leading axis, whose
     # loop order the family leaves as the kernel has it.
     leading_batch: bool = False
+    # The matrices of a batched GEMM (``hl.tile([batch, m, n])`` over rank-3
+    # operands; ``shape`` is one matrix's), None for a rank-2 GEMM: its tiles
+    # stop at each matrix's edges, as the batch is its own TMA dim.
+    batch: int | None = None
+
+    @property
+    def matrices(self) -> int:
+        """The matrices the grid tiles (1 for a rank-2 GEMM)."""
+        return 1 if self.batch is None else self.batch
 
 
 def _scale_view_supported(
@@ -76,7 +85,12 @@ def prove_dense_gemm_facts(
 ) -> DenseGemmFacts | None:
     """``leading_batch``: the split-K workspace producer's batch of
     partition GEMMs (``prove_full_tile_schedule_facts``), the facts those of
-    one matrix of the batch."""
+    one matrix of the batch. A batched GEMM of rank-3 operands takes
+    ``prove_batched_dense_gemm_facts``'."""
+    if not leading_batch:
+        batched = prove_batched_dense_gemm_facts(gemm)
+        if batched is not None:
+            return batched
     # A 16-bit pair may also store FP32 (a weight gradient's accumulator);
     # its C ring is priced at the stored width.
     base = prove_full_tile_schedule_facts(
@@ -147,4 +161,52 @@ def prove_dense_gemm_facts(
         plain_epilogue=not gemm.chain.steps,
         rhs_k_major=base.rhs_k_major,
         leading_batch=leading_batch,
+    )
+
+
+def prove_batched_dense_gemm_facts(gemm: NativeGemm | None) -> DenseGemmFacts | None:
+    """The facts of a plain batched 16-bit GEMM: rank-3 operands and output
+    over one leading passthrough axis (the batch), each matrix a dense MMA
+    whose accumulator is converted and stored once."""
+    if gemm is None or not gemm.owns_output_ring or gemm.chain.steps:
+        return None
+    operands = gemm.candidate.operands
+    lhs = operands.lhs.source_fake
+    rhs = operands.rhs.source_fake
+    output = gemm.output
+    if (
+        not operands.has_leading_passthrough
+        or (operands.m_block_id, operands.n_block_id, operands.k_block_id) != gemm.axes
+        or lhs.ndim != 3
+        or rhs.ndim != 3
+        or output.ndim != 3
+        or lhs.dtype not in (torch.float16, torch.bfloat16)
+        or rhs.dtype != lhs.dtype
+        or output.dtype != lhs.dtype
+        or operands.lhs.matrix_major not in ("row", "col")
+        or operands.rhs.matrix_major not in ("row", "col")
+        or operands.lhs.source_to_logical_order is not None
+        or operands.rhs.source_to_logical_order is not None
+        or operands.rhs.rhs_is_grouped
+        or tuple(output.shape[1:]) != gemm.shape[:2]
+        or not lhs.shape[0] == rhs.shape[0] == output.shape[0]
+        or type(output.shape[0]) is not int
+        or output.shape[0] < 1
+        # each matrix its own operands (an operand expanded over the batch
+        # reads one matrix for all, which the batched tile model would
+        # price once per matrix)
+        or (output.shape[0] > 1 and min(lhs.stride(0), rhs.stride(0)) <= 0)
+    ):
+        return None
+    capacity = target_facts.per_cta_smem_capacity_bytes(lhs.device)
+    return DenseGemmFacts(
+        gemm.axes,
+        gemm.shape,
+        lhs.dtype,
+        capacity,
+        output_dtype=output.dtype,
+        output_column_major=gemm.candidate.output_column_major,
+        plain_epilogue=True,
+        rhs_k_major=operands.rhs.matrix_major == "col",
+        batch=output.shape[0],
     )

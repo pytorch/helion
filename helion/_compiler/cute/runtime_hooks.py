@@ -127,6 +127,9 @@ def record_host_structural_facts(
     config_spec.tcgen05.split_k_flat_edge_tma = (
         CompileEnvironment.current().settings.cute_flat_edge_tma
     )
+    config_spec.tcgen05.flat_edge_tma = (
+        CompileEnvironment.current().settings.cute_flat_edge_tma
+    )
     config_spec.tcgen05.split_k_reduction = (
         CompileEnvironment.current().settings.split_k_reduction
     )

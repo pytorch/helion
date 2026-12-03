@@ -192,9 +192,11 @@ def _producer_source(
             # runs a plain GEMM's: the producer's 256x192 pair renders
             #     tiled_mma = make_trivial_tiled_mma(..., CtaGroup.TWO, (256, 192), ...)
             #     gB_tma = cute.local_tile(tma_tensor_b, (192, 64, 1), (n_tile, None, partition))
-            # The family's plan reads the dense facts of one partition's GEMM,
-            # which the batch's leading partition axis keeps out of the
-            # default registration (``prove_dense_gemm_facts``).
+            # The family's plan reads the dense facts of one partition's GEMM:
+            # the proof below, whose ``leading_batch`` skips the batched-GEMM
+            # facts that would take the partitions for a batch of matrices
+            # (the child is compiled, not bound, so no default registration
+            # runs ``prove_dense_gemm_facts`` on it).
             width = schedule.bn if schedule.bn & (schedule.bn - 1) else 0
             if width:
                 dense = prove_dense_gemm_facts(
