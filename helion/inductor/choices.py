@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import operator
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -24,6 +25,7 @@ from torch._inductor.ir import StorageBox
 from torch._inductor.ir import TensorBox
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
+from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch._inductor.scheduler import BaseSchedulerNode
 from torch._inductor.scheduler import FusedMixOrderReductions
 from torch._inductor.scheduler import FusedSchedulerNode
@@ -42,8 +44,10 @@ from .._compiler.backend_registry import get_backend
 from .._compiler.inductor_matmul import MatmulFacts
 from .._compiler.inductor_matmul import MatmulPlan
 from . import config
+from .codegen.kernel import ONE_TRIP_PACKET_BYTES
 from .codegen.kernel import RDIM_SEGMENT_MIN
 from .codegen.kernel import RDIM_SEGMENTS_MAX
+from .codegen.kernel import UNROLL_RUNS_MAX
 from .codegen.kernel import HelionKernel
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
@@ -157,6 +161,24 @@ MIN_LAYOUT_SPLIT_VALUES = 2**20
 # values the split wins ([18, 512, 16, 16] 10.06 vs 7.58).
 WIDE_LAYOUT_SPLIT_VALUES = 2**21
 MAX_UNSPLIT_RDIM = 8192
+# The fewest channels per SM for which a BatchNorm in training whose channel
+# one trip cannot hold keeps its persistent kernel (fills_the_sms()). That
+# kernel puts each channel on one CTA, and past ONE_TRIP_PACKET_BYTES its runs
+# unroll into a block that holds the whole channel in registers
+# (one_trip_runs()): each CTA runs alone on its SM, its loads, block sums and
+# stores one after the other, where the layout split spreads N x C runs over
+# the SMs. A bf16 [8, 256, 56, 56] with a residual, 256 channels (1.7 per SM)
+# of 25088 values on the 152 SMs of a GB300, read 9.4 us in its one kernel
+# where the split's three kernels took 8.0 to 8.5 us (11.9 against 11.3 us for
+# the graph; better-benchmark's var_mean_0c1c9fc832f4_39fb619f, each at its
+# searched configs). The bound is that point's side of 2 channels per SM: no
+# train point of the corpus has a channel one trip cannot hold at more, and
+# where it is unmeasured, at 2 channels per SM or more, the one kernel the
+# earlier rules chose stays.
+PERSISTENT_CHANNELS_PER_SM = 2
+# The Welfords HelionKernel reads by runs when it is persistent and unrolls them
+# (HelionKernel.rdim_runs(), unroll_runs()).
+WELFORD_RUN_REDUCTIONS = OrderedSet([torch.ops.aten.var_mean])
 # The reductions HelionKernel reads as a tile of their runs (rdim_runs()):
 # those whose partials of the runs combine as their blocks' do.
 RUN_REDUCTIONS = OrderedSet(
@@ -796,8 +818,16 @@ def reads_long_runs(node: BaseSchedulerNode) -> bool:
     tile, runs of more than UNROLLED_RDIM_MAX values that it reads in a loop
     or in a block Helion rolls, as a looped split's first kernel reads its
     chunks: HelionKernel.rdim_runs(), asked of the kernel of the nodes of
-    `node` (a kernel with a Welford or an argmax reads the flat rdim)."""
+    `node` (a kernel with an argmax reads the flat rdim). Not a Welford's,
+    whose runs HelionKernel.rdim_runs() takes only to unroll them in a
+    persistent kernel without masked parts, which loops over no run."""
     if not node.is_reduction() or isinstance(node, FusedMixOrderReductions):
+        return False
+    if any(
+        isinstance(sn, SchedulerNode)
+        and cast("ComputedBuffer", sn.node).get_reduction_type() == "welford_reduce"
+        for sn in node.get_nodes()
+    ):
         return False
     # masked_into_looped_split() asks on a CUDA device with cuda_backend
     # "helion": HelionScheduling, a SIMD backend, whose group is the node's
@@ -903,6 +933,233 @@ def reads_reduction(node: torch.fx.Node) -> bool:
             return True
         stack.extend(current.all_input_nodes)
     return False
+
+
+# The FX users normalized_by() follows from a reduction before it gives up
+# (and answers no): the normalization reads the statistics a few nodes after
+# them (getitem, a broadcast, rsqrt(var + eps)).
+NORMALIZED_BY_NODES = 16
+
+
+# The dtype conversions normalized_by() looks through: a bf16 BatchNorm's
+# var_mean reads x converted to float32, and its normalization reads x itself,
+# sub(arg0_1, getitem_1), whose promotion converts it.
+CONVERSIONS = OrderedSet(
+    [torch.ops.prims.convert_element_type.default, torch.ops.aten._to_copy.default]
+)
+
+
+def input_sources(node: torch.fx.Node) -> list[torch.fx.Node]:
+    """FX node `node`'s input, then the value each conversion converts."""
+    sources = node.all_input_nodes[:1]
+    while sources and sources[-1].target in CONVERSIONS and sources[-1].all_input_nodes:
+        sources.append(sources[-1].all_input_nodes[0])
+    return sources
+
+
+def normalized_by(node: torch.fx.Node) -> bool:
+    """Whether the input of FX node `node`, a var_mean, is read again by a
+    node that reads `node`'s outputs too, among the first NORMALIZED_BY_NODES
+    nodes computed from them: the normalization of a BatchNorm or LayerNorm,
+    (x - mean) * rsqrt(var + eps), which reads the rdim again after its
+    statistics and makes their kernel persistent under the CuTe backend
+    (PERSISTENT_WELFORD_RDIM, rereads_rdim()). The input counts before its
+    dtype conversions as well (CONVERSIONS)."""
+    inputs = node.all_input_nodes
+    if not inputs:
+        return False
+    computed: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = list(node.users)
+    while queue and len(computed) < NORMALIZED_BY_NODES:
+        current = queue.pop(0)
+        if current in computed or current.op == "output":
+            continue
+        computed.add(current)
+        queue.extend(current.users)
+    sources = [inputs[0]]
+    while (
+        sources[-1].op == "call_function"
+        and sources[-1].target in CONVERSIONS
+        and sources[-1].all_input_nodes
+    ):
+        sources.append(sources[-1].all_input_nodes[0])
+    return any(
+        user is not node and user in computed
+        for source in sources
+        for user in source.users
+    )
+
+
+# The view ops a BatchNorm's normalize reads its statistics through (the
+# [1, C, 1, 1] statistics squeezed for the running statistics and unsqueezed
+# for the normalize), which rdim_operand_bytes() walks past as it does past
+# pointwise ops.
+NORMALIZE_VIEW_OPS = OrderedSet(
+    [
+        torch.ops.aten.squeeze.dims,
+        torch.ops.aten.squeeze.dim,
+        torch.ops.aten.squeeze.default,
+        torch.ops.aten.unsqueeze.default,
+        torch.ops.aten.view.default,
+        torch.ops.aten.reshape.default,
+        torch.ops.aten.expand.default,
+    ]
+)
+# The most nodes rdim_operand_bytes() walks from a var_mean's outputs, and the
+# most reads_back_to() reads back from each operand to see whether the operand
+# comes from those outputs through another kernel.
+RDIM_OPERAND_NODES = 4 * NORMALIZED_BY_NODES
+
+
+def computed_in_kernel(node: torch.fx.Node) -> bool:
+    """Whether a kernel computes FX node `node` from what it reads, rather
+    than reading it as some kernel stored it: a pointwise op, a getitem or
+    one of NORMALIZE_VIEW_OPS, against a graph input or the output of a
+    convolution, a matmul, a reduction or a copy_."""
+    target = node.target
+    return node.op == "call_function" and (
+        target is operator.getitem
+        or target in NORMALIZE_VIEW_OPS
+        or (
+            isinstance(target, torch._ops.OpOverload)
+            and torch.Tag.pointwise in target.tags
+        )
+    )
+
+
+def reads_back_to(
+    operand: torch.fx.Node, node: torch.fx.Node, ends: OrderedSet[torch.fx.Node]
+) -> bool:
+    """Whether FX node `operand` is computed from a node of `ends`, nodes
+    computed from FX node `node`: a breadth-first walk of its inputs that
+    leaves out the nodes before `node` in the graph, which nothing computed
+    from `node` can precede (a graph input, a block's residual computed
+    before its BatchNorm). Past RDIM_OPERAND_NODES nodes after `node` it
+    answers yes, so rdim_operand_bytes() counts no operand it could not
+    clear."""
+    seen: OrderedSet[torch.fx.Node] = OrderedSet()
+    queue = [operand]
+    while queue:
+        current = queue.pop(0)
+        if current in ends:
+            return True
+        if current in seen or current < node:
+            continue
+        if len(seen) == RDIM_OPERAND_NODES:
+            return True
+        seen.add(current)
+        queue.extend(current.all_input_nodes)
+    return False
+
+
+def rdim_operand_bytes(node: torch.fx.Node) -> int:
+    """The bytes of an element of each tensor that the one kernel of FX node
+    `node`, a var_mean whose statistics normalize its input, reads along its
+    rdim: the input as stored (input_sources()) and every other operand of
+    the input's size that the pointwise ops and views computed from the
+    statistics read (getitem, the normalize, a ResNet block's residual added
+    after it, the ReLU), each tensor once. These are the buffers whose
+    packets one trip over the flat rdim keeps (one_trip_runs()). The walk
+    stays in that kernel: it stops at a node with an operand computed from
+    the kernel's values through another kernel (reads_back_to(): the next
+    block's residual add, whose other operand a convolution and its
+    BatchNorm compute from this block's output, or a squeeze-and-excitation
+    product, whose scale a mean over the output computes), after
+    RDIM_OPERAND_NODES nodes, and at every node a kernel does not compute
+    from what it reads (computed_in_kernel(): a copy_ into a running
+    statistic, a convolution)."""
+    source = input_sources(node)[-1]
+    value = source.meta.get("val")
+    if not isinstance(value, torch.Tensor):
+        return 0
+    computed: OrderedSet[torch.fx.Node] = OrderedSet([node])
+    operands: OrderedSet[torch.fx.Node] = OrderedSet([source])
+    queue = list(node.users)
+    while queue and len(computed) < RDIM_OPERAND_NODES:
+        current = queue.pop(0)
+        if current in computed or not computed_in_kernel(current):
+            continue
+        others = [
+            operand for operand in current.all_input_nodes if operand not in computed
+        ]
+        if any(reads_back_to(operand, node, computed) for operand in others):
+            continue
+        computed.add(current)
+        queue.extend(current.users)
+        for operand in others:
+            other = operand.meta.get("val")
+            if not isinstance(other, torch.Tensor) or other.numel() != value.numel():
+                continue
+            # A conversion of a stored tensor (a graph input, a convolution's
+            # output) reads that tensor in its own dtype; a conversion of a
+            # value a kernel computes (another BatchNorm's output, added as a
+            # downsampling block's residual) counts in the converted dtype.
+            if operand.target in CONVERSIONS and operand.all_input_nodes:
+                stored = input_sources(operand)[-1]
+                if not computed_in_kernel(stored):
+                    operand = stored
+            operands.add(operand)
+    return sum(
+        cast("torch.Tensor", operand.meta["val"]).dtype.itemsize
+        for operand in operands
+        if isinstance(operand.meta.get("val"), torch.Tensor)
+    )
+
+
+def fills_the_sms(
+    node: torch.fx.Node,
+    runs: int,
+    reduction_numel: int,
+    numel: int,
+    device: torch.device,
+) -> bool:
+    """Whether the one kernel of FX node `node`, a var_mean over `numel`
+    channels of `runs` runs and `reduction_numel` values whose statistics
+    normalize its input, keeps the SMs of `device` busy. Its persistent
+    kernel (an rdim of up to PERSISTENT_WELFORD_RDIM) puts each channel on
+    one CTA and unrolls up to UNROLL_RUNS_MAX runs into one block; where one
+    trip over the rdim cannot hold its packets either (next_power_of_2(
+    reduction_numel) times rdim_operand_bytes() past ONE_TRIP_PACKET_BYTES,
+    one_trip_runs()), that block holds the whole channel in registers and its
+    CTA runs alone on its SM, so the channels need to be at least
+    PERSISTENT_CHANNELS_PER_SM per SM. A loop over the rdim (also with
+    config.triton.persistent_reductions off), more runs read flat, or a
+    channel one trip holds keep the SMs busy as they are."""
+    if (
+        runs > UNROLL_RUNS_MAX
+        or reduction_numel > PERSISTENT_WELFORD_RDIM
+        or not inductor_config.triton.persistent_reductions
+    ):
+        return True
+    held = next_power_of_2(reduction_numel) * rdim_operand_bytes(node)
+    if held <= ONE_TRIP_PACKET_BYTES:
+        return True
+    sms = DeviceProperties.create(device).multi_processor_count
+    return numel >= PERSISTENT_CHANNELS_PER_SM * sms
+
+
+# The ops whose output is masked parts (ops.masked()): a cat's, a pad's.
+MASKED_PART_OPS = OrderedSet(
+    [torch.ops.aten.cat.default, torch.ops.aten.constant_pad_nd.default]
+)
+
+
+def reads_masked_parts(node: torch.fx.Node) -> bool:
+    """Whether the input of FX node `node`, before its dtype conversions
+    (CONVERSIONS), is a cat or a pad: a BatchNorm over a cat of channels,
+    whose kernel reads masked parts, which HelionKernel.rdim_runs() does not
+    unroll (masked_parts())."""
+    inputs = node.all_input_nodes
+    if not inputs:
+        return False
+    source = inputs[0]
+    while (
+        source.op == "call_function"
+        and source.target in CONVERSIONS
+        and source.all_input_nodes
+    ):
+        source = source.all_input_nodes[0]
+    return source.op == "call_function" and source.target in MASKED_PART_OPS
 
 
 class HelionChoices(InductorChoices):
@@ -1334,7 +1591,9 @@ class HelionChoices(InductorChoices):
             split > 1
             or (
                 HelionChoices.layout_split_pays(reduction_numel_hint, numel_hint)
-                and not HelionChoices.reads_runs(layout)
+                and not HelionChoices.reads_runs(
+                    layout, reduction_numel_hint, numel_hint, device
+                )
             )
         ):
             return layout
@@ -1364,7 +1623,9 @@ class HelionChoices(InductorChoices):
         )
 
     @staticmethod
-    def reads_runs(runs: int) -> bool:
+    def reads_runs(
+        runs: int, reduction_numel: int, numel: int, device: torch.device
+    ) -> bool:
         """Whether the reduction V.graph.current_node lowers, over `runs` runs
         of its input (layout_split()), is one HelionKernel reads as a tile of
         its runs (HelionKernel.rdim_runs()): a sum, mean, prod, amax, amin or
@@ -1379,13 +1640,35 @@ class HelionChoices(InductorChoices):
         Under the CuTe backend, not one whose input reads another reduction (the
         sum of (x - x.mean(...)) ** 2, a variance): HelionKernel.rdim_runs()
         leaves such a kernel to the flat rdim there, and the layout split, where
-        it pays, reads its runs as views."""
-        node = V.graph.current_node
+        it pays, reads its runs as views. Also under the CuTe backend, a
+        var_mean over at most UNROLL_RUNS_MAX runs whose statistics normalize
+        its input (normalized_by()), a BatchNorm in training, and not over a
+        cat or a pad (reads_masked_parts()), where its kernel keeps the SMs
+        busy (fills_the_sms()): its persistent kernel reads each run as a
+        load of its own (unroll_runs()), or its flat rdim where the
+        runs are whole packets that one trip keeps (flat_packet_runs()), as
+        for an NCHW [16, 128, 28, 28] bf16 with its running statistics
+        (better-benchmark's var_mean_0c1c9fc832f4_f584d38d), which ran faster
+        than the layout split's three kernels (GB300). The layout split pays
+        for a var_mean that only reduces, whose loop over the rdim
+        HelionKernel.rdim_runs() reads flat, and for one over a cat or a pad,
+        whose runs it does not unroll (masked_parts())."""
+        # layout_split() took the node's op, an aten reduction.
+        node = cast("torch.fx.Node", V.graph.current_node)
+        target = cast("torch._ops.OpOverload", node.target)
+        if target.overloadpacket in WELFORD_RUN_REDUCTIONS:
+            return (
+                config.backend == "cute"
+                and runs <= UNROLL_RUNS_MAX
+                and reduction_numel <= PERSISTENT_WELFORD_RDIM
+                and not reads_reduction(node)
+                and not reads_masked_parts(node)
+                and normalized_by(node)
+                and fills_the_sms(node, runs, reduction_numel, numel, device)
+            )
         return (
             runs <= REDUCTION_RUNS_MAX
-            and node is not None
-            and isinstance(node.target, torch._ops.OpOverload)
-            and node.target.overloadpacket in RUN_REDUCTIONS
+            and target.overloadpacket in RUN_REDUCTIONS
             and not (config.backend == "cute" and reads_reduction(node))
         )
 
