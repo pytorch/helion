@@ -81,6 +81,8 @@ from helion._compiler.cute.tcgen05.search_plan import (
 from helion.autotuner.base_cache import AutotuneCacheBase
 from helion.autotuner.benchmark_prelude import PreludeSearchFailed
 from helion.autotuner.benchmark_prelude import active_prelude
+from helion.autotuner.benchmark_prelude import followed_in_sequence
+from helion.autotuner.benchmark_prelude import is_followed_in_sequence
 import helion.inductor
 from helion.inductor import config as helion_config
 from helion.inductor import dynamo as helion_dynamo
@@ -2709,6 +2711,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # alone (kernel_sequence), as when its search fails in this process.
         searches = []
         seeds = []
+        followed = []
         # The tuner process's side loads each kernel's module again, as the
         # tuner process does (not the module the graph runs), and keeps it
         # for the next search of that kernel (the second kernel's two).
@@ -2725,6 +2728,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
 
         def stand_in(bound_kernel, args, **kwargs):
             seeds.append(bound_kernel.settings.autotune_random_seed)
+            followed.append(is_followed_in_sequence())
             # A binding made for this search, on the tuner side's kernel: its
             # code is generated with this search's settings.
             self.assertIn(
@@ -2760,6 +2764,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
                 patch.object(tuner, "_in_tuner", True),
                 patch.object(tuner, "default_autotuner_fn", stand_in),
                 patch.object(tuner.PyCodeCache, "load_by_key_path", load_by_key_path),
+                # The tuner process does not see this process's mark of a
+                # kernel that another runs right behind: the request has it.
+                followed_in_sequence(False),
             ):
                 return tuner._reply(pickle.loads(request))
 
@@ -2800,6 +2807,10 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         self.assertEqual(behind, (1, preludes[1].fingerprint()))
         self.assertIsNone(alone)
         self.assertEqual(seeds, [12345] * 3)
+        # The first kernel's search knows that the second runs right behind
+        # it (followed_in_sequence, which its final selection reads); the
+        # second's two do not.
+        self.assertEqual(followed, [True, False, False])
         # The tuner side's kernels hold their own settings again, and no
         # binding of a search's.
         self.assertEqual(len(modules), 2)

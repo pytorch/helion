@@ -2667,7 +2667,7 @@ class TestBudgetedInitialPopulation(TestCase):
             patch.object(
                 search,
                 "_prefer_backend_preference_within_tolerance",
-                lambda after, live: after,
+                lambda after, live, **kwargs: after,
             ),
             patch.object(search, "log", log),
         ):
