@@ -1258,7 +1258,10 @@ def _tcgen05_tma_tensor_is_aligned(
         return True
     if env.tensor_input_source(tensor) is not None:
         return tensor_has_specialized_tma_alignment(env, tensor)
-    if tensor in _fresh_tensors(HostFunction.current()):
+    # Integer helpers in the host code (``helion.cdiv``, a registered
+    # tunable) cannot reach tensor storage, so they leave the allocation
+    # fresh.
+    if tensor in _fresh_tensors(HostFunction.current(), integer_metadata_calls=True):
         storage_offset = tensor.storage_offset()
         if not isinstance(storage_offset, int) or storage_offset != 0:
             return False

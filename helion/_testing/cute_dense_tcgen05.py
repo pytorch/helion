@@ -291,6 +291,38 @@ def vector_scaled_mm(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def mm_padded_to_whole_tiles(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``x @ w`` into a destination padded to whole 128-column tiles, sized
+    with ``helion.cdiv`` in the host code; the padding stays unwritten."""
+    m, k = x.size()
+    _, n = w.size()
+    out = torch.empty([m, helion.cdiv(n, 128) * 128], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(x.dtype)
+    return out
+
+
+def padded_mm_pair_config(bound: BoundKernel) -> helion.Config:
+    """``mm_padded_to_whole_tiles``'s default config on the 256x128 CTA pair,
+    which stores whole and edge tiles through TMA (the default at N = 1000
+    is a flat SIMT tile)."""
+    config = {
+        key: value
+        for key, value in bound.config_spec.default_config().config.items()
+        if key not in ("tcgen05_persistence_model", "tcgen05_cta_group")
+    }
+    config.update(
+        block_sizes=[256, 128, 64],
+        tcgen05_cluster_m=2,
+        pid_type="persistent_interleaved",
+    )
+    return helion.Config.from_dict(config)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def plain_mm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     m, k = a.shape
     n = b.shape[1]

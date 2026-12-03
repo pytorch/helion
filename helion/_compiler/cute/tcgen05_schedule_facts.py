@@ -304,7 +304,7 @@ def analyze_native_gemm(
             and not device_ir.has_atomic_ops()
             and not candidate.requires_fragment_epilogue
             and (
-                output in _fresh_tensors(host)
+                output in _fresh_tensors(host, integer_metadata_calls=True)
                 or (
                     env.tensor_input_source(output) is not None
                     and not _tensor_is_loaded(device_ir.graphs, output)
