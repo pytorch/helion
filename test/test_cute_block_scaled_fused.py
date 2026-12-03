@@ -78,6 +78,85 @@ def test_fused_falls_back_to_the_tiled_preparation() -> None:
     assert plan["prepare"] == "fused"
 
 
+@pytest.mark.cpu_only
+def test_weight_scales_cover_a_whole_tile_of_the_consumer() -> None:
+    """The consumer's descriptor of the weight scales spans whole 128-row
+    chunks and at least one N tile: a 128-column weight under a 256-column
+    tile needs 256 rows of scales, and takes the preparation kernel where its
+    scale tensor holds 128. Rows the weight does not have are loaded, not
+    compared with the swizzle."""
+    data = tuple(f"row * 32 + group * 8 + {i}" for i in range(8))
+    scales = (
+        "(row // 128 + group // 4) * 512 + row % 32 * 16"
+        " + row % 128 // 32 * 4 + group % 4"
+    )
+    # The swizzle's positions of rows below 32 and groups below 4, and no
+    # other row's.
+    live_rows_only = "row * 16 + group"
+    for n, bn, address, span, allowed in (
+        (128, 256, scales, 512, False),
+        (128, 256, scales, 1023, False),
+        (128, 256, scales, 1024, True),
+        (128, 128, scales, 512, True),
+        (128, 64, scales, 512, True),
+        # Three chunks hold 320 rows; they need not be two whole tiles.
+        (320, 256, scales, 1535, False),
+        (320, 256, scales, 1536, True),
+        (32, 64, live_rows_only, 512, True),
+        (32, 128, live_rows_only, 512, True),
+        (32, 256, live_rows_only, 512, False),
+        (32, 256, live_rows_only, 1024, True),
+    ):
+        result = fused_geometry(
+            lhs_byte_addresses=data,
+            rhs_byte_addresses=data,
+            lhs_scale_address=scales,
+            rhs_scale_address=address,
+            lhs_scale_span=512,
+            rhs_scale_span=span,
+            m=128,
+            n=n,
+            k=64,
+            bn=bn,
+            bk=64,
+            cluster_m=1,
+        )
+        assert (result is not None) == allowed, (n, bn, address, span)
+
+    # The plan of the example's kernel: a K-contiguous weight of 128 columns.
+    m, n, k = 128, 128, 64
+    groups = k // 16
+
+    def packed(rows: int) -> torch.Tensor:
+        return torch.zeros((rows, groups, 8), dtype=torch.uint8).view(
+            torch.float4_e2m1fn_x2
+        )
+
+    for scale_rows, prepare in ((128, "tiled"), (256, "fused")):
+        args = (
+            packed(m),
+            packed(n).permute(1, 2, 0),
+            torch.zeros(m * groups, dtype=torch.float8_e4m3fn),
+            torch.zeros(scale_rows * groups, dtype=torch.float8_e4m3fn),
+            torch.empty((m, n), dtype=torch.bfloat16),
+            1.0,
+        )
+        cfg = _native_config(
+            cute_scaled_prepare="fused",
+            cute_scaled_tile_n=256,
+            cute_scaled_tile_k=64,
+            cute_scaled_cluster_m=1,
+            cute_scaled_stages=2,
+        )
+        with cpu_target():
+            kernel = helion.kernel(
+                _nvfp4_w4a4_matmul_kernel.fn, backend="cute", static_shapes=True
+            )
+            plan = _wrapper_plan(kernel.bind(args).to_code(cfg))
+        assert plan["prepare"] == prepare, scale_rows
+        assert (plan["fused"] is not None) == (prepare == "fused")
+
+
 def test_geometry_requires_the_plain_affine_recipes() -> None:
     direct = tuple(
         f"(cutlass.Int64(cutlass.Int32(row)) * 512 + cutlass.Int64(cutlass.Int32(group)) * 8 + cutlass.Int64({b}) * 1)"
@@ -649,3 +728,54 @@ def test_cuda_under_aligned_source_is_staged(prepare: str, offset: int) -> None:
     if prepare == "linear":
         assert plan["lhs_qword_address"] is not None
     torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("bk", [64, 128])
+def test_cuda_direct_bn256_folds_both_scale_chunks_and_masks_the_k_tail(
+    bk: int,
+) -> None:
+    """A 256-column tile on one CTA holds two 128-row chunks of weight scales:
+    each chunk has signs of its own, and the padding groups of the K tail,
+    arbitrary bytes in the sources, are masked in both."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native NVFP4 required")
+    m, n, k = 128, 256, 96
+    groups = k // 16
+
+    def packed(rows: int) -> torch.Tensor:
+        return torch.full(
+            (rows, groups, 8), 0x22, dtype=torch.uint8, device=DEVICE
+        ).view(torch.float4_e2m1fn_x2)
+
+    a = packed(m)
+    b = packed(n).permute(1, 2, 0)
+    row = torch.arange(m, device=DEVICE)[:, None]
+    col = torch.arange(n, device=DEVICE)[:, None]
+    g = torch.arange(groups, device=DEVICE)[None, :]
+    sa = torch.where((row + g) % 4 == 0, -1.0, 2.0)
+    sw = torch.where((col // 128 + col % 7 + g) % 3 == 0, -2.0, 1.0)
+
+    def atoms(x: torch.Tensor) -> torch.Tensor:
+        # The swizzled layout of two K quads, NaN in the padding groups.
+        padded = torch.full((x.size(0), 8), float("nan"), device=DEVICE)
+        padded[:, :groups] = x
+        return swizzle_fp8_scales(padded.to(torch.float8_e4m3fn))
+
+    expected = (16 * (sa @ sw.T)).to(torch.bfloat16)
+    assert not torch.equal(expected[:, :128], expected[:, 128:])
+    output = torch.full((m, n), float("nan"), dtype=torch.bfloat16, device=DEVICE)
+    args = (a, b, atoms(sa), atoms(sw), output, 1.0)
+    cfg = _native_config(
+        cute_scaled_prepare="fused",
+        cute_scaled_tile_n=n,
+        cute_scaled_tile_k=bk,
+        cute_scaled_cluster_m=1,
+        cute_scaled_stages=2,
+    )
+    kernel = helion.kernel(
+        _nvfp4_w4a4_matmul_kernel.fn, backend="cute", static_shapes=True, config=cfg
+    )
+    plan = _wrapper_plan(kernel.bind(args).to_code(cfg))
+    assert plan["fused"] == {"lhs": ("direct", k // 2), "rhs": ("direct", k // 2)}
+    kernel(*args)
+    torch.testing.assert_close(output, expected, rtol=0, atol=0)

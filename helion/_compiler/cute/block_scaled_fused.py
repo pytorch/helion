@@ -17,6 +17,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+from .block_scaled_config import block_scaled_workspace_shape
 from .block_scaled_prepare import _scale_position
 
 if TYPE_CHECKING:
@@ -80,9 +81,16 @@ def _side_mode(
 
 
 def _swizzled_scales(
-    scale_address: str, scale_span: int, rows: int, groups: int, padded_groups: int
+    scale_address: str,
+    scale_span: int,
+    rows: int,
+    padded_rows: int,
+    groups: int,
+    padded_groups: int,
 ) -> bool:
-    if scale_span < (rows + 127) // 128 * 128 * padded_groups:
+    """Whether the scales of ``rows`` rows sit where the swizzle puts them, in
+    a tensor that holds the ``padded_rows`` rows of the consumer's descriptor."""
+    if scale_span < padded_rows * padded_groups:
         return False
     position = _compile(_scale_position(padded_groups))
     recipe = _compile(scale_address)
@@ -123,12 +131,19 @@ def fused_geometry(
     # sixteen-row-by-quad units (the 128-row M tile always qualifies).
     if rhs[0] == "transpose" and (bn not in (64, 128) or bn * bk % 8192):
         return None
+    # The consumer's descriptors of the scales span the rows of
+    # ``block_scaled_workspace_shape``: whole 128-row chunks and, for the
+    # weight, at least one N tile. The scale tensor has to hold them all, or
+    # the load reads past its end. Only the rows a side has are compared with
+    # the swizzle: the scales of the others multiply zero data, for rows or
+    # columns of the result that nothing stores.
+    padded_m, padded_n, _ = block_scaled_workspace_shape(m, n, k, bn, bk)
     if not _swizzled_scales(
-        lhs_scale_address, lhs_scale_span, m, groups, padded_groups
+        lhs_scale_address, lhs_scale_span, m, padded_m, groups, padded_groups
     ):
         return None
     if not _swizzled_scales(
-        rhs_scale_address, rhs_scale_span, n, groups, padded_groups
+        rhs_scale_address, rhs_scale_span, n, padded_n, groups, padded_groups
     ):
         return None
     return {"lhs": lhs, "rhs": rhs}
