@@ -671,3 +671,305 @@ def chained_half(x: torch.Tensor, y: torch.Tensor, w: torch.Tensor) -> torch.Ten
             acc = torch.addmm(acc, w[:, tile_m], s.to(x.dtype))
         out[:, tile_n] = acc
     return out
+
+
+#: The softmax scale of the grouped-scale attention kernels.
+GROUPED_SCALE = 0.34206289052963257
+
+
+#: The codes :func:`grouped_scale_attention` dequantizes, by its ``kind``:
+#: bytes times a scale per group of 32 head-dim elements, nibbles (two to a
+#: byte) times a scale, or nibbles times a scale plus a bias (each group's
+#: pair interleaved in the scales tensor).
+GROUPED_KINDS = ("bytes", "nibbles", "pairs")
+
+
+def _grouped_dequant(
+    codes: torch.Tensor,
+    scales: torch.Tensor,
+    tile_n: hl.Tile,
+    g: hl.Tile | int,
+    e: torch.Tensor,
+    kind: object,
+) -> torch.Tensor:
+    """Head-dim element ``e`` of each key of ``tile_n`` in KV head ``g``,
+    its group's scale (and bias) gathered through ``e``: a code of the kind
+    ``GROUPED_KINDS[kind]`` names."""
+    group = e // 32
+    if kind == 0:
+        return codes[tile_n, g, :].to(F32) * scales[tile_n, g, group].to(F32)
+    q = (codes[tile_n, g, e // 2].to(torch.int32) >> ((e % 2) * 4)) & 15
+    if kind == 1:
+        return q.to(F32) * scales[tile_n, g, group].to(F32)
+    scale = scales[tile_n, g, group * 2].to(F32)
+    return q.to(F32) * scale + scales[tile_n, g, group * 2 + 1].to(F32)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grouped_scale_attention(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    ks: torch.Tensor,
+    vc: torch.Tensor,
+    vs: torch.Tensor,
+    didx: torch.Tensor,
+    chunks: int,
+    kind: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A flash-decoding partial in 3-D bmm form, each program one chunk of
+    keys for a tile of KV heads (``baddbmm``), over K and V it dequantizes
+    per head-dim element ``e = didx[:]`` (:func:`_grouped_dequant`): ``o``
+    [chunks, g, r, d] normalized per chunk and ``lse`` [chunks, g, r] in
+    base 2, which :func:`combine_chunks` merges."""
+    g, r, d = q.size()
+    n = kc.size(0)
+    hl.specialize(d)
+    span = (n + chunks - 1) // chunks
+    o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
+    lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
+    qk_scale = GROUPED_SCALE * 1.44269504
+    for tile_c, tile_g, tile_r in hl.tile([chunks, g, r], block_size=[1, None, None]):
+        begin = tile_c.begin * span
+        end = min(begin + span, n)
+        m_i = hl.full([tile_g, tile_r], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_g, tile_r], dtype=F32)
+        acc = hl.zeros([tile_g, tile_r, d], dtype=F32)
+        qt = q[tile_g, tile_r, :]
+        for tile_n in hl.tile(begin, end):
+            e = didx[:]
+            kd = _grouped_dequant(kc, ks, tile_n, tile_g, e, kind)
+            vd = _grouped_dequant(vc, vs, tile_n, tile_g, e, kind)
+            qk = torch.baddbmm(
+                hl.zeros([tile_g, tile_r, tile_n], dtype=F32),
+                qt,
+                kd.permute(1, 2, 0).to(q.dtype),
+            )
+            qk = qk * qk_scale
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, :, None])
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.baddbmm(
+                acc * alpha[:, :, None], p.to(q.dtype), vd.permute(1, 0, 2).to(q.dtype)
+            )
+            m_i = m_ij
+        o[tile_c.begin, tile_g, tile_r, :] = acc / l_i[:, :, None]
+        lse[tile_c.begin, tile_g, tile_r] = m_i + torch.log2(l_i)
+    return o, lse
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grouped_scale_attention_2d(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    ks: torch.Tensor,
+    vc: torch.Tensor,
+    vs: torch.Tensor,
+    didx: torch.Tensor,
+    chunks: int,
+    kind: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """:func:`grouped_scale_attention` in 2-D form: each program one chunk
+    of keys for one KV head (``addmm``)."""
+    g, r, d = q.size()
+    n = kc.size(0)
+    hl.specialize(d)
+    span = (n + chunks - 1) // chunks
+    o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
+    lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
+    qk_scale = GROUPED_SCALE * 1.44269504
+    for tile_c, tile_g, tile_r in hl.tile([chunks, g, r], block_size=[1, 1, None]):
+        gi = tile_g.begin
+        begin = tile_c.begin * span
+        end = min(begin + span, n)
+        m_i = hl.full([tile_r], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_r], dtype=F32)
+        acc = hl.zeros([tile_r, d], dtype=F32)
+        qt = q[gi, tile_r, :]
+        for tile_n in hl.tile(begin, end):
+            e = didx[:]
+            kd = _grouped_dequant(kc, ks, tile_n, gi, e, kind)
+            vd = _grouped_dequant(vc, vs, tile_n, gi, e, kind)
+            qk = torch.addmm(
+                hl.zeros([tile_r, tile_n], dtype=F32), qt, kd.T.to(q.dtype)
+            )
+            qk = qk * qk_scale
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp2(qk - m_ij[:, None])
+            alpha = torch.exp2(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = torch.addmm(acc * alpha[:, None], p.to(q.dtype), vd.to(q.dtype))
+            m_i = m_ij
+        o[tile_c.begin, gi, tile_r, :] = acc / l_i[:, None]
+        lse[tile_c.begin, gi, tile_r] = m_i + torch.log2(l_i)
+    return o, lse
+
+
+def grouped_scale_args(
+    keys: int,
+    kind: str,
+    same: bool,
+    dtype: torch.dtype = torch.bfloat16,
+    device: torch.device | str | None = None,
+    rows: int = 16,
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    """:func:`grouped_scale_attention`'s tensor arguments for 2 KV heads of
+    ``rows`` queries and head dim 128 over ``keys`` keys, 4-bit codes of
+    ``kind`` (``GROUPED_KINDS``) with fp16 scales and biases, V the same
+    tensors as K when ``same`` (else its codes reversed along the head dim,
+    half the scales and minus twice the biases), on ``device`` (the CPU's
+    when None); and the float64 reference of the merged output."""
+    gen = torch.Generator().manual_seed(0)
+    g, d = 2, 128
+    q = torch.randn(g, rows, d, generator=gen).to(dtype)
+    codes = torch.randint(0, 16, (keys, g, d), generator=gen, dtype=torch.uint8)
+    scale = (torch.rand(keys, g, d // 32, generator=gen) * 0.2 + 0.05).half()
+    bias = (torch.randn(keys, g, d // 32, generator=gen) * 0.1).half()
+
+    def dequant(c: torch.Tensor, s: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        s, b = (t.double().repeat_interleave(32, -1) for t in (s, b))
+        return c.double() * s + (b if kind == "pairs" else 0)
+
+    def packed(c: torch.Tensor) -> torch.Tensor:
+        return c if kind == "bytes" else c[..., 0::2] | (c[..., 1::2] << 4)
+
+    def scales(s: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        return torch.stack([s, b], -1).flatten(-2) if kind == "pairs" else s
+
+    codes_v, scale_v, bias_v = (
+        (codes, scale, bias) if same else (codes.flip(-1), scale / 2, bias * -2)
+    )
+    s = torch.einsum("grd,ngd->grn", q.double(), dequant(codes, scale, bias))
+    p = torch.softmax(s * GROUPED_SCALE, -1)
+    ref = torch.einsum("grn,ngd->grd", p, dequant(codes_v, scale_v, bias_v))
+    k = [packed(codes), scales(scale, bias)]
+    v = k if same else [packed(codes_v), scales(scale_v, bias_v)]
+    tensors = [q, *k, *v]
+    if device is not None:
+        moved = {id(t): t.to(device) for t in tensors}
+        tensors = [moved[id(t)] for t in tensors]
+    didx = torch.arange(d, dtype=torch.int32, device=device)
+    return (*tensors, didx), ref
+
+
+def combine_chunks(o: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
+    """The merged output of :func:`grouped_scale_attention`'s chunks, in
+    float64: ``sum_c 2^lse_c o_c / sum_c 2^lse_c``."""
+    o, lse = o.cpu().double(), lse.cpu().double()
+    w = torch.exp2(lse - lse.amax(0, keepdim=True))
+    return (o * w[..., None]).sum(0) / w.sum(0)[..., None]
+
+
+def matmul2d_copy_repro(copies: str) -> str:
+    """A standalone MSL kernel ``pv_repro`` that Metal's compiler gets wrong
+    when ``copies`` is ``"loop"`` and right when it is ``"constant"`` (macOS
+    27.2.1, M5 Max), for a report to Apple: one SIMD group computes
+    ``out[16, 128] = p[16, 64] @ v`` as two 32-deep steps of eight 16x16x32
+    ``matmul2d`` ops whose cooperative tensors are filled from a lane's
+    registers (the 16x16 atom's layout, ``fragment_mma.FragmentAtom``),
+    ``v[k, n] = codes[k, n] * scales[k, didx[n] / 32]`` computed per element
+    with a select on ``k < valid`` (a K tail's; with ``valid`` = 64 every
+    select keeps its value) and held as bfloat bits.  ``"loop"`` copies a
+    lane's elements into the op's tensors in loops (``for (short e ...)
+    tb[e] = ...``), as the 16x16 atom's runs did, and drops some ops'
+    contributions (a relative error of about 6); ``"constant"`` copies them
+    at constant indices, as runs of bfloat fragments over a computed operand
+    do now (``fragment_mma._nax_mmas``).
+    Dispatch one SIMD group on ``(p, codes, scales, didx, out, valid)``."""
+    assert copies in ("loop", "constant"), copies
+    w = []
+    w += [
+        "#include <metal_stdlib>",
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>",
+        "using namespace metal;",
+        "using namespace mpp::tensor_ops;",
+        "kernel void pv_repro(device const bfloat* p [[buffer(0)]],",
+        "                     device const uchar* codes [[buffer(1)]],",
+        "                     device const half* scales [[buffer(2)]],",
+        "                     device const int* didx [[buffer(3)]],",
+        "                     device float* out [[buffer(4)]],",
+        "                     constant int& valid [[buffer(5)]],",
+        "                     ushort lane [[thread_index_in_simdgroup]]) {",
+        "    const short fm = ((lane / 4) & 4) + ((lane / 2) % 4);",
+        "    const short fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;",
+        "    float acc[64];",
+        "    for (short i = 0; i < 64; i++) acc[i] = 0.0f;",
+    ]
+    for s in range(2):
+        w += [
+            "    {",
+            f"        constexpr short fs = {s};",
+            "        ushort fa[16];",
+            "        ushort fb[128];",
+        ]
+        for fi in range(16):
+            w += [
+                "        {",
+                f"            constexpr short fi = {fi};",
+                "            int m = 8 * ((fi >> 2) & 1) + fm;",
+                "            int k = 32 * fs + 16 * ((fi >> 3) & 1) + 2 * fn + (fi & 3);",
+                "            fa[fi] = as_type<ushort>(p[m * 64 + k]);",
+                "        }",
+            ]
+        for b in range(8):
+            for fi in range(16 * b, 16 * b + 16):
+                w += [
+                    "        {",
+                    f"            constexpr short fi = {fi};",
+                    "            int k = 32 * fs + 16 * ((fi >> 3) & 1) + 8 * ((fi >> 2) & 1) + fm;",
+                    "            int n = 16 * (fi >> 4) + 2 * fn + (fi & 3);",
+                    "            int g = didx[n] / 32;",
+                    "            bool keep = k < valid;",
+                    "            float c = float(codes[k * 128 + n]);",
+                    "            float sc = float(scales[k * 4 + g]);",
+                    "            bfloat val = keep ? bfloat(c * sc) : bfloat(0.0f);",
+                    "            fb[fi] = as_type<ushort>(val);",
+                    "        }",
+                ]
+            w += [
+                "        {",
+                (
+                    "            matmul2d<matmul2d_descriptor(16, 16, 32, false, false, false, "
+                    "matmul2d_descriptor::mode::multiply_accumulate), execution_simdgroup> op;"
+                ),
+                "            auto ta = op.get_left_input_cooperative_tensor<bfloat, bfloat, float>();",
+                "            auto tb = op.get_right_input_cooperative_tensor<bfloat, bfloat, float>();",
+                (
+                    "            auto tc = op.get_destination_cooperative_tensor<"
+                    "remove_addrspace_t<decltype(ta)>, remove_addrspace_t<decltype(tb)>, float>();"
+                ),
+            ]
+            if copies == "loop":
+                w += [
+                    "            for (short e = 0; e < 16; e++) ta[e] = as_type<bfloat>(fa[e]);",
+                    f"            for (short e = 0; e < 16; e++) tb[e] = as_type<bfloat>(fb[{16 * b} + e]);",
+                    f"            for (short e = 0; e < 8; e++) tc[e] = acc[{8 * b} + e];",
+                    "            op.run(ta, tb, tc);",
+                    f"            for (short e = 0; e < 8; e++) acc[{8 * b} + e] = tc[e];",
+                ]
+            else:
+                w += [
+                    "            "
+                    + " ".join(
+                        f"ta[{e}] = as_type<bfloat>(fa[{e}]);" for e in range(16)
+                    ),
+                    "            "
+                    + " ".join(
+                        f"tb[{e}] = as_type<bfloat>(fb[{16 * b + e}]);"
+                        for e in range(16)
+                    ),
+                    "            "
+                    + " ".join(f"tc[{e}] = acc[{8 * b + e}];" for e in range(8)),
+                    "            op.run(ta, tb, tc);",
+                    "            "
+                    + " ".join(f"acc[{8 * b + e}] = tc[{e}];" for e in range(8)),
+                ]
+            w.append("        }")
+        w.append("    }")
+    w += [
+        "    for (short i = 0; i < 64; i++) {",
+        "        out[(8 * ((i >> 2) & 1) + fm) * 128 + 16 * (i >> 3) + 2 * fn + (i & 3)] = acc[i];",
+        "    }",
+        "}",
+    ]
+    return "\n".join(w) + "\n"
