@@ -3,7 +3,9 @@ loads a masked element with one predicated instruction and gives it the
 constant of the select it feeds
 (``helion/_compiler/cute/predicated_element_loads.py``), the gathered
 coordinate bounds the load's own mask states (``gathered_bounds.py``), the
-knob's offer, its coverage witnesses and the N-D gather tile seeds."""
+knob's offer (masked gathers of a pointwise kernel, and the taps of a
+window in any kernel), its coverage witnesses and the N-D gather tile
+seeds."""
 
 from __future__ import annotations
 
@@ -19,6 +21,7 @@ from helion import exc
 from helion._compiler.cute.element_policy_loads import _assembly
 from helion._compiler.cute.gathered_bounds import _coordinate_lanes
 from helion._compiler.cute.gathered_bounds import mask_bounded_gather_positions
+from helion._compiler.cute.predicated_element_loads import _IndexForms
 from helion._compiler.cute.predicated_element_loads import predicate_element_loads
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
@@ -29,8 +32,10 @@ from helion._testing.predicated_load_kernels import gathered_or_fill
 from helion._testing.predicated_load_kernels import gathered_under_row_mask
 from helion._testing.predicated_load_kernels import interior_or_fill_in_place
 from helion._testing.predicated_load_kernels import padded_window_max
+from helion._testing.predicated_load_kernels import pooled_channel_means
 from helion._testing.predicated_load_kernels import strided_pair_sum
 import helion.language as hl
+from helion.language import view_ops
 
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["cute"])]
 
@@ -1373,3 +1378,345 @@ def test_witnesses_ride_on_seeds_of_a_kernel_without_gather_tiles() -> None:
             off = bound.to_code(helion.Config.from_dict(carrier))
             on = bound.to_code(helion.Config.from_dict(carrier | {_KNOB: True}))
             assert _LOAD not in off and _LOAD in on
+
+
+# ---------------------------------------------------------------------------
+# The taps of a window
+# ---------------------------------------------------------------------------
+
+
+def _pooled(channels: int = 8) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.zeros(2 * channels * 196, dtype=torch.bfloat16), torch.zeros(channels)
+
+
+def test_window_taps_offer_the_knob_in_a_reduction() -> None:
+    """The eight taps of a 2 x 2 average pool over two images, a constant
+    apart, offer the knob in a reduction kernel, covered by witnesses on
+    its first seeds.  At a persistent config (one channel a CTA, 64
+    threads for its 49 positions) every tap is masked: without the knob
+    each is a load inside a conditional, with it one predicated load with
+    zero bits."""
+    with mock_cuda_unavailable():
+        bound = cpu_bind(pooled_channel_means, _pooled())
+        spec = bound.config_spec
+        assert spec.cute_window_tap_sites and _KNOB in spec._flat_fields()
+        assert 1 <= len(_knob_group(bound).witnesses) <= 4  # type: ignore[attr-defined]
+        tiles = {"block_sizes": [1], "num_threads": [0, 64], "reduction_loops": [None]}
+        config = {**spec.default_config().config, **tiles}
+        off = bound.to_code(helion.Config.from_dict(config))
+        on = bound.to_code(helion.Config.from_dict({**config, _KNOB: True}))
+    assert _LOAD not in off and off.count(".load() if ") == 8
+    assert on.count(f"{_LOAD}(x.iterator + ") == 8
+    assert on.count(", cutlass.BFloat16, 0)") == 8 and ".load() if " not in on
+
+
+def test_rereads_and_lone_loads_are_no_taps() -> None:
+    """A second load at the same subscript (a two-pass reduction's second
+    read of its row) and a lone load offer no knob in a reduction; nor does
+    a load of another tensor at the same subscript."""
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def centered_squares(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        rows, columns = x.shape
+        out = torch.empty([rows], dtype=torch.float32, device=x.device)
+        for tile_r in hl.tile(rows):
+            mean = x[tile_r, :].to(torch.float32).sum(-1) / columns
+            centered = x[tile_r, :].to(torch.float32) - mean[:, None]
+            out[tile_r] = (centered * y[tile_r, :].to(torch.float32)).sum(-1)
+        return out
+
+    with mock_cuda_unavailable():
+        args = (torch.zeros(16, 100), torch.zeros(16, 100))
+        spec = cpu_bind(centered_squares, args).config_spec
+    assert not spec.cute_window_tap_sites and _KNOB not in spec._flat_fields()
+
+
+def test_pointwise_window_taps_keep_the_pointwise_offer() -> None:
+    """A pointwise 2 x 2 window written over tile coordinates (``x[p, 2 * h
+    + i, 2 * w + j]``) has taps, but keeps the offer #4613 measured: no knob
+    without an ``extra_mask``."""
+
+    @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+    def pool_2x2(x: torch.Tensor) -> torch.Tensor:
+        planes, height, width = x.shape
+        out = torch.empty(
+            [planes, height // 2, width // 2], dtype=x.dtype, device=x.device
+        )
+        for tile_p, tile_h, tile_w in hl.tile([planes, height // 2, width // 2]):
+            h = 2 * tile_h.index[:, None]
+            w = 2 * tile_w.index[None, :]
+            total = (
+                x[tile_p, h, w].to(torch.float32)
+                + x[tile_p, h, w + 1].to(torch.float32)
+                + x[tile_p, h + 1, w].to(torch.float32)
+                + x[tile_p, h + 1, w + 1].to(torch.float32)
+            )
+            out[tile_p, tile_h, tile_w] = (total / 4.0).to(x.dtype)
+        return out
+
+    with mock_cuda_unavailable():
+        spec = cpu_bind(
+            pool_2x2, (torch.zeros(4, 14, 14, dtype=torch.bfloat16),)
+        ).config_spec
+    assert spec.cute_window_tap_sites and _KNOB not in spec._flat_fields()
+
+
+def _iota(
+    graph: torch.fx.Graph, length: int, start: int = 0, step: int = 1
+) -> torch.fx.Node:
+    node = graph.call_function(
+        torch.ops.prims.iota.default,
+        (length,),
+        {"start": start, "step": step, "dtype": torch.int64},
+    )
+    node.meta["val"] = torch.empty(length, dtype=torch.int64)
+    return node
+
+
+def test_index_forms_compare_structure_not_integers() -> None:
+    """Ranges of one shape are one range whatever their start, step and
+    length; an added integer is an offset of its own; any other integer
+    matches the integer in the same place whatever its value; and a view
+    that only adds unit dims is its operand: ``arange(1, 50)`` and
+    ``arange(0, 98, 2)`` are ``arange(0, 49)``, ``arange(0, 49) + 0`` and
+    ``(r + 1)[:, None]`` are a constant apart from it, ``1 * r`` is no
+    constant apart from ``r``, and ``2 * (r + 1)`` is one from ``2 * r``."""
+    graph = torch.fx.Graph()
+    forms = _IndexForms(SimpleNamespace(specialize_expr=lambda expr: expr))  # type: ignore[arg-type]
+    first, second = _iota(graph, 49), _iota(graph, 49)
+    shifted, strided = _iota(graph, 49, start=1), _iota(graph, 49, step=2)
+    plus_one = graph.call_function(torch.ops.aten.add.Tensor, (first, 1))
+    plus_zero = graph.call_function(torch.ops.aten.add.Tensor, (first, 0))
+    times_one = graph.call_function(torch.ops.aten.mul.Tensor, (first, 1))
+    doubled = graph.call_function(torch.ops.aten.mul.Tensor, (second, 2))
+    doubled_plus_one = graph.call_function(torch.ops.aten.mul.Tensor, (plus_one, 2))
+    view = graph.call_function(view_ops.subscript, (plus_one, [slice(None), None]))
+    base_view = graph.call_function(view_ops.subscript, (second, [slice(None), None]))
+    assert forms.apart(forms.of(second), forms.of(first)) is False
+    assert forms.apart(forms.of(shifted), forms.of(first)) is False
+    assert forms.apart(forms.of(strided), forms.of(first)) is False
+    assert forms.apart(forms.of(plus_zero), forms.of(first)) is True
+    assert forms.apart(forms.of(plus_one), forms.of(strided)) is True
+    assert forms.apart(forms.of(times_one), forms.of(first)) is None
+    assert forms.apart(forms.of(doubled_plus_one), forms.of(doubled)) is True
+    assert forms.apart(forms.of(view), forms.of(base_view)) is True
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _rebuilt_taps(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Two taps of a 1 x 2 window, each subscript built from its own range
+    (helion.inductor emits one ``hl.arange`` per load)."""
+    for tile_c in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_c, 49]).size(1)
+        first = 2 * hl.arange(rdim) + 98 * tile_c.index.reshape([tile_c, 1])  # pyrefly: ignore
+        second = 2 * hl.arange(rdim) + 98 * tile_c.index.reshape([tile_c, 1])  # pyrefly: ignore
+        total = x[first].to(torch.float32) + x[second + 1].to(torch.float32)
+        out[tile_c] = total.sum(-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _stretched(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[r]`` beside ``x[2 * r]``: two loads of ``x`` that differ by the
+    range itself, no taps."""
+    for tile_c in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_c, 49]).size(1)
+        r = hl.arange(rdim) + 98 * tile_c.index.reshape([tile_c, 1])  # pyrefly: ignore
+        out[tile_c] = (x[r].to(torch.float32) + x[2 * r].to(torch.float32)).sum(-1)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _pairs_without_a_reduction(x: torch.Tensor) -> torch.Tensor:
+    """``x[tile] + x[tile.index + 1]``: taps (a tile subscript is its
+    index), in a kernel without a reduction."""
+    (n,) = x.shape
+    out = torch.empty([n - 1], dtype=torch.float32, device=x.device)
+    for tile in hl.tile(n - 1):
+        out[tile] = x[tile].to(torch.float32) + x[tile.index + 1].to(torch.float32)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _accumulated_pairs(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[tile] + x[tile.index + 1]`` added into ``out`` atomically: taps in
+    a kernel that is not pointwise (the atomic) and has no reduction."""
+    for tile in hl.tile(out.size(0)):
+        hl.atomic_add(out, [tile], x[tile] + x[tile.index + 1])
+
+
+def test_taps_from_their_own_ranges_and_their_negatives() -> None:
+    """Taps whose subscripts each build their own range offer the knob; two
+    loads that differ by the range itself do not, nor do taps in a kernel
+    without a reduction, pointwise or not (an atomic)."""
+    with mock_cuda_unavailable():
+        rebuilt = cpu_bind(
+            _rebuilt_taps, (torch.zeros(8 * 98), torch.zeros(8))
+        ).config_spec
+        stretched = cpu_bind(
+            _stretched, (torch.zeros(16 * 98), torch.zeros(8))
+        ).config_spec
+        pairs = cpu_bind(_pairs_without_a_reduction, (torch.zeros(100),)).config_spec
+        accumulated = cpu_bind(
+            _accumulated_pairs, (torch.zeros(100), torch.zeros(99))
+        ).config_spec
+    assert rebuilt.cute_window_tap_sites and _KNOB in rebuilt._flat_fields()
+    assert not stretched.cute_window_tap_sites and _KNOB not in stretched._flat_fields()
+    assert pairs.cute_window_tap_sites and _KNOB not in pairs._flat_fields()
+    assert not accumulated.pointwise_facts and accumulated.cute_window_tap_sites
+    assert _KNOB not in accumulated._flat_fields()
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _taps_offset_before_their_views(x: torch.Tensor, out: torch.Tensor) -> None:
+    """Two taps whose offsets are added before their broadcast views
+    (``(2 * j + 1)[None, :]`` beside ``(2 * j)[None, :]``)."""
+    for tile_c in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_c, 7]).size(1)
+        j = hl.arange(rdim)
+        rows = 14 * tile_c.index[:, None]
+        even = x[(2 * j)[None, :] + rows].to(torch.float32)
+        odd = x[(2 * j + 1)[None, :] + rows].to(torch.float32)
+        out[tile_c] = (even + odd).sum(-1)
+
+
+def _shifted_by(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, r]`` beside ``x[t, r + x.size(1) - 128]``: two loads whose gap
+    holds a size, 0 at 128 columns and 8 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_t, 64]).size(1)
+        r = hl.arange(rdim)
+        shift = x.size(1) - 128
+        total = x[tile_t, r].to(torch.float32) + x[tile_t, r + shift].to(torch.float32)
+        out[tile_t] = total.sum(-1)
+
+
+def _shifted_beside_one(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, r + 1]`` beside ``x[t, r + x.size(1) - 127]``: two added
+    integers, both 1 at 128 columns, 1 and 9 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_t, 64]).size(1)
+        r = hl.arange(rdim)
+        shift = x.size(1) - 127
+        total = x[tile_t, r + 1].to(torch.float32) + x[tile_t, r + shift].to(
+            torch.float32
+        )
+        out[tile_t] = total.sum(-1)
+
+
+def _started_by(x: torch.Tensor, out: torch.Tensor) -> None:
+    """A range from 0 beside one from ``x.size(1) - 128``: starts 0 and 0 at
+    128 columns, 0 and 8 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        start = x.size(1) - 128
+        total = x[tile_t, hl.arange(0, 64)].to(torch.float32) + x[
+            tile_t, hl.arange(start, start + 64)
+        ].to(torch.float32)
+        out[tile_t] = total.sum(-1)
+
+
+def _scaled_by(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, r]`` beside ``x[t, (x.size(1) - 639) * r + 1]``: a multiplier
+    of 1 at 640 columns and 9 at 648."""
+    for tile_t in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_t, 64]).size(1)
+        r = hl.arange(rdim)
+        scale = x.size(1) - 639
+        total = x[tile_t, r].to(torch.float32) + x[tile_t, scale * r + 1].to(
+            torch.float32
+        )
+        out[tile_t] = total.sum(-1)
+
+
+def _lengthened_by(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, arange(64)]`` beside ``x[t, arange(x.size(1) - 64) + 1]``, each
+    summed: lengths 64 and 64 at 128 columns, 64 and 72 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        first = x[tile_t, hl.arange(64)].to(torch.float32).sum(-1)
+        second = x[tile_t, hl.arange(x.size(1) - 64) + 1].to(torch.float32).sum(-1)
+        out[tile_t] = first + second
+
+
+def _divided_by(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, r % 7 + 1]`` beside ``x[t, r % (x.size(1) - 121) + 2]``: a
+    divisor of 7 at 128 columns and 15 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_t, 64]).size(1)
+        r = hl.arange(rdim)
+        m = x.size(1) - 121
+        total = x[tile_t, r % 7 + 1].to(torch.float32) + x[tile_t, r % m + 2].to(
+            torch.float32
+        )
+        out[tile_t] = total.sum(-1)
+
+
+def _divided_by_a_negative(x: torch.Tensor, out: torch.Tensor) -> None:
+    """``x[t, r % 6 + 1]`` beside ``x[t, r % (134 - x.size(1)) + 2]``: a
+    divisor of 6 at 128 columns and -2 at 136."""
+    for tile_t in hl.tile(out.size(0)):
+        rdim = hl.zeros([tile_t, 64]).size(1)
+        r = hl.arange(rdim)
+        m = 134 - x.size(1)
+        total = x[tile_t, r % 6 + 1].to(torch.float32) + x[tile_t, r % m + 2].to(
+            torch.float32
+        )
+        out[tile_t] = total.sum(-1)
+
+
+def _static(fn: object) -> helion.Kernel:
+    return helion.kernel(fn, backend="cute", static_shapes=True, autotune_effort="none")
+
+
+_shifted_by_a_static_size = helion.kernel(
+    _shifted_by, backend="cute", static_shapes=True, autotune_effort="none"
+)
+_shifted_by_a_dynamic_size = helion.kernel(
+    _shifted_by, backend="cute", static_shapes=False, autotune_effort="none"
+)
+
+
+# Each kernel computes a host value from a size that static shapes trace as
+# an integer, in each role an integer takes: an addend, a range's start, a
+# multiplier, a range's length, a divisor of either sign (and one
+# dynamic-shape control); two shapes each, so one case per role.
+@pytest.mark.parametrize(
+    ("kernel", "columns", "taps", "one_structure"),
+    [
+        (_shifted_by_a_static_size, (128, 136), True, True),
+        (_static(_shifted_beside_one), (128, 136), True, True),
+        (_static(_started_by), (128, 136), False, True),
+        (_static(_scaled_by), (640, 648), False, True),
+        # Two ranges of 64 at 128 columns, of 64 and 72 at 136: the kernel's
+        # blocks themselves differ between the shapes.
+        (_static(_lengthened_by), (128, 136), True, False),
+        (_static(_divided_by), (128, 136), True, True),
+        (_static(_divided_by_a_negative), (128, 136), True, True),
+        (_shifted_by_a_dynamic_size, (128, 136), False, True),
+    ],
+)
+def test_a_gap_that_holds_a_size_is_the_same_at_every_shape(
+    kernel: helion.Kernel, columns: tuple[int, int], taps: bool, one_structure: bool
+) -> None:
+    """Integers are compared by their place, not their values, so the taps
+    and the knob's offer are the same at both shapes, and so is the search
+    space wherever the kernel's structure is: an added integer sets two
+    subscripts apart whatever its value (0 at 128 columns for ``x.size(1) -
+    128``); a start, multiplier, length or divisor matches another whatever
+    their values.  Dynamic shapes keep the size a symbol: no taps."""
+    with mock_cuda_unavailable():
+        specs = [
+            cpu_bind(kernel, (torch.zeros(8, cols), torch.zeros(8))).config_spec
+            for cols in columns
+        ]
+    assert [spec.cute_window_tap_sites for spec in specs] == [taps, taps]
+    assert [_KNOB in spec._flat_fields() for spec in specs] == [taps, taps]
+    if one_structure:
+        assert len({repr(spec.structural_fingerprint()) for spec in specs}) == 1
+
+
+def test_taps_offset_before_a_broadcast_view() -> None:
+    """A view that only adds unit dims is its operand: taps offset before
+    it offer the knob."""
+    with mock_cuda_unavailable():
+        spec = cpu_bind(
+            _taps_offset_before_their_views, (torch.zeros(8 * 14), torch.zeros(8))
+        ).config_spec
+    assert spec.cute_window_tap_sites and _KNOB in spec._flat_fields()

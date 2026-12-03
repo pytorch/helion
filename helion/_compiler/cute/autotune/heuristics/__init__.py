@@ -1004,9 +1004,9 @@ def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_predicated_element_loads``: by the compiler seeds that
     set it, or else on the first seeds that do not.
 
-    The knob is off by default, so every seed renders as before.  It is
-    offered where a load under an ``extra_mask`` gathers single elements
-    along its tensor's last dim at every config
+    The knob is off by default, so every seed renders as before.  On a
+    pointwise kernel it is offered where a load under an ``extra_mask``
+    gathers single elements along its tensor's last dim at every config
     (``predicated_element_loads_offered``), so whatever a seed's tiles, the
     knob loads those elements predicated and changes its code (but for a
     seed whose masked loads all carry a cache policy and take no fill, and
@@ -1014,6 +1014,10 @@ def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
     predicates those with or without the knob.  Where such a load's mask
     states its gather's bound and ``cute_guarded_lanes`` has not left that
     term out already, the knob does, so the witness is code of its own).
+    On a reduction kernel it is offered for the taps of a window
+    (``cute_window_tap_sites``), which are masked where their tile pads: a
+    witness at a seed whose tiles divide every extent renders the seed's
+    code, an extra candidate that the search times once.
 
     The N-D gather tile seeds set the knob themselves
     (``CutePointwiseVecHeuristic._gather_tile_seed_configs``), at tiles

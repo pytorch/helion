@@ -84,13 +84,19 @@ from __future__ import annotations
 import ast
 from collections import Counter
 from fractions import Fraction
+from itertools import starmap
 import math
+import operator
 from typing import TYPE_CHECKING
 from typing import NamedTuple
+from typing import cast
 
+import sympy
 import torch
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
+from ...language import _tracing_ops
+from ...language import tile_ops
 from ...language.memory_ops import load
 from ..indexing_strategy import subscript_index_chain
 from ._ast_pass_utils import call_path_str
@@ -104,6 +110,7 @@ from .analysis.match_common import node_tensor
 from .dtypes import CUTLASS_INTEGER_TYPE_NAMES
 from .emitters.lane_packets import _CUTE_VECTOR_UNROLL_DTYPES
 from .flat_gather_lane import match_flat_gather_lane
+from .gathered_bounds import _is_broadcast_view
 from .scalar_policy_loads import _is_plain_address
 from .scalar_policy_loads import _is_zero_of
 from .scalar_policy_loads import _pointer_tensor
@@ -173,6 +180,212 @@ def has_masked_gather_sites(env: CompileEnvironment, device_ir: DeviceIR) -> boo
             ):
                 continue
             return True
+    return False
+
+
+# Index arithmetic ``_IndexForms`` follows through: shape-only views, and
+# integer adds, subtractions, products, remainders and floor divisions.
+_INDEX_VIEWS = (
+    _tracing_ops._new_var,
+    torch.ops.aten.view.default,
+    torch.ops.aten.reshape.default,
+    torch.ops.aten.unsqueeze.default,
+    torch.ops.aten.expand.default,
+    torch.ops.prims.convert_element_type.default,
+)
+_INDEX_ADDS = (operator.add, torch.ops.aten.add.Tensor, torch.ops.aten.add.Scalar)
+_INDEX_SUBS = (operator.sub, torch.ops.aten.sub.Tensor, torch.ops.aten.sub.Scalar)
+_INDEX_MULS = (operator.mul, torch.ops.aten.mul.Tensor, torch.ops.aten.mul.Scalar)
+_INDEX_MODS = (
+    operator.mod,
+    torch.ops.aten.remainder.Scalar,
+    torch.ops.aten.remainder.Tensor,
+)
+
+
+class _IndexForms:
+    """The subscripts of a device graph's loads as sympy expressions over
+    tile indices, ``hl.arange`` ranges and one symbol for each other value
+    (a loaded index, a computed coordinate), compared by their structure
+    rather than by the values of their integers, as static shapes compute
+    host values into integers (``r + (x.size(1) - 128)`` adds 0 at 128
+    columns and 8 at 136):
+
+    - an integer that an index add or subtract applies, or that is a
+      subscript as a whole, is an offset of its own (``offsets``), apart
+      from every other one, equal or not;
+    - every other integer (a multiplier, a divisor, a range's start, step
+      or length) is one symbol, ``generic``, so it matches the integer in
+      the same place of another subscript whatever their values, and a
+      multiplier of 1 still differs from none.
+
+    So two subscripts are a constant apart when they differ by offsets,
+    with ``generic`` at most as their factor, the same at every shape:
+    helion.inductor's taps rebuild one base and add different integers.  Two
+    tile indices of one block are one symbol, and ranges of one shape are
+    one, up to their integers.  A view that only adds unit dims (``v[:,
+    None]``, an unsqueeze) is its operand.  This offers the knob where
+    integers in other places differ (``x[2 * r]`` beside ``x[3 * r + 1]``)
+    and where a subscript that adds an integer of its own is read twice;
+    the price of comparing integers by place is two declines: taps that
+    differ only in a range's start (``hl.arange(1, 50)`` beside
+    ``hl.arange(0, 49)``), and taps that a multiplier of 1 sets apart from
+    no multiplier (``x[1 * r + 1]`` beside ``x[r]``)."""
+
+    def __init__(self, env: CompileEnvironment) -> None:
+        self.env = env
+        self.forms: dict[torch.fx.Node, sympy.Expr] = {}
+        self.leaves: dict[object, sympy.Symbol] = {}
+        self.offsets: set[sympy.Symbol] = set()
+        self.generic = sympy.Symbol("_n", integer=True)
+
+    def _offset(self, value: sympy.Expr) -> sympy.Expr:
+        """``value`` as an offset of its own where it is an integer, else
+        itself."""
+        if not value.is_Integer:
+            return value
+        symbol = sympy.Symbol(f"_k{len(self.offsets)}", integer=True)
+        self.offsets.add(symbol)
+        return symbol
+
+    def _general(self, value: sympy.Expr) -> sympy.Expr:
+        """``value`` as ``generic`` where it is an integer, else itself."""
+        return self.generic if value.is_Integer else value
+
+    def subscript(self, value: object) -> sympy.Expr:
+        """A subscript as an expression (``of``), where an integer as a whole
+        (``x[t, 0]``) is an offset of its own, as an added one is: static
+        shapes may compute it from sizes (``x[t, x.size(1) - 1]`` beside
+        ``x[t, 0]``)."""
+        return self._offset(self.of(value))
+
+    def apart(self, mine: sympy.Expr, theirs: sympy.Expr) -> bool | None:
+        """Whether two subscripts are a constant apart (True), the same
+        (False), or neither (None): their difference, expanded, is 0, or
+        holds offsets and nothing but offsets and ``generic`` (``2 * (r +
+        1)`` beside ``2 * r``)."""
+        # pyrefly: ignore[unsupported-operation]
+        gap = sympy.expand(mine - theirs)
+        if gap == 0:
+            return False
+        symbols = gap.free_symbols
+        if symbols <= self.offsets | {self.generic} and (
+            symbols & self.offsets or not symbols
+        ):
+            return True
+        return None
+
+    def _leaf(self, key: object) -> sympy.Symbol:
+        if key not in self.leaves:
+            self.leaves[key] = sympy.Symbol(f"_v{len(self.leaves)}", integer=True)
+        return self.leaves[key]
+
+    def _constant(self, value: object) -> sympy.Integer | None:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return sympy.Integer(value)
+        if isinstance(value, torch.SymInt):
+            resolved = self.env.specialize_expr(cast("sympy.Expr", value._sympy_()))
+            if isinstance(resolved, sympy.Integer):
+                return resolved
+        return None
+
+    def of(self, value: object) -> sympy.Expr:
+        """``value`` (a subscript, or an operand of one) as an expression."""
+        constant = self._constant(value)
+        if constant is not None:
+            return constant
+        if not isinstance(value, torch.fx.Node):
+            return self._leaf(("value", repr(value)))
+        if value not in self.forms:
+            self.forms[value] = self._form(value)
+        return self.forms[value]
+
+    def _form(self, node: torch.fx.Node) -> sympy.Expr:
+        constant = self._constant(node.meta.get("val"))
+        if constant is not None:
+            return constant
+        target, args = node.target, node.args
+        if node.op != "call_function" or not args:
+            return self._leaf(node)
+        if target in _INDEX_VIEWS or _is_broadcast_view(node):
+            return self.of(args[0])
+        if target is tile_ops.tile_index:
+            size = args[0]
+            symbol = size.meta.get("val") if isinstance(size, torch.fx.Node) else size
+            return self._leaf(("tile", str(symbol)))
+        if target is _tracing_ops._get_symnode:
+            # A tile used as a subscript (``x[tile]``) is its index.
+            return self._leaf(("tile", str(node.meta.get("val"))))
+        if target is torch.ops.prims.iota.default:
+            start = self.of(node.kwargs.get("start", 0))
+            step = self.of(node.kwargs.get("step", 1))
+            if not (start.is_Integer and step.is_Integer):
+                return self._leaf(node)
+            # A range is named by its rank and its sizes that are no integers
+            # (a block's size symbol): its integers are ``generic``.
+            value = node.meta.get("val")
+            shape = tuple(value.shape) if isinstance(value, torch.Tensor) else ()
+            span = self._leaf(
+                ("arange", tuple(None if isinstance(d, int) else str(d) for d in shape))
+            )
+            # pyrefly: ignore[unsupported-operation]
+            return self._general(start) + self._general(step) * span
+        if len(args) == 2:
+            left, right = self.of(args[0]), self.of(args[1])
+            # (The sympy stubs type no arithmetic on ``Expr``.)
+            if target in _INDEX_ADDS:
+                # pyrefly: ignore[unsupported-operation]
+                return self._offset(left) + self._offset(right)
+            if target in _INDEX_SUBS:
+                # pyrefly: ignore[unsupported-operation]
+                return self._offset(left) - self._offset(right)
+            if target in _INDEX_MULS and (left.is_Integer or right.is_Integer):
+                # pyrefly: ignore[unsupported-operation]
+                return self._general(left) * self._general(right)
+            if right.is_Integer:
+                if target in _INDEX_MODS:
+                    return cast("sympy.Expr", sympy.Mod(left, self.generic))
+                floor = target is operator.floordiv or (
+                    target is torch.ops.aten.div.Tensor_mode
+                    and node.kwargs.get("rounding_mode") == "floor"
+                )
+                if floor:
+                    # pyrefly: ignore[unsupported-operation]
+                    return cast("sympy.Expr", sympy.floor(left / self.generic))
+        return self._leaf(node)
+
+
+def has_window_taps(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether the kernel loads one tensor at two subscripts that differ by a
+    constant: the taps of a window (an average or a max pool's 2 x 2 taps
+    ``x[2 * h + i, 2 * w + j]``, or helion.inductor's flat
+    ``in0[2 * (r % 7) + 28 * (r // 7) + 196 * c + k]`` for k in 0, 1, 14,
+    15).  A run of such taps is a thread's several masked element loads of
+    one tensor wherever their tile pads, which the predicated form issues
+    together (``cute_predicated_element_loads`` is offered for it at every
+    shape of the kernel: structure only, ``_IndexForms``).  A load at the
+    same subscript again (a second pass over a row) is no tap, unless each
+    subscript adds an integer of its own or is one as a whole: those count
+    as apart even where they repeat."""
+    for info in device_ir.graphs:
+        forms = _IndexForms(env)
+        seen: dict[torch.fx.Node, list[tuple[sympy.Expr, ...]]] = {}
+        for node in info.graph.find_nodes(op="call_function", target=load):
+            tensor, index = node.args[0], node.args[1]
+            if not isinstance(tensor, torch.fx.Node) or not isinstance(
+                index, (list, tuple)
+            ):
+                continue
+            form = tuple(forms.subscript(subscript) for subscript in index)
+            for other in seen.setdefault(tensor, []):
+                if len(other) != len(form):
+                    continue
+                gaps = list(starmap(forms.apart, zip(form, other, strict=True)))
+                if None not in gaps and any(gaps):
+                    return True
+            seen[tensor].append(form)
     return False
 
 

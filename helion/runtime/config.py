@@ -536,8 +536,12 @@ class Config(Mapping[str, object]):
                 ``hl.load`` under an ``extra_mask`` whose last subscript is
                 a scaled or gathered coordinate (not a tile or a tile
                 shifted by a constant, nor a row offset plus a tile's index
-                into a tensor that vector lanes load in packets), and
-                elsewhere rejected (an explicit False is dropped).
+                into a tensor that vector lanes load in packets), and on
+                kernels with a reduction and no matmul that load one tensor
+                at subscripts a constant apart (the taps of a window,
+                such as a 2 x 2 average pool's ahead of a BatchNorm's
+                statistics), and elsewhere rejected (an explicit False is
+                dropped).
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
                 alignment check at run time (an output whose row stride is
