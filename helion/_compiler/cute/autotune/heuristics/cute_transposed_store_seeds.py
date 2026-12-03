@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 from typing import cast
 
@@ -190,6 +191,9 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                     seed = cls._staged_load_seed(env, device_ir, batched)
                     if seed is not None and seed not in seeds:
                         seeds.append(seed)
+                    seed = cls._staged_load_packet_seed(env, device_ir, batched)
+                    if seed is not None and seed not in seeds:
+                        seeds.append(seed)
         return seeds
 
     # A batched layout change whose loads ``cute_staged_load`` stages: 16-byte
@@ -258,6 +262,134 @@ class CuteTransposedStoreSeedsHeuristic(AutotunerHeuristic):
                 spec.cute_vector_widths,
                 dict.fromkeys(blocks, 1) | {store.contiguous: packet},
             ),
+            "cute_staged_load": True,
+        }
+        return Config.from_dict(values)
+
+    # A batched layout change whose store's contiguous tile takes no 16-byte
+    # packet stages its loads with the packets on the load's side: one
+    # STAGED_LOAD_PACKET_BYTES packet of the load's contiguous tile per
+    # thread, the threads on the other tiles from the innermost out until
+    # the CTA has STAGED_LOAD_CTA_THREADS (each tile its largest power-of-two
+    # divisor that fits, so that no tile is partial: the staged pass images
+    # unmasked boxes only), the load's tile first in the loop order and the
+    # others innermost first; a CTA of fewer than a warp gets no seed.  MobileViT's
+    # fold after a LayerNorm, tiled [v 2, w 2, z 128, y 240, u 4, x 4] with
+    # its loads stride-1 along y and its store along w, of 2 elements: the
+    # seed's [1, 1, 8, 16, 4, 4] tile with threads on z, u and x took the
+    # kernel to 5.31 us, against 7.18 us for the best of the searches of its
+    # unsplit form and 5.99 us with the tiles in their own order (GB300,
+    # cold); the staged pass's relabeled threads carry it (16.1 us without
+    # cute_staged_load).
+    STAGED_LOAD_PACKET_BYTES = 32
+    STAGED_LOAD_CTA_THREADS = 128
+
+    @classmethod
+    def _staged_load_packet_seed(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, store: BatchedLayoutStore
+    ) -> Config | None:
+        """The staged-load seed with the load's packets of a batched layout
+        change whose store's contiguous tile takes no 16-byte packet
+        (``_packet``), where the config spec offers ``cute_staged_load`` and
+        the load's contiguous tile takes a ``STAGED_LOAD_PACKET_BYTES`` one;
+        None elsewhere."""
+        spec = env.config_spec
+        if not spec.supports_config_key("cute_staged_load"):
+            return None
+        if not spec.cute_transposed_load_sites:
+            return None
+        if (
+            cls._packet(
+                env,
+                device_ir,
+                store.tensor,
+                store.lane_dim,
+                store.contiguous,
+                16,
+                store.masked,
+                store.shifted,
+            )
+            is not None
+        ):
+            return None
+        packet = cls._packet(
+            env,
+            device_ir,
+            store.load_tensor,
+            store.load_lane_dim,
+            store.other,
+            cls.STAGED_LOAD_PACKET_BYTES,
+            store.load_masked,
+            store.load_shifted,
+        )
+        if packet is None or cls._block_size(spec, store.other, packet) != packet:
+            return None
+        blocks = {store.other, store.contiguous, *store.batch}
+        tiles: list[int] = []
+        orders = {}
+        for item in spec.loop_orders:
+            if set(item.block_ids) == blocks:
+                tiles = list(item.block_ids)
+                orders[item.block_id] = [
+                    tiles.index(store.other),
+                    *(
+                        i
+                        for i in reversed(range(len(tiles)))
+                        if tiles[i] != store.other
+                    ),
+                ]
+        if not tiles:
+            return None
+        sizes = cls._default_block_sizes(spec)
+        sizes[store.other] = packet
+        threads = {store.other: 1}
+        # The other tiles, innermost first, each from the smallest block the
+        # search gives it (raise_grid_block_minimums raises it on large
+        # grids), a thread per element, the inner ones growing while the CTA
+        # has threads left. A launch has three thread axes
+        # (tile_loop_thread_count()), and a fourth tile of threads would run
+        # as a lane loop of several packets a thread, so at most three tiles
+        # take more than one.
+        others = [block_id for block_id in reversed(tiles) if block_id != store.other]
+        extents: dict[int, int] = {}
+        floors: dict[int, int] = {}
+        for block_id in others:
+            extent = env.block_sizes[block_id].size
+            if not isinstance(extent, int):
+                return None
+            extents[block_id] = extent
+            floors[block_id] = cls._block_size(spec, block_id, 1)
+        held = math.prod(floors.values())
+        axes = 3 - sum(floor > 1 for floor in floors.values())
+        if held > cls.STAGED_LOAD_CTA_THREADS or axes < 0:
+            return None
+        budget = cls.STAGED_LOAD_CTA_THREADS // held
+        for block_id in others:
+            extent, floor = extents[block_id], floors[block_id]
+            take = floor
+            if floor > 1 or axes:
+                take = cls._block_size(
+                    spec, block_id, min(floor * budget, extent & -extent)
+                )
+                if floor == 1 and take > 1:
+                    axes -= 1
+            if extent % take:
+                return None
+            sizes[block_id] = threads[block_id] = take
+            budget = budget * floor // take
+        if cls.STAGED_LOAD_CTA_THREADS // budget < 32:
+            return None
+        values: dict[str, object] = {
+            "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+            "num_threads": _seq_config_list(spec.num_threads, threads),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths,
+                dict.fromkeys(blocks, 1) | {store.other: packet},
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts, dict.fromkeys(blocks, "blocked")
+            ),
+            "loop_orders": _seq_config_list(spec.loop_orders, orders),
             "cute_staged_load": True,
         }
         return Config.from_dict(values)
