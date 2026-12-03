@@ -211,7 +211,9 @@ from .cute_register_subblocks import CuteRegisterSubblocksHeuristic
 from .cute_resident_reductions import CuteResidentReductionHeuristic
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
 from .cute_rolled_cluster_packet import CuteRolledClusterPacketHeuristic
+from .cute_row_packets import CuteLaneSplitCtaRowHeuristic
 from .cute_row_packets import CuteLaneSplitRowHeuristic
+from .cute_row_packets import CuteLooplessVectorRowHeuristic
 from .cute_row_packets import row_packet_seed_configs
 from .cute_row_resident import register_row_resident_coverage
 from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
@@ -396,6 +398,7 @@ CUTE_HEURISTICS: tuple[AutotunerHeuristicType, ...] = _ranked(_CUTE_HEURISTIC_CL
 CUTE_SEED_FACT_HEURISTICS: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledClusterPacketHeuristic,
     CutePointwiseMinBlocksHeuristic,
+    CuteLaneSplitCtaRowHeuristic,
 )
 
 
@@ -490,9 +493,11 @@ def register_seed_facts(
     env.config_spec.cute_normalizable_column = terminal_column(
         env.config_spec, device_ir
     )
-    return computed_fragment_specialization_facts(
-        env, device_ir
-    ) | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
+    return (
+        computed_fragment_specialization_facts(env, device_ir)
+        | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
+        | CuteLaneSplitCtaRowHeuristic.register_facts(env, device_ir)
+    )
 
 
 def postprocess_seed_configs(
@@ -646,10 +651,30 @@ def postprocess_seed_configs(
         env.config_spec.autotuner_heuristics.append(
             CuteLaneUnrolledWarpRowsHeuristic.name
         )
-    # Twins of the row seeds above with one input stream kept in L2.
-    retention = row_stream_retention_seed_configs(env, device_ir, configs)
+    # Twins of the row seeds above with one input stream kept in L2.  Where
+    # the seeds before them take twins (a row over two input streams whose
+    # older seeds name no load policy), the one-vector rows of a row past
+    # the thread cap stay out: the kernel keeps the seeds and twins it had
+    # without them.  The rows are the reduction tile family's own: where it
+    # planted no seed, none is held.
+    held = (
+        [
+            seed
+            for seed in CuteReductionTileHeuristic.past_cap_vector_row_seeds(
+                env, device_ir
+            )
+            if seed in configs
+        ]
+        if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics
+        else []
+    )
+    older = [seed for seed in configs if seed not in held]
+    retention = row_stream_retention_seed_configs(env, device_ir, older) if held else []
+    if not retention:
+        older = configs
+        retention = row_stream_retention_seed_configs(env, device_ir, configs)
+    configs = [*older, *retention]
     if retention:
-        configs.extend(retention)
         env.config_spec.autotuner_heuristics.append(
             CuteRowStreamRetentionHeuristic.name
         )
@@ -748,6 +773,18 @@ def postprocess_seed_configs(
     if unrolled_rows:
         configs.extend(unrolled_rows)
         env.config_spec.autotuner_heuristics.append(CuteUnrolledMaskedRowHeuristic.name)
+    # The one-vector rows of a row that no reduction loop rolls, after every
+    # older family.
+    loopless_rows = CuteLooplessVectorRowHeuristic.get_seed_configs(env, device_ir)
+    if loopless_rows:
+        configs.extend(loopless_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLooplessVectorRowHeuristic.name)
+    # A lane-split row past one warp, one row per CTA in registers, after
+    # every older family.
+    cta_rows = CuteLaneSplitCtaRowHeuristic.get_seed_configs(env, device_ir)
+    if cta_rows:
+        configs.extend(cta_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneSplitCtaRowHeuristic.name)
     # The persistent rows a row-invariant operand's staging changes, after
     # every older family: where the knob is live, each with the knob on and
     # then off (the search times the staging against its twin); elsewhere
