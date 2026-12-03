@@ -1165,6 +1165,46 @@ def test_search_space_is_the_same_at_every_shape() -> None:
     assert len(prints) == 1
 
 
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_gather(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A masked load at ``(x.size(0) // 128) * tile.index``: a multiplier the
+    host computes, 1 at 128 elements and 2 at 256."""
+    scale = x.size(0) // 128
+    for tile in hl.tile(out.size(0)):
+        idx = scale * tile.index
+        out[tile] = hl.load(x, [idx], extra_mask=idx < x.size(0)) * 2
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _scaled_gather_viewed(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """The same multiplier under a view that adds a unit dim."""
+    scale = x.size(0) // 128
+    for tile in hl.tile(out.size(0)):
+        idx = (scale * tile.index)[:, None]
+        out[tile, :] = hl.load(x, [idx], extra_mask=idx < x.size(0)) * 2
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kernel", "rows"), [(_scaled_gather, (64,)), (_scaled_gather_viewed, (64, 1))]
+)
+def test_a_written_multiplier_is_a_gather_at_every_value(
+    kernel: helion.Kernel, rows: tuple[int, ...]
+) -> None:
+    """A multiplier written into the kernel is a scale whatever its value,
+    bare or under a view: the masked load is a gather at 128 elements (1) as
+    at 256 (2), so the knob is offered at both and the search space is the
+    same."""
+    with mock_cuda_unavailable():
+        specs = [
+            cpu_bind(kernel, (torch.zeros(n), torch.zeros(*rows))).config_spec
+            for n in (128, 256)
+        ]
+    assert [spec.cute_masked_gather_sites for spec in specs] == [True, True]
+    assert len({repr(spec.structural_fingerprint()) for spec in specs}) == 1
+
+
 def _seeds(bound: object) -> list[dict[str, object]]:
     generation = bound.config_spec.create_config_generation()  # type: ignore[attr-defined]
     return [dict(seed.config) for _flat, seed in generation.seed_flat_config_pairs()]
