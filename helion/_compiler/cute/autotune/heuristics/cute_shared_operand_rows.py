@@ -69,6 +69,7 @@ from .....exc import InvalidConfig
 from .....language.memory_ops import load
 from .....runtime.config import Config
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ....utils import indexed_dims
 from ... import target_facts
 from ...reduction_lanes import WARP_THREADS
 from .cute import _cute_static_block_extent
@@ -103,10 +104,17 @@ class CuteSharedOperandRowsHeuristic(AutotunerHeuristic):
     backend = "cute"
 
 
-def _host_loads(device_ir: DeviceIR) -> Iterator[tuple[torch.Tensor, list[bool]]]:
+def _host_loads(
+    device_ir: DeviceIR,
+) -> Iterator[tuple[torch.Tensor, bool, list[bool]]]:
     """Each ``hl.load`` of a host tensor: its fake tensor (the graphs'
-    host-tensor nodes of one argument hold the same one) and, for each
-    position of its subscript, whether it takes that dim whole."""
+    host-tensor nodes of one argument hold the same one), whether its
+    subscript is all full slices (an operand the staging takes:
+    ``share_row_invariant_operands``), and, for each dim of the tensor,
+    whether the load takes it whole: a full slice, or a dim no entry names
+    (one an Ellipsis spans, or past a short subscript).  A None takes a
+    position of the subscript and no dim (``w[None, :]`` takes the 1-D
+    ``w`` whole)."""
     for info in device_ir.graphs:
         for node in info.graph.find_nodes(op="call_function", target=load):
             index = node.args[1]
@@ -119,9 +127,20 @@ def _host_loads(device_ir: DeviceIR) -> Iterator[tuple[torch.Tensor, list[bool]]
                 and index
                 and isinstance(tensor, torch.Tensor)
             ):
+                dims = indexed_dims(tensor.ndim, index)
+                named = {dim for dim in dims if dim is not None}
+                full = {
+                    dim
+                    for dim, item in zip(dims, index, strict=True)
+                    if isinstance(item, slice) and item == slice(None)
+                }
                 yield (
                     tensor,
-                    [isinstance(item, slice) and item == slice(None) for item in index],
+                    all(
+                        isinstance(item, slice) and item == slice(None)
+                        for item in index
+                    ),
+                    [dim in full or dim not in named for dim in range(tensor.ndim)],
                 )
 
 
@@ -130,27 +149,26 @@ def _operand_bytes(device_ir: DeviceIR) -> dict[int, int]:
     subscript, each once however many graphs load it."""
     return {
         id(tensor): tensor.numel() * tensor.element_size()
-        for tensor, whole in _host_loads(device_ir)
-        if all(whole)
+        for tensor, all_slices, _ in _host_loads(device_ir)
+        if all_slices
     }
 
 
 def _operand_and_row_bytes(device_ir: DeviceIR) -> tuple[int, int]:
     """The bytes of the operands (``_operand_bytes``), and the bytes a row
     of the tensors the kernel loads with a row index streams in: the
-    elements of the dims each load takes whole (its full slices and the dims
-    past its subscript), times the element size, each tensor once.  It reads
-    those dims' sizes: call it only once the layout exists, whose row is
-    static."""
+    elements of the dims each load takes whole (``_host_loads``), times the
+    element size, each tensor once.  A load that takes every dim whole is
+    no row's stream: an operand, or one under a None or an Ellipsis, which
+    the staging does not take either.  It reads those dims' sizes: call it
+    only once the layout exists, whose row is static."""
     rows: dict[int, int] = {}
-    for tensor, whole in _host_loads(device_ir):
+    for tensor, _, whole in _host_loads(device_ir):
         if all(whole):
             continue
         elements = math.prod(
-            int(tensor.shape[dim])
-            for dim, full in enumerate(whole)
-            if full and dim < tensor.ndim
-        ) * math.prod(int(size) for size in tensor.shape[len(whole) :])
+            int(tensor.shape[dim]) for dim, full in enumerate(whole) if full
+        )
         rows[id(tensor)] = max(
             rows.get(id(tensor), 0), elements * tensor.element_size()
         )

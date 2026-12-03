@@ -38,6 +38,7 @@ from helion._compiler.cute.autotune.heuristics.cute_shared_operand_rows import (
     shared_operand_row_carriers,
 )
 from helion._compiler.cute.backend import CuteBackend
+from helion._compiler.cute.share_row_invariant_operands import _stores_a_row
 from helion._compiler.cute.share_row_invariant_operands import _takes_more_than_one
 from helion._compiler.cute.share_row_invariant_operands import (
     share_row_invariant_operands,
@@ -48,6 +49,7 @@ from helion._testing import patch_target_facts
 from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.benchmark_provider import _searching_candidates
 import helion.language as hl
+from helion.language.memory_ops import store
 
 pytestmark = pytest.mark.cpu_only
 
@@ -166,6 +168,57 @@ def _residual_rms_norm(
         tmp7 = torch.rsqrt(tmp6 + 1e-06)
         w = in2[:].to(torch.float32)
         out0[tile_x, :] = (tmp2 * tmp7.reshape([tile_x, 1]) * w).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _residual_layer_norm_new_axis(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    in2: torch.Tensor,
+    in3: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    # ``_residual_layer_norm`` with its residual sum stored under a new axis:
+    # the None takes a position of the subscript and no dim of out0.
+    for tile_x in hl.tile(64):
+        tmp0 = in0[tile_x, :].to(torch.float32)
+        tmp1 = in1[tile_x, :].to(torch.float32)
+        tmp17 = in2[:].to(torch.float32)
+        tmp19 = in3[:].to(torch.float32)
+        tmp2 = tmp0 + tmp1
+        out0[None, tile_x, :] = tmp2[None, :, :].to(torch.bfloat16)
+        tmp6 = torch.sum(tmp2, -1) / 768.0
+        tmp8 = tmp2 - tmp6.reshape([tile_x, 1])
+        tmp11 = torch.sum(tmp8 * tmp8, -1) / 768.0
+        tmp14 = torch.rsqrt(tmp11 + 1e-05)
+        tmp16 = tmp8 * tmp14.reshape([tile_x, 1])
+        out1[tile_x, :] = (tmp16 * tmp17 + tmp19).to(torch.bfloat16)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _residual_layer_norm_ellipsis(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    in2: torch.Tensor,
+    in3: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    # The same stored through an Ellipsis, which spans out0's dim 1.
+    for tile_x in hl.tile(64):
+        tmp0 = in0[tile_x, :].to(torch.float32)
+        tmp1 = in1[tile_x, :].to(torch.float32)
+        tmp17 = in2[:].to(torch.float32)
+        tmp19 = in3[:].to(torch.float32)
+        tmp2 = tmp0 + tmp1
+        out0[tile_x, ...] = tmp2.to(torch.bfloat16)
+        tmp6 = torch.sum(tmp2, -1) / 768.0
+        tmp8 = tmp2 - tmp6.reshape([tile_x, 1])
+        tmp11 = torch.sum(tmp8 * tmp8, -1) / 768.0
+        tmp14 = torch.rsqrt(tmp11 + 1e-05)
+        tmp16 = tmp8 * tmp14.reshape([tile_x, 1])
+        out1[tile_x, :] = (tmp16 * tmp17 + tmp19).to(torch.bfloat16)
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -1432,3 +1485,100 @@ def test_no_carrier_holds_a_row_that_normalization_rolls() -> None:
         )
     assert spec.cute_share_invariant_operand_fires is False
     assert "normalization keeps neither" in reason
+
+
+def test_a_row_stored_under_a_new_axis_or_an_ellipsis_is_a_row() -> None:
+    # out0[None, tile_x, :] and out0[tile_x, ...] write the residual row as
+    # out0[tile_x, :] does: the subscript's dims are read past the None, and
+    # the dim the Ellipsis spans is taken whole, so the knob is live and
+    # stages there as on the plain store.
+    for kernel in (_residual_layer_norm_new_axis, _residual_layer_norm_ellipsis):
+        bound = cpu_bind(kernel, _args())
+        spec = bound.config_spec
+        assert spec.cute_share_invariant_operand_fires, (
+            spec.cute_share_invariant_operand_pin_reason
+        )
+        assert "_shr_img_" in bound.to_code(_normalized(bound, _config(2)))
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _row_sums_past_a_none(
+    x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, out: torch.Tensor
+) -> None:
+    # Rows read under a new axis, a weight read whole under one, and a bias
+    # under a plain full slice.
+    for tile_x in hl.tile(x.size(0)):
+        row = x[None, tile_x, :].to(torch.float32)
+        scale = w[None, :].to(torch.float32)
+        shift = b[:].to(torch.float32)
+        out[None, tile_x] = torch.sum(row * scale + shift, -1)
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _residual_layer_norm_bias_under_a_new_axis(
+    in0: torch.Tensor,
+    in1: torch.Tensor,
+    in2: torch.Tensor,
+    in3: torch.Tensor,
+    out0: torch.Tensor,
+    out1: torch.Tensor,
+) -> None:
+    # The residual LayerNorm with its bias read as in3[None, :].
+    for tile_x in hl.tile(64):
+        tmp0 = in0[tile_x, :].to(torch.float32)
+        tmp1 = in1[tile_x, :].to(torch.float32)
+        tmp17 = in2[:].to(torch.float32)
+        tmp19 = in3[None, :].to(torch.float32)
+        tmp2 = tmp0 + tmp1
+        out0[tile_x, :] = tmp2.to(torch.bfloat16)
+        tmp6 = torch.sum(tmp2, -1) / 768.0
+        tmp8 = tmp2 - tmp6.reshape([tile_x, 1])
+        tmp11 = torch.sum(tmp8 * tmp8, -1) / 768.0
+        tmp14 = torch.rsqrt(tmp11 + 1e-05)
+        tmp16 = tmp8 * tmp14.reshape([tile_x, 1])
+        out1[tile_x, :] = (tmp16 * tmp17 + tmp19).to(torch.bfloat16)
+
+
+def test_loads_past_a_none_count_the_dims_they_take() -> None:
+    # x[None, tile_x, :] streams x's 768 bf16 elements a row (1536 bytes;
+    # before, the full slice sat past x's rank and the row counted 2), and
+    # w[None, :] takes the 1-D w whole: no row's stream, and no operand, as
+    # the staging takes operands under plain full slices only (b[:]).
+    bound = cpu_bind(
+        _row_sums_past_a_none,
+        (_bf16(_ROWS, _H), _bf16(_H), _bf16(_H), torch.empty(_ROWS)),
+    )
+    assert _traffic(bound) == (1536, 1536)
+    # The LayerNorm's bias under a new axis is not staged, so only the
+    # weight's 1536 bytes count against the two 1536-byte rows: the knob
+    # stays pinned off on the bytes, as with a missing bias.
+    bias_new_axis = cpu_bind(_residual_layer_norm_bias_under_a_new_axis, _args())
+    assert _traffic(bias_new_axis) == (1536, 3072)
+    spec = bias_new_axis.config_spec
+    assert spec.cute_share_invariant_operand_fires is False
+    assert "1536 bytes per row are below the 3072" in (
+        spec.cute_share_invariant_operand_pin_reason
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _copy_under_a_leading_ellipsis(src: torch.Tensor, dst: torch.Tensor) -> None:
+    for tile in hl.tile(src.size(2)):
+        dst[..., tile] = src[..., tile]
+
+
+def test_a_store_through_a_leading_ellipsis_writes_the_dims_it_spans() -> None:
+    # dst[..., tile] into [2, 3, 32]: the Ellipsis spans dims 0 and 1, which
+    # no entry names, so each tile's store writes 6 rows of elements.
+    bound = cpu_bind(
+        _copy_under_a_leading_ellipsis, (torch.randn(2, 3, 32), torch.empty(2, 3, 32))
+    )
+    assert bound.host_function is not None
+    stores = [
+        node
+        for graph in bound.host_function.device_ir.graphs
+        for node in graph.graph.nodes
+        if node.target is store
+    ]
+    assert stores
+    assert all(_stores_a_row(node) for node in stores)

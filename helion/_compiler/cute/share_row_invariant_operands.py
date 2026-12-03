@@ -146,6 +146,7 @@ from ..device_ir import ReductionLoopGraphInfo
 from ..device_ir import RootGraphInfo
 from ..fx_side_effects import is_impure_node
 from ..inductor_lowering import ReductionLowering
+from ..utils import indexed_dims
 from ._ast_pass_utils import call_path
 from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import deep_clone
@@ -417,7 +418,8 @@ def _takes_more_than_one(item: slice, size: object) -> bool:
 def _stores_a_row(node: torch.fx.Node) -> bool:
     """Whether the ``hl.store`` ``node`` writes a row of its tensor: its
     subscript takes more than one element of some dimension (a slice that
-    selects more than one, or a dimension past the subscript).  A statistic
+    selects more than one, or a dimension no entry names: one an Ellipsis
+    spans, or one past the subscript).  A statistic
     of the row leaves the reduction dimension out, flat (``mean[tile]``) or
     kept as a column of one element (``mean[tile, :]`` into ``[rows, 1]``,
     the keepdim form of Inductor's saved mean and rstd, or ``mean[tile, 0:1]``
@@ -431,15 +433,23 @@ def _stores_a_row(node: torch.fx.Node) -> bool:
     index = node.args[1]
     if not isinstance(tensor, torch.Tensor) or not isinstance(index, (list, tuple)):
         return False
+    # The tensor dim of each entry: a None takes a position of the subscript
+    # and no dim of the tensor (out0[None, tile_x, :] into [rows, 768]), an
+    # Ellipsis the dims the other entries leave.
+    dims = indexed_dims(tensor.ndim, index)
     if any(
         isinstance(item, slice) and _takes_more_than_one(item, tensor.shape[dim])
-        for dim, item in enumerate(index)
-        if dim < tensor.ndim
+        for dim, item in zip(dims, index, strict=True)
+        if dim is not None
     ):
         return True
+    # A dim no entry names (one an Ellipsis spans, or past the subscript) is
+    # taken whole.
+    named = {dim for dim in dims if dim is not None}
     return any(
         not isinstance(size := tensor.shape[dim], int) or size > 1
-        for dim in range(len(index), tensor.ndim)
+        for dim in range(tensor.ndim)
+        if dim not in named
     )
 
 
