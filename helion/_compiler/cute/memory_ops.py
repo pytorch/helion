@@ -1791,15 +1791,16 @@ def _cute_lane_strategy(state: CodegenState, block_id: int) -> object | None:
     return None
 
 
-def _cute_stack_tensor_offset_expr(
+def _cute_stack_tensor_index_exprs(
     state: CodegenState,
     tensor_like: torch.Tensor,
     subscript: list[object],
     ast_subscript: list[object] | tuple[object, ...],
     *,
     for_store: bool = False,
-) -> str:
-    env = CompileEnvironment.current()
+) -> list[str]:
+    """The index of each dim of ``tensor_like[subscript]``, the address of a
+    stack-tensor access."""
     index_exprs = _cute_index_exprs(
         state,
         subscript,
@@ -1811,6 +1812,15 @@ def _cute_stack_tensor_offset_expr(
     )
     if "None" in index_exprs:
         raise exc.BackendUnsupported("cute", "inactive stack tensor load dimension")
+    return index_exprs
+
+
+def _cute_stack_tensor_offset_expr(
+    state: CodegenState, tensor_like: torch.Tensor, index_exprs: Sequence[str]
+) -> str:
+    """The element offset of a stack-tensor access at `index_exprs`
+    (``_cute_stack_tensor_index_exprs``)."""
+    env = CompileEnvironment.current()
     index_dtype = env.index_type()
     terms = []
     for dim, index in enumerate(index_exprs):
@@ -1899,15 +1909,29 @@ class StackTensorAddress:
         _tensor_like_ast, dev_ptrs_ast = stack_tensor_ast
         assert isinstance(dev_ptrs_ast, ast.AST)
         tensor_like, dev_ptrs = tensor
-        offset_expr = _cute_stack_tensor_offset_expr(
+        index_exprs = _cute_stack_tensor_index_exprs(
             state, tensor_like, [*subscript], ast_subscript, for_store=for_store
         )
+        offset_expr = _cute_stack_tensor_offset_expr(state, tensor_like, index_exprs)
         target_dtype = CompileEnvironment.current().backend.dtype_str(tensor_like.dtype)
         pointer = _cute_stack_tensor_pointer_expr(
             target_dtype, dev_ptrs_ast, offset_expr
         )
+        # A full slice is masked by the axis that supplies its address, as in
+        # a plain access (``_cute_resolve_full_slices``).
         mask = _cute_stack_tensor_mask_expr(
-            state, tensor_like, dev_ptrs, [*subscript], extra_mask, for_store=for_store
+            state,
+            tensor_like,
+            dev_ptrs,
+            _cute_resolve_full_slices(
+                state,
+                tensor_like,
+                [*subscript],
+                index_exprs,
+                "store" if for_store else "load",
+            ),
+            extra_mask,
+            for_store=for_store,
         )
         return cls(target_dtype, pointer, mask)
 
@@ -2159,8 +2183,12 @@ def _codegen_cute_store_stack_load(
         tensor_offset_expr = _cute_stack_tensor_offset_expr(
             state,
             tensor_like,
-            [*stack_value_subscript_proxy],
-            [*stack_value_subscript_ast],
+            _cute_stack_tensor_index_exprs(
+                state,
+                tensor_like,
+                [*stack_value_subscript_proxy],
+                [*stack_value_subscript_ast],
+            ),
         )
         target_index_exprs = _cute_index_exprs(
             state,
@@ -4010,6 +4038,11 @@ def _store_access_site(
                     state, tensor, index_exprs, value_node, topk_lane_expr
                 )
                 topk = _TopkStoreLanes(topk_lane_expr, topk_k, topk_bound)
+    # A full slice the value did not re-address is masked by the axis that
+    # supplies its address, as a load's is (``_cute_resolve_full_slices``).
+    mask_subscript = _cute_resolve_full_slices(
+        state, tensor, mask_subscript, index_exprs, "store"
+    )
     mask_expr = _cute_combined_mask(
         state, mask_subscript, extra_mask, tensor=tensor, for_store=True
     )
@@ -7951,21 +7984,24 @@ def _cute_record_sinkable_scalar_load(
     )
 
 
-def _cute_resolved_load_mask(
+def _cute_resolve_full_slices(
     state: CodegenState,
     tensor: torch.Tensor,
     subscript: Sequence[object],
     index_exprs: Sequence[str],
-    extra_mask: ast.AST | None,
-    proven_index_bounds: frozenset[int] = frozenset(),
-) -> str | None:
-    """Mask full slices with the same axis that supplies their address.
+    access: str,
+) -> list[object]:
+    """``subscript`` with each full slice replaced by the block that supplies
+    its address, for the mask builder.
 
     Equal logical extents can belong to different active axes. The address
     resolver prefers a unique reduction axis for a full slice; choosing the
-    first equal extent again while masking can instead capture an unrelated
-    output-row mask. In collective staging that row coordinate is unavailable.
-    Preserve the resolved block identity through the ordinary mask builder.
+    first equal extent again while masking can instead capture another axis's
+    mask: an output-row mask, unavailable in collective staging, or the mask
+    of a tile later in the subscript (``out[tile_z, :, tile_x]`` with a
+    reduction dim and ``tile_x`` of one extent), which then masks both and
+    leaves the reduction lanes past the extent unmasked.  ``access`` names the
+    access in the error raised for ambiguous bounds.
     """
     env = CompileEnvironment.current()
     mask_subscript = list(subscript)
@@ -7992,13 +8028,27 @@ def _cute_resolved_load_mask(
                     != 1
                 ):
                     raise exc.BackendUnsupported(
-                        "cute", "full-slice load mask has ambiguous coordinate bounds"
+                        "cute",
+                        f"full-slice {access} mask has ambiguous coordinate bounds",
                     )
                 mask_subscript[pos] = env.block_sizes[candidates[0]].var
         tensor_dim += 1
+    return mask_subscript
+
+
+def _cute_resolved_load_mask(
+    state: CodegenState,
+    tensor: torch.Tensor,
+    subscript: Sequence[object],
+    index_exprs: Sequence[str],
+    extra_mask: ast.AST | None,
+    proven_index_bounds: frozenset[int] = frozenset(),
+) -> str | None:
+    """Mask full slices with the same axis that supplies their address
+    (``_cute_resolve_full_slices``)."""
     return _cute_combined_mask(
         state,
-        mask_subscript,
+        _cute_resolve_full_slices(state, tensor, subscript, index_exprs, "load"),
         extra_mask,
         tensor=tensor,
         include_tensor_index_masks=False,
