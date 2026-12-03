@@ -16956,7 +16956,7 @@ class TestMppLaneDistribution(unittest.TestCase):
         # loop's lane-independent load of y out of the lanes.
         with patch(
             "helion._compiler.metal.metal_jit.jam_lanes_into_loops",
-            lambda body: body,
+            lambda body, **_: body,
         ):
             for config in configs:
                 with self.subTest(kernel="loop", config=config, jam=False):

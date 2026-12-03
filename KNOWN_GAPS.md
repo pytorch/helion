@@ -1818,3 +1818,25 @@ these labelled lines.
   That is a redesign of the queue's accounting of its children and a new
   behavior of the search, which is the user's decision.
 - Pinned by: none.
+
+## metal-loop-counter-overflows-int
+
+- Area: the Metal printer (`helion/_compiler/metal/msl_ast_walker.py`), every
+  `range` / `tl.range` loop it emits: rolled reductions (`reduction_loops`)
+  and device loops. The rolled `torch.topk` refuses a static extent whose
+  loop would pass `INT_MAX` and does not roll a symbolic one.
+- What is wrong: each loop's counter is a signed `int`
+  (`for (int {var} = {start}; {cond}; {var} += {step})`). A loop whose last
+  trip ends at or past 2**31 increments the counter past `INT_MAX`, which is
+  undefined behavior in MSL. A rolled row sum over
+  `torch.empty(1, 1, device="mps").expand(1, 2**31 - 1)` with
+  `block_sizes=[1], reduction_loops=[128]` renders, on `main`,
+  `for (int roffset_1 = 0; roffset_1 < 2147483647; roffset_1 += _REDUCTION_BLOCK_1)`,
+  whose last `+= 128` takes `roffset_1` from 2147483520 to 2**31. Metal
+  configs have no `index_dtype` to widen it.
+- Since: on `main` when the entry was added.
+- Why deferred: the counter's type is shared by every loop the printer emits,
+  so a wider or unsigned counter changes the generated code, register use and
+  timing of every Metal kernel with a loop, including descending `hl.grid`
+  loops that need a signed counter; judging it takes Metal-wide measurements.
+- Pinned by: none.
