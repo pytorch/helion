@@ -2474,6 +2474,83 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         stats = lambda x: torch.var_mean(x, [0, 2, 3], correction=0)  # noqa: E731
         self.assertGreater(len(self.compile(stats, x, tol=1e-2, backend="cute")), 1)
 
+    def test_batch_norm_over_many_runs_stays_whole(self):
+        # 2M values over rdims of 32768 in 32 runs of 1024, which the layout
+        # split would take (HelionChoices.layout_split_pays()) and whose runs
+        # are too many to unroll (reads_runs()): a BatchNorm in training keeps
+        # its one kernel all the same (batch_norm_stays_whole()), the loop over
+        # the rdim. So does one over 64 of the 96 channels of a tensor (a
+        # view whose images are 96 channels apart), an fp32 one over odd sizes
+        # (rdims of 18000 in 20 runs of 900 over 60 channels) whose running
+        # statistics it updates in place, and one over a [32, 64, 1000] tensor
+        # (rdims of 32000). Each took the split before. Inductor's split
+        # depends on the GPU (split_as_on_gb300()).
+        self.enterContext(split_as_on_gb300())
+        x = torch.randn(32, 96, 32, 32, device=DEVICE, dtype=torch.bfloat16)
+        w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
+        for view in (x[:, :64].contiguous(), x[:, 16:80]):
+            self.assertEqual(
+                len(self.compile(bn_affine, view, w, b, tol=2e-2, backend="cute")), 1
+            )
+        # Its loop's Welford merges carry their rounding (welford()): the
+        # running variance is at eager's error.
+        x = torch.randn(20, 60, 30, 30, device=DEVICE)
+        stats = [torch.randn(60, device=DEVICE) for _ in range(4)]
+        stats[1] = stats[1].abs() + 0.5
+        expected = batch_norm_relu(x.double(), *(t.double() for t in stats))
+        eager = batch_norm_relu(x, *(t.clone() for t in stats))
+        sources = self.compile(
+            batch_norm_relu,
+            x,
+            *stats,
+            expected=tuple(e.float() for e in expected),
+            tol=1e-4,
+            backend="cute",
+        )
+        self.assertEqual(len(sources), 1)
+        self.assertLess(
+            mean_ulp(self.result[2], expected[2]), mean_ulp(eager[2], expected[2]) + 1
+        )
+        x = torch.randn(32, 64, 1000, device=DEVICE, dtype=torch.bfloat16)
+        self.assertEqual(
+            len(self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")), 1
+        )
+
+    def test_wide_or_unnormalized_var_mean_takes_the_split(self):
+        # Over 2048 channels (4.2M values), past WHOLE_BATCH_NORM_OUTPUTS, a
+        # BatchNorm in training takes the layout split, as does a var_mean
+        # that only reduces, also where the graph returns its input beside
+        # its statistics (normalized_by()).
+        x = torch.randn(32, 2048, 8, 8, device=DEVICE, dtype=torch.bfloat16)
+        w, b = torch.randn(2048, device=DEVICE), torch.randn(2048, device=DEVICE)
+        self.assertGreater(
+            len(self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")), 1
+        )
+
+        def input_and_statistics(x):
+            y = x * 2
+            return y, *torch.var_mean(y, [0, 2, 3], correction=0)
+
+        x = torch.randn(32, 64, 32, 32, device=DEVICE, dtype=torch.bfloat16)
+        sources = self.compile(input_and_statistics, x, tol=2e-2, backend="cute")
+        self.assertGreater(len(sources), 1)
+
+    def test_batch_norm_over_a_cat_takes_the_split(self):
+        # A BatchNorm in training over a cat reads its masked parts
+        # (reads_masked_parts()): it takes the layout split.
+        parts = [
+            torch.randn(32, 32, 32, 32, device=DEVICE, dtype=torch.bfloat16)
+            for _ in range(2)
+        ]
+        w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
+
+        def cat_bn(p, q, w, b):
+            return bn_affine(torch.cat([p, q], 1), w, b)
+
+        self.assertGreater(
+            len(self.compile(cat_bn, *parts, w, b, tol=2e-2, backend="cute")), 1
+        )
+
     def test_batch_norm_reads_whole_packet_runs_flat(self):
         # Runs that are whole 16-byte packets of every buffer the kernel moves
         # (packet_runs()): one persistent kernel that reads its rdim flat, at

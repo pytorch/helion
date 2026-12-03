@@ -158,9 +158,48 @@ MIN_LAYOUT_SPLIT_VALUES = 2**20
 # 16, 16] 3.94 vs 5.81); rdims of 9408-32768 over 32-160 channels mostly
 # 1.25-2.2x ([16, 96, 28, 28] 10.25 vs 6.44, [128, 32, 16, 16] 14.35 vs
 # 6.67), two of seven searches drawing a faster unsplit config; from 2.3M
-# values the split wins ([18, 512, 16, 16] 10.06 vs 7.58).
+# values the split wins ([18, 512, 16, 16] 10.06 vs 7.58). For BatchNorms
+# in training these figures are out of date: batch_norm_stays_whole() now
+# keeps them whole below WHOLE_BATCH_NORM_VALUES, and [18, 512, 16, 16]
+# (with its running statistics, a residual and a ReLU) reads 4.03 us with
+# its one kernel against 7.35 split.
 WIDE_LAYOUT_SPLIT_VALUES = 2**21
 MAX_UNSPLIT_RDIM = 8192
+# Under the CuTe backend, a BatchNorm in training keeps its one kernel where
+# layout_split_pays() would split it (batch_norm_stays_whole()), below
+# WHOLE_BATCH_NORM_VALUES values over at most WHOLE_BATCH_NORM_OUTPUTS
+# channels: since the measurements above, its one kernel, which loops over
+# the rdim, has become faster than the split's three kernels. Both bounds
+# come from 24 train points of the better-benchmark corpus, BatchNorms in
+# training over NCHW bf16 on a GB300 (full autotune, trace timer, median of
+# 3 processes; the one kernel's time over the split's):
+#
+#   values  channels  shape: one / split
+#   1.0M    32        [128, 32, 16, 16]: 0.69 and 0.91 (two graphs)
+#   1.8M    72        [32, 72, 28, 28]: 0.60
+#   2.9M    116       [128, 116, 14, 14]: 0.63
+#   3.1M    128       [96, 128, 16, 16]: 0.57
+#   3.2M    128, 512  [32, 128, 28, 28]: 0.61, [32, 512, 14, 14]: 0.53
+#   3.2M    2048      [32, 2048, 7, 7]: 1.05
+#   3.6M    192, 576  [96, 192, 14, 14]: 0.79, [32, 576, 14, 14]: 0.53
+#   4.5M    960       [96, 960, 7, 7]: 0.88
+#   5.8M    232       [128, 232, 14, 14]: 0.89
+#   6.4M    256-1024  [32, 256, 28, 28]: 0.81, [128, 256, 14, 14]: 0.84,
+#                     [32, 1024, 14, 14]: 0.68
+#   7.2M    384       [96, 384, 14, 14]: 0.90
+#   12.8M   512-2048  [128, 512, 14, 14]: 1.02, [32, 512, 28, 28]: 0.96,
+#                     [128, 2048, 7, 7]: 1.45
+#   25.7M   1024      [128, 1024, 14, 14]: 1.30
+#   51.4M   512       [128, 512, 28, 28]: 1.15
+#
+# [32, 512, 14, 14]'s one kernel (4.70 us) is also faster than stock
+# Inductor's persistent kernel (4.74). The values bound falls between 7.2M,
+# where every point but the 2048-channel one wins, and 12.8M, where the
+# advantage is gone. The outputs bound rests on one point, [32, 2048, 7, 7],
+# against 0.68 at 1024 channels and 0.88 at 960: a conservative edge. A
+# BatchNorm over a cat (2.45) and two sums (2.32, 1.09) keep the split.
+WHOLE_BATCH_NORM_VALUES = 2**23
+WHOLE_BATCH_NORM_OUTPUTS = 1024
 # The fewest channels per SM for which a BatchNorm in training whose channel
 # one trip cannot hold keeps its persistent kernel (fills_the_sms()). That
 # kernel puts each channel on one CTA, and past ONE_TRIP_PACKET_BYTES its runs
@@ -941,7 +980,7 @@ def reads_reduction(node: torch.fx.Node) -> bool:
 NORMALIZED_BY_NODES = 16
 
 
-# The dtype conversions normalized_by() looks through: a bf16 BatchNorm's
+# The dtype conversions input_sources() looks through: a bf16 BatchNorm's
 # var_mean reads x converted to float32, and its normalization reads x itself,
 # sub(arg0_1, getitem_1), whose promotion converts it.
 CONVERSIONS = OrderedSet(
@@ -964,10 +1003,9 @@ def normalized_by(node: torch.fx.Node) -> bool:
     (x - mean) * rsqrt(var + eps), which reads the rdim again after its
     statistics and makes their kernel persistent under the CuTe backend
     (PERSISTENT_WELFORD_RDIM, rereads_rdim()). The input counts before its
-    dtype conversions as well (CONVERSIONS)."""
-    inputs = node.all_input_nodes
-    if not inputs:
-        return False
+    dtype conversions as well (input_sources()). The graph's output, which
+    may return the input beside its statistics, computes nothing from them."""
+    sources = input_sources(node)
     computed: OrderedSet[torch.fx.Node] = OrderedSet()
     queue = list(node.users)
     while queue and len(computed) < NORMALIZED_BY_NODES:
@@ -976,13 +1014,6 @@ def normalized_by(node: torch.fx.Node) -> bool:
             continue
         computed.add(current)
         queue.extend(current.users)
-    sources = [inputs[0]]
-    while (
-        sources[-1].op == "call_function"
-        and sources[-1].target in CONVERSIONS
-        and sources[-1].all_input_nodes
-    ):
-        sources.append(sources[-1].all_input_nodes[0])
     return any(
         user is not node and user in computed
         for source in sources
@@ -1146,20 +1177,25 @@ MASKED_PART_OPS = OrderedSet(
 
 def reads_masked_parts(node: torch.fx.Node) -> bool:
     """Whether the input of FX node `node`, before its dtype conversions
-    (CONVERSIONS), is a cat or a pad: a BatchNorm over a cat of channels,
+    (input_sources()), is a cat or a pad: a BatchNorm over a cat of channels,
     whose kernel reads masked parts, which HelionKernel.rdim_runs() does not
     unroll (masked_parts())."""
-    inputs = node.all_input_nodes
-    if not inputs:
-        return False
-    source = inputs[0]
-    while (
-        source.op == "call_function"
-        and source.target in CONVERSIONS
-        and source.all_input_nodes
-    ):
-        source = source.all_input_nodes[0]
-    return source.op == "call_function" and source.target in MASKED_PART_OPS
+    sources = input_sources(node)
+    return bool(sources) and sources[-1].target in MASKED_PART_OPS
+
+
+def batch_norm_in_training(node: torch.fx.Node) -> bool:
+    """Whether FX node `node` is a BatchNorm's var_mean in training: a
+    var_mean whose statistics normalize its input (normalized_by()), not over
+    a cat or a pad (reads_masked_parts()). HelionChoices.reads_runs() and
+    HelionChoices.batch_norm_stays_whole() keep such a reduction's one kernel
+    where the layout split would pay."""
+    return (
+        isinstance(node.target, torch._ops.OpOverload)
+        and node.target.overloadpacket in WELFORD_RUN_REDUCTIONS
+        and normalized_by(node)
+        and not reads_masked_parts(node)
+    )
 
 
 class HelionChoices(InductorChoices):
@@ -1594,6 +1630,9 @@ class HelionChoices(InductorChoices):
                 and not HelionChoices.reads_runs(
                     layout, reduction_numel_hint, numel_hint, device
                 )
+                and not HelionChoices.batch_norm_stays_whole(
+                    layout, reduction_numel_hint, numel_hint, device
+                )
             )
         ):
             return layout
@@ -1620,6 +1659,38 @@ class HelionChoices(InductorChoices):
             return values >= MIN_LAYOUT_SPLIT_VALUES
         return values >= WIDE_LAYOUT_SPLIT_VALUES or (
             values >= MIN_LAYOUT_SPLIT_VALUES and reduction_numel > MAX_UNSPLIT_RDIM
+        )
+
+    @staticmethod
+    def batch_norm_stays_whole(
+        runs: int, reduction_numel: int, numel: int, device: torch.device
+    ) -> bool:
+        """Whether the reduction V.graph.current_node lowers, which Inductor
+        would not split and whose layout split would pay (layout_split_pays()),
+        is a BatchNorm in training (batch_norm_in_training()) that keeps its
+        one kernel under the CuTe backend: fewer than WHOLE_BATCH_NORM_VALUES
+        values over at most WHOLE_BATCH_NORM_OUTPUTS outputs
+        (whole_batch_norm_fits()), where that kernel keeps the SMs busy over
+        its `runs` runs (fills_the_sms())."""
+        if not HelionChoices.whole_batch_norm_fits(reduction_numel, numel):
+            return False
+        node = V.graph.current_node
+        return (
+            node is not None
+            and batch_norm_in_training(node)
+            and fills_the_sms(node, runs, reduction_numel, numel, device)
+        )
+
+    @staticmethod
+    def whole_batch_norm_fits(reduction_numel: int, numel: int) -> bool:
+        """The sizes at which a BatchNorm in training keeps its one kernel
+        under the CuTe backend (batch_norm_stays_whole()): fewer than
+        WHOLE_BATCH_NORM_VALUES values over at most WHOLE_BATCH_NORM_OUTPUTS
+        outputs."""
+        return (
+            config.backend == "cute"
+            and reduction_numel * numel < WHOLE_BATCH_NORM_VALUES
+            and numel <= WHOLE_BATCH_NORM_OUTPUTS
         )
 
     @staticmethod
@@ -1662,8 +1733,7 @@ class HelionChoices(InductorChoices):
                 and runs <= UNROLL_RUNS_MAX
                 and reduction_numel <= PERSISTENT_WELFORD_RDIM
                 and not reads_reduction(node)
-                and not reads_masked_parts(node)
-                and normalized_by(node)
+                and batch_norm_in_training(node)
                 and fills_the_sms(node, runs, reduction_numel, numel, device)
             )
         return (
@@ -1693,11 +1763,12 @@ class HelionChoices(InductorChoices):
         over N and H * W apart only as a tile of their runs,
         HelionKernel.rdim_runs(); reduction_split_factor() takes the split
         where Inductor would not only where layout_split_pays(), and not
-        where the kernel reads the runs as that tile,
-        reads_runs()), but not of the second reduction, over the partials,
-        nor of another reduction than the node's own: None then, and when the
-        run is the whole reduction (a contiguous rdim), shorter than
-        MIN_SPLIT_RUN, or the input's layout is not static.
+        where the kernel reads the runs as that tile, reads_runs(), nor for a
+        BatchNorm in training that keeps its one kernel,
+        batch_norm_stays_whole()), but not of the second reduction, over the
+        partials, nor of another reduction than the node's own: None then,
+        and when the run is the whole reduction (a contiguous rdim), shorter
+        than MIN_SPLIT_RUN, or the input's layout is not static.
 
         Where Inductor's `split` asks for more chunks than there are runs,
         each run is cut into equal pieces (split_runs()): the first kernel
