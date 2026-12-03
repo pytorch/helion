@@ -32,6 +32,7 @@ from helion._testing.metal_fragment import fragment_transposed
 from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import views_epilogue
+import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
@@ -44,6 +45,35 @@ attention = helion.kernel(
     static_shapes=True,
     fast_math=True,
 )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def dequant_lhs(
+    w: torch.Tensor, scales: torch.Tensor, biases: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    """A 6-bit weight dequantized to half as the lhs (``affine_mm_f16``'s
+    codes in 16-bit words, the next word clamped), beside a computed rhs
+    ``y * 2``: two computed operands, the weight's codes reading windows."""
+    m, kw = w.size()
+    k, n = y.size()
+    group = k // scales.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=y.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            bit = tile_k.index * 6
+            lo = w[tile_m, bit // 16].to(torch.int32) & 0xFFFF
+            nxt = torch.clamp(bit // 16 + 1, max=kw - 1)
+            hi = w[tile_m, nxt].to(torch.int32) & 0xFFFF
+            q = ((lo | (hi << 16)) >> (bit % 16)[None, :]) & 63
+            grp = tile_k.index // group
+            deq = q.to(torch.float32) * scales[tile_m, grp].to(torch.float32) + biases[
+                tile_m, grp
+            ].to(torch.float32)
+            rhs = (y[tile_k, tile_n] * 2).to(torch.float16)
+            acc = torch.addmm(acc, deq.to(torch.float16), rhs)
+        out[tile_m, tile_n] = acc
+    return out
 
 
 def _render(
@@ -287,6 +317,75 @@ class TestFragmentNax(TestCase):
                     )
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
+
+    def test_early_loads(self) -> None:
+        """A K loop that loads a tile ahead (``range_num_stages=2``) over whole
+        tiles issues a 4-bit weight's word, scale and bias loads early, as
+        x's; not a side whose codes read windows of words, which keeps its
+        windows beside a side that loads early: 6-bit codes beside a staged
+        x, an unstaged x and a computed rhs, at 0 and 2 stages; nor a shared
+        side, whose SIMD groups each build only some of its fragments."""
+
+        def early(msl: str, tensor: str) -> bool:
+            return re.search(rf"auto _early_\d+_next = {tensor}\[", msl) is not None
+
+        msl = _render(
+            affine_mm_f16,
+            affine_args(4, 32, 32, 128, 512),
+            fragment_config([32, 64, 32], range_num_stages=[2]),
+        )
+        for tensor in ("w", "scales", "biases", "x"):
+            self.assertTrue(early(msl, tensor), tensor)
+        args = affine_args(6, 128, 32, 128, 512)
+        _, w, scales, biases = args
+        y = torch.randn(512, 32)
+        for stages in (0, 2):
+            for name, kernel, kernel_args, knobs, early_other, count in (
+                (
+                    "staged x",
+                    affine_mm_f16,
+                    args,
+                    {"metal_fragment_stage": True},
+                    None,
+                    32,
+                ),
+                ("x", affine_mm_f16, args, {}, "x", 32),
+                # A lane's windows per step: its rows of the A tile times the
+                # step's two K halves; the weight's 32-row M tile here holds
+                # half the rows of affine_mm_f16's 64-column N tile there.
+                ("computed rhs", dequant_lhs, (w, scales, biases, y), {}, "y", 16),
+            ):
+                with self.subTest(stages=stages, other=name):
+                    msl = _render(
+                        kernel,
+                        kernel_args,
+                        fragment_config(
+                            [32, 64, 64], range_num_stages=[stages], **knobs
+                        ),
+                    )
+                    # Natural order's windows of each step (lane order's
+                    # arrays where x is a plain view and nothing loads
+                    # early, ``_lane_order``).
+                    windows = re.findall(r"const uint _mbw\d+ = \(", msl)
+                    lanes = name == "x" and stages == 0
+                    self.assertEqual(len(windows), 0 if lanes else count)
+                    self.assertIn("_mbw", msl)
+                    self.assertFalse(early(msl, "w"))
+                    if early_other is not None:
+                        self.assertEqual(early(msl, early_other), stages == 2)
+        msl = _render(
+            affine_mm_f16,
+            affine_args(4, 32, 64, 128, 512),
+            fragment_config(
+                [64, 64, 32],
+                metal_fragment_row_split=4,
+                metal_fragment_share=True,
+                range_num_stages=[2],
+            ),
+        )
+        self.assertTrue(early(msl, "x"))
+        for tensor in ("w", "scales", "biases"):
+            self.assertFalse(early(msl, tensor), tensor)
 
     def test_lane_order(self) -> None:
         """3-, 5- and 6-bit codes beside x, whose bits in natural order the

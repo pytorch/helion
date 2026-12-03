@@ -230,6 +230,9 @@ class _Finder:
         return evaluate(node, self.env, self.facts)
 
     def __call__(self, node: ast.expr) -> object:
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            # A mask that holds at every element (``fragment_mma.whole_masks``).
+            return node.value
         value = self.affine(node)
         if value is not None:
             return value
