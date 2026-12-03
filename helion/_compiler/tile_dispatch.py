@@ -388,7 +388,11 @@ class TileStrategyDispatch:
             if max_threads is not None and block_id in reduction_loop_block_ids:
                 size_hint = extent_size_hint(block_id)
                 if reduction_loop is None:
-                    if size_hint > max_threads:
+                    if size_hint > max_threads and not (
+                        env.config_spec.search_surface.keeps_wide_persistent_reduction(
+                            env.config_spec, config, block_id
+                        )
+                    ):
                         # Too many elements for a single warp; force a looped
                         # reduction. A thread-level backend may cover a wider
                         # chunk per trip (``Backend.default_reduction_loop``).

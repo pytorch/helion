@@ -211,9 +211,10 @@ def render_inductor_ast(
             symbolic_strides=symbolic_strides,
         ),
     ):
-        # A config the backend refuses with a reduction the override keeps
-        # persistent renders rolled, as without the override.
-        _, root = bound_kernel.render_override_fallback(config, render)
+        # A config the backend refuses with a reduction kept persistent (an
+        # override's None, a row held wide in registers) renders rolled, as
+        # without that persistence.
+        _, root = bound_kernel.render_rolled_fallback(config, render)
         return root
 
 

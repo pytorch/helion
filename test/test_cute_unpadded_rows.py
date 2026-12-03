@@ -115,10 +115,12 @@ def test_an_exact_layout_runs_the_row_unpadded(
 
 def test_the_knob_off_keeps_the_padded_row() -> None:
     code = _render(rows=1, threads=96, vec=8, unpadded=False)
-    # The masked row stays on one warp walking scalar lanes.
-    assert "block=(32, 1, 1)" in code, code
+    # The masked row keeps its three warps, one packet per thread
+    # (``unrolled_masked_row_lanes``), masked at the padded extent.
+    assert "block=(96, 1, 1)" in code, code
     assert "< 768" in code, code
-    assert "range(24)" in code, code
+    assert "cutlass.range_constexpr(8)" in code, code
+    assert "_cute_load_v16b_if(" in code, code
 
 
 @pytest.mark.parametrize(

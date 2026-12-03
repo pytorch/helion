@@ -2020,6 +2020,8 @@ class ConfigSpec:
         self._override_reference_values: dict[int, object] = {}
         # Whether ``warn_override_persistence_refused`` has warned.
         self._override_refusal_warned = False
+        # Whether ``warn_wide_persistent_rows_refused`` has warned.
+        self._wide_row_refusal_warned = False
         self.compiler_default_config: helion.Config | None = None
         self.compiler_seed_configs: list[helion.Config] = []
         # A compiler may request complete initial coverage of its normalized
@@ -2524,6 +2526,7 @@ class ConfigSpec:
         *,
         _cute_register_tiles: bool = True,
         _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> helion.Config:
         """Return a normalized copy without mutating the requested config."""
         values = config.config if isinstance(config, helion.Config) else config
@@ -2537,6 +2540,7 @@ class ConfigSpec:
             normalized,
             _cute_register_tiles=_cute_register_tiles,
             _override_persistence=_override_persistence,
+            _wide_persistent_rows=_wide_persistent_rows,
         )
         return normalized
 
@@ -2681,6 +2685,7 @@ class ConfigSpec:
         _fix_invalid: bool = False,
         _cute_register_tiles: bool = True,
         _override_persistence: bool = True,
+        _wide_persistent_rows: bool = True,
     ) -> None:
         """Normalize the config to match the block_sizes and validate the config.
 
@@ -2700,6 +2705,14 @@ class ConfigSpec:
                 without the override: the thread budget rolls their None.
                 A config that keeping them makes invalid normalizes so too,
                 with a warning (``warn_override_persistence_refused``).
+            _wide_persistent_rows: If False, a persistent reduction that the
+                backend keeps on fewer threads than its elements in a layout
+                its threads hold in registers
+                (``BackendSearchSurface.keeps_wide_persistent_reduction``:
+                CuTe's unrolled masked row) normalizes as without that
+                layout: the thread budget rolls its None into chunks.
+                ``BoundKernel.render_rolled_fallback`` renders a config so
+                when the backend refuses its persistent form.
         """
         if isinstance(config, helion.Config):
             self.normalize(
@@ -2707,6 +2720,7 @@ class ConfigSpec:
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=_override_persistence,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
             return
         if not _override_persistence or not any(
@@ -2717,6 +2731,7 @@ class ConfigSpec:
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=False,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
             return
         given = {key: _copy_config_structure(value) for key, value in config.items()}
@@ -2726,6 +2741,7 @@ class ConfigSpec:
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=True,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
         except InvalidConfig as refusal:
             # Rolled as without the override, the config may hold; if it does
@@ -2737,6 +2753,7 @@ class ConfigSpec:
                 _fix_invalid=_fix_invalid,
                 _cute_register_tiles=_cute_register_tiles,
                 _override_persistence=False,
+                _wide_persistent_rows=_wide_persistent_rows,
             )
             self.warn_override_persistence_refused(refusal)
 
@@ -2747,9 +2764,11 @@ class ConfigSpec:
         _fix_invalid: bool,
         _cute_register_tiles: bool,
         _override_persistence: bool,
+        _wide_persistent_rows: bool,
     ) -> None:
         """``normalize`` of a config's values, keeping the reductions the
-        override marks persistent where ``_override_persistence``."""
+        override marks persistent where ``_override_persistence``, and those
+        the backend holds wide in registers where ``_wide_persistent_rows``."""
         surface = self.search_surface
         surface.normalize_entry(self, config, fix_invalid=_fix_invalid)
 
@@ -2905,7 +2924,10 @@ class ConfigSpec:
         # Cap reduction loops at the backend's max loop chunk, while using the
         # live reduction thread threshold to decide when a persistent reduction
         # must be rolled.  One the override keeps persistent stays so
-        # (``ReductionLoopSpec.override_persistent``).
+        # (``ReductionLoopSpec.override_persistent``), and so does one the
+        # backend holds in registers past the threshold
+        # (``keeps_wide_persistent_reduction``) unless the caller withholds
+        # that layout (``_wide_persistent_rows``).
         if self.max_reduction_threads is not None and self.reduction_loops:
             reduction_loops = config.get("reduction_loops", [])
             if isinstance(reduction_loops, list):
@@ -2924,6 +2946,12 @@ class ConfigSpec:
                         new_loops[i] is None
                         and spec.size_hint > block_threshold
                         and not (_override_persistence and spec.override_persistent)
+                        and not (
+                            _wide_persistent_rows
+                            and surface.keeps_wide_persistent_reduction(
+                                self, config, spec.block_id
+                            )
+                        )
                     ):
                         new_loops[i] = min(spec.size_hint, block_threshold)
                         changed = True
@@ -2947,6 +2975,7 @@ class ConfigSpec:
             fix_invalid=_fix_invalid,
             register_tiles=_cute_register_tiles,
             override_persistence=_override_persistence,
+            wide_persistent_rows=_wide_persistent_rows,
         )
 
         # Disable range_* configs for static ranges
@@ -3908,7 +3937,7 @@ class ConfigSpec:
         a slot rolls in the generated configs too (``effective_overrides``),
         and a warning says so.  A config that keeping a marked slot makes the backend refuse
         rolls it as before (``normalize``,
-        ``BoundKernel.render_override_fallback``)."""
+        ``BoundKernel.render_rolled_fallback``)."""
         loops = self.effective_overrides(overrides).get("reduction_loops")
         if not isinstance(loops, (list, tuple)):
             return
@@ -4016,6 +4045,27 @@ class ConfigSpec:
                 for i, spec in enumerate(self.reduction_loops)
                 if spec.override_persistent
             ),
+            lines[0] if lines else type(refusal).__name__,
+        )
+
+    def warn_wide_persistent_rows_refused(
+        self, refusal: Exception, slots: Sequence[int]
+    ) -> None:
+        """Warn, once for this binding, that the backend refused a config
+        that keeps the reductions of ``slots`` persistent on fewer threads
+        than their elements, in the layout it holds in registers
+        (``BackendSearchSurface.keeps_wide_persistent_reduction``;
+        ``refusal``), and that such a config rolls them into chunks, as
+        normalization rolled them before that layout."""
+        if self._wide_row_refusal_warned:
+            return
+        self._wide_row_refusal_warned = True
+        lines = str(refusal).strip().splitlines()
+        log.warning(
+            "The %s backend refused a config that keeps %s persistent past "
+            "its reduction threads (%s); such a config rolls them into chunks",
+            self.backend_name,
+            ", ".join(f"reduction_loops[{i}]" for i in slots),
             lines[0] if lines else type(refusal).__name__,
         )
 

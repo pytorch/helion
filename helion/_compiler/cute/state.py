@@ -561,6 +561,11 @@ class CuteLaneState:
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
     chunked_reduction_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The lane loops of masked persistent rows that unroll their lanes
+    # (``CutePersistentReductionEmitter._plan_unrolled_masked_row``), by lane
+    # variable: the lane's index variable.  The branch-local persistent
+    # vectorizer loads their packets predicated, zeros past the row.
+    unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the

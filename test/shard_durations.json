@@ -410,6 +410,7 @@
  "test/test_cute_transposed_store_seeds.py": 9.5,
  "test/test_cute_uniform_comparison.py": 14.9,
  "test/test_cute_unpadded_rows.py": 10.5,
+ "test/test_cute_unrolled_masked_rows.py": 15.1,
  "test/test_cute_unsigned_reductions.py": 6.5,
  "test/test_cute_vec_hoist_memory_effects.py": 7.1,
  "test/test_cute_vector_lane_partials.py": 15.8,

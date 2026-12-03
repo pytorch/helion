@@ -681,6 +681,7 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
         wide_packet_hints=hint_wide_packets(s.ctx.config.cute_wide_packet_hints),
         rename_groups=s.ctx.rename_groups,
         chunked_lanes=s.fn.cute_state.lanes.chunked_reduction_lanes,
+        predicated_lanes=s.fn.cute_state.lanes.unrolled_masked_row_lanes,
     )
 
 
