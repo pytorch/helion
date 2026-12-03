@@ -861,8 +861,9 @@ def element_reads(state: EmitState, root: str, loop: ast.AST) -> dict[str, str]:
     """What ``loop``, an element loop over ``root``'s elements, reads in
     place at element ``_fi``: each line its body reads, at the element's
     row slot (lines of another fragment group's rows, which may lie over
-    another block, are not its own), and each value held of the root at
-    the element."""
+    another block, are not its own), each value held of the root at the
+    element, and its partners' (``mpp_matmul._classify_partner_uses``)
+    accumulators and held values at the element (:func:`partner_reads`)."""
     _, cols, flipped = state.fragments[root]
     reads = {n.id for n in ast.walk(loop) if isinstance(n, ast.Name)}
     lines = {
@@ -874,7 +875,31 @@ def element_reads(state: EmitState, root: str, loop: ast.AST) -> dict[str, str]:
     # N, from reading lines (``line_rows``).
     assert not (lines and flipped), (root, sorted(lines))
     held = {name: f"{name}[_fi]" for name, r in state.held.items() if r == root}
-    return lines | held
+    return lines | held | partner_reads(state, root, loop, "_fi")
+
+
+def partner_reads(
+    state: EmitState, root: str, loop: ast.AST, fi: str
+) -> dict[str, str]:
+    """The partners' names a loop over ``root``'s fragment elements reads
+    at element ``fi`` (``mpp_lines.partners_of``): each partner's
+    accumulator, which holds the same output element at each slot when its
+    grid is the root's, and each of its held values, a lane's array over
+    the same slots."""
+    partners = mpp_lines.partners_of(loop)
+    for r in partners:
+        if state.fragments.get(r) != state.fragments[root]:
+            raise metal_unsupported(
+                "an element-wise op over the results of fragment groups with "
+                "different grids"
+            )
+    atom = state_atom(state)
+    return {
+        **{
+            name: atom.element(r, fi) for name, r in state.coop.items() if r in partners
+        },
+        **{name: f"{name}[{fi}]" for name, r in state.held.items() if r in partners},
+    }
 
 
 def emit_hold_loop(

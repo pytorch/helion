@@ -31,12 +31,15 @@ from helion._compiler.metal.fragment_matmul_heuristic import (
 from helion._testing import import_example
 from helion._testing import pairwise
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import held_partner_relu
+from helion._testing.metal import held_partner_sum
 from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import run_with_msl
 from helion._testing.metal_fragment import affine_args
 from helion._testing.metal_fragment import affine_mm
 from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import affine_reference
+from helion._testing.metal_fragment import affine_swiglu_f16
 from helion._testing.metal_fragment import batched_k_loop
 from helion._testing.metal_fragment import batched_whole_k
 from helion._testing.metal_fragment import chained_half
@@ -58,6 +61,7 @@ from helion._testing.metal_fragment import online_rescale
 from helion._testing.metal_fragment import online_rescale_ref
 from helion._testing.metal_fragment import row_lse
 from helion._testing.metal_fragment import seeded_rhs
+from helion._testing.metal_fragment import swiglu_reference
 from helion._testing.metal_fragment import two_groups
 from helion._testing.metal_fragment import two_range_attention
 from helion._testing.metal_fragment import two_range_reference
@@ -116,6 +120,55 @@ def _run(
     """Compile and run ``kernel`` at ``config``; its output and its MSL."""
     out, _, msl = run_with_msl(kernel, args, config)
     return cast("torch.Tensor", out), msl
+
+
+def _partner_held_values(test: unittest.TestCase) -> None:
+    """``held_partner_sum`` and ``held_partner_relu`` on the GPU, on the atom
+    the test class sets, against float64: values held over one accumulator
+    that read its partner, and a loop that reads a partner's held value."""
+    gen = torch.Generator().manual_seed(4)
+    x, y, z = (
+        torch.randn(*shape, generator=gen).to(DEVICE, torch.float16)
+        for shape in ((32, 64), (64, 128), (64, 128))
+    )
+    a, b = (x.cpu().double() @ w.cpu().double() for w in (y, z))
+    cases = (
+        (held_partner_sum, (a + b, 2 * (a + b), a.sum(-1))),
+        (held_partner_relu, (torch.relu(b), a + 2 * torch.relu(b), a.sum(-1))),
+    )
+    for kernel, refs in cases:
+        with test.subTest(kernel=kernel.name):
+            outs, _, msl = run_with_msl(kernel, (x, y, z), fragment_config([32, 32]))
+            test.assertNotIn("_mpp_mat", msl)
+            for out, ref in zip(
+                cast("tuple[torch.Tensor, ...]", outs), refs, strict=True
+            ):
+                torch.testing.assert_close(
+                    out.cpu().double(), ref, atol=1e-3, rtol=1e-3
+                )
+
+
+def _partner_epilogue(test: unittest.TestCase) -> None:
+    """``affine_swiglu_f16`` on the GPU against its float64 reference, on the
+    atom the test class sets, its MSL free of Scalar-layout materializations:
+    4-bit codes over 8 rows, 5-bit over 16 with SIMD groups splitting the K
+    loop, 6-bit over 8 at a K tile of 64 split over 8 SIMD groups, and 4-bit
+    over 40 rows (an M tail)."""
+    cases = (
+        (4, 32, 8, [16, 16, 128], 4),
+        (5, 32, 16, [16, 32, 128], 8),
+        (6, 128, 8, [16, 16, 64], 8),
+        (4, 32, 40, [32, 32, 128], 4),
+    )
+    for bits, group, rows, blocks, warps in cases:
+        args = affine_args(bits, group, rows, 128, 512, DEVICE)
+        ref = swiglu_reference(args)
+        config = fragment_config(blocks, num_threads=[1, 1, 32], num_warps=warps)
+        with test.subTest(bits=bits, rows=rows, blocks=blocks, warps=warps):
+            out, msl = _run(affine_swiglu_f16, args, config)
+            test.assertNotIn("_mpp_mat", msl)
+            err = (out.cpu().double() - ref).abs().max() / ref.abs().max()
+            test.assertLess(err.item(), 2e-3)
 
 
 #: ``two_range_attention``'s configs on the GPU: over 1 and 2 SIMD groups,
@@ -961,6 +1014,16 @@ class TestFragmentMma(unittest.TestCase):
         self._close(b, xd @ z.cpu().double())
         self._assert_fragments(msl, transposed=False)
 
+    def test_partner_epilogue(self) -> None:
+        """silu(g) * u of an MLP's fused gate and up projection (4-, 5- and
+        6-bit codes), the two results read together in the epilogue
+        (partners): over 8 to 40 rows and SIMD groups splitting the K loop."""
+        _partner_epilogue(self)
+
+    def test_partner_held_values(self) -> None:
+        """Values held over one partner's elements that read the other."""
+        _partner_held_values(self)
+
     def test_split(self) -> None:
         """SIMD groups splitting the K loop (``num_warps`` > 1) give one SIMD
         group's results up to the order of the fp32 additions, the same bits
@@ -1214,6 +1277,14 @@ class TestFragmentNax(unittest.TestCase):
     def _assert_nax(self, msl: str) -> None:
         self.assertIn("_nax_op.run(_nax_a, _nax_b, _nax_c);", msl)
         self.assertNotIn("simdgroup_multiply_accumulate", msl)
+
+    def test_partner_epilogue(self) -> None:
+        """:meth:`TestFragmentMma.test_partner_epilogue` on the 16x16 atom."""
+        _partner_epilogue(self)
+
+    def test_partner_held_values(self) -> None:
+        """:meth:`TestFragmentMma.test_partner_held_values` on the 16x16 atom."""
+        _partner_held_values(self)
 
     def test_views(self) -> None:
         """Views with tails along M, N and K (M = 45, N = 40, K = 96 in

@@ -1011,9 +1011,9 @@ def _emit_for(
             element_subs |= mpp_lines.element_reads(state, root, stmt)
         # Partners' tensors (``mpp_matmul._classify_partner_uses``) hold the
         # same element at each slot as this one: read at the loop's.
+        # A fragment loop's partners are among its element reads above.
         partners = mpp_lines.partners_of(stmt)
-        if partners:
-            assert root not in state.fragments, root
+        if partners and root not in state.fragments:
             element_subs |= {
                 name: f"{r}[_ei]" for name, r in state.coop.items() if r in partners
             }
@@ -1596,8 +1596,13 @@ def _template_name(node: ast.AST) -> str | None:
     return None
 
 
-#: A cooperative tensor's element at an element loop's slot (``t[_ei]``).
-_ELEMENT_AT_SLOT = re.compile(r"\w+\[_ei\]")
+#: A cooperative tensor's element at an element loop's slot (``t[_ei]``), or at
+#: a fragment element loop's: a held value's or a 16x16-atom accumulator's
+#: (``t[_fi]``), an 8x8-atom accumulator's
+#: (``t[_fi >> 1].thread_elements()[_fi & 1]``, ``FragmentAtom.element``).
+_ELEMENT_AT_SLOT = re.compile(
+    r"\w+\[_ei\]|\w+\[_fi\]|\w+\[_fi >> 1\]\.thread_elements\(\)\[_fi & 1\]"
+)
 
 
 def _template_arg_to_msl(node: ast.AST, subs: dict[str, str] | None) -> str:

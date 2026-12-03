@@ -17,7 +17,11 @@ import helion
 from helion import exc
 from helion._testing import TestCase
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import held_partner_relu
+from helion._testing.metal import held_partner_sum
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import affine_args
+from helion._testing.metal_fragment import affine_swiglu_f16
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import matmul_softmax
@@ -476,6 +480,47 @@ class TestFragmentLines(TestCase):
             exc.BackendUnsupported, "a matmul whose result is read in the Scalar layout"
         ):
             render_msl(row_sums_half, (x, y), fragment_config([16, 16]))
+
+    def test_partner_epilogue(self) -> None:
+        """silu(g) * u over two groups of one layout, an MLP's gate and up
+        projections: the epilogue's element loop over one group reads the
+        other's accumulator at its own slot (partners), on either atom, so
+        neither result falls back to the Scalar layout."""
+        args = affine_args(4, 32, 16, 64, 256)
+        config = fragment_config([16, 16, 128], num_threads=[1, 1, 32], num_warps=4)
+        for nax, slot in (
+            (False, r"\[_fi >> 1\]\.thread_elements\(\)\[_fi & 1\]"),
+            (True, r"\[_fi\]"),
+        ):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                msl = render_msl(affine_swiglu_f16, args, config)
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertEqual("_nax_op.run(" in msl, nax)
+                for acc in ("acc_g", "acc_u"):
+                    self.assertRegex(msl, acc + slot)
+
+    def test_partner_held_values(self) -> None:
+        """A value held over one accumulator's elements that reads its
+        partner (``held_partner_sum``), and a loop over one accumulator that
+        reads a value held of its partner (``held_partner_relu``): each reads
+        the partner's accumulator or held value at the element's slot, on
+        either atom, never the bare name."""
+        x = torch.randn(32, 64, dtype=torch.float16)
+        y = torch.randn(64, 128, dtype=torch.float16)
+        z = torch.randn(64, 128, dtype=torch.float16)
+        for nax, slot in ((False, r"b\[\(?_fi >> 1"), (True, r"b\[_fi\]")):
+            with self.subTest(nax=nax), fragment_atom(nax):
+                msl = render_msl(held_partner_sum, (x, y, z), fragment_config([32, 32]))
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertRegex(msl, slot)
+                # no element-loop value reads the partner's bare array
+                self.assertNotRegex(msl, r"auto v_\d+ = [^;]*(?<![\w.])b(?![\w\[])")
+                msl = render_msl(
+                    held_partner_relu, (x, y, z), fragment_config([32, 32])
+                )
+                self.assertNotIn("_mpp_mat", msl)
+                self.assertIn("_held_0[", msl)
+                self.assertNotRegex(msl, r"_held_0[^\[]")
 
     def test_broadcast_store(self) -> None:
         """A row value stored across the N tile is no line store: a line
