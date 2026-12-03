@@ -463,6 +463,18 @@ class Backend(abc.ABC):
         return False
 
     @property
+    def takes_stack_tensor_store_calls(self) -> bool:
+        """Whether ``hl.store`` on a stack tensor is traced for this backend.
+
+        Without it the call ends as it always has, in ``NotInsideKernel``
+        while the kernel's types are propagated, and
+        ``tensors[index] = value`` is the spelling of a store through a stack
+        tensor.  A backend that returns True lowers the call, its
+        ``extra_mask`` included, or refuses by name the forms it does not
+        take."""
+        return False
+
+    @property
     def lowers_mask_select(self) -> bool:
         """Whether the backend lowers ``_mask_select``, with which
         ``mask_loop_carries`` keeps a partial tile's padded lanes out of a

@@ -157,6 +157,13 @@ def _flat_cumsum(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _flat_running_max(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = hl.associative_scan(torch.maximum, x[tile], dim=0)
+    return out
+
+
 def _flat_cumsum_reverse(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
     for tile in hl.tile(x.size(0)):
@@ -411,6 +418,27 @@ def test_serial_fallback_casts_a_combine_result_back_to_its_stream() -> None:
     body = _codegen(_segment_scan, _segment_args(), **config)
     assert _SERIAL_RESCAN in body
     assert re.search(r"scan_next = scan_combine_\d+ if", body)
+
+
+def test_a_reloaded_total_of_unsigned_elements_takes_its_type_back() -> None:
+    # The warps of a scan exchange their totals through shared memory, and
+    # the DSL types a read through a pointer to an unsigned integer as the
+    # signed integer of its width: compared with an unsigned value, as
+    # ``torch.maximum`` compares a total, it does not type (the join of
+    # ``Uint8`` and ``Int8`` is refused when the kernel is first launched).
+    overrides = {"block_sizes": [128], "num_threads": [128]}
+    for dtype, name in ((torch.uint8, "Uint8"), (torch.uint32, "Uint32")):
+        body = _codegen(
+            _flat_running_max, (torch.zeros(1000, dtype=dtype),), **overrides
+        )
+        reads = re.findall(r"= (.*scan_smem\w*\[.*)\n", body)
+        assert reads and all(read.startswith(f"cutlass.{name}(") for read in reads)
+    # A signed total is read as it is.
+    body = _codegen(
+        _flat_running_max, (torch.zeros(1000, dtype=torch.int32),), **overrides
+    )
+    reads = re.findall(r"= (.*scan_smem\w*\[.*)\n", body)
+    assert reads and all(read.startswith("scan_smem") for read in reads)
 
 
 def test_cross_warp_scan_exchanges_warp_totals_through_smem() -> None:

@@ -94,6 +94,7 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertEqual(
                     backend.lowers_chunk_unbind, name in ("triton", "cute")
                 )
+                self.assertEqual(backend.takes_stack_tensor_store_calls, name == "cute")
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
                     self.assertEqual(
                         backend.barrier_allows_pid_type(pid_type),

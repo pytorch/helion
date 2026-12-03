@@ -53,6 +53,7 @@ from ..compile_environment import RuntimeInputSpecialization
 from ..compile_environment import _is_supported_tensor_input_source
 from ..compile_environment import _symint_expr
 from ..compile_environment import _to_sympy
+from ..indexing_strategy import SubscriptIndexing
 from ..indexing_strategy import _get_tile_with_offset_info
 from ..lane_loop_context import lane_context
 from ..runtime_tensor_guards import _prepared_guard_source
@@ -158,6 +159,7 @@ if TYPE_CHECKING:
     from ..tile_strategy import BlockSizeTileStrategy
     from ..tile_strategy import DeviceGridState
     from ..tile_strategy import DeviceLoopOrGridState
+    from ..tile_strategy import LoopDimInfo
     from ..tile_strategy import PerThreadFlattenedTileStrategy
     from ..tile_strategy import PerThreadNDTileStrategy
     from .cute_epilogue import Tcgen05UnaryEpilogueChain
@@ -1908,6 +1910,190 @@ class StackTensorAddress:
         return cls(target_dtype, pointer, mask)
 
 
+def _cute_tile_loop_info(cg: GenerateAST, block_id: int) -> LoopDimInfo | None:
+    """The bounds of the loop that the current tile of ``block_id`` walks."""
+    loops = cg.active_device_loops.get(block_id)
+    if not loops:
+        return None
+    return loops[-1].block_id_to_info.get(block_id)
+
+
+def cute_tile_begins_at_zero_or_above(cg: GenerateAST, block_id: int) -> bool:
+    """Whether the current tile of ``block_id`` begins at zero or at a literal
+    above it.  ``hl.tile(-4, 4)`` begins below zero, and a begin that the
+    trace holds as a symbol or that the kernel loads is not known."""
+    info = _cute_tile_loop_info(cg, block_id)
+    if info is None:
+        return False
+    if info.begin_expr is None:
+        # A loop without an explicit begin starts at zero; a lifted begin
+        # without a symbolic value is data dependent.
+        return info.begin_var_name is None
+    return isinstance(info.begin_expr, sympy.Integer) and int(info.begin_expr) >= 0
+
+
+def cute_tile_ends_within(cg: GenerateAST, block_id: int, size: int) -> bool:
+    """Whether the loop of the current tile of ``block_id`` ends at a number
+    of the bind that is at most ``size``: no element of the tile lies behind
+    a dim of ``size`` elements.  An end that the trace holds as a symbol or
+    that the kernel computes is not known."""
+    info = _cute_tile_loop_info(cg, block_id)
+    return (
+        info is not None
+        and isinstance(info.end_expr, sympy.Integer)
+        and int(info.end_expr) <= size
+    )
+
+
+def cute_shifted_tile_index_stays_in_its_type(
+    cg: GenerateAST, index_node: object
+) -> bool:
+    """Whether no lane of the index tensor ``index_node`` computes can be
+    negative, by how the index is built; asked inside the tile's loop.
+
+    The form is closed: the index of a tile that begins at zero or at a
+    literal above it, alone; or that index plus numbers of zero or more,
+    where the tile's loop ends at a number of the bind and its last index
+    plus the numbers fits the index type (``tile.index + width`` under static
+    shapes).  Any other index is taken as able to hold a negative lane: a sum
+    with a size that is a symbol, a sum that can wrap (``tile.index +
+    2147483647``, a short index type), a difference, the index of a tile
+    that begins below zero or at a value of the launch, and every index
+    under an unsigned index type, which generated code may hold in the signed
+    type of its width (``CUTLASS_RESPELLED_DTYPES``).
+    """
+    shifted = match_cute_shifted_tile_index(index_node)
+    if shifted is None:
+        return False
+    env = CompileEnvironment.current()
+    if not env.index_dtype.is_signed:
+        return False
+    block_id = _cute_tile_index_block_id(env, shifted[0])
+    if block_id is None or not cute_tile_begins_at_zero_or_above(cg, block_id):
+        return False
+    shifts = shifted[1]
+    if not shifts:
+        return True
+    if not all(type(shift) is int and shift >= 0 for shift in shifts):
+        return False
+    info = _cute_tile_loop_info(cg, block_id)
+    if info is None or not isinstance(info.end_expr, sympy.Integer):
+        return False
+    last = int(info.end_expr) - 1 + sum(int(shift) for shift in shifts)
+    return last <= torch.iinfo(env.index_dtype).max
+
+
+def _cute_refuse_table_longer_than_destination(
+    state: CodegenState,
+    dev_ptrs: torch.Tensor,
+    target: torch.Tensor,
+    value_node: torch.fx.Node,
+) -> None:
+    """Refuse the loop over a pointer table of two dims where it runs past
+    the destination's second dim.
+
+    The loop stores entry ``[i, j]`` of the table at ``[i, j]`` of the
+    destination and runs to the table's second extent.  Where the value has
+    the dims of its selection one for one, that extent meets the
+    destination's second, and a table extent of two or more that is the
+    longer of the two is a shape that PyTorch refuses.  The loop's steps
+    inside the destination's extent store inside it, and its later steps
+    would store at indices that the dim does not have, behind the dim where
+    its stride is not zero: a 1 x 2 table into ``[1, 1, 4]`` stores four
+    elements inside and four behind.  Over a dim without elements the store
+    stands under that dim's mask, which never holds, and stores nothing (a
+    1 x 2 table into ``[1, 0, 4]``); the shapes are refused all the same.
+
+    Judged where both extents are numbers of the trace and the binding's
+    dispatch guards are in force
+    (``CompileEnvironment.dispatch_guards_enforced``): such a number is then
+    the size of every call.  An argument's extent is a number of the trace
+    under static shapes and, under dynamic shapes, at a dim that a
+    ``torch.compile`` graph keeps static (``HELION_STATIC_DIMS_ATTR``).
+    Nothing else is judged, and the loop is written as it was
+    (KNOWN_GAPS.md, cute-pointer-table-load-read-at-its-store): a size of
+    the call, which an argument's extent is at every other dim under
+    dynamic shapes; Inductor's render of a kernel into a graph with a
+    symbolic size or stride, which is made without the guards
+    (``inductor_call_facts``); a table extent that is not the longer; a
+    table extent of one over a destination dim without elements, which
+    PyTorch broadcasts and whose store stands under that dim's mask, which
+    never holds; and a value of another rank than its selection, which
+    ``hl.store`` aligns from the right.
+    """
+    table_extent, target_extent = dev_ptrs.shape[1], target.shape[1]
+    if not (
+        CompileEnvironment.current().dispatch_guards_enforced
+        and isinstance(table_extent, int)
+        and isinstance(target_extent, int)
+        and table_extent > max(target_extent, 1)
+    ):
+        return
+    assert state.fx_node is not None
+    selection = SubscriptIndexing.node_shape(state.fx_node)
+    if len(selection) != value_node.meta["val"].ndim:
+        return
+    raise exc.ShapeMismatch(
+        f"pointer table dim 1 of extent {table_extent}",
+        f"destination dim 1 of extent {target_extent}",
+    )
+
+
+def _cute_refuse_number_past_full_dim(
+    coordinate: str, target: torch.Tensor, dim: int
+) -> None:
+    """Refuse the store of a load through a pointer table where a full dim
+    of the destination takes a number at or past its extent.
+
+    ``coordinate`` is what the store gives the full dim ``dim`` of ``target``
+    in place of the dim's own index: the table's coordinate at its place.
+    Where that is a number (a number of the table's subscript,
+    ``dev_ptrs[2]``, a negative one counted from the table's end; 0 for a
+    table dim of one entry), every element that the store writes goes to
+    that one index of the dim, and at or past the dim's extent the dim has
+    no such index.  The refusal judges that alone, and not which memory the
+    store would then reach.  With a stride of zero every index
+    of the dim is one memory, and the store lands on the dim's own elements
+    (one row of an expanded tensor, ``torch.zeros(8).expand(3, 8)[1:2]``,
+    takes its eight elements where PyTorch stores them).
+
+    Judged where the dim's extent is a number of the trace, of at least one
+    element, and the binding's dispatch guards are in force
+    (``CompileEnvironment.dispatch_guards_enforced``): such a number is then
+    the size of every call.  An argument's extent is a number of the trace
+    under static shapes and, under dynamic shapes, at a dim that a
+    ``torch.compile`` graph keeps static (``HELION_STATIC_DIMS_ATTR``).
+    Nothing else is judged, and the store is written as it was
+    (KNOWN_GAPS.md, cute-pointer-table-load-read-at-its-store): a number
+    inside its dim, which stores other rows than PyTorch's inside the
+    destination; a destination whose stride at the dim is the number zero in
+    the trace, of one row or of several (PyTorch refuses to write into
+    several rows of one memory); a size of the call, which an argument's
+    extent is at every other dim under dynamic shapes; Inductor's render of
+    a kernel into a graph with a symbolic size or stride, which is made
+    without the guards (``inductor_call_facts``); a destination dim without
+    elements, whose mask never holds, so that the store under it stores
+    nothing; and a coordinate that is no number (a tile, a part or a tensor
+    of indices of the table).  A store under an ``extra_mask`` is judged
+    like any other, whether or not the mask ever holds.
+    """
+    extent, stride = target.shape[dim], target.stride(dim)
+    if (
+        coordinate.isdecimal()
+        and CompileEnvironment.current().dispatch_guards_enforced
+        and isinstance(extent, int)
+        and 0 < extent <= int(coordinate)
+        and not (isinstance(stride, int) and stride == 0)
+    ):
+        raise exc.BackendUnsupported(
+            "cute",
+            f"a store of a load through a pointer table that gives dim {dim} "
+            f"of the destination, of extent {extent}, the index {coordinate} "
+            "of the table's subscript: the dim has no such index, and every "
+            "element that the store writes would go there",
+        )
+
+
 def _codegen_cute_store_stack_load(
     state: CodegenState,
     tensor: torch.Tensor,
@@ -1984,6 +2170,7 @@ def _codegen_cute_store_stack_load(
         )
         if len(target_index_exprs) != tensor.ndim:
             return None
+        _cute_refuse_table_longer_than_destination(state, dev_ptrs, tensor, value_node)
         first_stack_index = target_index_exprs[0]
         target_tail = target_index_exprs[2:]
         loop_var = state.device_function.new_var("stack_dim", dce=True)
@@ -2045,6 +2232,16 @@ def _codegen_cute_store_stack_load(
         inactive_singleton_slice_expr="0",
         for_store=True,
     )
+    # An inserted axis of the destination's subscript is no dim of the
+    # destination and takes no coordinate: the subscript's entries are then
+    # not the destination's coordinates one for one, and the code below,
+    # which reads them by position, has no place for it.
+    if len(subscript) != len(target_index_exprs):
+        raise exc.BackendUnsupported(
+            "cute",
+            "an inserted axis (None) in the destination's subscript of a store "
+            "of a load through a pointer table",
+        )
     ptr_pos = 0
     rewritten_index_exprs = []
     for idx, index_expr in zip(subscript, target_index_exprs, strict=True):
@@ -2053,6 +2250,12 @@ def _codegen_cute_store_stack_load(
                 ptr_index_exprs[ptr_pos] if ptr_pos < len(ptr_index_exprs) else None
             )
             ptr_pos += 1
+            if replacement is not None:
+                # The dim of this entry: one coordinate stands in the list
+                # for every entry in front of it.
+                _cute_refuse_number_past_full_dim(
+                    replacement, tensor, len(rewritten_index_exprs)
+                )
             rewritten_index_exprs.append(
                 replacement if replacement is not None else index_expr
             )
@@ -3867,6 +4070,15 @@ def _(state: CodegenState) -> ast.AST:
         # dims and ``tensor_like[subscript]``; it has no exchange, so a
         # re-bound value is refused.
         tensor_like, dev_ptrs = tensor
+        if extra_mask is not None:
+            # Under an ``extra_mask`` the store has no spelling but
+            # ``hl.store``, which takes a stack tensor only since its fake
+            # unpacks the pair: no such store compiled before, and its kernel
+            # compiles in listed forms alone.  Without one the store is the
+            # one ``tensors[i] = v`` spells and keeps main's code.
+            from .view_ops import refuse_unlisted_forms
+
+            refuse_unlisted_forms(state.codegen)
         rebound = store_rebound_dims(
             state, tensor_like, subscript, leading_sizes=dev_ptrs.shape
         )

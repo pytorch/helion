@@ -890,6 +890,12 @@ class CompileEnvironment:
                 default=frozenset(),
             )
         )
+        self._storage_facts_enforced: contextvars.ContextVar[bool] = (
+            contextvars.ContextVar(
+                f"helion_storage_facts_enforced_{id(self)}",
+                default=True,
+            )
+        )
         # Set when an input is an outer trace's FakeTensor (``_to_fake_tensor``):
         # its hints are the ones that trace chose, recorded here so that code
         # generation refuses them whether or not the FakeTensor is still alive.
@@ -1299,6 +1305,44 @@ class CompileEnvironment:
         generated serves (``without_dispatch_guards``); none for the bound
         kernel's own launches."""
         return self._symbolic_stride_sources.get()
+
+    @property
+    def storage_facts_enforced(self) -> bool:
+        """Whether every call the code being generated serves was asked
+        which of its tensor arguments share memory: the storage facts that a
+        binding keys (``register_tensor_alias_specializations``) and that a
+        proof of two arguments' disjoint storage rests on
+        (``tensors_have_proven_disjoint_storage``).
+
+        True for the bound kernel's own launches, whose dispatch holds each
+        call to the key, and wherever a module carries the facts as a check
+        of its own on every call: a dependency-free CuTe export validates
+        them in its launcher (``_standalone_validate_aliases``), and the
+        ahead-of-time cache's module under a structural policy exports
+        their guard (``export_runtime_guards``).  False while the
+        ahead-of-time cache generates its standalone module without a
+        structural policy (``without_storage_facts``): its static variants
+        select by the call's key (``_standalone_call_key``), in which two
+        views of one memory are two tensors, its configs by its heuristic,
+        and neither exports a runtime input specialization.
+
+        Inductor's render of a kernel into a ``torch.compile`` graph does
+        not enter it, though no dispatch of the binding holds the graph's
+        calls: the one rule that reads the flag is asked only of a kernel
+        that stores through a stack tensor by ``hl.store`` under an
+        ``extra_mask``, which a capture refuses.
+        """
+        return self._storage_facts_enforced.get()
+
+    @contextlib.contextmanager
+    def without_storage_facts(self) -> typing.Iterator[None]:
+        """Generate code for a module that asks no call which of its tensor
+        arguments share memory (``storage_facts_enforced``)."""
+        token = self._storage_facts_enforced.set(False)
+        try:
+            yield
+        finally:
+            self._storage_facts_enforced.reset(token)
 
     @property
     def input_alignment_limit(self) -> int | None:
