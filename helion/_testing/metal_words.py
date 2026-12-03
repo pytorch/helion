@@ -169,3 +169,25 @@ def stacked_k_batched(p: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
                 acc = torch.baddbmm(acc, p[tile_b, tile_m, s : s + 2 * bk], rhs)
             out[tile_b, tile_m, tile_n] = acc
     return out
+
+
+@helion.kernel(**S)
+def words_rhs_k_tiled(x: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
+    """x [M, 8 KW] fp16 @ the codes [8 KW, N] of words [KW, N], whose word
+    ``w`` of column ``n`` holds rows ``8 w`` to ``8 w + 7``: each K tile of
+    words stacks its codes into the op's K (``8 * bk``)."""
+    m = x.size(0)
+    kw, n = words.size()
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    bk = hl.register_block_size(kw)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(kw, block_size=bk):
+            w = words[tile_k, tile_n]
+            b = torch.stack(nibbles(w, x.dtype), dim=1).reshape(
+                [8 * tile_k.block_size, tile_n.block_size]
+            )
+            s = 8 * tile_k.begin
+            acc = hl.dot(x[tile_m, s : s + 8 * bk], b, acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
