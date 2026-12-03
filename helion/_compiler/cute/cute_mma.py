@@ -44,6 +44,7 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
+from ..compile_environment import _symint_expr
 from ..dtype_utils import cast_ast
 from ..fx_load_trace import TRACE_THROUGH_TARGETS
 from ..fx_load_trace import trace_to_load_tensor
@@ -52,8 +53,10 @@ from ..indexing_strategy import exact_tile_block_ids
 from ..indexing_strategy import subscript_tile_info
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..tile_strategy import DeviceLoopState
+from ..variable_origin import GridOrigin
 from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileEndOrigin
+from ..variable_origin import TileIdOrigin
 from . import target_facts
 from .admission import Declined
 from .admission import refused
@@ -3588,6 +3591,12 @@ class _MmaOutputStoreAnalysis:
     explicit_epi_tile_compatible: bool
     output_column_major: bool
     requires_fragment_epilogue: bool = False
+    # A batched contraction that names a batch off its tile's begin, in an
+    # operand's load or in a store of its value
+    # (``_analyze_mma_output_stores``).  The lowerings that address the batch
+    # of a batched contraction at its tile refuse such a kernel:
+    # ``plan_tcgen05_pipeline`` and ``detect_warp_mma_gemm``.
+    batch_off_its_begin: bool = False
 
 
 def _mma_tiles_are_static_full(
@@ -3946,6 +3955,48 @@ def _unwrap_integer_operand_cast(node: Node) -> tuple[Node, torch.dtype] | None:
     ):
         return None
     return source, dtype
+
+
+# The answer of a lowering that addresses the batch at its tile to a batched
+# contraction that names a batch off its tile's begin
+# (``_MmaOutputStoreAnalysis.batch_off_its_begin``).
+_BATCH_OFF_ITS_BEGIN_REFUSAL = (
+    "a batched contraction that loads or stores a batch at a scalar of its "
+    "batch tile other than the tile's begin, such as a[batch.end]: the "
+    "tensor-core lowerings address the batch at the tile's begin"
+)
+
+
+def _is_tile_scalar_off_its_begin(subscript: object) -> bool:
+    """Whether ``subscript`` is a scalar of a tile other than its begin and
+    its id: the tile's end, its count or its extent.
+
+    ``subscript_tile_info`` takes every scalar of a tile for the tile, and
+    the MMA lowerings address the batch of a batched contraction at the
+    begin of its batch tile.  The id is ``begin // block_size``, which is
+    the begin in the tiles one batch wide that those lowerings take, and the
+    index of an ``hl.grid`` loop is its begin.
+
+    The scalar is read as ``CompileEnvironment.resolve_block_id`` reads it,
+    with the sizes that the bind specialized replaced by their values:
+    ``batch.end + size - 5`` is the tile's end where ``size`` is specialized
+    to 5."""
+    value = subscript.meta.get("val") if isinstance(subscript, Node) else subscript
+    if not isinstance(value, torch.SymInt):
+        return False
+    expr = _symint_expr(value)
+    if expr is None:
+        return False
+    expr = CompileEnvironment.current().specialize_expr(expr)
+    origin_info = HostFunction.current().expr_to_origin.get(expr)
+    if origin_info is None:
+        return False
+    origin = origin_info.origin
+    return isinstance(origin, GridOrigin) and type(origin) not in (
+        GridOrigin,
+        TileBeginOrigin,
+        TileIdOrigin,
+    )
 
 
 def _analyze_mma_operand(
@@ -4527,6 +4578,33 @@ def can_codegen_cute_mma_aten(
         )
         and _mma_result_can_be_deferred(node)
         and _mma_loop_is_exclusive(node)
+    )
+
+
+def _names_a_batch_off_its_begin(operand: _MmaOperandInfo) -> bool:
+    """Whether an operand names its batch, its leading subscript, by a scalar
+    of the batch tile off its begin (``_is_tile_scalar_off_its_begin``):
+    ``a[batch.end, ...]`` names the next batch, and the operand's block ids
+    read it as the batch tile.  A matrix operand's leading subscript is a
+    tile, never a scalar."""
+    subscripts = operand.load.args[1]
+    if not isinstance(subscripts, (list, tuple)):
+        return False
+    return _is_tile_scalar_off_its_begin(subscripts[0])
+
+
+def _stores_a_batch_off_its_begin(
+    analysis: _MmaOperandAnalysis, stores: list[Node]
+) -> bool:
+    """Whether a store of a batched contraction's value has a subscript that
+    is a scalar of a tile off its begin (``_is_tile_scalar_off_its_begin``):
+    ``out[batch.end, ...]``, which the store's block ids read as the batch
+    tile."""
+    return analysis.has_leading_passthrough and any(
+        _is_tile_scalar_off_its_begin(index)
+        for store in stores
+        if isinstance((subscripts := store.args[1]), (list, tuple))
+        for index in subscripts
     )
 
 
@@ -8808,19 +8886,42 @@ def _analyze_mma_output_stores(
 ) -> _MmaOutputStoreAnalysis | None:
     from ..compile_environment import CompileEnvironment
 
+    # A batched contraction that names a batch off its tile's begin, in an
+    # operand's load (``a[batch.end]``) or in a store of its value
+    # (``out[batch.end]``): the block ids read the scalar as the batch tile,
+    # and a tensor-core lowering would load or store the tile's own batch.
+    # The contraction stays what it is and is marked
+    # (``_MmaOutputStoreAnalysis.batch_off_its_begin``): the lowerings that
+    # address the batch at the tile refuse it, and a config under which none
+    # of them takes the contraction keeps the generic lowering, which loads
+    # and stores what the source names.
+    off_its_begin = _names_a_batch_off_its_begin(
+        analysis.lhs
+    ) or _names_a_batch_off_its_begin(analysis.rhs)
     analyzed_stores = analyze_tcgen05_matmul_store_chains(graphs, mma_node)
     if analyzed_stores is None:
-        if analyze_tcgen05_fragment_epilogue_candidate(
+        region_store = analyze_tcgen05_fragment_epilogue_candidate(
             graphs,
             mma_node,
             expected_output_block_ids=analysis.output_block_ids,
-        ):
+        )
+        if region_store is not None:
             return _MmaOutputStoreAnalysis(
                 explicit_epi_tile_compatible=False,
                 output_column_major=False,
                 requires_fragment_epilogue=True,
+                # The store of the fragment epilogue's region is asked as the
+                # chains' stores are: ``hl.store(out, [batch.end, tile_m,
+                # tile_n], value)`` takes a value of rank 3, which the
+                # region's plans would store at the batch tile.
+                batch_off_its_begin=off_its_begin
+                or _stores_a_batch_off_its_begin(analysis, [region_store]),
             )
         return None
+    # Asked are the stores of the epilogue's chains, with the stores it adopts.
+    off_its_begin = off_its_begin or _stores_a_batch_off_its_begin(
+        analysis, [store for store, _chain in analyzed_stores]
+    )
     env = CompileEnvironment.current()
     explicit_epi_tile_compatible = True
     output_column_major: bool | None = None
@@ -8877,6 +8978,7 @@ def _analyze_mma_output_stores(
     return _MmaOutputStoreAnalysis(
         explicit_epi_tile_compatible=explicit_epi_tile_compatible,
         output_column_major=bool(output_column_major),
+        batch_off_its_begin=off_its_begin,
     )
 
 
@@ -10990,6 +11092,18 @@ def plan_tcgen05_pipeline(
             "the universal MMA tile exceeds shared memory or has a leading "
             "passthrough axis"
         )
+    if (
+        candidate is not None
+        and candidate.output_store_analysis is not None
+        and candidate.output_store_analysis.batch_off_its_begin
+    ):
+        # From here on a batched contraction is a tensor-core lowering's,
+        # which addresses the batch at the begin of its batch tile (a tile
+        # of one batch: a wider one was declined above, as was the
+        # universal lowering).  The configs declined before this line keep
+        # the generic lowering, which loads and stores what the source
+        # names.
+        return refused(exc.BackendUnsupported("cute", _BATCH_OFF_ITS_BEGIN_REFUSAL))
     # Non-tcgen05 paths inspect runtime layouts. tcgen05 wrapper schemas are
     # specialized by shape and stride, so they can keep tensor layouts baked.
     if analysis is not None and mma_impl != "tcgen05":

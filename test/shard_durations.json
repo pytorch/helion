@@ -233,6 +233,7 @@
  "test/test_cute_matmul_independent_roots.py": 7.8,
  "test/test_cute_matmul_lane_k_consumers.py": 3.6,
  "test/test_cute_merge_sibling_v_loops.py": 1.3,
+ "test/test_cute_mma_batch_scalars.py": 60.6,
  "test/test_cute_mma_dag.py": 227.5,
  "test/test_cute_mma_dag_byte_operands_gpu.py": 6.2,
  "test/test_cute_mma_dag_grouped_aux_gpu.py": 9.6,

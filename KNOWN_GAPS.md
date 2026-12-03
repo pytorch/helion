@@ -515,6 +515,399 @@ these labelled lines.
   counters or checking their operands before narrowing.
 - Pinned by: none for the incorrect no-gather result.
 
+## cute-persistent-tcgen05-contraction-under-an-if
+
+- Area: the CuTe tcgen05 pipeline under a persistent pid type
+  (`persistent_blocked`, `persistent_interleaved`), and the search surface
+  that offers it (`helion/_compiler/cute/search_surface.py`), for a kernel
+  whose contraction runs under an `if` the device decides (a condition on
+  loaded data or on a tile's position); for a kernel with a second
+  product, also a config of a persistent pid type that renders the
+  generic lowering.
+- What is wrong: a tile that runs its contraction only where loaded data
+  says so,
+
+      for m, n in hl.tile((a.shape[0], w.shape[1])):
+          if m.begin < rows[0]:
+              acc = hl.zeros([m, n], dtype=torch.float32)
+              for k in hl.tile(a.shape[1]):
+                  acc = torch.addmm(acc, a[m, k], w[k, n])
+              out[m, n] = acc.to(torch.bfloat16)
+
+  is a tcgen05 candidate like the same loop without the `if`. A persistent
+  schedule partitions the statements of a tile by role without entering an
+  `if`, and compiling a config with a persistent pid type ends in
+  `InternalError: AssertionError: 27 tcgen05 role-tagged statement(s) were
+  registered but not visited by the role partitioner`. Where the default
+  schedule is persistent the kernel does not compile without a config.
+  Measured on a GB300: this kernel on BF16 operands of 4096 x 4096 with its
+  default config, and its batched form (four groups of 128 x 256 x 512,
+  the condition on each group's live rows) with its default config and
+  with an explicit `persistent_interleaved` one. A flat pid type with a
+  one-CTA tile (`block_sizes=[128, 128, 64]`) compiled for both, and the
+  results were right. A branch that codegen folds (a test of the tile's
+  size) is not affected: that kernel ran under its persistent default.
+  Bound without a device for a B200 and for a GB300, each with its SM
+  count, the kernels read the same for both: the default of each is
+  `persistent_interleaved`, the two under the `if` end in the error at
+  their default and at the one-CTA tile under either persistent pid type,
+  and so does the first with `if m.begin + 256 <= a.shape[0]:`, a
+  condition on the tile's position that reads no tensor.
+  A kernel with a second product in the other side of a branch on block
+  sizes goes wrong in two more ways. With the plain product for the
+  tiles in front of the last 128 rows under `block_m < 128`, and a
+  product from an accumulator of ones under `block_m >= 128`,
+
+      small = hl.constexpr(block_m < 128)
+      large = hl.constexpr(block_m >= 128)
+      for tm, tn in hl.tile([m, n], block_size=[block_m, block_n]):
+          if large:
+              ones = hl.full([tm, tn], 1.0, dtype=torch.float32)
+              for tk in hl.tile(k, block_size=block_k):
+                  ones = torch.addmm(ones, a[tm, tk], b[tk, tn])
+              other[tm, tn] = ones.to(other.dtype)
+          if small:
+              if tm.begin + 128 < m:
+                  acc = hl.zeros([tm, tn], dtype=torch.float32)
+                  for tk in hl.tile(k, block_size=block_k):
+                      acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
+                  out[tm, tn] = acc.to(out.dtype)
+
+  (`block_m`, `block_n` and `block_k` are registered block sizes; the
+  operands are all-one BF16 tensors of 256 x 32 and 32 x 64), measured
+  on a GB300: the compiler's seed `block_sizes=[64, 16, 32]`,
+  `pid_type="persistent_interleaved"` renders the generic lowering and
+  stores 0.0 in the live rows of `out`, where 32 belongs, and its seed
+  `block_sizes=[64, 32, 32]` with the same pid type renders the tcgen05
+  pipeline under the `if`, and its launch ends in `CUDA error:
+  unspecified launch failure`. Those are the seeds that were launched:
+  the kernel's default (flat, the generic lowering) and its other seeds
+  were not, and no search has run over it.
+- Since: on `main` at `a157afaba` when the entry was added.
+- Why deferred: the fix is a project of its own. Whether a contraction
+  runs under a branch the device decides is a fact of a config (a branch
+  on block sizes folds under one config and not under another), so the
+  choice of the MMA implementation has to decline tcgen05 per config,
+  from a walk of the code generator's graphs, and every consumer that
+  follows that choice has to ask the same answer: the lane-loop
+  suppression, the operand placeholders, the fragment-epilogue plan and
+  the specialized-MMA plan, once per codegen pass, fission stages
+  included. Bind-time candidacy and the seed heuristics then have to
+  drop what no config can lower, or the kernel keeps tcgen05 keys and
+  seeds that render the generic lowering or fail, while the
+  register-chain admission must still accept a chain whose second
+  contraction starts from the first loop's result. The flat pipeline's
+  barriers under a branch that some threads skip have not been examined.
+  A fix that keeps the contraction off the tcgen05 pipeline per config
+  reaches the search surface, the three planners, the seed filters and the
+  register-chain admission. It changes the search surface and the default
+  of every kernel with such an `if` and needs device work of its own: not
+  a fix inside the commit that found it.
+- Pinned by: in `test/test_cute_mma_batch_scalars.py`,
+  `test_a_branch_around_a_batched_contraction_ends_in_an_internal_error_pin`:
+  a batched GEMM over a root from batch 1 whose contraction runs under
+  `if batch.end < batches:`, a condition on the batch tile's position,
+  bound without a device: the InternalError of its default config and the
+  flat pipeline's render.
+
+## tile-block-size-subscript-read-as-the-tile
+
+- Area: tracing (`tile_block_size` in `helion/language/tile_ops.py`), every
+  backend: a subscript that is a tile's `block_size`.
+- What is wrong: `tile.block_size` is traced as the tile's own symbol (the
+  fake of `tile_block_size` returns its argument), so the subscript
+  `x[tile.block_size]` reaches the lowerings as the tile, and they address
+  the tile where the source names one index, the block size. In a root of
+  tiles one batch wide,
+
+      for batch, tile_m, tile_n in hl.tile(
+          [b, m, n], block_size=[1, None, None]
+      ):
+          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+          for tile_k in hl.tile(k):
+              acc = torch.addmm(
+                  acc,
+                  a[batch.begin, tile_m, tile_k],
+                  w[batch.begin, tile_k, tile_n],
+              )
+          out[batch.block_size, tile_m, tile_n] = acc.to(out.dtype)
+
+  every tile names `out[1]`. Rendered without a device (BF16 operands of
+  4 x 512 x 256 and 4 x 256 x 512, an output of five batches), each
+  lowering stores the tile's own batch. The CuTe tcgen05 pipeline of the
+  default config (the kernel is a tcgen05 candidate) takes the batch of
+  the store box from `tile_offset_0`, and so does the pipeline under
+  `Config(block_sizes=[16, 16, 16])`. CuTe's generic lowering, on a
+  target without tensor cores, stores at `indices_0`, which is
+  `tile_offset_0`. Triton's default config stores at
+  `indices_0 = offset_0 + tl.zeros([1], tl.int32)`. A kernel whose compile
+  ends in an error for another reason reaches the gap once that reason is
+  fixed. With the stored value scaled by one entry of a table,
+  `(acc * scale[batch.end]).to(out.dtype)`, Triton stores at the same
+  `indices_0`; under CuTe the table's load ends the bind
+  (cute-batch-tile-scalars-refused), so the kernel does not reach the
+  store there. Launched on a GB300 with that kernel's contraction under
+  `if batch.end < 2:`, so that one tile runs and names `out[1]` alone,
+  Triton's default config writes `out[0]` and leaves `out[1]` as it was.
+  Reference mode (`HELION_INTERPRET=1`) runs the source: it writes
+  `out[1]` alone and does not show the gap.
+- Since: on `main` at `a157afaba` when the entry was added.
+- Why deferred: the fix is in the tracing that every backend shares. The
+  trace cannot tell `x[tile.block_size]` from `x[tile]`: both hand the
+  lowering the block's symbol. Kernels use that identity for sizes
+  (`hl.arange(tile.block_size)`, `hl.full([row.block_size,
+  col.block_size], ...)`, a reshape to `[tile.block_size, n]`), so a symbol
+  of its own for `tile.block_size` changes the shapes traced from it, and
+  a mark on the subscript instead has to be read by the indexing of every
+  backend. Either way the generated code of kernels that work today
+  changes, and judging that takes the lanes of every backend, some of
+  which run only on hardware of their own.
+- Pinned by: in `test/test_cute_mma_batch_scalars.py`,
+  `test_a_block_size_subscript_stores_the_tiles_own_batch_pin` (the two
+  CuTe renders) and
+  `test_a_block_size_subscript_under_a_scaled_value_ends_the_bind_pin`
+  (the scaled kernel's bind under CuTe); in
+  `test/test_tile_block_size_subscript.py`,
+  `test_a_block_size_subscript_stores_the_tiles_own_batch_under_triton_pin`
+  (both kernels under Triton; skipped in reference mode, which generates
+  no code).
+
+## cute-batch-tile-scalars-refused
+
+- Area: the CuTe tensor-core lowerings of a batched GEMM over a batch tile
+  of one batch: the lowerings that address the batch at its tile
+  (`plan_tcgen05_pipeline` in `helion/_compiler/cute/cute_mma.py`,
+  `detect_warp_mma_gemm` in `helion/_compiler/cute/cute_warp_mma_gemm.py`)
+  and the thread-local tcgen05 epilogue
+  (`helion/_compiler/cute/fragment_epilogue.py`).
+- What is wrong: a right program that reads a scalar of its batch tile in a
+  subscript does not compile under its own default config
+  (`autotune_effort="none"`), though each of its loads and stores is
+  inside its tensor: on a target with tcgen05 the kernel is a candidate of
+  the tcgen05 search and its default config is refused, or its bind is
+  refused on every target. Four kinds are known.
+  The first names a batch off its tile's begin, in a store of the
+  contraction's value or in an operand:
+
+      for batch, tile_m, tile_n in hl.tile(
+          [b, m, n], block_size=[1, None, None]
+      ):
+          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+          for tile_k in hl.tile(k):
+              acc = torch.addmm(
+                  acc,
+                  a[batch.begin, tile_m, tile_k],
+                  w[batch.begin, tile_k, tile_n],
+              )
+          out[batch.end, tile_m, tile_n] = acc.to(out.dtype)
+
+  with an output of `b + 1` batches. The tensor-core lowerings address the
+  batch of a batched contraction at the begin of its batch tile, and
+  refuse the kernel: "a batched contraction that loads or stores a batch
+  at a scalar of its batch tile other than the tile's begin". Refused so
+  are the store at the tile's end into an output of a batch more, of a
+  plain value and of a compared one and beside a loop of its own, and the
+  operands or the store at the end of a tile over a root from batch 1
+  that runs its contraction under `if batch.end < batches:`.
+  The second loads one entry of a table at a scalar of the batch tile
+  under the stored value, `(acc * scale[batch.end]).to(out.dtype)`, at
+  the tile's begin as at its end: the epilogue's region matches the tile
+  of each subscript of a load with a dimension of the load's result, this
+  result has none, and the bind ends in `BackendUnsupported` ("a load of
+  one entry at a scalar of a tile").
+  The third loads the entry at `batch.begin + 1`, an integer that is no
+  tile and no scalar of one, under the value of an accumulator of rank 3:
+  the load stays in the epilogue's region, and the region's plan refuses
+  each config ("tcgen05 thread-local epilogue ownership proof rejected
+  this config").
+  The fourth stores at a scalar of the batch tile, its begin or its end,
+  a value of an accumulator of rank 2 that the epilogue's region takes,
+  such as the table-scaled `(acc * torch.exp(scale[address])).to(out.dtype)`:
+  with its operands at a scalar of the batch tile the accumulator has no
+  batch dimension, and the region's plan, which reads accumulators of
+  rank 3, refuses each config with the same text.
+  Bound without a device for a B200 (BF16 operands of 4 x 512 x 256 and
+  4 x 256 x 512) over a batch tile of one batch. For the first kind the
+  default config, the first seed of the search and a flat config of a
+  pipeline's tile are refused, and of 150 configs of other block sizes (M
+  and N from 16 to 512, K from 16 to 256, each under the default's
+  `pid_type` and under a flat one) the store at the tile's end is refused
+  under the 60 that render the pipeline on `main` and renders the generic
+  lowering, which stores at the tile's end, under the other 90, as on
+  `main`. Where the source fixes every block size at a pipeline's tile
+  (`block_size=[1, 128, 128]`, K at 64) no config is left: the default
+  config and each `pid_type` are refused, where `main` renders the
+  pipeline, with the tile's own batch, under all five. For the third and
+  the fourth kind the default config and each of those 150 are refused.
+  The tensor-core lowerings take a batch tile of one batch alone: over a
+  wider tile (the config's width under a config of two batches,
+  `block_size=[2, None, None]`, an argument bound with 4) no plan is
+  asked, and a kernel of the first and of the third kind renders the
+  generic lowering, as on `main`. On a target with warp MMA alone, with
+  the universal MMA alone and without tensor cores a kernel of the first,
+  the third and the fourth kind is no candidate of the search, and its
+  default config renders the generic lowering, as on `main`. The bind of
+  the second kind ends whatever the tile's width and the target.
+  Reference mode (`HELION_INTERPRET=1`) runs the source and generates no
+  code: it shows none of these refusals.
+- Since: on `main` at `a157afaba` when the entry was added, with another
+  outcome for three of the kinds. There the default config of the first
+  kind renders a tensor-core lowering with every batch at the tile's
+  begin, so the kernel loads or stores the tile's own batch where the
+  source names the next; over the root from batch 1 the default config
+  ends in the role partitioner's `InternalError`
+  (cute-persistent-tcgen05-contraction-under-an-if), and a flat config
+  renders that lowering. The bind of the second kind ends in an
+  `IndexError` there, on every target. Rendering the default config of the
+  third ends in `list index out of range` there, as it does under 30 of
+  the 150 configs; the region's plan refuses the other 120. The fourth is
+  refused there as it is here.
+- Why deferred: the fix is a project of its own. A lowering that compiles
+  these kernels under those configs loads and stores at the subscripts
+  that the source names, as the generic lowering does, which bounds an
+  index tensor from above alone, and a tile and an integer subscript not
+  at all (index-tensor-out-of-bounds). The same source forms come from
+  programs that leave a tensor (`out[batch.end]` into the operands' own
+  batches, `a[batch.end]` on the last tile): under those configs their
+  render stays inside its tensors today, addressing the tile's own batch,
+  or ends in an error, and under a lowering that follows the source it
+  loads or stores outside them. Compiling the right programs and no others takes
+  telling the two apart: for each subscript of the operands' loads, of
+  the stores of the value, of the stores that the epilogue adopts and of
+  the loads under them, its sign and its largest value over the ranges of
+  its tiles' loops; for each such loop its begin and its step, an inner
+  loop that begins at an outer tile's scalar and a root that begins below
+  zero among them; and the branches around the contraction
+  (`if batch.end < batches:`). The backend has no range analysis of a
+  kernel's subscripts today: the matchers (`_analyze_mma_output_stores` in
+  `helion/_compiler/cute/cute_mma.py`,
+  `analyze_tcgen05_fragment_epilogue_candidate` in
+  `helion/_compiler/cute/fragment_epilogue.py`) read the tiles of the
+  subscripts and static extents alone. For the second and the third kind
+  the lowering that would take the load over is also the one of
+  tile-block-size-subscript-read-as-the-tile: with the stored value scaled
+  by `scale[batch.end]` and stored at `out[batch.block_size]`, a kernel
+  whose load is handed on binds and stores the tile's own batch, as
+  Triton's render of that kernel does.
+- Pinned by: in `test/test_cute_mma_batch_scalars.py`,
+  `test_a_batch_off_its_tiles_begin_is_refused_pin` over the cases of
+  `_REFUSED_INSIDE` (the first kind),
+  `test_a_load_of_one_entry_at_a_tiles_scalar_ends_the_bind_pin` (the
+  second), `test_a_load_at_no_scalar_of_a_tile_is_refused_by_the_plan_pin`
+  (the third) and
+  `test_a_table_scaled_value_of_rank_two_is_refused_by_its_plan_pin` (the
+  fourth).
+
+## cute-gemm-scaled-by-a-tile-scalar-default-refused
+
+- Area: the CuTe tcgen05 pipeline (the contraction's matcher in
+  `helion/_compiler/cute/cute_mma.py`, the store's code generation in
+  `helion/_compiler/cute/memory_ops.py` and
+  `helion/_compiler/cute/tcgen05/store_epilogue.py`), on a target with
+  tcgen05: a plain GEMM whose stored value is scaled by one entry of a
+  table at a scalar of a tile, or whose value is stored into one plane of
+  an output of rank 3.
+- What is wrong: the kernel
+
+      for tile_m, tile_n in hl.tile([m, n]):
+          acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+          for tile_k in hl.tile(k):
+              acc = torch.addmm(acc, a[tile_m, tile_k], w[tile_k, tile_n])
+          out[tile_m, tile_n] = (acc * scale[tile_m.begin]).to(out.dtype)
+
+  is a candidate of the tcgen05 search, and its default config is refused
+  where the store is generated ("tcgen05 MMA path does not yet emit
+  per-block-id indices and masks for non-whitelisted fused epilogues that
+  follow the MMA"). So the kernel does not compile under its own default
+  (`autotune_effort="none"`), though the generic lowering compiles it.
+  Bound without a device for a B200 and a GB300 (BF16 operands of
+  512 x 256 and 256 x 512, a table of 512 entries): the default config
+  (block sizes [256, 256, 64], `pid_type="persistent_interleaved"`) and
+  the 12 seeds of the search are refused with that text, and so are the
+  block sizes [16, 16, 16], [64, 64, 64] and [128, 128, 64] under a flat
+  and under the default `pid_type`. `Config(block_sizes=[256, 256, 64],
+  pid_type="flat")` and the block sizes [512, 512, 256] render the generic
+  lowering: a tile above the pipeline's one-CTA tile under a flat
+  `pid_type` is not the pipeline's. The refusal has its own error; no
+  config computes a wrong result.
+  A second kernel has the same cause, a plain GEMM that stores its value
+  into one plane of an output of rank 3, the plane a number or a scalar of
+  the M tile (`out[0, tile_m, tile_n] = acc.to(out.dtype)`, or the same at
+  `out[tile_m.end, tile_m, tile_n]`). The store's subscripts are not the
+  contraction's tiles, so the contraction has no store analysis, and the
+  kernel is a candidate all the same. Bound without a device for a B200
+  (BF16 operands of 256 x 256, an output of 257 x 256 x 256; the plane 0
+  and the tile's end), its default config (the same block sizes and
+  `pid_type`) and the 6 seeds of its search are refused at another place
+  of the store's code generation ("tcgen05 matmul store requires the
+  exact zero-offset output tile axes"). Of seven block sizes from
+  [16, 16, 16] to [256, 256, 64], each alone and under each of the four
+  values of `pid_type`, the five configs with [256, 256, 64] render the
+  generic lowering, which stores at the subscript that the source names,
+  and the other thirty are refused with that text.
+- Since: on `main` at `a157afaba` when the entry was added.
+- Why deferred: the candidate question and the default take the kernel
+  for the pipeline's, and the code generation that the default selects
+  refuses it. For the first kernel the fragment epilogue's extraction
+  refuses the region; for both the store analysis of the contraction
+  (`_analyze_mma_output_stores`) is None, and the kernel is a candidate
+  all the same, because the matcher asks for a store analysis of batched
+  and of doubly transposed contractions alone
+  (`needs_output_store_analysis` in `analyze_cute_mma_node`). A fix alters
+  the generated code and the launches of programs that work today, in
+  the plain contraction's candidate question, which the change that
+  found the defect leaves alone, and judging it takes a device.
+  For the first kernel a fix has to ask a store analysis of every plain
+  contraction, and the analysis is None today for kernels that the
+  pipeline renders as well: a GEMM stored into every second column of a
+  wider output (`out[:, ::2]`, neither trailing stride 1) has none, and
+  its default config and 5 seeds render a text with tcgen05 instructions.
+  Telling the two apart takes a census over every GEMM kernel of the test
+  lanes and of the benchmarks, with their defaults and seeds.
+  For the second kernel the fix is a check of the store in
+  `analyze_cute_mma_node`: a contraction without a batch axis whose value
+  is stored into an output of rank 3 at an integer or a scalar, its M
+  tile and its N tile is no candidate, as the kernel's doubly transposed
+  twin is none today. The check asks no second answer of the store
+  analysis and takes no view store. Tried in a tree that was not
+  committed (BF16 operands of 256 x 256; the planes 0 and 7 and the
+  tile's end), it takes these kernels alone of ten that were bound (the
+  others: the first kernel, a plain GEMM, the GEMM into `out[:, ::2]`,
+  and `colliding_mm`, `skewed_mm`, `head_split_mm` and
+  `fanout_head_split_mm` of `helion/_testing/cute_radix_store.py`), and
+  it changes what the kernel's configs render.
+  The five configs that work today, those that render the generic
+  lowering, `Config(block_sizes=[256, 256, 64], pid_type="flat")` among
+  them, lose `cute.arch.griddepcontrol_wait()`,
+  `cute.arch.griddepcontrol_launch_dependents()` and
+  `_helion_cute_use_pdl = True`: they do not name `cute_pdl`, whose
+  default is on while the kernel is a tcgen05 candidate and off once it
+  is none.
+  For the plane at the tile's end, the configs of the collective MMA
+  family that the kernel's search then starts from render today as well,
+  when a config names them, and the 184 of those 236 that name an M block
+  of 32 or 64 render an M block of 128 today, the least that the
+  candidate's M block takes, and the block that they name under the
+  check.
+  For the plane at a number the default config becomes the MMA DAG's
+  tcgen05 text (`cute_mma_dag='tcgen05'`, block sizes [128, 128, 128],
+  TMA loads and a staged store), which no config of the kernel can name
+  today ("cute_mma_dag is available only for matched warp-MMA state
+  recurrence kernels"), so that no device has run it for this kernel.
+  For the plane at the tile's end the default becomes the generic
+  lowering at [16, 16, 16].
+  Every text of the default and the seeds under the check, read on a
+  CPU, addresses the plane that the source names; the launches without
+  PDL and the results of the tensor-core texts are a device's to judge.
+- Pinned by: `test/test_cute_gemm_scaled_by_a_tile_scalar.py`,
+  `test_a_gemm_scaled_by_a_tile_scalar_is_refused_under_its_default_pin`
+  (the candidate, the default and the seeds refused, the config that
+  renders the generic lowering) and, for the second kernel,
+  `test_a_gemm_stored_into_one_plane_is_refused_under_its_default_pin`
+  (no store analysis, the candidate, the default and the first seed
+  refused, the config that renders the generic lowering and its store at
+  the plane that the source names).
+
 ## cute-gather-rereads-loaded-tiles
 
 - Area: CuTe `torch.gather` after a write through an alias of the source.
