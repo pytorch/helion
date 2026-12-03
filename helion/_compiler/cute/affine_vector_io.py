@@ -852,8 +852,12 @@ class _Vectorizer:
             )
         )
         self.private_accesses = private_accesses
-        # Private register fragments, storage the definition snapshots never
-        # freeze (``_definition_snapshots``).
+        # Register fragments proven private (bound once, read and written
+        # through subscripts alone): storage the definition snapshots never
+        # freeze, so a write to their slots invalidates what reads them by
+        # name and nothing else.  Frozen, the allocation would make the write
+        # a mutation through an alias of what the call reads, the ``cute``
+        # and ``cutlass`` modules every address reads.
         self.storage = storage
         self.register_accesses = register_accesses
         # Definitions are frozen clones that no pass mutates, so their read
@@ -909,7 +913,9 @@ class _Vectorizer:
         )
 
     def snapshots(self, body: list[ast.stmt]) -> list[dict[str, ast.expr]] | None:
-        return _memory_definition_snapshots(body, storage=self.storage)
+        return _memory_definition_snapshots(
+            body, admit=lambda name, _value: name not in self.storage
+        )
 
     def memory_width(self, width: int, itemsize: int) -> int:
         # Lanes per memory transaction: a lane loop wider than sixteen bytes

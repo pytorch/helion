@@ -17,6 +17,7 @@ from helion._compiler.cute.autotune.heuristics.cute_rolled_cluster_packet import
     CuteRolledClusterPacketHeuristic,
 )
 from helion._testing.cute_codegen import forbid_native_compile
+from helion._testing.cute_codegen import without_unrolled_masked_row_seeds
 from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.effort_profile import get_effort_profile
@@ -93,6 +94,9 @@ def test_one_full_row_profile_strictly_roundtrips(
         (128, 8192, torch.float32),
     ],
 )
+# Pins this family after the older ones; the unrolled masked row's seeds,
+# appended after every family, are pinned in their own module.
+@without_unrolled_masked_row_seeds()
 def test_actual_full_population_keeps_old_prefix_and_contains_full_row(
     rows: int, size: int, dtype: torch.dtype
 ) -> None:

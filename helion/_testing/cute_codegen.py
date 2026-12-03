@@ -314,6 +314,21 @@ def mock_cuda_unavailable() -> Generator[None, None, None]:
 
 
 @contextmanager
+def without_unrolled_masked_row_seeds() -> Generator[None, None, None]:
+    """Seed families without the unrolled masked row's
+    (``unrolled_masked_row_seed_configs``), which ``postprocess_seed_configs``
+    appends after every other: for a test that pins an older family as the
+    last of a kernel's seeds.  Also a decorator; the family's own tests pin
+    its seeds after the others (``test/test_cute_unrolled_masked_rows.py``).
+    """
+    with patch(
+        "helion._compiler.cute.autotune.heuristics.unrolled_masked_row_seed_configs",
+        return_value=[],
+    ):
+        yield
+
+
+@contextmanager
 def forbid_native_compile() -> Generator[list[MagicMock], None, None]:
     """Fail if CuTe DSL compilation runs; a no-op when cutlass is not installed."""
     with ExitStack() as stack:
