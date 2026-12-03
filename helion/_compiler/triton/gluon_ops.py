@@ -1683,7 +1683,9 @@ def _back(issued, clock):
 # Timeline step words (``megakernel_timeline_steps``) take one write a step and
 # partition: a write in flight holds up the partition's next proxy fence or
 # releasing arrive.  A word is the clock's low 33 bits, then 30 bits of earlier
-# clocks of the step (``helion.runtime.timeline`` reads them back).
+# clocks of the step (``helion.runtime.timeline`` reads them back).  The low
+# bits wrap every 2**33 ns, so a word is exchanged, not maxed: the last launch's
+# write stays (a max would keep a pre-wrap word for up to 8.6 s).
 
 
 @gluon.jit
@@ -1695,7 +1697,7 @@ def stamp_dot(word, mask, full, a_put=None, b_put=None):
     value |= _back(issued, full) << 20  # pyrefly: ignore [bad-argument-count]
     value |= _back(issued, a_put) << 10  # pyrefly: ignore [bad-argument-count]
     value |= _back(issued, b_put)  # pyrefly: ignore [bad-argument-count]
-    gl.atomic_max(word, value, mask=mask, sem="relaxed", scope="gpu")
+    gl.atomic_xchg(word, value, mask=mask, sem="relaxed", scope="gpu")
     return value
 
 
@@ -1705,7 +1707,7 @@ def stamp_put(word, mask, ready):
     loads issued), then the ns since it reached the step (``ready``)."""
     issued = _now()
     value = (issued & 0x1FFFFFFFF) << 30 | gl.minimum(issued - ready, 0x3FFFFFFF)
-    gl.atomic_max(word, value, mask=mask, sem="relaxed", scope="gpu")
+    gl.atomic_xchg(word, value, mask=mask, sem="relaxed", scope="gpu")
     return value
 
 

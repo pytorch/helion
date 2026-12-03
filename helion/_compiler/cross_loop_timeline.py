@@ -10,7 +10,7 @@ is when the task's last task-level scheduler wait ended. A continuation task
 runs inside the task whose arrival completed it, so its window nests there.
 Every word is written by a relaxed atomic max, so any thread or partition may
 stamp, repeats keep the latest time and a word left by an older launch never
-wins.
+wins (a ring step word, whose clock field wraps, is exchanged instead).
 
 With ``megakernel_timeline_steps`` (K > 0) a ring kernel's partitions stamp too
 (``gluon_ring``): after the task records, a partition record per task, then one
