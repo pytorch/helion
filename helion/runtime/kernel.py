@@ -3419,6 +3419,7 @@ class Kernel(Generic[_R]):
         """
         from ..autotuner.benchmark_provider import LocalBenchmarkProvider
         from ..autotuner.benchmark_provider import _has_valid_multi_shape_measurement
+        from ..autotuner.benchmark_provider import _installing_shared_winner
         from ..autotuner.benchmark_provider import _materialize_multi_shape_config
         from ..autotuner.benchmark_provider import _MultiShapeAutotuneArgs
 
@@ -3663,7 +3664,8 @@ class Kernel(Generic[_R]):
         ):
             raise exc.NoConfigFound
         winner = _materialize_multi_shape_config(anchor.config_spec, config)
-        if self._selects_given_config(force=force):
+        given = self._selects_given_config(force=force)
+        if given:
             # The application's own config: every binding compiles it as
             # written, as the backend's autotune returned it.
             selected = [(bound_kernel, winner) for bound_kernel in unique_bound_kernels]
@@ -3699,16 +3701,20 @@ class Kernel(Generic[_R]):
                     f"the one returned:\n\t{decorator}",
                     file=sys.stderr,
                 )
-        if ephemeral is not None:
-            for bound_kernel, compiled in selected:
-                bound_kernel.env.backend.finalize_ephemeral_cache(
-                    bound_kernel, compiled
-                )
+        # A searched winner that a case's shape normalizes differently from
+        # the anchor's installs silently there; a config the application
+        # passed warns on each binding as any provided config does.
+        with contextlib.nullcontext() if given else _installing_shared_winner():
+            if ephemeral is not None:
+                for bound_kernel, compiled in selected:
+                    bound_kernel.env.backend.finalize_ephemeral_cache(
+                        bound_kernel, compiled
+                    )
 
-        for bound_kernel, compiled in selected:
-            bound_kernel.compile_config(compiled)
-        for bound_kernel, compiled in selected:
-            bound_kernel.set_config(compiled)
+            for bound_kernel, compiled in selected:
+                bound_kernel.compile_config(compiled)
+            for bound_kernel, compiled in selected:
+                bound_kernel.set_config(compiled)
         for bound_kernel, selection_key in fresh_bounds:
             bound_kernel._remember_fresh_selection(selection_key)
         return returned

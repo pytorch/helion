@@ -249,6 +249,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_vloop_sink",
     "cute_grid_lane_jam",
     "cute_scratch_forwarding",
+    "cute_share_invariant_operands",
     "cute_pair_lane_math",
     "cute_lane_unroll",
     "cute_unpadded_rows",

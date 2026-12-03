@@ -150,6 +150,24 @@ def _searching_candidates() -> Iterator[None]:
         _SEARCHING_CANDIDATES.reset(token)
 
 
+# True while ``Kernel.autotune_multi`` installs its shared winner on every
+# case's binding: a config the search produced, which a case's shape may
+# normalize differently from the anchor's, so normalization gives it none of
+# the warnings a provided config gets.
+_INSTALLING_SHARED_WINNER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "_INSTALLING_SHARED_WINNER", default=False
+)
+
+
+@contextlib.contextmanager
+def _installing_shared_winner() -> Iterator[None]:
+    token = _INSTALLING_SHARED_WINNER.set(True)
+    try:
+        yield
+    finally:
+        _INSTALLING_SHARED_WINNER.reset(token)
+
+
 MultiShapeAggregation = Literal["geomean", "max"]
 MultiShapeReference = Literal["default", "baseline"] | None
 _SUCCESSFUL_BENCHMARK_STATUSES = frozenset(("ok", "deduplicated"))

@@ -180,6 +180,7 @@ class Config(Mapping[str, object]):
         cute_vloop_sink: bool | None = None,
         cute_grid_lane_jam: bool | None = None,
         cute_scratch_forwarding: bool | None = None,
+        cute_share_invariant_operands: bool | None = None,
         cute_pair_lane_math: bool | None = None,
         cute_lane_unroll: int | None = None,
         cute_unpadded_rows: bool | None = None,
@@ -330,6 +331,32 @@ class Config(Mapping[str, object]):
                 register move, as the reload did.  It saves the workspace's
                 traffic but keeps its values live across the sweeps.
                 Disabled by default.
+            cute_share_invariant_operands: In a CTA of several row groups
+                (``num_threads [R, T]``), load an operand indexed by the
+                reduction lanes alone (a LayerNorm's weight and bias,
+                ``w[:]``) once per CTA: the first group loads it into shared
+                memory, every group reads it there after one CTA barrier,
+                instead of each group loading it again.  The results are
+                bitwise unchanged: each group reads the values the first
+                group loaded with the same loads.  It saves the groups'
+                repeated loads at the cost of the barrier and the staging,
+                which lose on some layouts (eight groups a CTA, a single
+                packet a lane).  Disabled by default.  It is live only at
+                shapes that hold the persistent row on 2 or 4 one-warp rows
+                a CTA at the row's 16-byte packet, whose row-invariant
+                operands carry at least the bytes each row streams in, and
+                where none of the staging's known declines applies on that
+                layout (the kernel draws a dropout's random cutoff, has a
+                side effect other than its loads and stores, reads an
+                operand in the row's first reduction, stores a statistic of
+                the row before an operand loads, or stores no row before its
+                reductions, such as a residual sum, without which the
+                staging measured slower); at any other shape it is
+                normalized off, an explicit True included (with a warning).
+                Where it is live, a one-row CTA, a looped row, an operand
+                with a row term, a load the proofs do not cover and an image
+                past the target's per-block shared memory keep the knob-off
+                code.
             cute_pair_lane_math: Run the exps, exact divisions and fp32
                 products, sums, differences and fmas of adjacent vector
                 lanes together as Blackwell's packed fp32 instructions
@@ -901,6 +928,7 @@ class Config(Mapping[str, object]):
             "cute_vloop_sink": cute_vloop_sink,
             "cute_grid_lane_jam": cute_grid_lane_jam,
             "cute_scratch_forwarding": cute_scratch_forwarding,
+            "cute_share_invariant_operands": cute_share_invariant_operands,
             "cute_pair_lane_math": cute_pair_lane_math,
             "cute_lane_unroll": cute_lane_unroll,
             "cute_unpadded_rows": cute_unpadded_rows,

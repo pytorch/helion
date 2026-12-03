@@ -113,6 +113,10 @@ KERNEL_DEF_PASS_NAMES = [
     # After the table: the element hints of ``cute_scalar_load_hints``, on
     # the loads every earlier pass left plain.
     "hint_element_loads",
+    # After every pass that rewrites a load: a row-invariant operand of
+    # several row groups, staged through shared memory once per CTA from the
+    # final load calls.
+    "share_row_invariant_operands",
     "validate_parallel_row_sum",
 ]
 
