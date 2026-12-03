@@ -1597,8 +1597,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         tiled_view() (tiled_subscript()), for a load a gather_subscript() or a
         quotient_subscript(), a span_subscript() unless `spans` is off, then a
         flat_subscript(). `bounds` are the extents a masked load's mask bounds
-        its tiles to (masked_extents()): the view need only cover those, as the
-        pad of x from 30522 to 30528 reads
+        its tiles to (masked_extents()): the view need only cover those (a
+        buffer the kernel writes in place keeps its parameter's view where it
+        can), as the pad of x from 30522 to 30528 reads
             tmp5 = hl.load(in0, [tile_y, tile_x], extra_mask=tmp4)
         of in0 [16384, 30522], where without them the view of an x of 30528
         would run past the storage and the load be flat:
@@ -1610,10 +1611,25 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         if (sliced := self.segment_subscript(buffer, index, axes, output)) is not None:
             return sliced
         extents = {**self.extents, **(bounds or {})}
-        if (
-            tiled := self.tiled_subscript(buffer, index, axes, extents, output)
-        ) is not None:
-            return tiled
+        candidates = [extents]
+        if bounds and buffer.get_name() in self.args.inplace_buffers:
+            # Inductor reuses a buffer in place only where every access of
+            # the fused node has the store's index (Scheduler can_inplace()
+            # and single_index_in_fused_node()), so a masked load of it reads
+            # the store's view: one parameter (kernel_params()) of the
+            # kernel's tile extents, where the view stays inside the storage.
+            # Through a view of the mask's bound instead, the buffer is passed
+            # twice, as in0 of [128, 8, 513] and in_out0 of [128, 32, 513]
+            # for a conv output the graph updates at y < 8 beside its amax
+            # over r, which the CuTe backend refuses at configs whose
+            # lane loops run the reduction ("synthetic-lane reduction would
+            # reorder a potentially aliasing write").
+            candidates.insert(0, self.extents)
+        for view_extents in candidates:
+            if (
+                tiled := self.tiled_subscript(buffer, index, axes, view_extents, output)
+            ) is not None:
+                return tiled
         if not output and (gather := self.gather_subscript(buffer, index, axes)):
             return gather
         if not output and (quotient := self.quotient_subscript(buffer, index, axes)):
