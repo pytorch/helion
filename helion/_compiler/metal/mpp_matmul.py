@@ -469,6 +469,10 @@ class _Operand:
     tile: str | None = None
     #: A bfloat operand staged into a float32 tile (:func:`_stage_in_float`).
     float_tile: bool = False
+    #: An rhs staged K-major, ``[N][K]``, and read transposed: a
+    #: ``torch.stack`` merged into its K (:func:`_k_major`), whose threads
+    #: each hold a run of K elements, so their writes are adjacent.
+    k_major: bool = False
     #: The group from whose element loop the operand is staged
     #: (:func:`_link_element_staging`); None to stage it from the Scalar layout.
     elements: int | None = None
@@ -2210,14 +2214,18 @@ def _plan_group(
         n,
         kdim[0],
         lhs_operand,
-        _operand(
+        _k_major(
             rhs,
-            (kdim, (n, 1)),
-            batch,
             graphs,
-            invariant_views=invariant_views,
-            nibbles=nibbles,
-            left=lhs_operand,
+            _operand(
+                rhs,
+                (kdim, (n, 1)),
+                batch,
+                graphs,
+                invariant_views=invariant_views,
+                nibbles=nibbles,
+                left=lhs_operand,
+            ),
         ),
         k_factor=kdim[1],
         levels=levels,
@@ -2500,14 +2508,18 @@ def _plan_full_k(
         n,
         kdim[0],
         lhs_operand,
-        _operand(
+        _k_major(
             rhs,
-            (kdim, (n, 1)),
-            batch,
             graphs,
-            invariant_views=invariant_views,
-            nibbles=nibbles,
-            left=lhs_operand,
+            _operand(
+                rhs,
+                (kdim, (n, 1)),
+                batch,
+                graphs,
+                invariant_views=invariant_views,
+                nibbles=nibbles,
+                left=lhs_operand,
+            ),
         ),
         batch_block=batch,
     )
@@ -3545,8 +3557,10 @@ def _operand_key(
 ) -> tuple[object, ...] | None:
     """What decides how the group's op takes an operand, whichever way
     codegen takes it: a view's dtype, dims and strides (the descriptor's
-    transposes); a computed operand's dtype and widened view, and under
-    register runs what decides theirs (``RegisterLowering.operand_key``).
+    transposes); a computed operand's dtype, widened view and K-major
+    staging (``_Operand.k_major``: the descriptor reads such a tile
+    transposed), and under register runs what decides theirs
+    (``RegisterLowering.operand_key``).
     None where a decision the planner makes later could set two operands of
     one key apart: an operand reading a tensor the kernel writes, which
     ``_order_memory`` stages and ``check_register_operands`` keeps from
@@ -3591,6 +3605,8 @@ def _operand_key(
         if widened is None
         else (widened.tensor.dtype, widened.positions, widened.strides),
         operand.few_rows,
+        # The descriptor reads a K-major tile transposed.
+        operand.k_major,
     )
     if plan.registers is not None:
         key += plan.registers.operand_key(group, side, graphs)
@@ -4231,9 +4247,63 @@ def current_plan() -> MppPlan:
     return backend.mpp_plan
 
 
+def _k_major(node: Node, graphs: Graphs, operand: _Operand) -> _Operand:
+    """*operand*, the rhs ``[K, N]`` of a matmul, marked K-major when it is
+    staged at the op and is a ``torch.stack`` merged by a view into its K
+    (dim 0) from a ``:`` slice (:func:`_stacked_from_slice`), as a key
+    tile's words are unpacked over the head dim
+    (``factored_dims.merged_stack``).  Each thread holds a run of adjacent K
+    elements of one column, and the threads that hold a ``:`` slice hold
+    consecutive positions of it: a K-major tile puts their runs one after
+    another, where a row-major one would put each run's elements a row
+    apart, on one threadgroup memory bank.  A tile staged before its loop
+    (``_mpp_hoist``) takes the same writes (:func:`_stage_tile`) and handle
+    (:func:`_staged_args`)."""
+    if operand.view is not None:
+        return operand
+    view = graphs.origin(node)
+    if view.target not in (torch.ops.aten.view.default, torch.ops.aten.reshape.default):
+        return operand
+    stack = graphs.origin(_node(view.args[0]))
+    if stack.target is not torch.ops.aten.stack.default:
+        return operand
+    dim = stack.args[1] if len(stack.args) > 1 else stack.kwargs.get("dim", 0)
+    ndim = stack.meta["val"].ndim
+    if (
+        ndim == 3
+        and isinstance(dim, int)
+        and dim % ndim == 1
+        and _stacked_from_slice(stack)
+    ):
+        operand.k_major = True
+    return operand
+
+
+def _stacked_from_slice(stack: Node) -> bool:
+    """Whether a stacked rhs ``[K / c, c, N]`` takes its K positions from a
+    ``:`` slice (a persistent reduction dim), whose positions are strided
+    over its threads (``_BlockLayout``), so the threads that stage the parts
+    hold consecutive runs of K.  A K loop's tile is laid out by its tile
+    strategy, whose threads may walk N instead, so a K-major tile would put
+    consecutive threads a column apart: its stacks keep the row-major tile."""
+    env = CompileEnvironment.current()
+    block = env.resolve_block_id(stack.meta["val"].shape[0])
+    return block is not None and env.block_sizes[block].reduction
+
+
+def _k_major_tile(group: MppGroup, k_pos: int) -> bool:
+    """Whether the staged tile whose K is at ``k_pos`` is the group's
+    K-major rhs: K is a staged tile's dim 0 only on the rhs."""
+    return k_pos == 0 and group.rhs.k_major
+
+
 def _transposed(operand: _Operand) -> bool:
-    """A staged tile is written row-major."""
-    return operand.view is not None and transposed_view(operand.view)
+    """Whether MPP reads an operand transposed: a view whose rows aren't
+    contiguous, or a K-major staged rhs (``_Operand.k_major``); any other
+    staged tile is written row-major."""
+    if operand.view is None:
+        return operand.k_major
+    return transposed_view(operand.view)
 
 
 def transposed_view(view: View) -> bool:
@@ -5133,11 +5203,13 @@ def _stage_writes(
     part_pos: int | None = None,
     factor: int = 1,
     owner: bool = True,
+    k_major_rows: int | None = None,
 ) -> None:
     """Write the elements this thread holds into the row-major tile ``buf``
-    over one or two blocks at its index within the tile (with ``factor``
-    parts, part ``r`` at ``factor * k + r`` along the tile dim ``part_pos``,
-    whose block ``k`` indexes).  A thread whose index on a block may lie
+    (column-major, ``[cols][k_major_rows]``, with ``k_major_rows``: a K-major
+    rhs) over one or two blocks at its index within the tile (with
+    ``factor`` parts, part ``r`` at ``factor * k + r`` along the tile dim
+    ``part_pos``, whose block ``k`` indexes).  A thread whose index on a block may lie
     past the block (:func:`_in_tile`) writes only inside it, and of the
     threads that hold the same element, because they differ only on another
     block's axis, the one at 0 writes it.  The write's last argument names
@@ -5160,7 +5232,11 @@ def _stage_writes(
         index = [layout.local for layout in layouts]
         if part_pos is not None and factor != 1:
             index[part_pos] = f"{factor} * {index[part_pos]} + {r}"
-        flat = _flat(index, cols)
+        flat = (
+            _flat(index, cols)
+            if k_major_rows is None
+            else f"({index[1]}) * {k_major_rows} + ({index[0]})"
+        )
         cg.add_statement(
             statement_from_string(
                 f"{STAGE}({buf}, {flat}, {{value}}, {' and '.join(pred) or 'True'}, {pinned!r})",
@@ -5246,7 +5322,19 @@ def _stage_tile(
     else:
         assert isinstance(value, ast.AST)
         parts = [value]
-    _stage_writes(cg, buf, parts, dtype, part_blocks, cols, part_pos, factor, owner)
+    k_major = _k_major_tile(group, k_pos)
+    _stage_writes(
+        cg,
+        buf,
+        parts,
+        dtype,
+        part_blocks,
+        cols,
+        part_pos,
+        factor,
+        owner,
+        rows if k_major else None,
+    )
     return buf
 
 
@@ -5305,6 +5393,19 @@ def _staged_args(
     extents[k_pos] = (
         f"{group.k_factor} * ({info.end_var_name} - {cg.offset_var(group.k_block)})"
     )
+    if _k_major_tile(group, k_pos):
+        # K-major (``_Operand.k_major``): K, the rows, at unit stride.
+        return [
+            buf,
+            "0",
+            extents[0],
+            str(rows),
+            "1",
+            "0",
+            extents[1],
+            str(cols),
+            str(rows),
+        ]
     return [buf, "0", extents[0], str(rows), str(cols), "0", extents[1], str(cols), "1"]
 
 

@@ -22,6 +22,7 @@ from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
 from helion._testing.metal_words import words_rhs_batched
 from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_k_tiled
 from helion._testing.metal_words import words_rhs_n
 import helion.language as hl
 
@@ -207,16 +208,58 @@ class TestStackedOperands:
             )
 
     def test_parts_over_k(self) -> None:
-        # The rhs's K (128), transposed words: part j of word w is row 8 w + j.
+        # The rhs's K (128), transposed words: part j of word w is row 8 w + j,
+        # staged K-major (column n's K at n * 128) and read transposed.
         args = (
             torch.zeros(37, 128, dtype=torch.float16),
             torch.zeros(100, 16, dtype=I32),
         )
         msl = render_msl(words_rhs_k, args, _mpp(block_sizes=[16, 32], num_warps=4))
-        assert "matmul2d_descriptor(16, 32, 128, " in msl, msl
+        assert "matmul2d_descriptor(16, 32, 128, false, true, " in msl, msl
         for r in range(8):
             assert re.search(
-                rf"_mpp_tile\[\(\(\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\) \* 32\) \+ "
-                r"\(indices_\d+ - offset_\d+\)\)\]",
+                r"_mpp_tile\[\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
+                rf"\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\)\)\]",
+                msl,
+            ), msl
+        assert re.search(
+            r"_mpp_b = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>"
+            r"\(_mpp_tile, dextents<int32_t, 2>\([^;]*128\), 32\), "
+            r"metal::array<int32_t, 2>\(\{1, 128\}\)\);",
+            msl,
+        ), msl
+
+
+class TestKMajor:
+    """A stacked rhs merged into K from a ``:`` slice is staged K-major,
+    ``[N][K]``, and read transposed (``TestStackedOperands.test_parts_over_k``);
+    one stacked over a K loop's tile stays row-major, ``[K][N]``, whose
+    threads may walk N (``mpp_matmul._stacked_from_slice``)."""
+
+    def test_tiled_k_stays_row_major(self) -> None:
+        # Codes stacked into a K loop's tile of words (K = 8 * bk), with a K
+        # tail, at two tiles.
+        for kw, config in (
+            (16, _mpp(block_sizes=[4, 16, 32], num_warps=4)),
+            (13, _mpp(block_sizes=[4, 16, 32], num_warps=4)),
+            (16, _mpp(block_sizes=[2, 16, 16], num_warps=2)),
+        ):
+            bk, _, bn = config.block_sizes
+            args = (
+                torch.zeros(37, 8 * kw, dtype=torch.float16),
+                torch.zeros(kw, 40, dtype=I32),
+            )
+            msl = render_msl(words_rhs_k_tiled, args, config)
+            assert f"matmul2d_descriptor(16, {bn}, {8 * bk}, false, false, " in msl, msl
+            for r in range(8):
+                assert re.search(
+                    rf"_mpp_tile\[\(\(\(\(8 \* \(indices_\d+(__lane\d+)? - offset_\d+\)\) "
+                    rf"\+ {r}\) \* {bn}\) \+ \(indices_\d+(__lane\d+)? - offset_\d+\)\)\]",
+                    msl,
+                ), msl
+            assert re.search(
+                rf"dextents<int32_t, 2>\({bn}, \(int\)metal::min\(\(long\)\(\(8 \* \(end_\d+ - "
+                rf"offset_\d+\)\)\), \(long\){8 * bk}\)\), "
+                rf"metal::array<int32_t, 2>\(\{{1, {bn}\}}\)\);",
                 msl,
             ), msl
