@@ -188,6 +188,31 @@ def test_the_gate_judges_complex_outputs_by_their_parts(
     assert right["pass"] and right["per_output"][0]["ref_dtype"] == "complex128"
     wrong = gate.check(lambda inputs: torch.complex(inputs[0], 2 * inputs[0]))
     assert not wrong["pass"]
+    # A conjugate view, which torch.view_as_real refuses unresolved: the
+    # conjugate of x + 2xi is the right x - 2xi.
+    conj = gate.check(lambda inputs: torch.complex(inputs[0], 2 * inputs[0]).conj())
+    assert conj["pass"]
+
+
+def test_a_random_complex_output_is_judged_by_its_parts() -> None:
+    # A complex output that depends on random numbers (the complex64 copy of
+    # a dropout's float output) is gated against Inductor's like a float one,
+    # by its real and imaginary parts: a unit in the last place passes, a
+    # wrong element fails. Matched exactly, it failed stock Inductor's own run.
+    torch.manual_seed(0)
+    baseline = torch.randn(16, 8, dtype=torch.complex64)
+    candidate = baseline.clone()
+    torch.view_as_real(candidate).view(torch.int32)[3, 2, 1] += 1
+    fields, passed = common._stochastic_leaf(candidate, baseline)
+    assert passed and "mismatches" not in fields
+    wrong = baseline.clone()
+    wrong[5, 1] += 1
+    _, passed = common._stochastic_leaf(wrong, baseline)
+    assert not passed
+    # A conjugate view (x.conj()), which torch.view_as_real refuses
+    # unresolved, is judged by its parts too.
+    _, passed = common._stochastic_leaf(baseline.conj(), baseline.conj())
+    assert passed
 
 
 @pytest.mark.parametrize("shape", [(), (7,), (5, 3), (2, 9), (3, 0), (2, 3, 4)])
@@ -232,7 +257,8 @@ def test_numerics_checks_work_slice_by_slice(
     # sum_b2873b4c9052's output has 2**31 elements, and a float64 copy of a
     # whole output would take 16 GiB. Sliced (budgets of 7 and 25 elements
     # split the 24 x 10 outputs within and across rows), the checks give the
-    # same results, and no op allocates a larger tensor.
+    # same results, and no op allocates a larger tensor: a conjugate view of a
+    # complex output too, which they resolve a slice at a time.
     monkeypatch.setattr(common, "flatten_outputs", list)
     torch.manual_seed(0)
     reference = torch.randn(24, 10, dtype=torch.float64)
@@ -247,6 +273,8 @@ def test_numerics_checks_work_slice_by_slice(
     infinite = wrong.where(wrong < 1, torch.inf)
     not_a_number = wrong.where(wrong < 1, torch.nan)
     masks = (candidate > 0, baseline > 0.25)
+    pair = torch.randn(24, 10, dtype=torch.complex64).conj()
+    resolved = pair.resolve_conj()
 
     def checks() -> list[object]:
         results: list[object] = [
@@ -258,6 +286,9 @@ def test_numerics_checks_work_slice_by_slice(
             common.output_errors(
                 [wrong, not_a_number, masks[0]], [reference] * 2 + [masks[1]]
             ),
+            common._anchored_leaf(pair, resolved, resolved),
+            common._stochastic_leaf(pair, resolved),
+            common.output_errors([pair], [resolved]),
         ]
         for actual, expected in ((wrong, candidate), masks):
             with pytest.raises(AssertionError) as error:
@@ -270,6 +301,7 @@ def test_numerics_checks_work_slice_by_slice(
         return results
 
     whole = checks()
+    assert whole[6][1] and whole[7][1] and whole[8][0]["max_abs"] == 0.0
     monkeypatch.setattr(common, "CHECK_SLICE_ELEMENTS", budget)
     with LargestTensor() as mode:
         sliced = checks()
@@ -879,7 +911,8 @@ def test_the_errors_recorded_against_eager_see_every_difference(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The recorded errors see infinite expected elements and complex outputs'
-    # imaginary parts, and a different output count raises StructureMismatch.
+    # imaginary parts (of a conjugate view too), and a different output count
+    # raises StructureMismatch.
     monkeypatch.setattr(common, "flatten_outputs", list)
     inf = float("inf")
     expected = [torch.tensor([1.0, inf, -inf]), torch.tensor([1 + 1j, 2 - 1j])]
@@ -895,6 +928,9 @@ def test_the_errors_recorded_against_eager_see_every_difference(
         [expected[0], torch.tensor([1 + 1j, 2 + 1j])], expected
     )
     assert row["max_abs"] == 2.0 and row["max_rel"] == 1.0
+    conj = torch.tensor([1 - 1j, 2 + 1j]).conj()
+    (_, row) = common.output_errors([expected[0], conj], expected)
+    assert row["max_abs"] == 0.0
     with pytest.raises(common.StructureMismatch, match="1 outputs, expected 2"):
         common.output_errors([expected[0]], expected)
 
@@ -1509,8 +1545,9 @@ def test_checks_take_outputs_slice_by_slice_and_through_any_layout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The fill is read in the elements' own bytes: a transposed bool output
-    # (a copy would make its bytes 0 or 1), a complex one, one without
-    # elements and a scalar, within the slice budget.
+    # (a copy would make its bytes 0 or 1), a complex one and its conjugate
+    # view (whose stored bytes are the same), one without elements and a
+    # scalar, within the slice budget.
     monkeypatch.setattr(common, "CHECK_SLICE_ELEMENTS", 5)
     mask = torch.zeros(4, 6, dtype=torch.bool)
     mask.view(torch.uint8)[1, 2:5] = 0xFF
@@ -1522,9 +1559,9 @@ def test_checks_take_outputs_slice_by_slice_and_through_any_layout(
     with LargestTensor() as mode:
         counts = [
             common._poison_left(tensor, 0xFF)
-            for tensor in (mask.t(), scalar, both, torch.zeros(0, 3))
+            for tensor in (mask.t(), scalar, both, both.conj(), torch.zeros(0, 3))
         ]
-    assert counts == [3, 1, 1, 0] and mode.largest <= 5
+    assert counts == [3, 1, 1, 1, 0] and mode.largest <= 5
     zeros = torch.zeros(6, 4, dtype=torch.bool)
     assert common._poison_left(mask.t(), 0xFF, (zeros, 0x00)) == 3
 
@@ -3472,9 +3509,9 @@ def test_fastest_inductor_pools_the_compiles_that_ended_on_one_code() -> None:
         "inductor_max": _compile([10.0, 10.0, 9.6, 9.6, 9.8, 9.8]),
         "helion_cute": {"status": "ok", "cold_us": 10.0, "cold_runs_us": [10.0] * 6},
     }
-    assert [impls[impl]["cold_us"] for impl in common.INDUCTOR_IMPLS] == [
-        pytest.approx(value) for value in (10.0, 10.2, 9.8)
-    ]
+    assert [
+        impls[impl]["cold_us"] for impl in common.INDUCTOR_IMPLS if impl in impls
+    ] == [pytest.approx(value) for value in (10.0, 10.2, 9.8)]
     assert common.fastest_inductor(impls) == {
         "same_code": [["inductor", "inductor_cd", "inductor_max"]],
         "cold_us": {"headline": pytest.approx(9.8), "debiased": pytest.approx(10.0)},
@@ -6178,8 +6215,8 @@ def test_a_campaign_adds_rotating_timings_to_another_runs_picks(
         assert f"--configs-dir {run / 'configs'} " in command
         # Of the Helion ports, the selected backend's only.
         assert command.endswith(
-            "--impls inductor,inductor_cd,inductor_max,oracle,helion_triton,memcopy "
-            "--rotate-inputs 8"
+            "--impls inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,"
+            "helion_triton,memcopy --rotate-inputs 8"
         )
     # The earlier run is as it was.
     assert {
@@ -6423,7 +6460,10 @@ def test_configs_from_benches_only_the_ports_whose_picks_it_takes(
         return copied["records"], ",".join(copied["bench_impls"]), jobs
 
     # Both backends: every implementation, in bench.py's order.
-    every = "inductor,inductor_cd,inductor_max,oracle,helion_triton,helion_cute,memcopy"
+    every = (
+        "inductor,inductor_cd,inductor_cdmk,inductor_max,oracle,helion_triton,"
+        "helion_cute,memcopy"
+    )
     assert every == ",".join(common.ALL_IMPLS)
     assert start(first, "cute,triton") == ([cute, triton], every, 1)
     times = {"inductor": 2.0, "helion_cute": 1.0, "helion_triton": 1.5}
@@ -8749,12 +8789,14 @@ def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrap
     for impl in common.INDUCTOR_IMPLS:
         common.compile_inductor("r", "s", object(), impl=impl)
     policy = {"inductor": {"some_option": 1}}
+    multi_kernel = {"coordinate_descent_tuning": True, "triton.multi_kernel": 1}
     assert calls == [
         {"compile_policy": policy},
         {"compile_policy": policy, "options": {"coordinate_descent_tuning": True}},
+        {"compile_policy": policy, "options": multi_kernel},
         {"compile_policy": policy, "options": options},
     ]
-    assert common.ALL_IMPLS[:3] == common.INDUCTOR_IMPLS
+    assert common.ALL_IMPLS[:4] == common.INDUCTOR_IMPLS
     assert set(common.INDUCTOR_IMPLS) <= set(bench.GATED_IMPLS)
 
     record = {
@@ -8771,7 +8813,8 @@ def test_the_max_autotune_compile_takes_the_modes_options_without_its_graph_wrap
     times = [
         report.impl_time(record, impl, "cold_us") for impl in common.INDUCTOR_IMPLS
     ]
-    assert times == [100.0, 90.0, 80.0]
+    # The record times no inductor_cdmk.
+    assert times == [100.0, 90.0, None, 80.0]
 
 
 def test_the_max_autotune_compile_counts_in_each_process_of_a_repeated_bench(
@@ -8839,10 +8882,11 @@ def test_the_max_autotune_compile_counts_in_each_process_of_a_repeated_bench(
     assert row["cute_vs_inductor"] == pytest.approx(84 / 85)
     assert row["inductor"] == 84.0 and row["counted"] == ["inductor", "helion_cute"]
     assert row["inductor_missing"] == {"inductor_max": [names[2]]}
-    assert list(row["inductor_configs"]) == list(common.INDUCTOR_IMPLS)
+    # The compiles the records hold (no inductor_cdmk).
+    assert list(row["inductor_configs"]) == ["inductor", "inductor_cd", "inductor_max"]
     assert len(row["inductor_configs"]["inductor_max"]) == 3
-    assert list(row["numerics"])[:3] == list(common.INDUCTOR_IMPLS)
-    assert list(row["kernels"])[:3] == list(common.INDUCTOR_IMPLS)
+    assert list(row["numerics"])[:4] == list(common.INDUCTOR_IMPLS)
+    assert list(row["kernels"])[:4] == list(common.INDUCTOR_IMPLS)
     assert rows["s2"]["inductor"] == 80.0
     assert rows["s2"]["cute_vs_inductor"] == pytest.approx(80 / 60)
     shapes = {s["name"]: s["ratio"] for s in json.loads(goal.read_text())["shapes"]}
@@ -8884,3 +8928,55 @@ def test_a_runs_report_names_the_triton_build_of_its_records(
     assert common.triton_label(_toy_backend("tileir")) == (
         "tileir: triton 3.9.0+gitb7d, ENABLE_TILE=1, Inductor's launcher off"
     )
+
+
+def test_inductor_cdmk_adds_multi_kernel_reductions_to_coordinate_descent():
+    """inductor_cdmk: inductor_cd with Inductor's multi-kernel reductions,
+    each a persistent and a looped kernel of which the first call keeps the
+    faster, listed right after inductor_cd."""
+    assert common.inductor_options("inductor_cd") == {"coordinate_descent_tuning": True}
+    assert common.inductor_options("inductor_cdmk") == {
+        "coordinate_descent_tuning": True,
+        "triton.multi_kernel": 1,
+    }
+    assert "inductor_cdmk" in common.INDUCTOR_IMPLS
+    listing = list(common.ALL_IMPLS)
+    assert listing.index("inductor_cdmk") == listing.index("inductor_cd") + 1
+
+
+@needs_helion_inductor
+def test_helion_inductor_takes_no_multi_kernel_option():
+    """helion.inductor's compile takes no multi_kernel option."""
+    assert not any("multi_kernel" in key for key in common.inductor_helion_options())
+
+
+def test_multi_kernel_picks_records_each_multi_kernels_kept_sub_kernel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """common.multi_kernel_picks: the sub-kernel each multi-kernel keeps at
+    its first run in the block, once per multi-kernel, and MultiKernelCall.run
+    as it was after the block."""
+    from torch._inductor.codegen.multi_kernel import MultiKernelCall
+
+    def fake_run(self: object, *args: object, **kwargs: object) -> str:
+        self.picked_kernel = 1  # type: ignore[attr-defined]
+        return "ran"
+
+    monkeypatch.setattr(MultiKernelCall, "run", fake_run)
+    call = MultiKernelCall.__new__(MultiKernelCall)
+    call.multi_kernel_name = "multi_kernel_0"
+    call._kernels = [
+        types.SimpleNamespace(inductor_meta={"kernel_name": "triton_per_fused_0"}),
+        types.SimpleNamespace(inductor_meta={"kernel_name": "triton_red_fused_0"}),
+    ]
+    with common.multi_kernel_picks() as picks:
+        assert MultiKernelCall.run(call) == "ran"
+        MultiKernelCall.run(call)
+    assert picks == [
+        {
+            "multi_kernel": "multi_kernel_0",
+            "kernels": ["triton_per_fused_0", "triton_red_fused_0"],
+            "picked": "triton_red_fused_0",
+        }
+    ]
+    assert MultiKernelCall.run is fake_run
