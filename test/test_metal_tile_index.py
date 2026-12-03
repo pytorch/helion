@@ -15,7 +15,6 @@ import pytest
 import torch
 
 import helion
-from helion import exc
 from helion._compiler.metal import coop_layout
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -266,9 +265,9 @@ class TestMetalTileIndex(unittest.TestCase):
         """At its default config the ``torch.mm`` form keeps S's rows in
         registers where the op's layout allows, as the M5 Max's does
         (``metal/mpp_lines.py``), and runs, over tails in M and N; with them
-        in the Scalar layout (``no_mpp_lines``) it needs more lane-loop
-        copies around its MPP ops than Metal allows, and says so.  It used
-        to fail in codegen of the subscripted index (InductorLoweringError)."""
+        in the Scalar layout (``no_mpp_lines``) the lane loop around its MPP
+        ops moves into its K loop, and runs too.  It used to fail in codegen
+        of the subscripted index (InductorLoweringError)."""
         q, k, v = _inputs((33, 64), (161, 64), (161, 64), dtype=torch.float32)
         if coop_layout.gpu_family() == "M5":
             torch.testing.assert_close(
@@ -284,11 +283,11 @@ class TestMetalTileIndex(unittest.TestCase):
             static_shapes=True,
             autotune_effort="none",
         )
-        with (
-            no_mpp_lines(),
-            self.assertRaisesRegex(exc.BackendUnsupported, "lane loop"),
-        ):
-            _run(scalar_rows, [q, k, v], None)
+        with no_mpp_lines():
+            out = _run(scalar_rows, [q, k, v], None)
+        torch.testing.assert_close(
+            out, _attention_reference(q, k, v), atol=2e-3, rtol=2e-3
+        )
 
 
 if __name__ == "__main__":
