@@ -543,8 +543,9 @@ def row_split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
     no tensor it writes; and nothing passes through threadgroup memory,
     which every SIMD group would write: no reduction but the row
     reductions of fragment results, no ``hl.dot`` the runs don't take, no
-    seed tile or update vector.  SIMD groups splitting the
-    K loops (``split_refusal``) are a different launch."""
+    ``torch.topk`` (whose selection merges through it), no seed tile or
+    update vector.  SIMD groups splitting the K loops (``split_refusal``)
+    are a different launch."""
     groups = list(plan.by_matmul.values())
     if len({g.n_block if transposed(g) else g.m_block for g in groups}) > 1:
         return "the fragment groups' rows lie over different blocks"
@@ -568,6 +569,11 @@ def row_split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
         return (
             "the kernel has an hl.dot the fragment runs don't take, whose "
             "contraction reduces across threads"
+        )
+    if any(node.target is torch.ops.aten.topk.default for node in nodes):
+        return (
+            "the kernel has a torch.topk, whose selection merges across the "
+            "threadgroup's threads through threadgroup memory"
         )
     element_stores = plan.line_stores.union(*(g.stores for g in groups))
     if any(node.target in WRITES and node not in element_stores for node in nodes):

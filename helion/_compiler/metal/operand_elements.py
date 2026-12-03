@@ -122,7 +122,8 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
     first SIMD group's; the others start from 0); the kernel reads no tensor
     it writes, which the SIMD groups past the first would read without
     having written it; and it has no reduction, whose threadgroup combine
-    would take every SIMD group's threads as its own, nor an ``hl.dot`` the
+    would take every SIMD group's threads as its own, nor a ``torch.topk``,
+    whose merge does so through threadgroup memory, nor an ``hl.dot`` the
     runs don't take, whose scalar contraction reduces so too."""
     known = Graphs(graphs)
     live = live_graphs(graphs)
@@ -132,6 +133,14 @@ def split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
         for node in info.graph.nodes
     ):
         return "the kernel has a reduction"
+    if any(
+        info.graph.find_nodes(op="call_function", target=torch.ops.aten.topk.default)
+        for info in live
+    ):
+        return (
+            "the kernel has a torch.topk, whose selection merges across the "
+            "threadgroup's threads through threadgroup memory"
+        )
     if any(
         node not in plan.by_matmul
         for info in live
