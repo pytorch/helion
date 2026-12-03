@@ -13,10 +13,16 @@ import torch
 
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import run_with_msl
+from helion._testing.metal_words import codes_of
 from helion._testing.metal_words import dequant_rows
+from helion._testing.metal_words import stacked_k_batched
 from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
+from helion._testing.metal_words import words_rhs_batched
+from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_n
 
 # Metal kernels on macOS only: other backends' suites skip the module.
 pytestmark = [
@@ -85,3 +91,71 @@ class TestColonArange(unittest.TestCase):
         x = torch.randn(37, 128, generator=g).round()
         ref = x.to(F64) + (16 + 2 * torch.arange(128, dtype=F64))
         _exact(_run(strided_positions, (x.to(DEVICE),), config), ref)
+
+
+def _mpp(**knobs: object) -> helion.Config:
+    return helion.Config.from_dict({"metal_matmul": "mpp", **knobs})
+
+
+def _signs(*shape: int, seed: int) -> torch.Tensor:
+    """fp16 values in {-1, 0, 1}: products of them with codes sum exactly in
+    float32 (and fit float16) over these shapes."""
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-1, 2, shape, generator=g).to(torch.float16)
+
+
+def _words(*shape: int, seed: int) -> torch.Tensor:
+    g = torch.Generator().manual_seed(seed)
+    return torch.randint(-(2**31), 2**31 - 1, shape, generator=g, dtype=torch.int32)
+
+
+def _run_mpp(
+    kernel: helion.Kernel, args: tuple[torch.Tensor, ...], config: helion.Config
+) -> torch.Tensor:
+    """The kernel's output at ``config``, asserting that MPP ran its op."""
+    out, _, msl = run_with_msl(kernel, tuple(a.to(DEVICE) for a in args), config)
+    assert "matmul2d<" in msl, msl
+    assert isinstance(out, torch.Tensor)
+    return out.cpu()
+
+
+@_requires_mps
+class TestStackedOperands(unittest.TestCase):
+    """Word tiles' codes stacked into the ``:`` dim of the words as an MPP
+    operand's parts (``mpp_matmul._merged_parts``), over the op's whole N
+    or K, against float64 products."""
+
+    def test_parts_over_n(self) -> None:
+        """p @ codes [K, 128] at 37 rows and a K of 100: tails along M and
+        K, whose masks apply to each part; batched over 3 as well."""
+        p, words = _signs(37, 100, seed=0), _words(100, 16, seed=1)
+        ref = p.to(F64) @ codes_of(words).to(F64)
+        for config in (
+            _mpp(block_sizes=[16, 16], num_warps=4),
+            _mpp(block_sizes=[16, 32], num_warps=2),
+        ):
+            with self.subTest(config=config):
+                _exact(_run_mpp(words_rhs_n, (p, words), config), ref)
+        p, words = _signs(3, 37, 100, seed=2), _words(3, 100, 16, seed=3)
+        ref = p.to(F64) @ codes_of(words).to(F64)
+        config = _mpp(block_sizes=[16, 16], num_warps=4)
+        _exact(_run_mpp(words_rhs_batched, (p, words), config), ref)
+
+    def test_batched_parts_over_k(self) -> None:
+        """A batched rhs stacked into its K loop's tile, with -w: 3 K tiles,
+        tails along M and N."""
+        p, w = _signs(2, 37, 96, seed=6), _signs(2, 48, 40, seed=7)
+        rhs = torch.stack([w.to(F64), -w.to(F64)], dim=2).reshape(2, 96, 40)
+        config = _mpp(block_sizes=[16, 32, 32], num_warps=4)
+        _exact(_run_mpp(stacked_k_batched, (p, w), config), p.to(F64) @ rhs)
+
+    def test_parts_over_k(self) -> None:
+        """q [37, 128] @ codes^T of 100 keys' words: tails along M and N."""
+        q, words = _signs(37, 128, seed=4), _words(100, 16, seed=5)
+        ref = q.to(F64) @ codes_of(words).to(F64).T
+        for config in (
+            _mpp(block_sizes=[16, 32], num_warps=4),
+            _mpp(block_sizes=[16, 16], num_warps=2),
+        ):
+            with self.subTest(config=config):
+                _exact(_run_mpp(words_rhs_k, (q, words), config), ref)

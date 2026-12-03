@@ -5130,13 +5130,14 @@ def _stage_writes(
     dtype: torch.dtype,
     blocks: Sequence[int],
     cols: int,
-    k_pos: int | None = None,
-    k_factor: int = 1,
+    part_pos: int | None = None,
+    factor: int = 1,
     owner: bool = True,
 ) -> None:
     """Write the elements this thread holds into the row-major tile ``buf``
-    over one or two blocks at its index within the tile (part ``r`` of a
-    factored K at ``c * k + r``).  A thread whose index on a block may lie
+    over one or two blocks at its index within the tile (with ``factor``
+    parts, part ``r`` at ``factor * k + r`` along the tile dim ``part_pos``,
+    whose block ``k`` indexes).  A thread whose index on a block may lie
     past the block (:func:`_in_tile`) writes only inside it, and of the
     threads that hold the same element, because they differ only on another
     block's axis, the one at 0 writes it.  The write's last argument names
@@ -5157,8 +5158,8 @@ def _stage_writes(
         pred.append(name)
     for r, part in enumerate(parts):
         index = [layout.local for layout in layouts]
-        if k_pos is not None and k_factor != 1:
-            index[k_pos] = f"{k_factor} * {index[k_pos]} + {r}"
+        if part_pos is not None and factor != 1:
+            index[part_pos] = f"{factor} * {index[part_pos]} + {r}"
         flat = _flat(index, cols)
         cg.add_statement(
             statement_from_string(
@@ -5220,12 +5221,18 @@ def _stage_tile(
     buf = alloc_threadgroup_buffer(
         backend.dtype_str(dtype), rows * cols, prefix="_mpp_tile"
     )
+    part_blocks, part_pos, factor = blocks, k_pos, group.k_factor
     if isinstance(value, FactoredValue):
-        assert (value.block_id, value.factor, value.dim) == (
+        # The op's dims are the value's last two, after a batched op's batch.
+        dim = value.dim - (value.part_fake.ndim - 2)
+        if (value.block_id, value.factor, dim) != (
             blocks[k_pos],
             group.k_factor,
             k_pos,
-        )
+        ):
+            part_blocks, part_pos, factor = _merged_parts(
+                group, value, dim, blocks, tile, k_pos
+            )
         parts: Sequence[ast.AST] = value.parts
     elif group.k_factor != 1:
         # The planner admits a K of c * u by its size; a value of that size
@@ -5239,8 +5246,48 @@ def _stage_tile(
     else:
         assert isinstance(value, ast.AST)
         parts = [value]
-    _stage_writes(cg, buf, parts, dtype, blocks, cols, k_pos, group.k_factor, owner)
+    _stage_writes(cg, buf, parts, dtype, part_blocks, cols, part_pos, factor, owner)
     return buf
+
+
+def _merged_parts(
+    group: MppGroup,
+    value: FactoredValue,
+    pos: int,
+    blocks: tuple[int, int],
+    tile: list[int],
+    k_pos: int,
+) -> tuple[tuple[int, int], int, int]:
+    """``(blocks, position, factor)`` to stage a value held as ``factor``
+    parts over a dim the op takes whole: a ``torch.stack`` merged into a
+    ``:`` dim (``factored_dims.merged_stack``), K, the rhs's N or the lhs's M
+    (the tile dim ``pos``), whose length the planner reads as one block's.
+    Part ``r`` at the parts' block index ``k`` is the tile's element
+    ``factor * k + r`` along that dim, which the threads that hold the parts
+    write.  The op's K must be its K tile's block (``k_factor`` 1): along a
+    K of ``c`` times the block, such a value holds one element per thread,
+    which the writes would put in only one of each ``c`` rows."""
+    env = CompileEnvironment.current()
+    info = env.block_sizes[value.block_id]
+    if group.k_factor != 1:
+        raise metal_unsupported(
+            f"a staged MPP operand over a K of {group.k_factor} * a block whose "
+            "parts lie over another dim (only a load at a widened hl.arange() or "
+            "a torch.stack merged into K is held as parts over K)"
+        )
+    if not (
+        pos in (0, 1)
+        and info.reduction
+        and isinstance(info.size, int)
+        and value.factor * info.size == tile[pos]
+    ):
+        raise metal_unsupported(
+            f"a staged MPP operand held as {value.factor} parts over a block of "
+            f"{info.size}, whose merged dim is not the op's whole tile {tile}"
+        )
+    merged = list(blocks)
+    merged[pos] = value.block_id
+    return (merged[0], merged[1]), pos, value.factor
 
 
 def _staged_args(

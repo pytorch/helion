@@ -15,15 +15,21 @@ from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_words import S
 from helion._testing.metal_words import dequant_rows
+from helion._testing.metal_words import parts_beside_factored_k
+from helion._testing.metal_words import stacked_k_batched
 from helion._testing.metal_words import strided_positions
 from helion._testing.metal_words import table_columns
 from helion._testing.metal_words import word_scales
+from helion._testing.metal_words import words_rhs_batched
+from helion._testing.metal_words import words_rhs_k
+from helion._testing.metal_words import words_rhs_n
 import helion.language as hl
 
 # Metal codegen only: other backends' CPU lanes skip the module.
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
 I32 = torch.int32
+F16 = torch.float16
 
 
 def _slice_index(msl: str, name: str) -> str:
@@ -129,3 +135,88 @@ class TestColonArange:
             render_msl(
                 _half_columns, (torch.zeros(37, 128),), helion.Config(block_sizes=[16])
             )
+
+
+def _mpp(**knobs: object) -> helion.Config:
+    return helion.Config.from_dict({"metal_matmul": "mpp", **knobs})
+
+
+class TestStackedOperands:
+    """A word tile's codes, ``torch.stack(parts, d).reshape(...)`` merged into
+    the ``:`` dim of the words, as an MPP operand: each thread writes its
+    word's 8 parts into the staged tile at ``8 * w + j``
+    (``mpp_matmul._merged_parts``), over the op's whole N or K."""
+
+    def test_parts_over_n(self) -> None:
+        # The rhs's N (128) is the words' dim (16) times 8; the K tile's tail
+        # mask applies to each part (``_mask_to`` over parts).
+        args = (
+            torch.zeros(37, 100, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        for config in (
+            _mpp(block_sizes=[16, 16], num_warps=4),
+            _mpp(block_sizes=[16, 32], num_warps=2),
+        ):
+            msl = render_msl(words_rhs_n, args, config)
+            assert "matmul2d_descriptor(16, 128, " in msl, msl
+            for r in range(8):
+                assert re.search(
+                    r"_mpp_tile\[\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
+                    rf"\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ {r}\)\)\] = "
+                    r"static_cast<half>\(\(mask_\d+ \? ",
+                    msl,
+                ), msl
+        args = (
+            torch.zeros(3, 37, 100, dtype=torch.float16),
+            torch.zeros(3, 100, 16, dtype=I32),
+        )
+        msl = render_msl(
+            words_rhs_batched, args, _mpp(block_sizes=[16, 16], num_warps=4)
+        )
+        assert "matmul2d_descriptor(16, 128, " in msl, msl
+        assert re.search(
+            r"\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ 7\)\)\]", msl
+        ), msl
+
+    def test_batched_parts_over_k(self) -> None:
+        # A batched rhs stacked into its K loop's tile: the op's dims are the
+        # value's last two, so the parts lie over K, rows 2 k and 2 k + 1.
+        msl = render_msl(
+            stacked_k_batched,
+            (torch.zeros(2, 37, 96, dtype=F16), torch.zeros(2, 48, 40, dtype=F16)),
+            _mpp(block_sizes=[16, 32, 32], num_warps=4),
+        )
+        assert msl.count("matmul2d<") == 1, msl
+        for r in (0, 1):
+            row = rf"\(2 \* \(indices_\d+ - offset_\d+\)\) \+ {r}\)"
+            assert re.search(rf"_mpp_tile\[\(\(\({row} \* 32\) \+", msl), msl
+
+    def test_parts_beside_a_factored_k_rejects(self) -> None:
+        # Parts over N beside a K of 2 * bk: the rhs holds one element per
+        # thread along K, which the staged writes would put in one row of
+        # each two.
+        with pytest.raises(
+            exc.BackendUnsupported,
+            match=r"over a K of 2 \* a block whose parts lie over another dim",
+        ):
+            render_msl(
+                parts_beside_factored_k,
+                (torch.zeros(32, 64, dtype=F16), torch.zeros(16, dtype=F16)),
+                _mpp(block_sizes=[16, 16]),
+            )
+
+    def test_parts_over_k(self) -> None:
+        # The rhs's K (128), transposed words: part j of word w is row 8 w + j.
+        args = (
+            torch.zeros(37, 128, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        msl = render_msl(words_rhs_k, args, _mpp(block_sizes=[16, 32], num_warps=4))
+        assert "matmul2d_descriptor(16, 32, 128, " in msl, msl
+        for r in range(8):
+            assert re.search(
+                rf"_mpp_tile\[\(\(\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\) \* 32\) \+ "
+                r"\(indices_\d+ - offset_\d+\)\)\]",
+                msl,
+            ), msl
