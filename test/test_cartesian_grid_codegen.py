@@ -4,6 +4,7 @@ import ast
 from functools import partial
 import inspect
 import operator
+import re
 from types import CodeType
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -272,6 +273,124 @@ def test_literal_zero_grid_stride():
         pytest.raises(helion.exc.InvalidAPIUsage, match="range.*must not be zero"),
     ):
         cpu_bind(write, (torch.empty(8),)).to_code(helion.Config(block_sizes=[]))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_tensor_computed_in_the_root_loop_call_is_refused_at_bind():
+    # The launch passes a root loop's tensor bound by the host name that holds
+    # it, and ``b[0]`` has none: the bind names the working form instead of
+    # code generation failing with a KeyError.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def tile_bound(x, b, out):
+        m, n = x.shape
+        for tile_m, tile_n in hl.tile([0, b[0]], [m, n], block_size=[None, 4]):
+            out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def grid_step(x, b, out):
+        for i in hl.grid(0, x.size(0), b[0]):
+            out[i, :] = x[i, :] + 1
+
+    x, b = torch.zeros(8, 8), torch.ones(1, dtype=torch.int64)
+    for kernel, api, kind in (
+        (tile_bound, "tile", "tile bound"),
+        (grid_step, "grid", "grid bound or step"),
+    ):
+        expected = (
+            f"hl.{api} argument `b[0]` is a tensor computed in host code, inside "
+            f"the loop call. A {kind} must be an int, a SymInt or a 0-dim tensor "
+            "argument (or a host variable that holds one): pass it to the kernel "
+            "as a 0-dim tensor argument."
+        )
+        with (
+            cpu_render_target(),
+            pytest.raises(helion.exc.InvalidAPIUsage, match=re.escape(expected)),
+        ):
+            cpu_bind(kernel, (x, b, torch.empty_like(x)))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_zero_dim_tensor_bound_held_by_a_host_name_generates_code():
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def from_argument(x, b0, out):
+        m, n = x.shape
+        for tile_m, tile_n in hl.tile([0, b0], [m, n], block_size=[None, 4]):
+            out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def from_host_variable(x, b, out):
+        m, n = x.shape
+        b0 = b[0]
+        for tile_m, tile_n in hl.tile([0, b0], [m, n], block_size=[None, 4]):
+            out[tile_m, tile_n] = x[tile_m, tile_n] + 1
+
+    x = torch.zeros(8, 8)
+    for kernel, b in (
+        (from_argument, torch.tensor(1)),
+        (from_host_variable, torch.ones(1, dtype=torch.int64)),
+    ):
+        with cpu_render_target():
+            bound = cpu_bind(kernel, (x, b, torch.empty_like(x)))
+            source = bound.to_code(bound.config_spec.default_config())
+        (launch,) = [
+            node
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "_launcher"
+        ]
+        # The launch passes the bound by its host name for the kernel to load.
+        assert "b0" in [ast.unparse(arg) for arg in launch.args]
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_tensor_block_size_is_refused_at_bind():
+    # hl.tile dropped a block size it had no case for, and the bind failed
+    # unpacking the tiles it never made.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def add_one(x, bs, out):
+        for tile in hl.tile(x.size(0), block_size=bs):
+            out[tile] = x[tile] + 1
+
+    x = torch.zeros(8)
+    expected = (
+        "hl.tile block_size must be an int, None or a SymInt (an int argument, "
+        "hl.register_block_size(...) or a tile's block size), got a tensor: a "
+        "block size is fixed when the kernel compiles. Pass an int, or None to "
+        "let the autotuner choose."
+    )
+    with (
+        cpu_render_target(),
+        pytest.raises(helion.exc.InvalidAPIUsage, match=re.escape(expected)),
+    ):
+        cpu_bind(add_one, (x, torch.tensor(4), torch.empty_like(x)))
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_keyword_unpacking_in_a_host_api_call_is_refused_at_bind():
+    # Host code generation binds an hl call's keywords by name and failed an
+    # assertion on ``**``; device code expands ``**`` and keeps working.
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def host_unpacked(x, out):
+        for tile in hl.tile(x.size(0), **{"block_size": 4}):  # noqa: PIE804
+            out[tile] = x[tile] + 1
+
+    @helion.kernel(backend=_get_backend(), static_shapes=True)
+    def device_unpacked(x, out):
+        for tile_m in hl.tile(x.size(0)):
+            acc = hl.zeros([tile_m], dtype=torch.float32)
+            for tile_n in hl.tile(x.size(1), **{"block_size": 4}):  # noqa: PIE804
+                acc = acc + x[tile_m, tile_n].sum(-1)
+            out[tile_m] = acc
+
+    expected = (
+        "hl.tile() does not accept ** keyword unpacking in host code: pass its "
+        "arguments directly in the call instead."
+    )
+    x = torch.zeros(8, 8)
+    with cpu_render_target():
+        with pytest.raises(helion.exc.InvalidAPIUsage, match=re.escape(expected)):
+            cpu_bind(host_unpacked, (x[0], torch.empty(8)))
+        bound = cpu_bind(device_unpacked, (x, torch.empty(8)))
+        bound.to_code(bound.config_spec.default_config())
 
 
 @skipUnlessBackends(["cute"])

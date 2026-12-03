@@ -368,6 +368,14 @@ def _(
             else:
                 results.append(TileIndexType(origin=origin, block_id=index))
                 env.block_sizes[index].mark_alternate_size(size)
+        else:
+            got = "a tensor" if isinstance(bs, torch.Tensor) else repr(bs)
+            raise exc.InvalidAPIUsage(
+                "hl.tile block_size must be an int, None or a SymInt (an int "
+                "argument, hl.register_block_size(...) or a tile's block size), "
+                f"got {got}: a block size is fixed when the kernel compiles. "
+                "Pass an int, or None to let the autotuner choose."
+            )
 
     _add_config_choices(
         [x.block_id for x in results],
