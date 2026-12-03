@@ -87,6 +87,7 @@ from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
 from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
+from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
 from .state import cute_codegen_state
 from .state import cute_env_state
@@ -4764,6 +4765,36 @@ class CuteBackend(Backend):
 
     def max_reduction_threads(self) -> int | None:
         return 1024
+
+    def prefers_persistent_padded_reduction(
+        self, extent: int, *, masked: bool, late_reads: int = 0
+    ) -> bool:
+        # A padded persistent row keeps its values in registers on whole warps
+        # (unrolled_masked_row_lanes(): at most MAX_VECTOR_ROW_LANES per
+        # thread), its masked parts as predicated packets.  On the seeds'
+        # first wide-row thread count it holds 256 * 32 = 8192 elements: a
+        # wider row takes 512-thread CTAs, whose 16-warp combines and address
+        # arithmetic ran 4-6% behind the two loops they replace at every such
+        # row measured (rdim 12544: three bf16 BatchNorms over 128 channels),
+        # while every narrower one measured ran level or ahead.  A measured
+        # preference, then, not a capability: CuTe compiles both.
+        if late_reads:
+            # Except a row that reads a tensor only after its reductions (a
+            # residual BatchNorm's residual): the persistent branch
+            # vectorizer loads it after the row's block reductions, so its
+            # DRAM latency follows theirs, where the one-trip loop loads it
+            # in its first trip (one_trip_packets) and overlaps both.  The
+            # five such rows past the default's 2048 padded elements (rdims
+            # 6144 and 6272) ran 4.4%, 1.0% and 0.9% behind the loop and
+            # 0.7% and 1.1% ahead; the same row without the residual ran
+            # level.  Such a row keeps the default rule: one block of at most
+            # 2048 padded elements without masked parts, the loop otherwise.
+            return super().prefers_persistent_padded_reduction(extent, masked=masked)
+        # Imported here, as in autotuner_heuristics(): the heuristics pull the
+        # config spec.
+        from .autotune.heuristics.cute_unrolled_masked_rows import WIDE_ROW_THREADS
+
+        return unrolled_masked_row_lanes(extent, WIDE_ROW_THREADS[0], 1) is not None
 
     def reduction_emitter(self, strategy: ReductionStrategy) -> ReductionEmitter[Any]:
         from .reduction_emitter import reduction_emitter_for

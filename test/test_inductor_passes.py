@@ -1057,6 +1057,30 @@ class TestSplitKReduction(TestCase):
             matmul.allow_fp16_reduced_precision_reduction = saved
 
 
+class TestPaddedFactoryRdim(TestCase):
+    @skipUnlessCuteAvailable("prefers_persistent_padded_reduction() is CuTe's")
+    def test_a_broadcast_rdim_keeps_its_loop(self):
+        # A sum or amax of a value broadcast over a padded rdim of 3000 that
+        # no load indexes (x.expand(64, 3000)) loops over it
+        # (HelionScheduling.rolls_factory_rdim()): one block of it is the form
+        # of KNOWN_GAPS.md's reduction-over-a-broadcast-rdim.  A flipped rdim
+        # of 3000, which the kernel loads along, stays one block.
+        def broadcast(reduce):
+            return lambda x: reduce(x.expand(64, 3000), -1)
+
+        for reduce in (torch.sum, torch.amax):
+            (source,) = helion_sources(
+                broadcast(reduce), cuda_tensor(64, 1), split_reductions=False
+            )
+            self.assertIn("for tile_r in hl.tile(3000):", source)
+            self.assertNotIn("rdim = ", source)
+        (source,) = helion_sources(
+            lambda x: x.flip(-1).sum(-1), cuda_tensor(64, 3000), split_reductions=False
+        )
+        self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
+
+
 class TestTransposeMatmul(TestCase):
     # HelionChoices.transpose_matmul() hands the skinny rule the operands' storage
     # offsets: on GB300, bf16 [128, 1024] @ [1024, 3072] over a row-major b transposes
@@ -1515,6 +1539,31 @@ class TestWelfordMerges(TestCase):
                 self.assertIn("for tile_r in hl.tile(12544)", source)
                 self.assertIn(" - acc3", source)
                 self.assertIn(" - acc4", source)
+
+    def test_split_combine_rounds_once(self):
+        # The kernels that combine a split var_mean's partials (a BatchNorm's
+        # statistics over a channels-last input: a loop over the chunks'
+        # partials, then one block of them) add the partials' means as first +
+        # (s + s), one rounding, where first + s + s rounded twice; first + s +
+        # s stays only where s + s overflows.
+        def statistics(x):
+            return torch.var_mean(x, [0, 2, 3], correction=0)
+
+        x = cuda_tensor(32, 256, 28, 28)
+        x = x.as_strided(x.shape, (256 * 28 * 28, 1, 28 * 256, 256))
+        for backend in ("triton", "cute"):
+            with self.subTest(backend=backend):
+                sources = helion_sources(statistics, x, backend=backend)
+                combines = [s for s in sources if "torch.amax(" in s]
+                self.assertEqual(len(combines), 2)
+                for source in combines:
+                    doubled = re.search(
+                        r"^ *(tmp\d+) = (tmp\d+) \+ \2$", source, re.MULTILINE
+                    )
+                    assert doubled is not None
+                    twice = doubled.group(1)
+                    self.assertIn(f"torch.isinf({twice})", source)
+                    self.assertRegex(source, rf"(?m)^ *tmp\d+ = tmp\d+ \+ {twice}$")
 
 
 class TestLayoutSplit(TestCase):

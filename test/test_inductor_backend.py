@@ -97,6 +97,7 @@ from helion.inductor.choices import _UNFUSED_REINDEX
 from helion.inductor.choices import HelionChoices
 from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
+from helion.inductor.codegen.kernel import stock_persistent_variant
 from helion.inductor.lowering.mm import register_mm
 import helion.language as hl
 from helion.runtime.kernel import Kernel
@@ -340,6 +341,16 @@ class PersistentChoices(InductorChoices):
         return True
 
 
+class StockPersistentChoices(InductorChoices):
+    """Choices that make stock Inductor compile the persistent kernel it
+    benchmarks against its loop under config.triton.multi_kernel
+    (stock_persistent_variant()), and only that one."""
+
+    @staticmethod
+    def should_use_persistent_reduction(features, cooperative_reduction):
+        return stock_persistent_variant(features, cooperative_reduction)
+
+
 @helion.kernel(autotune_effort="none", static_shapes=True, torch_compile_fusion=True)
 def add_kernel(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     out = torch.empty_like(x)
@@ -428,6 +439,28 @@ class InductorBackendTestCase(TestCase):
             result = torch.compile(fn, fullgraph=True)(*args)
         torch._dynamo.reset()
         torch.manual_seed(0)
+        return result
+
+    def stock_persistent(self, fn, *args):
+        """`fn`'s output from stock Inductor's persistent kernel where its
+        multi_kernel bound has one (StockPersistentChoices), the kernel of
+        stock's own numerics that a persistent Welford of helion.inductor
+        computes as well (HelionKernel.welford())."""
+        torch._dynamo.reset()
+        with (
+            # multi_kernel off: no looped kernel benchmarked beside it
+            # (stock_persistent_variant() still asks its rule with it on).
+            config.patch(
+                {
+                    "cuda_backend": "triton",
+                    "fx_graph_cache": False,
+                    "triton.multi_kernel": 0,
+                }
+            ),
+            V.set_choices_handler(StockPersistentChoices()),
+        ):
+            result = torch.compile(fn, fullgraph=True)(*args)
+        torch._dynamo.reset()
         return result
 
     def check_transposed_pads(self, case, backend):
@@ -1121,7 +1154,10 @@ def check_unequal_cat_segment_loops(
     # Unsplit (training, running statistics updated in place) over a cat of
     # 16 + 8 channels: its rdim of N * H * W = 3136 per channel reads each
     # image's run through r // 784 and r % 784, so the parts' loops would
-    # read them flat too, and the kernel keeps one loop over the channels.
+    # read them flat too, and the kernel keeps one emission over the
+    # channels: on CuTe one block of the rdim, whose parts load under their
+    # channel masks (HelionScheduling.rolls_factory_rdim()); on Triton two
+    # loops over it (Triton's rule loops a Welford over an rdim past 1024).
     parts = [
         torch.randn(4, 16, 28, 28, device=DEVICE, dtype=torch.float64),
         torch.randn(4, 8, 28, 28, device=DEVICE, dtype=torch.float64),
@@ -1147,7 +1183,11 @@ def check_unequal_cat_segment_loops(
         backend=backend,
     )
     (source,) = [s for s in sources if "hl.tile(24)" in s]
-    test.assertEqual(source.count("for tile_r in hl.tile(3136):"), 2)
+    if backend == "cute":
+        test.assertIn("rdim = hl.zeros([tile_x, 3136]).size(1)", source)
+        test.assertNotIn("for tile_r", source)
+    else:
+        test.assertEqual(source.count("for tile_r in hl.tile(3136):"), 2)
     # A pointwise kernel keeps one tile over its unequal parts: a part of 3
     # along the stride-1 dim would be a strided run of 3 per y.
     a = torch.randn(64, 3, device=DEVICE)
@@ -1176,6 +1216,23 @@ OFFSET_TOL = 1e-2
 def bn_affine(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     """A BatchNorm in training without running statistics, then a ReLU."""
     return torch.relu(torch.nn.functional.batch_norm(x, None, None, w, b, True))
+
+
+def bn_residual_relu(
+    x: torch.Tensor, res: torch.Tensor, w: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """A ResNet block's BatchNorm in training: the normalized x plus a
+    residual of x's layout, then a ReLU."""
+    y = torch.nn.functional.batch_norm(x, None, None, w, b, True)
+    return torch.relu(y + res)
+
+
+def flip_centered(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """x reversed along r less its sum, plus `z` reversed: an rdim that no
+    input names (both loads are flipped), and `z`, read only after the
+    reduction."""
+    flipped = x.flip(-1)
+    return flipped - flipped.sum(-1, keepdim=True) + z.flip(-1)
 
 
 def batch_norm_relu(x, mean, var, weight, bias):
@@ -2291,24 +2348,23 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         fn = lambda x: F.layer_norm(x, [1100])  # noqa: E731
         (source,) = self.compile(fn, x, tol=2e-2, backend="cute")
         self.assertNotIn("for tile_r", source)
-        # Over rdims Triton's rule would loop over, the block keeps the loop's
-        # numerics (HelionKernel.welford()): an rdim of 3072 values of 0.7
-        # normalizes to 0, as in eager, where the deviations from a mean a
-        # spacing off made outputs of +-2.5e-5; 4096 values near 1e37, whose
-        # sum overflows, get a finite mean: outputs of 0 (a variance of inf),
-        # not nan; 1024 values of 100000000 then 1024 of 100000008, whose mean
-        # rounds to 100000000 even corrected, get eager's variance, 32 (the
-        # exact one is 16).
+        # Up to the bound where stock Inductor compiles a persistent kernel as
+        # well (stock_persistent_variant(): inner rdims of up to 16384), the
+        # block takes that kernel's two-pass, the mean then m2: an rdim of
+        # 3072 values of 0.7 normalizes no further from 0 than stock's
+        # persistent kernel, whose sum over r rounds to a mean a spacing
+        # off (outputs of +-1.9e-5); CuTe's order at the default config sums
+        # it exactly. 1024 values of 100000000 then 1024 of 100000008, whose
+        # mean rounds to 100000000, get eager's variance, 32 (the exact one
+        # is 16).
         fn = lambda x: F.layer_norm(x, [x.shape[-1]])  # noqa: E731
         x = torch.full((64, 3072), 0.7, device=DEVICE)
-        (source,) = self.compile(fn, x, tol=0, backend="cute")
-        # The mean and mean square of x * s, the deviations' sum, m2.
-        self.assertEqual(source.count("torch.sum("), 4)
-        self.assertEqual(self.result.count_nonzero().item(), 0)
-        x = torch.randn(64, 4096, device=DEVICE) * 1e37
-        (source,) = self.compile(fn, x, tol=0, backend="cute")
-        self.assertNotIn("for tile_r", source)
-        self.assertTrue(self.result.isfinite().all())
+        stock = self.stock_persistent(fn, x).abs().max().item()
+        (source,) = self.compile(
+            fn, x, expected=torch.zeros_like(x), tol=2 * stock, backend="cute"
+        )
+        self.assertEqual(source.count("torch.sum("), 2)
+        self.assertLessEqual(self.result.abs().max().item(), stock)
 
         def var_and_normalized(x):
             var, mean = torch.var_mean(x, -1, correction=0, keepdim=True)
@@ -2317,6 +2373,22 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         x = torch.full((64, 2048), 1e8, device=DEVICE)
         x[:, 1024:] = 100000008.0
         self.compile(var_and_normalized, x, tol=1e-6, backend="cute")
+        # Past it stock only loops, with Welford's updates, and the block
+        # keeps the loop's numerics (HelionKernel.welford()): 24576 values of
+        # 0.7 normalize to 0, as in eager; 24576 values near 1e37, whose sum
+        # overflows, get a finite mean: outputs of 0 (a variance of inf), not
+        # nan.
+        # Inductor's split depends on the GPU (an H100 splits these rdims): off.
+        self.enterContext(config.patch(split_reductions=False))
+        x = torch.full((16, 24576), 0.7, device=DEVICE)
+        (source,) = self.compile(fn, x, tol=0, backend="cute")
+        # The mean and mean square of x * s, the deviations' sum, m2.
+        self.assertEqual(source.count("torch.sum("), 4)
+        self.assertEqual(self.result.count_nonzero().item(), 0)
+        x = torch.randn(16, 24576, device=DEVICE) * 1e37
+        (source,) = self.compile(fn, x, tol=0, backend="cute")
+        self.assertNotIn("for tile_r", source)
+        self.assertTrue(self.result.isfinite().all())
         # Constant rdims whose means round: 0.7 * 2**78, whose deviations' sum
         # squared overflows; 0.55 * 2**78, which an fp32 division of their
         # sum left a variance of 2.9e17; 0.55 * 2**100, whose squared
@@ -2327,7 +2399,7 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # deviations from the corrected mean are 0 each, and so is the
         # variance.
         for value in (0.7 * 2**78, 0.55 * 2**78, 0.55 * 2**100, 0.55 * 2**74):
-            x = torch.full((64, 3072), value, device=DEVICE)
+            x = torch.full((16, 24576), value, device=DEVICE)
             self.compile(var_and_normalized, x, tol=0, backend="cute")
             self.assertEqual(self.result[0].count_nonzero().item(), 0)
 
@@ -2551,6 +2623,112 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             len(self.compile(cat_bn, *parts, w, b, tol=2e-2, backend="cute")), 1
         )
 
+    def test_half_float_flat_runs_sum_their_blocks_twice(self):
+        # A flat_runs loop whose Welford input is a bf16 load sums each block
+        # as Triton's persistent reductions sum the rdim, the mean then m2:
+        # channels of 16 runs of 784 bf16 values (8 + 14 bits, within
+        # float32's 24: HelionKernel.exact_binade_sums()), whose values of
+        # one binade sum exactly. The rdim of 12544 is past the one block
+        # CuTe prefers (Backend.prefers_persistent_padded_reduction(), via
+        # HelionScheduling.rolls_factory_rdim()), so the kernel loops.
+        # Constant channels keep a variance of exactly 0 and normalize to the
+        # bias exactly, at the default config and over blocks whose last one
+        # holds 256 values (4096, a weight of 1 / 16; 2048, a weight of
+        # 1 / 8). Each config compiles a module of its own (the PyCodeCache
+        # and Inductor's caches cleared): the kernel's source is the same for
+        # all three.
+        # Inductor's split depends on the GPU (an H100 splits this rdim): off.
+        self.enterContext(config.patch(split_reductions=False))
+        shape = (16, 32, 28, 28)
+        channel = torch.randn(32, device=DEVICE).sign() * 1.75
+        x = channel[None, :, None, None].expand(shape).to(torch.bfloat16)
+        x = x.contiguous()
+        weight = torch.randn(32, device=DEVICE)
+        bias = torch.randn(32, device=DEVICE)
+        relu_bias = torch.relu(bias).to(x.dtype)[None, :, None, None]
+        expected = (
+            relu_bias.expand(shape),
+            0.1 * x[0, :, 0, 0].float(),
+            torch.full((32,), 0.9, device=DEVICE),
+        )
+        kernel, configs = helion.kernel, []
+        for block in (None, 4096, 2048):
+
+            def pinned(fn=None, block=block, **kwargs):
+                if fn is None:  # @helion.kernel(backend=..., ...)
+                    return functools.partial(pinned, block=block, **kwargs)
+                if block is None or "sum" not in fn.__code__.co_names:
+                    return kernel(fn, **kwargs)
+                configs.append(helion.Config(block_sizes=[1, block, block]))
+                return kernel(fn, config=configs[-1], **kwargs)
+
+            mean = torch.zeros(32, device=DEVICE)
+            var = torch.ones(32, device=DEVICE)
+            torch._dynamo.reset()
+            PyCodeCache.cache_clear()
+            with fresh_cache(), patch("helion.kernel", pinned):
+                sources = self.compile(
+                    batch_norm_relu,
+                    x,
+                    mean,
+                    var,
+                    weight,
+                    bias,
+                    expected=expected,
+                    tol=1e-6,
+                    backend="cute",
+                )
+            with self.subTest(block=block):
+                (source,) = [s for s in sources if "torch.sum(" in s]
+                self.assertIn("for tile_r in hl.tile(12544):", source)
+                self.assertEqual(source.count("torch.sum("), 2)
+                y, _, running_var = self.result
+                self.assertTrue(torch.equal(y, expected[0]))
+                self.assertTrue(torch.equal(running_var, expected[2]))
+        self.assertEqual(len(configs), 2)
+
+    def test_float32_or_long_flat_runs_keep_the_corrected_two_pass(self):
+        # A float32 input, and float16 channels of 16384 values (11 + 14
+        # bits, past float32's 24: exact_binade_sums()), keep the corrected
+        # two-pass's four block sums in their loops: their rdims of 4 and 16
+        # runs of 1024 are powers of two, which Helion cannot roll
+        # (HelionScheduling.rolls_factory_rdim()).
+        # Inductor's split depends on the GPU (an H100 splits 16384): off.
+        self.enterContext(config.patch(split_reductions=False))
+        mean, var = torch.zeros(32, device=DEVICE), torch.ones(32, device=DEVICE)
+        weight, bias = torch.randn(32, device=DEVICE), torch.randn(32, device=DEVICE)
+        x = torch.randn(4, 32, 32, 32, device=DEVICE)
+        (source,) = self.compile(
+            batch_norm_relu,
+            x,
+            mean,
+            var,
+            weight,
+            bias,
+            expected=batch_norm_relu(x, mean.clone(), var.clone(), weight, bias),
+            tol=1e-4,
+            backend="cute",
+        )
+        self.assertIn("for tile_r in hl.tile(4096):", source)
+        self.assertEqual(source.count("torch.sum("), 4)
+        x = torch.randn(16, 32, 32, 32, device=DEVICE, dtype=torch.float16)
+        expected = batch_norm_relu(x.float(), mean.clone(), var.clone(), weight, bias)
+        expected = (expected[0].to(x.dtype), *expected[1:])
+        (source,) = self.compile(
+            batch_norm_relu,
+            x,
+            mean,
+            var,
+            weight,
+            bias,
+            expected=expected,
+            tol=2e-2,
+            backend="cute",
+        )
+        self.assertIn("for tile_r in hl.tile(16384):", source)
+        self.assertIn("// 1024", source)
+        self.assertEqual(source.count("torch.sum("), 4)
+
     def test_batch_norm_reads_whole_packet_runs_flat(self):
         # Runs that are whole 16-byte packets of every buffer the kernel moves
         # (packet_runs()): one persistent kernel that reads its rdim flat, at
@@ -2567,26 +2745,29 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
         self.assertIn("// 784", source)
         self.assertNotRegex(source, r"in\d+\[tile_x, \d+, :\]")
-        # Its rdim of 12544, which no input names, loops over chunks
-        # (HelionScheduling.create_kernel_choices()), whose blocks keep the
-        # corrected two-pass of the persistent runs it replaces and whose
-        # merges carry their rounding (welford()), so values of a large mean
-        # and a small spread normalize as accurately as the runs did.
-        x = 1000 + 0.01 * torch.randn(16, 96, 28, 28, device=DEVICE)
+        # An rdim of 16 runs of 1024, a power of two that no input names and
+        # that Helion cannot roll (HelionScheduling.rolls_factory_rdim()),
+        # loops over chunks (HelionScheduling.create_kernel_choices()), whose
+        # float32 blocks keep the corrected two-pass of the persistent runs
+        # it replaces and whose merges carry their rounding (welford()), so
+        # values of a large mean and a small spread normalize as accurately
+        # as the runs did.
+        x = 1000 + 0.01 * torch.randn(16, 96, 32, 32, device=DEVICE)
         expected = bn_affine(x.double(), w.double(), b.double()).float()
         (source,) = self.compile(
             bn_affine, x, w, b, expected=expected, tol=OFFSET_TOL, backend="cute"
         )
-        self.assertIn("// 784", source)
+        self.assertIn("// 1024", source)
         # The merge's steps less the roundings the last merge lost: of the
         # mean (acc3) and of m2 (acc4).
         self.assertIn(" - acc3", source)
         self.assertIn(" - acc4", source)
         # Without m2's carry, the running variance that 4 runs of 3136
-        # float32 elements update from zero statistics, after 784 merges at
+        # float32 elements updated from zero statistics, after 784 merges at
         # the default config, came out 4-10 spacings of float32 off (eager
-        # about 0.6); with it, at eager's error.
-        x = torch.randn(4, 128, 56, 56, device=DEVICE)
+        # about 0.6); with it, at eager's error. 4 runs of 4096 (a power of
+        # two: the kernel loops) take 1024 merges.
+        x = torch.randn(4, 128, 64, 64, device=DEVICE)
         weight, bias = torch.randn(128, device=DEVICE), torch.randn(128, device=DEVICE)
         zeros = torch.zeros(128, device=DEVICE)
         expected = batch_norm_relu(
@@ -2608,7 +2789,8 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             backend="cute",
         )
         (source,) = [s for s in sources if "hl.tile(128)" in s]
-        self.assertIn("// 3136", source)
+        self.assertIn("// 4096", source)
+        self.assertIn("for tile_r in hl.tile(16384):", source)
         eager = batch_norm_relu(x, zeros.clone(), zeros.clone(), weight, bias)
         self.assertLess(
             mean_ulp(self.result[2], expected[2]), mean_ulp(eager[2], expected[2]) + 1
@@ -2632,6 +2814,79 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         (source,) = [s for s in sources if "hl.tile(32)" in s]
         self.assertIn("// 196", source)
         self.assertNotRegex(source, r"in\d+\[tile_x, \d+, :\]")
+
+    def test_batch_norm_rolls_a_padded_rdim(self):
+        # An NCHW BatchNorm's rdim of 32 runs of 49 (1568), which no input
+        # names and whose runs are no whole packets, is one block
+        # (HelionScheduling.rolls_factory_rdim()): its factory's dim is no
+        # power of two, which Helion rolls, and stock Inductor compiles the
+        # kernel persistent too. So is one over a channel slice of a wider
+        # float16 tensor (32 of 48 channels). An rdim of 32 runs of 64 (2048),
+        # a power of two that Helion cannot roll, keeps the loop.
+        x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+        w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
+        (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
+        self.assertIn("rdim = hl.zeros([tile_x, 1568]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
+        x = torch.randn(32, 48, 7, 7, device=DEVICE, dtype=torch.float16)[:, 8:40]
+        (source,) = self.compile(bn_affine, x, w[:32], b[:32], tol=2e-2, backend="cute")
+        self.assertNotIn("for tile_r", source)
+        x = torch.randn(32, 64, 8, 8, device=DEVICE, dtype=torch.bfloat16)
+        (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
+        self.assertIn("for tile_r in hl.tile(2048):", source)
+        # Past a padded block of 2048 too, up to stock's persistent bound: 96
+        # runs of 49 (4704) and 4 runs of 784 (3136, whole 16-byte packets of
+        # bf16) are one block each; 16 runs of 784 (12544), past the one
+        # block CuTe prefers (Backend.prefers_persistent_padded_reduction()),
+        # loop.
+        for shape, rdim in (((96, 64, 7, 7), 4704), ((4, 64, 28, 28), 3136)):
+            x = torch.randn(*shape, device=DEVICE, dtype=torch.bfloat16)
+            (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
+            self.assertIn(f"rdim = hl.zeros([tile_x, {rdim}]).size(1)", source)
+            self.assertNotIn("for tile_r", source)
+        # Inductor's split depends on the GPU (two kernels on an H100, which
+        # splits rdims past 8192 below sm_100); without the split the rule
+        # alone decides, on any GPU.
+        x = torch.randn(16, 64, 28, 28, device=DEVICE, dtype=torch.bfloat16)
+        with config.patch(split_reductions=False):
+            (source,) = self.compile(bn_affine, x, w, b, tol=2e-2, backend="cute")
+        self.assertIn("for tile_r in hl.tile(12544):", source)
+
+    def test_late_read_keeps_a_padded_rdim_looped(self):
+        # A residual the normalized output adds, which the kernel reads along
+        # r only after its reductions (HelionScheduling.late_reads()): one
+        # block loads it after the reductions, where a loop's first trip
+        # loads it first, so past the default's padded block of 2048 the
+        # kernel keeps the loop on CuTe
+        # (Backend.prefers_persistent_padded_reduction()). Over 96 runs of 49
+        # (4704), where the same BatchNorm without the residual is one block
+        # (test_batch_norm_rolls_a_padded_rdim), each pass loops; over 32
+        # runs of 49 (1568) it keeps the one block the default holds.
+        w, b = torch.randn(64, device=DEVICE), torch.randn(64, device=DEVICE)
+        x = torch.randn(96, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+        res = torch.randn_like(x)
+        (source,) = self.compile(
+            bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
+        )
+        self.assertEqual(source.count("for tile_r in hl.tile(4704):"), 2)
+        x = torch.randn(32, 64, 7, 7, device=DEVICE, dtype=torch.bfloat16)
+        res = torch.randn_like(x)
+        (source,) = self.compile(
+            bn_residual_relu, x, res, w, b, tol=2e-2, backend="cute"
+        )
+        self.assertIn("rdim = hl.zeros([tile_x, 1568]).size(1)", source)
+        self.assertNotIn("for tile_r", source)
+        # Not only a BatchNorm's: a flipped rdim of 3000 plus a tensor read
+        # after the reduction loops, and is one block where that tensor moves
+        # with x alone (a per-x value).
+        x = torch.randn(64, 3000, device=DEVICE)
+        for z, one_block in ((torch.randn_like(x), False), (x[:, :1].clone(), True)):
+            with config.patch(split_reductions=False):
+                (source,) = self.compile(flip_centered, x, z, tol=1e-2, backend="cute")
+            if one_block:
+                self.assertIn("rdim = hl.zeros([tile_x, 3000]).size(1)", source)
+            else:
+                self.assertEqual(source.count("for tile_r in hl.tile(3000):"), 2)
 
     def test_batch_norm_unrolls_runs_a_buffer_splits(self):
         # packet_runs() asks every buffer the kernel moves: runs of 196
@@ -2806,13 +3061,12 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         self.assertEqual(len(self.compile(var_mean, x, tol=1e-3, backend="cute")), 1)
 
     def test_unsplit_layouts_carry_their_merges(self):
-        # A BatchNorm's normalize over N, H and W of a float32 [24, 1024, 7, 7],
-        # 1.2M values over rdims of 1176 that layout_split_pays() leaves whole:
-        # one kernel that loops over the rdim, whose merges carry their rounding
-        # (acc3, acc4; welford()). With plain merges, 1000 + 0.01 * randn()
-        # normalized at 3.5x eager's error; with the carries below it. A
-        # var_mean over a contiguous rdim, which never took the layout split,
-        # carries its merges too.
+        # A BatchNorm's normalize over N, H and W of a float32 [24, 64, 32, 32],
+        # 1.6M values over rdims of 24576 that batch_norm_stays_whole() leaves
+        # whole: one kernel that loops over the rdim (past stock's persistent
+        # bound), whose merges carry their rounding (acc3, acc4; welford()):
+        # 1000 + 0.01 * randn() normalizes within eager's error. So do a
+        # var_mean's over a contiguous rdim, which never took the layout split.
         def normalize(x):
             var, mean = torch.var_mean(x, [0, 2, 3], correction=0, keepdim=True)
             return (x - mean) * torch.rsqrt(var + 1e-5)
@@ -2823,14 +3077,14 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
             spacing = torch.nextafter(r, torch.full_like(r, float("inf"))) - r
             return ((result.double() - ref).abs() / spacing.double()).mean().item()
 
-        x = 1000 + 0.01 * torch.randn(24, 1024, 7, 7, device=DEVICE)
+        x = 1000 + 0.01 * torch.randn(24, 64, 32, 32, device=DEVICE)
         expected = normalize(x.double())
         # Inductor's split depends on the GPU (split_as_on_gb300()).
         self.enterContext(split_as_on_gb300())
         (source,) = self.compile(
             normalize, x, expected=expected.float(), tol=2e-1, backend="cute"
         )
-        self.assertIn("for tile_r in hl.tile(1176)", source)
+        self.assertIn("for tile_r in hl.tile(24576)", source)
         self.assertIn(" - acc3", source)
         self.assertIn(" - acc4", source)
         eager = spacings(normalize(x), expected)
@@ -3392,6 +3646,21 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         with config.patch(split_reductions=False):
             (source,) = self.compile(lambda x: x.flip(-1).sum(-1), x, tol=1e-2)
         self.assertIn("for tile_r in hl.tile(100000):", source)
+        # Within stock's persistent bound, Triton takes the default of
+        # Backend.prefers_persistent_padded_reduction(), a padded block of at
+        # most 2048: 1500 (2048) is one block, 3000 (4096) loops, with a
+        # tensor read only after the reduction too
+        # (HelionScheduling.late_reads()), which the default ignores.
+        for rdim, one_block in ((1500, True), (3000, False)):
+            x = torch.randn(64, rdim, device=DEVICE)
+            with config.patch(split_reductions=False):
+                (source,) = self.compile(lambda x: x.flip(-1).sum(-1), x, tol=1e-2)
+                (late,) = self.compile(flip_centered, x, torch.randn_like(x), tol=1e-2)
+            for code in (source, late):
+                if one_block:
+                    self.assertIn(f"rdim = hl.zeros([tile_x, {rdim}]).size(1)", code)
+                else:
+                    self.assertIn(f"for tile_r in hl.tile({rdim}):", code)
 
     def test_split_reduction_loops(self):
         # The first kernel of a split reduction keeps Triton's rule

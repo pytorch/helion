@@ -579,19 +579,23 @@ class HelionScheduling(SIMDScheduling):
         if not long_rdim and not masked:
             return [kernel]
         self.probe(kernel_features, kernel)
-        if long_rdim and kernel.uses_rdim and kernel.rdim_anchor is None:
+        if (
+            long_rdim
+            and kernel.uses_rdim
+            and kernel.rdim_anchor is None
+            and not self.rolls_factory_rdim(
+                kernel, masked, self.late_reads(group, earlier, kernel)
+            )
+        ):
             # An rdim past UNROLLED_RDIM_MAX that the kernel names (rdim) but no
             # input's full rdim does (HelionKernel.rdim_anchor) has a factory's
-            # dim, which Helion cannot roll: x.flip(-1).sum(-1) over rdims of
-            # 100000 would read each rdim as one block of 131072 lanes. Such a
-            # kernel loops over the rdim, as Triton's rule has it. A gather's
-            # rdim, in1[tmp1, :], needs no rdim name and stays one block. The
-            # loop probes for the segments of a pointwise axis as any loop does
-            # (HelionKernel.pointwise_segments()). DenseNet's BatchNorm over a
-            # cat of 128 + 5 * 32 channels, whose NCHW rdim of 4 * 784
-            # HelionChoices reads as one block once its normalize pass reads it
-            # again (PERSISTENT_WELFORD_RDIM), loops here and keeps one loop
-            # over its parts: it reads its rdim through r // 784 and r % 784.
+            # dim, which Helion cannot roll where it is a power of two:
+            # x.flip(-1).sum(-1) over rdims of 131072 would read each rdim as
+            # one block of 131072 lanes. Such a kernel loops over the rdim, as
+            # Triton's rule has it, unless rolls_factory_rdim() says Helion
+            # rolls it. A gather's rdim, in1[tmp1, :], needs no rdim name and
+            # stays one block. The loop probes for the segments of a pointwise
+            # axis as any loop does (HelionKernel.pointwise_segments()).
             looped_kwargs = {**kernel_kwargs, "override_persistent_reduction": False}
             looped = HelionKernel(*kernel_args, **looped_kwargs)
             if not masked:
@@ -612,6 +616,85 @@ class HelionScheduling(SIMDScheduling):
         if segmented is not None:
             kernel.segment_nodes, kernel.segments = segmented
         return [kernel]
+
+    @staticmethod
+    def rolls_factory_rdim(kernel: HelionKernel, masked: bool, late_reads: int) -> bool:
+        """Whether the persistent `kernel`, whose rdim past UNROLLED_RDIM_MAX
+        no input names, stays one block: it loads a tensor along the rdim
+        (HelionKernel.rdim_reads), its factory's dim is no power of two,
+        which Helion names by a reduction dim of its own
+        (CompileEnvironment.padded_extent_dim()) that Config.reduction_loops
+        rolls, stock Inductor compiles the kernel persistent as well
+        (HelionKernel.stock_persistent(): its multi_kernel bound, inner rdims
+        of up to 16384), and the backend runs that block faster than the loop
+        (Backend.prefers_persistent_padded_reduction(), given whether the
+        kernel has `masked` parts and how many tensors it reads along the
+        rdim only after its reductions, `late_reads` (late_reads()): CuTe
+        measured its own bound, with masked parts too, but keeps the default
+        for a kernel with a late read; the default, which the other backends
+        keep, is a padded block of at most 2048 and a loop for masked parts).
+        The BatchNorm in training of an NCHW bf16 [32, 1152, 7, 7], whose rdim
+        of 32 runs of 49 the kernel reads through r // 49 and r % 49:
+            for tile_x in hl.tile(1152):
+                rdim = hl.zeros([tile_x, 1568]).size(1)
+                tmp0 = in0[49*tile_x.index.reshape([tile_x, 1]) + 56448*(hl.arange(rdim) // 49) + ((hl.arange(rdim) % 49))].to(torch.float32)
+        keeps its values in registers for the normalize pass, which a loop
+        reads again; the CuTe backend holds such a padded block on whole warps
+        in predicated packets and its seeds reach that layout (the seed family
+        cute_unrolled_masked_rows). Over [16, 64, 28, 28], an rdim of 12544
+        that CuTe would hold only on 512-thread CTAs, each pass keeps its loop:
+            for tile_r in hl.tile(12544):
+        The searches behind both are in the message of the commit that added
+        this rule."""
+        # A HelionKernel's extents are constants (supports_tiling()).
+        extent = int(kernel.extents["r0_"])
+        return (
+            extent & (extent - 1) != 0
+            # A reduction of a value broadcast over the rdim, which no load
+            # indexes (x.expand(64, 3000).sum(-1)), keeps its loop: one block
+            # of it is the Helion form of KNOWN_GAPS.md's
+            # reduction-over-a-broadcast-rdim, and none of the kernels this
+            # rule was measured on had one.
+            and bool(kernel.rdim_reads)
+            and kernel.stock_persistent()
+            and get_backend(helion_config.backend).prefers_persistent_padded_reduction(
+                extent, masked=masked, late_reads=late_reads
+            )
+        )
+
+    @staticmethod
+    def late_reads(
+        group: list[SchedulerNode],
+        earlier: list[BaseSchedulerNode],
+        kernel: HelionKernel,
+    ) -> int:
+        """How many buffers the probed persistent `kernel` reads along its rdim
+        only after its reductions: those the trailing nodes after the last
+        reduction (trailing_nodes(): `group`, after `earlier`) load with an
+        index that moves with r (HelionKernel.rdim_reads), that no node before
+        them reads and that the kernel does not write. The residual of a
+        residual BatchNorm in training, which only the normalize pass adds:
+            tmp33 = in5[64*tile_x.index.reshape([tile_x, 1]) + 16384*(hl.arange(rdim) // 64) + ((hl.arange(rdim) % 64))].to(torch.float32)
+            ...
+            tmp34 = tmp32 + tmp33
+        A per-x weight or bias (in3[tile_x]) moves with x alone, and the
+        input the reductions read is read before them."""
+        written = OrderedSet(
+            name
+            for node in (*earlier, *group)
+            for buffer in node.get_outputs()
+            for name in (buffer.get_name(), *buffer.get_mutations())
+        )
+        read_before = OrderedSet(
+            dep.name for node in earlier for dep in node.read_writes.reads
+        )
+        late = OrderedSet(
+            name
+            for node in group
+            for name in kernel.rdim_reads.get(node.get_name(), ())
+            if name not in read_before and name not in written
+        )
+        return len(late)
 
     def probe(self, kernel_features: SIMDKernelFeatures, kernel: HelionKernel) -> None:
         """Emit the body into `kernel`, which tells what the kernel needs of its

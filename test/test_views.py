@@ -1224,7 +1224,9 @@ class TestViews(RefEagerTestBase, TestCase):
                 val = x[n_tile]
                 val = val.view(n_tile.block_size // 2, 2)
                 val_a, val_b = hl.split(val)
-                out[n_tile.begin + hl.arange(0, n_tile.block_size // 2)] = val_a + val_b
+                out[n_tile.begin // 2 + hl.arange(0, n_tile.block_size // 2)] = (
+                    val_a + val_b
+                )
             return out
 
         x = torch.randn(1024, dtype=torch.float32, device=DEVICE)

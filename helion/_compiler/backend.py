@@ -19,6 +19,7 @@ import torch
 from torch._inductor.codegen.simd import constant_repr
 
 from .. import exc
+from .._utils import next_power_of_2
 from .ast_extension import expr_from_string
 from .emitter_protocols import NO_RETRY
 from .inductor_matmul import MatmulPlan
@@ -1060,6 +1061,24 @@ class Backend(abc.ABC):
         and merges it after the loop, so ``ReductionRoller`` may roll that
         dim like a reduction's.  Without it the dim stays persistent."""
         return False
+
+    def prefers_persistent_padded_reduction(
+        self, extent: int, *, masked: bool, late_reads: int = 0
+    ) -> bool:
+        """Whether a persistent reduction over ``extent`` static elements, no
+        power of two, runs faster as one padded block than as a loop on this
+        backend; ``masked`` says whether the kernel has masked parts (a cat's,
+        a pad's), and ``late_reads`` how many tensors it reads along the
+        reduction dim only after its reductions (a residual added to the
+        normalized output; ``HelionScheduling.late_reads``).  helion.inductor
+        emits such a reduction dim as one block only where this holds
+        (``HelionScheduling.rolls_factory_rdim``).
+
+        The default, for a backend that has not measured a bound of its own:
+        one block of at most 2048 padded elements, and a loop for a kernel
+        with masked parts, whatever the kernel reads late.
+        """
+        return not masked and next_power_of_2(extent) <= 2048
 
     def default_reduction_loop(self, size_hint: int, max_threads: int) -> int:
         """Loop chunk for a reduction wider than ``max_threads`` that no
