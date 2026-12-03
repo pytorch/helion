@@ -225,7 +225,9 @@ class TestBarrier(RefEagerTestBase, TestCase):
             config_spec=SimpleNamespace(
                 reduction_block_ids=set(),
                 reduction_loops=[],
+                mark_override_persistent_reductions=lambda overrides: None,
             ),
+            settings=SimpleNamespace(autotune_config_overrides=None),
             backend_name="triton",
             backend=fake_backend,
             subscript_extent_reductions={},

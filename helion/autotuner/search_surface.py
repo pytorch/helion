@@ -147,7 +147,11 @@ class BackendSearchSurface:
         *,
         fix_invalid: bool,
         register_tiles: bool,
+        override_persistence: bool,
     ) -> None:
+        """Fit the reductions of ``config`` to the backend's thread budget;
+        ``override_persistence`` keeps the None of one the override marks
+        persistent (``ReductionLoopSpec.override_persistent``)."""
         return
 
     def normalize_after_defaults(

@@ -115,7 +115,7 @@ class ConfigGeneration:
             if config_spec.cute_flash_search_enabled
             else None
         )
-        self._override_values = dict(overrides or {})
+        self._override_values = config_spec.effective_overrides(overrides or {})
         # The backend's hooks into this generation (``search_surface.py``).
         self.extension: ConfigGenerationExtension = (
             config_spec.search_surface.config_generation_extension(self)

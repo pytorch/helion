@@ -192,14 +192,8 @@ def render_inductor_ast(
     config = Config(**config.config)  # pyrefly: ignore[bad-argument-type]
     env = bound_kernel.env
     env.config_spec.normalize(config)
-    with (
-        env,
-        inductor_call_facts(
-            bound_kernel,
-            symbolic_input_layouts=symbolic_input_layouts,
-            symbolic_strides=symbolic_strides,
-        ),
-    ):
+
+    def render(config: Config) -> ast.Module:
         return generate_ast(
             bound_kernel.host_function,  # pyrefly: ignore[bad-argument-type]
             config,
@@ -208,6 +202,19 @@ def render_inductor_ast(
             load_transform=load_transform,
             extra_params=extra_params,
         )
+
+    with (
+        env,
+        inductor_call_facts(
+            bound_kernel,
+            symbolic_input_layouts=symbolic_input_layouts,
+            symbolic_strides=symbolic_strides,
+        ),
+    ):
+        # A config the backend refuses with a reduction the override keeps
+        # persistent renders rolled, as without the override.
+        _, root = bound_kernel.render_override_fallback(config, render)
+        return root
 
 
 class _FusionAutotuneAdapter:

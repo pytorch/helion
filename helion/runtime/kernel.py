@@ -4015,6 +4015,11 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         # facts code generation records on this kernel (see to_code) are
         # missing until the parent renders them itself.
         self._render_only_configs: ConfigCache[None] = ConfigCache()
+        # Normalized configs whose reductions the override keeps persistent
+        # the backend refused to render, mapped to the configs that roll them
+        # as without the override, which render instead
+        # (``render_override_fallback``).
+        self._override_rolled: ConfigCache[Config] = ConfigCache()
         # Shape guards recorded past this index come from code generation.
         self._bind_guard_count = 0
         # Backend specialization descriptors recorded per generated config
@@ -4311,7 +4316,38 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
         return Config(**config)
 
     def _normalized_config_copy(self, config: ConfigLike) -> Config:
-        return self.env.config_spec.normalized_config(self._normalize_config(config))
+        normalized = self.env.config_spec.normalized_config(
+            self._normalize_config(config)
+        )
+        # A config the backend refused to render with a reduction the
+        # override keeps persistent compiles as its rolled form.
+        return self._override_rolled.get(normalized, normalized)
+
+    def render_override_fallback(
+        self, config: Config, render: Callable[[Config], ast.Module]
+    ) -> tuple[Config, ast.Module]:
+        """``config`` and ``render(config)``, or, where the backend refuses
+        that render (BackendUnsupported, InvalidConfig) and the normalized
+        ``config`` keeps a reduction the override keeps persistent
+        (``ReductionLoopSpec.override_persistent``) that rolls without the
+        override, the rolled config and its render, with a warning
+        (``ConfigSpec.warn_override_persistence_refused``).  A rolled config
+        that does not render raises its own error, the one the kernel raised
+        without the override; any other error of the render propagates."""
+        config = self._override_rolled.get(config, config)
+        try:
+            return config, render(config)
+        except (exc.BackendUnsupported, exc.InvalidConfig) as refusal:
+            spec = self.env.config_spec
+            if not any(slot.override_persistent for slot in spec.reduction_loops):
+                raise
+            rolled = spec.normalized_config(config, _override_persistence=False)
+            if _config_key(rolled) == _config_key(config):
+                raise
+            module = render(rolled)
+            self._override_rolled[config] = rolled
+            spec.warn_override_persistence_refused(refusal)
+            return rolled, module
 
     def config_envelope(self, config: ConfigLike) -> CuteStructuralConfig:
         """Snapshot a config and this bound's policy for a later pre-binding load."""
@@ -4385,9 +4421,13 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 self._runtime_arg_values_for_codegen(),
                 measure("BoundKernel.generate_ast"),
             ):
-                self.env.backend.before_codegen(self, config)
-                # pyrefly: ignore [bad-argument-type]
-                root = generate_ast(self.host_function, config, emit_repro_caller)
+
+                def render(config: Config) -> ast.Module:
+                    self.env.backend.before_codegen(self, config)
+                    # pyrefly: ignore [bad-argument-type]
+                    return generate_ast(self.host_function, config, emit_repro_caller)
+
+                config, root = self.render_override_fallback(config, render)
                 # Code generation can guard on input sizes too.
                 self._publish_guarded_input_facts()
                 self.env.backend.after_codegen(self, config)
@@ -4543,6 +4583,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                 triton_code = self.to_triton_code(
                     config, emit_repro_caller=self.settings.print_output_code
                 )
+                # The render of a config that rolls what the override keeps
+                # persistent keys that rolled config.
+                config = self._override_rolled.get(config, config)
                 self._render_only_configs.pop(config, None)
             # static_shapes=True keys a distinct BoundKernel per input shape (see
             # _tensor_key), but PyCodeCache keys compiled modules by SOURCE TEXT, so

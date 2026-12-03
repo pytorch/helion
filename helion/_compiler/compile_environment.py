@@ -2621,11 +2621,19 @@ class CompileEnvironment:
                 block_sym_to_id[bs.symbol()] = bs.block_id
 
         seen_exprs: set[str] = set()
+        seen_persistent: set[tuple[int, str]] = set()
         for shape in self.kernel_tensor_sizes:
             if not shape:
                 continue
             numel_expr = sympy.Mul(*shape) if len(shape) > 1 else shape[0]
             if uses_triton_codegen:
+                self._record_persistent_reduction_numel_constraint(
+                    numel_expr,
+                    block_sym_to_id,
+                    block_sym_to_info,
+                    max_numel,
+                    seen_persistent,
+                )
                 substitutions: dict[sympy.Basic, sympy.Basic] = {}
                 for symbol in numel_expr.free_symbols:
                     if (
@@ -2689,6 +2697,88 @@ class CompileEnvironment:
                     expr_str=expr_str,
                 )
             )
+
+    def _record_persistent_reduction_numel_constraint(
+        self,
+        numel_expr: sympy.Expr,
+        block_sym_to_id: dict[sympy.Symbol, int],
+        block_sym_to_info: dict[sympy.Symbol, BlockSizeInfo],
+        max_numel: int,
+        seen: set[tuple[int, str]],
+    ) -> None:
+        """Record, under each reduction dim it spans, the numel constraint the
+        tile ``numel_expr`` meets when those reductions are persistent and
+        span their whole padded extents
+        (``ConfigSpec.persistent_reduction_numel_constraints``), also where
+        no block size of the config is left in it (fixed tiles)."""
+        from ..autotuner.config_spec import TensorNumelConstraint
+
+        substitutions: dict[sympy.Basic, sympy.Basic] = {}
+        reductions: list[int] = []
+        for symbol in numel_expr.free_symbols:
+            if symbol in block_sym_to_id:
+                continue
+            # pyrefly: ignore[bad-argument-type]
+            info = block_sym_to_info.get(symbol)
+            if info is None:
+                # A runtime size: no tile of a fixed numel.
+                return
+            if isinstance(info.block_size_source, ReductionLoopBlockSizeSource):
+                extent = self._static_rdim_extent(info.size)
+                reductions.append(info.block_id)
+            else:
+                extent = self._search_invariant_extent_for_numel_constraint(info)
+            if extent is None:
+                return
+            substitutions[symbol] = sympy.Integer(extent)
+        if not reductions:
+            return
+        persistent = numel_expr.xreplace(substitutions)
+        cs_block_sizes = self.config_spec.block_sizes
+        try:
+            involved = sorted(
+                persistent.free_symbols,
+                key=lambda s: cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                ),
+            )
+            indices = tuple(
+                cs_block_sizes.block_id_to_index(
+                    block_sym_to_id[s]  # pyrefly: ignore[bad-index]
+                )
+                for s in involved
+            )
+        except KeyError:
+            # A block removed during dedup.
+            return
+        expr_str = f"{persistent} <= {max_numel}"
+        # pyrefly: ignore[unsupported-operation]
+        constraint_expr = persistent <= max_numel
+        for block_id in reductions:
+            if (block_id, expr_str) in seen:
+                continue
+            seen.add((block_id, expr_str))
+            self.config_spec.persistent_reduction_numel_constraints.setdefault(
+                block_id, []
+            ).append(
+                TensorNumelConstraint(
+                    # pyrefly: ignore[bad-argument-type]
+                    check_fn=_make_numel_check(involved, constraint_expr),
+                    block_indices=indices,
+                    expr_str=expr_str,
+                )
+            )
+
+    def _static_rdim_extent(self, size: object) -> int | None:
+        """The backend-rounded extent of a reduction dim of static ``size``
+        (``Backend.static_rdim_size``), which its persistent tiles span, or
+        None for a size known only at run time."""
+        if not isinstance(size, (int, torch.SymInt)):
+            return None
+        expr = self.specialize_expr(self.shape_env.replace(_to_sympy(size)))
+        if expr.free_symbols or not expr.is_Integer:
+            return None
+        return self.backend.static_rdim_size(int(expr))
 
     def _search_invariant_extent_for_numel_constraint(
         self, block_size: BlockSizeInfo

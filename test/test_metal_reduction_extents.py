@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import logging
 import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -79,6 +80,75 @@ def test_specialized_persistent_reduction_still_renders() -> None:
     )
     assert "_block_dims=(128, 1, 1)" in code
     assert "in range(2)" in code
+
+
+def test_override_of_none_keeps_a_wide_row_in_folded_lanes() -> None:
+    # autotune_config_overrides={"reduction_loops": [None]} keeps a row of
+    # 1536, past the 1024 threads of a threadgroup, persistent: its threads
+    # walk the row in a lane loop the sum folds
+    # (``MetalBackend.walks_wide_persistent_reductions``).  Without the
+    # override the thread budget rolls it into chunks.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=True,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        codes.append(bound.to_code(bound.config_spec.default_config()))
+    rolled, laned = codes
+    assert "roffset" in rolled
+    assert "slice_lane" not in rolled
+    assert "roffset" not in laned
+    match = re.search(r"for (slice_lane_\d+) in range\((\d+)\)", laned)
+    assert match is not None
+    span = re.search(rf"{match.group(1)} \* (\d+)", laned)
+    assert span is not None
+    assert int(match.group(2)) * int(span.group(1)) >= 1536
+    assert "_metal_lane_fold('sum'" in laned
+
+
+def test_override_of_none_rolls_a_row_of_runtime_extent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Metal fixes a persistent row's threads and lanes at codegen, so it
+    # refuses a row of runtime extent (static_shapes=False), which compiled
+    # rolled.  The default config, which keeps the override's None, renders
+    # rolled as without the override, with one warning.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=False,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        default = bound.config_spec.default_config()
+        with caplog.at_level(logging.WARNING, logger="helion.autotuner.config_spec"):
+            codes.append(bound.to_code(default))
+    assert default.reduction_loops == [None]
+    assert codes[0] == codes[1]
+    (message,) = [
+        record.getMessage()
+        for record in caplog.records
+        if "autotune_config_overrides" in record.getMessage()
+    ]
+    assert "a ':' dimension of runtime extent" in message
 
 
 @helion.kernel(backend="metal", static_shapes=True)

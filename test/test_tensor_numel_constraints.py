@@ -398,6 +398,38 @@ class TestNumelConstraintExtraction(unittest.TestCase):
 
         self.assertEqual(env.config_spec.tensor_numel_constraints, [])
 
+    def test_persistent_reduction_tile_constraint_spans_fixed_blocks(self) -> None:
+        """A rollable reduction records, under its block id, the constraint
+        of its persistent tile over the padded extent, also beside fixed
+        blocks alone, which leave no regular constraint."""
+        fixed, r0 = sympy.symbols("fixed r0")
+        env = self._mock_env()
+        env.config_spec.reduction_loops.append(
+            ReductionLoopSpec(block_id=1, size_hint=786432)
+        )
+        env.block_sizes = [
+            SimpleNamespace(
+                symbol=lambda: fixed,
+                block_id=0,
+                size=2,
+                block_size_source=FixedBlockSizeSource(2),
+            ),
+            SimpleNamespace(
+                symbol=lambda: r0,
+                block_id=1,
+                size=786432,
+                block_size_source=ReductionLoopBlockSizeSource(),
+            ),
+        ]
+        env.kernel_tensor_sizes = [(fixed, r0)]
+
+        env._extract_tensor_numel_constraints()
+
+        self.assertEqual(env.config_spec.tensor_numel_constraints, [])
+        (constraint,) = env.config_spec.persistent_reduction_numel_constraints[1]
+        self.assertEqual(constraint.expr_str, "2097152 <= 1048576")
+        self.assertFalse(constraint.check_fn())
+
     def test_reused_reduction_symbol_preserves_tunable_origin(self) -> None:
         """A reduction alias must not overwrite its tunable tile symbol."""
         block = sympy.Symbol("block")
