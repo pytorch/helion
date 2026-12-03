@@ -442,11 +442,12 @@ class ProgramIDs(abc.ABC):
         # Prepare body for persistent loop
         wrapped_body = list(device_function.body)
         if isinstance(device_function.pid, ForEachProgramID):
-            shared_pid_var = device_function.pid.shared_pid_var
+            for_each = device_function.pid
+            shared_pid = for_each.past_pre_wait(
+                for_each.persistent_pid_value(virtual_pid_var)
+            )
             wrapped_body = [
-                statement_from_string(
-                    f"{shared_pid_var} = {device_function.pid.persistent_pid_value(virtual_pid_var)}"
-                ),
+                statement_from_string(f"{for_each.shared_pid_var} = {shared_pid}"),
                 *wrapped_body,
             ]
 
@@ -773,6 +774,58 @@ class ForEachProgramID(ProgramIDs):
     uses_phase_loops: bool = dataclasses.field(default=False, init=False)
     pid_info: list[PIDInfo] = dataclasses.field(default_factory=list, init=False)
     barrier_after_root: set[int] = dataclasses.field(default_factory=set)
+    # A non-persistent launch's shared pid initialization.
+    pid_init: ast.stmt | None = None
+
+    @property
+    def pre_wait(self) -> int:
+        """The first cases are pre-wait loops (``pdl_pre_wait_roots``): they run
+        at entry, before the grid wait (``codegen_pre_wait``), and the launch's
+        program ids start past theirs."""
+        return CompileEnvironment.current().pdl_pre_wait_roots
+
+    def past_pre_wait(self, pid: str) -> str:
+        """The shared pid of the launch's ``pid``-th program id."""
+        if not self.pre_wait:
+            return pid
+        count = self._case_sum(self.cases[: self.pre_wait], is_device=True)
+        return f"{pid} + ({count})"
+
+    def before_pre_wait(self, shared: str) -> str:
+        """The launch's program id whose shared pid is ``shared``
+        (``past_pre_wait``'s inverse)."""
+        if not self.pre_wait:
+            return shared
+        count = self._case_sum(self.cases[: self.pre_wait], is_device=True)
+        return f"({shared}) - ({count})"
+
+    def codegen_pre_wait(self) -> list[ast.stmt]:
+        """The pre-wait loops' tasks at entry: strided over the launch's
+        programs (the first to land take the first), each decoded and run as
+        its case."""
+        if not self.pre_wait:
+            return []
+        if isinstance(self.pid_init, ast.Assign):
+            self.pid_init.value = expr_from_string(
+                self.past_pre_wait(typed_program_id(0))
+            )
+        pre = DeviceFunction.current().new_var("pre_wait_pid")
+        count = self._case_sum(self.cases[: self.pre_wait], is_device=True)
+        return [
+            create(
+                ast.For,
+                target=create(ast.Name, id=pre, ctx=ast.Store()),
+                iter=expr_from_string(
+                    f"range({typed_program_id(0)}, {count}, tl.num_programs(0))"
+                ),
+                body=[
+                    statement_from_string(f"{self.shared_pid_var} = {pre}"),
+                    *self.codegen_dispatch(0, self.pre_wait),
+                ],
+                orelse=[],
+                type_comment=None,
+            )
+        ]
 
     def codegen_pid_init(self) -> list[ast.stmt]:
         # Check if persistent kernels are enabled in config - if so, skip regular initialization
@@ -783,7 +836,12 @@ class ForEachProgramID(ProgramIDs):
         pid_type = current_device_fn.config.get("pid_type", "flat")
         if isinstance(pid_type, str) and pid_type.startswith("persistent"):
             return []
-        return [statement_from_string(f"{self.shared_pid_var} = {typed_program_id(0)}")]
+        # (``codegen_pre_wait`` moves it past the pre-wait loops' pids, which
+        # are known once every root is lowered.)
+        self.pid_init = statement_from_string(
+            f"{self.shared_pid_var} = {typed_program_id(0)}"
+        )
+        return [self.pid_init]
 
     def _wide_schedule(self, counts: list[str]) -> bool:
         # A flat CUDA grid cannot cover more than 2**31 - 1 CTAs. Keep
@@ -884,8 +942,9 @@ class ForEachProgramID(ProgramIDs):
     def codegen_test(self, state: CodegenState) -> ast.AST:
         return expr_from_string(f"{self.shared_pid_var} < ({self._cdiv_sum(state)})")
 
-    def codegen_dispatch(self) -> list[ast.AST]:
-        """Connect the ordered cases without a linear-depth dispatch chain."""
+    def codegen_dispatch(self, begin: int = 0, end: int | None = None) -> list[ast.AST]:
+        """Connect the ordered cases ``[begin, end)`` without a linear-depth
+        dispatch chain."""
 
         def emit_cases(begin: int, end: int) -> list[ast.AST]:
             if end - begin == 1:
@@ -897,7 +956,7 @@ class ForEachProgramID(ProgramIDs):
             branch.orelse = cast("list[ast.stmt]", emit_cases(middle, end))
             return [branch]
 
-        return emit_cases(0, len(self.case_bodies))
+        return emit_cases(begin, len(self.case_bodies) if end is None else end)
 
     def setup_persistent_kernel(
         self, device_function: DeviceFunction, total_pids_expr: str | None = None
@@ -954,8 +1013,9 @@ class ForEachProgramID(ProgramIDs):
     def total_pids_expr(
         self, *, is_device: bool, count_dtype: str | None = None
     ) -> str:
-        """Get total PIDs expression for ForEachProgramID (sum of all pids)."""
-        return self._case_sum(self.cases, is_device=is_device)
+        """Get total PIDs expression for ForEachProgramID (sum of the launch's
+        pids: every case's but the pre-wait loops')."""
+        return self._case_sum(self.cases[self.pre_wait :], is_device=is_device)
 
     def static_grid_size(self) -> int | None:
         """The launch is the persistent grid when the cases are persistent,
@@ -964,7 +1024,7 @@ class ForEachProgramID(ProgramIDs):
             return None
         if self.cases[0]._is_persistent():
             return self.cases[0].static_grid_size()
-        sizes = [case.static_grid_size() for case in self.cases]
+        sizes = [case.static_grid_size() for case in self.cases[self.pre_wait :]]
         if None in sizes:
             return None
         return sum(cast("list[int]", sizes))
@@ -1002,7 +1062,8 @@ class ForEachProgramID(ProgramIDs):
         # In persistent kernels, replace ForEachProgramID init with virtual_pid assignment
         return [
             statement_from_string(
-                f"{self.shared_pid_var} = {self.persistent_pid_value(virtual_pid_var)}"
+                f"{self.shared_pid_var} = "
+                f"{self.past_pre_wait(self.persistent_pid_value(virtual_pid_var))}"
             ),
             *body,
         ]
@@ -1063,11 +1124,18 @@ class ForEachProgramID(ProgramIDs):
                 )
 
         loops: list[ast.stmt] = []
-        start_expr = "0"
+        # The boundaries count the pre-wait cases' pids, which run at entry:
+        # the guards compare the shared pid (``past_pre_wait``), and an
+        # interleaved phase rebuilds the launch's pid from its start below them.
+        shared = self.past_pre_wait(strategy.virtual_pid_var)
+        if shared != strategy.virtual_pid_var:
+            shared = f"({shared})"
+        start_expr = self.past_pre_wait("0")
+        launch_start = "0"
         first = 0
         for phase_index, (boundary, stop) in enumerate(boundaries):
             cond = expr_from_string(
-                f"({strategy.virtual_pid_var} >= ({start_expr})) and ({strategy.virtual_pid_var} < ({boundary}))"
+                f"({shared} >= ({start_expr})) and ({shared} < ({boundary}))"
             )
             loop_body: list[ast.stmt] = [
                 create(
@@ -1101,7 +1169,7 @@ class ForEachProgramID(ProgramIDs):
                 loop_body.insert(
                     0,
                     statement_from_string(
-                        f"{strategy.virtual_pid_var} = ({start_expr}) + "
+                        f"{strategy.virtual_pid_var} = ({launch_start}) + "
                         f"(({worker}) + ({target}) * ({grid}))"
                     ),
                 )
@@ -1126,6 +1194,7 @@ class ForEachProgramID(ProgramIDs):
             if phase_index + 1 < len(boundaries) and barrier_stmt is not None:
                 loops.extend(device_function.cta_barrier(barrier_stmt))
             start_expr = boundary
+            launch_start = self.before_pre_wait(boundary)
             first = stop
         return loops
 

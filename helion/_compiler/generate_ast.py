@@ -1331,9 +1331,9 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                         )
             if node._root_id == len(self.host_function.device_ir.root_ids) - 1:
                 if isinstance(self.device_function.pid, ForEachProgramID):
-                    self.device_function.body.extend(
-                        self.device_function.pid.codegen_dispatch()
-                    )
+                    pid = self.device_function.pid
+                    self.device_function.body.extend(pid.codegen_dispatch(pid.pre_wait))
+                    self.device_function.set_pre_wait(pid.codegen_pre_wait())
                 if self.suppressed_lane_names:
                     _drop_dead_lane_derived_assignments(
                         self.device_function.body,

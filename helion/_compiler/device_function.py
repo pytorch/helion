@@ -461,6 +461,12 @@ class DeviceFunction:
         self.arguments: list[Argument] = []
         self.preamble: list[ast.AST] = []
         self.body: list[ast.AST] = []
+        # The pre-wait loops' entry loop (``ForEachProgramID.codegen_pre_wait``):
+        # it runs before the grid wait, ahead of the preamble.
+        self.pre_wait: list[ast.stmt] = []
+        # Its statements as emitted (with the preamble ones it reads), which
+        # a ring lifts out of its partitions (``gluon_ring``).
+        self.pre_wait_block: list[ast.stmt] = []
         self._grid_length_checks: set[str] = set()
         self._host_grid_operands: dict[sympy.Expr, str] = {}
         self.signed_host_grid_bounds: set[sympy.Expr] = set()
@@ -1966,27 +1972,39 @@ class DeviceFunction:
                 else "the launch runs no root's tasks as a block of its own (a "
                 "static or claimed persistent schedule does)",
             )
+        entry_ops = [
+            statement_from_string(backend.pdl_instruction(op)) for op in env.pdl_entry
+        ]
+        # The pre-wait loops run between the entry ops before the wait and the
+        # wait (source order), ahead of the preamble.
+        pre_wait = self._pre_wait_statements()
+        self.pre_wait_block = pre_wait
+        at = env.pdl_pre_wait_at if pre_wait else len(entry_ops)
         entry = [
             *(
                 [self.prefetch_code_statement()]
                 if None in env.prefetch_code_sites or unplaced
                 else []
             ),
-            *[
-                statement_from_string(backend.pdl_instruction(op))
-                for op in env.pdl_entry
-            ],
+            *entry_ops[:at],
         ]
+        entry_after = entry_ops[at:]
         exit_ops = list(env.pdl_exit)
         if self.pdl_trigger_placed:
             exit_ops.remove("launch_dependents")
         exit_ = [statement_from_string(backend.pdl_instruction(op)) for op in exit_ops]
         # A backend that places the markers itself takes them in the body.
         in_body = backend.places_pdl_markers
+        # Outside the body, the entry ops after the pre-wait loops go where
+        # this marker is.
+        marker = create(ast.Pass) if pre_wait and not in_body else None
         kernel_body: list[ast.stmt] = cast(
             "list[ast.stmt]",
             [
                 *(entry if in_body else []),
+                *pre_wait,
+                *(entry_after if in_body else []),
+                *([marker] if marker is not None else []),
                 *scalar_preamble,
                 *self.preamble,
                 *self.body,
@@ -2001,7 +2019,9 @@ class DeviceFunction:
             constexpr_to_inline=constexpr_to_inline,
             wrapper_only_params=wrapper_only_params,
             bounded_cache_request=bounded_cache_request,
-            body_start=(len(entry) if in_body else 0)
+            body_start=(len(entry) + len(entry_after) if in_body else 0)
+            + len(pre_wait)
+            + (marker is not None)
             + len(scalar_preamble)
             + len(self.preamble),
         )
@@ -2027,7 +2047,12 @@ class DeviceFunction:
             # Explicit entry/exit markers surround the final body: backend
             # schedule rewrites must neither move the wait past memory nor
             # release earlier than an explicit exit trigger.
-            definition.body = [*entry, *definition.body, *exit_]
+            body = definition.body
+            at = 0
+            if marker is not None:
+                at = next(i for i, statement in enumerate(body) if statement is marker)
+                body = [*body[:at], *body[at + 1 :]]
+            definition.body = [*entry, *body[:at], *entry_after, *body[at:], *exit_]
         return [*prefix, definition, *trailing]
 
     def proven_disjoint_tensor_pairs(self) -> set[frozenset[str]]:
@@ -2246,13 +2271,43 @@ class DeviceFunction:
         call_statement._is_kernel_call = True
         return call_statement
 
+    def set_pre_wait(self, statements: list[ast.stmt]) -> None:
+        self.pre_wait = statements
+
+    def _pre_wait_statements(self) -> list[ast.stmt]:
+        """The entry loop with the preamble statements it reads (copies, in
+        order), all of which run before the grid wait: none may load."""
+        if not self.pre_wait:
+            return []
+        rw = ReadWrites.from_list(self.pre_wait)
+        needed = set(rw.reads) - set(rw.writes)
+        taken: list[ast.stmt] = []
+        for statement in reversed(cast("list[ast.stmt]", self.preamble)):
+            statement_rw = ReadWrites.from_list([statement])
+            if needed.isdisjoint(statement_rw.writes):
+                continue
+            for node in ast.walk(statement):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and (
+                        "load" in node.func.attr
+                        or "store" in node.func.attr
+                        or node.func.attr.startswith("atomic")
+                    )
+                ):
+                    raise exc.PdlPreWaitLoop("its indices read a loaded value")
+            taken.append(cast("ast.stmt", clone_ast(statement)))
+            needed |= set(statement_rw.reads)
+        return [*reversed(taken), *self.pre_wait]
+
     def dead_code_elimination(self) -> None:
         """
         Remove variables that are not used in the function body.
         """
 
         rename_groups = self.variable_renames()
-        rw = ReadWrites.from_list([*self.preamble, *self.body])
+        rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
         while True:
             # An unchanged body reads and writes exactly what ``rw`` recorded,
             # so the fixed point is reached without recounting it.
@@ -2260,9 +2315,13 @@ class DeviceFunction:
             changed |= dead_assignment_elimination(self.preamble, self.dce_vars, 1, rw)
             changed |= dead_lane_loop_elimination(self.body, rename_groups)
             changed |= dead_lane_loop_elimination(self.preamble, rename_groups)
+            if self.pre_wait:
+                changed |= dead_assignment_elimination(
+                    self.pre_wait, self.dce_vars, 1, rw
+                )
             if not changed:
                 break
-            rw = ReadWrites.from_list([*self.preamble, *self.body])
+            rw = ReadWrites.from_list([*self.pre_wait, *self.preamble, *self.body])
 
         # Drop unused args, but keep placeholder_args (fusion-injected tensor
         # pointers referenced only by placeholder strings, not the AST body).

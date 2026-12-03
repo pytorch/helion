@@ -127,7 +127,16 @@ class PdlPlacement(BaseError):
         "PDL ops run on the host before the first top level device loop (entry) "
         "or after the last one (exit); hl.pdl_wait() only at entry, hl.prefetch_code() "
         "before a top level device loop, and at most one hl.pdl_launch_dependents() "
-        "between device loops in a kernel."
+        "between device loops in a kernel. Top level loops before hl.pdl_wait() "
+        "may only prefetch, and a loop must follow it."
+    )
+
+
+class PdlPreWaitLoop(PdlPlacement):
+    message = (
+        "A top level loop before hl.pdl_wait() runs before the wait, so it may "
+        "only prefetch (hl.prefetch at indices from kernel arguments, constexprs "
+        "and config values): {0}"
     )
 
 

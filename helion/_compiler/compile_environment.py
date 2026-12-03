@@ -1194,6 +1194,13 @@ class CompileEnvironment:
         # hl.pdl_* ops in source order, run at kernel entry or exit.
         self.pdl_entry: list[str] = []
         self.pdl_exit: list[str] = []
+        # Top-level loops ahead of the entry hl.pdl_wait() (pre-wait loops: the
+        # first roots, prefetch-only), and how many of them run at entry before
+        # the wait (0 where the wait is not emitted: they stay ordinary roots),
+        # at ``pdl_entry[pdl_pre_wait_at]``.
+        self.pdl_pre_wait_loops: int = 0
+        self.pdl_pre_wait_roots: int = 0
+        self.pdl_pre_wait_at: int = 0
         # The root a trigger between top-level loops precedes (it also stays in
         # ``pdl_exit``, where a kernel that cannot place it runs it).
         self.pdl_trigger_root: int | None = None

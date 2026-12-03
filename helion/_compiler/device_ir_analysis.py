@@ -265,6 +265,53 @@ def _may_access_memory_unseen(node: torch.fx.Node, state: CompilerState) -> bool
     )
 
 
+def check_pre_wait_loops(
+    device_ir: DeviceIR, env: CompileEnvironment, host: HostFunction
+) -> None:
+    """The contract of the top-level loops ahead of the entry ``hl.pdl_wait()``
+    (the first ``env.pdl_pre_wait_loops`` roots), on every target: they run
+    before the wait, so they read no tensor element (the previous launch may be
+    writing it) and have no effect but L2 prefetches."""
+    if not env.pdl_pre_wait_loops:
+        return
+    from ..language import memory_ops
+    from ..language.atomic_ops import ATOMIC_OPS
+    from ..language.reduce_ops import _reduce
+    from ..language.scan_ops import _associative_scan
+    from .loop_dependency_checker import flat_offset_loads
+    from .tile_dependency import owner_roots_by_graph_id
+
+    reads = {memory_ops.load, *flat_offset_loads()}
+    # A reduction's or scan's combine function runs in the roots calling it.
+    callers = {
+        node.args[0]: info.graph_id
+        for info in device_ir.graphs
+        for node in info.graph.nodes
+        if node.op == "call_function" and node.target in (_reduce, _associative_scan)
+    }
+    owners = owner_roots_by_graph_id(device_ir)
+    for info in device_ir.graphs:
+        graph_id = info.graph_id
+        while graph_id in callers:
+            graph_id = callers[graph_id]
+        if not any(root < env.pdl_pre_wait_loops for root in owners[graph_id]):
+            continue
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target is memory_ops.prefetch:
+                continue
+            if node.target in reads:
+                what = "it loads a tensor"
+            elif node.target is memory_ops.store or node.target in ATOMIC_OPS:
+                what = "it writes a tensor"
+            elif is_effectful_void_op(node) or _may_access_memory_unseen(
+                node, host.compiler_state
+            ):
+                what = f"it has an effect ({node.target})"
+            else:
+                continue
+            raise exc.PdlPreWaitLoop(what)
+
+
 def _accessed_tensor_fake(node: torch.fx.Node) -> torch.Tensor | None:
     """Fake tensor of the buffer a load/store accesses."""
     arg = node.args[0] if node.args else None
