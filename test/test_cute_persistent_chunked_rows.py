@@ -33,6 +33,9 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import with_exact_division
+from helion._testing.cute_index_math import group_affine_config
+from helion._testing.cute_index_math import group_affine_reference
+from helion._testing.cute_index_math import group_affine_rows
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -535,6 +538,22 @@ def test_cuda_cat_rows_keep_their_warps(threads: int, vec_width: int) -> None:
     bound = _cat_norm._bind_isolated((a, b, y))
     bound.compile_config(_config(bound, vec_width, threads=threads))(a, b, y)
     torch.testing.assert_close(y, expected, atol=2e-2, rtol=1e-2)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_cuda_chunked_group_rows_match_eager() -> None:
+    # Each chunk's four lanes read one channel's weight and bias through the
+    # chunk's first element (lane_invariant_division's chunked offsets).
+    torch.manual_seed(0)
+    x = torch.randn(4096, 64, dtype=torch.bfloat16, device=DEVICE)
+    weight = torch.randn(128, dtype=torch.bfloat16, device=DEVICE)
+    bias = torch.randn(128, dtype=torch.bfloat16, device=DEVICE)
+    bound = group_affine_rows._bind_isolated((x, weight, bias))
+    out = bound.compile_config(group_affine_config(bound))(x, weight, bias)
+    torch.testing.assert_close(
+        out, group_affine_reference(x, weight, bias), atol=2e-2, rtol=1e-2
+    )
 
 
 @pytest.mark.cuda

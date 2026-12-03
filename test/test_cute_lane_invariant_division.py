@@ -19,6 +19,8 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_index_math import flat_channel_code
 from helion._testing.cute_index_math import flat_channel_scale
+from helion._testing.cute_index_math import group_affine_config
+from helion._testing.cute_index_math import group_affine_rows
 from helion._testing.cute_index_math import split_row_code
 from helion._testing.cute_index_math import split_row_config
 from helion._testing.cute_index_math import split_row_input
@@ -1001,3 +1003,87 @@ def test_channels_last_rows_are_the_column_heuristics() -> None:
         heuristics = cpu_bind(split_row_moments, (x,)).config_spec.autotuner_heuristics
     assert "cute_delinearized_row_reduction" not in heuristics, heuristics
     assert "cute_split_column_reduction" in heuristics, heuristics
+
+
+CHUNKED = """
+seen = []
+for pid in range(3):
+    row = cutlass.Int32(pid) * 64
+    for tid in range(8):
+        reduction_lane_base_1 = cutlass.Int32(tid) * {base_step}
+        for synthetic_lane_1 in cutlass.range_constexpr(8):
+            indices_1 = reduction_lane_base_1 + cutlass.Int32(
+                synthetic_lane_1 // 4 * {stride} + synthetic_lane_1 % 4
+            )
+            channel = (indices_1 + row) // {divisor}
+            pixel = _cute_python_mod(cutlass.Int32(indices_1 + row), cutlass.Int32({divisor}))
+            seen.append((channel, pixel))
+"""
+
+
+def _chunked(
+    base_step: int = 4, stride: int = 32, divisor: int = 16
+) -> tuple[str, str]:
+    source = CHUNKED.format(base_step=base_step, stride=stride, divisor=divisor)
+    return source, _divide(source)
+
+
+def test_chunked_lanes_divide_each_chunks_base() -> None:
+    """Each thread's eight lanes are two chunks of four, ``32`` elements apart
+    (``plan_synthetic_lanes``' chunked rows): a chunk starts at a multiple of
+    four, so its four lanes share the quotient and the remainder of its first
+    element by a multiple of four."""
+    source, rewritten = _chunked()
+    chunk = "reduction_lane_base_1 + cutlass.Int32(synthetic_lane_1 // 4 * 32) + row"
+    assert f"channel = ({chunk}) // 16" in rewritten, rewritten
+    assert (
+        f"pixel = _cute_python_mod(cutlass.Int32({chunk}), cutlass.Int32(16))"
+        " + synthetic_lane_1 % 4"
+    ) in rewritten, rewritten
+    results = []
+    for code in (source, rewritten):
+        namespace = {
+            "cutlass": types.SimpleNamespace(range_constexpr=range, Int32=int),
+            "_cute_python_mod": operator.mod,
+        }
+        exec(code, namespace)
+        results.append(namespace["seen"])
+    assert results[0] == results[1]
+
+
+@pytest.mark.parametrize(
+    ("base_step", "stride", "divisor"),
+    [
+        # A thread's chunks start two elements apart: not a multiple of four.
+        (2, 32, 16),
+        # Chunks 30 elements apart: the second does not start at a multiple.
+        (4, 30, 16),
+        # 6 is no multiple of the chunk: a chunk may straddle a multiple of it.
+        (4, 32, 6),
+    ],
+)
+def test_unaligned_chunks_keep_the_per_lane_quotient(
+    base_step: int, stride: int, divisor: int
+) -> None:
+    _source, rewritten = _chunked(base_step, stride, divisor)
+    assert f"channel = (indices_1 + row) // {divisor}" in rewritten, rewritten
+
+
+def test_chunked_rows_gather_once_per_chunk() -> None:
+    """Eight threads of two 4-wide chunks over a row of 64: each chunk's four
+    lanes read one channel's weight and bias, at the quotient of the chunk's
+    first element, which LLVM's CSE merges into one gather of each per chunk
+    (the parent computed the quotient of every lane)."""
+    args = (
+        torch.randn(4096, 64, dtype=torch.bfloat16),
+        torch.randn(128, dtype=torch.bfloat16),
+        torch.randn(128, dtype=torch.bfloat16),
+    )
+    with mock_cuda_unavailable():
+        bound = cpu_bind(group_affine_rows, args)
+        code = bound.to_code(group_affine_config(bound))
+    assert "synthetic_lane_1 // 4 * 32 + synthetic_lane_1 % 4" in code, code
+    chunk = (
+        "(reduction_lane_base_1 + cutlass.Int32(synthetic_lane_1 // 4 * 32) - 0 + v_"
+    )
+    assert code.count(chunk) == 1, code

@@ -23,6 +23,56 @@ if TYPE_CHECKING:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def group_affine_rows(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """A GroupNorm of 4 channels of 4 x 4 pixels a group: each row of 64
+    reads its channels' weight and bias at ``(r + 64 * x) // 16``."""
+    rows, width = x.shape
+    out = torch.empty_like(x)
+    for tile_x in hl.tile(rows):
+        rdim = hl.zeros([tile_x, 64]).size(1)
+        v = x[tile_x, :].to(torch.float32)
+        channel = ((hl.arange(rdim) + 64 * tile_x.index[:, None]) // 16) % 128
+        w = weight[channel].to(torch.float32)
+        b = bias[channel].to(torch.float32)
+        d = v - torch.sum(v, -1, keepdim=True) / 64.0
+        rstd = torch.rsqrt(torch.sum(d * d, -1, keepdim=True) / 64.0 + 1e-5)
+        out[tile_x, :] = (d * rstd * w + b).to(out.dtype)
+    return out
+
+
+def group_affine_config(bound: BoundKernel[Any]) -> helion.Config:
+    """Eight rows a CTA on eight threads each, every thread two 4-wide chunks
+    of its row of 64, 32 elements apart (chunked lanes)."""
+    spec = bound.config_spec
+    (reduction,) = [
+        block.block_id for block in bound.env.block_sizes if block.reduction
+    ]
+    return helion.Config(
+        block_sizes=[8],
+        num_threads=[8] * len(spec.num_threads.valid_block_ids()),
+        cute_vector_widths=[
+            4 if block == reduction else 1
+            for block in spec.cute_vector_widths.valid_block_ids()
+        ],
+    )
+
+
+def group_affine_reference(
+    x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """``group_affine_rows`` in eager PyTorch."""
+    rows, width = x.shape
+    v = x.float()
+    d = v - v.mean(-1, keepdim=True)
+    rstd = torch.rsqrt((d * d).mean(-1, keepdim=True) + 1e-5)
+    lanes = torch.arange(width, device=x.device)
+    channel = ((lanes + 64 * torch.arange(rows, device=x.device)[:, None]) // 16) % 128
+    return (d * rstd * weight.float()[channel] + bias.float()[channel]).to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def flat_channel_scale(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     _, channels, height, width = x.shape
     flat = x.view(-1)
