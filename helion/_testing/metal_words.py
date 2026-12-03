@@ -6,10 +6,15 @@ element ``8 w + j`` of a row in nibble ``j`` of word ``w``, as a split-layout
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 import helion
 import helion.language as hl
+
+if TYPE_CHECKING:
+    from helion.language import Tile
 
 F32 = torch.float32
 S = {"backend": "metal", "static_shapes": True}
@@ -191,3 +196,121 @@ def words_rhs_k_tiled(x: torch.Tensor, words: torch.Tensor) -> torch.Tensor:
             acc = hl.dot(x[tile_m, s : s + 8 * bk], b, acc=acc)
         out[tile_m, tile_n] = acc
     return out
+
+
+@helion.kernel(**S)
+def words_two_matmuls(
+    q: torch.Tensor, kw: torch.Tensor, vw: torch.Tensor
+) -> torch.Tensor:
+    """``(q @ K^T) @ V`` over key tiles, K and V the codes of 4-bit words
+    [N, 16]: attention's two ops with no softmax.  The words' ``:`` dim runs
+    in lanes around the key loop, which holds both ops."""
+    r, d = q.size()
+    n = kw.size(0)
+    hl.specialize(d)
+    out = torch.empty([r, d], dtype=F32, device=q.device)
+    for tile_r in hl.tile(r):
+        acc = hl.zeros([tile_r, d], dtype=F32)
+        for tile_n in hl.tile(n):
+            x = q[tile_r, :]
+            k = kw[tile_n, :].T
+            kt = torch.stack(nibbles(k, q.dtype), dim=1).reshape([128, k.size(1)])
+            s = hl.dot(x, kt, out_dtype=F32)
+            v = vw[tile_n, :]
+            vt = torch.stack(nibbles(v, q.dtype), dim=2).reshape([v.size(0), 128])
+            acc = torch.addmm(acc, s.to(q.dtype), vt)
+        out[tile_r, :] = acc
+    return out
+
+
+def _deq_words(
+    words: torch.Tensor,
+    sc: torch.Tensor,
+    g: int,
+    tile_n: Tile,
+    qat: object,
+    dtype: torch.dtype,
+    transposed: bool,
+) -> torch.Tensor:
+    """A key tile's values from its [n, 16] words (element ``8 w + j`` is
+    nibble ``j`` of word ``w``) and the fp16 pairs ``(a, b)`` of their
+    32-element groups, gathered by ``hl.arange(16)``: ``c * a + b`` (q41) or
+    ``(c + b) * a`` (qat) in float32, in ``dtype``: [n, 128], or [128, n]
+    with ``transposed``."""
+    wi = hl.arange(16)
+    a = sc[tile_n, g, (wi // 4) * 2].to(F32)
+    b = sc[tile_n, g, (wi // 4) * 2 + 1].to(F32)
+    if transposed:
+        words, a, b = words.T, a.T, b.T
+    parts = []
+    for j in range(8):
+        c = ((words >> (4 * j)) & 15).to(F32)
+        parts.append(((c + b) * a if qat else c * a + b).to(dtype))
+    if transposed:
+        return torch.stack(parts, dim=1).reshape([128, words.size(1)])
+    return torch.stack(parts, dim=2).reshape([words.size(0), 128])
+
+
+@helion.kernel(**S)
+def words_attention(
+    q: torch.Tensor,
+    kc: torch.Tensor,
+    ks: torch.Tensor,
+    vc: torch.Tensor,
+    vs: torch.Tensor,
+    pos: torch.Tensor,
+    scale: float,
+    chunks: int,
+    qat: hl.constexpr,
+    stack_v: hl.constexpr,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Flash decoding over a 4-bit KV cache split into words: q [G, R, D]
+    (rows ``r`` of query head ``r // T``, token ``r % T``), kc / vc [S, G,
+    16] int32 words, ks / vs [S, G, 8] fp16 ``(a, b)`` pairs per 32-element
+    group, pos [T] (row ``r`` sees keys ``0 .. pos[0] + r % T``).  Returns o
+    [chunks, G, R, D], each key range's normalized output, and lse [chunks,
+    G, R] (base 2).  K is dequantized transposed, each word's codes stacked
+    into the head dim; V the same way with ``stack_v``, else element by
+    element at ``hl.arange(d)``."""
+    g, r, d = q.size()
+    t = pos.size(0)
+    hl.specialize(d)
+    o = torch.empty([chunks, g, r, d], dtype=F32, device=q.device)
+    lse = torch.empty([chunks, g, r], dtype=F32, device=q.device)
+    qk_scale = scale * 1.44269504
+    for tile_c, tile_g, tile_r in hl.tile([chunks, g, r], block_size=[1, 1, None]):
+        gi = tile_g.begin
+        start = pos[0]
+        live = start + t
+        span = (live + chunks - 1) // chunks
+        begin = tile_c.begin * span
+        end = torch.minimum(begin + span, live)
+        last = start + tile_r.index % t
+        m_i = hl.full([tile_r], float("-inf"), dtype=F32)
+        l_i = hl.zeros([tile_r], dtype=F32)
+        acc = hl.zeros([tile_r, d], dtype=F32)
+        for tile_n in hl.tile(begin, end):
+            qt = q[gi, tile_r, :]
+            kdt = _deq_words(kc[tile_n, gi, :], ks, gi, tile_n, qat, q.dtype, True)
+            qk = hl.dot(qt, kdt, out_dtype=F32)
+            qk = torch.where(
+                tile_n.index[None, :] <= last[:, None], qk * qk_scale, float("-inf")
+            )
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            m_sub = torch.where(m_ij == float("-inf"), 0.0, m_ij)
+            p = torch.exp2(qk - m_sub[:, None])
+            alpha = torch.exp2(m_i - m_sub)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            if stack_v:
+                vd = _deq_words(vc[tile_n, gi, :], vs, gi, tile_n, qat, q.dtype, False)
+            else:
+                e = hl.arange(d)
+                vq = ((vc[tile_n, gi, e // 8] >> ((e % 8) * 4)) & 15).to(F32)
+                va = vs[tile_n, gi, (e // 32) * 2].to(F32)
+                vb = vs[tile_n, gi, (e // 32) * 2 + 1].to(F32)
+                vd = ((vq + vb) * va if qat else vq * va + vb).to(q.dtype)
+            acc = torch.addmm(acc * alpha[:, None], p.to(q.dtype), vd)
+            m_i = m_ij
+        o[tile_c.begin, gi, tile_r, :] = acc / torch.where(l_i > 0, l_i, 1.0)[:, None]
+        lse[tile_c.begin, gi, tile_r] = m_i + torch.log2(l_i)
+    return o, lse
