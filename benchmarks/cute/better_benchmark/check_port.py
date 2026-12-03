@@ -290,8 +290,10 @@ def main() -> None:
                 f"inputs; its float64 reference failed: {gate.ref_fallback}",
                 flush=True,
             )
+    # A drawn output is never eager's: eager draws its own numbers (bench.py
+    # leaves the same outputs out of its eager comparison).
     args.stochastic = (
-        gate.stochastic
+        gate.stochastic | gate.drawn
         if gate is not None
         else common.stochastic_outputs(args.repro_id, shape, instance)
     )
@@ -327,6 +329,15 @@ def main() -> None:
             for leaf in record["anchored"].get("per_output", []):
                 if leaf.get("reference") == "inductor":
                     print(f"[{backend}]   random output vs Inductor: {leaf}")
+                elif leaf.get("class") == "drawn":
+                    print(f"[{backend}]   drawn output (rng_check): {leaf}")
+            if "draws" in record["anchored"]:
+                draws = record["anchored"]["draws"]
+                print(
+                    f"[{backend}]   draws: tier {draws['tier']} pass={draws['pass']}"
+                    f" {draws.get('why', '')}",
+                    flush=True,
+                )
         if "eager_allclose_warning" in record:
             print(
                 f"[{backend}]   note: not allclose to eager but the anchored gate "

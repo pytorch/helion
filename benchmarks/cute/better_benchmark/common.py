@@ -51,8 +51,11 @@ import warnings
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from collections.abc import Mapping
     from collections.abc import Sequence
     import types
+
+    from benchmarks.cute.better_benchmark.rng_check import Draws
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -2153,7 +2156,8 @@ def check_outputs(
     baseline is compared without them; :func:`output_errors` records the
     mismatch. Outputs in ``stochastic`` (random number dependent: eager draws
     them from its global generator) are not compared by value here;
-    :class:`AnchoredGate` compares them with Inductor's.
+    :class:`AnchoredGate` judges them (``rng_check`` for the outputs a
+    random op reaches; bench.py passes those as well).
 
     An integer or boolean output that differs from eager's is compared with
     the default Inductor compile's when that compile's own output differs
@@ -2485,13 +2489,22 @@ class AnchoredGate:
 
     better-benchmark skips the outputs that differ between two eager runs
     (``stochastic``). Those that repeat under the same seed depend on random
-    numbers (``random``) and are compared with the default Inductor compile's
-    instead (``_stochastic_leaf``): eager draws them from its global
-    generator, while Inductor draws them from the repro's seed-table input
-    with one Philox4x32-10 evaluation per element at its row-major flat
-    index, keeping word 0 (``tl.rand``). The Triton backend's ``hl.rand`` and
-    the CuTe backend's with ``cute_rng_stream="word0"`` draw the same numbers,
-    so a port's masks match Inductor's bit for bit. The oracles of the
+    numbers (``random``): eager draws them from its global generator, while
+    Inductor draws them from a seed table (the repro's input, or one the
+    graph draws itself, ``prims.inductor_seeds``) with one Philox4x32-10
+    evaluation per element at its row-major flat index, keeping word 0
+    (``tl.rand``). The Triton backend's ``hl.rand`` and the CuTe backend's
+    with ``cute_rng_stream="word0"`` draw the same numbers, so a port's
+    masks match Inductor's bit for bit. Where a walk of the eager run finds
+    the graph's random ops (``rng_check.trace_draws``), every output they
+    reach is *drawn* and is judged by ``rng_check.judge``: tier A against
+    the default compile's calls from the same generator states (seeds 1 and
+    2), tier B on the implementation's own draws, read back from its outputs
+    (``rng_check``'s docstring). ``replay`` wraps a call the way the
+    candidates are called (``bench.py``'s captured replay), so the default
+    compile's calls draw from the states the candidates' do. A graph without
+    a random op keeps the comparison with the default compile's one call
+    (``_stochastic_leaf``) for its ``random`` outputs. The oracles of the
     dropout repros draw the same numbers when captured in a CUDA graph (how
     ``bench.py`` times and checks them) but, like eager, round each sample
     to bf16 before comparing it with bf16(0.1), where Inductor (without
@@ -2512,15 +2525,23 @@ class AnchoredGate:
     beside the gate."""
 
     def __init__(
-        self, repro_id: str, shape: str, instance: Any, compiled: Callable[..., Any]
+        self,
+        repro_id: str,
+        shape: str,
+        instance: Any,
+        compiled: Callable[..., Any],
+        replay: Callable[[Callable[[list[Any]], Any]], Callable[[list[Any]], Any]]
+        | None = None,
     ) -> None:
         import torch
 
         bb_path()
+        from benchmarks.cute.better_benchmark import rng_check
         import oracle_harness  # pyrefly: ignore [missing-import]
 
         self._repro_id = repro_id
         self._shape = shape
+        self._instance = instance
         # Outputs that differ between two eager runs: those that depend on
         # random numbers, and those with a nondeterministic summation order
         # (atomic accumulation). Only the former repeat under the same seed.
@@ -2528,14 +2549,41 @@ class AnchoredGate:
             oracle_harness.detect_stochastic_outputs(instance, self.inputs())
         )
         self.random: set[int] = set()
+        # The graph's random ops and the outputs they reach (rng_check), from
+        # a walk of the first of the two runs below; None without a random op.
+        self.draws: Draws | None = None
+        self.walk_error: str | None = None
         if self.stochastic:
             runs = []
-            for _ in range(2):
+            for attempt in range(2):
                 # Inputs first: generating them reseeds (make_inputs).
                 inputs = self.inputs()
                 seed_everything(1)
                 with torch.no_grad():
-                    outputs = flatten_outputs(instance(*inputs))
+                    if attempt:
+                        outputs = flatten_outputs(instance(*inputs))
+                    else:
+                        walked = None
+                        try:
+                            walked = rng_check.trace_draws(
+                                lambda inputs=inputs: instance(*inputs)
+                            )
+                        except NotImplementedError as error:
+                            # An op the walk's dispatch mode cannot run (a
+                            # higher-order op): today's checks, with the
+                            # reason.
+                            self.walk_error = f"{type(error).__name__}: {error}"[:300]
+                        if walked is None:
+                            # From fresh inputs and the generator state the
+                            # walk started from, outside the handler: its
+                            # traceback would keep the walk's frames alive.
+                            inputs = self.inputs()
+                            seed_everything(1)
+                            outputs = flatten_outputs(instance(*inputs))
+                        else:
+                            draws, outputs = walked
+                            if draws.sites:
+                                self.draws = draws
                 runs.append({index: outputs[index] for index in self.stochastic})
             self.random = {
                 index
@@ -2575,11 +2623,40 @@ class AnchoredGate:
         poison_free_memory()
         with torch.no_grad():
             self.baseline = flatten_outputs(compiled(*inputs))
+        self._drawn_baseline: Any = None
+        if self.draws is not None:
 
-    def _fp64_reference(self, instance: Any) -> list[Any]:
-        """The ``f64_inputs`` reference outputs. The float64 module and inputs
-        (a float64 copy of every float input) are freed on return, before the
-        baseline runs."""
+            def call(inputs: list[Any]) -> Any:
+                return compiled(*inputs)
+
+            run = call if replay is None else replay(call)
+            self._drawn_baseline = rng_check.Baseline(
+                [self._seeded(run, seed) for seed in rng_check.SEEDS]
+            )
+
+    @property
+    def drawn(self) -> set[int]:
+        """The outputs that depend on the graph's random draws (``draws``)."""
+        return set() if self.draws is None else set(self.draws.drawn)
+
+    def _seeded(self, call: Callable[[list[Any]], Any], seed: int) -> list[Any]:
+        """One call on poisoned memory from the generator state of ``seed``."""
+        import torch
+
+        inputs = self.inputs()
+        seed_everything(seed)
+        poison_free_memory()
+        with torch.no_grad():
+            return flatten_outputs(call(inputs))
+
+    def _fp64_reference(
+        self, instance: Any, substitutes: Mapping[int, Any] | None = None
+    ) -> list[Any]:
+        """The ``f64_inputs`` reference outputs, with ``substitutes`` in
+        place of the draws of the random ops they name (``rng_check``'s tier
+        B). The float64 module and inputs (a float64 copy of every float
+        input) are freed on return, before the baseline runs."""
+        from benchmarks.cute.better_benchmark import rng_check
         import torch
 
         reference = copy.deepcopy(instance).double()
@@ -2588,8 +2665,27 @@ class AnchoredGate:
             for x in self.inputs()
         ]
         seed_everything(1)
-        with torch.no_grad():
+        drawing = (
+            contextlib.nullcontext()
+            if substitutes is None
+            else rng_check.DrawTrace(substitutes)
+        )
+        with torch.no_grad(), drawing:
             return flatten_outputs(reference(*fp64_inputs))
+
+    def _drawn_reference(self, substitutes: Mapping[int, Any]) -> list[Any]:
+        """The reference outputs for the given draws, in the reference's own
+        precision (the eager module on the original inputs where the float64
+        run failed)."""
+        from benchmarks.cute.better_benchmark import rng_check
+        import torch
+
+        if self.ref_fallback is None:
+            return self._fp64_reference(self._instance, substitutes)
+        inputs = self.inputs()
+        seed_everything(1)
+        with torch.no_grad(), rng_check.DrawTrace(substitutes):
+            return flatten_outputs(self._instance(*inputs))
 
     def inputs(self) -> list[Any]:
         return make_inputs(self._repro_id, self._shape, seed=0)
@@ -2597,10 +2693,12 @@ class AnchoredGate:
     def check(
         self, candidate: Callable[[list[Any]], Any], *, gate_random: bool = True
     ) -> dict[str, Any]:
+        from benchmarks.cute.better_benchmark import rng_check
         import torch
 
         inputs = self.inputs()
-        seed_everything(1)
+        # The first of the two generator states rng_check.judge() compares.
+        seed_everything(rng_check.SEEDS[0])
         # The candidate's outputs start from poisoned memory, not from the
         # block an earlier candidate freed with its outputs still in it
         # (``POISON_BYTE``): float elements that the candidate leaves
@@ -2619,11 +2717,34 @@ class AnchoredGate:
         }
         if self.ref_fallback is not None:
             result["ref_fallback"] = self.ref_fallback
+        if self.walk_error is not None:
+            result["walk_error"] = self.walk_error
+        drawn = self.drawn
         for index, (cand, base, ref) in enumerate(
             zip(outputs, self.baseline, self.reference, strict=True)
         ):
             record: dict[str, Any] = {"idx": index}
-            if index in self.random:
+            if index in drawn:
+                # Judged with the other drawn outputs below.
+                pass
+            elif index in self.random and self.draws is not None:
+                # It repeated under one seed and differed in another run, but
+                # no random op the walk knows reaches it: an atomic
+                # accumulation that repeated by chance, or a random op the
+                # walk missed. It keeps the comparison with the default
+                # compile's output that every random output had before
+                # (below), recorded: the eager reference draws another
+                # stream than a missed op of Inductor's, and against it the
+                # default compile's own error would widen the budget enough
+                # to pass an output that leaves the draws out.
+                record["missed_by_walk"] = True
+                fields, passed = _stochastic_leaf(cand, base)
+                record.update(fields)
+                if gate_random:
+                    result["pass"] = result["pass"] and passed
+                else:
+                    record["gated"] = False
+            elif index in self.random:
                 fields, passed = _stochastic_leaf(cand, base)
                 record.update(fields)
                 if gate_random:
@@ -2638,7 +2759,45 @@ class AnchoredGate:
                 record.update(fields)
                 result["pass"] = result["pass"] and passed
             result["per_output"].append(record)
+        if self.draws is not None:
+            self._judge_draws(candidate, outputs, result, gate_random=gate_random)
         return result
+
+    def _judge_draws(
+        self,
+        candidate: Callable[[list[Any]], Any],
+        outputs: list[Any],
+        result: dict[str, Any],
+        *,
+        gate_random: bool,
+    ) -> None:
+        """The drawn outputs' verdict (``rng_check.judge``) from the
+        candidate's call from seed 1 (``outputs``) and one more from seed 2,
+        into ``result``."""
+        from benchmarks.cute.better_benchmark import rng_check
+
+        assert self.draws is not None
+        records: dict[int, dict[str, Any]] = {}
+        verdict: dict[str, Any] = {"drawn": [], "tier": "A", "pass": True}
+        if self.drawn:
+            runs = [outputs, self._seeded(candidate, rng_check.SEEDS[1])]
+            if len(runs[1]) != len(self.reference):
+                result["pass"] = False
+                result["error"] = "output count differs between the calls"
+                return
+            records, verdict = rng_check.judge(
+                self.draws, runs, self._drawn_baseline, self._drawn_reference
+            )
+        if missed := sorted(self.random - self.drawn):
+            # Judged against the default compile above (check()).
+            verdict["missed_by_walk"] = missed
+        for index, record in records.items():
+            if not gate_random:
+                record["gated"] = False
+            result["per_output"][index] = record
+        result["draws"] = verdict
+        if gate_random:
+            result["pass"] = result["pass"] and verdict["pass"]
 
 
 def _nvidia_smi(*args: str) -> str | None:
