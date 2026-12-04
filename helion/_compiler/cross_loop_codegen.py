@@ -1558,6 +1558,12 @@ class PeerState:
     started: int = 0
     # One word per worker for CTA votes in noinline helpers.
     votes: int = 0
+    # Bounded waits (``Settings.wait_deadline_s``): word ``wait_record`` holds
+    # the device's wait record address (the launcher stores it), the next word
+    # the CTAs' claim to write the record; 0 when unbounded.  ``slot``: the
+    # state's launcher slot.
+    wait_record: int = 0
+    slot: int = 0
 
     def mailbox(self, allocation_id: int, source: object) -> str:
         """Word offset of ``source``'s slot for this launch's phase."""
@@ -1734,13 +1740,16 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
     )
     slots = {root: words + i * _PEER_SLOT_WORDS for i, root in enumerate(producers)}
     done = words + len(producers) * _PEER_SLOT_WORDS
+    # A bounded wait's record address and claim follow the done slot.
+    wait_record = done + 1 if env.settings.wait_deadline_s > 0 else 0
     state = _register_cross_loop_state(
         device_function,
         name_hint="tile_dependency_peer_state",
-        numel=str(done + 1),
+        numel=str(done + 1 + (2 if wait_record else 0)),
         dtype=torch.uint64,
         symmetric=True,
     )
+    slot = len(device_function.triton_persistent_state_specs) - 1
     ptrs = device_function.triton_persistent_state_args[-1]
     rank = device_function.new_var("tile_dependency_peer_rank", dce=True)
     bases = tuple(
@@ -1774,6 +1783,8 @@ def peer_state(device_function: DeviceFunction) -> PeerState | None:
         flag=flag,
         started=flag + 1,
         votes=flag + 1 + world_size,
+        wait_record=wait_record,
+        slot=slot,
     )
     return device_function.peer_state
 

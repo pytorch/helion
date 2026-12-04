@@ -279,6 +279,25 @@ def scatter_mask_kernel(
     return out
 
 
+@helion.kernel(autotune_effort="none", static_shapes=True, wait_deadline_s=2)
+def bounded_scalar_poll_kernel(
+    symm: torch.Tensor,
+    x: torch.Tensor,
+    group_name: hl.ProcessGroupName,
+) -> torch.Tensor:
+    """Peer loads at one element a tile: per-thread spins, no CTA vote."""
+    peers = remote_views(symm, group_name)
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        symm[tile] = x[tile]
+    for tile in hl.tile(x.size(0)):
+        acc = hl.zeros([tile], dtype=x.dtype)
+        for peer in peers:
+            acc = acc + peer[tile.begin]
+        out[tile] = acc
+    return out
+
+
 @skipIfTileIR("TileIR does not support barrier operations")
 @pytest.mark.usefixtures("fake_group")
 @instantiate_parametrized_tests
@@ -343,6 +362,64 @@ class TestInbandCodegen(TestCase):
             (line,) = (line for line in logs.output if "peers/symm " in line)
             self.assertIn(expected, line)
             self.assertEqual("_scatter_cover(" in code, variant == "")
+
+    def test_bounded_wait(self) -> None:
+        """``wait_deadline_s`` bounds each poll's CTA vote loop: a clock read on
+        its stale trips, a second CTA vote on the deadline and the record
+        writer (which traps); the per-thread spins stay as they were, and the
+        state grows by the record's address and claim, which the launcher
+        binds.  0 emits nothing; a poll outside a CTA vote is refused."""
+        world, n = 4, 4096
+        group = fake_world(world)
+        symm, x = torch.zeros(2, n)
+        codes = {}
+        for deadline in (0, 2):
+            kernel = helion.kernel(
+                pipelined_allreduce_kernel.fn,
+                autotune_effort="none",
+                static_shapes=True,
+                wait_deadline_s=deadline,
+            )
+            with cuda_metadata_trace():
+                bound = cpu_bind(kernel, (symm, x, group, "inband", world))
+                codes[deadline] = bound.to_triton_code()
+        plain, bounded = codes[0], codes[2]
+        self.assertNotIn("%globaltimer", plain)
+        self.assertNotIn("_wait_record=", plain)
+        # The clock, and the writer's 100 ms wait for the record (two reads).
+        self.assertEqual(bounded.count("%globaltimer"), 3)
+        self.assertEqual(bounded.count("trap;"), 1)
+        self.assertEqual(
+            bounded.count("bar.red.or.pred"), plain.count("bar.red.or.pred") + 1
+        )
+        self.assertEqual(bounded.count("SPIN${:uid}:"), plain.count("SPIN${:uid}:"))
+        self.assertIn("> 1908).to(tl.int32)", bounded)  # 2 s in 2**20 ns ticks
+        words = re.search(r"\(x, (\d+), torch\.uint64, True\)", plain)
+        assert words is not None
+        self.assertIn(f"(x, {int(words[1]) + 2}, torch.uint64, True)", bounded)
+        self.assertIn(f"_wait_record=(0, {words[1]})", bounded)
+        site = re.search(
+            r"@w mov\.u32 x, (\d+); @w st\.relaxed\.sys\.global\.b32 \[rec\+8\]",
+            bounded,
+        )
+        assert site is not None
+        # The writer's result goes out last: it may share t0's register, which
+        # the elapsed time reads.
+        writer = re.search(r"asm='(\{ \.reg \.pred p, w;[^']*)'", bounded)
+        assert writer is not None
+        self.assertEqual(writer[1].count("$0"), 1)
+        self.assertTrue(writer[1].endswith("DONE${:uid}: mov.u32 $0, $2; }"))
+        # The magic goes out by a release store, with no fence: one anywhere in
+        # a kernel makes ptxas keep its unused-result atomics (the tile
+        # dependency releases) as returning ATOMGs instead of REDGs.
+        self.assertNotIn("fence", writer[1])
+        self.assertIn("@w st.release.sys.global.b32 [rec], x;", writer[1])
+        self.assertRegex(
+            helion.runtime.wait_sites[int(site[1])], r"^distributed_kernels\.py:\d+$"
+        )
+        symm, x = torch.zeros(2, 256)
+        with cuda_metadata_trace(), self.assertRaises(helion.exc.BackendUnsupported):
+            cpu_bind(bounded_scalar_poll_kernel, (symm, x, group)).to_triton_code()
 
     def test_inband_gates_differ_by_their_whole_path(self) -> None:
         """Gates are keyed by their host path: a store gated on ``gates[0]``
