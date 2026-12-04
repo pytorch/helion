@@ -91,6 +91,7 @@ from .mpp_registers import GRID_TILE
 from .mpp_registers import LANE as REGISTER_LANE
 from .mpp_registers import REGISTER_LOWERING
 from .mpp_registers import grid_tiles
+from .mpp_support import mpp_preamble
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
@@ -703,25 +704,7 @@ def _generate_msl_kernel(
     # The M5's fragment atom is MPP's ``matmul2d`` (``fragment_mma``).
     if uses_mpp or nax:
         _raise_if_mpp_unsupported_device()
-        msl_parts.extend(
-            [
-                "#if !__has_include(<metal_tensor>)",
-                '#error "Helion Metal MPP lowering requires <metal_tensor>"',
-                "#endif",
-                (
-                    "#if !__has_include("
-                    "<MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>)"
-                ),
-                (
-                    '#error "Helion Metal MPP lowering requires '
-                    '<MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>"'
-                ),
-                "#endif",
-                "#include <metal_tensor>",
-                "#include <MetalPerformancePrimitives/MPPTensorOpsMatMul2d.h>",
-                "using namespace mpp::tensor_ops;",
-            ]
-        )
+        msl_parts.extend(mpp_preamble())
     phase_aliases: list[str] = []
     if REPEATED_READS_GLOBAL in fn_globals:
         _reject_aliased_updates(
