@@ -100,14 +100,20 @@ def _buffer() -> torch.Tensor:
     return words
 
 
-# _META with partition records keeping two steps a channel (a ring of depth 1):
-# after the task records, one per task, then one per worker.
+# _META with partition records keeping two steps a channel (a ring of depth 1),
+# each after its worker's or task's words.
 _RECORD = record_words(2)
-_PARTS_SECTION = _SECTION + 5 * _RECORD
+_WORKER = WORKER_WORDS + _RECORD
+_TASK = TASK_WORDS + _RECORD
+_PARTS_SECTION = 2 * _WORKER + 3 * _TASK
 _PARTS_META: TimelineMeta = {
     **_META,
     "section": _PARTS_SECTION,
-    "parts": {"first": _SECTION, "steps": 2, "depth": 1},
+    "roots": [
+        (0, 2 * _WORKER, 2, "root 0 · up  projection [lines:3-5]"),
+        (1, 2 * _WORKER + 2 * _TASK, 1, "root 1 [lines:7-9]"),
+    ],
+    "parts": {"steps": 2, "depth": 1},
 }
 
 
@@ -121,18 +127,22 @@ def _parts_buffer() -> torch.Tensor:
     t0 = 10**12
     section = words[3 * _PARTS_SECTION :][:_PARTS_SECTION]
     for worker, sm in enumerate((5, 9)):
-        section[worker * 3 : worker * 3 + 3] = torch.tensor(
+        section[worker * _WORKER : worker * _WORKER + 3] = torch.tensor(
             [(3 << 32) | sm, t0 + worker * 64, t0 + 9000]
         )
     tasks = [(0, 1000, 2000, 4000), (1, 1000, 0, 3000), (0, 5000, 5000, 8000)]
     for index, (worker, start, ready, end) in enumerate(tasks):
-        offset = 6 + index * TASK_WORDS
+        offset = 2 * _WORKER + index * _TASK
         section[offset : offset + TASK_WORDS] = torch.tensor(
             [(3 << 32) | (worker + 1), t0 + start, t0 + ready if ready else 0, t0 + end]
         )
 
     def stamp(record: int, name: str, ns: int, step: int | None = None) -> None:
-        word = _SECTION + record * _RECORD
+        """Word ``name`` of record ``record``: the tasks' (0-2), the workers' (3-4)."""
+        if record < 3:
+            word = 2 * _WORKER + record * _TASK + TASK_WORDS
+        else:
+            word = (record - 3) * _WORKER + WORKER_WORDS
         if step is None:
             word += PART_NAMES.index(name)
         else:
@@ -209,8 +219,7 @@ class TestMegakernelTimeline(TestCase):
 
     def test_partition_records(self) -> None:
         """Partition records decode to the launch's words (an older launch's
-        dropped), write out with a summary of the steps and of the gaps before
-        tasks, read back and draw."""
+        dropped), write out, read back and draw."""
         decoded = timeline.decode(_parts_buffer(), _PARTS_META)
         (launch,) = decoded.launches
         self.assertEqual((decoded.steps, decoded.depth), (2, 1))
@@ -227,28 +236,13 @@ class TestMegakernelTimeline(TestCase):
         self.assertIn("globaltimer step 1000 ns  steps 2 depth 1", text)
         self.assertIn("part 0 0 - - - - 3.500 3.600 4.100 4.200 4.600", text)
         self.assertIn("step 0 0 0 1 1.250 2.550 - - 2.608 - - 2.800", text)
-        # issue>full 1.10 / 0.058, full>mma 0.20 = 0.048 + 0.056 + 0.096 for
-        # the scaled step and 0.192, the slot freed 0.05 after the dot, the
-        # producer's waits 0.10 and 1.30.
-        self.assertIn(
-            "0     2      0.58/0.58  0.20/0.20  0.05/0.05  0.06/0.06  0.10/0.10  "
-            "0.05/0.05  0.70/0.70  root 0",
-            text,
-        )
-        # Root 1's task: from root 0's end 1.00 us, drain 0.10 + release 0.10
-        # + acquire 0.40 + take 0.30 + head 0.10.
-        self.assertIn(
-            "1     1      -  -  1.00/1.00  0.10/0.10  0.10/0.10  0.40/0.40  "
-            "0.30/0.30  0.10/0.10  root 1",
-            text,
-        )
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "k.txt")
             pathlib.Path(path).write_text(text)
             self.assertEqual(timeline.load(path), decoded)
             if importlib.util.find_spec("matplotlib") is not None:
                 image = os.path.join(directory, "k.png")
-                timeline.plot(decoded, image, view="parts")
+                timeline.plot(decoded, image)
                 self.assertGreater(os.path.getsize(image), 0)
 
     def test_sm_lanes(self) -> None:
