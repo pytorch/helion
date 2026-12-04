@@ -577,6 +577,9 @@ def _emit_stmts(
                 assert isinstance(call, ast.Call)
                 array, lane, value = (_ast_expr_to_msl(a, subs=subs) for a in call.args)
                 parts.append(f"{pad}{array}[{lane}] = {value};")
+            elif _is_call_to(call, mpp_lines.LINE_EXCHANGE_CALL):
+                assert isinstance(call, ast.Call)
+                mpp_lines.emit_line_exchange(call, parts, indent, state)
             elif _is_call_to(call, "_helion_mpp_stage"):
                 assert isinstance(call, ast.Call)
                 buf, index, value, pred = (
