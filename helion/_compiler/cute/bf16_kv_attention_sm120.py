@@ -32,16 +32,18 @@ with one launch of the standalone CuTe-DSL kernel (``sm120_bf16_kv_attention_run
 heads of a kv head as the M rows, one query position per warp, the K and V rows of a CTA's positions' key blocks
 staged through shared memory, each row computed over exactly its visible keys.
 
-Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``Lq`` a multiple of 8, at most
-65535 kv heads (the launch's grid Y), ``LK * C`` below 2^31 (the source's int32 pool row ``slot * C + col`` does
-not overflow; the runtime's byte offsets are 64-bit).  The
-caller keeps the positions below 2^30, ``col`` in ``[0, C)`` and ``q_len`` at most ``Lq`` (``sdpa_varlen``'s
-contract: the runtime writes such a ``seq_info``).
+Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``Lq`` a multiple of 8,
+``(Lq / 4 + 3 * min(64, Lq / 4)) * H_kv`` below 2^31 (the most CTAs of the launch's one-dimensional grid at any knob
+setting: 4 warps and the largest tail split; head and byte offsets are 64-bit), ``LK * C`` below 2^31 (the source's
+int32 pool row ``slot * C + col`` does not overflow; the runtime's byte offsets are 64-bit). The caller keeps the
+positions below 2^30, ``col`` in ``[0, C)`` and ``q_len`` at most ``Lq`` (``sdpa_varlen``'s contract: the runtime
+writes such a ``seq_info``).
 Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this kernel).
 
 Autotuner knobs (``BF16_KV_ATTENTION_CHOICES``): ``cute_bf16_kv_attn_bn`` (keys per block), ``cute_bf16_kv_attn_rev``
-(newest keys first), ``cute_bf16_kv_attn_warps`` (query positions per CTA) and ``cute_bf16_kv_attn_ctas`` (the CTAs
-per SM the launch declares to ptxas, which caps the registers per thread).
+(newest keys first), ``cute_bf16_kv_attn_warps`` (query positions per CTA), ``cute_bf16_kv_attn_ctas`` (the CTAs
+per SM the launch declares to ptxas, which caps the registers per thread) and ``cute_bf16_kv_attn_tail`` (the last
+position groups of each kv head that split their keys across a CTA's warps).
 """
 
 from __future__ import annotations
@@ -97,8 +99,13 @@ _HEAD_DIM = 128
 _GROUPS = 16
 # The source computes the pool row ``slot * C + col`` in int32 (the runtime's byte offsets are 64-bit).
 _MAX_POOL_ROWS = 1 << 31
-# The runtime launches grid [query blocks, H_kv, 1]; CUDA caps grid Y at 65535.
-_MAX_KV_HEADS = 65535
+# The runtime launches a one-dimensional grid of (Lq / warps + 3 * min(tail, Lq / warps)) * H_kv CTAs (tail-split
+# units take 4 CTAs each); CUDA caps grid X at 2^31 - 1. The matcher bounds it for every knob setting: 4 warps, the
+# largest tail.
+_MAX_GRID_X = (1 << 31) - 1
+_MAX_TAIL = max(
+    cast("int", t) for t in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_tail"]
+)
 
 
 class _Proof(KvAttentionProof):
@@ -256,8 +263,8 @@ def match_bf16_kv_attention_sm120(
     hkv, groups, lq, d = cast("tuple[int, int, int, int]", qs)
     if lq <= 0 or lq % 8:
         return None
-    if hkv > _MAX_KV_HEADS:
-        log.debug("%d kv heads exceed the launch's grid Y", hkv)
+    if (lq // 4 + 3 * min(_MAX_TAIL, lq // 4)) * hkv > _MAX_GRID_X:
+        log.debug("%d kv heads of %d query rows exceed the launch's grid X", hkv, lq)
         return None
     lk, columns = proof.constants["LK"], proof.constants["C"]
     if lk <= 0 or columns <= 0 or lk * columns >= _MAX_POOL_ROWS:
@@ -320,6 +327,8 @@ class Bf16KvAttentionPlan:
     warps: int
     # the CTAs per SM the launch declares to ptxas (``min_blocks_per_mp``)
     ctas: int
+    # the last position groups of each kv head that run as tail-split CTAs
+    tail: int
     # ``Settings.fast_math``: exp2 may flush results below the normal fp32 range (``ex2.approx.ftz``)
     fast_math: bool
 
@@ -352,6 +361,7 @@ def plan_bf16_kv_attention_sm120(
         cast("bool", knobs["cute_bf16_kv_attn_rev"]),
         cast("int", knobs["cute_bf16_kv_attn_warps"]),
         cast("int", knobs["cute_bf16_kv_attn_ctas"]),
+        cast("int", knobs["cute_bf16_kv_attn_tail"]),
         env.settings.fast_math,
     )
 
@@ -379,7 +389,7 @@ def codegen_bf16_kv_attention(cg: GenerateAST) -> bool:
         wrapper["attn_scale_name"] = df.literal_expr(m.scale)
         names.append("attn_scale_name")
     wrapper.update(window=m.window, lk=m.lk, columns=m.columns, hkv=m.hkv, lq=m.lq, bn=plan.bn, rev=plan.rev,
-                   warps=plan.warps, ctas=plan.ctas, fast_math=plan.fast_math)  # fmt: skip
+                   warps=plan.warps, ctas=plan.ctas, tail=plan.tail, fast_math=plan.fast_math)  # fmt: skip
     codegen_state = cute_codegen_state(cg)
     codegen_state.wrapper_plans.append(wrapper)
     df.placeholder_args.update(cast("str", wrapper[name]) for name in names)
