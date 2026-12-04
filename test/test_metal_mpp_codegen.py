@@ -653,6 +653,68 @@ def bmm_no_acc(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+class TestMppElementRuns(unittest.TestCase):
+    """An element loop that ends in a store, other than a tile store, writes
+    it four slots at a time: each slot's value, offset and mask are captured,
+    then one vector store writes the run where all four store, to
+    consecutive elements from an aligned address, and each slot stores alone
+    otherwise."""
+
+    def _msl(self, out_dtype: torch.dtype, kernel=mm_store) -> str:
+        h = torch.float16
+        x, y = torch.randn(80, 96).to(h), torch.randn(96, 72).to(h)
+        args = (
+            (x, y)
+            if kernel is mm_store_masked
+            else (x, y, torch.empty(80, 72, dtype=out_dtype))
+        )
+        return render_msl(kernel, args, _STORE_CONFIG)
+
+    def test_runs(self) -> None:
+        """A bfloat output from half inputs (no tile store): the run's vector
+        store, its tests and the per-slot fallback, fully unrolled."""
+        msl = self._msl(torch.bfloat16)
+        self.assertIn("for (ushort _ej = 0; _ej < _mpp_slots; _ej += 4) {", msl)
+        self.assertIn("using _rs_t = bfloat;", msl)
+        self.assertIn("_rs_o[3] == _rs_o[0] + 3", msl)
+        self.assertIn("((ulong)(out + _rs_o[0]) & (sizeof(_rs_v) - 1)) == 0", msl)
+        self.assertIn(
+            "*(device vec<_rs_t, 4>*)(out + _rs_o[0]) = "
+            "vec<_rs_t, 4>(_rs_v[0], _rs_v[1], _rs_v[2], _rs_v[3]);",
+            msl,
+        )
+        self.assertIn("if (_rs_k[_er]) out[_rs_o[_er]] = _rs_v[_er];", msl)
+        self.assertIn("} while (false);", msl)
+        # The slots the runs were planned on (80 x 72 over 32 x 64 tiles of
+        # four SIMD groups: 16 a thread), and every loop of the run unrolled:
+        # its arrays stay in registers.
+        lines = [line.strip() for line in msl.splitlines()]
+        head = lines.index("for (ushort _ej = 0; _ej < _mpp_slots; _ej += 4) {")
+        self.assertEqual(lines[head - 2], "constexpr ushort _mpp_slots = 16;")
+        self.assertEqual(lines[head - 1], "#pragma clang loop unroll(full)")
+        end = lines.index("#pragma clang loop unroll(full)", head + 1)
+        self.assertTrue(lines[end + 1].startswith("for (ushort _er = 0; _er < 4;"))
+        fallback = next(
+            i
+            for i, line in enumerate(lines)
+            if line.startswith("for (ushort _er = 0; _er < 4; _er++) if")
+        )
+        self.assertEqual(lines[fallback - 1], "#pragma clang loop unroll(full)")
+
+    def test_masked(self) -> None:
+        """A store under a mask of its own captures the mask as the slot's."""
+        msl = self._msl(torch.float16, mm_store_masked)
+        self.assertRegex(msl, r"_rs_k\[_er\] = \(.+\);")
+        self.assertNotIn("_rs_k[_er] = true;", msl)
+
+    def test_tile_store_keeps_its_form(self) -> None:
+        """A tile store writes the cooperative tensor with one store, not
+        runs."""
+        msl = self._msl(torch.float16)
+        self.assertIn("_mpp_store0.store(_mpp_store0_view);", msl)
+        self.assertNotIn("_rs_", msl)
+
+
 class TestMppFreshResults(unittest.TestCase):
     """A matmul with no acc, a per-K-tile product or a whole-K op, writes a
     fresh cooperative tensor: its op multiplies (``mode::multiply``) with no

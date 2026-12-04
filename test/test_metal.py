@@ -101,10 +101,11 @@ def _get_msl(kernel: helion.Kernel, args: tuple[object, ...]) -> str:
 
 def _element_loops(msl: str) -> list[str]:
     """The text of each MPP element loop: its unrolled loop over the element
-    slots, ``for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {``, through its
-    closing brace."""
+    slots, ``for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {`` (or, for a
+    loop that stores runs of slots, ``_ej += 4``), through its closing
+    brace."""
     loops = []
-    header = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
+    header = r"for \(ushort (_e[ij]) = 0; \1 < _mpp_slots; \1(?:\+\+| \+= 4)\) \{"
     for match in re.finditer(header, msl):
         depth, end = 1, match.end()
         while depth:
