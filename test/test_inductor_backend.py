@@ -100,6 +100,7 @@ from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.codegen.kernel import stock_persistent_variant
 from helion.inductor.lowering.mm import register_mm
+from helion.inductor.support import MIX_ORDER_REDUCTION
 import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
@@ -5915,7 +5916,16 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             "combo_kernels": ("combo_kernels", {"combo_kernels": True}),
         }[case]
         with config.patch(patches):
-            self.assertUnsupported(names, fn, *args)
+            if case == "combo_kernels" and MIX_ORDER_REDUCTION is not None:
+                # From PyTorch 2.17 on Inductor groups no node of a backend
+                # without foreach kernels into a combo kernel
+                # (https://github.com/pytorch/pytorch/pull/207501, which
+                # landed with the mix-order feature): each output is a Helion
+                # kernel of its own.
+                sources = self.compile(fn, *args)
+                self.assertEqual(len(sources), 2)
+            else:
+                self.assertUnsupported(names, fn, *args)
 
     @looped
     def test_broadcast_reduction(self):

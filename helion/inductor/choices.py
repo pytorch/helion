@@ -53,6 +53,7 @@ from .codegen.kernel import HelionKernel
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
+from .support import MIX_ORDER_REDUCTION
 from .support import mix_order_split
 from .support import names_rdim
 from .support import numerics_modes
@@ -1489,18 +1490,52 @@ class HelionChoices(InductorChoices):
         in its reduction over r, sum(grad * w * x, -1), and in its weight's
         gradient, sum(grad * x * rstd, 0), over x: unfused, the second reads
         them again. Inductor's check (MixOrderReduction.can_fuse()), which
-        it applies to its Triton kernels only: sibling reductions that read a
-        common buffer in full, one over a contiguous r of up to 16384, the
+        before PyTorch 2.17 it applies to its Triton kernels only: sibling
+        reductions that read a common buffer in full, one over a contiguous
+        r of up to 16384, the
         other a sum or product in a float dtype, over enough data that the
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions: an rdim Helion reads as one block (names_rdim()) and a
-        split of x that divides it (mix_order_split()). Neither node may
-        already be in a mix-order kernel, nor may the node that is not
-        contiguous (FusedMixOrderReductions' node2) hold a producer of its
-        reductions (holds_reduction_prologue())."""
+        conditions (takes_mix_order_pair()): an rdim Helion reads as one
+        block (names_rdim()) and a split of x that divides it
+        (mix_order_split()). Neither node may already be in a mix-order
+        kernel, nor may the node that is not contiguous
+        (FusedMixOrderReductions' node2) hold a producer of its reductions
+        (holds_reduction_prologue())."""
+        if MIX_ORDER_REDUCTION is not None:
+            # Inductor's check, from PyTorch 2.17 on: it reads a feature that
+            # HelionScheduling declares and ends by asking the scheduling for
+            # Helion's conditions (can_fuse_mix_order()), which begin with
+            # mix_order_candidates(). The device and the backend are asked
+            # here so that a pair of Inductor's Triton kernels, on CUDA or
+            # on XPU, is never Helion's.
+            device = node1.get_device()
+            return (
+                device is not None
+                and device.type == "cuda"
+                and inductor_config.cuda_backend == "helion"
+                and MixOrderReduction.can_fuse(node1, node2)
+            )
+        if not HelionChoices.mix_order_candidates(node1, node2):
+            return False
+        # Inductor's check before that, whose gate on the Triton backend
+        # (_is_gpu_triton_backend()) is all that keeps it from Helion's
+        # kernels.
+        with inductor_config.patch(cuda_backend="triton"):
+            if not MixOrderReduction.can_fuse(node1, node2):
+                return False
+        return HelionChoices.takes_mix_order_pair(node1, node2)
+
+    @staticmethod
+    def mix_order_candidates(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Whether node1 and node2 are reductions of Helion's CUDA backend,
+        neither already in a mix-order kernel: what mix_order_reductions()
+        asks before Inductor's check, and from PyTorch 2.17 on what
+        can_fuse_mix_order() asks at the end of it."""
         device = node1.get_device()
-        if not (
+        return (
             node1.is_reduction()
             and node2.is_reduction()
             and device is not None
@@ -1511,14 +1546,17 @@ class HelionChoices(InductorChoices):
                 for node in (node1, node2)
                 for n in node.get_nodes()
             )
-        ):
-            return False
-        # Inductor's check, whose gate on the Triton backend
-        # (_is_gpu_triton_backend()) is all that keeps it from Helion's
-        # kernels.
-        with inductor_config.patch(cuda_backend="triton"):
-            if not MixOrderReduction.can_fuse(node1, node2):
-                return False
+        )
+
+    @staticmethod
+    def takes_mix_order_pair(
+        node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Helion's conditions on a pair of candidates
+        (mix_order_candidates()) that passes Inductor's check, as
+        mix_order_reductions() lists them."""
+        device = node1.get_device()
+        assert device is not None
         contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
         if holds_reduction_prologue(node2 if contiguous is node1 else node1):
             return False
@@ -1578,10 +1616,12 @@ class HelionChoices(InductorChoices):
         """InductorChoices.score_fusion(), which ranks a mix-order pair
         (mix_order_reductions()) by the elements of its array, as Inductor
         ranks its Triton pairs (MixOrderReduction.get_fusion_score()), with
-        the template and node-type scores Inductor gives them. Its
+        the template and node-type scores Inductor gives them. Before
+        PyTorch 2.17, where InductorChoices does not know the pair, its
         buffer-overlap score stays the one InductorChoices computed, where
         Inductor's score_fusion_memory() gives such a pair 0: it only breaks
-        ties of the memory score."""
+        ties of the memory score. From 2.17 on InductorChoices scores the
+        pair itself, with that 0, and the replacement changes nothing."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
@@ -63,6 +64,14 @@ def names_rdim(rnumel: sympy.Expr) -> bool:
         return False
     size = int(rnumel)
     return size >= 16 or size == next_power_of_2(size)
+
+
+# The feature Inductor's mix-order check reads from PyTorch 2.17 on
+# (https://github.com/pytorch/pytorch/pull/207497); None in the releases
+# whose check asks for the Triton backend by name.
+MIX_ORDER_REDUCTION: BackendFeature | None = getattr(
+    BackendFeature, "MIX_ORDER_REDUCTION", None
+)
 
 
 def mix_order_split(xnumel: int, device: torch.device) -> int | None:
