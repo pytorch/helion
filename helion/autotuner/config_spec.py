@@ -1355,6 +1355,13 @@ class ConfigSpec:
         # need no alignment guard, so ``cute_store_packet_tiers`` reads off
         # there too (``aligned_row_multiples``).
         self.cute_store_tier_row_multiples: dict[int, int] = {}
+        # Set by DeviceIR analysis: whether a load or store goes through a
+        # stack tensor of a packet dtype (``hl.stacktensor_like``: an address
+        # read on the device), in a kernel with static shapes,
+        # ``index_dtype=torch.int32`` and no matmul.  The search then gives
+        # the configs it decodes ``cute_pointer_packets`` where they have
+        # vector lanes (``pointer_packets.has_device_pointer_accesses``).
+        self.cute_pointer_packet_sites = False
         # Set by DeviceIR analysis: the names (``MemoryOpFact.tensor_name``)
         # of the stored tensors whose base is on no 16-byte boundary, none in
         # a kernel with a matmul.  Config normalization reads

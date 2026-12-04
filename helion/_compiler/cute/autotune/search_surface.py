@@ -24,6 +24,7 @@ from .... import _compat
 from ...._utils import next_power_of_2
 from ...._utils import prev_power_of_2
 from ...._utils import widest_halvable
+from ....autotuner.block_id_sequence import flattened_entries
 from ....autotuner.compiler_refinement import compiler_refinement_policy
 from ....autotuner.config_fragment import BooleanFragment
 from ....autotuner.config_fragment import ConfigSpecFragment
@@ -239,6 +240,7 @@ from .config_keys import CUTE_GDN_RECURRENCE_STAGES_KEY
 from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
+from .config_keys import CUTE_POINTER_PACKETS_KEY
 from .config_keys import CUTE_TOPK_CHOICES
 from .config_keys import DIRECT_INDEXED_PACKETS_KEY
 from .config_keys import EARLY_INDEXED_INPUT_KEY
@@ -3449,6 +3451,63 @@ def open_load_hint_forms(config: dict[str, object]) -> None:
             config[key] = True
 
 
+def _normalize_cute_pointer_packets(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_pointer_packets`` is a boolean, absent meaning False: a config
+    saved before the knob existed renders the element loads and stores of a
+    stack tensor it was tuned with.  It is not in the flat search layout: a
+    config with the knob off renders the scalar loop inside the same lanes,
+    which the packets replace wherever they apply, so a searched boolean
+    would only repeat slower code.  ``open_pointer_packets`` sets it on the
+    configs the search decodes."""
+    if CUTE_POINTER_PACKETS_KEY not in config:
+        return
+    value = config[CUTE_POINTER_PACKETS_KEY]
+    if type(value) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_POINTER_PACKETS_KEY} must be a boolean")
+        value = False
+    config[CUTE_POINTER_PACKETS_KEY] = value
+
+
+def has_vector_lanes(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` gives a lane loop more than one element: an entry
+    above 1 among its ``cute_vector_widths``.
+
+    The entries are read as ``normalize`` flattens them
+    (``flattened_entries``), because a decoded config can hold them in any
+    spelling ``normalize`` takes: an override (``autotune_config_overrides``)
+    is laid over the config as its author wrote it, before ``normalize``
+    runs.  A scalar, a tuple and a nested list that name the same widths
+    are the same lanes, so the knobs that follow the lanes
+    (``open_pointer_packets``) come out the same for each.  An entry counts
+    as the lane loops read it: any ``int`` above 1."""
+    return any(
+        isinstance(width, int) and width > 1
+        for width in flattened_entries(config.get("cute_vector_widths"))
+    )
+
+
+def open_pointer_packets(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Give a config decoded from the flat search layout the packet form of
+    its stack tensor accesses (``cute_pointer_packets``) when the kernel has
+    such an access (``ConfigSpec.cute_pointer_packet_sites``: a kernel with
+    static shapes, ``index_dtype=torch.int32`` and no matmul) and the config
+    has vector lanes to move it with.
+
+    With the knob off the lanes of a stack tensor are single elements at
+    every ``cute_vector_widths``, so a search over the lane layout of a
+    gather or scatter through device addresses timed one element per
+    transaction whatever it chose.  The knob picks no layout of its own: the
+    lanes, their threads and their tiles are the config's, and a packet is
+    taken only where its address checks pass at run time.  Only decoded
+    configs are touched: a config given to ``normalize`` (a saved or pinned
+    one) keeps what it names, so it renders the code it was tuned with."""
+    if config_spec.cute_pointer_packet_sites and has_vector_lanes(config):
+        config[CUTE_POINTER_PACKETS_KEY] = True
+
+
 def reopen_load_hint_forms(
     config: dict[str, object], overrides: Mapping[str, object]
 ) -> None:
@@ -3471,6 +3530,24 @@ def reopen_load_hint_forms(
             config[key] = True
         else:
             config.pop(key, None)
+
+
+def reopen_pointer_packets(
+    config_spec: ConfigSpec,
+    config: dict[str, object],
+    overrides: Mapping[str, object],
+) -> None:
+    """``open_pointer_packets`` again for a decoded config whose
+    ``cute_vector_widths`` an override (``autotune_config_overrides``)
+    replaced: the knob follows the lanes the config runs with, not the
+    sampled ones the override threw away, so every candidate of a search
+    with fixed widths moves a stack tensor's rows the same way (the default
+    candidate, sampled without lanes, included).  A knob the overrides name
+    themselves stays as they set it."""
+    if "cute_vector_widths" not in overrides or CUTE_POINTER_PACKETS_KEY in overrides:
+        return
+    config.pop(CUTE_POINTER_PACKETS_KEY, None)
+    open_pointer_packets(config_spec, config)
 
 
 def _normalize_cute_bool_byte_packets(
@@ -5406,6 +5483,7 @@ def normalize_knobs(
     )
     _normalize_accumulate_stores_sink(config, fix_invalid=fix_invalid)
     _normalize_cute_load_hint_forms(config, fix_invalid=fix_invalid)
+    _normalize_cute_pointer_packets(config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -7980,6 +8058,7 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
         if config.get(key) is None:
             config.pop(key, None)
     open_load_hint_forms(config)
+    open_pointer_packets(config_spec, config)
 
 
 # ``load_eviction_policies`` values of the CuTe loads.  "first"/"last" lower to
@@ -8480,6 +8559,7 @@ class CuteSearchSurface(BackendSearchSurface):
     ) -> None:
         prepare_override_normalization(config_spec, config, overrides)
         reopen_load_hint_forms(config, overrides)
+        reopen_pointer_packets(config_spec, config, overrides)
         # The partition, then a page order, which the partition must
         # run, then a depth of the raw V ring, which the partition's CTA
         # must hold, and its count in tiles, then the spare warp's look,

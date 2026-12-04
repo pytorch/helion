@@ -198,6 +198,7 @@ class Config(Mapping[str, object]):
         cute_wide_packet_hints: bool | None = None,
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
+        cute_pointer_packets: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
@@ -694,6 +695,43 @@ class Config(Mapping[str, object]):
                 always have. The autotuner neither searches nor sets it: the
                 hinted 2-byte load costs instructions of its own and has
                 measured slower than the plain one.
+            cute_pointer_packets: Move the elements of a stack tensor
+                (``hl.stacktensor_like``: rows at addresses the kernel reads
+                on the device) in packets where a vector lane loop walks them
+                (``cute_vector_widths``), as the lanes of an ordinary tensor
+                already move: loads and stores of up to 16 bytes instead of
+                one per element. Nothing is known about such an address when
+                the kernel is compiled, so what an ordinary tensor has proofs
+                for is checked at run time, for the lanes of one thread at a
+                time: the address is a multiple of the packet's bytes, and
+                the bytes a store writes are apart from the bytes of every
+                other access of the loop that no proof separates from it.
+                Two accesses that each move those lanes as one aligned
+                packet of the same size are the same bytes or apart, so the
+                second check is skipped for a packet that is loaded before
+                it is stored and for two packets stored one after the
+                other: there the packets do what the elements do. (A packet
+                loaded after a store of the loop keeps the check.) Lanes
+                that fail a check are moved one element at a time, as
+                before; under ``cute_store_packet_tiers`` a store that is
+                not aligned to its packet takes narrower packets first.
+                Values and their order are unchanged. Off by default: the
+                lanes of a stack tensor then load and store single elements,
+                as they always have. The autotuner sets it on every config
+                it tries that gives vector lanes to a kernel with an access
+                of a stack tensor whose elements those lanes pack (16- and
+                32-bit floats and 32-bit integers), a kernel with a matrix
+                multiply apart; where the lane loop of such a config takes
+                no packets (another access of the loop keeps it scalar) the
+                option changes nothing. A load of unsigned 32-bit integers
+                keeps its element loads: the backend reads one as the signed
+                integer of its width. It acts in a
+                kernel with static shapes whose index type is ``torch.int32``
+                (``index_dtype``, declared or chosen for the arguments) only:
+                under ``static_shapes=False`` or another index type, 64-bit or
+                narrower (which the backend widens to 32 bits), the autotuner
+                does not set it, and the lanes of a stack tensor
+                keep their element loads and stores under every config.
             cute_pdl: Launch the kernel as a programmatic dependent of the
                 previous kernel in the stream: its launch and prologue overlap
                 that kernel's tail and it waits (``griddepcontrol.wait``) ahead
@@ -960,6 +998,7 @@ class Config(Mapping[str, object]):
             "cute_wide_packet_hints": cute_wide_packet_hints,
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
+            "cute_pointer_packets": cute_pointer_packets,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
@@ -1311,6 +1350,10 @@ class Config(Mapping[str, object]):
     @property
     def cute_narrow_load_hints(self) -> bool:
         return self.config.get("cute_narrow_load_hints") is True
+
+    @property
+    def cute_pointer_packets(self) -> bool:
+        return self.config.get("cute_pointer_packets") is True
 
     @property
     def cute_exact_div_form(self) -> CuteExactDivFormLiteral:

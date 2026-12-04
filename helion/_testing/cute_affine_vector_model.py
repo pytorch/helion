@@ -65,6 +65,11 @@ class Pointer:
         self.stats["scalar_stores"] += 1
         self.values[self.offset] = float(value)
 
+    def toint(self) -> int:
+        # The address in bytes, for pointers into one list of fp32 elements
+        # (the memory a device pointer's tests address).
+        return 4 * self.offset
+
 
 class Tensor(SimpleNamespace):
     def __getitem__(self, index: int) -> Float32:
@@ -122,6 +127,7 @@ def rewrite(
     builtin_abs: bool = True,
     store_tiers: bool = False,
     register_tensors: bool = False,
+    device_pointers: bool = False,
 ) -> tuple[ast.Module, int]:
     tree = ast.parse(source)
     function = tree.body[0]
@@ -144,6 +150,7 @@ def rewrite(
         )
         if register_tensors
         else frozenset(),
+        device_pointers=device_pointers,
     )
     function.body = rewriter.body(function.body)
     return ast.fix_missing_locations(tree), rewriter.changed

@@ -280,6 +280,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_wide_packet_hints",
     "cute_scalar_load_hints",
     "cute_narrow_load_hints",
+    "cute_pointer_packets",
 )
 # The knobs that carry ``load_eviction_policies`` onto load forms which
 # dropped them before the knob existed: the L2 policies on 32-byte packets
@@ -291,6 +292,9 @@ CUTE_LOAD_HINT_FORM_KEYS: tuple[str, ...] = (
     "cute_scalar_load_hints",
     "cute_narrow_load_hints",
 )
+# The packet form of the accesses through a device pointer (a stack tensor's
+# lanes), which were single elements before the knob existed.
+CUTE_POINTER_PACKETS_KEY = "cute_pointer_packets"
 # Launch geometry knobs: never implicit defaults (a pinned config keeps them).
 CUTE_LAUNCH_KEYS: tuple[str, ...] = (
     "cute_cluster_n",
