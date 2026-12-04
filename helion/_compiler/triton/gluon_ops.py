@@ -568,6 +568,159 @@ def _register_dot(
     return mma_v2(a, b, acc, precision, _semantic=_semantic)
 
 
+# A register ring dot (``gluon_ring.RingLowering._ring_register_dot``) splits its
+# K step across the body's warps: warp q multiplies the step's K sub-block q
+# (whole 128-byte column chunks of each slot, in place: a slot of a 128-byte
+# swizzled box lands chunk after chunk, and its view as [WK, rows, K / WK]
+# takes chunks q, q + WK, ... as sub-block q), so no warp re-reads another's
+# operand; the sub-block products are summed once, after the K loop.
+
+
+@gluon.constexpr_function
+def _ksplit_layout(WK, M, N, num_warps):
+    """mma.sync's encoding of a [WK, M, N] K-split accumulator: a K sub-block a
+    warp group, the rest of the warps on M's 16-row then N's 8-column tiles
+    (replicating past them, as Triton's layouts do)."""
+    rest, wm = num_warps // WK, 1
+    while wm * 2 <= rest and M % (32 * wm) == 0:
+        wm *= 2
+    return gl.NVMMADistributedLayout([2, 0], [WK, wm, rest // wm], [1, 16, 8])
+
+
+@gluon.constexpr_function
+def _ksplit_rows(shape):
+    return math.prod(shape[:-1])
+
+
+@gluon.jit
+def ksplit_zeros(M: gl.constexpr, N: gl.constexpr, WK: gl.constexpr):
+    """A K-split accumulator, zero."""
+    return gl.zeros([WK, M, N], gl.float32, _ksplit_layout(WK, M, N, gl.num_warps()))  # pyrefly: ignore [bad-argument-count]
+
+
+@gluon.jit
+def ksplit_slot(slot, WK: gl.constexpr, TRANSPOSED: gl.constexpr):  # pyrefly: ignore [bad-function-definition]
+    """A ring slot of rows x K (K contiguous, 128-byte swizzle: its box lands
+    in 128-byte column chunks one after another) as ``WK`` K sub-blocks
+    [WK, rows, K / WK]; ``TRANSPOSED`` (a B operand): [WK, K / WK, rows]."""
+    ROWS: gl.constexpr = _ksplit_rows(slot.shape)  # pyrefly: ignore [bad-assignment]
+    COLS: gl.constexpr = slot.shape[-1]
+    LAYOUT: gl.constexpr = gl.NVMMASharedLayout(  # pyrefly: ignore [bad-assignment]
+        128, slot.dtype.primitive_bitwidth, rank=3
+    )
+    view = reinterpret(slot, slot.dtype, [WK, ROWS, COLS // WK], LAYOUT)  # pyrefly: ignore [bad-argument-count]
+    if TRANSPOSED:
+        view = view.permute((0, 2, 1))
+    return view
+
+
+@gl_builtin
+def ksplit_value(x, WK, TRANSPOSED, _semantic: Any = None):
+    """A register operand [M, K] as ``ksplit_slot`` splits a slot's K:
+    [WK, M, K / WK], sub-block q the 128-byte column chunks q, q + WK, ...;
+    ``TRANSPOSED`` (a B operand [K, N]): [WK, K / WK, N].  (A plain load's
+    slot is read first.)"""
+    WK, TRANSPOSED = map(tl.core._unwrap_if_constexpr, (WK, TRANSPOSED))
+    x = _loaded(x, _semantic)
+    rows, cols = (int(tl.core._unwrap_if_constexpr(s)) for s in x.shape)
+    k = rows if TRANSPOSED else cols
+    chunk = 1024 // x.dtype.primitive_bitwidth  # a 128-byte column chunk
+    chunks = k // WK // chunk  # a sub-block's
+    if TRANSPOSED:
+        x = gl.reshape(x, [chunks, WK, chunk, cols], _semantic=_semantic)
+        x = gl.permute(x, (1, 0, 2, 3), _semantic=_semantic)
+        return gl.reshape(x, [WK, rows // WK, cols], _semantic=_semantic)
+    x = gl.reshape(x, [rows, chunks, WK, chunk], _semantic=_semantic)
+    x = gl.permute(x, (2, 0, 1, 3), _semantic=_semantic)
+    return gl.reshape(x, [WK, rows, cols // WK], _semantic=_semantic)
+
+
+@gl_builtin
+def ksplit_read(slot, M, N, WK, LHS, TRANSPOSED, _semantic: Any = None):
+    """A ring slot read straight into the register layout whose ``ksplit_value``
+    (after ``TRANSPOSED``, the dot's view of the value) is the K-split dot's
+    operand layout (``LHS``: A, else B): elementwise ops between the read and
+    the dot keep it, and the dot takes the value with no conversion.  The
+    slot holds the operand ([M, K] for A, [K, N] for B), transposed if
+    ``TRANSPOSED``, beside unit dimensions."""
+    M, N, WK, LHS, TRANSPOSED = map(
+        tl.core._unwrap_if_constexpr, (M, N, WK, LHS, TRANSPOSED)
+    )
+    shape = [int(tl.core._unwrap_if_constexpr(d)) for d in slot.shape]
+    dims = [i for i, d in enumerate(shape) if d != 1]
+    rows, cols = (shape[i] for i in dims)
+    k = (cols if TRANSPOSED else rows) if not LHS else (rows if TRANSPOSED else cols)
+    chunk = 1024 // slot.dtype.primitive_bitwidth
+    k_width = 32 // slot.dtype.primitive_bitwidth
+    operand = gl.DotOperandLayout(
+        0 if LHS else 1, _ksplit_layout(WK, M, N, _semantic._warps()), k_width
+    )
+    linear = tl.core._unwrap_if_constexpr(
+        _semantic.to_linear_layout(
+            operand, [WK, M, k // WK] if LHS else [WK, k // WK, N]
+        )
+    )
+
+    def place(basis: list[int]) -> list[int]:
+        """An operand coordinate (sub-block, row / K, K / column) in the slot."""
+        q, i, j = basis
+        rest, kk = (i, j) if LHS else (j, i)
+        index = ((kk // chunk) * WK + q) * chunk + kk % chunk
+        pair = (rest, index) if LHS else (index, rest)
+        pair = pair[::-1] if TRANSPOSED else pair
+        out = [0] * len(shape)
+        out[dims[0]], out[dims[1]] = pair
+        return out
+
+    layout = gl.DistributedLinearLayout(
+        [place(b) for b in linear.reg_bases],
+        [place(b) for b in linear.lane_bases],
+        [place(b) for b in linear.warp_bases],
+        [place(b) for b in linear.block_bases],
+        shape,
+    )
+    return slot.load(layout, _semantic=_semantic)
+
+
+@gl_builtin
+def ksplit_mma(a, b, acc, _semantic: Any = None):
+    """``acc`` + the K sub-blocks' products: each warp group's mma.sync over its
+    sub-block of ``a`` [WK, M, k] and ``b`` [WK, k, N] (a shared operand read in
+    its operand layout)."""
+    layout = acc.type.layout
+    k_width = nvidia_helpers.tl_dot_mma_sync_k_width(a.type, b.type)
+    a, b = _semantic.convert_layouts(
+        [(x, gl.DotOperandLayout(i, layout, k_width)) for i, x in enumerate((a, b))]
+    )
+    return mma_v2(a, b, acc, None, _semantic=_semantic)
+
+
+@gluon.constexpr_function
+def _fold_layout(WK, M, N, num_warps):
+    """Each thread holding every K sub-block's value of its outputs."""
+    tn = min(N, 32)
+    return gl.BlockedLayout([WK, 1, 1], [1, 32 // tn, tn], [1, num_warps, 1], [2, 1, 0])
+
+
+@gluon.jit
+def ksplit_fold(acc, init, INIT: gl.constexpr):  # pyrefly: ignore [bad-function-definition]
+    """A K-split accumulator's sum over its sub-blocks, in sub-block order,
+    through shared memory (plus ``init`` if ``INIT``)."""
+    WK: gl.constexpr = acc.shape[0]
+    M: gl.constexpr = acc.shape[1]
+    N: gl.constexpr = acc.shape[2]
+    buffer = gl.allocate_shared_memory(
+        gl.float32, [WK, M, N], gl.SwizzledSharedLayout(1, 1, 1, [2, 1, 0])
+    )
+    buffer.store(acc)
+    gl.barrier()
+    result = gl.sum(buffer.load(_fold_layout(WK, M, N, gl.num_warps())), axis=0)  # pyrefly: ignore [bad-argument-count]
+    gl.barrier()
+    if INIT:
+        result = result + gl.convert_layout(init, result.type.layout)
+    return result
+
+
 @gluon.constexpr_function
 def _float_view(dtype, fmt):
     """The float dtype whose bits an integer-stored operand of format ``fmt``
@@ -1871,6 +2024,41 @@ def tmem_dot_supported(device_function: DeviceFunction, node: torch.fx.Node) -> 
             a_ty, b_ty, warps, precision, None, None
         )
     )
+
+
+def ring_register_dot_supported(
+    device_function: DeviceFunction, node: torch.fx.Node
+) -> bool:
+    """Whether a dot below tcgen05's floor issues from the body as mma.sync on
+    its ring slots (``gluon_ring.RingLowering._ring_register_dot``): one 16-bit
+    float dtype, fp32 or no accumulator, no ``addmm`` scaling, rank 2, M a
+    multiple of mma.sync's 16 rows, N of its 8 columns, K of its 16; any other
+    dot tcgen05 does not take keeps the plain register path."""
+    if node.target is dot_scaled or tmem_dot_supported(device_function, node):
+        return False
+    a, b = (
+        cast("torch.fx.Node", node.args[i]).meta["val"]
+        for i in matmul_operand_positions()[node.target]
+    )
+    acc = _accumulator(node)
+    if (
+        node.kwargs.get("alpha", 1) != 1
+        or node.kwargs.get("beta", 1) != 1
+        or a.dtype != b.dtype
+        or a.dtype not in (torch.bfloat16, torch.float16)
+        or a.ndim != 2
+        or b.ndim != 2
+        or (acc is not None and not isinstance(acc, torch.fx.Node))
+        or (
+            isinstance(acc, torch.fx.Node)
+            and {acc.meta["val"].dtype, node.meta["val"].dtype} != {torch.float32}
+        )
+        or node.meta["val"].dtype != torch.float32
+        or padded_k(node) is not None
+    ):
+        return False
+    (m, k), (_, n) = (concrete_extents(t.shape) for t in (a, b))
+    return m % 16 == 0 and n % 8 == 0 and k % 16 == 0
 
 
 def resident(device_function: DeviceFunction, node: torch.fx.Node) -> bool:
