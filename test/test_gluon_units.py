@@ -1262,6 +1262,42 @@ class TestTmemPrefetch(TestCase):
         self.assertIn("tail_buffers(w_ring_desc, 8, 128, 64)", code)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_tile_count_takes_exactly_that_many(self) -> None:
+        """A tile count takes exactly that many steps (0: none, dropped as an
+        all-off entry); the count True resolves to (14 of 16 steps here) emits
+        True's code. A count past what fits (15) or the loop's steps (17), a
+        negative one or a non-integer is an invalid config."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        w = torch.empty([256, 1024], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            bound = scale_then_wx.bind((x, w))
+            spec = bound.config_spec
+            for entry, kept in (([5], True), ([0], False)):
+                config = self._ring(bound, cross_loop_tmem_prefetch=entry).config
+                spec.normalize(config)
+                self.assertEqual("cross_loop_tmem_prefetch" in config, kept)
+            code = bound.to_triton_code(
+                self._ring(bound, cross_loop_tmem_prefetch=[True])
+            )
+            self.assertEqual(
+                bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[14])),
+                code,
+            )
+            five = bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[5]))
+            for entry in ([15], [17]):
+                with self.assertRaises(helion.exc.InvalidConfig):
+                    bound.to_triton_code(
+                        self._ring(bound, cross_loop_tmem_prefetch=entry)
+                    )
+            for entry in ([-1], [1.5]):
+                with self.assertRaises(helion.exc.InvalidConfig):
+                    spec.normalize(
+                        self._ring(bound, cross_loop_tmem_prefetch=entry).config
+                    )
+        self.assertIn("tail_buffers(w_ring_desc, 5, 128, 64)", five)
+        self.assertEqual(five.count("tail_fill("), 1)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_loops_that_take_no_tail(self) -> None:
         """A 64-row weight tile and one of 256-byte rows (two swizzle units a
         row) take no tail, nor a loop under cross_loop_pipeline="barrier" (its
