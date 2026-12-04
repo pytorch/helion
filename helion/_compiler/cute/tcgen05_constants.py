@@ -1862,6 +1862,16 @@ TCGEN05_ONE_CTA_MIN_BLOCK_M = 64
 TCGEN05_ONE_CTA_MAX_BLOCK_M = 128
 
 
+def tcgen05_grouped_worklist_block_sizes(block_k: int) -> list[int]:
+    """The block sizes of a grouped N,M worklist config: the DSL tile of 256
+    by 128 that every such config keeps
+    (:func:`resolve_tcgen05_grouped_worklist_mma_shape`), and its K block.
+
+    The seed heuristics build each worklist config from it, and the grouped
+    worklist's plan reads a branch that block sizes decide under it."""
+    return [256, 128, block_k]
+
+
 def resolve_tcgen05_grouped_worklist_mma_shape(
     *,
     cluster_m: object,

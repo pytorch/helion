@@ -649,23 +649,34 @@ these labelled lines.
 
   is a tcgen05 candidate like the same loop without the `if`. A persistent
   schedule partitions the statements of a tile by role without entering an
-  `if`, and compiling a config with a persistent pid type ends in
-  `InternalError: AssertionError: 27 tcgen05 role-tagged statement(s) were
-  registered but not visited by the role partitioner`. Where the default
-  schedule is persistent the kernel does not compile without a config.
-  Measured on a GB300: this kernel on BF16 operands of 4096 x 4096 with its
-  default config, and its batched form (four groups of 128 x 256 x 512,
-  the condition on each group's live rows) with its default config and
-  with an explicit `persistent_interleaved` one. A flat pid type with a
-  one-CTA tile (`block_sizes=[128, 128, 64]`) compiled for both, and the
-  results were right. A branch that codegen folds (a test of the tile's
-  size) is not affected: that kernel ran under its persistent default.
+  `if`, and a config with a persistent pid type is refused when it is
+  compiled (`BackendUnsupported`: "a persistent tcgen05 kernel runs a
+  product whose K loop is a statement of its tile loop; this kernel has
+  the K loop inside another loop or a branch of it (pid_type='flat' has
+  no persistent schedule)"). Where the default schedule is persistent the
+  default config is refused, so the kernel does not compile under
+  `autotune_effort="none"`.
+  Measured on a GB300 on `main` at `a157afaba`, where such a config ended
+  in an internal error of that partition: this kernel on BF16 operands of
+  4096 x 4096 with its default config, and its batched form (four groups of
+  128 x 256 x 512, the condition on each group's live rows) with its
+  default config and with an explicit `persistent_interleaved` one. A flat
+  pid type with a one-CTA tile (`block_sizes=[128, 128, 64]`) compiled for
+  both, and the results were right. A branch that codegen folds (a test of
+  the tile's size) is not affected: that kernel ran under its persistent
+  default.
   Bound without a device for a B200 and for a GB300, each with its SM
   count, the kernels read the same for both: the default of each is
-  `persistent_interleaved`, the two under the `if` end in the error at
-  their default and at the one-CTA tile under either persistent pid type,
-  and so does the first with `if m.begin + 256 <= a.shape[0]:`, a
-  condition on the tile's position that reads no tensor.
+  `persistent_interleaved`, the two under the `if` are refused at their
+  default and at the one-CTA tile under either persistent pid type, and
+  so is the first with `if m.begin + 256 <= a.shape[0]:`, a condition on
+  the tile's position that reads no tensor. A search of the first kernel
+  (for a GB300, BF16 operands of 4096 x 4096) starts from nothing that
+  compiles: its default and its 45 compiler seeds are each refused when
+  they are compiled, and its accuracy baseline, which tries the default
+  (the reference config as well) and 8 more configs that it samples, all
+  of a persistent pid type, finds none that compiles and raises
+  `InvalidConfig`.
   A kernel with a second product in the other side of a branch on block
   sizes goes wrong in two more ways. With the plain product for the
   tiles in front of the last 128 rows under `block_m < 128`, and a
@@ -717,11 +728,11 @@ these labelled lines.
   of every kernel with such an `if` and needs device work of its own: not
   a fix inside the commit that found it.
 - Pinned by: in `test/test_cute_mma_batch_scalars.py`,
-  `test_a_branch_around_a_batched_contraction_ends_in_an_internal_error_pin`:
+  `test_a_branch_around_a_batched_contraction_is_refused_under_its_default_pin`:
   a batched GEMM over a root from batch 1 whose contraction runs under
   `if batch.end < batches:`, a condition on the batch tile's position,
-  bound without a device: the InternalError of its default config and the
-  flat pipeline's render. In `test/test_cute_grouped_root_origin.py`,
+  bound without a device: the refusal of its default config and the flat
+  pipeline's render. In `test/test_cute_grouped_root_origin.py`,
   `test_persistent_pipeline_does_not_compile_a_contraction_under_a_branch`:
   the entry's first kernel with the condition on the tile's position, from
   row 0, bound without a device: the same two.
@@ -756,7 +767,7 @@ these labelled lines.
 
   The kernel is a tcgen05 candidate. Its default config and its seed
   configs name persistent pid types and do not reach the pipeline: each
-  ends in the InternalError of the persistent schedule
+  is refused by the persistent schedule
   (cute-persistent-tcgen05-contraction-under-an-if). The wrong result
   needs a config that names block sizes.
 
@@ -778,6 +789,167 @@ these labelled lines.
 - Pinned by: `test_plain_pipeline_from_row_one_takes_a_row_tile_by_its_index`
   in `test/test_cute_grouped_root_origin.py`: the render. No test launches
   this kernel.
+
+## cute-worklist-table-written-past-its-version-counter
+
+- Area: the CuTe backend's grouped tcgen05 worklist for a host worklist (a
+  root over the records of a table: a group, its first row, its rows to
+  load and its rows to store): the bind's runtime specialization on the
+  table and the launcher's schedule metadata.
+- What is wrong: a worklist is bound and launched by the values of its
+  table, read on the host: their class selects the binding, and the
+  launcher copies the records into the schedule's metadata, which the
+  product runs by. Both keep what they read under the table's identity, its
+  data pointer and its version counter, so records written without
+  advancing the counter reach neither: the next call is given the binding
+  of the records the table held before, and the launcher finds the metadata
+  it copied from them under the same key.
+  What is read late is the binding and that metadata, not every read of
+  the table: a statement of the kernel that loads the table itself, beside
+  the product, is a load in the generated kernel and reads the table of
+  the launch. The worklist of `_worklist_matmul` in
+  `test/test_cute_grouped_worklist_runtime.py`, whose side statement
+  stores `worklist[work_id, 3]`, renders that load on the device beside
+  the schedule's constants (on a CPU; not launched around such a write).
+  A table that a kernel fills in place is written that way. Under Triton's
+  CPU interpreter a Helion kernel that stores the starts of the table it
+  is given (`table[tile, 1] = starts[tile]`) left the table's version
+  counter at 0, where a torch write in place moved it to 1; none of
+  `increment_version`, `_unsafe_set_version_counter`, `_bump_version` and
+  `bump_version` occurs in a file under `helion/`. So are a write through
+  `table.data`, through a numpy array that shares the table's memory
+  (`torch.from_numpy`) and through another holder of its DLPack capsule
+  (`torch.from_dlpack(table)`), which is how a kernel of another library
+  writes a tensor.
+
+  ```python
+  out = kernel(a, weights, table)  # bound and launched by the records
+  fill(table, sizes)               # a kernel rewrites the records in place
+  out = kernel(a, weights, table)  # by the records of the first call
+  ```
+
+  Bound without a device for a GB300 and not launched: a first bind over
+  records of one class, records of another class written through `.data`,
+  through numpy memory and through DLPack, a second bind. Each time the
+  counter stayed where it was, the second bind returned the first binding
+  (its default the worklist), and the launcher's cache key of the table
+  was the key of before. The same records written by a torch operation in
+  place, and the same records in a new tensor (`table.clone()`), each gave
+  another binding, whose default is no worklist, and another key; the
+  launcher also holds the table of a metadata entry by a weak reference
+  and takes the entry for that tensor only.
+  The launcher's source states the limit ("Version-bypassing writes to
+  ordinary tensors remain unsupported; users must rewarm with the final
+  metadata values", `_tcgen05_grouped_static_metadata_cache_key`); no
+  document of the language does, and no error is raised. A table made
+  under `torch.inference_mode()` has no version counter: for it the values
+  themselves are the key, read at every call. Reference mode
+  (`HELION_INTERPRET=1`) runs the function's statements at every call and
+  reads the table then: called on a CPU around a write through `.data`, with
+  the product spelled `accum + x @ w.T` (its `addmm` calls `aten::mm.dtype`,
+  which has no CPU kernel), the second call returned the product of the
+  records written.
+- Since: on `main` at `a157afaba` when the entry was added.
+- Why deferred: too large by the second meaning in `AGENTS.md` (Fix What
+  You Find): a fix alters the timing of programs that work today, in the
+  launcher, which the commit that added this entry does not touch, and
+  judging it takes a device. Both keys read a table's state through
+  `_tcgen05_grouped_tensor_mutation_key`
+  (`helion/runtime/cute/launcher.py`): the version counter of an ordinary
+  tensor, and the values of an inference tensor, copied to the host. The
+  classifier that picks the binding
+  (`_Tcgen05GroupedWorklistCompatibilityClassifier` in that file, which
+  `register_tcgen05_grouped_worklist_runtime_specialization`,
+  `helion/_compiler/cute/grouped_worklist.py`, registers for the table)
+  keeps its answer for a tensor under that state, and the metadata is
+  kept under the key that `_tcgen05_grouped_static_metadata_cache_key`
+  makes from it; the pin reads it through
+  `_tcgen05_grouped_tensor_cache_key`. Seeing
+  a write that leaves the counter alone takes the table's values at every
+  call, the inference tensor's path: for a table on the device a copy to
+  the host and a synchronization in every launch of every worklist kernel
+  that works today. That commit changes what a bind plans and what code
+  generation refuses, under `helion/_compiler/cute/`, and neither of the
+  two files above. What the copy costs a launch has to be timed on a
+  device; and while a CUDA graph is captured no host read is possible
+  (the first function above refuses an inference tensor's table there:
+  "inference tensor grouped metadata is unsupported during CUDA graph
+  capture"), so what a captured worklist kernel does then has to be
+  settled and run on a device too. Advancing the counter after a Helion
+  kernel's stores, which no backend's launch does today, would cover
+  Helion's own kernels only: the writes through `.data`, numpy memory and
+  DLPack happen outside Helion.
+- Pinned by: `test_a_write_past_the_version_counter_keeps_the_binding_pin`
+  in `test/test_cute_role_local_renders.py` (the three writes, the new
+  tensor and the torch write, on a CPU).
+
+## nested-loop-tuple-bounds-do-not-compile
+
+- Area: a loop over several dimensions inside another device loop
+  (`hl.grid` or `hl.tile`) whose begin or end is written as a tuple or is a
+  tensor's size, under Triton and under CuTe. The trace hands the loop's
+  operands to its call as the program wrote them
+  (`WalkDeviceAST.visit_For`, `helion/_compiler/device_ir.py`), and the
+  shared code generation of a device loop reads them
+  (`codegen_device_loop`, `helion/_compiler/tile_strategy.py`).
+- What is wrong: the kernel binds, and its default config ends in an
+  internal error: `InductorLoweringError`, "Error in codegen for node
+  _for_loop", over the `AssertionError` of `assert isinstance(ends, list)`
+  (of `assert isinstance(begins, list)` where the begin is a tuple).
+
+  ```python
+  @helion.kernel(static_shapes=True)
+  def nested(x):
+      out = torch.zeros_like(x)
+      for t in hl.grid(x.size(0)):
+          for i, j in hl.grid((x.size(1), x.size(2))):
+              out[t, i, j] = x[t, i, j] + 1
+      return out
+  ```
+
+  The loop written with a list, `hl.grid([x.size(1), x.size(2)])`,
+  compiles, and so do the tuple forms at the root loop. Each of these ends
+  in the error beside a list twin that compiles: `hl.grid((m, n))`,
+  `hl.grid(y.size())`, `hl.tile((m, n))`, `hl.grid((1, 0), (m, n))`,
+  `hl.tile((1, 0), (m, n))`, `hl.tile((1, 0), y.size())` and
+  `hl.grid((lo, 0), (hi, n))` over two Python integers. An explicit `None`
+  end reaches the same assertion with a list too: `hl.grid([m, n], None)`.
+  Reference mode runs the kernel above: under `HELION_INTERPRET=1` it
+  returns the expected tensor.
+  Measured on a CPU, for a 4 x 6 x 5 fp32 `x` and a 6 x 5 `y`: the bind and
+  the default config's compile under `backend="triton"` and under
+  `backend="cute"`, and the calls in reference mode. Nothing was launched.
+- Since: on `main` when the entry was added.
+- Why deferred: too large by the third meaning in `AGENTS.md` (Fix What You
+  Find): a project of its own, a change of the loop forms the language
+  accepts. Handing a tuple begin or end to the call as a list where
+  `visit_For` builds it makes each tuple form above compile, to the text of
+  its list twin (measured with that change made in the process, under both
+  backends). The programs then are the list form's, with its listed gaps:
+  where they end in an error today, they would compile to texts that this
+  file lists as wrong. Under Triton with `index_dtype=torch.int32` the loop
+  over two Python integers renders the list form's header,
+  `for offset_1 in tl.range(tl.cast(lo, tl.int32), tl.cast(hi, tl.int32))`,
+  the narrowed bounds of `triton-native-nested-range-width`, and a nested
+  `hl.tile((lo, 0), (hi, n))` whose `count` is read renders the list form's
+  text, the loop of `observed-tile-count-arithmetic`. And the trace reads
+  a neighbouring spelling in a way of its own: an explicit `None` end is
+  taken for the end (`WalkDeviceAST._extract_tile_range`), so
+  `hl.grid((m, n), None)` ends in the assertion with the tuple handed
+  over as a list too.
+  A fix gives a tuple and a `None` end one reading in the
+  trace and in the code generation that reads the loop's call; with the
+  trace alone changed, the programs above go from this error to the list
+  form's two gaps.
+  A tuple of steps is no part of this deferral: the trace leaves it out
+  of the loop's call (`visit_For`), so that beside list bounds
+  `hl.grid([0, 0], [m, n], (2, 1))` compiles and steps by a block size
+  where the list `[2, 1]` steps by 2. That is a wrong reading with a
+  local fix (a tuple step read as a list), a bug of `main` to be fixed in
+  a commit of its own.
+- Pinned by: `test_a_nested_loop_with_a_tuple_of_ends_does_not_compile_pin`
+  in `test/test_cute_role_local_renders.py` (the kernel above under CuTe on
+  a CPU: the error's class, its first words and the assertion under it).
 
 ## tile-block-size-subscript-read-as-the-tile
 
@@ -2407,7 +2579,11 @@ these labelled lines.
 - Area: the CuTe backend's plain tcgen05 matmul path
   (`cute_mma._emit_mma_pipeline`), for kernels whose CTA allocates TMEM
   more than once: products in two K loops under a flat config, or one
-  product in a loop the CTA runs again.
+  product in a loop the CTA runs again. One form of the second kind left
+  the plain path when the grouped proof stopped admitting a product in a
+  loop: a host worklist (a root over the records of a table) with one mask
+  for its load and its store, whose product a loop of the root runs,
+  renders without tcgen05 under its plain block sizes ([128, 64, 64]).
 - What is wrong: a CTA on the plain path allocates TMEM
   (`TmemAllocator.allocate`) once for each product loop it runs, so these
   kernels allocate more than once. Two plain products in two K loops over

@@ -163,6 +163,7 @@ from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_TWO_CTA_SEED_PID_TYPE
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
 from ...tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
+from ...tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from ...tcgen05_constants import tcgen05_grouped_worklist_epilogue_shape
 from ...tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from ...tcgen05_constants import tcgen05_two_cta_edge_k_tail_seed_overrides
@@ -204,6 +205,7 @@ log = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -8969,7 +8971,7 @@ def _tcgen05_grouped_worklist_config(
         else 2
     )
     values: dict[str, object] = {
-        "block_sizes": [256, 128, block_k],
+        "block_sizes": tcgen05_grouped_worklist_block_sizes(block_k),
         "l2_groupings": [1],
         "loop_orders": [[0, 1, 2]],
         "num_stages": 7,
@@ -10190,6 +10192,23 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         fact, analysis = eligible
         spec = env.config_spec
         seed_facts = analysis.seed_facts
+
+        def at_a_k_block_that_stands(configs: Iterable[Config]) -> list[Config]:
+            """The seeds of ``configs`` without those of a K block under
+            which a statement beside the product runs for every row or
+            column of a root tile: code generation refuses a worklist with
+            such a K block, so no seed has one, in whichever list builds
+            it. A kernel whose every K block that a worklist of it can
+            have (in its K block size's reach, dividing its K extent) is
+            such a one has no analysis
+            (``analyze_tcgen05_grouped_worklist``), and is not seeded here."""
+            return [
+                config
+                for config in configs
+                if cast("list[int]", config.config["block_sizes"])[2]
+                not in seed_facts.per_element_block_k
+            ]
+
         source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
             env, analysis
         )
@@ -10255,13 +10274,17 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         ),
                     )
                 family = dedupe_configs(mailbox_family)
-            family = [
+            # A K block that does not divide the K extent has no seed, and
+            # neither has one under which a statement beside the product runs
+            # for every row or column of a root tile: a family's bound is
+            # spent on the seeds that stay.
+            family = at_a_k_block_that_stands(
                 config
                 for config in family
                 if seed_facts.k_hint
                 % cast("list[int]", config.config["block_sizes"])[2]
                 == 0
-            ]
+            )
             family = _filter_reachable_block_size_configs(spec, family)
             if (
                 preferred_target_seed is None
@@ -10294,15 +10317,21 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     ),
                 ]
             )
-            source128_seeds = _tcgen05_grouped_source128_seeds(
-                spec,
-                groups=seed_facts.groups_hint,
-                n=seed_facts.n_hint,
-                k=seed_facts.k_hint,
-                b_major=seed_facts.b_major,
-                dtype_bytes=fact.lhs_dtype.itemsize,
-                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
-                capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+            # (the search choices that these seeds open go with the seeds that
+            # stay)
+            source128_seeds = at_a_k_block_that_stands(
+                _tcgen05_grouped_source128_seeds(
+                    spec,
+                    groups=seed_facts.groups_hint,
+                    n=seed_facts.n_hint,
+                    k=seed_facts.k_hint,
+                    b_major=seed_facts.b_major,
+                    dtype_bytes=fact.lhs_dtype.itemsize,
+                    output_dtype_bytes=(
+                        analysis.output_dtype or fact.lhs_dtype
+                    ).itemsize,
+                    capacity_bytes=target_facts.per_cta_smem_capacity_bytes(env.device),
+                )
             )
             spec._cute_tcgen05_config.grouped_source128_search_enabled = bool(
                 source128_seeds
@@ -10382,7 +10411,12 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     ),
                 ]
             )
-        return dedupe_configs([*seeds, *_tcgen05_grouped_prefix_adaptive_n_seeds(spec)])
+        # Every list above builds its seeds from the K block choices: the
+        # device-split lists, the shifted copies and the prefix recipes are
+        # held here to what the families were held to.
+        return at_a_k_block_that_stands(
+            dedupe_configs([*seeds, *_tcgen05_grouped_prefix_adaptive_n_seeds(spec)])
+        )
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
