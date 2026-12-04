@@ -198,18 +198,33 @@ def warp_gemm_stmts(
 
     Every participating warp must finish reading this tile before any warp
     overwrites shared operands for the next K iteration, hence the barrier.
+    Int8 operands take the atom's own fragments (``make_fragment_A``/``_B``):
+    ``make_fragment_like`` orders a 4-byte register group's (M, K) modes by
+    their shared-memory strides, which is not the order the m16n8k32 atom
+    reads its registers in.
     """
-    return [
-        statement_from_string(
-            f"if {mma_active}:\n"
-            f"    {tAsA} = {plan.thr_mma}.partition_A({smem_a})\n"
-            f"    {tBsB} = {plan.thr_mma}.partition_B({smem_b})\n"
+    if plan.input_dtype_str == "cutlass.Int8":
+        fragments = (
+            f"    {rA} = {plan.tiled_mma}.make_fragment_A({tAsA})\n"
+            f"    {rB} = {plan.tiled_mma}.make_fragment_B({tBsB})\n"
+            f"    cute.autovec_copy({tAsA}, {rA})\n"
+            f"    cute.autovec_copy({tBsB}, {rB})\n"
+        )
+    else:
+        fragments = (
             f"    {rA} = cute.make_fragment_like({tAsA}, {plan.input_dtype_str})\n"
             f"    {rB} = cute.make_fragment_like({tBsB}, {plan.input_dtype_str})\n"
             f"    for _mma_i in range(cute.size({rA})):\n"
             f"        {rA}[_mma_i] = {tAsA}[_mma_i]\n"
             f"    for _mma_i in range(cute.size({rB})):\n"
             f"        {rB}[_mma_i] = {tBsB}[_mma_i]\n"
+        )
+    return [
+        statement_from_string(
+            f"if {mma_active}:\n"
+            f"    {tAsA} = {plan.thr_mma}.partition_A({smem_a})\n"
+            f"    {tBsB} = {plan.thr_mma}.partition_B({smem_b})\n"
+            f"{fragments}"
             f"    cute.gemm({plan.tiled_mma}, {plan.acc_frag}, {rA}, {rB}, {plan.acc_frag})"
         ),
         statement_from_string("cute.arch.sync_threads()"),
