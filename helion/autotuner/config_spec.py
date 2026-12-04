@@ -5654,9 +5654,27 @@ class StaticRangeSpec(_BoolSpec):
     pass
 
 
-class CrossLoopTmemPrefetchSpec(_BoolSpec):
-    """A candidate K loop (``Backend.tmem_prefetch_candidates``): True streams
-    the last steps' weight tiles into the tensor memory its accumulators leave."""
+class CrossLoopTmemPrefetchSpec(_BlockIdItem):
+    """A candidate K loop (``Backend.tmem_prefetch_candidates``): its last steps'
+    weight tiles stream into the tensor memory its accumulators leave.  True
+    takes as many as fit; a tile count (0: none) takes exactly that many, and
+    a count past the loop's steps or what fits is an invalid config.  The
+    search space stays boolean (the entry is a hand override)."""
+
+    def _fragment(self, base: ConfigSpec) -> BooleanFragment:
+        return BooleanFragment()
+
+    def _normalize(self, name: str, value: object) -> bool | int:
+        if isinstance(value, bool):
+            return value
+        if not isinstance(value, int) or value < 0:
+            raise InvalidConfig(
+                f"{name} must be a boolean or a tile count (>= 0), got {value!r}"
+            )
+        return value
+
+    def _fill_missing(self) -> bool:
+        return False
 
 
 def _product(seq: Sequence[int]) -> int:

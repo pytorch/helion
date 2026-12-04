@@ -1783,7 +1783,9 @@ class RingLowering:
         # An enabled loop whose dot never reached ``_tail`` read no ring slot
         # (``codegen_node`` lowers such a dot as without the ring).
         spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
-        enabled = cast("list[bool]", self.device_function.config.config.get(_TAIL_KEY))
+        enabled = cast(
+            "list[bool | int]", self.device_function.config.config.get(_TAIL_KEY)
+        )
         for block_id in spec.valid_block_ids() if enabled else ():
             if spec.config_get(enabled, block_id, False) and (
                 block_id not in self.tail_loops
@@ -1800,8 +1802,8 @@ class RingLowering:
             assert site.descriptor is not None
             dtype, rows, cols = cast("tuple[torch.dtype, int, int]", site.tile)
             tile = _tmem_columns([(rows, cols * dtype.itemsize // 4)])
-            tiles = min(max(t.trip for t in tails), left // tile)
-            if tiles < 1:
+            steps = [_tail_steps(enabled, t, left // tile) for t in tails]
+            if max(steps) < 1:
                 for tail in tails:
                     _turn_away(
                         tail.block_id,
@@ -1810,9 +1812,9 @@ class RingLowering:
                 continue
             buffer = f"_helion_ring_tail{len(buffers)}"
             emitted = [
-                min(tiles, tail.trip)
-                for tail in tails
-                if self._emit_tail(body, tail, min(tiles, tail.trip), buffer)
+                n
+                for tail, n in zip(tails, steps, strict=True)
+                if self._emit_tail(body, tail, n, buffer)
             ]
             if emitted:
                 left -= max(emitted) * tile
@@ -2574,6 +2576,22 @@ class RingLowering:
                                 )
                             )
         return buffers, views, box
+
+
+def _tail_steps(enabled: list[bool | int], tail: _Tail, fit: int) -> int:
+    """The steps a tail takes when ``fit`` tiles fit beside the accumulators:
+    True, every step that fits; a count, exactly that many (more than the loop
+    has or than fit is an invalid config)."""
+    spec = CompileEnvironment.current().config_spec.cross_loop_tmem_prefetch
+    count = spec.config_get(enabled, tail.block_id, False)
+    if count is True:
+        return min(tail.trip, fit)
+    if count > min(tail.trip, fit):
+        raise exc.InvalidConfig(
+            f"{_TAIL_KEY}[{spec.block_id_to_index(tail.block_id)}]: {count} tiles, "
+            f"loop {tail.block_id} has {tail.trip} steps and tensor memory holds {fit}"
+        )
+    return count
 
 
 def _turn_away(block_id: int, reason: str) -> None:
