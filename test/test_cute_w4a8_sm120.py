@@ -29,6 +29,7 @@ from helion._compiler.cute.block_scaled_config import SM120_W4A8_CHOICES
 from helion._compiler.cute.block_scaled_config import block_scaled_workspace_shape
 from helion._compiler.cute.block_scaled_config import normalize_block_scaled_config
 from helion._compiler.cute.block_scaled_config import w4a8_preparation_grid
+from helion._compiler.cute.block_scaled_config import w4a8_workspace_layout
 from helion._compiler.cute.pdl_release import generic_release_rendered
 from helion._compiler.cute.sm120_block_scaled_entry import make_sm120_entry
 from helion._compiler.cute.sm120_block_scaled_entry import w4a8_entry_source
@@ -41,7 +42,10 @@ from helion._testing import skipIfFn
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import not_sm100
+from helion._testing.cute_sm120 import not_sm100_or_sm120
 from helion._testing.cute_sm120 import not_sm120
+from helion._testing.cute_sm120 import run_preparation
+from helion._testing.cute_sm120 import sm120_plan
 from helion._testing.cute_sm120 import sm120_render_target
 from helion._testing.w4a8_mx import decode_nvfp4_weight
 from helion._testing.w4a8_mx import decoded_weight
@@ -53,6 +57,8 @@ from helion.experimental._w4a8_decode import _CVT_E2M1X2
 from helion.experimental._w4a8_decode import W4A8_WEIGHT_RATIO
 from helion.experimental._w4a8_decode import ceil_log2
 from helion.experimental._w4a8_decode import pow2
+from helion.experimental.sm120_prepared import blocked_scales
+from helion.experimental.sm120_prepared import nvfp4_weight_to_mxfp8
 import helion.language as hl
 from helion.runtime.cute import source_dependencies
 from helion.runtime.cute.launch_descriptor import _staged_operands
@@ -985,3 +991,71 @@ class TestSm120W4a8SourceSm100(RefEagerTestDisabled, TestCase):
                     rtol={torch.bfloat16: 2**-7, torch.float16: 2**-10}[out.dtype],
                     atol=2**-14 * expected.abs().max().item(),
                 )
+
+
+@pytest.mark.cuda
+@onlyBackends(["cute"])
+@skipIfFn(not_sm100_or_sm120, "needs SM100 or SM120 hardware")
+class TestSm120W4a8PrePassGpu(RefEagerTestDisabled, TestCase):
+    def test_pre_pass_is_the_host_decode(self) -> None:
+        # The plan's pre-pass (its host entry without the GEMM, which needs SM120; the pre-pass's
+        # ``cvt.rn.f16x2.e2m1x2`` needs sm_100a or sm_120a) under every decode, with and without PDL, writes the
+        # activation's blocked scales, the decoded E4M3 weight and its blocked group scales byte for byte as the host
+        # functions of ``helion.experimental.sm120_prepared`` lay them out (``blocked_scales``, and
+        # ``nvfp4_weight_to_mxfp8``, the decode of ``predecode_w4a8_weight``, which the pre-decoded plan reads in
+        # their place), with the group exponent's edges in the weight scales (``_edge_scales``).  On
+        # ``_KNOB_SHAPE`` "vec_gs" loops on the plan's 170 SMs.
+        m, n, k = _KNOB_SHAPE
+        torch.manual_seed(0)
+        a, a_scale, qdata, scale, column, out = w4a8_inputs(m, n, k, device=DEVICE)
+        scale = _edge_scales(scale)
+        weight, group_scales = nvfp4_weight_to_mxfp8(qdata, scale)
+        lhs_count, rhs_count, weight_offset = w4a8_workspace_layout(m, n, k)
+        roles = {
+            "lhs": a,
+            "rhs": qdata,
+            "lhs_scale": a_scale,
+            "rhs_scale": scale,
+            "out": out,
+            "col_scale": column,
+        }
+        cpu = _cpu_inputs(m, n, k)
+        for decode in ("scalar", "vec", "vec_gs"):
+            for pdl in (False, True):
+                with self.subTest(decode=decode, pdl=pdl):
+                    plan = sm120_plan(
+                        _w4a8_mx,
+                        cpu,
+                        cute_w4a8_decode=decode,
+                        cute_pdl=pdl,
+                    )
+                    self.assertEqual((plan["decode"], plan["pdl"]), (decode, pdl))
+                    workspace = torch.full(
+                        (cast("int", plan["workspace_bytes"]),),
+                        0xEE,
+                        dtype=torch.uint8,
+                        device=DEVICE,
+                    )
+                    operands = dict(roles, workspace=workspace)
+                    run_preparation(
+                        plan,
+                        [
+                            operands[role]
+                            for role in cast("tuple[str, ...]", plan["operands"])
+                        ],
+                    )
+                    self.assertTrue(
+                        torch.equal(workspace[:lhs_count], blocked_scales(a_scale))
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            workspace[lhs_count : lhs_count + rhs_count],
+                            blocked_scales(group_scales),
+                        )
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            workspace[weight_offset:].view(n, k),
+                            weight.view(torch.uint8),
+                        )
+                    )

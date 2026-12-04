@@ -6192,6 +6192,7 @@ def normalize_after_defaults(
         sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
         sm120_tile_k=config_spec.cute_sm120_block_scaled_tile_k,
         sm120_w4a8_shape=config_spec.cute_sm120_w4a8_shape,
+        sm120_w4a8_predecoded=config_spec.cute_sm120_w4a8_predecoded,
         num_sm=config_spec.num_sm,
         # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
         pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
@@ -7671,7 +7672,9 @@ def cute_flat_fields(
     ):
         # SM120 native block-scaled plans (``sm120_block_scaled_plan``): their own knobs, native first.
         search = sm120_search_choices(
-            config_spec.cute_sm120_w4a8_shape, config_spec.num_sm
+            config_spec.cute_sm120_w4a8_shape,
+            config_spec.num_sm,
+            w4a8_predecoded=config_spec.cute_sm120_w4a8_predecoded,
         )
         fields.update(
             (key, EnumFragment(choices=choices, search_choices=search.get(key)))

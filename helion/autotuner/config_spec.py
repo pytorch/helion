@@ -1443,6 +1443,8 @@ class ConfigSpec:
         # offers its knobs (``block_scaled_config.SM120_W4A8_CHOICES``: ``cute_w4a8_decode``, ``cute_sm120_swizzle``,
         # ``cute_sm120_raster_m``) and gives their canonical values (``canonicalize_sm120_w4a8_config``).
         self.cute_sm120_w4a8_shape: tuple[int, int, int] | None = None
+        # Set with it when that W4A8 plan's weight comes pre-decoded (``sm120_prepared_scales``): no decode knob.
+        self.cute_sm120_w4a8_predecoded = False
         # Set by DeviceIR analysis (``nvfp4_attention_sm120``): a proved NVFP4-KV prefill attention on SM120.
         self.cute_nvfp4_attention_available = False
         self.cute_mxfp8_partition_key: str | None = None

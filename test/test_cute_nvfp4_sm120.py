@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import io
+from typing import cast
 
 import pytest
 import torch
@@ -27,13 +28,18 @@ from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfFn
+from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import not_sm100
 from helion._testing.cute_sm120 import not_sm120
+from helion._testing.cute_sm120 import run_preparation
+from helion._testing.cute_sm120 import sm120_plan
 from helion._testing.cute_sm120 import sm120_render_target
 from helion._testing.dot_scaled import decode_e2m1
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.experimental.sm120_prepared import blocked_scales
+from helion.experimental.sm120_prepared import gate_up_blocked_scales
 import helion.language as hl
 from helion.language import memory_ops
 from helion.runtime.cute.launch_descriptor import _staged_operands
@@ -859,6 +865,94 @@ class TestSm120Nvfp4SourceSm100(RefEagerTestDisabled, TestCase):
         ):  # fmt: skip
             with self.subTest(name):
                 check(_triton(kernel)(*args), checked)
+
+
+@pytest.mark.cuda
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+class TestSm120Nvfp4PreparationGpu(RefEagerTestDisabled, TestCase):
+    def test_preparation_lays_the_scales_out_as_the_prepared_helpers(self) -> None:
+        # The plans' scale preparation (their host entry without the GEMM: no SM120 instruction, so any CUDA GPU)
+        # writes every workspace byte, the activation's scales then the weight's in the layout of
+        # ``helion.experimental.sm120_prepared`` (``blocked_scales``, ``gate_up_blocked_scales`` for the gate|up
+        # halves), the scales' sign bits cleared (UE4M3): the 32-bit and the byte-wise preparations, and gate_up.
+        def signed(scale: torch.Tensor) -> torch.Tensor:
+            values = scale.float()
+            values = torch.where(torch.rand_like(values) < 0.3, -values, values)
+            return values.to(torch.float8_e4m3fn)
+
+        torch.manual_seed(0)
+        cases = []
+        for column_major in (False, True):
+            cpu, gpu = (
+                _row_inputs(300, 208, 192),
+                _row_inputs(300, 208, 192, device=DEVICE),
+            )
+            for args in (cpu, gpu):
+                for index in (1, 3):
+                    scale = signed(args[index]) if args is gpu else args[index]
+                    args[index] = scale.T.contiguous().T if column_major else scale
+            x, sx, w, sw, g, pts, out = gpu
+            cases.append(
+                (
+                    "byte-wise" if column_major else "32-bit words",
+                    _row_scale,
+                    cpu,
+                    {
+                        "lhs": x,
+                        "rhs": w,
+                        "lhs_scale": sx,
+                        "rhs_scale": sw,
+                        "out": out,
+                        "row_scale": g,
+                        "pts": pts,
+                    },
+                    blocked_scales(sw),
+                )
+            )
+        gpu = _gate_up_inputs(300, 192, 192, device=DEVICE)
+        gpu[1], gpu[3], gpu[5] = signed(gpu[1]), signed(gpu[3]), signed(gpu[5])
+        x, sx, w_gate, s_gate, w_up, s_up, g, pts, out = gpu
+        cases.append(
+            (
+                "gate_up",
+                _gate_up,
+                _gate_up_inputs(300, 192, 192),
+                {
+                    "lhs": x,
+                    "rhs": w_gate,
+                    "lhs_scale": sx,
+                    "rhs_scale": s_gate,
+                    "out": out,
+                    "row_scale": g,
+                    "pts": pts,
+                    "rhs_up_scale": s_up,
+                },
+                gate_up_blocked_scales(s_gate, s_up),
+            )
+        )
+        for name, kernel, cpu, operands, weight_scales in cases:
+            with self.subTest(name):
+                plan = sm120_plan(kernel, cpu)
+                self.assertIs(plan["scale_words"], name != "byte-wise")
+                workspace = torch.full(
+                    (cast("int", plan["workspace_bytes"]),),
+                    0xEE,
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                )
+                operands = dict(operands, workspace=workspace)
+                run_preparation(
+                    plan,
+                    [
+                        operands[role]
+                        for role in cast("tuple[str, ...]", plan["operands"])
+                    ],
+                )
+                expected = torch.cat(
+                    [blocked_scales(operands["lhs_scale"]), weight_scales]
+                ).view(torch.uint8)
+                self.assertTrue(torch.equal(workspace, expected))
 
 
 @onlyBackends(["cute"])

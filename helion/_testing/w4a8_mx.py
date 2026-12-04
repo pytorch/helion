@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import torch
 
-from ..experimental._w4a8_decode import W4A8_WEIGHT_RATIO
-from ..experimental._w4a8_decode import ceil_log2
 from ..experimental._w4a8_decode import decode_nvfp4_weight
-from ..experimental._w4a8_decode import pow2
+from ..experimental.sm120_prepared import nvfp4_weight_to_mxfp8
 import helion.language as hl
 
 __all__ = [
@@ -23,8 +21,6 @@ __all__ = [
     "w4a8_mx",
     "w4a8_reference",
 ]
-
-_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 
 
 def w4a8_mx(
@@ -108,17 +104,14 @@ def w4a8_inputs(
 
 
 def decoded_weight(qdata: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """float64 [N, K]: ``decode_nvfp4_weight``'s E4M3 weight times its UE8M0 group scale, in plain torch."""
-    rows = qdata.shape[0]
-    s16 = scale.view(torch.float8_e4m3fn).float().reshape(rows, -1, 2)
-    e = ceil_log2(s16.amax(-1) * W4A8_WEIGHT_RATIO)
-    mult = (s16 * pow2(-e)[..., None]).half().float()
-    nibbles = torch.stack((qdata & 15, qdata >> 4), -1).reshape(rows, -1).long()
-    table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=qdata.device)
-    values = table[nibbles & 7] * (1 - 2 * (nibbles >> 3)).float()
-    weight = (values.reshape(rows, -1, 2, 16) * mult[..., None]).half().float()
-    weight = weight.to(torch.float8_e4m3fn).double().reshape(rows, -1, 32)
-    return (weight * torch.exp2(e.double())[..., None]).reshape(rows, -1)
+    """float64 [N, K]: ``decode_nvfp4_weight``'s E4M3 weight times its UE8M0 group scale, from the host decode
+    ``helion.experimental.sm120_prepared.nvfp4_weight_to_mxfp8``."""
+    weight, group_scales = nvfp4_weight_to_mxfp8(qdata, scale)
+    rows = weight.shape[0]
+    exponent = group_scales.double() - 127
+    return (
+        weight.double().reshape(rows, -1, 32) * torch.exp2(exponent)[..., None]
+    ).reshape(rows, -1)
 
 
 def w4a8_reference(args: list[torch.Tensor]) -> torch.Tensor:

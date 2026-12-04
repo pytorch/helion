@@ -10,6 +10,7 @@ float64 product, and the runtime's epilogue and schedule extension points throug
 from __future__ import annotations
 
 import functools
+from typing import cast
 
 from cuda.bindings.driver import CUstream
 import cutlass
@@ -41,14 +42,18 @@ from helion._testing import TestCase
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfFn
+from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_entry_sm120_offline
 from helion._testing.cute_offline import compile_sm120_offline
 from helion._testing.cute_sm120 import SM120_NUM_SM
 from helion._testing.cute_sm120 import not_sm100
 from helion._testing.cute_sm120 import not_sm120
+from helion._testing.cute_sm120 import run_preparation
+from helion._testing.cute_sm120 import sm120_plan
 from helion._testing.cute_sm120 import sm120_render_target
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.experimental.sm120_prepared import blocked_scales
 import helion.language as hl
 
 pytestmark = pytest.mark.cpu_only
@@ -733,6 +738,42 @@ class TestSm120Mxfp8SourceSm100(RefEagerTestDisabled, TestCase):
                 args[-1].fill_(float("nan"))
                 _triton(form)(*args)
                 _assert_exact_product(form, args)
+
+
+@pytest.mark.cuda
+@onlyBackends(["cute"])
+@skipIfNotCUDA()
+class TestSm120Mxfp8PreparationGpu(RefEagerTestDisabled, TestCase):
+    def test_preparation_lays_the_scales_out_as_blocked_scales(self) -> None:
+        # The plan's byte scale preparation (its host entry without the GEMM: no SM120 instruction, so any CUDA GPU)
+        # writes every workspace byte, the activation's then the weight's scales in the layout of
+        # ``helion.experimental.sm120_prepared.blocked_scales``, bytes 0 and 255 (2 ** -127 and NaN) as they are:
+        # byte scales with partial tiles and packed int32 scale words.
+        for form, shape in (("nt", (300, 208, 160)), ("packed", (257, 264, 512))):
+            with self.subTest(form=form):
+                torch.manual_seed(0)
+                plan = sm120_plan(_KERNELS[form], _inputs(form, *shape))
+                a, b, sa, sb, out = _inputs(form, *shape, device=DEVICE)
+                m, n, k = shape
+                byte_scales = [
+                    torch.randint(
+                        0, 256, (rows, k // 32), dtype=torch.uint8, device=DEVICE
+                    )
+                    for rows in (m, n)
+                ]
+                if form == "packed":
+                    sa, sb = (_scale_words(scale) for scale in byte_scales)
+                else:
+                    sa, sb = byte_scales
+                workspace = torch.full(
+                    (cast("int", plan["workspace_bytes"]),),
+                    0xEE,
+                    dtype=torch.uint8,
+                    device=DEVICE,
+                )
+                run_preparation(plan, (a, b, sa, sb, workspace, out))
+                expected = torch.cat([blocked_scales(scale) for scale in byte_scales])
+                self.assertTrue(torch.equal(workspace, expected))
 
 
 @onlyBackends(["cute"])

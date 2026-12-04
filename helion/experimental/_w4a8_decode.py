@@ -6,6 +6,8 @@ needs the lowering's matcher and CuTe decode changed with it.  ``helion._testing
 ``w4a8_mx``, its test inputs and reference) re-exports it.  It lives here, outside ``helion._testing``, so that an
 integration can import it without Helion's test dependencies (``helion._testing``
 imports pytest).  A private module: not public API, and its contract follows the CuTe backend's W4A8 plan.
+Its exponent helpers ``ceil_log2`` / ``pow2`` and ``W4A8_WEIGHT_RATIO`` are shared with the host form of the
+decode, ``helion.experimental.sm120_prepared.nvfp4_weight_to_mxfp8``.
 
 The arithmetic is the full-K NVFP4 -> MXFP8 weight decode of a W4A8 GEMM: per group of 32 K
 values a shared UE8M0 exponent ``e = ceil(log2(max(s16 pair) * 6 / 448))`` and each element ``e4m3(fp16(e2m1 *
