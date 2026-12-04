@@ -19,6 +19,7 @@ from __future__ import annotations
 import functools
 from itertools import starmap
 import math
+import os
 
 from pretuned_kernels.megakernels._qwen3_5_tp4 import all_reduce
 from pretuned_kernels.megakernels._qwen3_5_tp4 import report
@@ -40,8 +41,9 @@ import torch
 import torch.nn.functional as F
 
 HIDDEN = 4096
-# The verify window (EAGLE 5/1/6).
-T = 6
+# The verify window (EAGLE 5/1/6). GLMF_T checks and times the verify kernels at another
+# request width (the SGLang binding serves 4..8 tokens a request).
+T = int(os.environ.get("GLMF_T", "6"))
 NORM_EPS = 1e-5
 SWIGLU_LIMIT = 10.0
 MOE_SHAPE = MoeShape(hidden=HIDDEN, num_experts=288)
