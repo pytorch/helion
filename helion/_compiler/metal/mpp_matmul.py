@@ -73,6 +73,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+import itertools
 import math
 import operator
 import re
@@ -589,6 +590,10 @@ class MppGroup:
     #: build once, into a threadgroup tile they all read
     #: (``fragment_mma.share_operands``); it keeps the lhs as the MMA's A.
     share: bool = False
+    #: The matmuls chained ahead of the group's op on its accumulator, in run
+    #: order (:func:`_chain_links`): each runs into the group's cooperative
+    #: tensor with operands of its own, before the next.
+    links: list[MppLink] = dataclasses.field(default_factory=list)
 
     @property
     def acc_dtype(self) -> torch.dtype:
@@ -619,8 +624,23 @@ class _Level:
 
 
 @dataclasses.dataclass
+class MppLink:
+    """A matmul chained ahead of its group's op on the group's accumulator,
+    as ``m1`` is in ``m2 = baddbmm(m1, a2, b2)`` for ``m1 = baddbmm(acc, a1,
+    b1)``: its operands, run into the group's cooperative tensor by the
+    group's op type (:func:`_plan_link`)."""
+
+    matmul: Node
+    lhs: _Operand
+    rhs: _Operand
+
+
+@dataclasses.dataclass
 class MppPlan:
     by_matmul: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
+    #: Each chained matmul (``MppGroup.links``) to its group and its index
+    #: among the group's links.
+    by_link: dict[Node, tuple[MppGroup, int]] = dataclasses.field(default_factory=dict)
     by_seed: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     #: Seeds that start a fragment group's K loop from another fragment
     #: group's result, which each lane copies from that group's elements in
@@ -633,6 +653,12 @@ class MppPlan:
     )
     #: The kernel's graphs as the planner read them.
     graphs: Graphs | None = None
+    #: Threadgroup tiles staged at codegen, by the value they hold and how
+    #: (:func:`_shared_stage_key`): a later op of the same chain reading the
+    #: same value reads the tile an earlier op's staging wrote.
+    staged_by_value: dict[tuple[object, ...], str] = dataclasses.field(
+        default_factory=dict
+    )
     by_mat: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     by_vec: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
     #: Each ``_mpp_hoist`` node's group and operand side (0 lhs, 1 rhs).
@@ -724,7 +750,8 @@ class MppPlan:
         return [
             operand.view
             for group in self.groups()
-            for operand in (group.lhs, group.rhs)
+            for _, *operands in op_sides(group)
+            for operand in operands
             if operand.view is not None and operand.invariant is not None
         ]
 
@@ -1701,7 +1728,24 @@ def _plan_matmuls(
         for n in g.graph.nodes
         if n.op == "call_function" and n.target in _MATMULS
     ]
+    # A matmul chained ahead of another on its accumulator over a K loop is
+    # planned with that one's group (:func:`_chain_links`), on MPP's
+    # cooperative ops.
+    linked = (
+        set()
+        if fragment is not None
+        else {
+            link
+            for g, n in matmuls
+            if isinstance(g, ForLoopGraphInfo)
+            and n.target in ATEN_MATMULS
+            and _full_k(n) is None
+            for link in _chain_links(n)
+        }
+    )
     for g, matmul in matmuls:
+        if matmul in linked:
+            continue
         if matmul.target is dot and not _factored_dot(matmul):
             if not take_dots:
                 continue
@@ -1756,6 +1800,7 @@ def _plan_matmuls(
                 defer_vecs=fragment is not None or lines is not None,
                 invariant_views=invariant_views,
                 nibbles=nibbles,
+                take_links=fragment is None and matmul.target in ATEN_MATMULS,
             )
         else:
             group = _plan_full_k(
@@ -1777,12 +1822,19 @@ def _plan_matmuls(
             )
         taken |= storage
         plan.by_matmul[matmul] = group
+        for i, link in enumerate(group.links):
+            plan.by_link[link.matmul] = (group, i)
         if group.seed is not None:
             plan.by_seed[group.seed] = group
         for vec in group.vecs:
             plan.by_vec[vec] = group
         if tile_product:
             products.append(group)
+    if linked - plan.by_link.keys():
+        raise metal_unsupported(
+            "a matmul chained on another's accumulator outside a K loop that "
+            "the planner takes"
+        )
     # Folds are optional, so they are planned once every group has claimed its
     # storage: a fold takes only storage that no group's op updates, whatever
     # the order of the loops.
@@ -2175,9 +2227,12 @@ def _plan_group(
     defer_vecs: bool = False,
     invariant_views: bool = False,
     nibbles: bool = False,
+    take_links: bool = False,
 ) -> MppGroup:
     """The group of ``matmul``, accumulated across its K loop over
-    ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
+    ``k_loop_block``; ``take_links``: whether the matmuls chained ahead of it on
+    its accumulator (:func:`_chain_links`) join it as links, whose first
+    acc then is the group's; ``widen``: whether a fragment group may read a few-row
     activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
     (a fragment plan, or an MPP plan with lines) leaves the update's
     operands that no element recomputes unstaged, in ``pending_vecs``: they
@@ -2185,6 +2240,10 @@ def _plan_group(
     :func:`plan_mpp_matmuls`."""
     acc, lhs, rhs = matmul_operands(matmul)
     assert acc is not None
+    links = _chain_links(matmul) if take_links else []
+    if links:
+        acc = matmul_operands(links[0])[0]
+        assert acc is not None
     placeholder = acc
     while placeholder.target is _tracing_ops._new_var:
         placeholder = _node(placeholder.args[0])
@@ -2247,6 +2306,10 @@ def _plan_group(
         batch_block=batch,
     )
     _check_dtypes(group)
+    group.links = [
+        _plan_link(link, group, k_loop_block, graphs, invariant_views, nibbles)
+        for link in links
+    ]
     if update:
         upd = _insert(_mpp_upd, acc, args=(placeholder, acc))
         for user in list(acc.users):
@@ -2264,8 +2327,119 @@ def _plan_group(
     else:
         _storage(group, acc)
         group.recomputable = Recomputable(group, graphs)
+    # The chain passes the storage from the acc through each link to the op.
+    ops = [link.matmul for link in group.links] + [matmul]
+    group.plumbing.add((group.upd or acc, ops[0]))
+    group.plumbing |= set(itertools.pairwise(ops))
     _classify_uses(group, graphs)
     return group
+
+
+def _chain_links(matmul: Node) -> list[Node]:
+    """The matmuls chained ahead of ``matmul`` on its accumulator, in run
+    order: ``m1`` of ``m2 = baddbmm(m1, a2, b2)``, ``m1 = baddbmm(acc, a1,
+    b1)``, and the links ahead of ``m1`` in turn.  Each is an aten matmul of
+    ``matmul``'s graph whose one use is the next one's acc, with an acc of
+    its own; the first one's acc is the chain's."""
+    links: list[Node] = []
+    user = matmul
+    acc = matmul_operands(user)[0]
+    while (
+        acc is not None
+        and acc.target in ATEN_MATMULS
+        and acc.graph is user.graph
+        and list(acc.users) == [user]
+        and acc not in matmul_operands(user)[1:]
+        and matmul_operands(acc)[0] is not None
+        and _full_k(acc) is None
+    ):
+        links.insert(0, acc)
+        user = acc
+        acc = matmul_operands(user)[0]
+    return links
+
+
+def _plan_link(
+    link: Node,
+    group: MppGroup,
+    k_loop_block: int,
+    graphs: Graphs,
+    invariant_views: bool,
+    nibbles: bool,
+) -> MppLink:
+    """The operands of ``link``, a matmul chained ahead of ``group``'s op on
+    its accumulator, which runs into the group's cooperative tensor by the
+    group's op type: so it takes the group's M, N and K blocks, batch and
+    operand dtypes (:func:`_check_links` checks the rest once the planner
+    has decided how each operand is held)."""
+    m, n, kdim, batch = _mnk(link, k_loop_block)
+    if (m, n, kdim[0], kdim[1], batch) != (
+        group.m_block,
+        group.n_block,
+        group.k_block,
+        group.k_factor,
+        group.batch_block,
+    ):
+        raise metal_unsupported(
+            "MPP matmuls chained on one accumulator over different tiles (each "
+            "runs the accumulator's op type, of one M, N and K)"
+        )
+    _, lhs, rhs = matmul_operands(link)
+    lhs_operand = _operand(lhs, ((m, 1), kdim), batch, graphs, False, invariant_views)
+    rhs_operand = _k_major(
+        rhs,
+        graphs,
+        _operand(
+            rhs,
+            (kdim, (n, 1)),
+            batch,
+            graphs,
+            invariant_views=invariant_views,
+            nibbles=nibbles,
+            left=lhs_operand,
+        ),
+    )
+    return MppLink(link, lhs_operand, rhs_operand)
+
+
+def _check_links(group: MppGroup) -> None:
+    """Refuse a link (``MppGroup.links``) whose op the group's op type can't
+    run, once the planner has decided how each operand is held: every run
+    on a cooperative tensor is its group's op, whose descriptor fixes each
+    operand's element type and whether it is read transposed
+    (``msl_ast_walker._emit_coop_run``)."""
+
+    def form(operand: _Operand) -> tuple[object, ...]:
+        dtype = torch.float32 if operand.float_tile else operand.dtype
+        return dtype, operand.staged, operand.k_major, _transposed(operand)
+
+    for link in group.links:
+        if (form(link.lhs), form(link.rhs)) != (form(group.lhs), form(group.rhs)):
+            raise metal_unsupported(
+                "MPP matmuls chained on one accumulator whose operands differ in "
+                "element type, staging or orientation (each runs the "
+                "accumulator's op type)"
+            )
+        if any(
+            o.dtype not in _DTYPES
+            or (o.view is not None and o.view.nibbles is not None)
+            for o in (group.lhs, group.rhs, link.lhs, link.rhs)
+        ):
+            # An int8 op's int32 accumulation, or 4-bit codes' format, which
+            # the op's handles carry: a chain takes float operands.
+            raise metal_unsupported(
+                "MPP matmuls chained on one accumulator over integer or 4-bit "
+                "operands (a chain takes float16, bfloat16 or float32 operands)"
+            )
+
+
+def op_sides(group: MppGroup) -> list[tuple[Node, _Operand, _Operand]]:
+    """The group's ops in run order, each matmul with its lhs and rhs: its
+    links' (``MppGroup.links``), then its own."""
+    return [
+        *((link.matmul, link.lhs, link.rhs) for link in group.links),
+        (group.matmul, group.lhs, group.rhs),
+    ]
 
 
 def _update_chain(
@@ -2869,25 +3043,28 @@ def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     if loop is None:
         return
     in_for = _tracing_ops.is_for_loop_target(loop.target)
-    _, lhs, rhs = matmul_operands(group.matmul)
-    for node, operand in ((lhs, group.lhs), (rhs, group.rhs)):
-        if (
-            not operand.staged
-            or operand.hoist is not None
-            or operand.elements is not None
-            or operand.dtype != torch.bfloat16
-            or (
-                in_for
-                and _reloaded(
-                    node, cast("ForLoopGraphInfo", graphs.info(loop.args[0])), graphs
+    for matmul, *operands in op_sides(group):
+        _, lhs, rhs = matmul_operands(matmul)
+        for node, operand in zip((lhs, rhs), operands, strict=True):
+            if (
+                not operand.staged
+                or operand.hoist is not None
+                or operand.elements is not None
+                or operand.dtype != torch.bfloat16
+                or (
+                    in_for
+                    and _reloaded(
+                        node,
+                        cast("ForLoopGraphInfo", graphs.info(loop.args[0])),
+                        graphs,
+                    )
                 )
-            )
-        ):
-            continue
-        if not in_for or group.k_factor != 1:
-            raise metal_unsupported(_NOT_RELOADED)
-        _round_conversions(group.matmul, node, plan, graphs)
-        operand.float_tile = True
+            ):
+                continue
+            if not in_for or group.k_factor != 1:
+                raise metal_unsupported(_NOT_RELOADED)
+            _round_conversions(matmul, node, plan, graphs)
+            operand.float_tile = True
 
 
 _CONVERT = torch.ops.prims.convert_element_type.default
@@ -3468,7 +3645,8 @@ def _carry_aliases(group: MppGroup) -> set[Node]:
 def _before_write(group: MppGroup) -> set[Node]:
     """The nodes of the op's graph that run before the update or the op
     first writes the cooperative storage in place."""
-    write = group.upd if group.upd is not None else group.matmul
+    first = group.links[0].matmul if group.links else group.matmul
+    write = group.upd if group.upd is not None else first
     out: set[Node] = set()
     for n in group.matmul.graph.nodes:
         if n is write:
@@ -3552,6 +3730,7 @@ def _layout_key(
         or group.product is not None
         or group.batch_block is not None
         or group.k_factor != 1
+        or group.links
     ):
         return None
     loop = _enclosing_loop(group.matmul.graph, graphs)
@@ -3841,17 +4020,18 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
             # A fold has no op of its own: its product's operands are checked
             # with the product.
             continue
-        _, lhs, rhs = matmul_operands(group.matmul)
-        for operand, node in ((group.lhs, lhs), (group.rhs, rhs)):
-            view = operand.view
-            if view is not None and (
-                StorageWeakRef(view.tensor.untyped_storage()) in written
-            ):
-                operand.view = None
-            if operand.staged:
-                for ld in _operand_loads(node, group.matmul.graph, graphs):
-                    if storage_key(ld) in written:
-                        _fence(plan, group, ld)
+        for matmul, *operands in op_sides(group):
+            _, lhs, rhs = matmul_operands(matmul)
+            for operand, node in zip(operands, (lhs, rhs), strict=True):
+                view = operand.view
+                if view is not None and (
+                    StorageWeakRef(view.tensor.untyped_storage()) in written
+                ):
+                    operand.view = None
+                if operand.staged:
+                    for ld in _operand_loads(node, matmul.graph, graphs):
+                        if storage_key(ld) in written:
+                            _fence(plan, group, ld)
 
 
 def _graph_phases(graphs: Graphs) -> Callable[[Node], frozenset[int]]:
@@ -3930,6 +4110,7 @@ def _finalize(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
         _hoist_invariant(group, plan, graphs)
     if plan.fragment is None and group.product is None:
         _stage_in_float(group, plan, graphs)
+    _check_links(group)
     coop = group.cur | group.derived
     # The update's nodes read the carry where the update's element loop
     # runs them, before the op; a fold's element loop computes the folded
@@ -4907,13 +5088,19 @@ def _foreign_threads(group: MppGroup, threaded: set[int], graphs: Graphs) -> boo
 
 
 def _group_blocks(group: MppGroup) -> set[int]:
-    """The blocks among the dims of the op, its operands and their inputs,
-    index tiles included.  The planner admits a seed, an update's operands,
-    an epilogue's and a store's only over the group's own blocks or as 0-d
-    values, so threads that differ on any other block hold the same element
-    of every value the group stages or reads per element.  A loaded host
-    tensor's dims are host extents, not blocks; only its load's are."""
-    nodes = {group.matmul, *(n for n in matmul_operands(group.matmul) if n is not None)}
+    """The blocks among the dims of the op and its links (``MppGroup.links``),
+    their operands and those operands' inputs, index tiles included.  The
+    planner admits a seed, an update's operands, an epilogue's and a store's
+    only over the group's own blocks or as 0-d values, so threads that
+    differ on any other block hold the same element of every value the group
+    stages or reads per element.  A loaded host tensor's dims are host
+    extents, not blocks; only its load's are."""
+    nodes = {
+        x
+        for matmul, *_ in op_sides(group)
+        for x in (matmul, *matmul_operands(matmul))
+        if x is not None
+    }
     blocks: set[int] = set()
     for n in nodes:
         for v in (n, *n.all_input_nodes):
@@ -5241,7 +5428,8 @@ def planned(node: Node | None) -> bool:
 
     backend = CompileEnvironment.current().backend
     assert isinstance(backend, MetalBackend)
-    return backend.mpp_plan is not None and node in backend.mpp_plan.by_matmul
+    plan = backend.mpp_plan
+    return plan is not None and (node in plan.by_matmul or node in plan.by_link)
 
 
 def fenced(node: Node | None) -> bool:
@@ -5466,6 +5654,30 @@ def _merged_parts(
     return (merged[0], merged[1]), pos, value.factor
 
 
+def _shared_stage_key(
+    group: MppGroup,
+    fx_value: Node,
+    dtype: torch.dtype,
+    blocks: tuple[int, int],
+    tile: list[int],
+    k_pos: int,
+    owner: bool,
+) -> tuple[object, ...] | None:
+    """What makes the staged tiles of one value that two ops of a chain
+    (``MppGroup.links``) read the same tile: the group, the value's node,
+    its staged dtype, the op's blocks, tile shape and K side, and whether
+    owners write it.  A chain's ops run in turn in one K tile, after the
+    nodes they read.  None (each op stages its own) outside a chain, and for
+    a group's cooperative value (``old``, ``cur``, ``derived``): one its op
+    updates in place, or an element loop computes from one, which a node
+    names at more than one point."""
+    if not group.links or any(
+        fx_value in g.old | g.cur | g.derived for g in current_plan().groups()
+    ):
+        return None
+    return (group.gid, fx_value, dtype, blocks, tuple(tile), k_pos, owner)
+
+
 def _staged_args(
     cg: GenerateAST, group: MppGroup, buf: str, tile: list[int], k_pos: int
 ) -> list[str]:
@@ -5504,7 +5716,16 @@ def _codegen_matmul(
     values: tuple[object, object],
     env: Mapping[Node, object],
 ) -> ast.AST:
-    group = current_plan().by_matmul[node]
+    link = current_plan().by_link.get(node)
+    if link is None:
+        group = current_plan().by_matmul[node]
+        lhs, rhs = group.lhs, group.rhs
+    else:
+        # A chained matmul (``MppGroup.links``) runs its operands into the
+        # group's cooperative tensor, which its acc names.
+        group, index = link
+        lhs, rhs = group.links[index].lhs, group.links[index].rhs
+        assert acc is not None
     _check_threads(cg, group)
     _check_batch(cg, group)
     if acc is None:
@@ -5521,7 +5742,7 @@ def _codegen_matmul(
     # The accumulator decided the op's form (:func:`_acc_expr`).
     spec = current_plan().register_specs.get(group.gid)
     if spec is not None:
-        assert registers is not None
+        assert registers is not None and not group.links
         return registers.codegen_run(cg, group, acc, values, env, spec)
     tiles: list[int] = []
     tile_dims: list[str] = []
@@ -5530,8 +5751,14 @@ def _codegen_matmul(
     anchors: list[tuple[int, str | None]] = []
     outers: list[list[tuple[str, str, str, str | None]]] = []
     pos = 2
+    sides = [
+        (operand, blocks, k_pos)
+        for operand, (_, blocks, k_pos) in zip(
+            (lhs, rhs), group_sides(group), strict=True
+        )
+    ]
     for (operand, blocks, k_pos), value, fx_value in zip(
-        group_sides(group), values, matmul_operands(node)[1:], strict=True
+        sides, values, matmul_operands(node)[1:], strict=True
     ):
         tile = static_tile(cg, blocks)
         tile[k_pos] *= group.k_factor
@@ -5550,16 +5777,18 @@ def _codegen_matmul(
         elif view is None:
             if operand.elements is not None:
                 _check_source(cg, group, operand.elements, fx_value, blocks, k_pos)
-            op_parts = _stage(
-                cg,
-                group,
-                operand.dtype,
-                value,
-                blocks,
-                tile,
-                k_pos,
-                owner=operand.elements is None,
+            owner = operand.elements is None
+            key = _shared_stage_key(
+                group, fx_value, operand.dtype, blocks, tile, k_pos, owner
             )
+            by_value = current_plan().staged_by_value
+            if (buf := None if key is None else by_value.get(key)) is None:
+                buf = _stage_tile(
+                    cg, group, operand.dtype, value, blocks, tile, k_pos, owner
+                )
+                if key is not None:
+                    by_value[key] = buf
+            op_parts = _staged_args(cg, group, buf, tile, k_pos)
             tile_dims += ["1", "1"]
             outers.append([])
         else:
@@ -5586,12 +5815,12 @@ def _codegen_matmul(
     # Anchors are names, not strings, so Helion's phi renames (applied to
     # ast.Name nodes after codegen) reach them.
     anchor_list = ", ".join(f"({p}, {a})" for p, a in anchors)
-    spaces = f"[{int(group.lhs.staged)}, {int(group.rhs.staged)}]"
+    spaces = f"[{int(lhs.staged)}, {int(rhs.staged)}]"
     outer_list = ", ".join(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
     )
-    staged = [o for o in (group.lhs, group.rhs) if o.staged]
+    staged = [o for o in (lhs, rhs) if o.staged]
     # Every staged tile is staged once, before the op's loop
     # (:func:`_hoist_invariant`): the walker orders its writes with
     # barriers around that loop instead of around each run.

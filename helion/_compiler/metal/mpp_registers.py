@@ -547,6 +547,8 @@ def _grid_layout(
         or group.fold is not None
         or group.product is not None
         or group.batch_block is not None
+        # A chain's links run the group's staged op, as in :func:`_register_op`.
+        or group.links
         # Operands of two float dtypes (``mpp_matmul._check_dtypes``) take
         # the cooperative op, as in :func:`_register_op`.
         or group.lhs.dtype != group.rhs.dtype
@@ -664,6 +666,8 @@ def _register_op(
         or group.product is not None
         or group.batch_block is not None
         or group.k_factor != 1
+        # A chain's links run the group's staged op (``MppGroup.links``).
+        or group.links
         or not group.lhs.dtype.is_floating_point
         # Operands of two float dtypes (``mpp_matmul._check_dtypes``) take
         # the cooperative op: register runs over them are untested.

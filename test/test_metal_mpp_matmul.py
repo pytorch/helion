@@ -39,7 +39,11 @@ from helion._compiler.metal.staged_matmul_heuristic import MetalStagedMatmulHeur
 from helion._testing import import_example
 from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_q_before_loop
+from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import chained_addmm
+from helion._testing.metal import chained_addmm_scaled
+from helion._testing.metal import chained_around_another
 from helion._testing.metal import mpp_only
 from helion._testing.metal import no_mpp_lines
 from helion._testing.metal import run_with_msl
@@ -9338,6 +9342,72 @@ class TestMppInvariantViews(unittest.TestCase):
                     self.assertRegex(msl, Q_VIEW)
                 else:
                     self.assertNotRegex(msl, Q_VIEW)
+
+
+@_requires_mps
+class TestMppChainedAccumulators(unittest.TestCase):
+    """Matmuls chained on one accumulator (``mpp_matmul.MppGroup.links``)
+    against float64, with tails in M, N and K."""
+
+    def test_chained_addmm(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        a1, a2 = torch.randn(48, 80, dtype=h), torch.randn(48, 80, dtype=h)
+        b = torch.randn(80, 40, dtype=torch.bfloat16)
+        ref = (a1.double() + a2.double()) @ b.double()
+        args = tuple(t.to(DEVICE) for t in (a1, a2, b))
+        for block_sizes in ([16, 16, 32], [32, 32, 16]):
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, msl = _run(chained_addmm, args, config)
+                _close(out, ref)
+                self.assertEqual(len(re.findall(r"_mpp_op_0\.run\(", msl)), 2)
+
+    def test_another_op_between_two_links(self) -> None:
+        torch.manual_seed(0)
+        h, bf = torch.float16, torch.bfloat16
+        a1, a2, c = (torch.randn(48, 80, dtype=h) for _ in range(3))
+        b, d = torch.randn(80, 40, dtype=bf), torch.randn(80, 40, dtype=bf)
+        args = tuple(t.to(DEVICE) for t in (a1, a2, b, c, d))
+        config = helion.Config(
+            block_sizes=[16, 16, 32], num_warps=4, metal_matmul="mpp"
+        )
+        (out, out2), _, _ = run_with_msl(chained_around_another, args, config)
+        _close(out, (a1.double() + a2.double()) @ b.double())
+        _close(out2, c.double() @ d.double())
+
+    def test_update_ahead_of_three_links(self) -> None:
+        torch.manual_seed(0)
+        h = torch.float16
+        a = [torch.randn(48, 80, dtype=h) for _ in range(3)]
+        b = torch.randn(80, 40, dtype=h)
+        args = tuple(t.to(DEVICE) for t in (*a, b))
+        for block_sizes in ([16, 16, 32], [32, 32, 16]):
+            ref = torch.zeros(48, 40, dtype=torch.float64)
+            for ks in _k_tiles(80, block_sizes[2]):
+                ref = ref * 0.5 + sum(_d(x)[:, ks] for x in a) @ _d(b)[ks]
+            config = helion.Config(
+                block_sizes=block_sizes, num_warps=4, metal_matmul="mpp"
+            )
+            with self.subTest(block_sizes=block_sizes):
+                out, _, _ = _run(chained_addmm_scaled, args, config)
+                _close(out, ref)
+
+    def test_split_p_attention(self) -> None:
+        """The two float16 parts of P keep about 22 bits of it: against
+        float64, P.V's error is a small fraction of float16 P's
+        (``attention_v_converted``, ``TestMppSinkStaging``), at each tile."""
+        ref = _bf16_attention_case()[1]
+        for block_sizes in _BF16_ATTENTION_TILES:
+            with self.subTest(block_sizes=block_sizes):
+                split = _bf16_attention(attention_split_p, tuple(block_sizes))
+                half = _bf16_attention(attention_v_converted, tuple(block_sizes))
+                _close(split, ref)
+                err_split = (split - ref).abs().max().item()
+                err_half = (half - ref).abs().max().item()
+                self.assertLess(err_split * 8, err_half)
 
 
 #: The K tiles the bfloat16 attention tests take: q staged once ahead of the
