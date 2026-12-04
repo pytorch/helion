@@ -88,6 +88,15 @@ def _skip_unless_sm100(test: unittest.TestCase) -> None:
         )
 
 
+def _skip_unless_tcgen05(test: unittest.TestCase) -> None:
+    """Skip a test that compiles tcgen05 code for the GPU of its tensors
+    elsewhere than on an SM100-family GPU (B200, GB300): an SM120 GPU
+    (RTX 50xx) has no tcgen05, and the config spec it binds for refuses the
+    tcgen05 knobs."""
+    if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+        test.skipTest("needs tcgen05 (an SM100-family GPU)")
+
+
 def _pretuned_kernel_directory(name: str) -> Path:
     megakernel = PRETUNED_KERNELS_DIR / "megakernels" / name
     if megakernel.is_dir():
@@ -2077,8 +2086,7 @@ class TestPretunedCuteCodegen(TestCase):
             self.assertEqual(torch.count_nonzero(actual[481:]).item(), 0)
 
     def _run_tcgen05_fragment_epilogue_correctness(self, name: str) -> None:
-        if not is_cuda() or torch.cuda.get_device_capability() < (10, 0):
-            self.skipTest(f"{name} requires tcgen05 support (SM100+).")
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module(name)
         module.correctness_check()
 
@@ -2386,6 +2394,7 @@ class TestPretunedCuteCodegen(TestCase):
         self.assertEqual(set(configs), module._SWAP_AB_SHAPES)
 
     def test_scale_mm_explicit_epilogue_tile(self) -> None:
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         args = module._make_inputs(64, 128, 64)
         config = helion.Config(
@@ -2476,6 +2485,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_one_shot_uses_target_sm_count(self) -> None:
         """One-shot codegen follows the compile target's actual SM count."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         m, k, n = 64, 5120, 5120
         x = torch.empty((m, k), device=DEVICE, dtype=torch.float8_e4m3fn)
@@ -2530,6 +2540,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_n_edge_one_shot_is_automatic(self) -> None:
         """A one-wave FP8 N-edge grid automatically uses one-shot scheduling."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         x, y, scale_a, scale_b = module._make_inputs(2, 4096, 256)
         args = (x, y, scale_a[:, 0], scale_b)
@@ -2569,6 +2580,7 @@ class TestPretunedCuteCodegen(TestCase):
     def test_scale_mm_swap_ab_aux_load_placement(self) -> None:
         """The placement config hoists full-tile SIMT scale loads."""
 
+        _skip_unless_tcgen05(self)
         module = _import_pretuned_kernel_module("scale_mm_cute")
         x, y, scale_a, scale_b = module._make_inputs(16, 4096, 256)
         swap_args = (x, y, scale_a[:, 0], scale_b)
