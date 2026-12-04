@@ -950,6 +950,12 @@ def _detect_specialized_mma_loop(
             config=config,
             input_device=lhs_val.device,
         )
+        if lhs_val.dtype == torch.int8 and (
+            mma_impl != "warp" or candidate.requires_accumulator_seed
+        ):
+            # ``plan_tcgen05_pipeline`` declines it to the scalar path (a
+            # seeded accumulator would move it to the universal atom).
+            continue
         if candidate.requires_accumulator_seed:
             if not k_loop_is_subrange and _specialized_mma_root_threads_support_impl(
                 "universal",
@@ -3829,6 +3835,7 @@ class CuteBackend(Backend):
             "_cute_grid_barrier": "from helion._compiler.cute.grid_barrier import grid_barrier as _cute_grid_barrier",
             "_cute_tmem_store_atom": "from helion._compiler.cute.split_k_exchange import tmem_store_atom as _cute_tmem_store_atom",
             "_cute_join_cast": "from helion._compiler.cute.join_cast import join_cast as _cute_join_cast",
+            "_cute_warp_mma_s8": "from helion._compiler.cute.warp_int8_mma import MmaS8Op as _cute_warp_mma_s8",
             "_cute_exact_div_bounds_f32": "from helion._compiler.cute.exact_division import exact_div_bounds_f32 as _cute_exact_div_bounds_f32",
             "_cute_exact_div_fast_f32": "from helion._compiler.cute.exact_division import exact_div_fast_f32 as _cute_exact_div_fast_f32",
             "_cute_exact_div_redo_f32": "from helion._compiler.cute.exact_division import exact_div_redo_f32 as _cute_exact_div_redo_f32",

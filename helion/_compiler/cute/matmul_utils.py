@@ -72,8 +72,11 @@ def cute_f32_mma_matches_dot(
 
     A 16-bit float accumulator or result asks for a narrowed dot; with
     sub-32-bit operands, or a narrower float accumulator than the fp32
-    operands, the scalar fallback provides it instead.
+    operands, the scalar fallback provides it instead. Signed int8 operands
+    accumulate exactly in int32, as the warp INT8 MMA does.
     """
+    if lhs_dtype == rhs_dtype == torch.int8:
+        return out_dtype in (None, torch.int32) and acc_dtype in (None, torch.int32)
     if not _needs_f32_accumulator(lhs_dtype, rhs_dtype) and not any(
         dtype is not None and dtype.is_floating_point and dtype.itemsize < 4
         for dtype in (acc_dtype, out_dtype)
@@ -92,7 +95,23 @@ def cute_scalar_reduction_dtype(
     Sub-32-bit operands, and a sub-32-bit float accumulator, sum in fp32 and
     narrow the result once: rounding every product to fp16/bf16 would lose
     precision that ``hl.dot`` (and Triton's fp32 ``tl.dot`` tile) does not.
+    Sub-32-bit integer operands with an int32 (or no) accumulator sum in
+    int32, exact like Triton's integer ``tl.dot``; fp32 is exact only below
+    2**24.  Wider integers keep their own dtype.
     """
+    if (
+        lhs_dtype is not None
+        and rhs_dtype is not None
+        and not lhs_dtype.is_floating_point
+        and not rhs_dtype.is_floating_point
+        and lhs_dtype.itemsize < 4
+        and rhs_dtype.itemsize < 4
+        and (
+            requested is None
+            or (not requested.is_floating_point and requested.itemsize <= 4)
+        )
+    ):
+        return torch.int32
     if (
         lhs_dtype is not None
         and rhs_dtype is not None
