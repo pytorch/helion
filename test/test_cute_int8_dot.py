@@ -65,6 +65,18 @@ def _operands(m: int, n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return a.to(DEVICE), b.to(DEVICE)
 
 
+def _overflow_operands(m: int, n: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Operands whose dots' partial sums pass the int32 range and come back:
+    2**17 products of 2**14 reach 2**31, the next 2**17 products of -16256
+    end at 2**24.  A wrapping sum ends there; a saturating one clamps at
+    2**31 - 1 and ends one below."""
+    k = 2**18
+    a = torch.full((m, k), -128, dtype=torch.int8, device=DEVICE)
+    b = torch.full((n, k), -128, dtype=torch.int8, device=DEVICE)
+    b[:, k // 2 :] = 127
+    return a, b
+
+
 def _reference(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a.double() @ b.double().T).to(torch.int32)
 
@@ -88,6 +100,19 @@ def test_int8_dot_warp_mma(shape: tuple[int, int, int]) -> None:
     assert "_cute_warp_mma_s8()" in code
     assert ".make_fragment_A(" in code
     torch.testing.assert_close(out, _reference(a, b), rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+def test_int8_dot_warp_mma_wraps_like_torch() -> None:
+    """The warp atom's int32 sums wrap: partial sums past 2**31 that come
+    back into range end exact, as torch's int32 matmul does."""
+    if not get_cute_mma_support().warp_f16bf16:
+        pytest.skip("warp MMA is unavailable")
+    a, b = _overflow_operands(64, 8)
+    code, out = _run(_int8_matmul, (a, b), [64, 8, 32])
+    assert "_cute_warp_mma_s8()" in code
+    expected = torch.full((64, 8), 2**24, dtype=torch.int32, device=DEVICE)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
 
 
 @skipIfNotCUDA()

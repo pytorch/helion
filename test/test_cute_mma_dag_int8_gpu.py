@@ -397,3 +397,32 @@ def test_int8_dots_off_the_byte_paths(case: str) -> None:
     }
     with pytest.raises((helion.exc.InvalidConfig, helion.exc.BackendUnsupported)):
         _compile(fn, args, warp)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_int32_sums_wrap_like_torch() -> None:
+    """The register-MMA DAG's int8 MMA wraps its int32 sums (no
+    ``.satfinite``): 2**17 products of 2**14 reach 2**31, the next 2**17
+    products of -16256 bring the sum back to 2**24, which a saturating sum
+    would miss by one (it clamps at 2**31 - 1).  (``byte_chain_dot``'s fp32
+    output is exact here because the final sum is 2**24, not because K *
+    2**14 stays below it.)"""
+    k = 2**18
+    a = torch.full((64, k), -128, dtype=torch.int8, device=DEVICE)
+    # ``x ^ 85`` as int8: 213 -> -128, 42 -> 127.
+    q = torch.full((64, k), 213, dtype=torch.uint8, device=DEVICE)
+    q[:, k // 2 :] = 42
+    code, fn = _compile(
+        byte_chain_dot,
+        (a, q, 2),
+        {
+            "block_sizes": [64, 64],
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": 4,
+            "cute_mma_dag_stages": 2,
+        },
+    )
+    assert "mma_s8(" in code
+    expected = torch.full((64, 64), 2.0**24, device=DEVICE)
+    torch.testing.assert_close(fn(a, q, 2), expected, rtol=0, atol=0)

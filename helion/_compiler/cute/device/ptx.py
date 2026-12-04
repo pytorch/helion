@@ -1299,7 +1299,7 @@ mma_tf32 = ptx_op(
 
 mma_s8 = ptx_op(
     "mma_s8",
-    "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 "
+    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
     "{$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
     (
         cutlass.Uint32,
@@ -1317,10 +1317,12 @@ mma_s8 = ptx_op(
     side_effects=False,
     memory=False,
     doc=(
-        "``mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32``: the "
-        "signed int8 MMA with int32 accumulators, exact while the running sum "
-        "fits int32 and clamped past it (as the generic warp atom's "
-        "``warp_int8_mma``). Its A / B registers hold four "
+        "``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32``: the signed int8 "
+        "MMA with int32 accumulators, wrapping a running sum that leaves the "
+        "int32 range as torch's int32 matmul, the scalar int32 path and the "
+        "generic warp atom (``warp_int8_mma``) do (no ``.satfinite``; RTX "
+        "5080, int8 W4A8 linear 4096 x 6656 x 4096: 658 us either way). "
+        "Its A / B registers hold four "
         "bytes each in the byte positions of the bf16 m16n8k16 atom's two "
         "halves (the same 32 bytes of K per row), so the ldmatrix words of a "
         "16-bit tile feed it unchanged."
