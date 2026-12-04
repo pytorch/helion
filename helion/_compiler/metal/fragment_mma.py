@@ -63,6 +63,7 @@ import ast
 import copy
 import dataclasses
 from fractions import Fraction
+import re
 from typing import TYPE_CHECKING
 from typing import NoReturn
 from typing import TypeVar
@@ -2103,14 +2104,44 @@ def emit_fragment_run(
     windows: dict[tuple[int, int], list[str]] = {}
     share = _side_share(sides[1][0])
     share_windows: dict[tuple[int, int], list[str]] = {}
-    # Sides a K loop loads a tile ahead four elements at a time
-    # (``prefetch_loads``).
+    # Sides a K loop loads a tile ahead four elements at a time, and a
+    # shared side it builds a tile ahead (``prefetch_loads``).
     vector_early = state.vector_early.get(stmt, {})
+    pipe = state.share_pipes.get(stmt)
+    row_runs = None if share is None else _row_runs(share, sides[1][2], n_steps)
+    if pipe is not None:
+        row_runs = None
+    # A shared side built in row runs at its own K tile: its words, scale and
+    # bias loads, then its build (:func:`_share_row_writes`).
+    row_build: tuple[list[str], list[str]] | None = None
+    if row_runs is not None:
+        assert share is not None
+        row_build = _pipe_row_build(
+            sides[1][0],
+            None,
+            None,
+            sides[1][2],
+            n_steps,
+            row_runs,
+            facts,
+            tables,
+            frag_type,
+            share,
+            SHARE_PHASE,
+            "",
+            state,
+            emit_body,
+            expr,
+            subs=subs[1],
+        )
     if atom.nax and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
             if not loop.body or side in early_sides:
                 continue
             per_step = range(atom.side_elements(count))
+            if side == 1 and (row_runs is not None or pipe is not None):
+                # The tile is built in row runs (:func:`_share_row_writes`).
+                continue
             if any(key[0] == side for key in vector_early):
                 continue
             if side == 1 and share is not None:
@@ -2206,7 +2237,11 @@ def emit_fragment_run(
         bool(ast.literal_eval(stmt.iter.args[10])),
         vectors,
         facts,
+        row_runs,
+        row_build,
         vector_early,
+        pipe,
+        _share_base(share, sides, n_steps, atom, facts),
     )
     saved = state.put, state.put_type
     if by_fragment:
@@ -2217,6 +2252,44 @@ def emit_fragment_run(
     else:
         _emit_steps(run, parts, indent, state)
     state.put, state.put_type = saved
+
+
+def _share_base(
+    share: _Share | None,
+    sides: list[tuple[ast.For, str, int, tuple[str, str]]],
+    n_steps: int,
+    atom: FragmentAtom,
+    facts: dict[str, Fact],
+) -> tuple[str, dict[tuple[int, int], int]] | None:
+    """A shared B side's reads (:func:`_share_reads`) off one pointer into
+    its tile: each four elements' offset (``_e_n * pitch + _e_k``) as the
+    lane's part, the same for every four, plus a constant per step and
+    four, which the loads take as an immediate.  Each load's own index
+    expression instead cost the 6-bit [64, 64, 64] share kernel 1-2% on an
+    M5 Max.  None where some four's lane part differs."""
+    if share is None or not atom.nax:
+        return None
+    _, pitch, _, _ = share
+    _, _, count, decls = sides[1]
+    lane: Affine | None = None
+    consts: dict[tuple[int, int], int] = {}
+    for step in range(n_steps):
+        for i in range(0, atom.side_elements(count), 4):
+            at = _positions(decls, step, i, facts)
+            n, k = at.get("_e_n"), at.get("_e_k")
+            if n is None or k is None:
+                return None
+            offset = n.scale(Fraction(pitch)) + k
+            part = Affine(Fraction(0), offset.terms)
+            if (lane is not None and part != lane) or offset.const.denominator != 1:
+                return None
+            lane = part
+            consts[step, i] = int(offset.const)
+    assert lane is not None
+    if any(c.denominator != 1 for _, c in lane.terms):
+        return None
+    terms = [name if c == 1 else f"{int(c)} * {name}" for name, c in lane.terms]
+    return " + ".join(terms) or "0", consts
 
 
 def _hoisted(loop: ast.For) -> str | None:
@@ -2272,11 +2345,29 @@ class _Run:
     #: or None, and the facts its positions fold over.
     vectors: list[_VectorView | None] = dataclasses.field(default_factory=list)
     facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
+    #: A shared B side built in row runs (:func:`_row_runs`): a thread's run
+    #: length and the threads per tile row, or None; and the lines that load
+    #: and build its K tile (:func:`_pipe_row_build`).
+    row_runs: tuple[int, int] | None = None
+    row_build: tuple[list[str], list[str]] | None = None
     #: The registers a K loop loaded a side's fours into a tile early, by
-    #: ``(side, step, first element)`` (``prefetch_loads``).
+    #: ``(side, step, first element)``, and its shared side's build a tile
+    #: ahead (``prefetch_loads``).
     vector_early: dict[tuple[int, int, int], str] = dataclasses.field(
         default_factory=dict
     )
+    pipe: SharePipe | None = None
+    #: A shared B side's reads off one pointer (:func:`_share_base`): the
+    #: lane's offset into the tile and each step's four elements' offsets
+    #: past it.
+    share_base: tuple[str, dict[tuple[int, int], int]] | None = None
+
+    @property
+    def share_pointer(self) -> str:
+        """The pointer a shared B side's reads go through
+        (:func:`_share_base`), named for the run's accumulator: another
+        shared run of the same loop body declares its own."""
+        return f"_frag_sb_{self.acc}"
 
     def fence(self, pad: str) -> list[str]:
         """The fence before a group of the run's MMAs, if it takes one."""
@@ -2359,6 +2450,21 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
     atom = run.atom
     for side in range(len(run.sides)):
         parts += [f"{pad}{line}" for line in run.windows.get((side, -1), [])]
+    if run.pipe is not None:
+        # The next tile's words, scales and biases, loading while this
+        # tile multiplies, and the steps under the rows' test
+        # (:func:`_live_rows`).
+        parts += [f"{pad}{line}" for line in run.pipe.fetch]
+        parts.append(f"{pad}if ({run.pipe.live}) {{")
+        parts += [f"{pad}{line}" for line in run.pipe.ahead]
+    if run.share is not None and run.share_base is not None:
+        buf, _, _, size = run.share
+        # A bfloat tile read as its bits (``nax_storage``).
+        storage = f"threadgroup const {nax_storage(run.frag_type)}*"
+        parts.append(
+            f"{pad}{storage} {run.share_pointer} = reinterpret_cast<{storage}>("
+            f"&{buf}[{SHARE_PHASE} * {size} + {run.share_base[0]}]);"
+        )
     for step in range(run.n_steps):
         parts += [f"{pad}{{", f"{inner}constexpr short _fs = {step};"]
         for loop, array, count, _ in run.sides:
@@ -2378,7 +2484,7 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
             or built before the loop."""
             loop, array, count, decls = run.sides[side]
             if side == 1 and run.share is not None:
-                return _share_reads(run, array, decls, first, end, inner)
+                return _share_reads(run, array, decls, first, end, inner, step)
             if (side, step, first) in run.vector_early:
                 return [
                     f"{inner}{atom.element(array, str(g + c))} = "
@@ -2424,13 +2530,22 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
             ]
 
         parts += build(0, 0, atom.side_elements(run.sides[0][2]))
-        if run.share is not None and step == 0:
+        if run.share is not None and step == 0 and run.pipe is None:
             parts += _share_writes(run, inner, state)
         for b in range(run.cols // 2):
             parts += build(1, 16 * b, 16 * (b + 1))
             parts += run.fence(inner)
             parts += _nax_mmas(run, step, b, inner)
         parts.append(f"{pad}}}")
+    if run.pipe is not None:
+        parts.append(f"{pad}}}")
+        # The next tile, built into the other tile from the loaded words.
+        parts += [
+            f"{pad}if ({run.pipe.next_tile}) {{",
+            *(f"{pad}    {line}" for line in run.pipe.build),
+            f"{pad}}}",
+        ]
+        state.barrier(parts, pad)
     if run.share is not None:
         # The next run builds the other tile (``_share_writes``).
         parts.append(f"{pad}{SHARE_PHASE} ^= 1;")
@@ -2456,6 +2571,8 @@ def _share_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
     run over a ``:`` K)."""
     assert run.share is not None
     _share_layout(run)
+    if run.row_runs is not None:
+        return _share_row_writes(run, pad, state)
     _, _, split, *_ = run.share
     _, _, count, decls = run.sides[1]
     lines: list[str] = []
@@ -2494,6 +2611,59 @@ def _share_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
     return lines
 
 
+#: A row-run build's thread names (:func:`_share_row_writes`): its tile row
+#: and the first K position of its run, and an element's positions.
+_BUILD_ROW = "_frag_br"
+_BUILD_K = "_frag_bk"
+_ROW_DECLS = (f"_e_k = {_BUILD_K} + _fi", f"_e_n = {_BUILD_ROW}")
+#: Elements a row-run build writes at a time, the widest that divides its
+#: run.
+_ROW_VECTORS = (8, 4)
+
+
+def _row_runs(share: _Share, count: int, n_steps: int) -> tuple[int, int] | None:
+    """A shared B side's row runs (:func:`_share_row_writes`): each of the
+    building SIMD groups' threads builds ``length`` adjacent K positions of
+    one tile row, ``threads_per_row`` threads to a row, where the tile's
+    elements split so (into whole runs of a multiple of 4 that tile its
+    rows); None otherwise.  ``count`` is the side's 8-column units (the
+    tile's rows, N), ``n_steps`` its 32-deep K steps."""
+    _, _, split, _ = share
+    threads = SIMD_WIDTH * split
+    n, k = 8 * count, ATOM_NAX.depth * n_steps
+    if (n * k) % threads:
+        return None
+    length = n * k // threads
+    if length % _ROW_VECTORS[-1] or k % length:
+        return None
+    return length, k // length
+
+
+def _share_row_writes(run: _Run, pad: str, state: EmitState) -> list[str]:
+    """A shared B side's K tile built in row runs (:func:`_row_runs`): each
+    thread of the building SIMD groups loads its run's packed codes' words,
+    scale and bias once, computes its run of adjacent K positions of one tile
+    row (``_e_n``), the elements as each SIMD group would compute them for
+    itself, and writes them into the tile eight (or four) at a time, a
+    vector store each (:func:`_pipe_row_build`).  MLX's
+    ``QuantizedBlockLoader`` gives a thread its run of a row the same way.
+    The barrier after orders the reads (:func:`_share_reads`) after the
+    writes."""
+    assert run.share is not None and run.row_runs is not None
+    assert run.row_build is not None
+    inner = pad + "    "
+    fetch, build = run.row_build
+    lines = [
+        f"{pad}{{",
+        *_row_thread(run.share[2], run.row_runs, inner),
+        *(f"{inner}{line}" for line in fetch),
+        *(f"{inner}{line}" for line in build),
+        f"{pad}}}",
+    ]
+    state.barrier(lines, pad)
+    return lines
+
+
 def _share_layout(run: _Run) -> None:
     """Check the layout a shared B side has by construction, which its
     vector stores and loads rely on (:func:`_share_writes`): the 16x16 atom,
@@ -2520,7 +2690,13 @@ def _share_at(share: _Share) -> str:
 
 
 def _share_reads(
-    run: _Run, array: str, decls: tuple[str, str], first: int, end: int, pad: str
+    run: _Run,
+    array: str,
+    decls: tuple[str, str],
+    first: int,
+    end: int,
+    pad: str,
+    step: int | None = None,
 ) -> list[str]:
     """A lane's elements ``first`` to ``end - 1`` of a shared B side's
     fragments, read from the tile its SIMD groups built
@@ -2531,6 +2707,22 @@ def _share_reads(
     vector = f"{nax_storage(run.frag_type)}4"
     load = f"*reinterpret_cast<threadgroup const {vector}*>(&{_share_at(run.share)})"
     lines: list[str] = []
+    if step is not None and run.share_base is not None:
+        _, consts = run.share_base
+        for i in range(first, end, 4):
+            lines += [
+                f"{pad}{{",
+                (
+                    f"{pad}    const auto _sv = *reinterpret_cast<threadgroup const "
+                    f"{vector}*>({run.share_pointer} + {consts[step, i]});"
+                ),
+                *(
+                    f"{pad}    {run.atom.element(array, str(i + t))} = _sv[{t}];"
+                    for t in range(4)
+                ),
+                f"{pad}}}",
+            ]
+        return lines
     for i in range(first, end, 4):
         lines += [
             f"{pad}{{",
@@ -3506,6 +3698,28 @@ def _read_early(
     ]
 
 
+@dataclasses.dataclass
+class SharePipe:
+    """A shared B side built a K tile ahead (:func:`prefetch_loads`), as
+    MLX's ``qmm_t_nax_staged_impl`` builds its weight tile: the loop's test
+    for a next tile; the lines that load the next tile's words, scales and
+    biases into registers under the test (:func:`_guarded_fetch`), which go
+    before the run's MMAs; and the lines that build the next tile from them
+    into the other phase's tile, which go after the MMAs, under the test,
+    before the run's one barrier."""
+
+    next_tile: str
+    fetch: list[str]
+    build: list[str]
+    #: The test that the SIMD group's rows of the A side start inside it,
+    #: which the run's steps (its loads and MMAs) go under; see
+    #: :func:`_live_rows`.
+    live: str
+    #: The lines that copy out this tile's activations loaded a tile early
+    #: and load the next tile's, at the start of the steps.
+    ahead: list[str] = dataclasses.field(default_factory=list)
+
+
 #: The K offset of the tile a K loop loads ahead (:func:`prefetch_loads`):
 #: the next tile's, or this one's at the last tile, whose loads stay inside
 #: the operands.
@@ -3527,12 +3741,232 @@ def _substituted(node: _Node, names: Mapping[str, ast.expr]) -> _Node:
     return ast.fix_missing_locations(out)
 
 
+def _hoist_loads(
+    elements: list[ElementBody], names: Callable[[], str]
+) -> tuple[list[list[ast.stmt]], dict[tuple[str, Affine], str]]:
+    """The elements' statements with each unmasked load whose index is
+    affine over their facts read from a register instead, one register per
+    distinct load, and those registers by load: a row run's scale and bias,
+    which every element of the run reads."""
+    loads: dict[tuple[str, Affine], str] = {}
+    bodies: list[list[ast.stmt]] = []
+    for body, env, facts in elements:
+
+        class Rewrite(ast.NodeTransformer):
+            def __init__(
+                self,
+                unstable: set[str],
+                env: Mapping[str, object],
+                facts: dict[str, Fact],
+            ) -> None:
+                self.unstable = unstable
+                self.env = env
+                self.facts = facts
+
+            def visit_Call(self, node: ast.Call) -> ast.AST:
+                load = tl_load(node)
+                if (
+                    load is not None
+                    and len(load.args) >= 1
+                    and load_mask_other(load) is None
+                    and isinstance(ptr := load.args[0], ast.BinOp)
+                    and isinstance(ptr.op, ast.Add)
+                    and isinstance(ptr.left, ast.Name)
+                    and not any(
+                        isinstance(n, ast.Name) and n.id in self.unstable
+                        for n in ast.walk(ptr.right)
+                    )
+                ):
+                    index = evaluate(ptr.right, self.env, dict(self.facts))
+                    if index is not None:
+                        key = (ptr.left.id, index)
+                        if key not in loads:
+                            loads[key] = names()
+                        return ast.Name(loads[key], ast.Load())
+                return self.generic_visit(node)
+
+        bodies.append(
+            [
+                Rewrite(unstable, env, facts).visit(copy.deepcopy(stmt))
+                for stmt, unstable in zip(body, _assigned_from(body), strict=True)
+            ]
+        )
+    return bodies, loads
+
+
+def _pipe_row_build(
+    loop: ast.For,
+    k: str | None,
+    value: ast.expr | None,
+    count: int,
+    n_steps: int,
+    rows: tuple[int, int],
+    facts: dict[str, Fact],
+    tables: int,
+    frag_type: str,
+    share: _Share,
+    phase: str,
+    pad: str,
+    state: EmitState,
+    emit_body: Callable[
+        [list[ast.stmt], list[str], int, EmitState, dict[str, str]], None
+    ],
+    expr: Callable[[ast.expr], str],
+    guard: str | None = None,
+    subs: dict[str, str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """A shared B side's K tile at K offset ``value`` built in row runs
+    (:func:`_share_row_writes`) as two parts: the lines that load its
+    packed codes' words (``bit_windows``, a run's array window) and its
+    other loads (a run's scale and bias, :func:`_hoist_loads`) into
+    registers, and the lines that build the run's elements from those and
+    write them into the tile ``phase`` picks, eight (or four) at a time.  At
+    the loop's own K tile ``k`` and ``value`` are None; ``subs`` are the
+    side's substitutions (a chained side's, :func:`_chain_subs`); ``guard``
+    puts the loads under a test (:func:`_guarded_fetch`)."""
+    length, _ = rows
+    shifted = loop
+    if value is not None:
+        assert k is not None
+        shifted = _substituted(loop, {k: value})
+    row_facts = dict(facts)
+    row_facts[_BUILD_ROW] = Fact(1, 0, 8 * count - 1)
+    row_facts[_BUILD_K] = Fact(length, 0, ATOM_NAX.depth * n_steps - length)
+    elements = [
+        element_body(shifted, _ROW_DECLS, 0, i, row_facts, tables, state)
+        for i in range(length)
+    ]
+    windowed, window_lines = code_windows(elements, state, expr, True)
+    elements = [
+        (body, env, element_facts)
+        for body, (_, env, element_facts) in zip(windowed, elements, strict=True)
+    ]
+
+    def name() -> str:
+        state.early_count += 1
+        return f"_frag_pf{state.early_count - 1}"
+
+    bodies, loads = _hoist_loads(elements, name)
+    if isinstance(value, ast.Constant):
+        # Before the K loop, out of its body's scope: the kernel's constants
+        # the body declares are read as their values.
+        values = {n: ast.Constant(v) for n, v in state.constants.items()}
+        bodies = [[_substituted(stmt, values) for stmt in body] for body in bodies]
+    fetch = [f"{pad}{line}" for line in window_lines]
+    fetch += [
+        f"{pad}const auto {reg} = {tensor}[{expr(render(index))}];"
+        for (tensor, index), reg in loads.items()
+    ]
+    if guard is not None:
+        types = {
+            reg: state.tensor_types.get(tensor) for (tensor, _), reg in loads.items()
+        }
+        fetch = _guarded_fetch(fetch, guard, types, pad)
+    buf, pitch, _, size = share
+    vec = next(v for v in _ROW_VECTORS if length % v == 0)
+    vector = f"vec<{nax_storage(frag_type)}, {vec}>"
+    saved = state.put, state.put_type
+    state.put = f"_sv[_fi & {vec - 1}]"
+    state.put_type = BF16_BITS if frag_type == "bfloat" else None
+    inner = pad + "    "
+    build: list[str] = []
+    for first in range(0, length, vec):
+        build += [f"{pad}{{", f"{inner}{vector} _sv;"]
+        for i in range(first, first + vec):
+            lines = [
+                f"{inner}{{",
+                f"{inner}    constexpr short _fi = {i};",
+                *(f"{inner}    int {decl};" for decl in _ROW_DECLS),
+            ]
+            with state.isolated_scope():
+                emit_body(bodies[i], lines, len(inner) + 4, state, subs or {})
+            build += [*lines, f"{inner}}}"]
+        build += [
+            (
+                f"{inner}*reinterpret_cast<threadgroup {vector}*>(&{buf}"
+                f"[({phase}) * {size} + {_BUILD_ROW} * {pitch} + {_BUILD_K}"
+                f" + {first}]) = _sv;"
+            ),
+            f"{pad}}}",
+        ]
+    state.put, state.put_type = saved
+    return fetch, build
+
+
+def _guarded_fetch(
+    lines: list[str], test: str, types: Mapping[str, str | None], pad: str
+) -> list[str]:
+    """A next tile's loads (``const T name = value;`` lines) under ``if
+    (test)``, a block of their own: the registers the build reads (the
+    windows' words and the hoisted loads, typed by ``types``) declared
+    before it and assigned in it, a window's address helpers declared in
+    it.  The loads then issue only where a next tile exists, and in their
+    own block the Metal compiler keeps them ahead of the MMAs that follow,
+    as MLX's ``qmm_t_nax_staged_impl`` loads under ``if (more)``: issued
+    with this tile's activations instead, the 6-bit [64, 64, 64] share
+    kernel on an M5 Max ran 3.5% slower.  The lines unguarded where a
+    register's type is unknown."""
+    decls: list[str] = []
+    body: list[str] = []
+    for line in lines:
+        m = re.fullmatch(r"(\s*)const (uint|ulong|auto) (\w+) = (.*);", line)
+        if m is None:
+            body.append(f"    {line}")
+            continue
+        indent, kind, reg, value = m.groups()
+        ctype = types.get(reg) if kind == "auto" else kind
+        if ctype is None:
+            return lines
+        decls.append(f"{indent}{ctype} {reg} = 0;")
+        body.append(f"{indent}    {reg} = {value};")
+    return [*decls, f"{pad}if ({test}) {{", *body, f"{pad}}}"]
+
+
+def _live_rows(
+    loop: ast.For, state: EmitState, expr: Callable[[ast.expr], str]
+) -> str | None:
+    """The test that a SIMD group's first row of an A side view lies inside
+    the view (``o + row base < extent``): the rows past it are never
+    stored, so a SIMD group whose rows all lie past it may skip its loads
+    and MMAs, as MLX's ``qmm_t_nax_staged_impl`` skips them where ``rows <=
+    0``.  The branch also keeps the run's MMAs in a block of their own: the
+    Metal compiler otherwise schedules the next tile's build (a
+    :class:`SharePipe`'s, after the MMAs) into the MMAs and holds their
+    operands longer, which on an M5 Max took the 6-bit [64, 64, 64] share
+    kernel from 84 registers to the 126 cap and spilled.  None for an A
+    side that isn't a view whose rows are a clamped or unmasked dim."""
+    view = _side_view(loop)
+    if view is None:
+        return None
+    args, masks, _, index, _ = view
+    if "_e_m" not in index:
+        return None
+    d = index.index("_e_m")
+    if masks[d] not in (_UNMASKED, _CLAMPED):
+        return None
+    origin, extent = args[1 + 4 * d], args[2 + 4 * d]
+    return f"{expr(origin)}{state.row_base} < {expr(extent)}"
+
+
+def _row_thread(split: int, rows: tuple[int, int], pad: str) -> list[str]:
+    """A row-run build's thread names (:data:`_BUILD_ROW`, :data:`_BUILD_K`)."""
+    length, per_row = rows
+    thread = LANE if split == 1 else f"({SIMDGROUP} * {SIMD_WIDTH} + {LANE})"
+    return [
+        f"{pad}const short {_BUILD_ROW} = {thread} / {per_row};",
+        f"{pad}const short {_BUILD_K} = ({thread} % {per_row}) * {length};",
+    ]
+
+
 def prefetch_loads(
     body: list[ast.stmt],
     loop_var: str,
     end: str,
     pad: str,
     state: EmitState,
+    emit_body: Callable[
+        [list[ast.stmt], list[str], int, EmitState, dict[str, str]], None
+    ],
     expr: Callable[[ast.expr], str],
 ) -> tuple[list[str], list[str]]:
     """Software pipelining of the fragment runs in a K loop's ``body``: the
@@ -3560,9 +3994,18 @@ def prefetch_loads(
         and isinstance(s.targets[0], ast.Name)
         and isinstance(s.value, ast.Name)
     }
-    for stmt in body:
-        if not (isinstance(stmt, ast.For) and call_name(stmt.iter) == FRAG_RUN):
-            continue
+    runs = [
+        stmt
+        for stmt in body
+        if isinstance(stmt, ast.For) and call_name(stmt.iter) == FRAG_RUN
+    ]
+    # A shared side builds a tile ahead only as the loop's one shared run:
+    # the runs' phase flips after each run's reads (``_share_writes``), so a
+    # second run would read the tile the first built ahead.
+    shared_runs = sum(
+        _side_share(cast("ast.For", stmt.body[1])) is not None for stmt in runs
+    )
+    for stmt in runs:
         assert isinstance(stmt.iter, ast.Call)
         k_step = ast.literal_eval(stmt.iter.args[4])
         if k_step is None or k_step[0] != loop_var:
@@ -3596,13 +4039,20 @@ def prefetch_loads(
                     )
         early_sides: set[int] = set()
         # A view side read four elements at a time loads them a tile early
-        # as vectors (below); not in a run with a shared side, whose tile is
-        # built before its MMAs, where half4 registers held across the build
-        # spill: its views keep their loads as before, scalar early loads
-        # over whole M tiles, else four at a time at the steps
-        # (:func:`_vector_reads`).
-        vectored = atom.nax and simdgroups == 1 and _side_share(sides[1][0]) is None
+        # as vectors (below), and a shared side built in row runs builds
+        # the next tile during this tile's MMAs (:class:`SharePipe`).  A run
+        # whose shared tile is built before its MMAs, where half4 registers
+        # held across the build spill, keeps its views' loads as before:
+        # scalar early loads over whole M tiles, else four at a time at the
+        # steps (:func:`_vector_reads`).
+        piped = atom.nax and simdgroups == 1
         elem_type = ast.literal_eval(stmt.iter.args[7])
+        share = _side_share(sides[1][0]) if piped and shared_runs == 1 else None
+        rows = None if share is None else _row_runs(share, sides[1][2], n_steps)
+        live_rows = _live_rows(sides[0][0], state, expr) if rows is not None else None
+        if live_rows is None:
+            rows = None
+        vectored = piped and (_side_share(sides[1][0]) is None or rows is not None)
         vector_sides: dict[int, _VectorView] = {}
         for side, (loop, _, count, decls) in enumerate(sides):
             vector = vector_view(loop, elem_type, state, expr) if vectored else None
@@ -3645,15 +4095,22 @@ def prefetch_loads(
                                 early[key] = f"_early_{state.early_count + len(early)}"
         # The emission reuses the elements whether or not any load moves.
         state.prefetch[stmt] = (k, early, elements, frozenset(early_sides))
-        if vector_sides:
+        if vector_sides or rows is not None:
             ahead_test = f"{loop_var} + {step} < {end}"
             if not any(line.strip().startswith(f"const int {NEXT_K} ") for line in top):
                 top.append(
                     f"{pad}    const int {NEXT_K} = ({ahead_test}) ? "
                     f"{loop_var} + {step} : {loop_var};"
                 )
+            next_facts = dict(facts)
+            next_facts[NEXT_K] = facts[k]
             registers: dict[tuple[int, int, int], str] = {}
-            body_pad = pad + "    "
+            # A pipelined run's activations load at the start of its steps,
+            # under its rows' test (``SharePipe.ahead``); another run's at
+            # the top of the loop body.
+            steps_ahead: list[str] = []
+            at = steps_ahead if rows is not None else top
+            body_pad = "" if rows is not None else pad + "    "
             for side, vector in vector_sides.items():
                 _, _, count, decls = sides[side]
                 for s in range(n_steps):
@@ -3673,11 +4130,62 @@ def prefetch_loads(
                         before += _vector_load(
                             vector, decls, s, g, f"{name}_next", first, pad
                         )
-                        top.append(f"{body_pad}const half4 {name} = {name}_next;")
-                        top += _vector_load(
+                        at.append(f"{body_pad}const half4 {name} = {name}_next;")
+                        at += _vector_load(
                             vector, decls, s, g, f"{name}_next", nxt, body_pad
                         )
             state.vector_early[stmt] = registers
+            if rows is not None:
+                assert share is not None and live_rows is not None
+                loop, _, count, _ = sides[1]
+                inner = pad + "    "
+                chain = _chain_subs(loop, 1, state)
+                fetch0, build0 = _pipe_row_build(
+                    loop,
+                    k,
+                    ast.Constant(begin),
+                    count,
+                    n_steps,
+                    rows,
+                    facts,
+                    tables,
+                    elem_type,
+                    share,
+                    SHARE_PHASE,
+                    inner,
+                    state,
+                    emit_body,
+                    expr,
+                    subs=chain,
+                )
+                before += [f"{pad}{{", *_row_thread(share[2], rows, inner)]
+                before += [*fetch0, *build0, f"{pad}}}"]
+                state.barrier(before, pad)
+                fetch, build = _pipe_row_build(
+                    loop,
+                    k,
+                    ast.Name(NEXT_K, ast.Load()),
+                    count,
+                    n_steps,
+                    rows,
+                    next_facts,
+                    tables,
+                    elem_type,
+                    share,
+                    f"{SHARE_PHASE} ^ 1",
+                    "",
+                    state,
+                    emit_body,
+                    expr,
+                    ahead_test,
+                    subs=chain,
+                )
+                thread = _row_thread(share[2], rows, inner)
+                if not any(line.strip() == thread[0].strip() for line in top):
+                    top += thread
+                state.share_pipes[stmt] = SharePipe(
+                    ahead_test, fetch, build, live_rows, steps_ahead
+                )
         if not early:
             continue
         next_tile = f"{loop_var} + {step * simdgroups} < {end}"

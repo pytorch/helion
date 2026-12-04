@@ -102,6 +102,28 @@ def fp8_rows(x: torch.Tensor, wq: torch.Tensor, s: torch.Tensor) -> torch.Tensor
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def two_shared_rhs(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two products of x in one K loop, each with its own computed rhs (exact
+    in half: powers of two), which ``metal_fragment_share`` shares through
+    threadgroup tiles: two shared runs a K tile."""
+    m, k = x.size()
+    n = y.size(1)
+    out_y = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out_z = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc_y = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        acc_z = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc_y = torch.addmm(acc_y, x[tile_m, tile_k], y[tile_k, tile_n] * 2)
+            acc_z = torch.addmm(acc_z, x[tile_m, tile_k], z[tile_k, tile_n] * 4)
+        out_y[tile_m, tile_n] = acc_y
+        out_z[tile_m, tile_n] = acc_z
+    return out_y, out_z
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def views_epilogue(
     x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor
 ) -> torch.Tensor:
