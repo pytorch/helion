@@ -14,8 +14,9 @@ Per rank: 16 heads. The roots:
   trtllm-gen sparse MLA stores its multi-CTA KV-split partials so too.
 - value up-projection with the splits' merge: per (head, 128 value rows), W_UV
   over the 512 latent dims of every split's partial of every token (the MMA's
-  columns), then the splits combined in split order by their log2-sum-exp2
-  weights, BF16 (SGLang's bmm output; the merged latent is not rounded first).
+  columns, token-major), then each token's splits combined by their normalized
+  log2-sum-exp2 weights (computed from the splits' log2-sum-exp2s under the
+  MMAs), BF16 (SGLang's bmm output; the merged latent is not rounded first).
 - o_proj: BF16 [6144, 4096] in three K chunks (5, 5 and 6 heads), a root each:
   the first two store FP32 partials, the last chunk's task adds them to its own
   in chunk order and publishes the BF16 sum (SGLang's BF16 o_proj output) into
@@ -198,16 +199,20 @@ def glm5_3_attn_out_tp4(
     splits = top_k // split_n
     p_scale = 256.0 + 192.0 * longer
     assert splits * split_n == top_k
-    # Head-major split outputs (latent contiguous): W_UV reads a head's rows of
-    # every (split, token) as its MMA's columns, the tokens padded to a power of
-    # two (splits x padded rows = 64 or 128 columns; the padding rows, which no
-    # split writes, are masked off).
+    # Token-major split outputs (latent contiguous): W_UV reads a head's rows of
+    # every (token, split) as its MMA's columns, the tokens padded to a power of
+    # two (padded rows x splits = 64 or 128 columns; the padding rows, which no
+    # split writes, are masked off). Token-major, a token's splits are adjacent
+    # columns of W_UV's accumulator, which a thread holds in one piece (at 8
+    # warps too, where each warpgroup loads half the columns), so the merge
+    # stays in registers (split-major, it is a cross-warpgroup reduction
+    # through shared memory).
     padded_rows = 1 << (rows - 1).bit_length()
     att_ws = torch.empty(
-        (splits, padded_rows, heads, kv_lora), dtype=torch.bfloat16, device=dev
+        (padded_rows, splits, heads, kv_lora), dtype=torch.bfloat16, device=dev
     )
-    att_rows = att_ws.view(splits * padded_rows, heads, kv_lora)
-    lse_ws = torch.empty((splits, padded_rows, heads), dtype=torch.float32, device=dev)
+    att_rows = att_ws.view(padded_rows * splits, heads, kv_lora)
+    lse_ws = torch.empty((padded_rows, splits, heads), dtype=torch.float32, device=dev)
     attn_v = torch.empty((rows, heads, v_head), dtype=torch.bfloat16, device=dev)
     # o_proj in three K chunks of 5, 5 and 6 heads: 3 x 48 tasks fit one per
     # worker (4 x 48 left 40 of them a second task, after the attention).
@@ -287,17 +292,25 @@ def glm5_3_attn_out_tp4(
         )
         seen = sp_sum > 0.0
         safe_sum = torch.where(seen, sp_sum, 1.0)
-        att_ws[sp_s.begin, sp_token, :, :] = (acc / (p_scale * safe_sum[None, :])).T.to(
+        att_ws[sp_token, sp_s.begin, :, :] = (acc / (p_scale * safe_sum[None, :])).T.to(
             torch.bfloat16
         )
-        lse_ws[sp_s.begin, sp_token, :] = torch.where(
+        lse_ws[sp_token, sp_s.begin, :] = torch.where(
             seen, safe_max + torch.log2(safe_sum), float("-inf")
         )
 
     # Value up-projection per (head, 128 value rows) over every split's partial
-    # of every token, then the splits merged in split order (their weights from
-    # the log2-sum-exp2s).
+    # of every token, then each token's splits merged. Their normalized weights
+    # (from the log2-sum-exp2s) come first: the loads and math run under the
+    # MMAs, not after the accumulator lands.
     for uv_h, uv_n in hl.tile([heads, v_head], block_size=[1, 128]):
+        uv_live = hl.arange(padded_rows) < rows
+        uv_lse = torch.where(uv_live[:, None], lse_ws[:, :, uv_h.begin], float("-inf"))
+        uv_best = torch.amax(uv_lse, dim=1)
+        uv_best = torch.where(uv_best == float("-inf"), 0.0, uv_best)
+        uv_w = torch.exp2(uv_lse - uv_best[:, None])
+        uv_den = torch.sum(uv_w, dim=1)
+        uv_w = uv_w / torch.where(uv_den > 0, uv_den, 1.0)[:, None]
         uv_acc = hl.zeros([uv_n, splits * padded_rows], dtype=torch.float32)
         for uv_k in hl.tile(kv_lora):
             uv_acc = hl.dot(
@@ -305,16 +318,9 @@ def glm5_3_attn_out_tp4(
                 att_rows[:, uv_h.begin, uv_k].T,
                 acc=uv_acc,
             )
-        uv_live = hl.arange(padded_rows) < rows
-        uv_lse = torch.where(uv_live[None, :], lse_ws[:, :, uv_h.begin], float("-inf"))
-        uv_best = torch.amax(uv_lse, dim=0)
-        uv_best = torch.where(uv_best == float("-inf"), 0.0, uv_best)
-        uv_w = torch.exp2(uv_lse - uv_best[None, :])
-        uv_den = torch.sum(uv_w, dim=0)
-        uv_parts = uv_acc.reshape(uv_acc.size(0), splits, padded_rows)
-        uv_parts = torch.where(uv_live[None, None, :], uv_parts, 0.0)
-        uv_out = torch.sum(uv_parts * uv_w[None, :, :], dim=1)
-        uv_out = uv_out / torch.where(uv_den > 0, uv_den, 1.0)[None, :]
+        uv_parts = uv_acc.reshape(uv_acc.size(0), padded_rows, splits)
+        uv_parts = torch.where(uv_live[None, :, None], uv_parts, 0.0)
+        uv_out = torch.sum(uv_parts * uv_w[None, :, :], dim=2)
         hl.store(
             attn_v_rows,
             [
