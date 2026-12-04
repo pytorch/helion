@@ -32,6 +32,7 @@ from helion._testing import float32_matmul_precision
 from helion._testing import get_test_float32_matmul_precision
 from helion._testing import import_example
 from helion._testing import import_path
+from helion._testing import is_rocm
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfA10G
@@ -820,7 +821,6 @@ class TestExamples(RefEagerTestBase, TestCase):
         "shape it exceeded the 300s per-test timeout"
     )
     @skipIfTileIR("precision differences with bf16xint16 operations on tileir")
-    @skipIfRocm("precision differences with bf16xint16 operations on rocm")
     @skipIfXPU("precision differences with bf16xint16 operations on xpu")
     def test_bf16xint16(self):
         reference_bf16xint16_pytorch = import_example(
@@ -831,13 +831,15 @@ class TestExamples(RefEagerTestBase, TestCase):
 
         x = torch.randn([m, k], device=DEVICE, dtype=torch.bfloat16)
         w = torch.randint(-(2**15), 2**15 - 1, (k, n), device=DEVICE, dtype=torch.int16)
-        # Pallas tiles the K reduction and the CuTe backend runs the cast
-        # operand through its tensor-core GEMM (materialized or converted in the
-        # TMA pipeline), so the fp32 accumulation order differs from PyTorch's
-        # full-K dot; with int16-magnitude operands a tiny fraction of the
-        # nearly-cancelling outputs lands on the other side of a bf16 rounding
-        # boundary.
-        max_mismatch_pct = 1e-4 if _get_backend() in ("pallas", "cute") else None
+        # Pallas tiles the K reduction, the CuTe backend runs the cast operand
+        # through its tensor-core GEMM (materialized or converted in the TMA
+        # pipeline), and ROCm's torch.matmul adds the products in another
+        # order than the kernel's tiles, so the fp32 accumulation order
+        # differs from the reference's full-K dot; with int16-magnitude
+        # operands a tiny fraction of the nearly-cancelling outputs lands on
+        # the other side of a bf16 rounding boundary.
+        reorders_k = _get_backend() in ("pallas", "cute") or is_rocm()
+        max_mismatch_pct = 1e-4 if reorders_k else None
         max_mismatched_abs_diff = 0.5 if _get_backend() == "pallas" else None
 
         check_example(
@@ -3250,7 +3252,6 @@ class TestExamples(RefEagerTestBase, TestCase):
             fn_name="helion_gdn_fwd_h",
         )
 
-    @skipIfRocm("default config exceeds thread limit on ROCm")
     @skipIfTileIR("PassManager::run failed on TileIR backend")
     def test_long_sum(self):
         args = (torch.randn([4, 130000], device=DEVICE, dtype=torch.float32),)
