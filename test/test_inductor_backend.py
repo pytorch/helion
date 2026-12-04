@@ -99,6 +99,7 @@ from helion.inductor.choices import HelionChoices
 from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.codegen.kernel import stock_persistent_variant
+from helion.inductor.lowering import softmax_division
 from helion.inductor.lowering.mm import register_mm
 from helion.inductor.support import MIX_ORDER_REDUCTION
 import helion.language as hl
@@ -522,6 +523,44 @@ class InductorBackendTestCase(TestCase):
             backend=backend,
         )
         self.assertIn("torch.amax(", source)
+
+    def check_softmax_reciprocal(self, backend):
+        """A softmax divides its exps by their sum, which lies in [1, rdim]
+        or is NaN, so helion.inductor.lowering.softmax_division multiplies
+        them by the sum's reciprocal: the same values bit for bit. Over an
+        rdim of 1000 (one block) with an x of only -inf, one with +inf and one
+        with NaN, the same with an add in the softmax's kernel, and over an
+        rdim of 40000 (a loop): the outputs match eager, and equal those of
+        the division (the lowering declined) bit for bit."""
+        x = torch.randn(32, 1000, device=DEVICE)
+        x[0] = float("-inf")
+        x[1, 3] = float("inf")
+        x[2, 5] = float("nan")
+        y = torch.randn(32, 1000, device=DEVICE)
+        cases = [
+            (lambda x: torch.softmax(x, -1), (x,)),
+            (lambda x, y: torch.softmax(x, -1) * 3.0 + y, (x, y)),
+            (lambda x: torch.softmax(x, -1), (torch.randn(4, 40000, device=DEVICE),)),
+        ]
+        for i, (fn, args) in enumerate(cases):
+            with self.subTest(i):
+                sources = self.compile(fn, *args, tol=1e-5, backend=backend)
+                self.assertIn("torch.reciprocal(", "\n".join(sources))
+                product = self.result
+                torch._dynamo.reset()
+                with (
+                    fresh_cache(),
+                    patch.object(
+                        softmax_division, "reciprocal_applies", return_value=False
+                    ),
+                ):
+                    self.compile(fn, *args, tol=1e-5, backend=backend)
+                self.assertNotIn("torch.reciprocal(", self.code)
+                self.assertTrue(
+                    torch.equal(
+                        product.view(torch.int32), self.result.view(torch.int32)
+                    )
+                )
 
     def check_transposed_pads(self, case, backend):
         """A pad and its transpose of a pointwise value Inductor stores for
@@ -2354,6 +2393,11 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         # backend.
         self.check_padded_softmax("cute")
 
+    def test_softmax_reciprocal(self):
+        # A softmax normalized by its sum's reciprocal, compiled and run by
+        # the CuTe backend.
+        self.check_softmax_reciprocal("cute")
+
     def test_unsupported_op(self):
         # Helion's CuTe backend compiles no lgamma.
         x = torch.rand(64, 100, device=DEVICE) + 0.5
@@ -3601,9 +3645,10 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             tmp30 = acc.reshape([tile_x, 1])
             tmp31 = tmp29 - tmp30
             tmp32 = torch.exp(tmp31)
-            tmp33 = acc1.reshape([tile_x, 1])
-            tmp34 = tmp32 / tmp33
-            out0[tile_x, tile_r] = tmp34
+            tmp33 = torch.reciprocal(acc1)
+            tmp34 = tmp33.reshape([tile_x, 1])
+            tmp35 = tmp32 * tmp34
+            out0[tile_x, tile_r] = tmp35
 """,
         )
 
@@ -4210,6 +4255,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor, out1: torch.Tensor) -> None:
         # Swin's padded softmax as one kernel, compiled and run by the
         # Triton backend.
         self.check_padded_softmax("triton")
+
+    def test_softmax_reciprocal(self):
+        # A softmax normalized by its sum's reciprocal, compiled and run by
+        # the Triton backend.
+        self.check_softmax_reciprocal("triton")
 
     def test_proven_mask(self):
         # (cat([x, y], -1) * 2)[:, :50] reads only x, inside its part, which

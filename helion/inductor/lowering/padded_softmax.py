@@ -62,6 +62,9 @@ from torch._inductor import lowering as inductor_lowering
 from torch._inductor.virtualized import V
 from torch._inductor.virtualized import ops
 
+from .softmax_division import divides_by_softmax_sum
+from .softmax_division import normalize
+from .softmax_division import reciprocal_applies
 from .transposed_pads import PAD
 from .transposed_pads import VIEWS
 from .transposed_pads import _pad_args
@@ -332,7 +335,10 @@ def padded_softmax(x: object) -> object:
         padded = lowerings[PAD](scores, pads, float("-inf"))
     top, total = lowerings[ONLINE](padded, -1)
     exps = lowerings[region.exp.target](lowerings[region.sub.target](padded, top))
-    probs = lowerings[region.div.target](exps, total)
+    if divides_by_softmax_sum(region.div) and reciprocal_applies(exps, total):
+        probs = normalize(exps, total)
+    else:
+        probs = lowerings[region.div.target](exps, total)
     for convert in region.converts:
         probs = lowerings[CONVERT](probs, *convert.args[1:])
     return _select_inside(probs, pairs, float(cast("float", value)))

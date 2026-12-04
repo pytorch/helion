@@ -86,6 +86,7 @@ from helion.inductor.lowering.mm import _zero_pad_source
 from helion.inductor.lowering.padded_softmax import ONLINE
 from helion.inductor.lowering.reduction_order import REDUCTIONS
 from helion.inductor.lowering.reduction_order import memory_order_permutation
+from helion.inductor.lowering.softmax_division import DIV
 from helion.inductor.lowering.transposed_pads import PAD
 from helion.inductor.lowering.transposed_pads import lowering_of_pads
 from helion.inductor.support import split_k_reduction
@@ -447,7 +448,7 @@ class TestReductionOrder(TestCase):
         # helion.inductor._register() runs again in tests: a second wrapper
         # would apply a lowering twice, and permute a reduction's input twice,
         # which undoes a swap of two dims.
-        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE]
+        ops = [*REDUCTIONS, SCATTER_ADD, PAD, ONLINE, DIV]
         before = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
         register_lowerings()
         after = {op: inductor_lowering.user_lowerings.get(op) for op in ops}
@@ -848,6 +849,137 @@ class TestPaddedSoftmax(TestCase):
             with self.subTest(fn.__name__):
                 sources = self.sources(fn, (4, 6, 8), (6, 8))
                 self.assertNotIn("extra_mask", "\n".join(sources))
+
+
+class TestSoftmaxDivision(TestCase):
+    """A softmax's division by its sum compiled on the CPU
+    (helion.inductor.lowering.softmax_division): the product with the sum's
+    reciprocal, or the division where it declines."""
+
+    def sources(self, fn, *shapes, dtype=torch.float32):
+        tensors = (cuda_tensor(*s, dtype=dtype) for s in shapes)
+        return "\n".join(helion_sources(fn, *tensors))
+
+    def assertNormalized(self, source):
+        """The softmax in `source` multiplies by its sum's reciprocal, as a
+        softmax over [7, 100] does on an NVIDIA build:
+
+            tmp5 = torch.sum(tmp4, -1)
+            tmp6 = torch.reciprocal(tmp5)
+            tmp7 = tmp6.reshape([tile_x, 1])
+            tmp8 = tmp4 * tmp7
+
+        A ROCm build keeps the division (reciprocal_applies()): its float32 /
+        is not div.full, it rounds the quotient once where the product rounds
+        twice, so there the same softmax reads
+
+            tmp5 = torch.sum(tmp4, -1)
+            tmp6 = tmp5.reshape([tile_x, 1])
+            tmp7 = tmp4 / tmp6"""
+        if torch.version.hip is None:
+            self.assertIn("torch.reciprocal(", source)
+            self.assertNotIn(" / ", source)
+        else:
+            self.assertNotIn("torch.reciprocal(", source)
+            self.assertIn(" / ", source)
+
+    def test_softmax_multiplies_by_the_reciprocal(self):
+        # One block over an rdim of 100, which is no power of 2; a loop
+        # over an rdim of 40000; a softmax over dim 1 of a 3-D transposed
+        # input; bf16 scores made float32 and back; Swin's padded softmax: the
+        # sum's reciprocal, and no division left (the division on a ROCm
+        # build, assertNormalized()).
+        def padded(x):
+            return F.pad(torch.softmax(x, -1).to(torch.bfloat16), [0, 3, 0, 2])
+
+        cases = [
+            (lambda x: torch.softmax(x, -1), (7, 100), torch.float32),
+            (lambda x: torch.softmax(x, -1), (3, 40000), torch.float32),
+            (lambda x: torch.softmax(x.transpose(1, 2), 1), (2, 9, 30), torch.float32),
+            (
+                lambda x: torch.softmax(x.float(), -1).to(torch.bfloat16),
+                (5, 3, 49),
+                torch.bfloat16,
+            ),
+            (padded, (4, 10, 10), torch.float32),
+        ]
+        for i, (fn, shape, dtype) in enumerate(cases):
+            with self.subTest(i):
+                self.assertNormalized(self.sources(fn, shape, dtype=dtype))
+
+    def test_one_block_has_no_guards(self):
+        # A softmax over one block: its max and its sum of exps, with no
+        # select of an rdim of -inf (whose sum is NaN without one).
+        source = self.sources(lambda x: torch.softmax(x, -1), (7, 100))
+        self.assertNotIn("torch.where(", source)
+        self.assertNotIn('float("-inf")', source)
+
+    def test_ieee_division_keeps_the_division(self):
+        # Helion's IEEE division of CuTe kernels (HELION_CUTE_EXACT_DIVISION)
+        # rounds the quotient once: the CuTe softmax keeps it, the Triton one
+        # (which the setting leaves alone) takes the reciprocal (keeps the
+        # division on a ROCm build, assertNormalized()), and the setting is
+        # part of the FX graph cache key.
+        softmax = lambda x: torch.softmax(x, -1)  # noqa: E731
+
+        def uuid(exact, backend):
+            env = {"HELION_CUTE_EXACT_DIVISION": "1" if exact else "0"}
+            with (
+                patch.dict(os.environ, env),
+                config.patch(cuda_backend="helion"),
+                helion_config.patch(backend=backend),
+            ):
+                return HelionPostGradPass(None).uuid()
+
+        with patch.dict(os.environ, {"HELION_CUTE_EXACT_DIVISION": "1"}):
+            cute = self.sources(softmax, (7, 100))
+            triton = "\n".join(
+                helion_sources(softmax, cuda_tensor(7, 100), backend="triton")
+            )
+        self.assertNotIn("torch.reciprocal(", cute)
+        self.assertIn(" / ", cute)
+        self.assertNormalized(triton)
+        self.assertNotEqual(uuid(True, "cute"), uuid(False, "cute"))
+        self.assertEqual(uuid(True, "triton"), uuid(False, "triton"))
+
+    def test_declines(self):
+        # A float64 softmax and exps over a sum without the max subtracted:
+        # the division stays.
+        def unnormalized(x):
+            e = x.exp()
+            return e / e.sum(-1, keepdim=True)
+
+        for i, (fn, dtype) in enumerate(
+            [
+                (lambda x: torch.softmax(x, -1), torch.float64),
+                (unnormalized, torch.float32),
+            ]
+        ):
+            with self.subTest(i):
+                source = self.sources(fn, (7, 100), dtype=dtype)
+                self.assertNotIn("torch.reciprocal(", source)
+                self.assertIn(" / ", source)
+
+    def test_int64_indexed_softmax_keeps_the_division(self):
+        # Scores of 2**31 elements make Helion index the kernel with Int64:
+        # its one block keeps the division and the -inf guards (the NaN
+        # where() after the sum).  At 2**31 - 1 elements (a prime, so one
+        # dim, a split) the kernel is indexed with Int32 and takes the
+        # reciprocal, and so does one block just under the boundary, without
+        # the guards (on a ROCm build both keep the division,
+        # assertNormalized(), and the block drops its guards all the same).
+        def softmax(x):
+            return torch.softmax(x.float(), -1).to(torch.bfloat16)
+
+        wide = self.sources(softmax, (16384, 131072), dtype=torch.bfloat16)
+        self.assertNotIn("torch.reciprocal(", wide)
+        self.assertIn(" / ", wide)
+        self.assertIn('float("nan")', wide)
+        split = self.sources(softmax, (2**31 - 1,), dtype=torch.bfloat16)
+        self.assertNormalized(split)
+        block = self.sources(softmax, (16383, 131072), dtype=torch.bfloat16)
+        self.assertNormalized(block)
+        self.assertNotIn('float("nan")', block)
 
 
 class TestCatReductions(TestCase):
