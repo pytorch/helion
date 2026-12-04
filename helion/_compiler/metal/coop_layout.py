@@ -284,8 +284,9 @@ class DestinationOp:
     """A ``matmul2d`` op on device or threadgroup tensors at the scope of a
     threadgroup's SIMD groups (``mpp_matmul``'s cooperative op): its M x N
     x K, transpose flags, the MSL types of its left and right tensors, as
-    its destination's type names them, and its accumulator's element
-    type."""
+    its destination's type names them, its accumulator's element type and
+    its ``matmul2d_descriptor::mode``, which every probe of its layouts
+    builds the op in."""
 
     m: int
     n: int
@@ -295,6 +296,7 @@ class DestinationOp:
     left: str
     right: str
     acc: str
+    mode: str = "multiply_accumulate"
 
     @staticmethod
     def of_acc(
@@ -302,6 +304,7 @@ class DestinationOp:
         dtypes: tuple[str, str, str],
         transposed: tuple[bool, bool],
         staged: tuple[bool, bool],
+        mode: str = "multiply_accumulate",
     ) -> DestinationOp:
         """The op of an ``_helion_mpp_acc`` marker (``mpp_matmul``): its M x N
         x K, its operands' and accumulator's element types, transpose flags
@@ -320,7 +323,7 @@ class DestinationOp:
             f"tensor<{spaces[1]} {dtypes[1]}, extents<int32_t, {rhs_extents}>, "
             "tensor_inline>"
         )
-        return DestinationOp(m, n, k, lhs_t, rhs_t, lhs, rhs, dtypes[2])
+        return DestinationOp(m, n, k, lhs_t, rhs_t, lhs, rhs, dtypes[2], mode)
 
 
 _DEST_PROBE = r"""
@@ -334,7 +337,7 @@ kernel void _helion_dest_layout(
     uint t [[thread_index_in_threadgroup]]
 ) {{
     constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr}, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::{mode});
     matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
     auto a = op.get_destination_cooperative_tensor<{left}, {right}, {acc}>();
     auto b = op.get_destination_cooperative_tensor<{left}, {right}, {dest}>();
@@ -383,7 +386,7 @@ kernel void _helion_int_bits(
     uint t [[thread_index_in_threadgroup]]
 ) {{
     constexpr auto desc = matmul2d_descriptor(32, 32, 64, false, true, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::{mode});
     matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
     auto d = op.get_destination_cooperative_tensor<
         tensor<device int8_t, extents<int32_t, 64, 32>, tensor_inline>,
@@ -427,27 +430,34 @@ def int_destination_keeps_bits(on_gpu: bool) -> bool:
     changes the bits is not established, so both macOS 27 and a probe on
     the GPU that runs the kernel are required (:func:`_probe_int_bits`,
     over the ops a fold takes: int8 by int8 on one and four SIMD groups,
-    and int8 by 4-bit codes where the formats exist).  Where no GPU runs
-    the kernel (codegen bound on CPU tensors), the bits are taken to be
-    kept, so the generated code is deterministic there."""
+    and int8 by 4-bit codes where the formats exist, in either mode a
+    fold's op takes: ``multiply_accumulate`` as a register atom,
+    ``multiply`` as an op over the launch's SIMD groups,
+    ``mpp_matmul._op_mode``).  Where no GPU runs the kernel (codegen bound
+    on CPU tensors), the bits are taken to be kept, so the generated code
+    is deterministic there."""
     if not on_gpu:
         return True
     if macos_major() < 27:
         return False
     rights = ["int8_t", *(["int4b_format"] if mpp_4bit_formats(True) else [])]
     return all(
-        _probe_int_bits(right, simdgroups) for right in rights for simdgroups in (1, 4)
+        _probe_int_bits(right, simdgroups, mode)
+        for right in rights
+        for simdgroups in (1, 4)
+        for mode in ("multiply_accumulate", "multiply")
     )
 
 
 @functools.cache
-def _probe_int_bits(right: str, simdgroups: int) -> bool:
+def _probe_int_bits(right: str, simdgroups: int, mode: str) -> bool:
     """:func:`int_destination_keeps_bits` for one op on this process's
     Metal GPU: a kernel writes float32 bits of both signs into the int32
-    destination tensor of an int8 by ``right`` op on ``simdgroups`` SIMD
-    groups, updates them three times as float32 and reads them back."""
+    destination tensor of an int8 by ``right`` op in ``mode`` on
+    ``simdgroups`` SIMD groups, updates them three times as float32 and
+    reads them back."""
     threads = simdgroups * SIMD_WIDTH
-    source = _INT_BITS_PROBE.format(right=right, simdgroups=simdgroups)
+    source = _INT_BITS_PROBE.format(right=right, simdgroups=simdgroups, mode=mode)
     with unset_fake_temporarily():
         lib = torch.mps.compile_shader(source)  # type: ignore[attr-defined]
         out = torch.zeros(threads, dtype=torch.int32, device="mps")
@@ -488,6 +498,7 @@ def _probe_destination(op: DestinationOp, dest: str, simdgroups: int) -> bool:
         right=op.right,
         acc=op.acc,
         dest=dest,
+        mode=op.mode,
     )
     threads = simdgroups * SIMD_WIDTH
     # Codegen may ask under its fake tensor mode; the probe runs for real.
@@ -509,7 +520,7 @@ kernel void _helion_tg_layout(
     uint t [[thread_index_in_threadgroup]]
 ) {{
     constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr}, false,
-        matmul2d_descriptor::mode::multiply_accumulate);
+        matmul2d_descriptor::mode::{mode});
     matmul2d<desc, execution_simdgroups<{simdgroups}>> op;
     auto c = op.get_destination_cooperative_tensor<{left}, {right}, {acc}>();
     device int* o = out + t * {stride};
@@ -557,6 +568,7 @@ def _probe_threadgroup(op: DestinationOp, simdgroups: int) -> Coords:
         left=op.left,
         right=op.right,
         acc=op.acc,
+        mode=op.mode,
         stride=stride,
         slots=slots,
     )
