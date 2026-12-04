@@ -115,6 +115,7 @@ from .progress_bar import iter_with_progress
 from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
 from .render_pool import CudaDeviceFacts
 from .render_pool import RenderAhead
+from .render_pool import RenderFuture
 from .tensor_serialization import save_tensor_tree
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import sync_object
@@ -872,6 +873,12 @@ class BenchmarkProvider(abc.ABC):
         the caller can still raise it when its fallback turns out empty.
 
         Returns one ``BenchmarkResult`` per input config, in the same order.
+        A result's ``config`` may be another object than the input, and for a
+        config that leaves out a user-defined tunable another config: its
+        normalization as the render plan made it (with that tunable's
+        default resolved), which is the config the batch compiled and
+        timed. A config the batch did not reach comes back as it was given.
+        Pair results with inputs by position.
         """
         ...
 
@@ -3036,6 +3043,52 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         jobs = _available_cpus() // _local_rank_count()
         return max(1, min(jobs, _RENDER_POOL_DEFAULT_MAX_JOBS))
 
+    @staticmethod
+    def _render_plan(kernel: BoundKernel[Any], config: Config) -> tuple[Config, bool]:
+        """The config a render worker is given, and whether it gets a worker.
+
+        The config is the parent's normalization: the worker's source is
+        then cached under the config it was rendered for. A user-defined
+        tunable the config leaves out has its ``default()`` resolved here,
+        once for the whole batch: the planned config takes the config's
+        place in the batch (``_planned_config``), which compiles, times and
+        reports it. The plan covers the whole batch before its first
+        compile, so the default is resolved here for a config that a budget
+        cut then skips as well, which a batch without workers never
+        normalizes. No worker for
+
+        - a config the kernel has compiled;
+        - a config this cannot answer for, whatever the error (a rejected
+          knob, a malformed value), which is returned as it is: a worker
+          would fail on it in the same way. This runs for the whole batch
+          before its first config is compiled, so the error is left to the
+          parent's compile of that config, which reports it for that config
+          alone.
+        """
+        try:
+            normalized = kernel._normalized_config_copy(config)
+            return normalized, not kernel.has_compiled_config(normalized)
+        except Exception:
+            return config, False
+
+    def _planned_config(self, config: Config, rendered: RenderFuture) -> Config:
+        """The config that takes ``config``'s place in a batch with workers.
+
+        ``config`` itself, which normalizes to the config its worker
+        rendered. Only where it leaves out a user-defined tunable, the
+        plan's normalization (``_render_plan``), which holds the default the
+        plan resolved: the batch compiles, times and reports that config,
+        so the worker's source, the kernel that passes the accuracy check
+        and the kernel that is timed belong to one config whatever a later
+        ``default()`` call would return. (A fragment's default is one value,
+        ``ConfigSpecFragment.default``; the batch does not lean on that.)
+        """
+        if rendered.config is config:
+            return config
+        if all(key in config.config for key in self.config_spec.user_defined_tunables):
+            return config
+        return rendered.config
+
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
         """Start rendering ``configs`` in forked workers, or None for inline."""
         if len(configs) < 2 or not self._render_pool_enabled():
@@ -3046,15 +3099,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         assert isinstance(kernel, BoundKernel)
         if self._cuda_facts is None:
             self._cuda_facts = CudaDeviceFacts.capture(kernel.env.device)
+        plans = [self._render_plan(kernel, config) for config in configs]
         return RenderAhead(
             kernel,
-            configs,
+            [config for config, _ in plans],
             jobs=self._render_jobs(),
             timeout=self.settings.autotune_compile_timeout,
             facts=self._cuda_facts,
             result_path=self._next_precompile_result_path,
             log=self.log,
-            already_compiled=kernel.has_compiled_config,
+            needs_worker=[worker for _, worker in plans],
         )
 
     def benchmark(
@@ -3164,6 +3218,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         )
         # Forked workers render the streamed configs ahead of their compile.
         renders = self._render_ahead(all_configs) if streaming else None
+        if renders is not None:
+            # A config whose plan resolved a default goes on as planned:
+            # compiled, timed and reported as that one config.
+            all_configs = list(
+                starmap(
+                    self._planned_config, zip(all_configs, renders.futures, strict=True)
+                )
+            )
+            for index, config in enumerate(all_configs):
+                if config is not configs[index]:
+                    results[index] = results[index]._replace(config=config)
 
         def record_final_result(
             index: int,
@@ -3276,8 +3341,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 )
                 if rendered is not None and rendered.status == "ok":
                     assert renders is not None and rendered.code is not None
+                    # Under the config the worker rendered (``_render_plan``).
                     renders.kernel.prime_rendered_code(
-                        config, rendered.code, rendered.record
+                        rendered.config, rendered.code, rendered.record
                     )
                     # The kernel has the source now; the batch's futures live
                     # until it is timed and need not hold every source too.
@@ -3339,8 +3405,13 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                                 "candidates in-process."
                             )
                 except Exception as e:
-                    if worker_failed:
+                    if worker_failed or (
+                        rendered is not None and rendered.status == "cached"
+                    ):
                         # The parent fails too: a real failure of the config.
+                        # So is that of a config the plan gave no worker
+                        # (one it could not answer for; a compiled config
+                        # does not fail here): its worker would have failed.
                         self._render_fork_only_failures = 0
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (
@@ -3766,6 +3837,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             if raise_if_no_viable_config:
                 raise first_error["value"]
             self._no_viable_config_error = first_error["value"]
+
+        if renders is not None:
+            # A config the batch did not reach goes back as it was given:
+            # its planned form was neither compiled nor timed, and results
+            # are matched with repairs and with earlier members by config.
+            for index, result in enumerate(results):
+                if result.completed_at is None:
+                    results[index] = result._replace(config=configs[index])
 
         # Repairs discovered in this batch update its positional results. The
         # provider also retains them for the search to apply to members and

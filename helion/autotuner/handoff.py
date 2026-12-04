@@ -353,9 +353,12 @@ class _HandoffSession:
                     child.settings.autotune_accuracy_check = True
             try:
                 provider.setup()
-                for result in provider.benchmark(ordered, desc="Confirming handoff"):
+                # By position: a provider may report a config in its
+                # planned form (a tunable the config leaves out, filled in).
+                results = provider.benchmark(ordered, desc="Confirming handoff")
+                for config, result in zip(ordered, results, strict=True):
                     measurement = self._measurement(search, result, "confirmation")
-                    samples[result.config].append(measurement)
+                    samples[config].append(measurement)
             finally:
                 provider.cleanup()
         confirmed: dict[int, HandoffCandidate] = {}
