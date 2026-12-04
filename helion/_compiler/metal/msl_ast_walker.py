@@ -164,6 +164,12 @@ class EmitState:
     #: How many prefetch registers the kernel has named, which keeps their
     #: names unique.
     early_count: int = 0
+    #: A fragment run's view sides read a tile early four elements at a
+    #: time: each ``(side, step, first element)`` to the register holding
+    #: them (``fragment_mma.prefetch_loads``), by the run's loop.
+    vector_early: dict[ast.For, dict[tuple[int, int, int], str]] = dataclasses.field(
+        default_factory=dict
+    )
     #: The SIMD groups that split each fragment or register run's K loop
     #: (``fragment_mma``, ``mpp_registers``),
     #: the offsets of the split loops being emitted, and the float slots
@@ -1209,7 +1215,14 @@ def _emit_for(
     if runs or register_runs:
         start, step = split_range(start, step, state.split)
         state.split_loops.append(loop_var)
-    before, top = prefetch_loads(stmt.body, loop_var, end, pad, state)
+    before, top = prefetch_loads(
+        stmt.body,
+        loop_var,
+        end,
+        pad,
+        state,
+        lambda e: _ast_expr_to_msl(e, subs=subs),
+    )
     piped = set(state.tile_regs)
     tile_before, tile_top = pipeline_tile_copies(
         stmt.body,

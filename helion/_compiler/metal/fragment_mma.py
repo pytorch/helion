@@ -65,6 +65,7 @@ import dataclasses
 from fractions import Fraction
 from typing import TYPE_CHECKING
 from typing import NoReturn
+from typing import TypeVar
 from typing import cast
 
 import sympy
@@ -168,6 +169,9 @@ LANE_PREAMBLE = (
     f"const short _fm = (({LANE} / 4) & 4) + (({LANE} / 2) % 4);",
     f"const short _fn = (({LANE} / 4) & 2) * 2 + ({LANE} % 2) * 2;",
 )
+#: A node :func:`_substituted` copies.
+_Node = TypeVar("_Node", bound=ast.AST)
+
 #: What the fold (``affine_fold``) knows of ``_fm`` and ``_fn``.
 _LANE_FACTS = {"_fm": Fact(1, 0, 7), "_fn": Fact(2, 0, 6)}
 
@@ -1442,7 +1446,31 @@ def _view_element(
     for the masked elements; a lane's elements that run along an unmasked
     dim then stay consecutive, which Metal loads together, where a select of
     the whole offset makes each element's address its own."""
-    tensor, *dims = args
+    tensor = args[0]
+    offset, inside, terms = _view_terms(args, masks, outer, index, wide)
+    if not terms:
+        return parse_expr(
+            f"static_cast({element}, tl.load({src(tensor)} + "
+            f"({' + '.join(offset) or '0'}), None))"
+        )
+    return parse_expr(
+        f"static_cast({element}, tl.load({src(tensor)} + "
+        f"({' + '.join(offset) or '0'}), {' and '.join(terms)}, other=0, "
+        f"{INSIDE_LOAD}={src(tensor)} + ({' + '.join(inside) or '0'})))"
+    )
+
+
+def _view_terms(
+    args: list[ast.expr],
+    masks: list[int],
+    outer: list[list[ast.expr]],
+    index: tuple[str, str],
+    wide: int,
+) -> tuple[list[str], list[str], list[str]]:
+    """A view element's load (:func:`_view_element`) as its offset's terms,
+    the terms with each masked position moved inside its dim, and the
+    mask's terms (none for a load that needs no mask)."""
+    _, *dims = args
 
     def term(position: str, stride: ast.expr, narrow: bool = True) -> str:
         """A position inside its dim times its stride, in the address's
@@ -1493,15 +1521,31 @@ def _view_element(
             inside.append(term(f"({src(x)} if {live} else 0)", stride, narrow=False))
         else:
             inside.append(offset[-1])
-    if not terms:
-        return parse_expr(
-            f"static_cast({element}, tl.load({src(tensor)} + "
-            f"({' + '.join(offset) or '0'}), None))"
-        )
-    return parse_expr(
-        f"static_cast({element}, tl.load({src(tensor)} + "
-        f"({' + '.join(offset) or '0'}), {' and '.join(terms)}, other=0, "
-        f"{INSIDE_LOAD}={src(tensor)} + ({' + '.join(inside) or '0'})))"
+    return offset, inside, terms
+
+
+def _literal_view(
+    args: list[ast.expr],
+    masks: list[int],
+    outer: list[list[ast.expr]],
+    index: tuple[str, str],
+    wide: int,
+) -> ast.expr:
+    """A view side's view as its marker carries it (:func:`_side_view`): the
+    tensor by its name as a string, which the walker's counts of a buffer's
+    uses (``select_masked_loads``) then don't see as a use."""
+    tensor = args[0]
+    if not isinstance(tensor, ast.Name):
+        return ast.Constant(None)
+    return ast.Tuple(
+        [
+            ast.Tuple([ast.Constant(tensor.id), *args[1:]], ast.Load()),
+            _literal(tuple(masks)),
+            ast.List([ast.Tuple(list(o), ast.Load()) for o in outer], ast.Load()),
+            _literal(index),
+            ast.Constant(wide),
+        ],
+        ast.Load(),
     )
 
 
@@ -1565,6 +1609,9 @@ def fragment_run(
     hoists: list[str | None] = []
     tiles: list[ast.expr] = []
     shares: list[_Share | None] = []
+    # A view side's view, which its emission may read four elements at a
+    # time (:func:`_vector_reads`).
+    views: list[ast.expr] = []
     for i, (side, binds_list) in enumerate(
         zip(sides.elts, fragment_run_binds(call), strict=True)
     ):
@@ -1604,9 +1651,11 @@ def fragment_run(
             )
             pos += 9
             loops.append([])
+            views.append(ast.Constant(None))
             continue
         tiles.append(ast.Constant(None))
         index = ("_e_m", "_e_k") if i == 0 else ("_e_k", "_e_n")
+        views.append(ast.Constant(None))
         if staged:
             value = parse_expr(f"static_cast({element}, {src(call.args[pos])})")
             pos += 1
@@ -1621,6 +1670,9 @@ def fragment_run(
         else:
             value = _view_element(
                 call.args[pos : pos + 9], masks, outer[i], index, wide, element
+            )
+            views[-1] = _literal_view(
+                call.args[pos : pos + 9], masks, outer[i], index, wide
             )
             pos += 9
         put = ast.Expr(ast.Call(ast.Name(PUT, ast.Load()), [value], []))
@@ -1651,6 +1703,7 @@ def fragment_run(
                     ast.Constant(hoists[side]),
                     tiles[side],
                     _share_arg(shares[side]),
+                    views[side],
                 ],
                 [],
             ),
@@ -2050,11 +2103,16 @@ def emit_fragment_run(
     windows: dict[tuple[int, int], list[str]] = {}
     share = _side_share(sides[1][0])
     share_windows: dict[tuple[int, int], list[str]] = {}
+    # Sides a K loop loads a tile ahead four elements at a time
+    # (``prefetch_loads``).
+    vector_early = state.vector_early.get(stmt, {})
     if atom.nax and not by_fragment:
         for side, (loop, _, count, _) in enumerate(sides):
             if not loop.body or side in early_sides:
                 continue
             per_step = range(atom.side_elements(count))
+            if any(key[0] == side for key in vector_early):
+                continue
             if side == 1 and share is not None:
                 # A window per B fragment, which its builder loads alone.
                 for s in range(n_steps):
@@ -2118,6 +2176,17 @@ def emit_fragment_run(
             names.append(lambda s, i, a=array: (a, i))
         else:
             names.append(lambda s, i, h=hoisted, c=count: (h, s * c + i))
+    # A view side read four elements at a time (:func:`vector_view`): not
+    # one whose loads issue a tile early (``prefetch_loads``).
+    vectors = [
+        vector_view(loop, elem_type, state, expr)
+        if atom.nax
+        and not by_fragment
+        and side not in early_sides
+        and not any(key[0] == side for key in vector_early)
+        else None
+        for side, (loop, *_) in enumerate(sides)
+    ]
     run = _Run(
         acc.id,
         frag_type,
@@ -2135,6 +2204,9 @@ def emit_fragment_run(
         share,
         share_windows,
         bool(ast.literal_eval(stmt.iter.args[10])),
+        vectors,
+        facts,
+        vector_early,
     )
     saved = state.put, state.put_type
     if by_fragment:
@@ -2195,6 +2267,16 @@ class _Run:
     #: before each group of its MMAs, and each copy into the 16x16 atom's
     #: cooperative tensors at a constant index (:func:`_nax_mmas`).
     guarded: bool = False
+
+    #: Each side's view read four elements at a time (:func:`vector_view`),
+    #: or None, and the facts its positions fold over.
+    vectors: list[_VectorView | None] = dataclasses.field(default_factory=list)
+    facts: dict[str, Fact] = dataclasses.field(default_factory=dict)
+    #: The registers a K loop loaded a side's fours into a tile early, by
+    #: ``(side, step, first element)`` (``prefetch_loads``).
+    vector_early: dict[tuple[int, int, int], str] = dataclasses.field(
+        default_factory=dict
+    )
 
     def fence(self, pad: str) -> list[str]:
         """The fence before a group of the run's MMAs, if it takes one."""
@@ -2297,6 +2379,13 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
             loop, array, count, decls = run.sides[side]
             if side == 1 and run.share is not None:
                 return _share_reads(run, array, decls, first, end, inner)
+            if (side, step, first) in run.vector_early:
+                return [
+                    f"{inner}{atom.element(array, str(g + c))} = "
+                    f"{run.vector_early[side, step, g]}[{c}];"
+                    for g in range(first, end, VECTOR)
+                    for c in range(VECTOR)
+                ]
             copy_call = run.copies[side]
             if copy_call is not None:
                 return [
@@ -2316,6 +2405,15 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
                 ]
             if not loop.body:
                 return []
+            vector = run.vectors[side] if run.vectors else None
+            if vector is not None:
+                reads = _vector_reads(
+                    vector, array, decls, step, first, end, inner, run.facts, atom
+                )
+                if reads is not None:
+                    # Read through a device pointer (``MSLKernel.device_views``).
+                    state.device_views.add(vector.tensor)
+                    return reads
             state.put = atom.element(array)
             if run.frag_type == "bfloat":
                 state.put_type = BF16_BITS
@@ -2588,6 +2686,204 @@ def _side_share(loop: ast.For) -> _Share | None:
     assert isinstance(buf, ast.Name)
     pitch, split, size = (ast.literal_eval(v) for v in rest)
     return buf.id, pitch, split, size
+
+
+def _side_view(
+    loop: ast.For,
+) -> (
+    tuple[list[ast.expr], list[int], list[list[ast.expr]], tuple[str, str], int] | None
+):
+    """A view side's view (:func:`_literal_view`): its nine run arguments,
+    masks, outer indices, element positions and whether it is wide; None
+    for a side that computes, copies or hoists its fragments."""
+    assert isinstance(loop.iter, ast.Call)
+    arg = loop.iter.args[4]
+    if isinstance(arg, ast.Constant):
+        assert arg.value is None
+        return None
+    assert isinstance(arg, ast.Tuple)
+    args, masks, outer, index, wide = arg.elts
+    assert isinstance(args, ast.Tuple) and isinstance(outer, ast.List)
+    return (
+        list(args.elts),
+        list(ast.literal_eval(masks)),
+        [list(cast("ast.Tuple", o).elts) for o in outer.elts],
+        ast.literal_eval(index),
+        ast.literal_eval(wide),
+    )
+
+
+#: Elements a vector read takes (:func:`_vector_reads`): the 16x16 atom
+#: gives a lane runs of four adjacent positions along one of an operand's
+#: dims.
+VECTOR = 4
+
+
+@dataclasses.dataclass
+class _VectorView:
+    """A view side whose lane elements a run reads four at a time
+    (:func:`vector_view`): the tensor, its element offset over the
+    elements' positions (``_e_m``, ``_e_n``, ``_e_k``) as MSL, and the
+    position each element's vector dim takes, which the reads check."""
+
+    tensor: str
+    offset: str
+    #: The view's dim that a lane's four adjacent elements run along, as
+    #: its position's name.
+    along: str
+    across: str
+    #: The offset as an expression, which a load a tile ahead reads at
+    #: another K offset (:func:`prefetch_loads`).
+    offset_ast: ast.expr
+
+
+def vector_view(
+    loop: ast.For, element: str, state: EmitState, expr: Callable[[ast.expr], str]
+) -> _VectorView | None:
+    """A view side whose elements the run reads with one vector load per
+    four (:func:`_vector_reads`): a 16-bit view of the fragments' type (no
+    conversion), each element a plain load, whose loads need no mask: the
+    dim a lane's four adjacent elements run along is unmasked and unit
+    stride, the other is unmasked or clamped (:func:`_dim_mode`), and every
+    outer index lies inside its dim.  The four then sit at consecutive
+    offsets, which a ``packed_half4`` (two-byte aligned) load reads."""
+    view = _side_view(loop)
+    if view is None or element != "half" or len(loop.body) != 1:
+        return None
+    args, masks, outer, index, wide = view
+    tensor = args[0]
+    assert isinstance(tensor, ast.Constant) and isinstance(tensor.value, str)
+    if state.tensor_types.get(tensor.value) != "half":
+        return None
+    args = [ast.Name(tensor.value, ast.Load()), *args[1:]]
+    if any(not inside_dim(size) for _, size, _ in outer):
+        return None
+    offset, _, terms = _view_terms(args, masks, outer, index, wide)
+    if terms:
+        return None
+    dims = args[1:]
+    along = [
+        d
+        for d in range(2)
+        if masks[d] == _UNMASKED
+        and isinstance(stride := dims[4 * d + 3], ast.Constant)
+        and stride.value == 1
+    ]
+    if not along:
+        return None
+    # Both dims may qualify; the positions (:func:`_vector_reads`) pick the
+    # one a lane's runs lie along.
+    names = [index[d] for d in along]
+    other = [index[1 - d] for d in along]
+    offset_ast = parse_expr(" + ".join(offset) or "0")
+    return _VectorView(
+        tensor.value, expr(offset_ast), "|".join(names), "|".join(other), offset_ast
+    )
+
+
+def _positions(
+    decls: tuple[str, ...], step: int, i: int, facts: dict[str, Fact]
+) -> dict[str, Affine | None]:
+    """A lane element's positions (its declarations' values) at ``step``."""
+    env: dict[str, object] = {"_fs": Affine.of(step), "_fi": Affine.of(i)}
+    out: dict[str, Affine | None] = {}
+    for decl in decls:
+        stmt = ast.parse(decl).body[0]
+        assert isinstance(stmt, ast.Assign) and isinstance(stmt.targets[0], ast.Name)
+        value = evaluate(stmt.value, env, dict(facts))
+        out[stmt.targets[0].id] = value
+        if value is not None:
+            env[stmt.targets[0].id] = value
+    return out
+
+
+def _runs_along(
+    vector: _VectorView,
+    decls: tuple[str, ...],
+    step: int,
+    first: int,
+    facts: dict[str, Fact],
+) -> bool:
+    """Whether a lane's elements ``first`` to ``first + 3`` at ``step`` lie
+    at consecutive positions along one dim of the view (the other fixed),
+    so at consecutive offsets."""
+    at = [_positions(decls, step, first + c, facts) for c in range(VECTOR)]
+    for name, other in zip(
+        vector.along.split("|"), vector.across.split("|"), strict=True
+    ):
+        first_at, first_other = at[0].get(name), at[0].get(other)
+        if first_at is None or first_other is None:
+            continue
+        if all(
+            (p := at[c].get(name)) is not None
+            and p + first_at.scale(Fraction(-1)) == Affine.of(c)
+            and at[c].get(other) == first_other
+            for c in range(1, VECTOR)
+        ):
+            return True
+    return False
+
+
+def _vector_load(
+    vector: _VectorView,
+    decls: tuple[str, ...],
+    step: int,
+    first: int,
+    target: str,
+    offset: str,
+    pad: str,
+) -> list[str]:
+    """The block that loads a lane's four elements from ``first`` at
+    ``step`` into ``target``, a ``half4``, at ``offset``."""
+    return [
+        f"{pad}{{",
+        f"{pad}    constexpr short _fs = {step};",
+        f"{pad}    constexpr short _fi = {first};",
+        *(f"{pad}    int {decl};" for decl in decls),
+        (
+            f"{pad}    {target} = half4(*reinterpret_cast<device const "
+            f"packed_half4*>({vector.tensor} + ({offset})));"
+        ),
+        f"{pad}}}",
+    ]
+
+
+def _vector_reads(
+    vector: _VectorView,
+    array: str,
+    decls: tuple[str, ...],
+    step: int,
+    first: int,
+    end: int,
+    pad: str,
+    facts: dict[str, Fact],
+    atom: FragmentAtom,
+) -> list[str] | None:
+    """A view side's lane elements ``first`` to ``end - 1`` at ``step``,
+    four at a time: each four, whose positions run along one dim of the
+    view (:func:`vector_view`), one ``packed_half4`` load at the first's
+    offset; None where the elements' positions don't run so."""
+    if (end - first) % VECTOR or first % VECTOR:
+        return None
+    lines: list[str] = []
+    for g in range(first, end, VECTOR):
+        if not _runs_along(vector, decls, step, g, facts):
+            return None
+        lines += [
+            f"{pad}{{",
+            f"{pad}    constexpr short _fi = {g};",
+            *(f"{pad}    int {decl};" for decl in decls),
+            (
+                f"{pad}    const half4 _fv = half4(*reinterpret_cast<device const "
+                f"packed_half4*>({vector.tensor} + ({vector.offset})));"
+            ),
+            *(
+                f"{pad}    {atom.element(array, str(g + c))} = _fv[{c}];"
+                for c in range(VECTOR)
+            ),
+            f"{pad}}}",
+        ]
+    return lines
 
 
 def _side_tile(loop: ast.For) -> ast.Call | None:
@@ -3210,8 +3506,34 @@ def _read_early(
     ]
 
 
+#: The K offset of the tile a K loop loads ahead (:func:`prefetch_loads`):
+#: the next tile's, or this one's at the last tile, whose loads stay inside
+#: the operands.
+NEXT_K = "_frag_kn"
+
+
+def _substituted(node: _Node, names: Mapping[str, ast.expr]) -> _Node:
+    """A copy of ``node`` with each read of a name in ``names`` replaced by
+    (a copy of) its expression: a K offset read as another tile's, or a
+    kernel constant as its value."""
+
+    class Sub(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if isinstance(node.ctx, ast.Load) and node.id in names:
+                return copy.deepcopy(names[node.id])
+            return node
+
+    out = Sub().visit(copy.deepcopy(node))
+    return ast.fix_missing_locations(out)
+
+
 def prefetch_loads(
-    body: list[ast.stmt], loop_var: str, end: str, pad: str, state: EmitState
+    body: list[ast.stmt],
+    loop_var: str,
+    end: str,
+    pad: str,
+    state: EmitState,
+    expr: Callable[[ast.expr], str],
 ) -> tuple[list[str], list[str]]:
     """Software pipelining of the fragment runs in a K loop's ``body``: the
     lines to emit before the loop and at the top of its body.  A run's
@@ -3273,6 +3595,25 @@ def prefetch_loads(
                         loop, decls, s, i, facts, tables, state
                     )
         early_sides: set[int] = set()
+        # A view side read four elements at a time loads them a tile early
+        # as vectors (below); not in a run with a shared side, whose tile is
+        # built before its MMAs, where half4 registers held across the build
+        # spill: its views keep their loads as before, scalar early loads
+        # over whole M tiles, else four at a time at the steps
+        # (:func:`_vector_reads`).
+        vectored = atom.nax and simdgroups == 1 and _side_share(sides[1][0]) is None
+        elem_type = ast.literal_eval(stmt.iter.args[7])
+        vector_sides: dict[int, _VectorView] = {}
+        for side, (loop, _, count, decls) in enumerate(sides):
+            vector = vector_view(loop, elem_type, state, expr) if vectored else None
+            if vector is not None and all(
+                _runs_along(vector, decls, s, g, facts)
+                for s in range(n_steps)
+                for g in range(0, per_unit * count, VECTOR)
+            ):
+                vector_sides[side] = vector
+                # Read through a device pointer (``MSLKernel.device_views``).
+                state.device_views.add(vector.tensor)
         for side, (loop, _, count, _) in enumerate(sides):
             per_step = [
                 [elements[side, s, i] for i in range(per_unit * count)]
@@ -3282,8 +3623,12 @@ def prefetch_loads(
             # (``_share_writes``), and on the 16x16 atom a side whose codes
             # read windows of words (``bit_windows``) would take none if its
             # own loads went early: their loads stay at the elements.
-            if _side_share(loop) is not None or (
-                atom.nax and any(_takes_windows(group, state) for group in per_step)
+            if (
+                side in vector_sides
+                or _side_share(loop) is not None
+                or (
+                    atom.nax and any(_takes_windows(group, state) for group in per_step)
+                )
             ):
                 continue
             for group in per_step:
@@ -3300,6 +3645,39 @@ def prefetch_loads(
                                 early[key] = f"_early_{state.early_count + len(early)}"
         # The emission reuses the elements whether or not any load moves.
         state.prefetch[stmt] = (k, early, elements, frozenset(early_sides))
+        if vector_sides:
+            ahead_test = f"{loop_var} + {step} < {end}"
+            if not any(line.strip().startswith(f"const int {NEXT_K} ") for line in top):
+                top.append(
+                    f"{pad}    const int {NEXT_K} = ({ahead_test}) ? "
+                    f"{loop_var} + {step} : {loop_var};"
+                )
+            registers: dict[tuple[int, int, int], str] = {}
+            body_pad = pad + "    "
+            for side, vector in vector_sides.items():
+                _, _, count, decls = sides[side]
+                for s in range(n_steps):
+                    for g in range(0, per_unit * count, VECTOR):
+                        name = f"_early_v{state.early_count}"
+                        state.early_count += 1
+                        registers[side, s, g] = name
+                        first = expr(
+                            _substituted(vector.offset_ast, {k: ast.Constant(begin)})
+                        )
+                        nxt = expr(
+                            _substituted(
+                                vector.offset_ast, {k: ast.Name(NEXT_K, ast.Load())}
+                            )
+                        )
+                        before.append(f"{pad}half4 {name}_next;")
+                        before += _vector_load(
+                            vector, decls, s, g, f"{name}_next", first, pad
+                        )
+                        top.append(f"{body_pad}const half4 {name} = {name}_next;")
+                        top += _vector_load(
+                            vector, decls, s, g, f"{name}_next", nxt, body_pad
+                        )
+            state.vector_early[stmt] = registers
         if not early:
             continue
         next_tile = f"{loop_var} + {step * simdgroups} < {end}"
