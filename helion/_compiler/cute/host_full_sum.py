@@ -19,7 +19,10 @@ A sum may also be divided by a host scalar (``torch.sum(loss) / BT``, the
 arithmetic over names, constants and tensor metadata typed as a number, and
 the helper applies ATen's own form of that division (``div_true_kernel_cuda``
 with a CPU scalar multiplies by the FP32 reciprocal), so the result stays
-bit-identical while the separate elementwise launch disappears. Shapes,
+bit-identical while the separate elementwise launch disappears. The site
+hands the divisor over as a function (``divisor_fn=lambda: BT``), which the
+helper does not call on a build whose sums it declines: the original
+statement is then the one evaluation of the divisor. Shapes,
 alignment, gradients, dispatch modes and the ATen build are runtime guards
 in the helper. The rewrite is enabled by the ``cute_host_paired_sum`` knob
 (any layout), together with the paired and single sum tails
@@ -37,6 +40,7 @@ import torch
 
 from ..ast_extension import ExtendedAST
 from ..ast_extension import LoopType
+from ..ast_extension import statement_from_string
 from ..type_info import LiteralType
 from ..type_info import SymFloatType
 from ..type_info import SymIntType
@@ -123,9 +127,13 @@ _METADATA_CALLS = frozenset({"size", "numel", "dim", "stride", "ndimension"})
 
 def _host_scalar(node: ast.AST) -> bool:
     """Whether ``node`` is pure arithmetic over names, constants and tensor
-    metadata whose value is a (non-bool) host number: safe to evaluate twice
-    (once for the helper, once for the fallback) and a scalar ATen would wrap
-    as a CPU number."""
+    metadata whose value is a (non-bool) host number: a scalar ATen would wrap
+    as a CPU number. The site passes it as a function: a function mode of
+    the caller, or a tensor subclass, sees a metadata call, so the helper
+    leaves the evaluation to the original statement on a build that it
+    declines. On the audited build it evaluates the divisor ahead of the sum,
+    and the statement of a declined call evaluates it again (KNOWN_GAPS.md,
+    cute-full-sum-evaluates-its-divisor-early)."""
     info = node_type(node)
     if isinstance(info, LiteralType):
         if type(info.value) not in (int, float):
@@ -294,12 +302,23 @@ def lower_host_full_sum(
         if site is None or ast.dump(statement) != site.statement:
             result.append(statement)
             continue
+        orelse: tuple[ast.stmt, ...] = ()
         if site.returned is None:
             assert isinstance(statement, ast.Assign)
             target = statement.targets[0]
             assert isinstance(target, ast.Name)
-            temporary = target.id
             tail: tuple[ast.stmt, ...] = ()
+            if any(
+                isinstance(node, ast.Name) and node.id == target.id
+                for node in ast.walk(statement.value)
+            ):
+                # The statement reads the name it assigns (``out =
+                # torch.sum(out)``, or a divisor of that name): the helper's
+                # answer must not take the name before the fallback read it.
+                temporary = fresh_temporary(RETURN_RESULT, names)
+                orelse = (statement_from_string(f"{target.id} = {temporary}"),)
+            else:
+                temporary = target.id
         else:
             temporary = fresh_temporary(RETURN_RESULT, names)
             returned_names, position = site.returned
@@ -313,13 +332,19 @@ def lower_host_full_sum(
                 elements.insert(position, value)
                 value = ast.Tuple(elements, ast.Load())
             tail = (ast.Return(value),)
-        divisor = f"divisor={site.divisor}, " if site.divisor is not None else ""
+        # A function, which the helper does not call on a build it declines:
+        # as an argument the divisor would be evaluated here and again by
+        # the fallback, twice where the statement evaluates it once.
+        divisor = (
+            f"divisor_fn=lambda: {site.divisor}, " if site.divisor is not None else ""
+        )
         result.extend(
             HostSumSite(
                 temporary,
                 f"{FULL_SUM_HELPER}({site.source}, "
                 f"mean={site.mean!r}, {divisor}_launcher=_launcher)",
                 (cast("ast.stmt", statement),),
+                orelse=orelse,
                 tail=tail,
             ).emit()
         )

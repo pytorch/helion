@@ -13,9 +13,9 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import skipIfCute
-from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
@@ -23,6 +23,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion._testing.cute_codegen import forbid_native_compile
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion._testing.cute_thread_simulator import execute_pointwise_thread_program
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -119,6 +120,59 @@ def jit_add_combine_fn(x, y):
     return x + y
 
 
+@skipUnlessBackends(["triton", "cute"])
+@pytest.mark.parametrize(
+    "input_dtype,sum_value,prod_value",
+    [
+        (torch.int8, 100, 3),
+        (torch.uint8, 200, 3),
+        (torch.int16, 2**14, 5),
+        (torch.int32, 2**30, 16),
+        (torch.bool, True, True),
+    ],
+)
+def test_integer_scan_default_promotion(
+    input_dtype: torch.dtype, sum_value: int, prod_value: int
+) -> None:
+    @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[1]))
+    def scan(x: torch.Tensor, y: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sums = torch.empty_like(x, dtype=torch.int64)
+        products = torch.empty_like(y, dtype=torch.int64)
+        for row in hl.tile(x.size(0)):
+            sums[row, :] = torch.cumsum(x[row, :], dim=-1)
+            values = y[row, :]
+            products[row, :] = hl.cumprod(values, dim=-1) + values
+        return sums, products
+
+    x = torch.full((2, 8), sum_value, dtype=input_dtype, device=DEVICE)
+    y = torch.full_like(x, prod_value)
+    torch.testing.assert_close(
+        output_only(scan, (x, y)), (torch.cumsum(x, -1), torch.cumprod(y, -1) + y)
+    )
+
+
+@skipUnlessBackends(["triton", "cute"])
+def test_scan_explicit_dtype() -> None:
+    @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[1]))
+    def scan(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        sums = torch.empty_like(x, dtype=torch.int8)
+        products = torch.empty_like(x, dtype=torch.int32)
+        for row in hl.tile(x.size(0)):
+            values = x[row, :]
+            sums[row, :] = hl.cumsum(values, -1, reverse=True, dtype=torch.int8)
+            products[row, :] = torch.cumprod(values, -1, dtype=torch.int32)
+        return sums, products
+
+    x = torch.tensor([[40.5, 41.5, 42.5, 43.5]], device=DEVICE, dtype=torch.float32)
+    torch.testing.assert_close(
+        output_only(scan, (x,)),
+        (
+            torch.cumsum(x.flip([-1]), -1, dtype=torch.int8).flip([-1]),
+            torch.cumprod(x, -1, dtype=torch.int32),
+        ),
+    )
+
+
 @onlyBackends(["triton", "cute"])
 class TestAssociativeScan(RefEagerTestBase, TestCase):
     def test_computed_cumsum_numeric_dtypes(self) -> None:
@@ -128,7 +182,12 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
             for row in hl.tile(x.size(0)):
                 columns = hl.arange(x.size(1))
                 values = torch.where(columns[None, :] < x.size(1), x[row, :] + 1, 0)
-                output[row, :] = hl.cumsum(values, dim=-1, reverse=reverse)
+                output[row, :] = hl.cumsum(
+                    values,
+                    dim=-1,
+                    reverse=reverse,
+                    dtype=None if x.dtype.is_floating_point else x.dtype,
+                )
             return output
 
         for dtype in (
@@ -160,7 +219,12 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
             output = torch.empty_like(x)
             for row in hl.tile(x.size(0)):
                 values = x[row, :] + 1
-                output[row, :] = hl.cumsum(values, dim=-1, reverse=reverse)
+                output[row, :] = hl.cumsum(
+                    values,
+                    dim=-1,
+                    reverse=reverse,
+                    dtype=None if x.dtype.is_floating_point else x.dtype,
+                )
             return output
 
         for dtype in (
@@ -1369,7 +1433,7 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
                     helion_combine_tuple_fn, input_tuple, 0
                 )
 
-                output[tile_e, tile_f] = out_vals
+                output[tile_e, tile_f] = out_vals + 0 * out_idxs
 
             return output
 
@@ -1383,6 +1447,9 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
         code, result = code_and_output(
             test_segmented_tuple_kernel, (indices, input_data)
         )
+        if _get_backend() == "triton":
+            # Both results come from one scan.
+            self.assertEqual(code.count("tl.associative_scan("), 1)
 
         # Expected: cumulative sum for each position
         expected = torch.tensor(
@@ -1497,7 +1564,7 @@ class TestAssociativeScan(RefEagerTestBase, TestCase):
         torch.testing.assert_close(maxes.cpu(), expected_maxes)
         torch.testing.assert_close(argmaxes.cpu(), expected_argmaxes)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager(
         "promoted-seed reduction_loops is only materialized in compiled mode"
     )
@@ -1550,8 +1617,6 @@ def _ordinary_tiled_scan(x: torch.Tensor, kind: hl.constexpr, reverse: hl.conste
 
 def _execute_direct_scan_program(source, inputs):
     """Interpret generated tensor subscripts using their actual storage strides."""
-    from test.test_indexing import _execute_pointwise_thread_program
-
     tree = ast.parse(source)
     kernel = next(
         node
@@ -1604,7 +1669,7 @@ def _execute_direct_scan_program(source, inputs):
         if isinstance(node, ast.ImportFrom)
         and any(alias.asname == "_cute_checked_block_dims" for alias in node.names)
     ]
-    result, _ = _execute_pointwise_thread_program(
+    result, _ = execute_pointwise_thread_program(
         ast.unparse(ast.fix_missing_locations(TensorIndex().visit(tree))), inputs
     )
     return result

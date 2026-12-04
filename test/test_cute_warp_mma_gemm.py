@@ -17,7 +17,6 @@ import torch
 
 from test.test_cute_tcgen05_fixed_chain import _bind_two_output_gemm
 from test.test_cute_tcgen05_fixed_chain import _kernel_body
-from test.test_cute_tcgen05_fixed_chain import _source
 from test.test_cute_tcgen05_fixed_chain import _two_output_gemm
 from test.test_cute_tcgen05_fixed_cost import _bind_row_bias_gemm
 from test.test_cute_tcgen05_fixed_cost import _closure_bias_epilogue
@@ -30,7 +29,9 @@ from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
 from helion._testing import DEVICE
+from helion._testing import is_cuda
 from helion._testing import skipIfCudaCapabilityLessThan
+from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
@@ -38,6 +39,7 @@ from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
 from helion._testing.cute_mma_dag import normalize_config as _normalize
+from helion._testing.cute_mma_dag import normalized_source as _source
 from helion._testing.cute_mma_dag import repaired_config as _repaired
 
 if TYPE_CHECKING:
@@ -1070,6 +1072,22 @@ def _sm100_gpu(test: Callable[..., object]) -> Callable[..., object]:
     )
 
 
+def _grouped_row_union_gpu(test: Callable[..., object]) -> Callable[..., object]:
+    """``_sm100_gpu`` on capability 10.0 only: the register-MMA family lowers
+    the grouped kernel through the grouped row-union family, which
+    ``grouped_row_union_supported`` admits on (10, 0) alone, so a GB300
+    (10.3) binding never admits it:
+
+        assert state.warp_mma_admitted        # False on 10.3
+    """
+    return _sm100_gpu(
+        skipIfFn(
+            lambda: is_cuda() and torch.cuda.get_device_capability() != (10, 0),
+            reason="the grouped row-union family is validated on capability 10.0 only",
+        )(test)
+    )
+
+
 LAUNCHES = 8
 
 
@@ -1371,7 +1389,7 @@ def _grouped_reference(
     return out
 
 
-@_sm100_gpu
+@_grouped_row_union_gpu
 @pytest.mark.cuda
 @pytest.mark.parametrize(
     ("block_sizes", "warps"),
@@ -1418,7 +1436,7 @@ def test_grouped_row_union_matches_the_jagged_kernel(
         _check(outs[0][covered], ref[covered].float())
 
 
-@_sm100_gpu
+@_grouped_row_union_gpu
 @pytest.mark.cuda
 def test_grouped_row_union_rebinds_per_shape_and_fails_closed_off_the_family() -> None:
     """``static_shapes=False``: the family is admitted from each binding's

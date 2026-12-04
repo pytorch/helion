@@ -502,7 +502,18 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
                 ):
                     return None
     from .cute_mma_dag import cluster_split_axis
+    from .cute_mma_dag import padded_row_axes
 
+    if padded_row_axes(program):
+        # A padded row (a K of 49 on a 64-wide row) stays with the warp
+        # emitter, whose staging guards the elements past the extent
+        # (``in_bounds``). The tensor-memory renderers keep whole tiles: their
+        # synchronous pass of a [1024, 49] bf16 A (98-byte rows, which TMA
+        # cannot fetch) in a loop over N tiles loads every column up to 63,
+        #     md_lo = _helion_mma_dag.ldg_bf16_as_f32(md_base + cutlass.Int64(md_spr_t0_0) * 98 + cutlass.Int64(md_spc_t0_0) * 4, nc=True)
+        # reading the next row's elements into columns 49-63 and, from the
+        # last row, past the tensor.
+        return None
     vector_steps = (*program.reduces, *program.vec_ops, *program.vec_stores)
     split = cluster_split_axis(program)
     if (
@@ -3459,18 +3470,25 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         idx_base: str,
         threads: int,
         fence: bool = True,
-    ) -> None:
+    ) -> bool:
         """Every pass of ``tiles`` by the ``threads`` threads with local
         index ``idx_base``: ``wait`` (the TMA of in-place rewrites), the
         passes, then publish the generic writes to the async proxy (unless
         a later fence of the same threads precedes the reading batch).
         Under ``pass_guard`` the passes (and their internal barrier, a
         named barrier over the pass threads) run on the pass threads alone;
-        the wait stays with every thread."""
-        if wait is not None and any(
+        the wait stays with every thread.
+
+        Returns whether ``wait`` was emitted. It is only where a pass
+        rewrites what the TMA delivered; a tile the TMA delivers and no
+        pass touches is still in flight behind passes that only write
+        other tiles, and its readers are the caller's to hold back."""
+        waited = wait is not None and any(
             tile.route in (ROUTE_INPLACE, ROUTE_CONVERT, ROUTE_DERIVED)
             for tile in tiles
-        ):
+        )
+        if waited:
+            assert wait is not None
             self.emit(wait)
         guard = self.pass_guard(threads)
         sync = self.sync
@@ -3494,6 +3512,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
                     self.emit('cute.arch.fence_proxy(kind="async.shared", space="cta")')
         finally:
             self.sync = sync
+        return waited
 
     def emit_derived_pass(
         self, tile: Tcgen05Tile, stage: str, idx_base: str, threads: int
@@ -4878,7 +4897,7 @@ class Tcgen05MmaDagEmitter(MmaDagEmitterBase):
         for i, info in enumerate(infos):
             value = nxt
             if i:
-                value = f"({value}) // ({' * '.join(counts[:i])})"
+                value = f"({value}) // ({pid.device_product(counts[:i], infos[:i])})"
             if i + 1 < len(infos):
                 value = f"({value}) % ({counts[i]})"
             if info.block_size_var != "1":

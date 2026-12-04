@@ -25,6 +25,16 @@ tuned configs, which is the recommended approach for production workloads.
 
 ## Run Autotuning Jobs
 
+Select the backend before tuning, and use the same backend in production.
+On NVIDIA B200/B300, we recommend `HELION_BACKEND=cute` for better
+performance, with the {ref}`CuTe dependencies <cute-backend-installation>`
+installed. Set the environment variable before importing your kernel module;
+an explicit `backend=` decorator argument overrides it.
+
+Retune when changing backend or target hardware. Explicit `Config` objects
+may contain backend-specific options, and should not be copied between
+backends as performance presets. See {doc}`backends` for selection guidance.
+
 The simplest way to launch autotuning straight through the kernel call:
 
 ```python
@@ -163,13 +173,54 @@ flash pipeline family), the best shortlisted config of up to two families
 the ranking would drop, each within 1.25x of the best reading, joins the
 shortlist and the survivors of the screen, so the steady windows, which
 run at the sustained power-capped clock, see every body in contention and
-not only the one the search's boost-clock windows preferred. Set
-`HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0` to fall back to the cheaper
+not only the one the search's boost-clock windows preferred. On the CuTe
+backend the code a kernel runs without autotuning, when a compiler seed was
+promoted to its default config, runs the rounds as well whatever its screen
+reading, under the default's config or, where a search does not time
+repeats of generated code (see below), under whichever config with that
+code is among the finalists, so the code of the returned config was timed
+against it in the same windows. The final selection's table marks that
+finalist with `D`, and its rows in the autotune metrics carry
+`defending_default`. That does not cover a default whose code
+is no live finalist (it was not shortlisted, or its timing failed before
+the rounds), or one whose config the search never compiled
+(`autotune_config_filter` dropped or rewrote it, the budget ran out before
+it, its compile failed, or the search's population never held it), where
+the search cannot tell which finalist has the default's code. That rule is
+part of no cache identity: a result cached before it is returned as it is.
+Set `HELION_AUTOTUNE_FINAL_SELECTION_ROUNDS=0` to fall back to the cheaper
 single-pass final verification; under `HELION_AUTOTUNE_BUDGET_SECONDS` the
 search stops early enough for the phase (its estimate plus one generation
 of overrun, together at most a quarter of the budget but never less than
 the phase's smallest plan) and the phase is sized to the time left (see
 [Settings](api/settings.md)).
+
+The L2 flush before a timed call writes ordinary lines, so lines that a
+candidate loaded or stored with an evict-last hint survive it, and from its
+second call on a hinted candidate reads part of its operands warm. A kernel
+that runs between other kernels in a model rarely finds those lines again.
+`autotune_l2_flush_sweep=True` (or `HELION_AUTOTUNE_L2_FLUSH_SWEEP=1`)
+follows every flush of the search and the final selection with a sweep that
+displaces such lines, and the readings leave the sweep out as they leave the
+flush out. On a GB300 the searched configs of memory-bound reductions read
+14-33% slower per call flushed without their hints than with them (6.87
+against 5.25 us), and about the same once every flush is followed by the
+sweep. The option is off by default,
+and searches with it keep their winners apart in the autotune cache.
+
+On the CuTe backend many configs generate the same code: they differ only
+in settings the code does not depend on.  A CuTe search does not time a
+candidate whose generated code an earlier candidate of the search already
+produced: the repeat takes the earlier candidate's reading.  Outside the
+flash search, which keeps its own policy for such repeats, a repeat is
+also not recorded for the shortlist, in the initial population as in every
+later batch, and a seed or default config that is one passes its place
+among the finalists to the config that holds its kernel, so the finalists
+are distinct kernels.  Two kinds of search keep every config a candidate of
+its own, re-timed and shortlisted as one: a search over several argument
+sets (a repeat there only saves the first timing of a shape whose code it
+repeats), and a search in a process where `torch.distributed` is
+initialized, which times every config.
 
 An explicit benchmark error or timeout during the primary thermal warmup,
 screen or steady rounds makes that finalist ineligible for fallback, even if
@@ -190,7 +241,52 @@ not make those failed candidates eligible for selection.
 `HELION_AUTOTUNE_BENCHMARK_INPUT_BANKS=N`) uses independent, alias-preserving
 argument banks in the isolated CUDA benchmark worker. The default is one bank.
 For multiple banks, every sample times a complete cycle and reports milliseconds
-per call. `HELION_BENCHMARK_CUDAGRAPH=1` is required.
+per call. `HELION_BENCHMARK_CUDAGRAPH=1` is required. Event times of a captured
+cycle sit on the device timer's grid (about 2 us per replay on a B200), so a
+bank-cycle reading is a mean instead of the window's median: of the samples
+that did not stall (a replay that read more than a quarter above the window's
+median is left out, in a window of any length), without their lowest and
+highest tenth (fewer than ten samples are averaged whole). The final selection
+breaks ties between the medians of its rounds by the mean of the rounds. A
+cycle that reads less than four timer steps per replay is read low, at most
+its median: there a sample one step above the median counts as stalled.
+
+A search over bank cycles also keeps the windows of its search phases at the
+candidates' length. When it re-times the configs near its best (after the
+initial population, in every generation and polish round), each of them is
+timed in two more 50 ms windows, one in each of two sweeps over those configs,
+and reads the median of the two and the reading it had: one of the three that
+sits apart does not become the config's reading. The second sweep runs in
+reverse order, so a config's two windows are taken at different places of the
+two sweeps and what a place in a sweep does to a window reaches one of them,
+not both. A one-bank search times one 200 ms window per config instead and
+reads that. A bank cycle is a burst of back-to-back launches, and a burst of
+200 ms outlasts the fast state of a power-limited GPU. Measured on a B200 with
+a paged attention kernel: the driver's software power cap engages 50-75 ms
+into a continuous burst and the SM clock falls from 1965 MHz to 1220-1590 MHz,
+a second, deeper level follows after about 400 ms, and the cap clears
+0.2-0.4 s after the burst ends. Re-timing windows of 50, 100, 150 and 200 ms
+read 1.002, 1.028, 1.061 and 1.083 times the candidates' readings of the same
+configs, and one config's consecutive 200 ms re-timings sat 3-6% apart, so
+the paths of a search started from, and moved by, readings the candidates'
+windows did not repeat. The 50 ms window has no margin: on a kernel of 28 us
+whose windows carry data the cap begins 45-50 ms into a burst, and its
+re-timing windows read 0.4-1.0% above the readings they repeat. Single windows
+also read high, which is what the median of three readings is for: in 140
+sweeps of 14 searches, 6.5% of the windows read more than 1% above the reading
+they repeat, most of them one window at a time, while the medians of the
+sweeps stayed within 0.15% of those readings. Two windows take about what the
+long one did (18.1 s against 17.2 s for a sweep of 46 configs). A sweep whose
+windows read 2% or more from the readings they repeat is reported in the
+autotune log; at debug level every sweep is, with the share of configs whose
+two windows sit more than 1% apart and each config's raw windows (a config's
+`rebenchmark` row in the trace holds the reading it takes).
+
+That timing policy has a version in the cache identity of every search with
+more than one bank, on every backend: results such searches cached under an
+earlier rule (the window's median, or the single long re-timing window) are
+searched again once, AOT tuning data collected with banks needs regenerating,
+and one-bank identities do not change.
 
 With `HELION_AUTOTUNE_L2_FLUSH=replay`, each complete cycle starts after an L2
 clear. To measure a resident cycle instead, set `HELION_AUTOTUNE_L2_FLUSH=0`,
@@ -201,6 +297,12 @@ memory budget. The primer invokes the kernel normally, including any mutations;
 bank cloning separates arguments between banks and benchmark jobs, not between
 successive calls within one bank. Per-call flushing remains unsupported for
 multiple banks, and final selection requires an explicit matching target regime.
+
+A bank cycle is also the one benchmark in which a call can overlap its
+predecessor the way back-to-back calls of an application's captured graph do,
+so it is the only regime in which the CuTe backend searches the
+dependent-launch policy of a proved paired attention kernel
+([Capture overlap of paired attention kernels](#capture-overlap-of-paired-attention-kernels)).
 
 This option does not change the default timer or existing replay behavior.
 Resident bank searches have separate cache identities. Saved configurations
@@ -237,6 +339,170 @@ logs the reason and restarts the entire selection phase once without those
 copies. Readings from the abandoned phase are discarded. An unsupported timing
 context remains an error; a memory-budget failure is reported as resource
 exhaustion rather than API misuse.
+
+### Capture overlap of paired attention kernels
+
+On the CuTe backend a proved single-root paired attention kernel launches by
+default as a programmatic dependent with guarded capture overlap
+(`cute_pdl=True`, `cute_pdl_capture_overlap=True` and
+`cute_pdl_release="loader_tail"`): inside a captured CUDA graph a call may read
+its inputs before the call ahead of it has completed, when a capture-time
+guard proves that call writes none of them. The overlap requires that captured
+topology and pointer arguments stay fixed (tensor contents may change between
+replays), so an application that edits captured graphs opts out.
+
+The policy has two costs outside a replay, and the opt-outs below remove
+both. An eager launch of such a kernel asks whether its stream is capturing:
+about 1.2 us of host time per launch, measured on a B200 against a kernel
+without the policy. A launch inside a capture reads the capturing graph's
+node list before and after it is enqueued, to find the node it added, and
+then that node's dependency edges, so capturing N launches into one graph
+takes time quadratic in N. That is bounded: a launch captured into a graph of
+more than 4,096 nodes is not examined and keeps the wait at its entry, with no
+overlap and no message. Replaying a captured graph costs nothing extra.
+
+A config the application passes to the kernel is compiled as written: one
+that names none of `cute_pdl`, `cute_pdl_capture_overlap`, `cute_pdl_release`
+and `cute_pdl_spread` gets the default policy, and one that names any of them
+keeps exactly what it states, so `cute_pdl=False` or
+`cute_pdl_capture_overlap=False` opts it out.
+
+For the configs a kernel selects itself, the opt-out is one of those two
+entries in `autotune_config_overrides`:
+
+- `cute_pdl=False` and `cute_pdl_capture_overlap=False` are the opt-outs.
+  Either keeps the overlap out of every candidate of a search, with any
+  number of benchmark input banks, and out of every config the kernel
+  selects without one (below). In a search without rotating input banks the
+  compiler's paired seeds then start without dependent launch, and
+  `cute_pdl`, unless it is the option overridden, is searched as on any
+  other kernel. A search with rotating input banks samples the policy
+  (below), and under `cute_pdl_capture_overlap=False` its seed with the
+  automatic release stays in as ordinary dependent launch.
+- A `cute_pdl_release` of `auto`, `entry` or `last_wave` named beside
+  `cute_pdl_capture_overlap=False` keeps ordinary dependent launch on that
+  release, which holds without the overlap: a paired seed that carries the
+  default policy then starts with `cute_pdl=True`, and `cute_pdl` is searched
+  from there. `cute_pdl=True` beside that opt-out keeps it as well.
+- `cute_pdl_spread=True` and a `cute_pdl_release` other than `auto`, `entry`,
+  `loader_tail` or `last_wave` decline the policy as well.
+- Any other override of these options (`cute_pdl=True`,
+  `cute_pdl_capture_overlap=True`, `cute_pdl_spread=False`, a
+  `cute_pdl_release` of `auto`, `entry`, `loader_tail` or `last_wave`) fixes
+  the option it names. In a search without rotating input banks the others
+  keep their default; with rotating input banks the search samples them.
+- An override that selects another schedule is no opt-out. It takes every
+  candidate a search draws, every seed and cached config it starts from and
+  every config that the model of an LLM-guided search proposes off the
+  paired schedule, and so leaves none of them with the policy; like every
+  override of another option it acts on a search only (below).
+
+A config the kernel selects without a search (a result read back from a local
+or remote autotune cache or from AOT tuning data, the default of a kernel with
+`autotune_effort="none"`) is taken as written in the same way, with one
+exception: an override of those four options that declines the policy for a
+search declines it there too. An override of the schedule does not: such a
+config keeps the schedule it selects, and its policy with it. The cache
+identity does not hold `autotune_config_overrides`, so a
+kernel that adds an opt-out can read back the result of an earlier search
+without it. It then compiles that result without the overlap and leaves the
+cache entry as it is. A result that carries the default policy loses it as a
+compiler seed does in a search: `cute_pdl` is off unless an override sets it
+or names a release beside `cute_pdl_capture_overlap=False`, which keeps
+dependent launch on that release. A lead of the tail release that the result
+names (`cute_mma_dag_release_lead`) goes with the policy it belongs to, and so
+do its boundary prefetch pages (`cute_mma_dag_boundary_prefetch`) and their
+depth in a launch without a head start (`cute_mma_dag_boundary_prefetch_cold`)
+on a grid of fewer units than SMs, where they serve the units that wait for
+the previous launch's SMs and need that policy; on a grid of more units than
+SMs the pages stay.
+A result with the overlap on an `entry`, `last_wave` or automatic release keeps
+`cute_pdl=True` and that release under `cute_pdl_capture_overlap=False`
+(ordinary dependent launch, which holds without the overlap), and loses
+dependent launch under `cute_pdl=False`. Every other override, and whatever
+else a declining override names, acts on a search only and reaches a cached
+result through a new search (`HELION_FORCE_AUTOTUNE=1`). A kernel reads its
+overrides when it selects a config; one that already runs keeps its config
+until `reset()`. An AOT standalone export follows the same rule: the
+declining overrides a kernel exports under are part of the entry its variants
+are kept in, as its heuristic and its hardware are. No call counts as
+exported on what other declining overrides generated, and no file holds the
+variants of two sets. An export under other declining overrides than the file
+was written with is an export from another entry. Without a structural
+policy the file is then written again, without a warning, from the entry of
+the kernel that exports. With `static_shapes=True` it holds the calls
+exported under that kernel's declining overrides so far and no others, and
+every entry keeps its variants for its next turn (a dynamic export, which
+keeps one table per file, generates its table again). Two live kernels over
+one function whose declining overrides differ therefore write the file again
+each time they take turns, and leave the variants of the one that exported
+last.
+A CuTe structural export keeps the entry that wrote its file first: an
+export under other declining overrides raises `StructuralPolicyError` ("...
+already owns this standalone file") and leaves the file as it is, until the
+AOT cache is cleared or the export gets a new output location
+([Ahead-of-Time (AOT) Heuristic Tuning](#ahead-of-time-aot-heuristic-tuning)).
+What counts as declining is read off the overrides alone: the
+four options above as they are named. Overrides that decline the policy of
+no result count as none, such as `cute_pdl=True`, a `cute_pdl_release` of
+`auto`, `entry`, `loader_tail` or `last_wave`, the default restated, or an
+override of the schedule: a kernel under them shares the export of a kernel
+without overrides.
+The rule does not look at the kernel, so it also covers kernels that have no
+capture policy to decline, a plain matmul among them: a kernel under a
+declining override and one without it export from two entries, as above,
+although both generate the same code. Whether a kernel has the policy depends
+on the shape it is bound for, and entries that followed the shape would keep
+the shapes of one kernel that have the policy and those that have not out of
+one file.
+
+The autotuner a kernel builds for itself (`settings.autotuner_fn(bound,
+args)`, by default a cache around a search) applies the same rule in
+`autotune()`: it returns what the kernel compiles on a cache hit as after a
+search. An application that calls it directly and passes the result to
+`set_config` therefore gets the opt-out too, and so does the native source
+that `autotune_handoff` exports from a cached result. A cache's `get()`
+returns the entry as stored; a config your code takes from there, like any
+config it passes to the kernel, is compiled as written. A custom
+`autotuner_fn` that returns stored configs is held to the opt-out where the
+kernel calls it, not where your code does.
+
+How a search treats the policy depends on whether its benchmark can observe
+it. With [rotating benchmark inputs](#rotating-benchmark-inputs) the calls of
+a bank cycle run back to back inside one captured graph, so the search samples
+the policy: the seeds cover no dependent launch, the overlap with the
+automatic release and the overlap with the loader-tail release; the search
+samples those three and ordinary dependent launch (`cute_pdl=True` without
+the overlap), and a seed or a cached config keeps the policy it names. Past
+one wave of resident CTAs both overlap releases generate the same code (the
+loader-tail release is then placed where the automatic one is: one unit per
+CTA releases at entry in every CTA, since each CTA holds an SM and the
+dependents then launch as the last CTA enters), so the search times that
+code once and a win returns the spelling it timed first. A saved config that
+names `auto` or `loader_tail` on such a grid compiles to that release;
+`cute_pdl_release="last_wave"` names the release from the CTAs of the last
+wave only (no search samples it). The benchmark graph is captured once and
+only replayed, with one node per bank at that bank's addresses, which is what
+the overlap's storage proof requires.
+
+With one bank, eager timing cannot rank the policy, so the search does not
+sample it. Unless its overrides decline the policy or select another schedule
+(above), every candidate on the paired schedule carries the default policy,
+and so does the config the search returns, whatever the candidate was built
+from: a compiler seed, a config in `autotune_seed_configs`, a cached config of
+an earlier search, a random draw, a mutation or a config that the model of an
+LLM-guided search proposes. That includes a candidate that an override, not
+its own knobs, puts on the paired schedule. A seed or cached config that names
+`cute_pdl=False` therefore does not opt a search out. Only
+`autotune_config_overrides` does.
+
+An application that never captures its calls in a CUDA graph gets nothing
+from the policy and still pays its eager cost, about 1.2 us of host time per
+launch (above): such a search returns the policy also where eager timing read
+the kernel without dependent launch as faster. To leave it out, put
+`cute_pdl_capture_overlap=False` in `autotune_config_overrides`, under which
+the search ranks `cute_pdl` by its eager timing as on any other kernel, or
+`cute_pdl=False`, which keeps dependent launch out altogether.
 
 ### Initial Population Strategies
 
@@ -285,6 +551,24 @@ Related settings for `from_best_available` (see {doc}`api/settings`):
 | `autotune_best_available_max_configs` | `HELION_BEST_AVAILABLE_MAX_CONFIGS` | 20 | Maximum cached configs to seed |
 | `autotune_best_available_max_cache_scan` | `HELION_BEST_AVAILABLE_MAX_CACHE_SCAN` | 500 | Maximum cache files to scan |
 
+A backend can decline the random draws that pad the initial population of
+an iterative search, under either strategy: the draws behind the seeds, the
+refill after a rejected initial config, and the pads of pattern search and
+differential evolution behind the best available configs
+(`ConfigGenerationExtension.admits_random_initial_flat`; the default admits
+every draw). A declined draw is not replaced, so the initial population can
+come out smaller than the effort profile asks for. Only the CuTe backend
+declines any: for a folded-storage attention kernel that starts from at
+least 16 seeds on an attention schedule, it declines the draws that render
+the generic lowering, which read 2.6-46 ms per call on a B200 where the
+seeds read 25-430 us and so cannot win. A search with an
+`autotune_config_filter` keeps every draw: a seed that the filter drops or
+rewrites starts no search, and the filter is asked about the seeds only
+when they are benchmarked. The fragment default, the
+seeds and the compiler-coverage witnesses are not draws and stay; every
+candidate of `RandomSearch`, and of the fallback for a search whose seeds all
+failed, stays as well.
+
 ### Autotune budget
 
 Set ``autotune_budget_seconds`` (or
@@ -330,6 +614,12 @@ Helion can log a search space analysis after each autotune run (opt-in, disabled
 - **Total search space size** — The exact combinatorial product of all search dimensions' cardinalities (an arbitrary-precision integer that can be very large; reported as ``unknown`` only when a dimension's cardinality can't be determined)
 - **Coverage metrics** — How many configs were tested vs. total space
 - **Per-feature exploration** — Exactly how many options of each feature were tested (e.g., "pid_type: 2/8 options tested (25.0%)")
+
+The report is also emitted when autotuning fails (for example when no working
+config is found and ``NoConfigFound`` is raised): coverage up to the failure is
+often exactly what is needed to diagnose it. The saved JSON then carries
+``"outcome": "failed"`` and an ``"error_type"`` naming the exception; a
+``find_handoff`` early stop is reported as ``"outcome": "handoff"``.
 
 Two verbosity levels are available:
 
@@ -398,6 +688,10 @@ export HELION_AUTOTUNE_LOG_SEARCH_SPACE_PATH=/tmp/analysis.json
 # Creates, per kernel/shape:
 #   /tmp/analysis.<kernel>.<hash>.json  (search space + exploration report)
 ```
+
+Best-of-K trials (``autotune_best_of_k > 1``) share one report file per
+kernel/shape — the cache hash does not include the per-trial seed — so the last
+trial's report is the one kept.
 
 Or via decorator:
 
@@ -742,14 +1036,39 @@ has shapes baked in, which often provides a performance boost.
 If you need to support multiple input types, bind multiple times with
 representative inputs.
 
-Alternately, you can export Triton source with
-`bound.to_triton_code(small_cfg)` to drop Helion from your serving
-environment altogether, embedding the generated kernel in a custom
-runtime.  The Triton kernels could then be compiled down into PTX/cubins
-to further remove Python from the critical path, but details on this
-are beyond the scope of this document.
+Alternatively, export source for the selected backend with
+`bound.to_code(small_cfg, options=helion.OutputCodeOptions(allow_helion_deps=False))`
+to remove Helion from the serving environment. The exported module still
+needs PyTorch and that backend's runtime dependencies. Supported export paths
+and specialization constraints are described in
+{ref}`standalone-export`.
 
 ## Ahead-of-Time (AOT) Heuristic Tuning
+
+A dynamic standalone export checks the index width of its inputs. An empty
+tensor can still contribute a live launch dimension: for example, `(7, 0)`
+and `(2**31 + 7, 0)` may need different index widths. A non-structural
+export raises `ValueError` before launch if the inputs need a wider index
+than its one compiled binding; a wide binding can still serve narrower inputs.
+CuTe structural exports require a matching binding for each width class.
+Regenerate the file from the additional binding to enable that width. Use one configured
+`index_dtype` per output file. Keep each structural file with the source and
+heuristic model that produced its variants; use a new output location or
+clear the AOT cache to intentionally start a replacement file.
+
+An ordinary dynamic export also checks the values of `hl.constexpr`
+arguments against the values used at compile time. A Python `range`, for
+example, can be used in a Helion kernel but cannot be saved in this
+dispatch key. Export raises `InvalidAPIUsage` naming the argument and
+leaves an existing artifact in place.
+
+A dynamic standalone heuristic choosing among several configurations applies the same
+custom key and flattens its results just as runtime AOT does. Use a named,
+source-defined key with portable captures. Export rejects unsupported keys
+(such as lambdas) before replacing the file. A dynamic artifact also requires
+one custom key, including its captured values, across its variants. Write to
+a different file or clear the AOT cache to change that key. Runtime AOT still
+accepts opaque callables.
 
 Helion's standard autotuning runs at the first call to a kernel and tunes
 for the *exact* arguments seen.  That is great for development, but it
@@ -844,11 +1163,14 @@ times with different `HELION_AOT_MODE` settings:
    heuristic generator pick a small config subset that performs well
    *across all shapes*, not just on the shape it was originally tuned
    for.
-3. **`evaluate`** — fit a decision tree over the measurement matrix
-   and emit the heuristic file (see *Generated artifacts* below for
-   the layout).  Each tree leaf names a config index, and the
-   companion list of configs is the output of subset selection from
-   the measure phase.
+3. **`evaluate`** — first the runner's `build` step, which runs no
+   benchmark, fits a decision tree over the measurement matrix and
+   emits the heuristic file (see *Generated artifacts* below for the
+   layout).  Each tree leaf names a config index, and the companion
+   list of configs is the output of subset selection from the measure
+   phase.  The runner then scores the heuristic against the
+   measurements and runs the benchmark once more, with
+   `HELION_AOT_MODE=evaluate`.
 
 Useful runner flags (run `python -m helion.autotuner.aot_runner --help`
 for the full list):
@@ -884,7 +1206,8 @@ AOT cache can find it at runtime.
     │   └── measure_<hardware_id>.log        # stdout/stderr of the measure phase
     ├── tuned_configs_<hardware_id>.json     # collect output: best config per shape
     ├── measurements_<hardware_id>.csv       # measure output: timing matrix
-    └── heuristic_summary_<hardware_id>.json # evaluate output: subset-selection report
+    ├── heuristic_<kernel>.py                # build output: per-kernel copy, the lookup's last resort
+    └── heuristic_summary_<hardware_id>.json # build output: subset-selection report
 
 <your kernel source dir>/
 ├── my_kernel.py                             # kernel source
@@ -898,7 +1221,12 @@ compute capability used for runtime lookup (e.g. `cuda_sm100`,
 
 Only the heuristic file is meant to be checked in — it is the entire
 runtime artifact.  Everything under the data directory is disposable
-per-run state used to build the heuristic.
+per-run state used to build the heuristic.  That includes the per-kernel
+copy `heuristic_<kernel>.py`: it is what the runner's evaluate phase
+scores against the measurements, and what a benchmark run with
+`HELION_AOT_DATA_DIR` naming the run directory falls back to when no
+heuristic is found in `$HELION_HEURISTIC_DIR` or next to the kernel's
+source (see *Runtime lookup* below).
 
 ### Heuristic file format
 
@@ -931,8 +1259,9 @@ they do not need to follow the project's lint rules.
 
 ### Runtime lookup and compute-capability fallback
 
-At kernel-call time, `AOTAutotuneCache` looks for a heuristic file in
-this order:
+At kernel-call time, `AOTAutotuneCache` and, in evaluate mode, the key
+function of an `aot_kernel` look for a heuristic file in this order, so
+a kernel's cache key and its config come from one file:
 
 1. `$HELION_HEURISTIC_DIR` if set (useful for A/B-comparing heuristics
    generated under different conditions).
@@ -942,6 +1271,22 @@ this order:
    within the same device family — e.g. on `sm120`, Helion tries
    `sm120`, `sm100`, `sm90`, ... in order.  A single tuned heuristic
    can therefore serve multiple GPU generations with the same ISA.
+4. `heuristic_<kernel>.py` in the AOT data directory:
+   `$HELION_AOT_DATA_DIR`, by default `.helion_aot` under the working
+   directory.  The runner writes this file into its run directory, a
+   subdirectory of `--output-dir`, so a deployment finds it only when
+   `HELION_AOT_DATA_DIR` names that directory.  Like every heuristic
+   file it is Python that Helion executes, and by default it is found
+   under the working directory of the process.  Its name carries no
+   device or compute capability, so keep it to the hardware it was
+   tuned on.
+
+An `aot_kernel` reads its key function once, at its first call, and
+keeps the file it read it from: the bindings it makes later select their
+configs from that file, also when `HELION_AOT_DATA_DIR` or the working
+directory has changed since.  A kernel with a CuTe structural policy
+keeps its key function in the same way, but looks its model file up for
+each binding.
 
 If no file is found, the cache falls back to the kernel's default
 config and prints a one-time warning naming the AOT runner.

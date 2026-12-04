@@ -9,8 +9,12 @@ from graphlib import TopologicalSorter
 import importlib
 import importlib.util
 import inspect
+from itertools import starmap
 import math
+import os
 from pathlib import Path
+import struct
+import symtable
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
@@ -21,18 +25,24 @@ from torch._dynamo.source import GetItemSource
 from torch._dynamo.source import LocalSource
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.codegen.simd import constant_repr
+from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 from torch.utils._pytree import tree_leaves
 
 from ...runtime.cute.arg_signature import normalize_scalar
+from ...runtime.cute.arg_signature import scalar_cache_value
+from ...runtime.cute.launch_descriptor import STAGED_OPERAND_ALIGNMENT
 from ...runtime.cute.launcher import _create_cute_wrapper
 from ...runtime.cute.launcher import _cute_kernel_param_is_constexpr
+from ...runtime.cute.launcher import _cute_staged_plan_operands
 from ..compile_environment import _replay_tensor_input_source
+from ..host_function import ReproValues
 from ..output_code_utils import _check_kernel_name_not_shadowed
 from ..output_code_utils import _GlobalToNonlocal
 from ..runtime_tensor_guards import _TENSOR_DISJOINT_MATRIX_SPECIALIZATION_KEY
 from .memory_ops import _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from torch._guards import Source
@@ -57,6 +67,18 @@ def _bound_names(statement: ast.stmt) -> set[str]:
             for node in ast.walk(target)
             if isinstance(node, ast.Name)
         }
+    if isinstance(statement, ast.Try):
+        # ``try: from ... import name`` / ``except ImportError: name = None``:
+        # whichever branch runs binds the names, so the statement is theirs.
+        blocks = (
+            statement.body,
+            *(handler.body for handler in statement.handlers),
+            statement.orelse,
+            statement.finalbody,
+        )
+        return {
+            name for block in blocks for inner in block for name in _bound_names(inner)
+        }
     return set()
 
 
@@ -64,13 +86,26 @@ def _helper_namespace(module_name: str) -> str:
     return "_standalone_" + module_name.rsplit(".", 1)[-1].lstrip("_")
 
 
+def _decorator_name(decorator: ast.expr) -> str:
+    """``cute.jit`` for both ``@cute.jit`` and ``@cute.jit(...)``."""
+    return ast.unparse(decorator.func if isinstance(decorator, ast.Call) else decorator)
+
+
 class _StructAnnotations(ast.NodeTransformer):
-    """Keep CuTe struct field types concrete under generated future annotations."""
+    """Keep CuTe struct and dataclass field types concrete under generated future
+    annotations.
+
+    CuTe DSL reads field types as objects: a dataclass field annotated
+    ``cutlass.Constexpr[float]`` is a compile-time constant only if its type is
+    not the string the future import makes of it.
+    """
 
     def visit_ClassDef(self, node: ast.ClassDef) -> ast.ClassDef:
         self.generic_visit(node)
         if not any(
-            ast.unparse(decorator) == "cute.struct" for decorator in node.decorator_list
+            _decorator_name(decorator)
+            in ("cute.struct", "dataclass", "dataclasses.dataclass")
+            for decorator in node.decorator_list
         ):
             return node
         fields = [
@@ -80,13 +115,22 @@ class _StructAnnotations(ast.NodeTransformer):
             and isinstance(statement.target, ast.Name)
         ]
         if fields:
-            node.body = [
-                statement
-                for statement in node.body
-                if not isinstance(statement, ast.AnnAssign)
-            ]
+            body: list[ast.stmt] = []
+            for statement in node.body:
+                if not isinstance(statement, ast.AnnAssign):
+                    body.append(statement)
+                elif statement.value is not None:
+                    # A field default stays a class attribute, where dataclasses
+                    # find it.
+                    body.append(
+                        ast.Assign(targets=[statement.target], value=statement.value)
+                    )
+            node.body = body
+            # After the docstring, which stays the class's ``__doc__``.
+            first = body[0].value if body and isinstance(body[0], ast.Expr) else None
+            docstring = isinstance(first, ast.Constant) and isinstance(first.value, str)
             node.body.insert(
-                0,
+                int(docstring),
                 ast.Assign(
                     targets=[ast.Name(id="__annotations__", ctx=ast.Store())],
                     value=ast.Dict(
@@ -98,18 +142,77 @@ class _StructAnnotations(ast.NodeTransformer):
         return node
 
 
+class _JitDefaults(ast.NodeTransformer):
+    """Bind each non-constant default of a ``@cute.jit`` / ``@cute.kernel``
+    helper to a name of its own, defined just before the function.
+
+    Export makes a helper module's globals (``cutlass``, ...) locals of its
+    ``_make_standalone_*`` factory. CuTe DSL re-executes a jit function's
+    definition in a wrapper that sets the function's free variables to
+    ``None``, so a default such as ``io_dtype=cutlass.Float16`` evaluates to
+    ``None.Float16`` there. The DSL supplies the value of a default that is a
+    name it cannot otherwise resolve.
+    """
+
+    def visit_FunctionDef(
+        self, node: ast.FunctionDef
+    ) -> ast.FunctionDef | list[ast.stmt]:
+        self.generic_visit(node)
+        if not any(
+            _decorator_name(decorator) in ("cute.jit", "cute.kernel")
+            for decorator in node.decorator_list
+        ):
+            return node
+        bindings: list[ast.stmt] = []
+
+        def bind(arg: ast.arg, default: ast.expr) -> ast.expr:
+            if isinstance(default, ast.Constant):
+                return default
+            name = f"_{node.name}_default_{arg.arg}"
+            bindings.append(
+                ast.Assign(targets=[ast.Name(id=name, ctx=ast.Store())], value=default)
+            )
+            return ast.Name(id=name, ctx=ast.Load())
+
+        arguments = node.args
+        positional = [*arguments.posonlyargs, *arguments.args]
+        arguments.defaults = list(
+            starmap(
+                bind,
+                zip(
+                    positional[len(positional) - len(arguments.defaults) :],
+                    arguments.defaults,
+                    strict=True,
+                ),
+            )
+        )
+        arguments.kw_defaults = [
+            None if default is None else bind(arg, default)
+            for arg, default in zip(
+                arguments.kwonlyargs, arguments.kw_defaults, strict=True
+            )
+        ]
+        return [*bindings, node]
+
+
 class _Helpers:
     """Copy only the native helper definitions referenced by generated code."""
 
     def __init__(self) -> None:
         self.needed: dict[str, set[str]] = {}
         self.packages: dict[str, str | None] = {}
-        self.bindings: dict[str, dict[str, ast.stmt]] = {}
+        # The statements that bind a name of a helper module, in order: the
+        # last one that binds it whatever happens, and the ``try`` statements
+        # behind it, which may leave the name as it was.
+        self.bindings: dict[str, dict[str, list[ast.stmt]]] = {}
 
     def require(self, module_name: str, names: set[str]) -> str:
         if module_name in (
             "helion.runtime.cute.paired_sum",
             "helion.runtime.cute.single_sum",
+            # The per-stream counters and workspaces of a kernel that sums
+            # its partial rows (``cute_host_paired_sum="epilogue"``).
+            "helion.runtime.cute.partial_sums",
         ):
             raise NotImplementedError(
                 f"Standalone CuTe export cannot capture the runtime-dependent launch plan in {module_name}"
@@ -119,11 +222,14 @@ class _Helpers:
             self.packages[module_name] = module.__package__
             source = inspect.getsource(module)
             statements = ast.parse(source).body
-            self.bindings[module_name] = {
-                name: statement
-                for statement in statements
-                for name in _bound_names(statement)
-            }
+            bound: dict[str, list[ast.stmt]] = {}
+            for statement in statements:
+                for name in _bound_names(statement):
+                    if isinstance(statement, ast.Try):
+                        bound.setdefault(name, []).append(statement)
+                    else:
+                        bound[name] = [statement]
+            self.bindings[module_name] = bound
             self.needed[module_name] = set()
         bindings = self.bindings[module_name]
         pending = list(names)
@@ -136,9 +242,9 @@ class _Helpers:
                     f"Cannot export CuTe helper {module_name}.{name}"
                 )
             self.needed[module_name].add(name)
-            statement = bindings[name]
             pending.extend(
                 node.id
+                for statement in bindings[name]
                 for node in ast.walk(statement)
                 if isinstance(node, ast.Name)
                 and isinstance(node.ctx, ast.Load)
@@ -225,7 +331,11 @@ class _Helpers:
                 symbols = frozenset(self.needed[name])
                 if resolved.get(name) == symbols:
                     continue
-                selected = {self.bindings[name][symbol] for symbol in self.needed[name]}
+                selected = {
+                    statement
+                    for symbol in self.needed[name]
+                    for statement in self.bindings[name][symbol]
+                }
                 whole = ast.Module(
                     body=copy.deepcopy(
                         sorted(
@@ -279,7 +389,7 @@ class _Helpers:
                 body=body,
                 decorator_list=[],
             )
-            result.append(_StructAnnotations().visit(function))
+            result.append(_JitDefaults().visit(_StructAnnotations().visit(function)))
             result.extend(ast.parse(f"{namespace} = _make{namespace}()").body)
         return result
 
@@ -359,12 +469,45 @@ def _argument_schema(
     raise NotImplementedError(f"Unsupported standalone CuTe argument type: {type(arg)}")
 
 
+def _constexpr_schema(arg: object) -> tuple[Any, ...]:
+    """The schema entry of a launch's Constexpr scalar, whose value the
+    launch wrapper holds: the launcher's own entry
+    (``ScalarArgFact.schema_entry``), with the scalar's cache value before
+    the value.  Two launches of one device function must have one schema
+    (``_capture_launches``), and the values alone do not tell ``0.0`` from
+    ``-0.0``, which are equal: the cache value does.
+
+    A float that no literal spells (an infinity, a NaN) is refused: the
+    launcher's wrapper reads such a value from its module's globals
+    (``_create_cute_wrapper``), and an export holds the wrapper's source
+    alone."""
+    kind, value = normalize_scalar(arg)
+    if kind == "float" and not math.isfinite(cast("float", value)):
+        raise NotImplementedError(
+            "Standalone CuTe export cannot write a non-finite Constexpr scalar"
+        )
+    return ("scalar_constexpr", kind, scalar_cache_value(kind, value), value)
+
+
+_NAN_BITS = struct.pack("!d", float("nan"))
+
+
 def _schema_repr(value: object) -> str:
-    """Render nested schemas as Python expressions, including non-finite floats."""
+    """Render nested schemas as Python expressions, including non-finite floats.
+
+    A NaN is written as ``float("nan")``, which is one NaN: a constant that
+    is a NaN of another sign or payload is refused, since the file would hold
+    another value than the one the kernel was exported with (the exported
+    launcher compares a call's NaN with the constant by its bits)."""
     if isinstance(value, tuple):
         items = ", ".join(_schema_repr(item) for item in value)
         return f"({items}{',' if len(value) == 1 else ''})"
     if isinstance(value, float):
+        if value != value and struct.pack("!d", value) != _NAN_BITS:
+            raise NotImplementedError(
+                "Standalone CuTe export cannot write the sign and payload of "
+                "a NaN constant"
+            )
         return constant_repr(value)
     return repr(value)
 
@@ -474,12 +617,23 @@ def _mma_dag_alias_spec(
     return tuple(indices), tuple(stored)
 
 
+# Opts standalone export into hard-coding the bool and float arguments whose
+# values capture needs (see :func:`_concretize_needed_scalars`).
+HARDCODE_SCALARS_ENV = "HELION_CUTE_EXPORT_HARDCODE_SCALARS"
+
+
 def _capture_launches(
     bound: BoundKernel[Any],
     source: str,
     pointer_residues: dict[torch.UntypedStorage, int],
-) -> tuple[list[ast.stmt], dict[str, tuple[Any, ...]]]:
-    """Run the host on FakeTensors to build native wrappers for its launches."""
+    scalars: dict[str, bool | float],
+) -> tuple[list[ast.stmt], dict[str, tuple[Any, ...]], dict[str, bool | float]]:
+    """Run the host on FakeTensors to build native wrappers for its launches.
+
+    Also returns the ``scalars`` (from :func:`_scalar_values`) the host code
+    needed concrete (:func:`_concretize_needed_scalars`), with
+    ``HELION_CUTE_EXPORT_HARDCODE_SCALARS=1``; without it the host code runs
+    with every scalar symbolic, and none is concrete."""
     module = PyCodeCache.load(source)
     entrypoint = getattr(module, bound.kernel.name)
     wrappers: list[ast.stmt] = []
@@ -489,6 +643,11 @@ def _capture_launches(
     def capture(
         kernel: object, grid: tuple[int, ...], *args: object, **kwargs: object
     ) -> None:
+        if getattr(kernel, "_helion_cute_check_residency", False):
+            raise NotImplementedError(
+                "Standalone CuTe export cannot validate function-specific cooperative "
+                "occupancy; export the single-wave config instead"
+            )
         if getattr(kernel, "_helion_cute_disable_bake_tensor_shapes", False):
             raise NotImplementedError(
                 "Standalone CuTe export cannot bake this kernel's runtime tensor layouts"
@@ -508,6 +667,10 @@ def _capture_launches(
             plan.get("kind")
             not in (
                 "helion_flash",
+                # The fused flash backward's plan only selects its launch
+                # path; like the forward's, its one host preparation, the
+                # staging of under-aligned operands, is refused below.
+                "helion_flash_bwd",
                 "helion_small_biased_attention",
                 # Launch-time argument metadata: the exported launcher runs
                 # the alias check from the launch table (no host preparation).
@@ -524,10 +687,10 @@ def _capture_launches(
         schema: list[tuple[Any, ...]] = []
         for index, arg in enumerate(args):
             if index < len(flags) and flags[index]:
-                kind, value = normalize_scalar(arg)
-                schema.append(("scalar_constexpr", kind, value, value))
+                schema.append(_constexpr_schema(arg))
             else:
                 schema.append(_argument_schema(arg, pointer_residues))
+        _check_staged_operand_alignment(_cute_staged_plan_operands(kernel), schema)
         kernel_name = cast("Any", kernel).__name__
         options = kwargs.get("cute_compile_options")
         alias = _mma_dag_alias_spec(plans, schema)
@@ -563,13 +726,227 @@ def _capture_launches(
             alias,
         )
 
-    with bound.env:
-        entrypoint(*bound.fake_args, _launcher=capture)
+    fakes = dict(zip(bound.kernel.signature.parameters, bound.fake_args, strict=True))
+
+    def run(values: dict[str, bool | float]) -> None:
+        wrappers.clear()
+        launch_specs.clear()
+        with bound.env:
+            entrypoint(*starmap(values.get, fakes.items()), _launcher=capture)
+
+    if os.environ.get(HARDCODE_SCALARS_ENV, "") == "1":
+        concrete = _concretize_needed_scalars(run, scalars, fakes)
+    else:
+        # Off by default: a host branch on a bool or float argument raises
+        # GuardOnDataDependentSymNode, as export always did.
+        run({})
+        concrete = {}
     if not launch_specs:
         raise NotImplementedError(
             "No CuTe launches were captured for standalone export"
         )
-    return wrappers, launch_specs
+    return wrappers, launch_specs, concrete
+
+
+def _concretize_needed_scalars(
+    run: Callable[[dict[str, bool | float]], None],
+    scalars: dict[str, bool | float],
+    fakes: dict[str, object],
+) -> dict[str, bool | float]:
+    """Run the host code (``run``, given the concrete values) with the bool
+    and float arguments symbolic, making concrete only those whose values it
+    needs, and return them.
+
+    These arguments trace as unbacked symbols that carry no value, so a host
+    branch on one, or a launch that needs it as a constexpr, raises
+    GuardOnDataDependentSymNode; its condition names the symbols it read, and
+    the run repeats with those arguments set to their ``scalars`` values. A
+    scalar the host code only computes with or passes on stays symbolic, a
+    runtime argument of the export."""
+    names = {
+        symbol: name
+        for name, fake in fakes.items()
+        if name in scalars and isinstance(fake, (torch.SymBool, torch.SymFloat))
+        for symbol in fake._sympy_().free_symbols
+    }
+    concrete: dict[str, bool | float] = {}
+    while True:
+        try:
+            run(concrete)
+        except GuardOnDataDependentSymNode as error:
+            needed = {
+                names[symbol] for symbol in error.cond.free_symbols if symbol in names
+            } - concrete.keys()
+            if not needed:
+                raise NotImplementedError(
+                    "Standalone CuTe export cannot run host code that branches on "
+                    "a value other than a top-level bool or float argument"
+                ) from error
+            concrete.update((name, scalars[name]) for name in needed)
+        else:
+            return concrete
+
+
+def _check_staged_operand_alignment(
+    staged: Sequence[tuple[int, bool]], schema: Sequence[tuple[Any, ...]]
+) -> None:
+    """Refuse a launch whose staged operands (``STAGED_PLAN_OPERANDS``) are
+    under-aligned. ``default_cute_launcher`` copies such an operand to a
+    16-byte-aligned buffer before the launch; the exported launcher has no
+    such step, and a TMA descriptor over the under-aligned pointer would read
+    and write the wrong bytes without faulting. An aligned export is safe:
+    its tensor schema rejects under-aligned calls."""
+    for index, _ in staged:
+        entry = schema[index]
+        if entry[0] == "tensor" and entry[-1] < STAGED_OPERAND_ALIGNMENT:
+            raise NotImplementedError(
+                "Standalone CuTe export cannot stage an under-aligned operand; "
+                "export with 16-byte-aligned tensors"
+            )
+
+
+def _scalar_values(bound: BoundKernel[Any]) -> dict[str, bool | float]:
+    """Values of the kernel's bool and float arguments: the call's being
+    exported (the environment's runtime argument values), else the bound
+    kernel's own. These key a bound kernel by type, so one serves every
+    value."""
+    runtime = bound.env.runtime_arg_values_by_name
+    return {
+        name: value
+        if isinstance(value := runtime.get(name), (bool, float))
+        and type(value) is type(default)
+        else default
+        for name, default in bound._runtime_scalar_args_by_name.items()
+    }
+
+
+def omitted_parameters(bound: BoundKernel[Any]) -> set[str]:
+    """The parameters the standalone entry point omits: callable arguments
+    (score/mask mods) only shape tracing, and their effect is compiled into
+    the kernel. Decided on the fake arguments, for the export and for the
+    inputs hand-off saves alike."""
+    return {
+        name
+        for name, fake in zip(
+            bound.kernel.signature.parameters, bound.fake_args, strict=True
+        )
+        if callable(fake) and not isinstance(fake, type)
+    }
+
+
+def _drop_parameters(function: ast.FunctionDef, names: set[str]) -> None:
+    """Remove ``names`` from a function signature, keeping defaults aligned."""
+    arguments = function.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    defaults = [None] * (len(positional) - len(arguments.defaults)) + list(
+        arguments.defaults
+    )
+    kept = [
+        (arg, default)
+        for arg, default in zip(positional, defaults, strict=True)
+        if arg.arg not in names
+    ]
+    posonly = sum(arg.arg not in names for arg in arguments.posonlyargs)
+    arguments.posonlyargs = [arg for arg, _ in kept[:posonly]]
+    arguments.args = [arg for arg, _ in kept[posonly:]]
+    # Defaulted parameters are a suffix, so the kept defaults still are.
+    arguments.defaults = [default for _, default in kept if default is not None]
+    kwonly = [
+        (arg, default)
+        for arg, default in zip(
+            arguments.kwonlyargs, arguments.kw_defaults, strict=True
+        )
+        if arg.arg not in names
+    ]
+    arguments.kwonlyargs = [arg for arg, _ in kwonly]
+    arguments.kw_defaults = [default for _, default in kwonly]
+
+
+def _constant_expr(value: bool | float) -> ast.expr:
+    """The expression of a pinned scalar's value (``float("inf")`` and the
+    like for non-finite floats)."""
+    return ast.parse(_schema_repr(value), mode="eval").body
+
+
+def _pin_defaults(function: ast.FunctionDef, pinned: dict[str, bool | float]) -> None:
+    """Make the default of each hard-coded parameter its pinned value: the
+    source default could only fail the constant check. Kernel parameters are
+    positional (``Kernel`` rejects keyword-only ones)."""
+    arguments = function.args
+    positional = [*arguments.posonlyargs, *arguments.args]
+    offset = len(positional) - len(arguments.defaults)
+    for index in range(len(arguments.defaults)):
+        if (name := positional[offset + index].arg) in pinned:
+            arguments.defaults[index] = _constant_expr(pinned[name])
+
+
+def _fit_repro_call(
+    call: ast.FunctionDef,
+    kernel_name: str,
+    dropped: set[str],
+    pinned: dict[str, bool | float],
+) -> None:
+    """Fit the repro caller (``emit_repro_caller``) to the entry point: drop
+    the arguments it omits and pass the hard-coded scalars their values
+    instead of placeholders, written as the caller writes its other values
+    (``ReproValues``: its variables have the parameters' names, which may be
+    ``float``)."""
+    values = ReproValues(
+        {
+            kernel_name,
+            *(
+                target.id
+                for statement in call.body
+                if isinstance(statement, ast.Assign)
+                for target in statement.targets
+                if isinstance(target, ast.Name)
+            ),
+        }
+    )
+    body: list[ast.stmt] = []
+    for statement in call.body:
+        if (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(target := statement.targets[0], ast.Name)
+        ):
+            if target.id in dropped:
+                continue
+            if target.id in pinned:
+                statement.value = ast.parse(
+                    values.render(pinned[target.id], repr), mode="eval"
+                ).body
+        elif (
+            isinstance(statement, ast.Expr)
+            and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Name)
+            and statement.value.func.id == kernel_name
+        ):
+            statement.value.args = [
+                arg
+                for arg in statement.value.args
+                if not (isinstance(arg, ast.Name) and arg.id in dropped)
+            ]
+        body.append(statement)
+    if values.import_line is not None:
+        unpack = ast.parse(values.import_line).body[0]
+        if not any(ast.dump(statement) == ast.dump(unpack) for statement in body):
+            body.insert(0, unpack)
+    call.body = body
+
+
+def _module_identifiers(statements: list[ast.stmt]) -> set[str]:
+    """Every name of a module of ``statements``, in any of its scopes.
+    ``symtable`` has them all, also the ones that the syntax tree holds as
+    text (the name of ``except ... as``, a capture of ``match``)."""
+    module = ast.fix_missing_locations(ast.Module(body=statements, type_ignores=[]))
+    tables = [symtable.symtable(ast.unparse(module), "<standalone>", "exec")]
+    names: set[str] = set()
+    while tables:
+        table = tables.pop()
+        names.update(table.get_identifiers())
+        tables.extend(table.get_children())
+    return names
 
 
 def build_standalone_code(
@@ -578,6 +955,25 @@ def build_standalone_code(
     """Capture static launch schemas and embed readable native CuTe wrappers."""
     if not bound.settings.static_shapes:
         raise NotImplementedError("Standalone CuTe export requires static_shapes=True")
+    # Callable arguments are compiled into the kernel and the entry point
+    # omits them, so host code must not use one; refuse before capture runs
+    # the host code with their fake stand-ins.
+    dropped = omitted_parameters(bound)
+    host_source = next(
+        statement
+        for statement in body_root.body
+        if isinstance(statement, ast.FunctionDef)
+        and statement.name == bound.kernel.name
+    )
+    if any(
+        isinstance(node, ast.Name) and node.id in dropped
+        for statement in host_source.body
+        for node in ast.walk(statement)
+    ):
+        raise NotImplementedError(
+            "Standalone CuTe export cannot omit a callable argument the host code "
+            "uses (calls, or reads the closure or attributes of)"
+        )
     pointer_residues, guards = _input_specializations(bound)
     source = (
         "from __future__ import annotations\n"
@@ -585,7 +981,9 @@ def build_standalone_code(
         + "\n"
         + ast.unparse(body_root)
     )
-    wrappers, launch_specs = _capture_launches(bound, source, pointer_residues)
+    wrappers, launch_specs, pinned = _capture_launches(
+        bound, source, pointer_residues, _scalar_values(bound)
+    )
     helpers = _Helpers()
     tree = ast.parse(source)
     statements = []
@@ -623,19 +1021,33 @@ def build_standalone_code(
         if isinstance(statement, ast.FunctionDef)
         and statement.name == bound.kernel.name
     )
+    names = list(bound.kernel.signature.parameters)
+    kept = [
+        (name, arg)
+        for name, arg in zip(names, bound.fake_args, strict=True)
+        if name not in dropped
+    ]
+    _drop_parameters(host, dropped)
+    _pin_defaults(host, pinned)
+    # Capture made the ``pinned`` bool and float arguments concrete because
+    # their values were needed (a host branch, a constexpr launch parameter),
+    # so the export hard-codes them as constants every call must match. The
+    # others stay runtime scalars.
+    for statement in body:
+        if (
+            isinstance(statement, ast.FunctionDef)
+            and statement.name == "call"
+            and statement is not host
+        ):
+            _fit_repro_call(statement, bound.kernel.name, dropped, pinned)
     argument_specs = tuple(
-        _argument_schema(
+        ("constant", pinned[name])
+        if name in pinned
+        else _argument_schema(
             arg, pointer_residues, specialized_vars=bound.env.specialized_vars
         )
-        for arg in bound.fake_args
+        for name, arg in kept
     )
-    names = list(bound.kernel.signature.parameters)
-    host.body[:0] = [
-        *ast.parse(
-            f"_standalone_validate_args(({', '.join(names)},), {_schema_repr(argument_specs)})"
-        ).body,
-        *guards,
-    ]
     runtime_path = (
         Path(__file__).parents[2] / "runtime" / "cute" / "standalone_launcher.py"
     )
@@ -656,8 +1068,31 @@ def build_standalone_code(
         + "\n}"
     )
     import_lines[:] = [ast.unparse(statement) for statement in imports]
+    # The schema of the arguments is a value of the module, ahead of the
+    # kernel's definition and under a name that nothing in the module has.
+    # Written into the entry point, the constant of a hard-coded infinity,
+    # ``float('inf')``, would call a parameter that is named ``float``.
+    helper_statements = helpers.emit()
+    taken = _module_identifiers([*runtime, *helper_statements, *body, *wrappers])
+    schema_name = "_STANDALONE_ARGUMENTS"
+    while schema_name in taken:
+        schema_name += "_"
+    host.body[:0] = [
+        *ast.parse(
+            f"_standalone_validate_args(({', '.join(name for name, _ in kept)},), "
+            f"{schema_name})"
+        ).body,
+        *guards,
+    ]
     body_root = ast.Module(
-        body=[*runtime, *helpers.emit(), *body, *wrappers, *ast.parse(table).body],
+        body=[
+            *runtime,
+            *helper_statements,
+            *ast.parse(f"{schema_name} = {_schema_repr(argument_specs)}").body,
+            *body,
+            *wrappers,
+            *ast.parse(table).body,
+        ],
         type_ignores=[],
     )
     ast.fix_missing_locations(body_root)

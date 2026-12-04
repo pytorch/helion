@@ -26,6 +26,9 @@ from helion._compiler.backend_registry import repair_backend_codegen
 from helion._compiler.cute import atomic_ops
 from helion._compiler.cute._ast_pass_utils import EXACT_DIVISION_HELPERS
 from helion._compiler.cute.autotune.heuristics.cute import CuteGridLaneJamHeuristic
+from helion._compiler.cute.autotune.heuristics.cute import (
+    CuteJammedColumnStoreHeuristic,
+)
 from helion._compiler.cute.autotune.heuristics.cute import CuteReductionLaneJamHeuristic
 from helion._compiler.device_ir import ReductionLoopGraphInfo
 from helion._testing import cpu_render_target
@@ -34,6 +37,7 @@ from helion._testing.cute_grid_lane_jam_kernels import HEAD_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import ROW_NORM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCALAR_ROWS_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import SCATTER_CONFIG
+from helion._testing.cute_grid_lane_jam_kernels import TRANSPOSED_SUM_CONFIG
 from helion._testing.cute_grid_lane_jam_kernels import bias_softmax
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter
 from helion._testing.cute_grid_lane_jam_kernels import bucket_grad_scatter_twice
@@ -47,9 +51,12 @@ from helion._testing.cute_grid_lane_jam_kernels import invariant_rows_over_heads
 from helion._testing.cute_grid_lane_jam_kernels import kept_row_norm
 from helion._testing.cute_grid_lane_jam_kernels import leading_batch_bias_exp
 from helion._testing.cute_grid_lane_jam_kernels import nested_bias_exp
+from helion._testing.cute_grid_lane_jam_kernels import row_dot
 from helion._testing.cute_grid_lane_jam_kernels import row_norm
 from helion._testing.cute_grid_lane_jam_kernels import rows_into_two
 from helion._testing.cute_grid_lane_jam_kernels import scale_rows_in_place
+from helion._testing.cute_grid_lane_jam_kernels import scaled_copy_and_sum
+from helion._testing.cute_grid_lane_jam_kernels import transposed_sum_inputs
 from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
@@ -969,15 +976,7 @@ def _gathered_rows_over_heads(x: torch.Tensor, xt: torch.Tensor) -> torch.Tensor
     return out
 
 
-@helion.kernel(backend="cute", static_shapes=True)
-def _gathered_row_dot(x: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
-    m = x.size(0)
-    out = torch.empty([m], dtype=torch.float32, device=x.device)
-    for tile_m in hl.tile(m):
-        out[tile_m] = torch.sum(
-            x[tile_m, :].to(torch.float32) * xt[tile_m, :].to(torch.float32), dim=-1
-        )
-    return out
+_gathered_row_dot = helion.kernel(backend="cute", static_shapes=True)(row_dot)
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -1044,8 +1043,10 @@ def test_a_second_reduction_dim_the_rows_span_gets_no_seed() -> None:
 
 
 def test_a_one_axis_grid_gets_no_seed() -> None:
-    # A one-axis grid tile lays out flattened, whose lanes the jam keeps
-    # rolled: the seed's knob would change nothing.
+    # A one-axis grid tile lays out flattened and indexes its lanes through a
+    # copy of the lane index (indices_0 = offsets_0), which the jam reads as
+    # the lane index (_read_lane_index_copies): its lanes jam too. The seed
+    # is still for N-D grids only.
     with cpu_render_target(reduction_smem_budget_bytes=232448):
         bound = cpu_bind(_gathered_row_dot, _gathered_rows())
         assert _jam_seed(bound) is None
@@ -1056,7 +1057,76 @@ def test_a_one_axis_grid_gets_no_seed() -> None:
             cute_grid_lane_jam=True,
         )
         code = bound.to_code(bound.config_spec.normalized_config(config))
+    assert "for lane_0 in range(8)" not in code
+    assert "_jam_vec" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True)
+def _masked_gathered_row_dot(
+    x: torch.Tensor, xt: torch.Tensor, y: torch.Tensor
+) -> torch.Tensor:
+    m = x.size(0)
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        dot = torch.sum(
+            x[tile_m, :].to(torch.float32) * xt[tile_m, :].to(torch.float32), dim=-1
+        )
+        out[tile_m] = dot * hl.load(y, [tile_m.index], extra_mask=tile_m.index < 30)
+    return out
+
+
+def test_a_mask_over_a_copy_of_the_lane_index_declines() -> None:
+    # tile_m.index < 30 compares the lane index's copy (indices_0), which the
+    # jam reads as the lane index itself: the mask over the lane index
+    # declines the jam as it would read directly, and the lanes stay a loop.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        x, xt = _gathered_rows()
+        y = torch.empty(64, dtype=torch.float32)
+        bound = cpu_bind(_masked_gathered_row_dot, (x, xt, y))
+        config = helion.Config(
+            block_sizes=[8],
+            num_threads=[1, 128],
+            reduction_loops=[512],
+            cute_grid_lane_jam=True,
+        )
+        code = bound.to_code(bound.config_spec.normalized_config(config))
+    assert "_jam_vec" not in code
     assert "for lane_0 in range(8)" in code
+
+
+@helion.kernel(backend="cute", static_shapes=True, index_dtype=torch.int64)
+def _narrowed_lane_index_sums(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    for tile in hl.tile(2**32, 2**32 + 8):
+        v = tile.index.to(torch.int32).to(torch.float32)
+        s = torch.sum(v[:, None] * x[None, :], dim=-1)
+        hl.atomic_add(out, [tile.index % 32], s)
+    return out
+
+
+def test_a_cast_of_the_lane_index_is_not_a_copy() -> None:
+    # Under index_dtype=torch.int64 the lane index is an Int64 past 2**32,
+    # which tile.index.to(torch.int32) wraps:
+    #     offsets_0 = offsets_base_0 + cutlass.Int32(lane_0)
+    #     v_0 = cutlass.Int32(offsets_0)
+    #     v_1 = cutlass.Float32(v_0)
+    # The jam reads a plain copy of the index as the index
+    # (_read_lane_index_copies), not the cast: read for v_0, each lane would
+    # emit v_1_lane0 = cutlass.Float32(offsets_0_lane0), about 2**32 where
+    # the wrapped value is the lane's 0 to 7.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        args = (torch.empty(64), torch.empty(32))
+        bound = cpu_bind(_narrowed_lane_index_sums, args)
+        config = helion.Config(
+            block_sizes=[8],
+            num_threads=[1, 8],
+            reduction_loops=[8],
+            cute_privatize_atomics=True,
+            cute_grid_lane_jam=True,
+        )
+        code = bound.to_code(bound.config_spec.normalized_config(config))
+    assert "for lane_0 in range(8)" not in code
+    assert "v_0_lane0 = cutlass.Int32(offsets_0_lane0)" in code
+    assert "v_1_lane0 = cutlass.Float32(v_0_lane0)" in code
 
 
 @helion.kernel(backend="cute", static_shapes=True)
@@ -1384,3 +1454,169 @@ def test_privatized_adds_combine_under_another_addend_keyword() -> None:
     assert _private_adds(code) == list(range(8))
     assert "value=_jam_add" in code
     assert "val=" not in code
+
+
+def _transposed_sum_code(
+    n_c: int = 64,
+    dtype: torch.dtype = torch.bfloat16,
+    *,
+    jam: bool = True,
+    out_offset: int = 0,
+) -> str:
+    """``scaled_copy_and_sum`` over ``[2, 128, n_c]``, rendered on CPU at
+    ``TRANSPOSED_SUM_CONFIG``: eight blocked column lanes around the r loop."""
+    kernel = helion.kernel(
+        scaled_copy_and_sum, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        args = transposed_sum_inputs(2, n_c, dtype, out_offset=out_offset)
+        bound = cpu_bind(kernel, args)
+        return bound.to_code(
+            helion.Config(**TRANSPOSED_SUM_CONFIG, cute_grid_lane_jam=jam)
+        )
+
+
+def test_jam_stores_the_column_lanes_of_one_r_as_a_packet() -> None:
+    # Jammed, the eight column lanes' bf16 stores of one r address eight
+    # consecutive elements of out's stride-1 dimension: one 16-byte packet
+    # (inside the r vector loop), and the fp32 sums two packets of four.
+    code = _transposed_sum_code()
+    assert "for lane_1 in range(" not in code
+    assert code.count("_cute_store_u16_vec(") == 1
+    assert code.count("_cute_store_u32_vec(") == 2
+    assert ").store(" not in code
+    # The packet is lane 0's address with the lanes' values in lane order.
+    (packet,) = [line for line in code.splitlines() if "_cute_store_u16_vec(" in line]
+    assert "indices_1_lane0" in packet
+    assert "indices_1_lane1" not in packet
+    assert all(f"_lane{lane})" in packet for lane in range(8))
+    # Knob off: the rolled lane loop and its scalar stores.
+    rolled = _transposed_sum_code(jam=False)
+    assert "for lane_1 in range(8)" in rolled
+    assert "_cute_store_u16_vec(" not in rolled
+    assert ").store(" in rolled
+
+
+def test_fp32_column_lanes_store_two_packets_of_four() -> None:
+    code = _transposed_sum_code(dtype=torch.float32)
+    # 32 bytes of eight fp32 lanes: two 16-byte packets per r, two for the sums.
+    assert code.count("_cute_store_u32_vec(") == 4
+    assert ").store(" not in code
+
+
+def test_a_misaligned_view_keeps_scalar_stores() -> None:
+    # out one element into its storage: lane 0's address is 2 bytes past a
+    # 16-byte boundary, so no packet; the aligned sums still take theirs.
+    code = _transposed_sum_code(out_offset=1)
+    assert "_cute_store_u16_vec(" not in code
+    assert code.count(").store(") == 8
+    assert code.count("_cute_store_u32_vec(") == 2
+
+
+@pytest.mark.parametrize("n_c", [36, 40])
+def test_a_column_tail_keeps_the_rolled_lanes(n_c: int) -> None:
+    # 36 or 40 columns leave the last tile's lanes partly out of bounds: the
+    # lanes are guarded, the jam declines, and every store stays scalar.
+    code = _transposed_sum_code(n_c=n_c)
+    assert "for lane_1 in range(8)" in code
+    assert "_cute_store_u16_vec(" not in code
+    assert ").store(" in code
+
+
+def _column_store_bound(
+    n_c: int = 64, dtype: torch.dtype = torch.bfloat16
+) -> helion.runtime.kernel.BoundKernel:
+    """``scaled_copy_and_sum`` over ``[2, 128, n_c]`` bound on CPU, in the
+    caller's ``cpu_render_target``."""
+    kernel = helion.kernel(
+        scaled_copy_and_sum, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    return cpu_bind(kernel, transposed_sum_inputs(2, n_c, dtype))
+
+
+def _column_store_seeds(
+    bound: helion.runtime.kernel.BoundKernel,
+) -> list[helion.Config] | None:
+    """``CuteJammedColumnStoreHeuristic``'s seeds for ``bound``, asked
+    directly (``_jam_plan``'s reason)."""
+    return CuteJammedColumnStoreHeuristic.get_seed_configs(
+        bound.env, bound.host_function.device_ir
+    )
+
+
+def test_a_column_store_beside_a_walked_load_gets_two_jam_seeds() -> None:
+    # The r loop loads x along r (its own axis) and stores out along the
+    # column axis: eight blocked column lanes on 8 or 4 threads, r on threads
+    # of 32-byte packets (16 bf16), the jam on.  Both seeds render the
+    # columns' stores of one r as packets.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _column_store_bound()
+        seeds = _column_store_seeds(bound)
+        assert seeds is not None
+        configs = [seed.config for seed in seeds]
+        assert [c["block_sizes"] for c in configs] == [[1, 64, 128], [1, 32, 128]]
+        assert [c["num_threads"] for c in configs] == [[1, 8, 8], [1, 4, 8]]
+        for config in configs:
+            assert config["cute_vector_widths"] == [1, 1, 16]
+            assert config["cute_lane_layouts"] == ["blocked"] * 3
+            assert config["cute_grid_lane_jam"] is True
+        for seed in seeds:
+            code = bound.to_code(seed)
+            assert "for lane_1 in range(" not in code
+            assert code.count("_cute_store_u16_vec(") == 1
+            assert ").store(" not in code
+    # fp32: 4 lanes of 4 bytes, on 8 or 4 threads; r packets of 8.
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _column_store_bound(dtype=torch.float32)
+        seeds = _column_store_seeds(bound)
+        assert seeds is not None
+        configs = [seed.config for seed in seeds]
+        assert [c["block_sizes"] for c in configs] == [[1, 32, 128], [1, 16, 128]]
+        assert all(c["cute_vector_widths"] == [1, 1, 8] for c in configs)
+        for seed in seeds:
+            code = bound.to_code(seed)
+            assert "_cute_store_u32_vec(" in code
+            assert ").store(" not in code
+
+
+@pytest.mark.parametrize(("n_c", "tile"), [(36, 4), (40, 8)])
+def test_the_column_store_seed_keeps_the_search_space_at_any_extent(
+    n_c: int, tile: int
+) -> None:
+    # 36 or 40 columns: no tile of 4 or 8 threads divides them, so the seed
+    # falls back to one thread of one packet's lanes (4 bf16 lanes for
+    # 36, 8 for 40), which does; the knob stays searchable, and the search
+    # space is the 64-column kernel's (``autotune_multi`` compares them).
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _column_store_bound(n_c)
+        seeds = _column_store_seeds(bound)
+        assert seeds is not None
+        assert [seed.config["block_sizes"] for seed in seeds] == [[1, tile, 128]]
+        assert [seed.config["num_threads"] for seed in seeds] == [[1, 1, 8]]
+        fingerprint = _column_store_bound(64).config_spec.structural_fingerprint()
+        # Searchable at 64 columns (without a jam seed the search choices
+        # are only False), and the same at 36 and 40.
+        knob = ("cute_grid_lane_jam", "enum", "False", "True")
+        assert (*knob, "search", "False", "True") in fingerprint
+        assert bound.config_spec.structural_fingerprint() == fingerprint
+
+
+def test_no_column_store_seed_without_a_store_along_a_grid_axis() -> None:
+    # row_norm's loops store along their own axis, T5's softmax along keys:
+    # no store of a grid axis's stride-1 dimension inside a loop.
+    kernel = helion.kernel(
+        row_norm, backend="cute", static_shapes=True, autotune_effort="none"
+    )
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = cpu_bind(kernel, (torch.empty(64, 2048, dtype=torch.bfloat16),))
+        plan = CuteJammedColumnStoreHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+        assert plan is None
+    with cpu_render_target(reduction_smem_budget_bytes=232448):
+        bound = _bind(256)
+        assert _jam_plan(bound) is not None
+        plan = CuteJammedColumnStoreHeuristic._plan(
+            bound.env, bound.host_function.device_ir
+        )
+        assert plan is None

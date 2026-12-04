@@ -1,0 +1,624 @@
+"""Which lowering a Metal matmul takes, read from the MSL a CPU bind renders:
+MPP's matmul2d, or the Scalar contraction.  Binds CPU tensors only; the GPU
+module ``test_metal_mpp_matmul.py`` compiles and runs MPP kernels."""
+
+from __future__ import annotations
+
+import ast
+import functools
+import re
+import textwrap
+import unittest
+from unittest.mock import patch
+
+import pytest
+import torch
+
+import helion
+from helion import exc
+from helion._compiler.metal import coop_layout
+from helion._compiler.metal.lane_fold import MSL_SCALAR_BYTES
+from helion._compiler.metal.metal_jit import least_threadgroup_buffers
+from helion._compiler.metal.metal_jit import least_threadgroup_bytes
+from helion._compiler.metal.reduction import TG_BUFFER_GLOBAL_PREFIX
+from helion._testing import skipUnlessBackends
+from helion._testing.metal import Q_VIEW
+from helion._testing.metal import attention_q_before_loop
+from helion._testing.metal import attention_q_before_loop_into
+from helion._testing.metal import render_code_and_msl
+from helion._testing.metal import render_msl
+import helion.language as hl
+
+pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
+
+F32 = torch.float32
+I32 = torch.int32
+
+
+def _float_args() -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.randn(32, 64), torch.randn(64, 32)
+
+
+def _int8_args() -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.randint(-128, 128, (32, 64), dtype=torch.int8),
+        torch.randint(-128, 128, (64, 32), dtype=torch.int8),
+    )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def dot_beside_a_branch_product(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """Two int8 hl.dot calls in one K loop: one with an acc, and one with
+    none under an ``if``, outside its K loop's own body."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=I32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=I32)
+        last = hl.zeros([tile_m, tile_n], dtype=I32)
+        for tile_k in hl.tile(k):
+            acc = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], acc=acc)
+            if tile_k.begin >= 0:
+                last = hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], out_dtype=I32)
+        out[tile_m, tile_n] = acc + last
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def carry_reads_its_seed(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A per-tile product updating a carry whose update reads the fill the
+    carry was seeded from."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        seed = hl.full([tile_m, tile_n], 0.5, dtype=F32)
+        acc = seed
+        for tile_k in hl.tile(k):
+            acc = acc + torch.mm(x[tile_m, tile_k], y[tile_k, tile_n]) * seed
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def per_tile_dot(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """acc + an hl.dot without an acc argument, per K tile, in the acc's dtype."""
+    m, k = x.size()
+    n = y.size(1)
+    dtype = I32 if x.dtype == torch.int8 else F32
+    out = torch.empty([m, n], dtype=dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=dtype)
+        for tile_k in hl.tile(k):
+            acc = acc + hl.dot(x[tile_m, tile_k], y[tile_k, tile_n], out_dtype=dtype)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def one_seed_product_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """One hl.zeros seeding two K loops' carries: a per-tile product's
+    (acc + mm), then an accumulator's (addmm)."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        seed = hl.zeros([tile_m, tile_n], dtype=F32)
+        acc1 = seed
+        acc2 = seed
+        for tile_k in hl.tile(k):
+            acc1 = acc1 + torch.mm(x[tile_m, tile_k], y[tile_k, tile_n])
+        for tile_k in hl.tile(k):
+            acc2 = torch.addmm(acc2, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc1 + acc2
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def one_seed_group_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """one_seed_product_first with the two K loops swapped."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        seed = hl.zeros([tile_m, tile_n], dtype=F32)
+        acc1 = seed
+        acc2 = seed
+        for tile_k in hl.tile(k):
+            acc2 = torch.addmm(acc2, x[tile_m, tile_k], y[tile_k, tile_n])
+        for tile_k in hl.tile(k):
+            acc1 = acc1 + torch.mm(x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = acc1 + acc2
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mm_store(x: torch.Tensor, y: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator, plus a bias read in the epilogue, stored into
+    ``out`` (whatever its dtype and strides)."""
+    m, k = x.size()
+    n = y.size(1)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc + 0.5).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mm_store_masked(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored under a mask of its own."""
+    m, k = x.size()
+    n = y.size(1)
+    out = torch.zeros([m, n], dtype=x.dtype, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        keep = (tile_n.index < 40)[None, :]
+        hl.store(out, [tile_m, tile_n], acc.to(x.dtype), extra_mask=keep)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
+def mm_store_last(x: torch.Tensor, y: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """A K loop's accumulator stored into the last of ``z.size(0)``
+    matrices: a negative literal index into a dim of symbolic size, beside
+    tile dims of static strides."""
+    m = hl.specialize(x.size(0))
+    k = hl.specialize(x.size(1))
+    n = hl.specialize(y.size(1))
+    hl.specialize(x.stride(0))
+    hl.specialize(x.stride(1))
+    hl.specialize(y.stride(0))
+    hl.specialize(y.stride(1))
+    out = torch.zeros([z.size(0), m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, tile_n])
+        out[-1, tile_m, tile_n] = acc
+    return out
+
+
+_STORE_CONFIG = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_k(
+    x: torch.Tensor, wpt: torch.Tensor, signed: hl.constexpr
+) -> torch.Tensor:
+    """x times 4-bit codes unpacked from wpt [N, K / 2], two to a byte along
+    K: signed codes (``(c ^ 8) - 8``) or the unsigned ones."""
+    m, k = x.size()
+    n = wpt.size(0)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32 if x.dtype != torch.int8 else I32)
+        for tile_k in hl.tile(k):
+            byte = wpt[tile_n, tile_k.index // 2].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[None, :]) & 0xF
+            if signed:
+                c = (c ^ 8) - 8
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype).T, acc=acc)
+        out[tile_m, tile_n] = acc.to(F32)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_rows(x: torch.Tensor, wkn: torch.Tensor) -> torch.Tensor:
+    """Codes unpacked as [K, N] from [K / 2, N] bytes whose K dim has unit
+    stride."""
+    m, k = x.size()
+    n = wkn.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            byte = wkn[tile_k.index // 2, tile_n].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype), acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def codes_by_n(x: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
+    """Codes packed two to a byte along K in a [K / 2, N] tensor whose unit
+    stride is N's: no 4-bit layout MPP reads."""
+    m, k = x.size()
+    n = wp.size(1)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k):
+            byte = wp[tile_k.index // 2, tile_n].to(I32)
+            c = (byte >> ((tile_k.index % 2) * 4)[:, None]) & 0xF
+            acc = hl.dot(x[tile_m, tile_k], c.to(x.dtype), acc=acc)
+        out[tile_m, tile_n] = acc
+    return out
+
+
+class TestMppTileStore(unittest.TestCase):
+    """A store of an MPP group's whole tile into a tensor whose N dim has
+    unit stride writes the element loop's values into a cooperative tensor
+    of the tensor's dtype, then stores it to a view of the tile with one
+    ``cooperative_tensor::store``; any other store keeps its element-wise
+    form."""
+
+    def _msl(
+        self, dtype: torch.dtype, out: torch.Tensor | None, kernel=mm_store
+    ) -> str:
+        x, y = torch.randn(80, 96).to(dtype), torch.randn(96, 72).to(dtype)
+        args = (x, y) if kernel is mm_store_masked else (x, y, out)
+        return render_msl(kernel, args, _STORE_CONFIG)
+
+    def test_tile_store(self) -> None:
+        """fp16, bf16 and fp32 inputs store into their own dtype; the view
+        clips the edge tiles (80 x 72 over 32 x 64)."""
+        for dtype, msl_type in (
+            (torch.float16, "half"),
+            (torch.bfloat16, "bfloat"),
+            (F32, "float"),
+        ):
+            with self.subTest(dtype=dtype):
+                msl = self._msl(dtype, torch.empty(80, 72, dtype=dtype))
+                self.assertRegex(
+                    msl,
+                    r"auto _mpp_store0 = _mpp_op_0\.get_destination_cooperative_"
+                    rf"tensor<[^;]*, {msl_type}>\(\);",
+                )
+                self.assertIn(f"_mpp_store0[_ei] = static_cast<{msl_type}>(", msl)
+                self.assertRegex(
+                    msl,
+                    rf"auto _mpp_store0_view = tensor<device {msl_type}, "
+                    r"dextents<int32_t, 2>, tensor_inline>\(out \+ [^;]*"
+                    r"\(int\)metal::min\(\(long\)\(72\) - \(long\)\(offset_1\), "
+                    r"\(long\)64\), \(int\)metal::min\(\(long\)\(80\) - "
+                    r"\(long\)\(offset_0\), \(long\)32\)\), "
+                    r"metal::array<int32_t, 2>\(\{1, 72\}\)\);",
+                )
+                self.assertIn("_mpp_store0.store(_mpp_store0_view);", msl)
+                self.assertNotIn("out[", msl)
+
+    def test_element_stores(self) -> None:
+        """A column-major output (MPP's destination handle lists N first and
+        has no transpose flag), a dtype the op's destination can't take
+        (half inputs, bfloat output), a store with a mask of its own, a
+        stride past int32 (MPP tensor handles hold int32 strides) and a
+        negative literal index into a dim of symbolic size, which no view
+        names, keep the element-wise store."""
+        h = torch.float16
+        wide = torch.empty_strided((1, 32), (2**31, 1))
+        last = (torch.randn(64, 32), torch.randn(32, 64), torch.randn(3, 1, 1))
+        for name, msl in (
+            ("column-major", self._msl(h, torch.empty(72, 80, dtype=h).T)),
+            (
+                "bfloat from half",
+                self._msl(h, torch.empty(80, 72, dtype=torch.bfloat16)),
+            ),
+            ("masked", self._msl(h, None, mm_store_masked)),
+            (
+                "stride past int32",
+                render_msl(
+                    mm_store,
+                    (torch.randn(1, 32), torch.randn(32, 32), wide),
+                    helion.Config(block_sizes=[16, 32, 32], metal_matmul="mpp"),
+                ),
+            ),
+            (
+                "last of a symbolic dim",
+                render_msl(
+                    mm_store_last,
+                    last,
+                    helion.Config(block_sizes=[32, 32, 32], metal_matmul="mpp"),
+                ),
+            ),
+        ):
+            with self.subTest(store=name):
+                self.assertIn("matmul2d_descriptor", msl)
+                self.assertNotIn("_mpp_store", msl)
+                self.assertIn("out[", msl)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grouped_int8_products(
+    xq: torch.Tensor, q: torch.Tensor, sx: torch.Tensor, sw: torch.Tensor
+) -> torch.Tensor:
+    """W4A8's step: each 32-deep K tile's int32 product of int8 activations
+    and 4-bit codes shifted to int8 (a staged operand), scaled by its row's
+    and column's group scales into a float carry."""
+    m, k = xq.size()
+    n = q.size(1)
+    out = torch.empty([m, n], dtype=torch.float16, device=xq.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=F32)
+        for tile_k in hl.tile(k, block_size=32):
+            g = tile_k.begin // 32
+            w = (q[tile_k, tile_n].to(I32) - 8).to(torch.int8)
+            d = hl.dot(xq[tile_m, tile_k], w, out_dtype=I32)
+            acc = acc + d.to(F32) * sx[tile_m, g][:, None] * sw[g, tile_n][None, :]
+        out[tile_m, tile_n] = acc.to(torch.float16)
+    return out
+
+
+class TestMppCodegen(unittest.TestCase):
+    def test_dot_the_planner_skips_keeps_every_dot_scalar(self) -> None:
+        """An hl.dot without an acc argument outside its K loop's body is no
+        per-tile product the planner takes, so neither dot of the kernel runs
+        on MPP: both stay on the Scalar contraction, at a config whose
+        threads MPP would reject."""
+        config = helion.Config(block_sizes=[16, 16, 16], num_threads=[1, 1, 16])
+        msl = render_msl(dot_beside_a_branch_product, _int8_args(), config)
+        self.assertNotIn("_helion_mpp_run", msl)
+        self.assertNotIn("matmul2d_descriptor", msl)
+
+    def test_carry_reading_its_seed_is_not_folded(self) -> None:
+        """The fill is the carry's own storage, which a fold updates in place,
+        so the carry is no fold: the product is read through its
+        materialization, and the MSL generates.  (Through a value computed
+        from the seed: TestMppFold.test_kept_in_the_scalar_layout.)"""
+        config = helion.Config(block_sizes=[16, 16, 16])
+        msl = render_msl(carry_reads_its_seed, _float_args(), config)
+        self.assertIn("matmul2d_descriptor", msl)
+        self.assertIn("_mpp_mat", msl)
+
+    def test_fold_beside_a_group_of_its_seed(self) -> None:
+        """A seed the accumulator group's op updates in place is no storage
+        for a fold: the per-tile product is read through its
+        materialization, whichever loop comes first in the source (the fold
+        is planned after every group has claimed its storage)."""
+        config = helion.Config(block_sizes=[16, 16, 16, 16], metal_matmul="mpp")
+        for kernel in (one_seed_product_first, one_seed_group_first):
+            msl = render_msl(kernel, _float_args(), config)
+            self.assertIn("matmul2d_descriptor", msl)
+            self.assertIn("_mpp_mat", msl)
+
+    def test_float_carry_of_int8_products_in_registers(self) -> None:
+        """W4A8's float carry of int8 products is a fold held as int32 bits:
+        no materialization of the product per K tile, so the threadgroup
+        holds only the staged operand, and a 128 x 128 tile, which a
+        materialization (64 KiB of int32) would not fit, renders."""
+        args = (
+            torch.randint(-127, 128, (256, 128), dtype=torch.int8),
+            torch.randint(0, 16, (128, 256), dtype=torch.uint8),
+            torch.rand(256, 4),
+            torch.rand(4, 256),
+        )
+        for block, warps in (([64, 64], 4), ([128, 128], 8)):
+            with self.subTest(block=block):
+                config = helion.Config(
+                    block_sizes=block, num_warps=warps, metal_matmul="mpp"
+                )
+                msl = render_msl(grouped_int8_products, args, config)
+                self.assertIn("acc[_e] = as_type<int>(0.0f);", msl)
+                self.assertIn("*_it = as_type<int>(static_cast<float>(", msl)
+                self.assertNotIn("_mpp_mat", msl)
+                # The staged rhs: 32 rows of K by the N block, as int8.
+                self.assertRegex(
+                    msl, rf"threadgroup char _mpp_tile\w*\[{32 * block[1]}\]"
+                )
+
+    def test_per_tile_dot(self) -> None:
+        """A per-K-tile hl.dot takes MPP from float and int8 operands alike;
+        a config without metal_matmul that MPP can't run falls back
+        (``search_surface.MatmulFallback``): a K tile of 512 to the scalar
+        contraction."""
+        config = helion.Config(block_sizes=[16, 16, 16])
+        for args in (_int8_args(), _float_args()):
+            msl = render_msl(per_tile_dot, args, config)
+            self.assertIn("matmul2d_descriptor", msl)
+        deep = (torch.randn(32, 1024), torch.randn(1024, 32))
+        msl = render_msl(per_tile_dot, deep, helion.Config(block_sizes=[16, 16, 512]))
+        self.assertNotIn("matmul2d_descriptor", msl)
+
+    def test_four_bit_codes_by_k(self) -> None:
+        """4-bit codes unpacked along K are the op's 4-bit view of their
+        bytes: signed ones ``int4b_format`` beside an int8 or half left,
+        unsigned ones ``uint4b_format`` beside a half left, read straight
+        from device memory.  Unsigned codes beside an int8 left (MPP has no
+        int8 x uint4b op) and codes packed along K in bytes whose unit
+        stride is N's stay computed, staged operands."""
+        config = helion.Config(
+            block_sizes=[32, 64, 64], num_warps=4, metal_matmul="mpp"
+        )
+        wpt = torch.randint(0, 256, (64, 64), dtype=torch.uint8)
+        x8 = torch.randint(-127, 128, (32, 128), dtype=torch.int8)
+        x16 = torch.randn(32, 128).half()
+        for x, signed, fmt in (
+            (x8, True, "int4b_format"),
+            (x16, True, "int4b_format"),
+            (x16, False, "uint4b_format"),
+        ):
+            with self.subTest(dtype=x.dtype, signed=signed):
+                msl = render_msl(codes_by_k, (x, wpt, signed), config)
+                self.assertIn(
+                    f"tensor<device {fmt}, dextents<int32_t, 2>, tensor_inline>("
+                    "(device uchar*)(wpt) + ",
+                    msl,
+                )
+                # K is the bytes' unit-stride dim: the descriptor transposes B.
+                self.assertIn("matmul2d_descriptor(32, 64, 64, false, true,", msl)
+                self.assertNotIn("_mpp_tile", msl)
+                self.assertNotIn("threadgroup_barrier", msl)
+        for msl in (
+            render_msl(codes_by_k, (x8, wpt, False), config),
+            render_msl(codes_by_n, (x16, wpt), config),
+        ):
+            self.assertNotIn("4b_format", msl)
+            # Staged: threads write the codes into threadgroup memory.
+            self.assertIn("threadgroup_barrier", msl)
+        # One column of codes ([K / 2, 1]): a dim of size 1, which Helion's
+        # loads repeat along any tile, stays staged.
+        one = torch.randint(0, 256, (64, 1), dtype=torch.uint8)
+        msl = render_msl(codes_by_rows, (x16, one), config)
+        self.assertNotIn("4b_format", msl)
+        self.assertIn("threadgroup_barrier", msl)
+
+    def test_four_bit_codes_past_an_int32_span_stay_staged(self) -> None:
+        """Bytes whose N stride takes an op tile's codes past 2**31 elements,
+        which an MPP handle can't index, stay a computed operand: two rows
+        2**24 bytes apart under an N tile of 128 (64 fits: 64 + 63 * 2 *
+        2**24 < 2**31)."""
+        config = helion.Config(
+            block_sizes=[32, 128, 64], num_warps=4, metal_matmul="mpp"
+        )
+        x16 = torch.randn(32, 128).half()
+        wpt = torch.zeros((1 << 24) + 64, dtype=torch.uint8).as_strided(
+            (2, 64), (1 << 24, 1)
+        )
+        msl = render_msl(codes_by_k, (x16, wpt, False), config)
+        self.assertNotIn("4b_format", msl)
+        self.assertIn("threadgroup_barrier", msl)
+
+    def test_four_bit_formats_from_macos_27(self) -> None:
+        """MPP's 4-bit formats arrive with macOS 27: a kernel that runs on an
+        older one keeps its codes a computed operand.  Codegen bound on CPU
+        tensors takes them to exist."""
+        self.assertTrue(coop_layout.mpp_4bit_formats(on_gpu=False))
+        for macos in (False, True):
+            with patch.object(
+                coop_layout, "macos_major", return_value=27 if macos else 26
+            ):
+                self.assertEqual(coop_layout.mpp_4bit_formats(on_gpu=True), macos)
+
+
+@functools.cache
+def _q_before_loop(block_sizes: tuple[int, ...], num_warps: int = 4) -> tuple[str, str]:
+    """``attention_q_before_loop``'s generated module and MSL at
+    ``block_sizes`` and ``num_warps``."""
+    h = torch.float16
+    args = (
+        torch.randn(2, 64, 128, dtype=h),
+        torch.randn(2, 256, 128, dtype=h),
+        torch.randn(2, 256, 128, dtype=h),
+    )
+    config = helion.Config(
+        block_sizes=list(block_sizes), num_warps=num_warps, metal_matmul="mpp"
+    )
+    return render_code_and_msl(attention_q_before_loop, args, config)
+
+
+class TestMppInvariantViews(unittest.TestCase):
+    """A load before its loop that an MPP op takes is staged once, before
+    the loop, unless that tile is what leaves too little threadgroup memory:
+    then the op reads it as its device view (``mpp_matmul._invariant_view``,
+    ``MetalRetry``)."""
+
+    def test_read_at_the_op_when_staging_leaves_too_little(self) -> None:
+        """32 x 128 on 8 SIMD groups, whose S keeps its rows in the Scalar
+        layout (``mpp_lines``: the CPU's layout of the op splits its rows
+        between SIMD groups): q's tile (8 KB) beside S's materialization (16
+        KB) and P's tile (8 KB) needs 32904 bytes; read at the op, 24712."""
+        _, msl = _q_before_loop((32, 128), num_warps=8)
+        self.assertRegex(msl, Q_VIEW)
+        self.assertEqual(len(re.findall(r"threadgroup half _mpp_tile\w*\[", msl)), 1)
+
+    def test_shared_storage_with_a_written_argument_refused(self) -> None:
+        """At 32 x 128 on 8 SIMD groups, where the op reads q at the op, a
+        call whose out shares q's storage is refused: codegen saw separate
+        tensors, and out's writes would reach the op's reads of q.  q sharing the storage
+        of k, which the kernel only reads, keeps the view."""
+        h = torch.float16
+        q = torch.randn(2, 64, 128, dtype=h)
+        k = torch.randn(2, 256, 128, dtype=h)
+        v = torch.randn(2, 256, 128, dtype=h)
+        out = torch.empty_like(q)
+        config = helion.Config(block_sizes=[32, 128], num_warps=8, metal_matmul="mpp")
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "reads q, loaded before its loop, at the op"
+        ):
+            render_code_and_msl(
+                attention_q_before_loop_into,
+                (q, k, v, out),
+                config,
+                run_args=(q, k, v, q.view_as(out)),
+            )
+        _, msl = render_code_and_msl(
+            attention_q_before_loop_into,
+            (q, k, v, out),
+            config,
+            run_args=(k.view(-1)[: q.numel()].view_as(q), k, v, out),
+        )
+        self.assertRegex(msl, Q_VIEW)
+
+    def test_staged_beside_rows_in_registers(self) -> None:
+        """32 x 128 on 4 SIMD groups keeps S's rows in registers
+        (``mpp_lines``): with no materialization q's tile fits, staged once
+        before the loop."""
+        _, msl = _q_before_loop((32, 128))
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertNotIn("_mpp_mat", msl)
+        self.assertEqual(
+            len(re.findall(r"threadgroup half _mpp_tile\w*\[4096\]", msl)), 2
+        )
+
+    def test_staged_before_the_loop_when_it_fits(self) -> None:
+        """32 x 64 fits with q staged once before the loop, as before."""
+        _, msl = _q_before_loop((32, 64))
+        self.assertNotRegex(msl, Q_VIEW)
+        self.assertRegex(msl, r"threadgroup half _mpp_tile\w*\[4096\]")
+        self.assertRegex(msl, r"\{ _mpp_tile\w*\[[\s\S]*for \(int offset_")
+
+    def test_still_too_large(self) -> None:
+        """64 x 128: S's materialization alone takes the threadgroup memory,
+        so q stays staged before the loop (its 16 KB in the count): reading
+        it at the op can't help, and no second pass is generated for it."""
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported, "need 65800 bytes of threadgroup memory"
+        ):
+            _q_before_loop((64, 128))
+
+    def test_least_buffers_bound_the_declared(self) -> None:
+        """``least_threadgroup_buffers``, read from the generated module at
+        codegen, counts no more bytes than the MSL declares, with q staged
+        before the loop and read at the op."""
+        for block_sizes, num_warps in (((32, 64), 4), ((32, 128), 8)):
+            with self.subTest(block_sizes=block_sizes):
+                code, msl = _q_before_loop(block_sizes, num_warps)
+                module = ast.parse(code)
+                (kernel,) = [
+                    n
+                    for n in module.body
+                    if isinstance(n, ast.FunctionDef)
+                    and [ast.unparse(d) for d in n.decorator_list] == ["metal_jit"]
+                ]
+                least = least_threadgroup_bytes(kernel.body, module.body)
+                declared = sum(
+                    MSL_SCALAR_BYTES[dtype] * int(slots)
+                    for dtype, slots in re.findall(
+                        r"threadgroup (\w+) \w+\[(\d+)\];", msl
+                    )
+                )
+                self.assertLessEqual(least, declared)
+
+    def test_dropped_tile_merged_into_an_earlier_one(self) -> None:
+        """A dropped tile that ``share_tiles`` would merge into an earlier one
+        of its dtype leaves that tile at its own size: the count without it
+        is taken by merging again, not from the merged storage's name."""
+        body = ast.parse(
+            textwrap.dedent(
+                """
+                _helion_mpp_stage(A, i, s, True, ())
+                acc = _helion_mpp_run(acc, A, v, spaces=[1, 0])
+                _helion_mpp_stage(Q, i, s, True, ())
+                acc = _helion_mpp_run(acc, Q, v, spaces=[1, 0])
+                """
+            )
+        ).body
+        declarations = ast.parse(
+            f"{TG_BUFFER_GLOBAL_PREFIX}A = ('A', 'half', 512)\n"
+            f"{TG_BUFFER_GLOBAL_PREFIX}Q = ('Q', 'half', 4096)\n"
+        ).body
+        self.assertEqual(
+            least_threadgroup_buffers(body, declarations), [("A", "half", 4096)]
+        )
+        self.assertEqual(
+            least_threadgroup_buffers(body, declarations, {"Q"}),
+            [("A", "half", 512)],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

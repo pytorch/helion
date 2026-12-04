@@ -124,7 +124,10 @@ from ._ast_pass_utils import deep_clone
 from ._ast_pass_utils import is_name_assign
 from ._ast_pass_utils import is_staged_loop
 from ._ast_pass_utils import is_trace_time_test
+from ._ast_pass_utils import loop_target_names
+from ._ast_pass_utils import name_assignment
 from ._ast_pass_utils import names_read
+from ._ast_pass_utils import names_stored_or_deleted
 from .scalar_recipe_rounding import _kind
 from .scaled_sub_fusion import SCALED_SUBTRACTION_ATTR
 
@@ -136,6 +139,13 @@ if TYPE_CHECKING:
 
 
 _HOIST_COUNTER: list[int] = [0]
+
+
+# The bodies enclosing the body at hand, innermost first: each body, the
+# index of the statement that holds the body at hand, whether it is a
+# loop's body, and the block of that statement the body at hand is in
+# (``_read_after_its_body``).
+_Scopes = tuple[tuple[list[ast.stmt], int, bool, list[ast.stmt]], ...]
 
 
 def _new_inv_name() -> str:
@@ -542,7 +552,112 @@ class _NameReplacer(ast.NodeTransformer):
         return node
 
 
-def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
+def _reads_before_rebinding(stmts: list[ast.stmt], name: str) -> bool | None:
+    """Whether ``stmts``, run in order, read ``name`` before they rebind it:
+    True for a read first, False for a rebinding first (a plain ``name =``
+    at this level, which every later statement sees), None for neither.  A
+    rebinding nested in a loop, branch or ``with`` covers only the reads
+    after it in its own block: the block may not run (a loop of no trips, a
+    branch not taken)."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            if name in names_read(stmt.value) or any(
+                not isinstance(target, ast.Name) and name in names_read(target)
+                for target in stmt.targets
+            ):
+                return True
+            if any(
+                isinstance(target, ast.Name) and target.id == name
+                for target in stmt.targets
+            ):
+                return False
+            continue
+        headers: list[ast.expr] = []
+        blocks: list[list[ast.stmt]] = []
+        if isinstance(stmt, ast.For):
+            headers, blocks = [stmt.iter], [stmt.body, stmt.orelse]
+        elif isinstance(stmt, (ast.If, ast.While)):
+            headers, blocks = [stmt.test], [stmt.body, stmt.orelse]
+        elif isinstance(stmt, ast.With):
+            headers, blocks = [item.context_expr for item in stmt.items], [stmt.body]
+        else:
+            # A name an AugAssign rebinds it reads first; any other statement
+            # only reads.
+            if name in names_read(stmt) or (
+                isinstance(stmt, ast.AugAssign)
+                and isinstance(stmt.target, ast.Name)
+                and stmt.target.id == name
+            ):
+                return True
+            continue
+        if any(name in names_read(header) for header in headers):
+            return True
+        if any(_reads_before_rebinding(block, name) for block in blocks):
+            return True
+    return None
+
+
+def _headers(stmt: ast.stmt) -> list[ast.expr]:
+    """The expressions ``stmt`` evaluates around its blocks: a loop's
+    iterable or test, a branch's test, a ``with``'s context managers."""
+    if isinstance(stmt, ast.For):
+        return [stmt.iter]
+    if isinstance(stmt, (ast.If, ast.While)):
+        return [stmt.test]
+    if isinstance(stmt, ast.With):
+        return [item.context_expr for item in stmt.items]
+    return []
+
+
+def _blocks(stmt: ast.stmt) -> list[list[ast.stmt]]:
+    if isinstance(stmt, (ast.For, ast.While, ast.If)):
+        return [stmt.body, stmt.orelse]
+    if isinstance(stmt, (ast.With, ast.FunctionDef)):
+        return [stmt.body]
+    return []
+
+
+def _read_after_its_body(name: str, scopes: _Scopes) -> bool:
+    """Whether a read outside the body that binds ``name`` can see that
+    binding.  At each enclosing level, innermost first, such a read is one
+    that runs after the body and before a rebinding hides it:
+
+    * in the holding statement itself: a loop's ``else`` block after its
+      body, a ``while`` test after each pass of its body;
+    * where the level is a loop's body, so that the holding statement runs
+      again: its iterable or test, and its other blocks;
+    * in the statements after the holding statement, or, where the level is
+      a loop's body, before it in the next iteration.
+
+    A plain rebinding at a level (``_reads_before_rebinding``) hides the
+    binding from every later read."""
+    for body, index, loop_body, block in scopes:
+        holder = body[index]
+        if isinstance(holder, (ast.For, ast.While)) and block is holder.body:
+            if _reads_before_rebinding(holder.orelse, name):
+                return True
+        if isinstance(holder, ast.While) and name in names_read(holder.test):
+            return True
+        if loop_body:
+            if any(name in names_read(header) for header in _headers(holder)):
+                return True
+            if any(
+                _reads_before_rebinding(other, name)
+                for other in _blocks(holder)
+                if other is not block
+            ):
+                return True
+        after = _reads_before_rebinding(body[index + 1 :], name)
+        if after is not None:
+            return after
+        if loop_body and _reads_before_rebinding(body[:index], name):
+            return True
+    return False
+
+
+def _inline_invariant_aliases_in_body(
+    body: list[ast.stmt], scopes: _Scopes = ()
+) -> None:
     """Inline pure SSA-style alias chains of the form ``NAME = ROOT_NAME``
     in ``body`` (single straight-line scope only).
 
@@ -556,10 +671,30 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
       1. ``NAME`` is assigned exactly ONCE in this body
       2. ``NAME`` has no Load references inside nested scopes (the
          ROOT's value seen there could differ from the snapshot)
-      3. Every Load of ``NAME`` at this level occurs strictly BEFORE
-         any assignment to ``ROOT`` at this level that comes after the
-         alias definition (so the inlined ``ROOT`` read returns the
-         same value the snapshot would have)
+      3. Every Load of ``NAME`` at this level comes after the alias
+         definition (an earlier one, in a loop's body, reads the previous
+         iteration's snapshot) and strictly BEFORE any assignment to
+         ``ROOT`` at this level that comes after the alias definition
+         (so the inlined ``ROOT`` read returns the same value the snapshot
+         would have).  A chain link ``NAME_0 = NAME`` is such a Load of
+         ``NAME``.
+      4. No read outside ``body`` sees this binding of ``NAME``
+         (``_read_after_its_body``: after the body, in a re-evaluated loop
+         header or test, or in the next iteration of an enclosing loop): a
+         name bound in a loop body stays bound after the loop, and a packet
+         store flushed after a constexpr V-loop addresses its row through
+         the snapshot its scalar store took inside the loop
+         (``LanePacketEmitter.flush_store``: ``v_23_copy = v_23`` in the
+         V-loop, ``_cute_store_u16_vec(out0.iterator + v_23_copy * ...)``
+         after it).  Dropped as unused there, the snapshot left the flush an
+         undefined name, and its root then went as dead.  The same name
+         bound again ahead of a read (a peeled copy of the loop takes its
+         own snapshot) hides this binding from that read.
+
+    An assignment of a name, for rules 1 and 3, is a write to it anywhere
+    in a statement at this level -- in a nested block, a loop target, an
+    augmented or destructuring assignment, a walrus -- counted at that
+    statement's index.
 
     Chains are resolved transitively: ``c_N -> c_{N-1} -> ... -> ROOT``
     inline directly to ``ROOT`` when every intermediate link satisfies
@@ -589,13 +724,40 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
     alias_rhs: dict[str, str] = {}
     multi_assigned: set[str] = set()
     non_alias_assign_idx: dict[str, list[int]] = {}
+
+    def _record_write(name: str, idx: int) -> None:
+        """A write to ``name`` at ``idx`` other than an alias definition."""
+        if name in alias_def_idx:
+            multi_assigned.add(name)
+        non_alias_assign_idx.setdefault(name, []).append(idx)
+        # Also record this write under its canonical (post-rename)
+        # name so the Pass-4 root-reassignment safety check can see
+        # that a snapshot's chain root is reassigned through a renamed
+        # alias (e.g. ``v_9 = acc_cnt + ...`` writes canonical
+        # ``acc_cnt``). Without this, a snapshot taken before that
+        # write could be inlined past the reassignment, dropping the
+        # loop-carried value.
+        canon = _RENAME_GROUPS.get(name, name)
+        if canon != name:
+            non_alias_assign_idx.setdefault(canon, []).append(idx)
+
     for idx, stmt in enumerate(body):
-        if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+        # Every write in the statement but its plain target -- in a nested
+        # block (``if c: x = y``), a loop target, an augmented or a
+        # destructuring assignment, a walrus -- is a reassignment at this
+        # index too: Pass 4 must not inline a snapshot of ``x`` past it,
+        # where the snapshot holds the value from before it and the root
+        # may not.
+        assignment = name_assignment(stmt)
+        written = names_stored_or_deleted(assignment[1] if assignment else stmt) | {
+            target.id for target in loop_target_names(stmt)
+        }
+        for name in written:
+            _record_write(name, idx)
+        if assignment is None:
             continue
-        target = stmt.targets[0]
-        if not isinstance(target, ast.Name):
-            continue
-        name = target.id
+        assert isinstance(stmt, ast.Assign)
+        name = assignment[0]
         # A snapshot-shaped name (``X_copy_..._N``) is load-bearing
         # when it participates in an ``ast_rename`` group — either as
         # a variant that collapses to a user-visible canonical, or as
@@ -615,23 +777,10 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
             alias_def_idx[name] = idx
             alias_rhs[name] = stmt.value.id
         else:
-            if name in alias_def_idx:
-                multi_assigned.add(name)
-            non_alias_assign_idx.setdefault(name, []).append(idx)
-            # Also record this write under its canonical (post-rename)
-            # name so the Pass-4 root-reassignment safety check can see
-            # that a snapshot's chain root is reassigned through a renamed
-            # alias (e.g. ``v_9 = acc_cnt + ...`` writes canonical
-            # ``acc_cnt``). Without this, a snapshot taken before that
-            # write could be inlined past the reassignment, dropping the
-            # loop-carried value.
-            canon = _RENAME_GROUPS.get(name, name)
-            if canon != name:
-                non_alias_assign_idx.setdefault(canon, []).append(idx)
+            _record_write(name, idx)
     for name in multi_assigned:
         alias_def_idx.pop(name, None)
         alias_rhs.pop(name, None)
-
     if not alias_def_idx:
         return
 
@@ -676,6 +825,13 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
             and isinstance(stmt.value, ast.Name)
         )
         if is_alias_def:
+            # A chain link ``NAME_0 = NAME`` reads ``NAME`` here: if
+            # ``NAME_0`` stays and ``NAME`` goes, the rewrite moves that
+            # read to the root, so it must see no reassignment of the root
+            # before it either.
+            assert isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Name)
+            if stmt.value.id in top_level_loads:
+                top_level_loads[stmt.value.id].append(idx)
             continue
         # Top-level loads (RHS / target subscripts of straight-line stmts).
         if isinstance(stmt, ast.Assign):
@@ -745,6 +901,19 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
             current = alias_rhs[current]
         return alias_def_idx.get(current, alias_def_idx[alias])
 
+    def _link_reads_ahead(alias: str) -> bool:
+        """Whether a link of ``alias``'s chain reads a link defined after
+        it in this body."""
+        current, seen = alias, set()
+        while current in alias_rhs and alias_rhs[current] in alias_def_idx:
+            if current in seen:
+                return True
+            seen.add(current)
+            if alias_def_idx[alias_rhs[current]] > alias_def_idx[current]:
+                return True
+            current = alias_rhs[current]
+        return False
+
     safe_aliases: dict[str, str] = {}
     for alias, root in alias_to_root.items():
         snapshot_idx = _snapshot_idx(alias)
@@ -769,11 +938,25 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
             # Unused alias; safe to drop (no replacements needed).
             safe_aliases[alias] = root
             continue
+        if min(uses) < alias_def_idx[alias] or _link_reads_ahead(alias):
+            # A read before the definition, in a loop's body, sees the
+            # previous iteration's snapshot (or one bound outside), not
+            # the root's value at the read; so does a link that reads a
+            # link defined after it (``x_copy_0 = x_copy`` ahead of
+            # ``x_copy = x``).
+            continue
         last_use = max(uses)
         offending = [i for i in root_assign_idxs if snapshot_idx <= i <= last_use]
         if not offending:
             safe_aliases[alias] = root
 
+    # Rule 4, last, so that it looks outside the body only for the aliases
+    # the rewrite would drop: keep every one a read outside the body sees.
+    safe_aliases = {
+        alias: root
+        for alias, root in safe_aliases.items()
+        if not _read_after_its_body(alias, scopes)
+    }
     if not safe_aliases:
         return
 
@@ -796,22 +979,32 @@ def _inline_invariant_aliases_in_body(body: list[ast.stmt]) -> None:
     body[:] = new_stmts
 
 
-def _inline_invariant_aliases(body: list[ast.stmt]) -> list[ast.stmt]:
+def _inline_invariant_aliases(
+    body: list[ast.stmt], scopes: _Scopes = (), loop_body: bool = False
+) -> list[ast.stmt]:
     """Walk down into every nested loop body and inline alias chains
     whose chain root is loop-external for THAT body.
 
     By doing this at every scope, even nested aliases get cleaned up.
+    ``scopes`` holds the enclosing bodies (``_read_after_its_body``) and
+    ``loop_body`` says whether ``body`` is a loop's.
     """
     if _is_placeholder_body(body):
         return body
     # Process this body first.
-    _inline_invariant_aliases_in_body(body)
+    _inline_invariant_aliases_in_body(body, scopes)
     # Recurse into for/while/if/with bodies that remain after rewrite.
-    for stmt in body:
+    for index, stmt in enumerate(body):
         if isinstance(stmt, (ast.For, ast.While, ast.If, ast.With, ast.FunctionDef)):
-            _inline_invariant_aliases(stmt.body)
+            _inline_invariant_aliases(
+                stmt.body,
+                ((body, index, loop_body, stmt.body), *scopes),
+                isinstance(stmt, (ast.For, ast.While)),
+            )
         if isinstance(stmt, (ast.For, ast.While, ast.If)):
-            _inline_invariant_aliases(stmt.orelse)
+            _inline_invariant_aliases(
+                stmt.orelse, ((body, index, loop_body, stmt.orelse), *scopes)
+            )
     return body
 
 
@@ -1544,7 +1737,9 @@ def _value_reads(node: ast.AST) -> set[str]:
     }
 
 
-def _select_derived_names(body: list[ast.stmt]) -> set[str]:
+def _select_derived_names(
+    body: list[ast.stmt], unselected_packets: Collection[str] = ()
+) -> set[str]:
     """Canonical names whose value may come from a per-thread conditional
     expression (``... if mask else cutlass.Float32(0)``: the packet form of
     a masked load or register-cache reload, the masked operand of a
@@ -1568,7 +1763,10 @@ def _select_derived_names(body: list[ast.stmt]) -> set[str]:
     so a masked divisor fires the redo for all of them alike.  The scalar
     spelling of a masked load (``(t.iterator + i).load() if mask else 0``)
     already failed closed because ``_kind`` knows no ``.load()``; this is
-    the same rule for every spelling."""
+    the same rule for every spelling.  ``unselected_packets`` are packets
+    whose masked-off lanes take no select, because no consumer observes
+    them (``CuteLaneState.unselected_packets``): they hold the anchor's
+    bytes there instead of the zero, and count as selected."""
     assigns = [
         node
         for stmt in body
@@ -1585,7 +1783,7 @@ def _select_derived_names(body: list[ast.stmt]) -> set[str]:
                     bound.update(_canonical(n) for n in names_read(sub.value))
         reads = {_canonical(n) for n in _value_reads(stmt.value)}
         facts.append((_contains_select(stmt.value), reads, bound))
-    tainted: set[str] = set()
+    tainted = {_canonical(name) for name in unselected_packets}
     changed = True
     while changed:
         changed = False
@@ -1700,6 +1898,7 @@ def _infer_scalar_kinds(
     *,
     float_scalar_names: Collection[str],
     tensor_dtypes: Mapping[str, str],
+    unselected_packets: Collection[str] = (),
 ) -> _CanonicalKinds:
     """Forward dataflow over every assignment of the kernel body.  A name
     keeps a kind only if all of its assignments agree (loop-carried fp32
@@ -1707,7 +1906,7 @@ def _infer_scalar_kinds(
     augmented is unknown).  The names a masked select may reach are
     recorded separately (``_select_derived_names``)."""
     kinds = _CanonicalKinds()
-    kinds.selected = _select_derived_names(body)
+    kinds.selected = _select_derived_names(body, unselected_packets)
     for name in float_scalar_names:
         kinds.kinds[_canonical(name)] = "fp32"
     seeded = set(kinds.kinds)
@@ -2548,6 +2747,7 @@ def hoist_exact_invariant_divisions(
     tensor_dtypes: Mapping[str, str] | None = None,
     argument_names: Collection[str] = (),
     proven_disjoint_tensor_pairs: Collection[frozenset[str]] = (),
+    unselected_packets: Collection[str] = (),
 ) -> list[ast.stmt]:
     """Sub-pass 2' (exact arithmetic): see the section comment above.
 
@@ -2557,8 +2757,9 @@ def hoist_exact_invariant_divisions(
     write of the divisor).  ``argument_names`` (every kernel parameter:
     bound before any statement, so one a sweep rebinds is rolled back) and
     ``proven_disjoint_tensor_pairs`` feed the redo eligibility test; a
-    division in no loop the redo form can take is left as written.  The
-    ``plain`` form of ``cute_exact_div_form`` skips this pass altogether.
+    division in no loop the redo form can take is left as written.
+    ``unselected_packets`` count as masked selects (``_select_derived_names``).
+    The ``plain`` form of ``cute_exact_div_form`` skips this pass altogether.
 
     The caller runs this LAST among the structural passes (right before the
     rename): the Markstein helper calls, the fmin/fmax trackers and the
@@ -2590,7 +2791,10 @@ def hoist_exact_invariant_divisions(
         # an earlier pass have placed one statement object in two sweeps.
         dealias_shared_nodes(body)
         kinds = _infer_scalar_kinds(
-            body, float_scalar_names=float_scalar_names, tensor_dtypes=tensor_dtypes
+            body,
+            float_scalar_names=float_scalar_names,
+            tensor_dtypes=tensor_dtypes,
+            unselected_packets=unselected_packets,
         )
         _EXACT_CTX[0] = _ExactContext(
             body,

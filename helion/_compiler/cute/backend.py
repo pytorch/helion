@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import functools
 import hashlib
 from itertools import starmap
@@ -42,6 +43,7 @@ import torch
 from torch.utils._sympy.symbol import SymT
 from torch.utils._sympy.symbol import symbol_is_type
 
+from ... import _compat
 from ... import exc
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
@@ -50,10 +52,14 @@ from ..backend import BackendState
 from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ..backend import log
+from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
 from .analysis.attention_match import _attention_flash_supported
+from .analysis.attention_match import _attention_fp8_sentinel_start
+from .analysis.attention_match import _attention_loop_starts_fused
 from .analysis.attention_match import _attention_pattern_fits_root
 from .analysis.attention_match import _attention_pattern_geometry
+from .analysis.attention_match import _attention_row_bound_sentinel_start
 from .analysis.attention_match import _attention_softmax_pattern_head_dim
 from .analysis.match_common import root_grid_origin_is_canonical
 from .analysis.specialized_mma import _grouped_rank3_specialized_mma_plan
@@ -66,6 +72,7 @@ from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
+from .gathered_launch import gathered_launch_compatible
 from .launch_shape import LaunchShapeFlags
 from .launch_shape import check_launch_shape
 from .launch_shape import live_grid_thread_extents
@@ -73,23 +80,28 @@ from .launch_shape import plan_owned_launch
 from .math_templates import SIGMOID_TEMPLATE
 from .math_templates import argreduce_candidate_expr
 from .math_templates import nan_extremum_expr
-from .pdl_release import ZERO_FILL_KERNEL_PREFIX
+from .packet_flush_names import streaming_store_rendered
+from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
 from .pdl_release import generic_release_rendered
+from .pdl_release import loader_tail_release_rendered
 from .pdl_release import spread_rendered
 from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
+from .reduction_lanes import unrolled_masked_row_lanes
 from .scalar_recipe import PURE_HELPERS
 from .state import cute_codegen_state
 from .state import cute_env_state
 from .state import new_codegen_state
 from .state import new_device_state
 from .state import new_env_state
+from .target_facts import validate_grid_yz
 from .tcgen05.knobs import launch_epi_warp_groups_knob
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from .tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
 from .thread_budget import MAX_THREAD_BLOCK_DIMS
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .thread_budget import check_thread_block_dims
+from .thread_budget import linear_thread_index
 from .thread_budget import referenced_thread_axes
 from .thread_budget import thread_idx_axis
 
@@ -128,6 +140,9 @@ if TYPE_CHECKING:
     from ..helper_function import CodegenInterface
     from ..host_function import HostFunction
     from ..inductor_lowering import CodegenState
+    from ..inductor_matmul import MatmulFacts
+    from ..inductor_matmul import MatmulPlan
+    from ..program_id import ForEachProgramID
     from ..program_id import ProgramIDs
     from ..reduction_strategy import ReductionEmitter
     from ..reduction_strategy import ReductionStrategy
@@ -819,6 +834,7 @@ def _detect_specialized_mma_loop(
     from .cute_mma import _mma_tiles_are_static_full
     from .cute_mma import _ragged_batched_tcgen05_config
     from .cute_mma import _tcgen05_cp_async_a_mma_bm
+    from .cute_mma import _tcgen05_fp32_lowering_blocked
     from .cute_mma import analyze_cute_mma_node
     from .cute_mma import ensure_tcgen05_fragment_epilogue_plan
     from .mma_support import cute_fp32_dot_uses_tf32
@@ -895,14 +911,17 @@ def _detect_specialized_mma_loop(
     if not isinstance(bk, int):
         return False
     # Ragged batched tiles take the flat one-CTA tcgen05 pipeline (TMA
-    # zero-fill, predicated stores); the launch geometry must agree with
-    # ``plan_tcgen05_pipeline``'s admission or the MMA warp never exists.
+    # zero-fill, predicated stores) or the persistent CTA pairs' TMA producer
+    # (``_ragged_batched_tcgen05_config``); the launch geometry must agree
+    # with ``plan_tcgen05_pipeline``'s admission or the MMA warp never exists.
     candidates = [
         (node, candidate)
         for node, candidate in candidates
         if not candidate.operands.has_leading_passthrough
         or _mma_tiles_are_static_full(candidate.operands, bm=bm, bn=bn, bk=bk)
-        or _ragged_batched_tcgen05_config(config, bn)
+        or _ragged_batched_tcgen05_config(
+            config, candidate.operands, bm=bm, bn=bn, bk=bk
+        )
     ]
     if not candidates:
         return False
@@ -964,6 +983,24 @@ def _detect_specialized_mma_loop(
             # emitter raises rather than declining, so this agreement holds.
             return True
         if k_loop_is_subrange:
+            continue
+        if (
+            mma_impl == "tcgen05"
+            and lhs_val.dtype == torch.float32
+            and candidate.operands.has_leading_passthrough
+            and _tcgen05_fp32_lowering_blocked(
+                fn.codegen,
+                node,
+                lhs_operand=candidate.operands.lhs,
+                rhs_operand=candidate.operands.rhs,
+                config=config,
+            )
+        ):
+            # The emitter demotes this fp32 dot to the universal lowering
+            # (``_emit_mma_pipeline``), which declines a batched GEMM: the
+            # scalar fallback that runs instead reads one k per lane, so a
+            # lane-free K loop would sum one k per K tile (an epilogue_subtile
+            # config of fp32 4 x 512^3 bmm).
             continue
         if mma_impl != "universal" and _specialized_mma_root_threads_support_impl(
             mma_impl,
@@ -1041,11 +1078,15 @@ def _attention_loop_shape(
     )
     if pattern is None:
         return None
-    # Operand facts without a fused body (fp8 operands on an odd KV tile count
-    # or with the canonical V) or a K/V batch index off the root keep the
-    # generic lowering; the search surface declines them the same way.
+    # Operand facts without a fused body (fp8 operands on a KV tile count
+    # that is not static, or of a width the fp8 MMA does not tile), a K/V
+    # batch index off the root or statistics whose start the fused bodies do
+    # not reproduce keep the generic lowering; the search surface declines
+    # them the same way.
     if not _attention_pattern_fits_root(
         pattern, root_grid_ids, kv_block_id=block_ids[0]
+    ) or not _attention_loop_starts_fused(
+        pattern, fn.codegen.codegen_graphs, graph_info.graph_id
     ):
         return None
 
@@ -1068,6 +1109,24 @@ def _attention_loop_shape(
         geometry is None
         or geometry.q_seq != geometry.kv_seq
         or geometry.q_seq % 128 != 0
+    ):
+        return None
+    # A per-row KV bound over a sentinel start has no single-warpgroup body:
+    # one KV tile, which only that body takes, keeps the generic lowering (the
+    # search surface declines the same way), and the plan tells codegen for
+    # the configs that pin the body at more tiles.
+    row_bound_sentinel_start = _attention_row_bound_sentinel_start(
+        pattern, fn.codegen.codegen_graphs, graph_info.graph_id
+    )
+    if row_bound_sentinel_start and geometry.kv_seq == 128:
+        return None
+    # Nor do fp8 operands over a sentinel start on the single-tile family,
+    # the one family their geometry runs on.
+    if _attention_fp8_sentinel_start(
+        pattern,
+        fn.codegen.codegen_graphs,
+        graph_info.graph_id,
+        geometry.kv_seq // 128,
     ):
         return None
     # The flash kernel emits its OWN (batch*head, query-tile) program mapping; it
@@ -1102,7 +1161,13 @@ def _attention_loop_shape(
         tile_b = env.block_sizes[root_grid_ids[0]].from_config(config)
         if not isinstance(tile_b, int) or tile_b != 1:
             return None
-    return bm, bn, pattern.score_plan
+    if not row_bound_sentinel_start:
+        return bm, bn, pattern.score_plan
+    return (
+        bm,
+        bn,
+        dataclasses.replace(pattern.score_plan, row_bound_sentinel_start=True),
+    )
 
 
 def _detect_attention_bwd_mma_loop(
@@ -1461,6 +1526,47 @@ class CuteBackend(Backend):
     _pre_inductor_squeeze = True
 
     @classmethod
+    def default_defends_final_selection(cls) -> bool:
+        """A promoted default's kernel runs the final selection's rounds
+        where it is a live finalist (the search's rule says which finalist
+        stands for it, and what it does not reach:
+        ``PopulationBasedSearch._stands_for_defending_default``). The CuTe
+        seed lists are long, the pattern and LFBO searches pin every seed,
+        and only the best pinned seed of the screen's single window goes on
+        to the rounds. A kernel timed between event nodes reads on the
+        device timer's grid in that window, so the default can be cut there
+        and never be compared with the config the search returns."""
+        return True
+
+    @classmethod
+    def names_releasing_twins(cls, config_spec: ConfigSpec) -> bool:
+        """Where the search flips ``cute_pdl`` (``pdl_searched``)."""
+        from .autotune.flash_surface import pdl_searched
+
+        return pdl_searched(config_spec)
+
+    @classmethod
+    def releasing_twin(cls, config: Config, config_spec: ConfigSpec) -> Config | None:
+        """``config`` with ``cute_pdl`` on, where the search flips the knob
+        (``pdl_searched``) and ``config`` leaves it off, at the release
+        placement ``auto`` (``CUTE_PDL_RELEASE_DEFAULT``; an inert placement
+        the knob-off config names, such as ``none``, would release nothing),
+        which releases a kernel without its own wait and release at entry or
+        from its last wave (``finalist_preference`` reads which off the
+        rendered module)."""
+        if config.config.get("cute_pdl") is True or not cls.names_releasing_twins(
+            config_spec
+        ):
+            return None
+        return type(config).from_dict(
+            {
+                **config.config,
+                "cute_pdl": True,
+                "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
+            }
+        )
+
+    @classmethod
     def finalist_preference(cls, config: Config, source: Callable[[], str]) -> int:
         """A kernel that renders the generic early release of its programmatic
         dependents (``cute_pdl`` on the generic path, released at entry or
@@ -1488,15 +1594,55 @@ class CuteBackend(Backend):
         config ranks alike: their back-to-back timing sees the knob, and a
         ranking by the release there would break ties between unrelated
         knobs (matmul backward s2: a clc-persistent finalist 0.5% behind in
-        the autotuner's regime, 7% behind in the catalogue's).  A config
-        without the knob ranks last without a render.
+        the autotuner's regime, 7% behind in the catalogue's).  The proved
+        paired attention kernel waits at entry like the generic path; where
+        its body owns the release (the loader's tail on a one-wave launch,
+        ``loader_tail_release_rendered``) it ranks with the generic early
+        release, which the same config renders past one wave.  A config
+        without the knob ranks 2, and is rendered only for the store policy
+        below.
+
+        Behind all of these come the kernels that flush a packet with the
+        streaming store policy (``cute_store_policy='streaming'``,
+        ``st.global.cs``): three ranks back, so the ranks 0 to 2 are those of
+        kernels that store with the default policy.  The policy marks the
+        output's lines evict-first at L1 and L2.  The kernel's own isolated
+        timing reads that as a tie wherever the output displaces nothing the
+        kernel reads again, and the next kernel of the real call sequence
+        pays for it when it reads that output, which a default store would
+        have left in L2.  A displaced output costs its reader in proportion
+        to its size and a missed early launch at most one launch overlap,
+        so the store ranks before the release.  Whether a config flushes
+        such a packet is read off its module as well
+        (``streaming_store_rendered``): on scalar stores, narrower packets
+        and staged stores the policy renders nothing.  A config with the
+        default policy is never rendered for it.  The paired attention body
+        flushes no packet and comes under the rule all the same: it stores
+        the elements of its O output itself, with the streaming operator of
+        its own template (``_paged_attention_io.store_output_rows``), and
+        the same reader knows that kernel by the policy its call of the body
+        names.
+
+        The direction is fixed, so this is a tie break with a bounded loss
+        and not a claim that default stores are faster: it acts only
+        between finalists the selection's windows read within the
+        tolerance, where a kernel gives up at most that share of its own
+        time.
         """
-        if config.config.get("cute_pdl") is not True:
+        streaming = config.config.get("cute_store_policy") == "streaming"
+        releasing = config.config.get("cute_pdl") is True
+        if not streaming and not releasing:
             return 2
         rendered = source()
-        if not generic_release_rendered(rendered):
-            return 2
-        return 0 if spread_rendered(rendered) else 1
+        rank = 2
+        if releasing:
+            if generic_release_rendered(rendered):
+                rank = 0 if spread_rendered(rendered) else 1
+            elif loader_tail_release_rendered(rendered):
+                rank = 1
+        if streaming and streaming_store_rendered(rendered):
+            rank += 3
+        return rank
 
     def build_standalone_code(
         self,
@@ -1507,6 +1653,20 @@ class CuteBackend(Backend):
         from .standalone import build_standalone_code
 
         return build_standalone_code(bound, import_lines, body_root)
+
+    def standalone_entry_args(
+        self, bound: BoundKernel[Any], args: Sequence[object]
+    ) -> tuple[object, ...]:
+        """Callable arguments (score/mask mods) are compiled into the kernel,
+        so the standalone entry point omits them (:func:`omitted_parameters`)."""
+        from .standalone import omitted_parameters
+
+        omitted = omitted_parameters(bound)
+        return tuple(
+            arg
+            for name, arg in zip(bound.kernel.signature.parameters, args, strict=False)
+            if name not in omitted
+        )
 
     def collective_owns_tile(self, fn: DeviceFunction, block_id: int) -> bool:
         from ..compile_environment import CompileEnvironment
@@ -1560,6 +1720,12 @@ class CuteBackend(Backend):
     def name(self) -> str:
         return "cute"
 
+    def joins_factory_extents(self, host_function: HostFunction) -> bool:
+        # The language modules import this one.
+        from .serial_row_nest import serial_row_nest
+
+        return serial_row_nest(host_function)
+
     def default_final_selection_regime(self) -> str | None:
         """Finalists are timed from the CUDA activity trace (``kernel``):
         CUDA events read tcgen05 GEMM finalists that differ by 2-3% alike
@@ -1569,6 +1735,21 @@ class CuteBackend(Backend):
     @property
     def state(self) -> BackendState:
         return BackendState.BETA
+
+    def device_recommendation(self, device: torch.device) -> str | None:
+        if (
+            device.type == "cuda"
+            and torch.version.hip is None
+            and _compat.target_device_capability(device) in ((10, 0), (10, 3))
+        ):
+            return (
+                "For better performance on NVIDIA B200/B300 GPUs, set "
+                "HELION_BACKEND=cute (or @helion.kernel(backend='cute')). "
+                "The CuTe backend requires PyTorch built with CUDA 13 or later "
+                "and Helion's CuTe dependencies; see "
+                "https://helionlang.com/backends.html."
+            )
+        return None
 
     def reserved_device_names(self) -> frozenset[str]:
         # CuTe treats `_` as a write-only discard binding. Python host
@@ -1598,6 +1779,15 @@ class CuteBackend(Backend):
         return False
 
     @property
+    def intra_loop_barriers_carry_iterations(self) -> bool:
+        # The thread-barrier pass checks every access pair across consecutive
+        # iterations too and closes the body where they meet
+        # (``lane_loops/barriers.py``), with the lane loops' own refusals.  It
+        # does not take an access through device pointers (``cute.make_ptr``)
+        # to reach other storage, so the walk still carries such loops.
+        return False
+
+    @property
     def lowers_chunk_unbind(self) -> bool:
         return True
 
@@ -1605,11 +1795,19 @@ class CuteBackend(Backend):
     def lowers_mask_select(self) -> bool:
         return True
 
+    def specialize_phase_dispatch(
+        self, owner: ForEachProgramID, body: list[ast.AST], first: int, stop: int
+    ) -> list[ast.AST]:
+        # The backend registry loads this module while CompileEnvironment
+        # is still initializing; program_id needs that class at import time.
+        from .phase_dispatch import specialize_phase_cases
+
+        return specialize_phase_cases(owner, body, first, stop)
+
     def barrier_allows_pid_type(self, pid_type: str) -> bool:
-        # CuTe launches the phases in order with ``pid_type="flat"``;
-        # DeviceIR keeps ``flat`` only once it has proved those launches
-        # (``ordered_phases_supported``).
-        return pid_type == "flat"
+        # Flat phases require independent ordered launches. An interleaved
+        # persistent grid instead reassigns workers after each grid barrier.
+        return pid_type in ("flat", "persistent_interleaved")
 
     def local_fetch_add_fake_shape(
         self, target: torch.Tensor, index: list[object]
@@ -1631,6 +1829,16 @@ class CuteBackend(Backend):
         return None
 
     def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
+        from ..program_id import L2GroupingProgramIDs
+        from ..program_id import XYZProgramIDs
+        from .host_partial_sums import check_partial_sum_grid
+
+        pid = fn.pid
+        if isinstance(pid, L2GroupingProgramIDs):
+            pid = pid.parent_strategy
+        if isinstance(pid, XYZProgramIDs):
+            validate_grid_yz(axis.static_num_pids() for axis in pid.pid_info[1:])
+
         if (
             fn.cute_state.tcgen05.program_id_divisor > 1
             and not fn.cute_state.tcgen05.split_k_applied
@@ -1647,6 +1855,10 @@ class CuteBackend(Backend):
             grid_expr = expr_from_string(
                 f"(({{grid}}[0]) // {item_group},)", grid=grid_expr
             )
+            if fn.cute_state.lanes.attention_partition != "item":
+                from .paged_attention_partition import partition_launch_grid
+
+                grid_expr = partition_launch_grid(fn, grid_expr)
         if grid_multiplier != 1:
             # A fused body running one CTA per (grid index, lane).
             assert isinstance(grid_expr, ast.Tuple) and len(grid_expr.elts) == 1
@@ -1664,6 +1876,7 @@ class CuteBackend(Backend):
             grid_expr = expr_from_string(
                 f"(*{{grid}}, {simt_cluster_n})", grid=grid_expr
             )
+        check_partial_sum_grid(fn, grid_expr)
         return grid_expr
 
     @property
@@ -1747,6 +1960,13 @@ class CuteBackend(Backend):
     def binds_inductor_call_facts(self) -> bool:
         # The layout proofs read base residues, the dispatch guards and the
         # traced strides (``keyed_hint``, ``traced_strides_hold``).
+        return True
+
+    @property
+    def reads_aot_export_facts(self) -> bool:
+        # The packets of a load under an ``extra_mask`` read the guard facts
+        # (``cute_tensor_is_empty``), and the lowerings of one-byte rows read
+        # the bundle's flag (``ConfigSpec.unversioned_aot_code``).
         return True
 
     @property
@@ -1877,9 +2097,95 @@ class CuteBackend(Backend):
                 priors["cute_mma_dag"] = weighted_choice({"warp": 4.0, "off": 1.0})
         return priors
 
+    def can_reuse_autotune_result(self, spec: ConfigSpec, config: Config) -> bool:
+        from .autotune.config_keys import GRID_INIT_KEY
+        from .cooperative_grid_init import grid_init_schedule
+        from .cooperative_grid_ptx import grid_sync_asm
+
+        value = config.get(GRID_INIT_KEY, False)
+        if value is False:
+            return True
+        if value is not True:
+            return False
+        cap = spec.target_device_capability
+        if cap is None or not grid_init_schedule(spec, config.config):
+            return False
+        try:
+            spec.normalized_config(config)
+            return grid_sync_asm(cap) is not None
+        except exc.InvalidConfig:
+            return False
+
+    def standalone_config(
+        self, spec: ConfigSpec, config: Config, *, stored: bool = False
+    ) -> Config:
+        from .autotune.config_keys import GRID_INIT_KEY
+        from .cooperative_grid_init import grid_init_requested
+        from .cooperative_grid_init import grid_software_carrier
+
+        if not grid_init_requested(config):
+            return config
+        # Standalone source is deployed separately from the machine that
+        # exports it. Its counter must not require that machine's NVRTC leaf.
+        if not stored and not grid_software_carrier(spec, config.config):
+            raise exc.InvalidConfig(
+                "Private grid initialization needs a cooperative barrier schedule"
+            )
+        carrier = config.config.copy()
+        carrier.pop(GRID_INIT_KEY)
+        if stored and spec.cute_dependent_phase_launches:
+            from .materialized_fission_codegen import project_flat_stage_pid
+
+            # A private grid schedule can only have used the barrier policy.
+            # A separate ordered launch no longer has that config field.
+            for key in ("cross_loop_pipeline", "cross_loop_schedule"):
+                if key in carrier and carrier.pop(key) != "barrier":
+                    raise exc.InvalidConfig(
+                        "A stored private grid schedule requires the barrier policy"
+                    )
+            # Validate the original resident-only choices before projecting
+            # them away, and retain the other tuned math and layout fields.
+            ordered = spec.normalized_config(carrier)
+            project_flat_stage_pid(ordered)
+            for key in ("cute_pdl", "tcgen05_materialized_pdl"):
+                if ordered.get(key) is True:
+                    ordered.config[key] = False
+            return spec.normalized_config(ordered)
+        # This is also a public explicit config: do not repair unrelated errors.
+        normalized = spec.normalized_config(carrier)
+        # A selected contraction schedule can split phases and normalize an
+        # explicitly persistent PID to flat. It has no grid join to preserve.
+        if not stored and not grid_software_carrier(spec, normalized.config):
+            raise exc.InvalidConfig(
+                "Private grid initialization needs a normalized cooperative barrier schedule"
+            )
+        return normalized
+
+    def validate_aot_bundle_config(self, config: Mapping[str, object]) -> None:
+        from .cooperative_grid_init import grid_init_requested
+
+        if grid_init_requested(config):
+            raise exc.InvalidConfig(
+                "An unversioned AOT standalone bundle cannot export private grid initialization; "
+                "bind the desired shape with static_shapes=True, then use "
+                "bound.to_code(config, options=OutputCodeOptions(allow_helion_deps=False)) "
+                "for the portable program of one binding"
+            )
+
+    def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
+        from .autotune.config_keys import GRID_INIT_KEY
+
+        if GRID_INIT_KEY in config:
+            # A stored slot can normalize its geometry for this binding;
+            # unrelated validation failures must still surface to the caller.
+            return self.standalone_config(spec, config, stored=True)
+        return super().aot_fallback_config(spec, config)
+
     def autotune_config_is_viable(
         self, config_spec: ConfigSpec, config: Config
     ) -> bool:
+        from .autotune.config_keys import GRID_INIT_KEY
+        from .cooperative_grid_init import grid_init_schedule
         from .cute_mma_dag import AXIS_LEAD
         from .cute_mma_dag import AXIS_LOOP
         from .cute_mma_dag import AXIS_ROOT
@@ -1903,9 +2209,14 @@ class CuteBackend(Backend):
         from .cute_mma_dag import apply_mma_dag_cluster
         from .cute_mma_dag import mma_dag_config_reason
         from .paged_attention_config import paged_attention_config_reason
-        from .pdl_ops import config_conflicts_with_explicit_pdl
+        from .pdl_ops import config_conflicts_with_required_owner
 
-        if config_spec.has_explicit_pdl and config_conflicts_with_explicit_pdl(config):
+        if config.get(GRID_INIT_KEY) and not grid_init_schedule(
+            config_spec, config.config
+        ):
+            return False
+
+        if config_conflicts_with_required_owner(config_spec, config):
             return False
         facts = config_spec.cute_mma_dag_facts
         mode = config.config.get(MMA_DAG_KEY)
@@ -1993,11 +2304,15 @@ class CuteBackend(Backend):
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
         from .aten_lowering import NumericExtremumLowering
+        from .scalar_fragment_assertion import ScalarFragmentAssertionLowering
         from .static_indexing import StaticIndexLowering
         from .static_indexing import static_tensor_index
         from .uniform_comparison import UniformComparisonLowering
         from .uniform_comparison import match_uniform_float_gt
 
+        if node.target is torch.ops.aten._assert_async.msg:
+            # This impure FX node returns None, not a value for Inductor.
+            return ScalarFragmentAssertionLowering(node)
         if node.target is torch.ops.aten.sort.stable:
             # CuTe's rank/fragment sorting already breaks ties by input index.
             # Keep other backends' existing Inductor stable-sort lowering.
@@ -2614,6 +2929,8 @@ class CuteBackend(Backend):
         # at module level, and this module is loaded through
         # ``backend_registry`` (imported at the top of ``compile_environment``)
         # while ``compile_environment`` is still initializing.
+        from ..compile_environment import CompileEnvironment
+        from .cooperative_grid_init import initialize_grid_counter
         from .passes import pdl
         from .passes.pipeline import run_device_body_passes
 
@@ -2622,6 +2939,7 @@ class CuteBackend(Backend):
         body, extra_args = run_device_body_passes(body, ctx)
         if late is not None:
             body = pdl.place_late_wait(body, late)
+        initialize_grid_counter(body, fn, CompileEnvironment.current().config_spec)
         return body, extra_args
 
     def finalize_kernel_def(
@@ -2630,21 +2948,79 @@ class CuteBackend(Backend):
         prefix: list[ast.stmt],
         ctx: DeviceBodyContext,
     ) -> list[ast.stmt]:
+        from ..uint64_grid import narrow_uint64_grid_uses
+        from .autotune.config_keys import EARLY_INDEXED_INPUT_KEY
+        from .autotune.config_keys import SELECTION_HANDOFF_KEY
+        from .autotune.config_keys import SPARE_ROW_PREFETCH_KEY
+        from .fallback_cluster import outline_fallback_cluster_bodies
+        from .host_partial_sums import check_kernel_keeps_partial_sums
         from .passes import launch_attributes
         from .passes import pdl
         from .passes.pipeline import run_kernel_def_passes
         from .pdl_ops import validate_explicit_launch
+        from .scalar_fragment_assertion import requires_assertion_owner
         from .smem_footprint import check_smem_budget
 
         run_kernel_def_passes(fn_def, prefix, ctx)
         fn = ctx.device_function
+        if axes := fn.cute_state.root_plans.unbounded_uint64_axes:
+            narrow_uint64_grid_uses(
+                fn_def,
+                axes,
+                lambda v: expr_from_string("cutlass.Int64({v})", v=v),
+                {"_cute_python_mod": 1},
+                "CuTe",
+            )
         pdl.insert_spread_pad(fn, fn_def, ctx.constexpr_values)
-        validate_explicit_launch(fn, fn_def)
+        validate_explicit_launch(
+            fn, fn_def, scalar_assertion=requires_assertion_owner()
+        )
         # The final body, the spread pad included: a kernel whose shared
         # memory cannot fit one block fails here, not in libNVVM.
         check_smem_budget(fn_def, ctx.constexpr_values, fn.pid)
-        statements = launch_attributes.module_statements(fn)
+        check_kernel_keeps_partial_sums(fn, fn_def)
+        wide_loops = fn.cute_state.lanes.wide_pid_loops
+        if wide_loops:
+            for node in ast.walk(fn_def):
+                if (
+                    isinstance(node, ast.For)
+                    and isinstance(node.target, ast.Name)
+                    and node.target.id in wide_loops
+                ):
+                    self._lower_wide_pid_loop(node, fn)
+        # Inspect the kernel before outlining moves its joins into a helper.
+        statements = launch_attributes.module_statements(fn, fn_def)
+        if fn.config.get("cute_cooperative_row_norm"):
+            from .cooperative_row_normalization import install
+
+            install(fn, fn_def)
+        if fn.config.get(EARLY_INDEXED_INPUT_KEY):
+            from .early_indexed_input import install as install_early_input
+
+            install_early_input(fn, fn_def)
+        # One body per cluster shape sharing that shared memory
+        # (``tcgen05_fallback_cluster``).
+        outline_fallback_cluster_bodies(fn, fn_def, prefix)
         launch_attributes.project_launch_block(fn)
+        if fn.config.get(SELECTION_HANDOFF_KEY):
+            from .selection_handoff import install as install_selection_handoff
+
+            install_selection_handoff(fn, fn_def)
+            check_smem_budget(fn_def, ctx.constexpr_values, fn.pid)
+        if fn.config.get(SPARE_ROW_PREFETCH_KEY):
+            from .spare_row_prefetch import install as install_spare_row_prefetch
+
+            install_spare_row_prefetch(fn, fn_def)
+        if (staged_block := fn.cute_state.staged_indexed_block) is not None:
+            from .thread_block_projection import literal_launch_block
+
+            if (
+                literal_launch_block(fn.codegen.host_statements, fn.name)
+                != staged_block
+            ):
+                raise exc.InvalidConfig(
+                    "staged indexed rows require their exact final launch block"
+                )
         return statements
 
     def tensors_proven_disjoint(
@@ -2678,8 +3054,11 @@ class CuteBackend(Backend):
     def kernel_generators(self) -> tuple[KernelGenerator, ...]:
         from .kernel_generators import KERNEL_GENERATORS
         from .pdl_ops import guard_kernel_generators
+        from .scalar_fragment_assertion import requires_assertion_owner
 
-        return guard_kernel_generators(KERNEL_GENERATORS)
+        return guard_kernel_generators(
+            KERNEL_GENERATORS, scalar_assertion=requires_assertion_owner()
+        )
 
     def retry_policy(self) -> RetryPolicy:
         from .kernel_generators import REGENERATION
@@ -2726,19 +3105,23 @@ class CuteBackend(Backend):
         self, env: CompileEnvironment, device_ir: DeviceIR, configs: list[Config]
     ) -> list[Config]:
         from .autotune.heuristics import postprocess_seed_configs
-        from .pdl_ops import config_conflicts_with_explicit_pdl
+        from .pdl_ops import config_conflicts_with_required_owner
+        from .scalar_fragment_assertion import requires_assertion_owner
 
         configs = postprocess_seed_configs(env, device_ir, configs)
-        if env.config_spec.has_explicit_pdl:
+        spec = env.config_spec
+        if spec.has_explicit_pdl or requires_assertion_owner(spec):
             # Promotion precedes this hook; the no-autotuning path consumes
             # that default without calling autotune_config_is_viable.
-            default = env.config_spec.compiler_default_config
-            if default is not None and config_conflicts_with_explicit_pdl(default):
-                env.config_spec.compiler_default_config = None
+            default = spec.compiler_default_config
+            if default is not None and config_conflicts_with_required_owner(
+                spec, default
+            ):
+                spec.compiler_default_config = None
             configs = [
                 config
                 for config in configs
-                if not config_conflicts_with_explicit_pdl(config)
+                if not config_conflicts_with_required_owner(spec, config)
             ]
         return configs
 
@@ -2783,6 +3166,25 @@ class CuteBackend(Backend):
         from . import runtime_hooks
 
         runtime_hooks.register_compiled(bound, config)
+
+    def after_failed_search(
+        self, bound: BoundKernel[Any], args: Sequence[object]
+    ) -> None:
+        from . import runtime_hooks
+
+        runtime_hooks.register_outgrown_reduction_extents(bound, args)
+
+    def render_record(self, bound: BoundKernel[Any], config: Config) -> object:
+        from . import runtime_hooks
+
+        return runtime_hooks.render_record(bound, config)
+
+    def adopt_render_record(
+        self, bound: BoundKernel[Any], config: Config, record: object
+    ) -> None:
+        from . import runtime_hooks
+
+        runtime_hooks.adopt_render_record(bound, config, record)
 
     def decorator_settings(self, settings: Settings) -> list[str]:
         from . import runtime_hooks
@@ -2837,6 +3239,19 @@ class CuteBackend(Backend):
         # Triton codegen.
         return ("barrier",)
 
+    def tile_index_dtype(
+        self, index_dtype: torch.dtype, *, serial_device_lane: bool = False
+    ) -> torch.dtype:
+        # Without a thread coordinate to promote the sum, both the native
+        # range counter and lane_offset_expr are signed Int32.
+        if serial_device_lane and index_dtype == torch.uint32:
+            return torch.int32
+        # CuTe ranges and pointer coordinates need at least 32 bits, even
+        # when the kernel uses narrower integer tensors for index values.
+        if index_dtype in (torch.int8, torch.uint8, torch.int16, torch.uint16):
+            return torch.int32
+        return index_dtype
+
     def dtype_str(self, dtype: torch.dtype) -> str:
         from torch._inductor.codegen.cutedsl.cutedsl_op_overrides import (
             CuteDSLOpOverrides,
@@ -2880,6 +3295,25 @@ class CuteBackend(Backend):
         # such a kernel too), so probing first costs nothing in precision and
         # keeps a slow seed inside the timeout.
         return True
+
+    def autotune_short_kernel_below_us(self, config_spec: ConfigSpec) -> float | None:
+        # A row-reduction or pointwise kernel of 3-30 us has dozens of
+        # configs within a few percent of each other. The search's event
+        # timer reads them in steps of about 2 us, launch latency included
+        # (every finalist of a 13 us LayerNorm read 16.4 us while the final
+        # selection's trace separated them over 12.8-14.0 us), so the search
+        # walked over ties and the final selection picked among a random
+        # handful of them. A search whose best initial config reads below
+        # 64 us, where an event step is over 3% of a reading, reads its
+        # candidates' kernel durations from the trace, the timer of this
+        # backend's final selection (``default_final_selection_regime``).
+        # Not the flash search: its terminal refinement re-times members
+        # with mirrored wall-clock sweeps in this process
+        # (``mirrored_rebenchmark``) and ranks its history by the latest
+        # reading, so its candidates stay on one scale with those sweeps.
+        if config_spec.cute_flash_search_enabled:
+            return None
+        return 64.0
 
     def supports_parallel_render(self) -> bool:
         # Code generation only reads the device facts the render pool
@@ -2958,27 +3392,30 @@ class CuteBackend(Backend):
     @staticmethod
     def _compiled_kernels(compiled_fn: object, kernel_name: str) -> tuple[object, ...]:
         """The CuTe kernel objects the generated host function launches: the
-        kernel proper and the zero-fill kernels its host zero fills launch
-        as under ``cute_pdl`` (``host_zero_fill_launches``, named
-        ``_helion_zero_fill_<n>_helion_<kernel_name>``), or the bundle a
-        multi-stage module declares (``_helion_cute_kernels``)."""
+        kernel proper and its helper kernels -- the zero-fill kernels its
+        host zero fills launch as under ``cute_pdl``
+        (``host_zero_fill_launches``) and the staging copies of its
+        unaligned operands (``stage_aligned_operands``) -- found by the rule
+        the benchmark worker finds them by, the names the generator gives the
+        helper kernels of this kernel (``helper_kernel_names``: another
+        kernel's helper kernel in the same globals is not one), or the
+        bundle a multi-stage module declares (``_helion_cute_kernels``)."""
         bundled = getattr(compiled_fn, "_helion_cute_kernels", None)
         if isinstance(bundled, tuple):
             return bundled
         fn_globals = getattr(compiled_fn, "__globals__", None)
         if not isinstance(fn_globals, dict):
             return ()
-        name = f"_helion_{kernel_name}"
-        kernel = fn_globals.get(name)
+        kernel = fn_globals.get(f"_helion_{kernel_name}")
         if kernel is None:
             return ()
-        fills = sorted(
-            key
-            for key in fn_globals
-            if key.startswith(ZERO_FILL_KERNEL_PREFIX)
-            and key.endswith(f"_{name.lstrip('_')}")
+        return (
+            kernel,
+            *(
+                fn_globals[name]
+                for name in helper_kernel_names(fn_globals, kernel_name)
+            ),
         )
-        return (kernel, *(fn_globals[key] for key in fills))
 
     def compiled_cache_key(
         self, bound_kernel: BoundKernel[Any], compiled_fn: object
@@ -3042,7 +3479,86 @@ class CuteBackend(Backend):
         return source_hash if isinstance(source_hash, str) else None
 
     def should_deduplicate_generated_sources(self, config_spec: ConfigSpec) -> bool:
-        return config_spec.cute_flash_search_enabled
+        # A candidate is its generated module (``BenchmarkJob`` takes the
+        # source and the arguments, never the config), so two configs with one
+        # source are one kernel.  Many are: a ``load_eviction_policies`` slot
+        # whose load the layout serves from registers, an L2 policy on a
+        # packet width without a hinted load, a knob of a pass the config
+        # leaves off.
+        return True
+
+    def collapses_generated_source_aliases(self, config_spec: ConfigSpec) -> bool:
+        # The flash search runs its own alias policy (structural lanes,
+        # source quarantine); every other search drops the aliases.
+        return not config_spec.cute_flash_search_enabled
+
+    def simplified_selected_config(
+        self,
+        config_spec: ConfigSpec,
+        config: Config,
+        same_source: Callable[[Config], bool],
+    ) -> Config:
+        # A ``load_eviction_policies`` slot is dead when the selected layout
+        # serves its load from registers, or when its packet width has no
+        # hinted load: the policy leaves no trace in the code.  Which slots
+        # those are is decided by the lane passes after codegen, so it is
+        # read off renders: every policy reset at once first (one render when
+        # all are dead), else slot by slot, keeping each reset that leaves
+        # the source as it is.  The load-form knobs the search set for the
+        # policies go with them where the source allows.  What is returned
+        # is a config ``same_source`` accepted, as it was asked about, or
+        # ``config`` itself.
+        policies = config.config.get("load_eviction_policies")
+        if not isinstance(policies, list) or not any(policies):
+            return config
+        from .autotune.config_keys import CUTE_LOAD_HINT_FORM_KEYS
+
+        def with_policies(values: list[object]) -> Config:
+            return config.from_dict(
+                {**config.config, "load_eviction_policies": [*values]}
+            )
+
+        cleared = config.from_dict(
+            {
+                **{
+                    name: value
+                    for name, value in config.config.items()
+                    if name not in CUTE_LOAD_HINT_FORM_KEYS
+                },
+                "load_eviction_policies": [""] * len(policies),
+            }
+        )
+        if same_source(cleared):
+            return cleared
+        # ``cleared`` dropped the form knobs too.  Where the config names
+        # one, the policies may all be dead with the knob alive (it also
+        # predicates a masked element whose hint the kernel spells out), so
+        # resetting the last set policy is asked about as well.
+        forms = any(config.config.get(key) is True for key in CUTE_LOAD_HINT_FORM_KEYS)
+        accepted = config
+        live = list(policies)
+        for index, policy in enumerate(policies):
+            trial = [*live]
+            trial[index] = ""
+            # Without a form knob ``cleared`` is answered: the last set
+            # policy stays.
+            if policy == "" or not (forms or any(trial)):
+                continue
+            candidate = with_policies(trial)
+            if same_source(candidate):
+                live = trial
+                accepted = candidate
+        # A load-form knob the search set for the policies (``open_load_hint_
+        # forms``) is dead when no policy that stays needs its form.
+        for key in CUTE_LOAD_HINT_FORM_KEYS:
+            if accepted.config.get(key) is not True:
+                continue
+            candidate = config.from_dict(
+                {name: value for name, value in accepted.config.items() if name != key}
+            )
+            if same_source(candidate):
+                accepted = candidate
+        return accepted
 
     def classify_autotune_exception(self, err: BaseException) -> str | None:
         # Exceptions raised from inside the cute/cutlass DSL during compile or
@@ -3077,6 +3593,11 @@ class CuteBackend(Backend):
         force: bool = True,
         **kwargs: object,
     ) -> Config:
+        from . import runtime_hooks
+
+        # Ahead of the budget below: a start that raises leaves the settings
+        # as they are.
+        runtime_hooks.begin_search(bound_kernel)
         original_budget = bound_kernel.settings.autotune_budget_seconds
         # "full" should mean the search algorithms run to completion unless the
         # caller explicitly provides a budget. Keep the defensive default budget
@@ -3139,6 +3660,10 @@ class CuteBackend(Backend):
                 "_warp_reduce_or_native as _cute_warp_reduce_or_redux"
             ),
             "_helion_pdl_spread_keep": "from helion._compiler.cute._pdl_spread_runtime import keep_smem_live as _helion_pdl_spread_keep",
+            "_cute_select_small_alloc_class": (
+                "from helion._compiler.cute.tensormap_alloc_class import "
+                "select_small_alloc_class as _cute_select_small_alloc_class"
+            ),
             "_cute_aux_copy_layout": "from helion._compiler.cute.aux_copy_layout import select_aux_copy_layout as _cute_aux_copy_layout",
             "_cute_gelu_erf_exact_f32x2": (
                 "from helion._compiler.cute.epilogue_helpers import "
@@ -3175,6 +3700,14 @@ class CuteBackend(Backend):
             "_cute_try_single_sum_cast": "from helion.runtime.cute.single_sum import try_single_sum_cast as _cute_try_single_sum_cast",
             "_cute_try_full_sum": "from helion.runtime.cute.full_sum import try_full_sum as _cute_try_full_sum",
             "_cute_remainder_fill": "from helion._compiler.cute.remainder_fill_runtime import _cute_remainder_fill",
+            "_cute_partial_sum_helper": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_helper",
+            "_cute_partial_sum_last": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_last",
+            "_cute_partial_sum_done": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_done",
+            "_cute_partial_sum_release": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_sum_release",
+            "_cute_partial_column_sum_vector": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_column_sum_vector",
+            "_cute_partial_column_sum_scalar": "from helion._compiler.cute.partial_sum_runtime import _cute_partial_column_sum_scalar",
+            "_cute_partial_sum_state": "from helion.runtime.cute.partial_sums import partial_sum_state as _cute_partial_sum_state",
+            "_cute_partial_sum_empty_like": "from torch import empty_like as _cute_partial_sum_empty_like",
             "_cute_grouped_reduce_warp": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_warp",
             "_cute_complete_row_tensor_copy": "from helion._compiler.cute.tensor_copy_helpers import _cute_complete_row_tensor_copy",
             "_cute_grouped_reduce_cluster": "from helion._compiler.cute.reduce_helpers import _cute_grouped_reduce_cluster",
@@ -3202,6 +3735,8 @@ class CuteBackend(Backend):
             "_cute_float4_e2m1fn_x16_dot_float32": "from helion._compiler.cute.quantized_helpers import float4_e2m1fn_x16_dot_float32 as _cute_float4_e2m1fn_x16_dot_float32",
             "_cute_bfloat16_x16_to_float16": "from helion._compiler.cute.quantized_helpers import bfloat16_x16_to_float16 as _cute_bfloat16_x16_to_float16",
             "_cute_signed_bitfield_to_bf16_packed": "from helion._compiler.cute.vec_utils import signed_bitfield_to_bf16_packed as _cute_signed_bitfield_to_bf16_packed",
+            "_cute_signed_bytes_to_bf16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_bf16_words as _cute_signed_bytes_to_bf16_words",
+            "_cute_signed_bytes_to_f16_words": "from helion._compiler.cute.vec_utils import signed_bytes_to_f16_words as _cute_signed_bytes_to_f16_words",
             "_cute_store_u16_vec": "from helion._compiler.cute.vec_utils import store_u16_vec as _cute_store_u16_vec",
             "_cute_store_u8_vec": "from helion._compiler.cute.vec_utils import store_u8_vec as _cute_store_u8_vec",
             "_cute_store_u8_vec_l2_evict_last": "from helion._compiler.cute.packet_store_helpers import store_u8_vec_l2_evict_last as _cute_store_u8_vec_l2_evict_last",
@@ -3214,6 +3749,8 @@ class CuteBackend(Backend):
             "_cute_red_add_f32_vec": "from helion._compiler.cute.vec_utils import red_add_f32_vec as _cute_red_add_f32_vec",
             "_cute_red_add_f16_vec": "from helion._compiler.cute.vec_utils import red_add_f16_vec as _cute_red_add_f16_vec",
             "_cute_red_add_bf16_vec": "from helion._compiler.cute.vec_utils import red_add_bf16_vec as _cute_red_add_bf16_vec",
+            "_cute_column_pack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2 as _cute_column_pack_bf16x2",
+            "_cute_column_unpack_bf16x2": "from helion._compiler.cute._flash_row_mma_runtime import unpack_bf16x2 as _cute_column_unpack_bf16x2",
             "_cute_rank1_pack_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_pack_bf16x2 as _cute_rank1_pack_bf16x2",
             "_cute_rank1_mul_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_mul_bf16x2 as _cute_rank1_mul_bf16x2",
             "_cute_rank1_add_bf16x2": "from helion._compiler.cute.single_token_rank1_recurrence import rank1_add_bf16x2 as _cute_rank1_add_bf16x2",
@@ -3234,6 +3771,11 @@ class CuteBackend(Backend):
             "_cute_store_u32x4_streaming": "from helion._compiler.cute.l2_policy import store_u32x4_streaming as _cute_store_u32x4_streaming",
             "_cute_store_fp8e4m3fn_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e4m3fn_vec_streaming as _cute_store_fp8e4m3fn_vec_streaming",
             "_cute_store_fp8e5m2_vec_streaming": "from helion._compiler.cute.packet_store_helpers import store_fp8e5m2_vec_streaming as _cute_store_fp8e5m2_vec_streaming",
+            "_cute_toolkit_grid_sync": "from helion._compiler.cute.cooperative_grid_op import toolkit_grid_sync as _cute_toolkit_grid_sync",
+            "_cute_publication_unpack": "from helion._compiler.cute._flash_row_mma_runtime import unpack_bf16x2 as _cute_publication_unpack",
+            "_cute_publication_pack": "from helion._compiler.cute._flash_row_mma_runtime import pack_bf16x2 as _cute_publication_pack",
+            "_cute_publication_mul": "from helion._compiler.cute.device.ptx import mul_bf16x2 as _cute_publication_mul",
+            "_cute_join_active": "from helion._compiler.cute.device.active_phase_barrier import join_active as _cute_join_active",
             "_cute_grid_barrier": "from helion._compiler.cute.grid_barrier import grid_barrier as _cute_grid_barrier",
             "_cute_tmem_store_atom": "from helion._compiler.cute.split_k_exchange import tmem_store_atom as _cute_tmem_store_atom",
             "_cute_join_cast": "from helion._compiler.cute.join_cast import join_cast as _cute_join_cast",
@@ -3259,6 +3801,16 @@ class CuteBackend(Backend):
                 # output tile (the split index is ``block_idx % divisor``).
                 return f"{index_dtype}(cute.arch.block_idx()[0] // {divisor})"
         return f"{index_dtype}(cute.arch.block_idx()[{dim}])"
+
+    def inductor_matmul_plan(self, facts: MatmulFacts) -> MatmulPlan:
+        from .inductor_plan import matmul_plan
+
+        return matmul_plan(facts)
+
+    def inductor_rules_key(self) -> str:
+        from .inductor_plan import rules_key
+
+        return rules_key()
 
     def inductor_op_overrides(self) -> InductorOpOverrides:
         from torch._inductor.codegen.cutedsl.cutedsl_op_overrides import CuteDSLArg
@@ -3554,6 +4106,86 @@ class CuteBackend(Backend):
                 return CuteDSLOpOverrides._apply_unary_op(x, "cute.math.roundeven({x})")
 
             @staticmethod
+            # pyrefly: ignore [bad-override]
+            def fma(x: CuteDSLArg, y: CuteDSLArg, z: CuteDSLArg) -> CuteDSLArg:
+                """``x * y + z`` rounded once, for a node that computes in fp32
+                or fp64.
+
+                ``ops.fma`` is what Inductor lowers ``torch.addcmul``,
+                ``add`` with ``alpha``, ``addcdiv`` with a value and
+                ``prims.fma`` to on a CUDA device, and its Triton form is
+                ``tl.fma``.  The base ``add(mul(x, y), z)`` is a separate
+                product and sum in the source, which NVVM and ptxas contract
+                or not: where the addend is a product too (the softmax
+                backward's ``fma(-p, total, grad * p)``) they may fuse that
+                one and round this.
+
+                The dtype is the one the node computes in
+                (``division_dtype``, which is not about divisions only):
+                ``x.add_(y, alpha=2)`` with an fp32 ``x`` and an fp64 ``y``
+                is an fp64 fma whose result alone is cast to fp32.
+
+                Like integers, two forms keep the base lowering:
+
+                * a bf16 or fp16 computation.  ``cute.math.fma`` of 16-bit
+                  operands is the fp32 fma of the widened operands, and
+                  rounding that to the dtype rounds twice (Inductor's
+                  result, and eager CUDA's for ``addcmul``).  A product and
+                  sum in the dtype is contracted to one 16-bit fma, which
+                  rounds once, as ``tl.fma`` of 16-bit operands does.  Which
+                  product that fma fuses when the addend is a product too
+                  stays the assembler's choice there.
+                * ``torch.add(x, 2.5, alpha=0.3)`` in fp32, whose
+                  multiplicands are both Python scalars: their product is
+                  folded in double precision when the kernel is traced and
+                  one add remains, where the fma multiplies by ``alpha``
+                  rounded to fp32 (eager CUDA's result).  In fp64 neither
+                  scalar is rounded: it is the fma, eager's result, where
+                  the folded sum would add the rounded product.
+                """
+                from torch._inductor.virtualized import V
+
+                from ..inductor_lowering import division_dtype
+
+                node = V.current_node
+                dtype = (
+                    division_dtype(node) if isinstance(node, torch.fx.Node) else None
+                )
+                # A Python scalar as the second argument is ``add``'s
+                # ``other``, beside its scalar ``alpha``: the other nodes
+                # that reach ``ops.fma`` take tensors there.
+                if (
+                    dtype is None
+                    or dtype not in (torch.float32, torch.float64)
+                    or (
+                        dtype == torch.float32
+                        and isinstance(node.args[1], (int, float))
+                    )
+                ):
+                    # pyrefly: ignore [bad-argument-type]
+                    return CuteDSLOpOverrides.fma(x, y, z)
+                operands = [
+                    CuteDSLOpOverrides._cast_expr(
+                        CuteDSLOpOverrides._as_expr(operand), dtype
+                    )
+                    for operand in (x, y, z)
+                ]
+                if (
+                    node.target is torch.ops.prims.fma.default
+                    and isinstance(node.args[0], torch.fx.Node)
+                    and node.args[0].target is torch.ops.aten.neg.default
+                ):
+                    # ``fma(-p, t, c)`` as ``fma(p, -t, c)``, the same value
+                    # bit for bit, where ``-(-p)`` folds back to ``p``: NVVM
+                    # moves the negation of a quotient ``p = e / s`` into its
+                    # dividend, and ``(-e) / s`` no longer shares the division
+                    # with the other uses of ``p`` (the softmax backward's
+                    # ``fma(-p, total, grad * p)`` recomputes ``p``).
+                    operands[0] = f"-{operands[0]}"
+                    operands[1] = f"-{operands[1]}"
+                return f"cute.math.fma({', '.join(operands)})"
+
+            @staticmethod
             def tanh(x0: CuteDSLArg) -> CuteDSLArg:
                 return HelionCuteDSLOpOverrides._unary_math(x0, "tanh")
 
@@ -3572,19 +4204,19 @@ class CuteBackend(Backend):
                     return CuteDSLOpOverrides._apply_unary_op(
                         x, "1.0 / (1.0 + cute.math.exp(-({x})))"
                     )
-                # RCP.APPROX + EX2.APPROX, the same sequence triton's default
-                # tl.sigmoid compiles to (one MUFU.EX2 + one MUFU.RCP).  The
-                # base lowering's division (``div.full.f32``, or under
-                # ``cute_exact_division`` the IEEE one, a ~20-instruction
-                # BRANCHY SASS expansion with a BSSY/BSYNC reconvergence per
-                # element) buys no accuracy here: sigmoid's error is
-                # dominated by the shared x*log2e argument rounding, and both
-                # forms measure max 64 ulp / mean 3.5 ulp vs an fp64
-                # reference on [-87, 87] (identical distributions), with
-                # specials preserved (nan->nan, +-inf->1/0, saturation->0).
-                # Only denormal OUTPUTS differ: this form flushes them to
-                # zero, as triton kernels do by default.  fp16 sigmoid
-                # 67108864: 4943 -> 5805 GB/s (B200, cold autotune).
+                # EX2.APPROX and one MUFU.RCP of the scaled denominator, with
+                # the bits of triton's default tl.sigmoid (``ex2.approx`` and
+                # ``div.full(1, d)``) for every fp32 input: see
+                # ``SIGMOID_TEMPLATE``.  The base lowering's division
+                # (``div.full.f32``, or under ``cute_exact_division`` the
+                # IEEE one, a ~20-instruction BRANCHY SASS expansion with a
+                # BSSY/BSYNC reconvergence per element) buys no accuracy
+                # here: sigmoid's error is dominated by the shared x*log2e
+                # argument rounding, and both forms measure max 64 ulp /
+                # mean 3.5 ulp vs an fp64 reference on [-87, 87] (identical
+                # distributions), with specials preserved (nan->nan,
+                # +-inf->1/0, saturation->0) and denormal outputs kept, as
+                # triton keeps them.
                 x_cse = CuteDSLOpOverrides._get_cse_var(x)
                 if x_cse is not None:
                     x_fp32: CuteDSLArg = CuteDSLOpOverrides.to_dtype(
@@ -3798,6 +4430,20 @@ class CuteBackend(Backend):
 
         return HelionCuteDSLOpOverrides()
 
+    def uint64_expr(self, value: str) -> str:
+        # uint64 scalar tensor storage uses a signed carrier, but division of
+        # a range spanning both signed extremes needs real unsigned arithmetic.
+        if value.isdecimal() and 2**63 <= (literal := int(value)) < 2**64:
+            # MLIR's Python integer attribute constructor takes a signed int64.
+            return f"cutlass.Uint64(cutlass.Int64({literal - 2**64}).ir_value())"
+        return f"cutlass.Uint64({value})"
+
+    def unbounded_uint64_grid_expr(self, name: str, value: str) -> str:
+        from ..device_function import DeviceFunction
+
+        DeviceFunction.current().cute_state.root_plans.unbounded_uint64_axes.add(name)
+        return self.uint64_expr(value)
+
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
         return f"{dtype_str}({expr_str})"
 
@@ -3845,9 +4491,41 @@ class CuteBackend(Backend):
             return x
         return self.cast_ast(x, torch.float32)
 
+    def transform_host_arg(
+        self, arg: Argument, host_str: str, tensor_host_args: list[str]
+    ) -> str:
+        from ..device_function import DeviceFunction
+        from .cooperative_grid_init import empty_private_counter
+
+        if arg.name == DeviceFunction.current().cute_state.private_grid_init_arg:
+            return empty_private_counter(arg, host_str)
+        return host_str
+
+    def grid_barrier_scratch_words(self, config: Config, joins: int) -> int:
+        from .active_phase_joins import COUNTER_STRIDE
+        from .autotune.config_keys import PHASE_PARTICIPATION_KEY
+
+        if config.get("cute_cooperative_row_norm"):
+            from ..compile_environment import CompileEnvironment
+            from .cooperative_row_normalization import scratch_words
+
+            fact = CompileEnvironment.current().config_spec.cute_normalizable_column
+            if fact is None:
+                raise exc.InvalidConfig(
+                    "cooperative normalization requires a proven row extent"
+                )
+            return scratch_words(fact[1])
+        return joins * COUNTER_STRIDE if config.get(PHASE_PARTICIPATION_KEY) else 1
+
     def grid_barrier_stmt(self, sem_arg: str) -> str | None:
         # ``sem_arg`` is a TensorArg that arrives as a ``cute.Tensor``; its
         # ``.iterator`` is the underlying ``cute.Pointer`` to the semaphore.
+        from ..device_function import DeviceFunction
+        from .autotune.config_keys import GRID_INIT_KEY
+
+        fn = DeviceFunction.current()
+        if fn.config.get(GRID_INIT_KEY):
+            fn.cute_state.private_grid_init_arg = sem_arg
         return f"_cute_grid_barrier({sem_arg}.iterator)"
 
     def _check_thread_axis(self, axis: int) -> None:
@@ -3888,14 +4566,169 @@ class CuteBackend(Backend):
         begin: str | None,
         end: str,
         step: str | None,
-    ) -> str | None:
-        range_args = []
-        if begin is not None:
-            range_args.append(f"cutlass.Int32({begin})")
-        range_args.append(f"cutlass.Int32({end})")
+    ) -> str:
+        return self._typed_range_str(begin, end, step, "cutlass.Int32")
+
+    def pid_extent_expr(self, expr: str, dtype: str) -> str:
+        """Evaluate integer extent arithmetic in the scheduling type, including end - begin.
+
+        Leaves are already-typed bounds (e.g. a scalar tensor load); converting a
+        subscript's value must not change how its independent address is computed.
+        Constants alongside a converted operand retain the SDK's literal folding.
+        """
+
+        cast_type = ast.parse(dtype, mode="eval").body
+
+        def widen(node: ast.expr) -> ast.expr:
+            if isinstance(node, ast.BinOp):
+                node.left, node.right = widen(node.left), widen(node.right)
+            elif isinstance(node, ast.UnaryOp) and isinstance(
+                node.op, (ast.UAdd, ast.USub)
+            ):
+                node.operand = widen(node.operand)
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in {"max", "min", "abs", "_cute_python_mod"}
+            ):
+                node.args = [widen(arg) for arg in node.args]
+            elif not (isinstance(node, ast.Constant) and isinstance(node.value, int)):
+                return ast.Call(cast_type, [node], [])
+            return node
+
+        root = ast.parse(expr, mode="eval").body
+        if isinstance(root, ast.Constant):
+            return self.cast_expr(expr, dtype)
+        return ast.unparse(widen(root))
+
+    def wide_cumulative_program_ids(self, counts: list[str], *, blocked: bool) -> bool:
+        # Tensor address width is selected from individual inputs. Distinct
+        # roots can have more program IDs in aggregate even if every tensor
+        # fits in Int32. Unknown counts must cover that case too.
+        if not counts:
+            return False
+        if not all(s.isdigit() for s in counts):
+            # Dynamic specializations may serve larger extents than the bind
+            # example. The device can also load a count unavailable to the host.
+            return True
+        total = sum(map(int, counts))
+        # A blocked worker's exclusive endpoint may exceed the true total by
+        # almost one grid. If grid <= total the padded end is less than twice
+        # total, otherwise each worker handles at most one legal grid index.
+        return total >= (2**30 if blocked else 2**31)
+
+    def persistent_program_loop(
+        self, loop: ast.For, device_function: DeviceFunction
+    ) -> ast.For:
+        # The SDK rewrites a strided range to max(trips, 0). Its literal
+        # zero is Int32, which cannot join an Int64 dynamic trip count.
+        # Its single-argument range lowers directly to a typed induction.
+        if not (
+            isinstance(loop.iter, ast.Call)
+            and len(loop.iter.args) in (2, 3)
+            and all(
+                isinstance(arg, ast.Call) and ast.unparse(arg.func) == "cutlass.Int64"
+                for arg in loop.iter.args
+            )
+        ):
+            return loop
+        assert isinstance(loop.target, ast.Name)
+        device_function.cute_state.lanes.wide_pid_loops.add(loop.target.id)
+        return loop
+
+    @staticmethod
+    def _lower_wide_pid_loop(loop: ast.For, device_function: DeviceFunction) -> None:
+        # Passes can narrow or remove loops. Only a surviving original
+        # multi-bound Int64 range needs the SDK's relative induction.
+        if not (
+            isinstance(loop.iter, ast.Call)
+            and isinstance(loop.iter.func, ast.Name)
+            and loop.iter.func.id == "range"
+            and len(loop.iter.args) in (2, 3)
+            and all(
+                isinstance(arg, ast.Call) and ast.unparse(arg.func) == "cutlass.Int64"
+                for arg in loop.iter.args
+            )
+        ):
+            return
+        begin, stop, *steps = map(ast.unparse, loop.iter.args)
+        if begin == "cutlass.Int64(0)" and not steps:
+            loop.iter.args = [loop.iter.args[1]]
+            return
+        step = steps[0] if steps else "cutlass.Int64(1)"
+        delta = f"(({stop}) - ({begin}))"
+        # No overrun by the last stride: compute the relative count with
+        # division and remainder, before reconstructing only valid IDs.
+        trips = f"(({delta}) // ({step}) + cutlass.Int64(({delta}) % ({step}) != 0))"
+        assert isinstance(loop.target, ast.Name)
+        relative = device_function.new_var("program_iteration")
+        absolute = loop.target.id
+        loop.target.id = relative
+        loop.iter = ast.parse(
+            f"range(cutlass.Int64(({delta}) > 0) * {trips})", mode="eval"
+        ).body
+        loop.body.insert(
+            0, statement_from_string(f"{absolute} = {begin} + {relative} * {step}")
+        )
+
+    def program_id_range_str(
+        self, begin: str | None, end: str, step: str | None
+    ) -> str:
+        from ..compile_environment import CompileEnvironment
+
+        # A persistent loop carries the absolute program ID into its
+        # dispatch tree. Its bounds and induction must match the phase offsets.
+        from ..device_function import DeviceFunction
+        from ..program_id import ForEachProgramID
+        from ..program_id import L2GroupingProgramIDs
+        from ..program_id import PersistentProgramIDs
+
+        env = CompileEnvironment.current()
+        pid = DeviceFunction.current().pid
+        if isinstance(pid, L2GroupingProgramIDs) and pid.parent_strategy is not None:
+            pid = pid.parent_strategy
+        dtype = env.index_type()
+        if isinstance(pid, ForEachProgramID):
+            counts = [case.total_pids_expr(is_device=True) for case in pid.cases]
+            dtype = pid.device_pid_type(counts)
+            if step is not None and all(c.isdigit() for c in counts):
+                # The same-phase shared strategy also emits a strided loop.
+                if self.wide_cumulative_program_ids(counts, blocked=True):
+                    dtype = self.dtype_str(torch.int64)
+                elif counts:
+                    step = f"min({step}, {max(1, sum(map(int, counts)))})"
+        elif isinstance(pid, PersistentProgramIDs):
+            total = pid.total_pids_expr(is_device=True)
+            # The last positive stride must fit too. Once the total stays
+            # below 2**30, a stride capped to total cannot cross INT32_MAX.
+            # For an overprovisioned grid this changes no productive worker:
+            # every such worker already executes exactly one iteration.
+            if self.wide_cumulative_program_ids([total], blocked=True):
+                dtype = self.dtype_str(torch.int64)
+            elif not pid.is_blocked and step is not None and total.isdigit():
+                step = f"min({step}, {max(1, int(total))})"
+        return self._typed_range_str(begin, end, step, dtype)
+
+    @staticmethod
+    def _typed_range_str(
+        begin: str | None, end: str, step: str | None, dtype: str
+    ) -> str:
+        args = [arg for arg in (begin, end) if arg is not None]
         if step is not None and step != "1":
-            range_args.append(f"cutlass.Int32({step})")
-        return f"range({', '.join(range_args)})"
+            args.append(step)
+        return f"range({', '.join(f'{dtype}({arg})' for arg in args)})"
+
+    def device_error_stmt(self, message: str) -> str:
+        return (
+            "_cute_inline_asm_elementwise((cutlass.Int32(0),), "
+            "asm='mov.u32 $0, 0; trap;', constraints='=r,r', "
+            "dtype=cutlass.Int32, is_pure=False)"
+        )
+
+    def persistent_range_str(self, begin: str, end: str, step: str | None) -> str:
+        # The scheduler requests this hook for a wide count. Mark all
+        # operands so persistent_program_loop also lowers this range safely.
+        return self._typed_range_str(begin, end, step, self.dtype_str(torch.int64))
 
     def arange_expr(
         self,
@@ -3934,6 +4767,36 @@ class CuteBackend(Backend):
 
     def max_reduction_threads(self) -> int | None:
         return 1024
+
+    def prefers_persistent_padded_reduction(
+        self, extent: int, *, masked: bool, late_reads: int = 0
+    ) -> bool:
+        # A padded persistent row keeps its values in registers on whole warps
+        # (unrolled_masked_row_lanes(): at most MAX_VECTOR_ROW_LANES per
+        # thread), its masked parts as predicated packets.  On the seeds'
+        # first wide-row thread count it holds 256 * 32 = 8192 elements: a
+        # wider row takes 512-thread CTAs, whose 16-warp combines and address
+        # arithmetic ran 4-6% behind the two loops they replace at every such
+        # row measured (rdim 12544: three bf16 BatchNorms over 128 channels),
+        # while every narrower one measured ran level or ahead.  A measured
+        # preference, then, not a capability: CuTe compiles both.
+        if late_reads:
+            # Except a row that reads a tensor only after its reductions (a
+            # residual BatchNorm's residual): the persistent branch
+            # vectorizer loads it after the row's block reductions, so its
+            # DRAM latency follows theirs, where the one-trip loop loads it
+            # in its first trip (one_trip_packets) and overlaps both.  The
+            # five such rows past the default's 2048 padded elements (rdims
+            # 6144 and 6272) ran 4.4%, 1.0% and 0.9% behind the loop and
+            # 0.7% and 1.1% ahead; the same row without the residual ran
+            # level.  Such a row keeps the default rule: one block of at most
+            # 2048 padded elements without masked parts, the loop otherwise.
+            return super().prefers_persistent_padded_reduction(extent, masked=masked)
+        # Imported here, as in autotuner_heuristics(): the heuristics pull the
+        # config spec.
+        from .autotune.heuristics.cute_unrolled_masked_rows import WIDE_ROW_THREADS
+
+        return unrolled_masked_row_lanes(extent, WIDE_ROW_THREADS[0], 1) is not None
 
     def reduction_emitter(self, strategy: ReductionStrategy) -> ReductionEmitter[Any]:
         from .reduction_emitter import reduction_emitter_for
@@ -4002,6 +4865,15 @@ class CuteBackend(Backend):
     ) -> int | None:
         return synthetic_reduction_lanes(thread_count, size_hint)
 
+    @property
+    def walks_wide_persistent_reductions(self) -> bool:
+        # The synthetic lanes above walk the extent past the threads; a lane
+        # schedule the lowering cannot complete (two such rows in one loop,
+        # an unrolled masked row whose barrier has no place) is refused with
+        # BackendUnsupported, not lowered short, and that config renders
+        # with the row rolled as before (``BoundKernel.render_rolled_fallback``).
+        return True
+
     def reduction_axis_first(self) -> bool:
         return True
 
@@ -4045,6 +4917,14 @@ class CuteBackend(Backend):
     def where_expr(self, mask: str, true_val: str, false_val: str) -> str:
         return f"({true_val}) if ({mask}) else ({false_val})"
 
+    def tile_edge_minimum(self, left: str, right: str) -> str:
+        # A dynamic conditional in the DSL requires matching branch types:
+        # a shape argument is Int64, while a block size or PID can be Int32.
+        return super().tile_edge_minimum(
+            self.cast_expr(left, "cutlass.Int64"),
+            self.cast_expr(right, "cutlass.Int64"),
+        )
+
     def minimum_expr(self, a: str, b: str) -> str:
         from ..compile_environment import CompileEnvironment
 
@@ -4081,34 +4961,26 @@ class CuteBackend(Backend):
         val: str,
         dtype: torch.dtype,
     ) -> str:
-        # Use Python ternary instead of cute.where for max/min because
-        # these operate on scalar registers, not tensors.
-        #
         # Cast the incoming value to the accumulator dtype first.  The
         # accumulator is promoted to the computation dtype (fp32 for
         # half-precision inputs), but the per-iteration reduction input keeps
-        # the tensor's storage dtype (e.g. bf16 for a masked half load).  The
-        # CUTLASS DSL strictly type-checks the two branches of a Python ternary
-        # ("Then and else blocks of ifexp return different types"), so a bare
-        # ``acc if acc > val else val`` with mixed fp32/bf16 operands fails to
-        # compile.  The cast is a no-op when ``val`` already matches.
+        # the tensor's storage dtype (e.g. bf16 for a masked half load), and
+        # the CUTLASS DSL type-checks the operands of a combine: mixed
+        # fp32/bf16 operands fail to compile.  The cast is a no-op when
+        # ``val`` already matches.
         val = self.cast_expr(val, self.dtype_str(dtype))
         if reduction_type == "sum":
             return f"({acc} + {val})"
-        if reduction_type in ("min", "max") and dtype == torch.int32:
-            # Preserve signed ordering through unsigned keys. The CUDA compiler
-            # can lose a source negation when combining a signed Int32 extrema
-            # chain into VIMNMX3. Flipping the sign bit is an exact order
-            # isomorphism and avoids that invalid signed fusion.
-            sign_bit = "cutlass.Uint32(2147483648)"
-            lhs = f"(cutlass.Uint32({acc}) ^ {sign_bit})"
-            rhs = f"(cutlass.Uint32({val}) ^ {sign_bit})"
-            return (
-                f"cutlass.Int32(cute.math.{reduction_type}({lhs}, {rhs}) ^ {sign_bit})"
-            )
         if reduction_type in ("max", "min"):
+            # The accumulate is a chain of extrema: Int32 and Int16 compare
+            # through unsigned keys, since ptxas loses a negation when it
+            # fuses their signed chain (``nan_extremum_expr``).
             return nan_extremum_expr(
-                reduction_type, acc, val, float32=dtype == torch.float32
+                reduction_type,
+                acc,
+                val,
+                float32=dtype == torch.float32,
+                chain_dtype=self.dtype_str(dtype),
             )
         if reduction_type == "prod":
             return f"({acc} * {val})"
@@ -4165,6 +5037,20 @@ class CuteBackend(Backend):
     def reduction_threads_hint(self, block_size_var: str | None = None) -> int | None:
         return self._threads_for_block_size_var(block_size_var)
 
+    def _record_reduce_input_dtype(self, input_name: str, dtype: torch.dtype) -> None:
+        """Record that the direct warp reduction of ``input_name`` combines in
+        ``dtype`` (``CuteLaneState.reduce_input_dtypes``): the call text
+        carries no dtype for the passes that fold its input.  Every reduction
+        ``reduction_expr`` writes for a caller that passes a dtype is recorded
+        under the text it reduces, a name or an expression (an argmax's index
+        candidate); the fold looks up the names of the calls it folds."""
+        from ..device_function import DeviceFunction
+
+        recorded = DeviceFunction.current().cute_state.lanes.reduce_input_dtypes
+        dtype_str = self.dtype_str(dtype)
+        if recorded.setdefault(input_name, dtype_str) != dtype_str:
+            recorded[input_name] = None
+
     def reduction_expr(
         self,
         input_name: str,
@@ -4175,6 +5061,8 @@ class CuteBackend(Backend):
         threads_in_group: int | None = None,
         dtype: torch.dtype | None = None,
     ) -> str:
+        if dtype is not None:
+            self._record_reduce_input_dtype(input_name, dtype)
         threads = (
             threads_in_group
             if threads_in_group is not None
@@ -4203,17 +5091,7 @@ class CuteBackend(Backend):
             self._check_thread_axis(axis)
         index_dtype = CompileEnvironment.current().index_dtype
         index_type = self.index_type_str(index_dtype)
-        if not axis_sizes:
-            return self.cast_expr("0", index_type)
-        stride = 1
-        terms: list[str] = []
-        for axis, size in sorted(axis_sizes.items()):
-            term = self.cast_expr(f"cute.arch.thread_idx()[{axis}]", index_type)
-            if stride != 1:
-                term = f"({term}) * {self.cast_expr(repr(stride), index_type)}"
-            terms.append(term)
-            stride *= size
-        return " + ".join(terms)
+        return linear_thread_index(axis_sizes, lambda x: self.cast_expr(x, index_type))
 
     def is_indexed_reduction(self, reduction_type: str) -> bool:
         return reduction_type in {"argmin", "argmax"}
@@ -4240,6 +5118,7 @@ class CuteBackend(Backend):
             dim,
             block_size_var=block_size_var,
             threads_in_group=threads_in_group,
+            dtype=dtype,
         )
         index_dtype_str = self.index_type_str(index_dtype)
         max_index = self.cast_expr(repr(torch.iinfo(index_dtype).max), index_dtype_str)
@@ -4252,6 +5131,7 @@ class CuteBackend(Backend):
             dim,
             block_size_var=block_size_var,
             threads_in_group=threads_in_group,
+            dtype=index_dtype,
         )
         return self.cast_expr(reduced_index, self.dtype_str(output_dtype))
 
@@ -4349,6 +5229,28 @@ class CuteBackend(Backend):
                 if static_block is not None
                 else None
             )
+            launched = device_function.cute_state.lanes.launch_block
+            if device_function.cute_state.lanes.shared_fragment_uses_warps and (
+                launched is None or math.prod(launched) % 32 != 0
+            ):
+                raise exc.InvalidConfig(
+                    f"warp-cooperative fragments require a whole number of warps in {block_arg}"
+                )
+            lanes = device_function.cute_state.lanes
+            if lanes.gathered_phase_threads is not None and (
+                not gathered_launch_compatible(
+                    config.config,
+                    actual_threads=math.prod(lanes.launch_block)
+                    if lanes.launch_block is not None
+                    else None,
+                    required_threads=lanes.gathered_phase_threads,
+                )
+                or plan_owned_launch(device_function.cute_state) is not None
+            ):
+                raise exc.InvalidConfig(
+                    f"gathered MMA phase needs {lanes.gathered_phase_threads} physical threads "
+                    f"and an ordinary persistent launch; got {block_arg}"
+                )
             launcher_args = [block_arg]
             # One --ptxas-options flag carries them all (a second would
             # replace the first).
@@ -5028,6 +5930,19 @@ class CuteBackend(Backend):
     ) -> ProgramIDs | None:
         """The tcgen05 persistent scheduler for persistent pid types on a
         tcgen05 GEMM body; ``None`` (the generic strategies) otherwise."""
+        from .autotune.config_keys import STAGED_GRID_KEY
+
+        if fn.config.get(STAGED_GRID_KEY, 1) != 1:
+            from .staged_projection_grid import StagedProjectionProgramIDs
+
+            if (
+                pid_type != "persistent_interleaved"
+                or _kernel_specialized_mma_impl(fn, config=fn.config) == "tcgen05"
+            ):
+                raise exc.InvalidConfig(
+                    "staged projection grids require ordinary interleaved phases"
+                )
+            return StagedProjectionProgramIDs(fn)
         if not pid_type.startswith("persistent"):
             return None
         from .cute_warp_mma_gemm import MATMUL_FAMILY_WARP_MMA
@@ -5044,9 +5959,13 @@ class CuteBackend(Backend):
         return Tcgen05PersistentProgramIDs(is_blocked=pid_type == "persistent_blocked")
 
     def lower_owned_lane_loop(self, codegen: GenerateAST) -> None:
+        from .host_partial_sums import reserve_device_partial_sums
         from .lane_loops.root_passes import run_root_lane_passes
 
         run_root_lane_passes(codegen)
+        # The body is complete and the launch call is rendered next: the
+        # kernel gets the arguments of the sums it computes for the host.
+        reserve_device_partial_sums(codegen)
 
     def tracks_statement_owners(self) -> bool:
         return True
@@ -5072,15 +5991,26 @@ class CuteBackend(Backend):
         self, codegen: GenerateAST, grid_state: DeviceGridState, body: list[ast.AST]
     ) -> bool:
         from .direct_affine_lowering import try_lower_direct_affine_root
+        from .ordered_column_sum import lower_ordered_columns
+        from .single_row_publication import partition_row_publication
         from .thread_budget import record_root_read_axes
+        from .warp_row_partition import partition_row_sums
 
         record_root_read_axes(codegen, grid_state, body)
+        if lower_ordered_columns(codegen, grid_state, body):
+            return True
+        partition_row_sums(codegen, grid_state, body)
+        partition_row_publication(codegen, grid_state, body)
         return try_lower_direct_affine_root(codegen, grid_state, body)
 
     def explain_root_failure(
         self, codegen: GenerateAST, error: exc.BackendUnsupported
     ) -> exc.BackendUnsupported | exc.InvalidConfig:
-        """Report a generic-lowering refusal after a fragment capacity decline.
+        """Explain why neither the fragment nor the generic lowering can own a root.
+
+        A whole-CTA fragment cannot run for packed independent grid tiles.
+        If the generic lowering also refuses the root, report the conflicting
+        packing before considering a shared-memory capacity decline.
 
         The computed-fragment owner declines a root whose shared memory exceeds
         the CTA capacity so the ordinary lowering can own it; when that lowering
@@ -5098,9 +6028,13 @@ class CuteBackend(Backend):
 
         if isinstance(error, CuteRegeneration.signals):
             return error
-        declined = (
-            codegen.device_function.cute_state.root_plans.fragment_capacity_decline
-        )
+        plans = codegen.device_function.cute_state.root_plans
+        if plans.fragment_packed_decline:
+            return exc.InvalidConfig(
+                "packed grid tiles cannot share a complete fragment CTA, "
+                f"and no other lowering owns this root: {error}"
+            )
+        declined = plans.fragment_capacity_decline
         if declined is None:
             return error
         needed, capacity = declined
@@ -5112,6 +6046,14 @@ class CuteBackend(Backend):
     def validate_codegen_config(
         self, env: CompileEnvironment, device_ir: DeviceIR, config: Config
     ) -> None:
+        from .scalar_fragment_assertion import conflicting_fragment_schedule
+        from .scalar_fragment_assertion import requires_assertion_owner
+
+        if requires_assertion_owner(env.config_spec):
+            if (
+                conflict := conflicting_fragment_schedule(env.config_spec, config)
+            ) is not None:
+                raise exc.InvalidConfig(f"torch._assert_async cannot use {conflict}")
         if config.get("cute_fragment_warp_scan", False):
             from .autotune.heuristics.cute_fragment_warp_scan import (
                 validate_warp_scan_request,
@@ -5136,6 +6078,7 @@ class CuteBackend(Backend):
     ) -> None:
         from .atomic_privatization import privatize_atomic_targets
         from .cute_reshape import run_deferred_rebound_checks
+        from .host_partial_sums import append_device_partial_sums
         from .host_remainder_fills import append_device_remainder_fills
         from .lane_loops.root_passes import reject_lane_reads_without_lane_loops
 
@@ -5155,41 +6098,72 @@ class CuteBackend(Backend):
             codegen, host, config
         )
         privatize_atomic_targets(codegen, host)
+        # Last: the CTA that sums the partial rows reads what every statement
+        # above stored.
+        append_device_partial_sums(codegen)
 
     def finalize_host_statements(
         self, codegen: GenerateAST, host: HostFunction, statements: list[ast.AST]
     ) -> tuple[list[ast.AST], list[ast.AST]]:
+        from ...runtime.cute.launch_descriptor import wrapper_plan_bakes_tensor_shapes
         from ..compile_environment import CompileEnvironment
         from .host_metadata import can_bake_tensor_shapes
         from .host_metadata import post_kernel_metadata_statements
+        from .host_partial_sums import EPILOGUE
+        from .host_partial_sums import lower_host_partial_sums
         from .host_remainder_fills import lower_host_remainder_fills
         from .host_sums import PAIRED_SUM_KEY
         from .host_sums import lower_host_sums
         from .host_zero_fill_launches import lower_host_zero_fill_launches
         from .host_zero_fill_launches import zero_fill_launches_apply
         from .host_zero_fills import lower_host_zero_fills
+        from .stage_aligned_operands import lower_host_staged_copies
 
         env = CompileEnvironment.current()
         fn = codegen.device_function
         # The wrapper plans index the launcher's argument order, so they are
         # resolved before the host passes below rewrite the wrapper.
         metadata = post_kernel_metadata_statements(codegen, host)
-        if not can_bake_tensor_shapes(codegen):
+        bakes_tensor_shapes = can_bake_tensor_shapes(codegen)
+        if not bakes_tensor_shapes:
             statements = [
                 statement_from_string(
                     f"{fn.name}._helion_cute_disable_bake_tensor_shapes = True"
                 ),
                 *statements,
             ]
+        state = cute_codegen_state(codegen)
+        if not (
+            bakes_tensor_shapes
+            and all(
+                wrapper_plan_bakes_tensor_shapes(plan) for plan in state.wrapper_plans
+            )
+        ):
+            # Runtime tensor layouts (either veto: this one, or the
+            # launcher's per plan) make the TMA coordinates 64-bit values,
+            # which the DSL hands to the bulk tensor prefetch (32-bit
+            # coordinates) unconverted, as it does not to TMA copies: NVVM
+            # then rejects the module ("Call parameter type does not match
+            # function signature! ...
+            # @llvm.nvvm.cp.async.bulk.tensor.prefetch.tile.2d(ptr %12, i64
+            # %201, i32 %232, ...)").
+            for prefetch in state.tma_l2_prefetches:
+                prefetch.body = [ast.Pass()]
         statements = lower_host_remainder_fills(
             statements, cute_codegen_state(codegen).remainder_fills
         )
-        statements = lower_host_sums(
-            host, statements, cast("str", fn.config.get(PAIRED_SUM_KEY, "off"))
-        )
+        layout = cast("str", fn.config.get(PAIRED_SUM_KEY, "off"))
+        if layout == EPILOGUE:
+            # The kernel computed these sums; no helper layout applies.
+            statements = lower_host_partial_sums(
+                statements, cute_codegen_state(codegen).partial_sums
+            )
+            layout = "off"
+        statements = lower_host_sums(host, statements, layout)
         statements = lower_host_zero_fills(host, statements, env, fn.config)
         fill_kernels: list[ast.AST] = []
-        if zero_fill_launches_apply(fn, env, fn.config):
+        dependent = zero_fill_launches_apply(fn, env, fn.config)
+        if dependent:
             # The zero fills that survive the elision launch as
             # dependent fill kernels ahead of this (``cute_pdl``)
             # kernel instead of memset nodes.
@@ -5200,10 +6174,41 @@ class CuteBackend(Backend):
                 kernel_name=fn.name,
                 compile_options=config_compile_options(fn.config),
             )
-        return statements, [*metadata, *fill_kernels]
+        # The unaligned operands' staging copies run in one pass through a
+        # copy kernel of their own instead of ``constant_pad_nd``.
+        statements, copy_kernels = lower_host_staged_copies(
+            host,
+            statements,
+            new_var=fn.new_var,
+            kernel_name=fn.name,
+            num_sm=env.config_spec.num_sm,
+            use_pdl=dependent,
+            compile_options=config_compile_options(fn.config),
+        )
+        return statements, [*metadata, *fill_kernels, *copy_kernels]
 
     def canonicalizes_reduction_loop_blocks(self) -> bool:
         return True
+
+    def nd_device_loop_args(self, state: CodegenState) -> list[object]:
+        # The native range converts floating operands toward zero. Its bounds
+        # must describe the same interval to tile masks and to tile.end.
+        args = list(state.ast_args)
+        for pos in (1, 2, 4):  # start, stop, optional step
+            if pos >= len(args):
+                continue
+            values, exprs = state.proxy_arg(pos), args[pos]
+            if not isinstance(values, (list, tuple)) or not isinstance(exprs, list):
+                continue
+            args[pos] = [
+                self.cast_ast(expr, torch.int32)
+                if isinstance(value, torch.Tensor)
+                and value.is_floating_point()
+                and isinstance(expr, ast.AST)
+                else expr
+                for value, expr in zip(values, exprs, strict=True)
+            ]
+        return args
 
     def prepare_device_loop(
         self,
@@ -5270,7 +6275,14 @@ class CuteBackend(Backend):
         self, fn: DeviceFunction, block_ids: list[int], config: Config
     ) -> TileStrategy:
         from ..per_thread_planning import plan_per_thread_loop_strategy
+        from .scalar_fragment_assertion import check_root_widths
+        from .scalar_fragment_assertion import requires_assertion_owner
 
+        if (
+            requires_assertion_owner()
+            and block_ids in fn.codegen.host_function.device_ir.grid_block_ids
+        ):
+            check_root_widths(block_ids, config)
         return plan_per_thread_loop_strategy(self, fn, block_ids, config)
 
     # -- thread layout and lane loops of the tile strategies -------------------
@@ -5293,6 +6305,19 @@ class CuteBackend(Backend):
         return True
 
     def reflattens_pointwise_tiles(self) -> bool:
+        # A flattened tile decodes each element's per-dim indices from its
+        # flat offset, so a partial access and a tile.index read stay per
+        # element.  The zero pad of [512, 23212] bf16 rows to 23923 columns,
+        # read at -355 + tile_x.index + 23212*tile_y.index, flattened with
+        # 8-wide packets:
+        #     for vec_lane_0_1 in cutlass.range_constexpr(8):
+        #         offsets_0_1 = lane_base_0_1 + cutlass.Int32(vec_lane_0_1)
+        #         indices_1 = offsets_0_1 % 23923   # tile_x.index
+        #         indices_0 = offsets_0_1 // 23923  # tile_y.index
+        #         ...  # the element's read, if 355 <= indices_1 < 23567
+        #     _cute_store_u16_vec(out0.iterator + cutlass.Int32(lane_base_0_1), ...)
+        # stores a packet at a time, where its [4, 256] tiles store element
+        # by element: rows of 23923 bf16 are not 16-byte aligned.
         return True
 
     def reduces_every_dim_one_at_a_time(self) -> bool:
@@ -5340,7 +6365,9 @@ class CuteBackend(Backend):
         # an extent that is a multiple of V.  The V-loop sink
         # (``cute/sink_vector_loops.py``) finds the constexpr V-loop by this
         # fact wherever it nests.
-        aligned = isinstance(begin, int) and begin == 0 and step in (None, 1)
+        from ..tile_strategy import _unit_grid_step
+
+        aligned = isinstance(begin, int) and begin == 0 and _unit_grid_step(step)
         fn.cute_state.lanes.vloop_sink_wrappers[wrapper.vec_lane_var] = (
             CuteVloopWrapperFact(
                 block_id=block_id,
@@ -5408,6 +6435,18 @@ class CuteBackend(Backend):
 
         check_lane_loop_nest(state)
 
+    def unroll_grid_lane_loops(
+        self, state: DeviceGridState, body: list[ast.AST]
+    ) -> list[ast.AST]:
+        from ..compile_environment import CompileEnvironment
+
+        runs = CompileEnvironment.current().config_spec.cute_register_run_blocks
+        if not runs or not state.lane_loops:
+            return body
+        from .lane_loops.run_lanes import unroll_register_runs
+
+        return unroll_register_runs(state, body, runs)
+
     def add_lane_nest_barriers(
         self,
         state: DeviceGridState,
@@ -5451,15 +6490,86 @@ class CuteBackend(Backend):
         demoted = False
         for context in strategy.lane_contexts_with_vec_stores():
             inside = None
-            if placement is not None:
+            component_scope: tuple[list[ast.AST], list[ast.AST]] = ([], [])
+            if placement is not None or state.component_lane_vars:
                 assert context.vloop is not None
                 lane_var = state.vec_wrapper_lane_var(context.vloop)
-                inside = statements_inside_loop(placement, lane_var)
+                if placement is not None:
+                    inside = statements_inside_loop(placement, lane_var)
+                component_scope = self._component_loop_statements(
+                    state, body, placement, lane_var
+                )
             if demote_reordered_tile_vec_stores(
-                context, strategy.fn, body, inside=inside
+                context,
+                strategy.fn,
+                body,
+                inside=inside,
+                component_scope=component_scope,
             ):
                 demoted = True
         return demoted
+
+    @staticmethod
+    def _component_loop_statements(
+        state: DeviceGridState,
+        body: list[ast.AST],
+        placement: list[ast.AST | LanePlacement] | None,
+        lane_var: str,
+    ) -> tuple[list[ast.AST], list[ast.AST]]:
+        """The statements of ``body`` that run inside every trace-time
+        component loop of the grid (``DeviceGridState.component_lane_vars``)
+        and those inside any, for the stores collected in ``lane_var``'s lane.
+
+        A store that names every component of a lane element appends once
+        per component, in component order, only inside each of those loops,
+        with the loops innermost in the nest and right inside ``lane_var``'s
+        V-loop, as they were when the store was lowered, and walking their
+        components upwards: a reverse scan over a component tile runs its
+        loop from the last component down
+        (``DeviceGridState.reversed_lane_vars``), which would fill the list
+        against the order its flush stores.  A loop the body no longer reads
+        is not materialized and holds nothing.
+        """
+        from .lane_loops.placement import statements_inside_loop
+
+        lanes = state.component_lane_vars
+        if not lanes:
+            return [], []
+        nest = [name for name, _extent in state.lane_loops]
+        depth = len(nest) - len(lanes)
+        ordered = (
+            depth >= 1
+            and set(nest[depth:]) == lanes
+            and nest[depth - 1] == lane_var
+            and not lanes & state.reversed_lane_vars
+        )
+        if placement is None:
+            needed, _setup, spliced = state._live_lane_setup(body)
+            live = [
+                lane
+                for lane in lanes
+                if state._lane_loop_is_live(lane, needed, spliced)
+            ]
+            every = list(body) if ordered and len(live) == len(lanes) else []
+            return every, list(body) if live else []
+        inside = [statements_inside_loop(placement, lane) for lane in sorted(lanes)]
+        some: list[ast.AST] = []
+        for statements in inside:
+            some.extend(
+                statement
+                for statement in statements
+                if not any(statement is other for other in some)
+            )
+        every = [
+            statement
+            for statement in inside[0]
+            if ordered
+            and all(
+                any(statement is other for other in statements)
+                for statements in inside[1:]
+            )
+        ]
+        return every, some
 
     def demote_loop_tile_vec_stores(
         self, strategy: TileStrategy, block_ids: list[int]

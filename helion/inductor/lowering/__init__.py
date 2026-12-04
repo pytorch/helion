@@ -1,0 +1,49 @@
+"""Lowerings helion.inductor puts in torch._inductor.lowering.user_lowerings,
+which Inductor consults before its own (one returning None falls back to
+them).
+
+register_mm() and register_bmm() act where HelionChoices is the compile's
+choices, the lowerings of register_lowerings() where cuda_backend is
+"helion" on a CUDA device; each hands the op to the entry it replaced (a
+user's lowering, or none, which leaves the op to Inductor's own) wherever it
+declines."""
+
+from __future__ import annotations
+
+import functools
+
+from torch._inductor import lowering as inductor_lowering
+
+from .max_pool_gradient import SCATTER_ADD
+from .max_pool_gradient import lowering_of_max_pool_gradient
+from .mm import register_bmm
+from .mm import register_mm
+from .reduction_order import REDUCTIONS
+from .reduction_order import reduce_in_memory_order
+from .transposed_pads import PAD
+from .transposed_pads import lowering_of_pads
+
+__all__ = ["register_bmm", "register_lowerings", "register_mm"]
+
+
+def register_lowerings() -> None:
+    """Replace the user_lowerings entry of aten.scatter_add, of each
+    reduction of REDUCTIONS and of aten.constant_pad_nd with the lowering
+    that wraps it, once: registering again (helion.inductor._register() runs
+    again in tests) keeps the one wrapper, where wrapping it would apply it
+    twice (reduce_in_memory_order() would permute its input twice, which
+    undoes a swap of two dims, the [0, 1, 3, 2] of an H/W-swapped tensor)."""
+    for op, wrap in [
+        (SCATTER_ADD, lowering_of_max_pool_gradient),
+        *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
+        (PAD, lowering_of_pads),
+    ]:
+        current = inductor_lowering.user_lowerings.get(op)
+        if not getattr(current, _WRAPPER, False):
+            lowering = wrap(current)
+            setattr(lowering, _WRAPPER, True)
+            inductor_lowering.user_lowerings[op] = lowering
+
+
+# Marks the user lowerings register_lowerings() installed.
+_WRAPPER = "_helion_lowering"

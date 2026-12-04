@@ -14,7 +14,10 @@ epilogue-issued TMA ring (``_epi_tma_aux_values``), and a grid with fewer
 128x128 tiles than SMs takes the 128-row pair seed with the fewest waves
 (``_small_grid_pair_default``). Plain GEMMs only the edge + K-tail family
 runs (a 16-bit K tail on whole M and N tiles, or a K tail with ragged M and
-N) take that family's plain pair seed. A small grid no pair serves takes a
+N) take that family's plain pair seed. A small grid no pair serves takes the
+persistent one-CTA small-grid tile where one side is skinny and the tile
+fills at least half the SMs, or 0.4 of them with a small N's zero-filled
+tile on the narrowest one-CTA tile (``_small_grid_one_cta_default``), else a
 one-CTA 64x64 tile, split over a long K loop (``_split_k_default``). A
 transcendental epilogue, or an exact-shape operand on the register loads
 over a CTA pair's short K loop, runs two epilogue warp groups (three over a
@@ -34,6 +37,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
+
+import torch
 
 from ....._utils import cdiv
 from .....runtime.config import Config
@@ -63,12 +68,17 @@ from ...tcgen05_constants import TCGEN05_AUX_LOAD_PLACEMENT_PRE_ACC_WAIT
 from ...tcgen05_constants import TCGEN05_AUX_PREFETCH_SUBTILES_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_AUX_STAGE_COUNT_DEFAULT
 from ...tcgen05_constants import TCGEN05_AUX_STAGES_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_CONFIG_KEY
+from ...tcgen05_constants import TCGEN05_C_STORE_MODE_DIRECT
 from ...tcgen05_constants import TCGEN05_EPI_SUBTILE_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_EPI_TMA_AUX_STAGE_COUNT_CHOICES
 from ...tcgen05_constants import TCGEN05_EPI_WARP_GROUPS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_FLAT_ROLE_COORDINATES_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
 from ...tcgen05_constants import TCGEN05_MANY_SMALL_BATCHES
+from ...tcgen05_constants import TCGEN05_ONE_CTA_MIN_BLOCK_M
+from ...tcgen05_constants import TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N
 from ...tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_SPLIT_K_MIN_SLICE_K_TILES
 from ...tcgen05_constants import TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY
@@ -81,8 +91,6 @@ from ...tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
-
-    import torch
 
     from .....autotuner.config_spec import ConfigSpec
     from .....runtime.config import PidTypeLiteral
@@ -172,6 +180,23 @@ _SPLIT_K_MAX_CTAS_PER_SM = 3
 # The shortest K loop (in k-blocks) the split-K default splits; see
 # ``_split_k_default``.
 _SPLIT_K_MIN_K_TILES = 32
+# The fraction of the SMs from which the small-grid default runs the one-CTA
+# persistent tile over the split-K tile, the lower fraction from which it runs
+# a small N's zero-filled tile on the narrowest one-CTA tile (which no tile
+# outgrows), and the N tile from which that tile stores through SMEM and TMA
+# (``_small_grid_one_cta_default``).
+_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION = 0.5
+_SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION = 0.4
+_SMALL_GRID_ONE_CTA_TMA_STORE_MIN_BN = 32
+# The L2 grouping of that tile where several of its N tiles share rows.
+_SMALL_GRID_ONE_CTA_L2_GROUPING = 4
+# The longest M or N the one-CTA small-grid default takes as the skinny side,
+# and the fewest whole K packets it streams.
+_SMALL_GRID_ONE_CTA_MAX_SKINNY_EXTENT = 64
+_SMALL_GRID_ONE_CTA_MIN_K_TILES = 16
+# The K packet of the single-CTA aligned-N tile that default takes: the
+# deepest AB ring (``_small_grid_one_cta_default``).
+_SMALL_GRID_ONE_CTA_ALIGNED_N_BLOCK_K = 64
 # A candidate replaces the FFI default only below this fraction of its cost.
 _FFI_REPLACEMENT_MARGIN = 0.9
 
@@ -327,6 +352,11 @@ def _promoted_values(seed: Config) -> dict[str, Any]:
     return values
 
 
+# The fewest K rows a short K loop's cp.async-A ring keeps in flight
+# (``_cp_async_a_default``): four 16-deep k-blocks.
+_CP_ASYNC_A_SHORT_K_MIN_ROWS = 64
+
+
 class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
     name = "cute_tcgen05_default_tile"
     backend = "cute"
@@ -372,6 +402,42 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         return Config(**values)
 
     @staticmethod
+    def _batched_aligned_n_default(state: CuteTcgen05Config) -> Config | None:
+        """The 16-bit pair at the clipped aligned width a batch of matrices
+        runs best (``facts.batched_aligned_n_lead``), at its deepest AB ring
+        and batches slowest (``facts._dense_aligned_n_proved_plans``), where
+        the batched pair-tile model prices it
+        ``TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN`` ahead of every reference width
+        (the power-of-two ones and the aligned widths that divide N) in the
+        regime that model was measured in: an HBM-bound tile at a width the
+        seeds take (``dense_aligned_n.batched_aligned_n_default_tile``, the
+        tiles the lead ranks). The family pins its own CTA
+        pair (``tcgen05_cluster_m=2`` with ``tcgen05_tile_n``), which the
+        search samples whatever its power-of-two pairs' cluster choices.
+        bf16 32 x [128, 4096] transposed products of K = 4096
+        (out[i].T of 32 x 4096x128x4096) run 832 tiles of 128x160, 10.95
+        waves of 76 pairs (modeled 1.019 ahead of 128- and 256-wide tiles):
+        GB300, one process, in us (burst / sustained), the 160-wide pair at
+        twelve AB stages 165.85 / 165.04 (QuACK 165.47 / 164.60, cuBLAS
+        168.41 / 166.51), at eight 175.93 / 175.06, the 256-wide pair 168.91
+        / 166.66; the one-CTA 128x128 tile the default took before was not
+        timed. A compute-bound tile stays with the generic choice below, as
+        the rank-2 aligned-N seeds take a clipped width only from
+        ``TCGEN05_ALIGNED_N_CLIPPED_MIN_GAIN``."""
+        lead = facts.batched_aligned_n_lead(state)
+        if lead is None or lead[1] < TCGEN05_BATCHED_PAIR_TILE_MIN_GAIN:
+            return None
+        plan = next(facts._dense_aligned_n_proved_plans(state, lead[0]), None)
+        if plan is None:
+            return None
+        values, proved = plan
+        return Config(
+            **_promoted_values(
+                Config.from_dict(values | {"tcgen05_ab_stages": proved.max_ab_stages})
+            )
+        )
+
+    @staticmethod
     def _edge_k_tail_default(state: CuteTcgen05Config) -> Config | None:
         """The edge + K-tail family's plain pair seed (CLC-persistent where
         the CLC search is enabled, else static persistent): a K tail on whole
@@ -395,7 +461,19 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         streams all of B, so 30522x128x32768 with ``x.T`` as A read 1.9 GB of
         B beside the 2 GB A on 239 128-row tiles and half that on 120 paired
         ones (0.93 -> 1.00 of the ATen GEMM). The flat SIMT base default ran
-        0.24, the staged (transposing) copy of A 0.54.
+        0.24, the staged (transposing) copy of A 0.54. A batched GEMM counts
+        the tiles of all its matrices, and a K tail rides one more k-block.
+
+        A short K loop keeps about a quarter of it in flight: where the
+        64-deep ring would ask for half the K loop or more at once, the ring
+        holds max(64, K / 4) K rows instead (16-deep k-blocks on four stages
+        at 64 rows). Every one-tile CTA asking for its whole K loop starts its
+        first MMA behind every other CTA's last rows. GB300, bf16 M = 196
+        (392-byte A rows), 256-row tiles, of stock Inductor (Triton), K rows
+        in flight / result: 768 x 196x64x196 64 (bk 16 ab 4) 1.096, 256 (bk
+        64 ab 4) 0.82; 768 x 196x128x196 64 1.052, 256 0.90; 256 x 196x64x512
+        128 (bk 64 ab 2) 1.131, 256 1.054; 128 x 196x64x1024 keeps the
+        deepest ring, 256 rows 1.335 (64: 0.995).
         """
         spec = env.config_spec
         state = spec._cute_tcgen05_config
@@ -404,21 +482,33 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             return None
         m, n, k = cast("tuple[int, int, int]", extents)
         bk = TCGEN05_CP_ASYNC_A_BLOCK_K
-        bn = 256 if n > 128 else 128
-        paired_tiles = cdiv(m, 2 * TCGEN05_CP_ASYNC_A_TILE_M) * cdiv(n, bn)
+        # the narrowest power-of-two width covering N up to 128, 256 past it
+        bn = 256 if n > 128 else 128 if n > 64 else 64
+        paired_tiles = (
+            state.matmul_leading_work_multiplier
+            * cdiv(m, 2 * TCGEN05_CP_ASYNC_A_TILE_M)
+            * cdiv(n, bn)
+        )
         bm = (
             2 * TCGEN05_CP_ASYNC_A_TILE_M
             if 4 * paired_tiles >= 3 * state.device_sm_count
             and repair.cp_async_a_paired_rows_allowed(state)
             else TCGEN05_CP_ASYNC_A_TILE_M
         )
-        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
         stages = smem.max_ab_stages_that_fit(state, bm=bm, bn=bn, bk=bk, cluster_m=1)
+        ab_stages = min(stages, cdiv(k, bk))
+        if 2 * ab_stages * bk >= k:
+            rows = max(_CP_ASYNC_A_SHORT_K_MIN_ROWS, k // 4)
+            if rows <= _CP_ASYNC_A_SHORT_K_MIN_ROWS:
+                # the shallowest k-block the A layout takes, four of them at 16
+                bk = max(16, state.cp_async_a_min_block_k)
+                ab_stages = max(2, _CP_ASYNC_A_SHORT_K_MIN_ROWS // bk)
+            else:
+                ab_stages = max(2, min(ab_stages, rows // bk))
+        block_sizes = facts._matmul_seed_block_sizes(state, bm=bm, bn=bn, bk=bk)
         if block_sizes is None or stages < 2 or "flat" not in spec.allowed_pid_types:
             return None
-        return _one_cta_config(
-            block_sizes, pid_type="flat", ab_stages=min(stages, k // bk)
-        )
+        return _one_cta_config(block_sizes, pid_type="flat", ab_stages=ab_stages)
 
     @staticmethod
     def _epi_tma_aux_values(
@@ -427,7 +517,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         """A whole-tile pair's exact-shape auxiliary operands staged through
         the epilogue-issued TMA ring (``epi_tma``), on the widest N tile
         whose AB ring keeps ``_EPI_TMA_MIN_AB_STAGES`` beside it, or ``None``
-        where none does.
+        where none does. A grid whose CTAs each run one tile needs no more
+        than the tile's K loop, where the search repair caps the AB ring
+        (``repair.one_tile_ab_stage_cap``: bf16 2048x2048x192 + residual
+        keeps its 64 256x256 pairs at three stages).
 
         Register (SIMT) loads leave each exact-shape operand's global latency
         on every epilogue subtile. B200, of the ATen GEMM, SIMT -> ``epi_tma``:
@@ -458,12 +551,18 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             normalized: dict[str, Any], block_sizes: list[object], min_ab_stages: int
         ) -> bool:
             """Whether the search fixups (``_normalize_epi_tma``) kept the
-            ring and the tile, with ``min_ab_stages`` AB stages beside it."""
+            ring and the tile, with ``min_ab_stages`` AB stages beside it, or
+            the whole K loop where each CTA runs one tile and the repair
+            caps the AB ring there (``repair.one_tile_ab_stage_cap``)."""
+            one_tile_cap = repair.one_tile_ab_stage_cap(
+                state, {**normalized, "tcgen05_ab_stages": min_ab_stages}
+            )
             return (
                 normalized.get(TCGEN05_AUX_LOAD_MODE_CONFIG_KEY)
                 == TCGEN05_AUX_LOAD_MODE_EPI_TMA
                 and normalized["block_sizes"] == block_sizes
-                and cast("int", normalized["tcgen05_ab_stages"]) >= min_ab_stages
+                and cast("int", normalized["tcgen05_ab_stages"])
+                >= (min_ab_stages if one_tile_cap is None else one_tile_cap)
             )
 
         # The narrower pair tile where the 256x256 one keeps too few AB
@@ -537,11 +636,13 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         and 1152x1152x1024 37 -> 12 us on the 128x128 pair's two, against
         ATen's 27 and 10.8 us).
 
-        The pairs are the paired-pipeline seeds (and, on the ragged edge
-        family, its 128x128 edge pairs): the allocation proof validates
-        them, not the ``cluster_m=2`` search projection, so the default takes
-        them where the cluster search stays at one CTA, as the autotuner's
-        initial population does. On ties the bias row loaded before the
+        The pairs are the paired-pipeline seeds (and the 128x128 pairs of
+        the ragged edge family and of the one-wave family, whose seed runs
+        bf16 1000x1024x4096 at 8.3 us against cuBLAS's 7.7 on GB300, where
+        the flat base default's 128x16 tile ran 83): the allocation proof
+        validates them, not the ``cluster_m=2`` search projection, so the
+        default takes them where the cluster search stays at one CTA, as the
+        autotuner's initial population does. On ties the bias row loaded before the
         accumulator wait (``pre_acc_wait``) wins: one tile per CTA reads it
         once (128x9216x4096 + bias: 24.1 -> 23.2 us)."""
         state = env.config_spec._cute_tcgen05_config
@@ -588,19 +689,185 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         return Config(**values)
 
     @staticmethod
+    def _small_grid_one_cta_default(
+        env: CompileEnvironment, m: int, n: int, k: int
+    ) -> Config | None:
+        """The persistent one-CTA small-grid seed
+        (``seeds._small_grid_seed_configs``: a 64- or 128-row tile 8 to 64
+        columns wide, the widest K packet, an AB ring as deep as SMEM
+        holds), or the single-CTA aligned-N seed of a 64-row M at its
+        first-ranked width and the 64-wide K packet
+        (``seeds.one_cta_aligned_n_seed_configs``), with the most CTAs
+        within one wave, where it fills at least
+        ``_SMALL_GRID_ONE_CTA_MIN_SM_FRACTION`` of the SMs, or
+        ``_SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION`` of them with a
+        small N's zero-filled tile on the narrowest tile (64 x 8,
+        ``facts.small_n_persistent_zero_fill_tile``); narrow tiles store
+        directly from registers (the seeds' direct-store twin). A skinny
+        GEMM (decode, or the transposed product helion.inductor lowers for
+        a skinny M) streams its wide operand once with every SM's ring
+        full, where the split-K default's flat 64x64x64 tile keeps four
+        64-deep stages in flight and adds the exchange.
+
+        GB300, bf16, of the fastest cuBLASLt algorithm (CUDA graphs, PDL):
+        64x4096x4096 as written: 64x32x128 x 8 stages, 128 CTAs, 8.1 us
+        against cuBLAS's 7.9; the split-K default (64x64x64, four slices)
+        12.1 us. 16x4096x4096 transposed (4096x16x4096): 64x8x128 x 11
+        stages, 128 CTAs, 7.5 us against cuBLASLt's 8.7 (split-K 128x16 tiles
+        and a reduction kernel); the split-K default 10.1 us. The other
+        tiles of one wave: 16x6144x4096 transposed on 96 CTAs of 64x16x128,
+        9.7 us against 9.9 (the split-K default 11.7); 16x14336x4096 on 112
+        of 128x16x128, 19.4 against 19.1 (22.6). A grid below half the SMs
+        keeps the split-K default, whose slices fill them, except a small
+        N's narrowest tile over 0.4 of them: the decode GEMV computed
+        transposed, 4096x1x4096 on 64 CTAs of 64x8x128 x 11 stages, 7.6 us
+        sustained against cuBLASLt's 7.7 (the split-K default 9.6)."""
+        state = env.config_spec._cute_tcgen05_config
+        if (
+            not surface.split_k_admissible_choices(state)
+            or state.matmul_input_dtype not in (torch.float16, torch.bfloat16)
+            or state.exact_shape_aux_kernel_detected
+        ):
+            # Only where the split-K default applied (an unbatched static
+            # plain GEMM body), over the 16-bit operands measured; an
+            # exact-shape epilogue operand keeps the split-K default's flat
+            # tile, the only small-grid tile measured with one.
+            return None
+        if min(m, n) > _SMALL_GRID_ONE_CTA_MAX_SKINNY_EXTENT:
+            # Two wide operands: a narrow tile multiplies the operand traffic
+            # each SM pulls through L2 (256x512x196608 on 64x16 tiles reads
+            # 80 rows per 64x16 outputs of every K step) where the split-K
+            # default's square tiles read 128 rows per 64x64.
+            return None
+        fragments = facts._matmul_block_fragments(state)
+        if fragments is None:
+            return None
+        widest_bk = fragments[2].high
+        best: tuple[tuple[int, int, int, int], Config] | None = None
+        for seed in seeds._small_grid_seed_configs(state):
+            values = seed.config
+            view = _promotable_seed_view(state, values)
+            if view is None:
+                continue
+            blocks, m_index, n_index, k_index = view
+            bm, bn, bk = blocks[m_index], blocks[n_index], blocks[k_index]
+            if not (
+                isinstance(bm, int) and isinstance(bn, int) and isinstance(bk, int)
+            ):
+                continue
+            if bk != widest_bk or k % bk or k // bk < _SMALL_GRID_ONE_CTA_MIN_K_TILES:
+                # (a K loop the widest packet does not tile whole, or a short
+                # one, keeps the split-K default's flat tile, whose edges and
+                # slices that default proves)
+                continue
+            direct = (
+                values.get(TCGEN05_C_STORE_MODE_CONFIG_KEY)
+                == TCGEN05_C_STORE_MODE_DIRECT
+            )
+            if direct != (bn < _SMALL_GRID_ONE_CTA_TMA_STORE_MIN_BN):
+                # one store mode per tile: register-direct up to 16 columns
+                # (4096x16x4096 on 64x8 tiles: 7.5 us direct, 7.6 through
+                # TMA; on 64x16 tiles 7.8 and 7.9)
+                continue
+            ctas = cdiv(m, bm) * cdiv(n, bn)
+            one_wave = ctas <= state.device_sm_count
+            # (on equal grids the wider N tile, whose CTAs share fewer rows
+            # of the wide operand: 6144x16x4096 on 96 CTAs of 64x16 reads
+            # each weight row once, on 96 CTAs of 128x8 twice)
+            key = (int(one_wave), ctas if one_wave else -ctas, bn, bm)
+            if best is None or key > best[0]:
+                best = (key, seed)
+        for seed in seeds.one_cta_aligned_n_seed_configs(state, limit=1):
+            # The single-CTA aligned-N tile of a 64-row M at the width whose
+            # grid ranks first (``facts._one_cta_aligned_n_widths``): bf16
+            # 64x14336x4096 runs one wave of 150 CTAs of 64x96, where no
+            # power-of-two seed has a one-wave grid (64x64: 224 CTAs) and
+            # the split-K default ran its flat tile. Its deep ring takes the
+            # 64-wide K packet: GB300, in one process, 64x96x64 at ten
+            # stages 20.0 us, 64x96x128 at five 20.2.
+            values = seed.config
+            view = _promotable_seed_view(state, values)
+            if view is None:
+                continue
+            blocks, m_index, _n_index, k_index = view
+            bm, bk = blocks[m_index], blocks[k_index]
+            width = values[TILE_N_KEY]
+            if not (
+                isinstance(bm, int) and isinstance(bk, int) and isinstance(width, int)
+            ):
+                continue
+            if (
+                bk != _SMALL_GRID_ONE_CTA_ALIGNED_N_BLOCK_K
+                or k % bk
+                or k // bk < _SMALL_GRID_ONE_CTA_MIN_K_TILES
+            ):
+                continue
+            ctas = cdiv(m, bm) * cdiv(n, width)
+            one_wave = ctas <= state.device_sm_count
+            key = (int(one_wave), ctas if one_wave else -ctas, width, bm)
+            if best is None or key > best[0]:
+                best = (key, seed)
+        if best is None:
+            return None
+        (one_wave, ctas, bn, bm), seed = best
+        if not one_wave:
+            return None
+        if ctas < _SMALL_GRID_ONE_CTA_MIN_SM_FRACTION * state.device_sm_count and not (
+            # A small N's zero-filled tile on the narrowest one-CTA tile (64
+            # rows by 8 columns): no tile adds CTAs, and over a grid of
+            # ``_SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION`` of the SMs the
+            # split's slices pay their exchange without outrunning the deep
+            # ring. A decode GEMV computed transposed (bf16 4096x1x4096,
+            # K-major b; GB300, CUDA graphs, sustained, cuBLASLt 7.65 us): 64
+            # CTAs of the persistent [64, 8, 128] tile on eleven AB stages
+            # 7.57 us, the split-K default (64 x 8 x 64, four K slices) 9.59;
+            # 4096x1x14336 20.60 against 23.22 (cuBLASLt 20.57).
+            facts.small_n_persistent_zero_fill_tile(state)
+            and bm == TCGEN05_ONE_CTA_MIN_BLOCK_M
+            and bn == facts._tcgen05_min_block_n(state)
+            and ctas
+            >= _SMALL_GRID_ONE_CTA_NARROWEST_MIN_SM_FRACTION * state.device_sm_count
+        ):
+            return None
+        values = _promoted_values(seed)
+        spec = env.config_spec
+        if (
+            cdiv(n, bn) > 1
+            and cdiv(m, bm) > _SMALL_GRID_ONE_CTA_L2_GROUPING
+            and state.matmul_block_ids is not None
+        ):
+            # CTAs whose tiles share rows of the wide operand walk side by
+            # side, so the row slab streams from HBM once: 4096x16x14336 on
+            # 128 CTAs of 64x8, row-major (l2_groupings=[1]) 25.4 us, grouped
+            # by four rows 20.9 (two or eight: 20.8, 21.0); 4096x16x4096 8.5
+            # against 7.5.
+            groupings: list[object] = list(
+                values.get("l2_groupings") or [1] * len(spec.l2_groupings)
+            )
+            groupings[
+                spec.l2_groupings.block_id_to_index(state.matmul_block_ids[0])
+            ] = _SMALL_GRID_ONE_CTA_L2_GROUPING
+            values["l2_groupings"] = groupings
+        return Config(**values)
+
+    @staticmethod
     def _split_k_default(
         env: CompileEnvironment, m: int, n: int, k: int
     ) -> Config | None:
-        """A small grid no 128-row pair serves (a 64-row M, a K tail the
-        pair families do not take, a K loop past the pairs' envelope): the
+        """A small grid no 128-row pair serves (a 32-row M, a K tail the
+        pair families do not take, a K loop past the pairs' envelope) and no
+        persistent one-CTA tile takes (``_small_grid_one_cta_default``): the
         flat one-CTA 64x64x64 tile at four AB stages (as many as K holds, at
         least two), splitting K (``tcgen05_split_k``) over a K loop of at
         least ``_SPLIT_K_MIN_K_TILES`` k-blocks into the most slices of at
         least four k-blocks whose CTAs three per SM hold; unsplit over a
-        shorter loop, where no split qualifies, or where the tiles cannot
+        shorter loop, where no split qualifies, on a tile narrower than the
+        tcgen05 MMA's N (``_tcgen05_min_block_n``), or where the tiles cannot
         split (``split_k_tiles_supported``: whole tiles only without the
-        flat-edge TMA path). A kernel off the split-K search surface
-        (``split_k_search_choices``) keeps the base default. Each axis takes
+        flat-edge TMA path). A kernel off the split-K surface
+        (``split_k_admissible_choices``) keeps the base default; under
+        ``split_k_reduction="none"`` (``split_k_search_choices`` empty) the
+        tile runs unsplit. Each axis takes
         the 64 nearest its block-size range (a narrower N its width, a pinned
         K block its depth), and the slices are counted on that tile.
 
@@ -622,10 +889,10 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         state = spec._cute_tcgen05_config
         choices = surface.split_k_search_choices(state)
         fragments = facts._matmul_block_fragments(state)
-        # Off the split-K search surface (a body past one plain store, a
-        # leading passthrough axis: ``split_k_search_choices``) the kernel
-        # keeps the base default.
-        if not choices or fragments is None:
+        # Off the split-K surface (a body past one plain store, a leading
+        # passthrough axis: ``split_k_admissible_choices``) the kernel keeps
+        # the base default.
+        if not surface.split_k_admissible_choices(state) or fragments is None:
             return None
         # The slices are counted on the tile that runs: 64 on each axis,
         # within its block-size range (a narrow N tiles at its width).
@@ -644,11 +911,14 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             < ab_stages
         ):
             return None
-        # A short K loop, or ragged tiles off the flat-edge TMA path
-        # (``split_k_tiles_supported``), runs the tile unsplit.
+        # A short K loop, a tile narrower than the tcgen05 MMA's N (a
+        # small-N GEMM's scalar fallback, which codegen does not split), or
+        # ragged tiles off the flat-edge TMA path (``split_k_tiles_supported``)
+        # runs the tile unsplit.
         tiles = cdiv(m, bm) * cdiv(n, bn)
         splittable = (
             k_tiles >= _SPLIT_K_MIN_K_TILES
+            and bn >= facts._tcgen05_min_block_n(state)
             and surface.split_k_tiles_supported(state, bm=bm, bn=bn, bk=bk)
         )
         split = max(
@@ -683,7 +953,8 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         whose store merges heads (``radix``: the proved layout and the
         element size): 128 rows (64 where M is not whole in them) by the
         widest of 256, 128, 64 or 32 columns dividing N, else the narrowest
-        power of two holding N up to 128 columns, else 128 (a head merge's:
+        power of two holding N up to 128 columns, else 128 (at most 64 where
+        the search caps N there: ``one_row_tile_narrow_n``; a head merge's:
         the widest tile partitioning its layout whose store boxes sit inside
         its runs, ``RadixStoreLayout.one_cta_tile``), the deepest of 64-,
         32- or 16-deep k-blocks dividing K, else 64 (32 below 64); flat with
@@ -694,9 +965,11 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         The base default ran a 64x16 tile; B200, Inductor corpus, of the ATen
         GEMM (many batches of one or two tiles each): 1024 x 256x64x256
         + scale 1.09 (persistent: 1.08), 3072 x 128x64x128 1.35 (1.08),
-        3072 x 64x128x128 1.40 (1.19); eight k-blocks, 64x256 tiles:
-        384 x 64x512x512 flat 1.00 (four AB stages 0.93, two CTAs fit an SM
-        at two), persistent 1.03, 192 x 64x512x512 1.07. A head merge takes
+        3072 x 64x128x128 1.40 (1.19); eight k-blocks, 64x256 tiles over a
+        row-major A (an M-major one takes 64-wide tiles there,
+        ``search_plan.tcgen05_one_row_tile_batched_narrow_n``): 384 x
+        64x512x512 flat 1.00 (four AB stages 0.93, two CTAs fit an SM at
+        two), persistent 1.03, 192 x 64x512x512 1.07. A head merge takes
         it on small grids too, where the 128-row pairs render no radix store
         subtile; a plain narrow GEMM's small grid keeps the pairs' deep rings
         (32 x 128x64x4096: 18.8 us against 31.4 us here)."""
@@ -725,6 +998,9 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
                 (cols for cols in (256, 128, 64, 32) if n % cols == 0),
                 max(32, 1 << (n - 1).bit_length()) if n <= 128 else 128,
             )
+            if state.one_row_tile_narrow_n:
+                # the search's N ceiling for these products: 64-wide tiles
+                bn = min(bn, TCGEN05_ONE_ROW_TILE_BATCHED_BLOCK_N)
             tile = (bm, bn)
         if tile is None:
             return None
@@ -1054,6 +1330,13 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if extents is None or not all(isinstance(v, int) and v > 0 for v in extents):
             return None
         m, n, k = cast("tuple[int, int, int]", extents)
+        unit_n = seeds.batched_unit_n_seed_configs(state)
+        if unit_n:
+            # A batched single column (a decode bmm computed transposed): its
+            # flat 128 x 32 tile on an AB ring as deep as the K loop up to
+            # four stages (``seeds.batched_unit_n_seed_configs``), where the
+            # narrow default keeps two.
+            return Config(**_promoted_values(unit_n[0]))
         batch = state.matmul_leading_work_multiplier
         small_grid = batch * cdiv(m, 128) * cdiv(n, 128) < state.device_sm_count
         # A batch of one still proves its batch mode (``((1, 0),)``), and its
@@ -1076,14 +1359,25 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         if small_grid:
             # Fewer 128x128 tiles than SMs: the 128-row pair with the fewest
             # waves, then the most CTAs (``_small_grid_pair_default``); where
-            # no pair serves, the one-CTA tile splitting K.
+            # no pair serves, the persistent one-CTA tile of a skinny GEMM
+            # (``_small_grid_one_cta_default``), else the one-CTA tile
+            # splitting K.
             pair = cls._small_grid_pair_default(env, m, n, k, batch)
-            return pair if pair is not None else cls._split_k_default(env, m, n, k)
+            if pair is not None:
+                return pair
+            one_cta_tile = cls._small_grid_one_cta_default(env, m, n, k)
+            if one_cta_tile is not None:
+                return one_cta_tile
+            return cls._split_k_default(env, m, n, k)
+        batched_aligned_n = cls._batched_aligned_n_default(state)
+        if batched_aligned_n is not None:
+            return batched_aligned_n
         constraints = state.cluster_m2_search_constraints
         if (
             constraints is not None
             and constraints.allow_edge_k_tail_family
             and state.dense_gemm_facts is not None
+            and state.dense_gemm_facts.batch is None
             and state.dense_gemm_facts.plain_epilogue
         ):
             # The edge + K-tail family proves its own schedule (no paired-
@@ -1110,11 +1404,18 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
         best: tuple[tuple[float, int, int], Config, int] | None = None
         best_tile = (0, 0, 0)
         one_cta = cls._one_cta_candidates(env, m, n, k)
+        dense = state.dense_gemm_facts
         for seed in [
             *seeds.autotune_seed_configs(state),
             *one_cta,
             *cls._pair_m_edge_candidate(env, m, n, k),
-            *seeds.dense_aligned_n_seed_configs(state),
+            # (a batch's aligned widths are the default's only in the regime
+            # the batched model was measured in: ``_batched_aligned_n_default``)
+            *(
+                seeds.dense_aligned_n_seed_configs(state)
+                if dense is None or dense.batch is None
+                else ()
+            ),
         ]:
             values: dict[str, Any] = seed.config
             view = _promotable_seed_view(state, values)
@@ -1129,6 +1430,13 @@ class CuteTcgen05DefaultTileHeuristic(AutotunerHeuristic):
             if width:
                 bn = width
                 efficiency = _aligned_n_efficiency(cluster_m, bm, width)
+            elif bn > n:
+                # A power-of-two tile wider than N (a 16-bit N between 128
+                # and 256 searches the 256-wide aligned carrier) stores
+                # predicated SIMT rows instead of its TMA box: bf16
+                # 32768x192x192 with a bias row ran its (256, 256) pair at
+                # 73.3 us against the flat (128, 16) tile's 24.0 (GB300).
+                continue
             else:
                 efficiency = _TILE_EFFICIENCY.get((cluster_m, bm, bn))
             if (

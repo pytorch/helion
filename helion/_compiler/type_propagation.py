@@ -15,6 +15,7 @@ import sympy
 import torch
 from torch._dispatch.python import enable_python_dispatcher
 from torch._dynamo.convert_frame import compile_lock
+from torch.utils._pytree import tree_leaves
 
 from .. import exc
 from .. import language as language_module
@@ -927,6 +928,19 @@ class TypePropagation(ast.NodeVisitor):
             raise exc.NestedKernelCallsNotSupported
 
         if (
+            self.device_loop_depth == 0
+            and isinstance(func, CallableType)
+            and is_api_func(func.value)
+            and any(keyword.arg is None for keyword in node.keywords)
+        ):
+            # Host code generation binds an API call's keywords by name; device
+            # code (WalkDeviceAST.visit_Call) expands ``**`` itself.
+            raise exc.InvalidAPIUsage(
+                f"hl.{func.value.__name__}() does not accept ** keyword unpacking "
+                "in host code: pass its arguments directly in the call instead."
+            )
+
+        if (
             isinstance(func, CallableType)
             and self.origin().is_device()
             and (replacement := get_device_func_replacement(func.value))
@@ -1351,6 +1365,8 @@ class TypePropagation(ast.NodeVisitor):
                 self.device_loop_count += 1
                 if len(ExtendedAST.current()) != 1:
                     raise exc.NestedGridLoop
+                assert isinstance(call_node, ast.Call)
+                self._check_root_tensor_bounds(call_node, fn.__name__)
 
         env = CompileEnvironment.current()
         outer_root_id = env.typing_root_id
@@ -1375,6 +1391,43 @@ class TypePropagation(ast.NodeVisitor):
         self.device_loop_depth -= device_loop
         env.typing_root_id = outer_root_id
         return NoType(origin=self.origin())
+
+    def _check_root_tensor_bounds(self, call: ast.Call, api_name: str) -> None:
+        """Refuse a tensor in a root loop's range that no host name holds.
+
+        The kernel loads a root loop's tensor bound (or ``hl.grid`` step) from
+        a kernel argument, which the launch passes by the host name that holds
+        the tensor: a kernel argument, a global, a host variable or an element
+        of one.  Call this once ``set_local_types`` has named the host
+        variables.  A tensor computed inside the loop call, as in
+        ``hl.tile(b[0])``, has no such name, and code generation would fail.
+        """
+        tensor_to_origin = self.func.tensor_to_origin
+        for arg in [*call.args, *(keyword.value for keyword in call.keywords)]:
+            if isinstance(arg, ast.Starred):
+                arg = arg.value
+            assert isinstance(arg, ExtendedAST) and arg._type_info is not None
+            for value in tree_leaves(arg._type_info.proxy()):
+                if not isinstance(value, torch.Tensor) or value in tensor_to_origin:
+                    continue
+                source = next(
+                    (
+                        node
+                        for node in ast.walk(arg)
+                        if isinstance(node, ExtendedAST)
+                        and isinstance(node._type_info, TensorType)
+                        and node._type_info.fake_value is value
+                    ),
+                    arg,
+                )
+                kind = "grid bound or step" if api_name == "grid" else "tile bound"
+                raise exc.InvalidAPIUsage(
+                    f"hl.{api_name} argument `{ast.unparse(source)}` is a tensor "
+                    f"computed in host code, inside the loop call. A {kind} must be "
+                    "an int, a SymInt or a 0-dim tensor argument (or a host "
+                    "variable that holds one): pass it to the kernel as a 0-dim "
+                    "tensor argument."
+                )
 
     def visit_While(self, node: ast.While) -> TypeInfo:
         self.visit(node.test)
@@ -1668,11 +1721,13 @@ def _count_dims_in_subscript(elts: list[ast.expr]) -> int:
     )
 
 
-def _is_barrier_stmt(statement: ast.stmt) -> bool:
+def _is_op_stmt(statement: ast.stmt, result_types: tuple[type[TypeInfo], ...]) -> bool:
+    """Whether ``statement`` is a bare call of an op returning one of
+    ``result_types`` (e.g. ``hl.barrier()``)."""
     if isinstance(statement, ast.Expr):
         value = statement.value
         type_info = getattr(value, "_type_info", None)
-        return isinstance(type_info, BarrierResultType)
+        return isinstance(type_info, result_types)
     return False
 
 
@@ -1691,7 +1746,8 @@ def _create_type_propagation(func: HostFunction) -> TypePropagation:
 
 
 def _check_no_stmts_between_loops(body: list[ast.stmt]) -> None:
-    """Raise if non-barrier host statements appear between top-level for-loops."""
+    """Raise if host statements other than barriers and PDL ops (which
+    ``_place_pdl_ops`` places) appear between top-level for-loops."""
     seen_loop = False
     host_stmt_after_loop = False
     for stmt in body:
@@ -1700,18 +1756,26 @@ def _check_no_stmts_between_loops(body: list[ast.stmt]) -> None:
                 # TODO(oulgen): This check is too coarse, refine it.
                 raise exc.TopLevelStatementBetweenLoops
             seen_loop = True
-        elif seen_loop and not _is_barrier_stmt(stmt):
+        elif seen_loop and not _is_op_stmt(stmt, (BarrierResultType, PdlResultType)):
             host_stmt_after_loop = True
 
 
 def _place_pdl_ops(body: list[ast.stmt]) -> None:
-    """Run top level hl.pdl_* ops at entry if they precede the loops, else at exit."""
+    """Run top level hl.pdl_* ops at entry if they precede the loops, else at
+    exit; hl.prefetch_code() prefetches at entry before the first grid loop, or,
+    after one, where the kernel reaches the next grid loop (root).  A trigger
+    between grid loops also records the root of the next one
+    (``pdl_trigger_root``), where a persistent megakernel places it instead of at
+    exit."""
     env = CompileEnvironment.current()
+    roots = [
+        (index, stmt._root_id)
+        for index, stmt in enumerate(body)
+        if isinstance(stmt, ExtendedAST) and stmt._loop_type == LoopType.GRID
+    ]
     seen_loop = False
-    for stmt in body:
-        if isinstance(stmt, ast.For):
-            seen_loop = True
-            continue
+    trigger_root = None
+    for index, stmt in enumerate(body):
         ops = [
             node
             for node in ast.walk(stmt)
@@ -1719,20 +1783,50 @@ def _place_pdl_ops(body: list[ast.stmt]) -> None:
             and isinstance(node, ExtendedAST)
             and isinstance(node._type_info, PdlResultType)
         ]
+        # A nested op (under a host if or inside a loop) would silently not run.
+        if ops and (not isinstance(stmt, ast.Expr) or ops != [stmt.value]):
+            raise exc.PdlPlacement
+        if isinstance(stmt, ast.For):
+            # A host loop is no root: an op after it still runs at entry.
+            seen_loop = seen_loop or any(at == index for at, _ in roots)
+            continue
         if not ops:
             continue
-        # A nested op (e.g. under a host if) would silently not run.
-        if not isinstance(stmt, ast.Expr) or ops != [stmt.value]:
-            raise exc.PdlPlacement
         op = ops[0]._type_info
         assert isinstance(op, PdlResultType) and isinstance(op.value, str)
         if seen_loop and op.value == "wait":
             raise exc.PdlPlacement
+        later = next((root for at, root in roots if at > index), None)
+        between = op.value == "launch_dependents" and seen_loop and later is not None
+        if between:
+            # Checked on every target: what compiles here compiles anywhere.
+            if trigger_root is not None:
+                raise exc.PdlPlacement
+            trigger_root = later
+        if op.value == "prefetch_code":
+            if seen_loop and later is None:
+                # No code left to prefetch.
+                raise exc.PdlPlacement
+            # The cubin pass resolves sm_90+ relocations (``.rela.nv.global.init``;
+            # older targets emit ``.rel``) of kernels Triton compiles: elsewhere
+            # the call does nothing.
+            capability = env.ptx_capability
+            site = later if seen_loop else None
+            if (
+                capability is not None
+                and capability >= (9, 0)
+                and env.backend.uses_triton_compiler
+                and site not in env.prefetch_code_sites
+            ):
+                env.prefetch_code_sites.append(site)
+            continue
         # griddepcontrol needs sm_90; older targets run in plain stream order.
         capability = env.backend.pdl_capability(env)
         if capability is not None and capability >= (9, 0):
             (env.pdl_exit if seen_loop else env.pdl_entry).append(op.value)
             env.config_spec.has_explicit_pdl = True
+            if between:
+                env.pdl_trigger_root = trigger_root
 
 
 def propagate_types(func: HostFunction) -> None:

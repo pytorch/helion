@@ -74,6 +74,10 @@ read earlier in the lane body: a loop-carried value or a name defined twice
 pins its readers, and a loop-carried name's assignment keeps its place (in
 the load phase it would leave the last lane's value where the lane reads
 the carried one).
+A one-thread tile's rows that run as a serial loop under a vector row
+(``lane_loops/tile_trips.py``) are such a lane loop too: the packets of the
+vector row's lanes sit in its body ahead of the row's reductions, so the
+unroll issues the loads of ``U`` rows before the first of them reduces.
 Bodies still holding ``_helion_*`` compiler markers, reversed lane loops and
 already-constexpr lane loops are left alone, and so is a body holding any loop
 the trace keeps rolled other than a lane loop and a loop of one trip (a looped
@@ -106,13 +110,16 @@ from ..ast_read_writes import ReadWrites
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import is_constexpr_range
 from ._ast_pass_utils import loop_extent
+from .affine_vector_io import AFFINE_PACKET_NAME
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .cache_policy_loads import MASKED_PACKET_LOAD_HELPER_NAMES
 from .fuse_two_pass_loads import _range_bounds
 from .fuse_two_pass_loads import _trip_count_for
 from .lane_loops.markers import HELION_REDUCTION_VLOOP_ATTR
 from .lane_loops.markers import _literal_range_trips
 from .lane_loops.owner_guards import _memory_write_calls
 from .lane_loops.statements import contains_compiler_marker
+from .lane_loops.tile_trips import HELION_TILE_TRIP_ATTR
 from .packet_access import match_packet_access
 from .scalar_policy_loads import is_extended_scalar_load
 from .scalar_policy_loads import scalar_load_policy
@@ -152,7 +159,15 @@ _MAX_UNROLLED_LANES = 64
 # per thread (12% of the SM's warps active, 8-10% slower than Triton under a
 # cold L2), while 8 ways (16 packets) was the fastest layout measured.
 # Larger knob values saturate here instead of spilling; scalar loads (a
-# gathered row index) do not count.
+# gathered row index) do not count.  Nor do the packets the affine vectorizer
+# loads in place of a V-loop's element loads (``AFFINE_PACKET_NAME``): they
+# hold the registers of the element loads they replace, which never counted,
+# so vectorizing an operand leaves the unroll where its element loads had it.
+# A channels-last BatchNorm normalize (four per-channel operands read at
+# ``flat % C``: 8 such packets per lane beside the input's one) unrolled 8
+# ways ran as fast as its element loads at 8 ways (6.4 us), while counting
+# them cut the unroll to 4 ways (7.2 us) or, at 4 lanes per thread, declined
+# it (25.4 -> 34.8 us).
 _MAX_LIVE_PACKETS = 16
 # Statements the trace-time copies of a lane body emit (the copies times the
 # ``_trace_size`` of one); the loads-first split and the forced full unroll
@@ -262,10 +277,19 @@ def _ascending_range_extent(loop: ast.AST) -> int | None:
     return loop_extent(loop, kinds=("range",), minimum=1)
 
 
-def _is_lane_loop(stmt: ast.AST) -> bool:
-    return isinstance(stmt, ast.For) and bool(
-        getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
+def _lane_loop_var(stmt: ast.AST) -> str | None:
+    """The lane variable of a lane loop, or of a one-thread tile's rows that
+    run as a serial loop under a vector row (``lane_loops/tile_trips.py``):
+    a thread walks them one after another just the same."""
+    if not isinstance(stmt, ast.For):
+        return None
+    return getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None) or getattr(
+        stmt, HELION_TILE_TRIP_ATTR, None
     )
+
+
+def _is_lane_loop(stmt: ast.AST) -> bool:
+    return bool(_lane_loop_var(stmt))
 
 
 def _calls(node: ast.AST) -> list[ast.Call]:
@@ -277,15 +301,19 @@ def _is_load_call(call: ast.Call) -> bool:
     if isinstance(func, ast.Attribute) and func.attr == "load":
         return True
     name = ast.unparse(func)
-    return name == "cute.arch.load" or name in _CUTE_CACHE_LOAD_HELPER_NAMES
+    return (
+        name == "cute.arch.load"
+        or name in _CUTE_CACHE_LOAD_HELPER_NAMES
+        or name in MASKED_PACKET_LOAD_HELPER_NAMES
+    )
 
 
 def _is_packet_load(stmt: ast.AST) -> bool:
     """Whether the hoisted statement loads a vector packet (not a scalar):
-    a plain or L2-hinted ``cute.arch.load`` packet form."""
+    a plain, L2-hinted or predicated packet form."""
     return any(
         (access := match_packet_access(call)) is not None
-        and access.kind in ("packet", "hinted_packet")
+        and access.kind in ("packet", "hinted_packet", "masked_packet")
         for call in _calls(stmt)
     )
 
@@ -382,9 +410,17 @@ class _LevelPlan:
     def packet_count(self) -> int:
         """Hoisted vector loads (``cute.arch.load(..., VectorType)`` and the
         cache-hinted packet helpers) of one trip of this level: a nested
-        level's once per trip of it, as the load phase appends every one."""
+        level's once per trip of it, as the load phase appends every one.
+        The affine vectorizer's packets of element loads do not count
+        (``_MAX_LIVE_PACKETS``)."""
         return sum(
-            (1 if item.list_index is not None and _is_packet_load(item.stmt) else 0)
+            (
+                1
+                if item.list_index is not None
+                and _is_packet_load(item.stmt)
+                and not item.name.startswith(AFFINE_PACKET_NAME)
+                else 0
+            )
             if isinstance(item, _Hoisted)
             else item.extent * item.packet_count()
             for item in self.items
@@ -770,8 +806,10 @@ def _drop_lane_attr(loop: ast.For) -> None:
     """The rewritten nest is no longer a canonical lane loop (its trips are
     trace-time copies); later lane-loop passes must not pick it up."""
     for node in ast.walk(loop):
-        if isinstance(node, ast.For) and hasattr(node, HELION_LANE_LOOP_VAR_ATTR):
-            delattr(node, HELION_LANE_LOOP_VAR_ATTR)
+        if isinstance(node, ast.For):
+            for attr in (HELION_LANE_LOOP_VAR_ATTR, HELION_TILE_TRIP_ATTR):
+                if hasattr(node, attr):
+                    delattr(node, attr)
 
 
 def _force_constexpr(
@@ -848,7 +886,7 @@ def unroll_lane_loads(
         result: list[ast.stmt] = []
         for stmt in statements:
             if _is_lane_loop(stmt):
-                lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR)
+                lane_var = _lane_loop_var(stmt)
                 extent = _ascending_range_extent(stmt)
                 if lane_var in forced and extent is not None and extent >= 2:
                     replacement = _unroll_one(

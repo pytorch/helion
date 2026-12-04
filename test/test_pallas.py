@@ -1051,8 +1051,8 @@ def _prefix_sum_pallas_kernel(
     reverse = torch.empty_like(x)
     for _program in hl.grid(1):
         values = x[:]
-        forward[:] = torch.cumsum(values, dim=-1)
-        reverse[:] = hl.cumsum(values, dim=-1, reverse=True)
+        forward[:] = torch.cumsum(values, dim=-1, dtype=x.dtype)
+        reverse[:] = hl.cumsum(values, dim=-1, reverse=True, dtype=x.dtype)
     return forward, reverse
 
 
@@ -1155,6 +1155,25 @@ class TestPallas(TestCase):
                 x.dtype
             ),
         )
+
+    def test_prefix_sum_rejects_unsupported_scan_dtype(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scan(x: torch.Tensor, dtype: hl.constexpr) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for _program in hl.grid(1):
+                out[:] = (torch.cumsum(x[:], dim=-1, dtype=dtype) > 0).to(x.dtype)
+            return out
+
+        x = torch.full((256,), 2**30, device=DEVICE, dtype=torch.int32)
+        for dtype, expected in [
+            (None, r"int64 scans.*dtype=torch\.int32"),
+            (torch.float64, "float64 scans"),
+        ]:
+            with (
+                self.subTest(dtype=dtype),
+                self.assertRaisesRegex(helion.exc.BackendUnsupported, expected),
+            ):
+                code_and_output(scan, (x, dtype), block_sizes=[])
 
     def test_cat_columns(self) -> None:
         x = torch.randn(128, 64, device=DEVICE, dtype=torch.bfloat16)
@@ -3326,6 +3345,66 @@ class TestPallas(TestCase):
         code = bound.to_code(Config(block_size=256))
         self.assertIn("pl.program_id", code)
 
+    def test_tile_end_dynamic_tail(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=False)
+        def add_tile_end(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + tile.end
+            return out
+
+        for size in (127, 128, 129, 131):
+            x = torch.arange(size, dtype=torch.int32, device=DEVICE)
+            _, actual = code_and_output(add_tile_end, (x,), block_size=128)
+            expected = x.clone()
+            expected[:128] += min(size, 128)
+            expected[128:] += size
+            torch.testing.assert_close(actual, expected)
+
+        # Mosaic can issue a short final DMA on TPU. Physical padding is a
+        # workaround for the CPU interpreter, not part of the native call.
+        native = helion.kernel(
+            backend="pallas", static_shapes=False, pallas_interpret=False
+        )(add_tile_end.fn)
+        native_code = native.bind((x,)).to_code(helion.Config(block_size=128))
+        self.assertNotIn("_ds_pad_dims", native_code)
+
+    def test_tile_end_near_int32_min_with_loaded_start(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def edges(starts: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for segment in hl.grid(starts.size(0)):
+                for tile in hl.tile(starts[segment], -(2**31) + 2, block_size=4):
+                    out[segment] = tile.end
+            return out
+
+        # Only the first segment enters. The output uses the segment ordinal,
+        # so these large coordinates never index a tensor or a large grid.
+        low = torch.iinfo(torch.int32).min
+        starts = torch.tensor([low, low + 2], dtype=torch.int32, device=DEVICE)
+        out = torch.full_like(starts, -73)
+        _, actual = code_and_output(edges, (starts, out), block_sizes=[])
+        torch.testing.assert_close(
+            actual, torch.tensor([low + 2, -73], device=DEVICE, dtype=torch.int32)
+        )
+
+    def test_tile_end_tensor_segment_bounds(self) -> None:
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def tile_ends(offsets: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            for segment in hl.grid(offsets.size(0) - 1):
+                for tile in hl.tile(offsets[segment], offsets[segment + 1]):
+                    out[tile.begin] = out[tile.begin] + tile.end
+            return out
+
+        # Nonaligned starts 1 and 6, an empty segment, and untouched rows.
+        bounds = torch.tensor([1, 6, 6, 9], dtype=torch.int32, device=DEVICE)
+        out = torch.full((10,), -73, dtype=torch.int32, device=DEVICE)
+        _, actual = code_and_output(
+            tile_ends, (bounds, out), block_size=4, pallas_loop_type="fori_loop"
+        )
+        torch.testing.assert_close(
+            actual, out.new_tensor([-73, -68, -73, -73, -73, -67, -64, -73, -73, -73])
+        )
+
     def test_dynamic_scalar_no_recompile(self) -> None:
         """Verify that changing dynamic scalar values does not trigger recompilation."""
         x = torch.randn(1024, device=DEVICE, dtype=torch.float32)
@@ -5051,7 +5130,10 @@ class TestPallas(TestCase):
         self.assertEqual(code.count("((2,), None, 'dma_semaphore')"), 2)
         torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
-    @xfailIfPallas("Pipeline + scalar access codegen not yet supported")
+    @xfailIfPallasInterpret(
+        "emit_pipeline closure-reading an outer BlockSpec ref is unsupported "
+        "in JAX Pallas interpret mode"
+    )
     def test_pipeline_tensor_with_scalar_access(self) -> None:
         """A pipeline tensor with scalar access should keep HBM, not be overridden to SMEM."""
         args = (
@@ -7317,7 +7399,6 @@ class TestPallas(TestCase):
         self.assertIn(nested_update, code)
         self.assertLess(code.index(load), code.index(nested_update))
 
-    @xfailIfPallasInterpret("numerical mismatch in JAX interpret mode")
     def test_dma_buffer_offset_nested_tile(self) -> None:
         """Inner loop reading outer-tiled tensor must use ':' not absolute offset."""
         outer_in_inner = self._dma_buffer_offset_nested_tile_kernel()
@@ -9085,6 +9166,30 @@ class TestPallasJaxFn(TestCase):
         x = jnp.zeros((128, 128), dtype=jnp.float32)
         result = jax.block_until_ready(f(x))
         self.assertTrue(bool(jnp.all(result == 1.0)))
+
+    def test_jax_fn_slices_ds_padded_output(self) -> None:
+        """An output-only tensor padded for dynamic row slices returns its unpadded shape."""
+        jax, jnp = self._import_jax()
+
+        @helion.kernel(
+            backend="pallas",
+            static_shapes=True,
+            config=helion.Config(block_sizes=[16, 128], pallas_loop_type="fori_loop"),
+        )
+        def add_one_per_group(x: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
+            out = torch.empty(x.size(0), x.size(1), dtype=x.dtype, device=x.device)
+            for g in hl.grid(offsets.size(0) - 1):
+                for tile_m in hl.tile(offsets[g], offsets[g + 1]):
+                    for tile_n in hl.tile(x.size(1)):
+                        out[tile_m, tile_n] = x[tile_m, tile_n] + 1.0
+            return out
+
+        f = jax.jit(add_one_per_group.jax_fn)
+        x = jnp.arange(40 * 128, dtype=jnp.float32).reshape(40, 128)
+        offsets = jnp.asarray([0, 5, 5, 23, 40], dtype=jnp.int32)
+        result = jax.block_until_ready(f(x, offsets))
+        self.assertEqual(result.shape, x.shape)
+        self.assertTrue(bool(jnp.all(result == x + 1.0)))
 
     def test_jax_standalone_captures_inplace_scratch_and_output_only(self) -> None:
         """Metadata capture mirrors the launcher's output-only return contract."""

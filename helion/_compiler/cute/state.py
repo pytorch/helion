@@ -35,9 +35,11 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from .tcgen05_constants import TCGEN05_SPLIT_K_CONFIG_KEY
+from .tcgen05_constants import tcgen05_cluster_split_k
 
 if TYPE_CHECKING:
     import ast
+    from typing import Hashable
 
     import sympy
     import torch
@@ -52,6 +54,8 @@ if TYPE_CHECKING:
     from .chunk_recurrence import CuteChunkRecurrencePlan
     from .collective_matmul import CollectiveMmaSite
     from .completed_matmul_sum import CompletedMatmulSum
+    from .cooperative_row_normalization import NormalizedRow
+    from .cooperative_row_normalization import PublishedPairs
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
     from .cute_flash_bwd import AttentionBwdMatch
     from .cute_flash_gated import GatedAttentionMatch
@@ -72,15 +76,18 @@ if TYPE_CHECKING:
     from .device_state import Tcgen05EpiRowPrefetch
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
+    from .early_indexed_input import Prelude
     from .epilogue_fanout import FanoutStore
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
     from .flex_match import FlexMatch
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .gdn_recurrence import CuteGdnRecurrencePlan
+    from .host_partial_sums import PartialSumStatement
     from .host_remainder_fills import RemainderFill
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
+    from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
     from .resident_sequence import SequenceRegion
@@ -90,11 +97,19 @@ if TYPE_CHECKING:
     from .simt_gemm import SimtGemmSite
     from .single_token_rank1_recurrence import CuteSingleTokenRank1Plan
     from .split_single_token_rank1_recurrence import CuteSplitSingleTokenRank1Plan
+    from .warp_row_unroll import WarpRowUnroll
 
 
 # ---------------------------------------------------------------------------
 # Per CompileEnvironment / per GenerateAST
 # ---------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class CuteSearchFacts:
+    """Facts collected from the completed IR for both search and code generation."""
+
+    has_scalar_fragment_assertion: bool
 
 
 @dataclasses.dataclass
@@ -110,6 +125,11 @@ class CuteEnvState:
     hint_sized_reduction_extents: set[sympy.Expr] = dataclasses.field(
         default_factory=set
     )
+    # The descriptors of the hint-sized reduction extents of the configs that
+    # the binding's search has compiled (``runtime_hooks.register_compiled``;
+    # ``CuteBackend.autotune`` empties it), for the search that ends without
+    # a config (``runtime_hooks.register_outgrown_reduction_extents``).
+    searched_reduction_extents: list[Hashable] = dataclasses.field(default_factory=list)
     fission_plan: MaterializedFissionPlan | None = None
     dependent_phase_plan: DependentPhasePlan | None = None
     half_atomic_output_promotions: dict[str, torch.dtype] = dataclasses.field(
@@ -147,7 +167,16 @@ class CuteEnvState:
 class CuteCodegenState:
     """``GenerateAST.backend_state`` of the CuTe backend."""
 
+    # Materialize this precondition only for a generic gather that actually
+    # replays a source address under the corresponding native device range.
+    gather_device_range_guards: dict[
+        int, tuple[ast.AST | None, dict[str, int | None]]
+    ] = dataclasses.field(default_factory=dict)
     wrapper_plans: list[dict[str, object]] = dataclasses.field(default_factory=list)
+    # The TMA-load warps' bulk L2 prefetches (``cute_mma._build_tma_l2_prefetch``),
+    # emptied when the host wrapper does not bake the tensor layouts
+    # (``CuteBackend.finalize_host_statements``).
+    tma_l2_prefetches: list[ast.If] = dataclasses.field(default_factory=list)
     uses_matmul: bool = False
     # Count declarations, not False-to-True transitions: an unrelated
     # matmul path must not inherit a register chain's shape-bake exemption.
@@ -215,6 +244,11 @@ class CuteCodegenState:
     # (``append_device_remainder_fills``); their host statements are dropped
     # when the host wrapper is finalized.
     remainder_fills: list[RemainderFill] = dataclasses.field(default_factory=list)
+    # The host statements whose ``sum(0)`` calls the kernel computes
+    # (``host_partial_sums.reserve_device_partial_sums``) and the device
+    # statements that do it, appended once the body is otherwise complete.
+    partial_sums: list[PartialSumStatement] = dataclasses.field(default_factory=list)
+    partial_sum_epilogue: tuple[str, ...] = ()
     # ``resident_while_plan``'s memo for this pass's graph copies, which die
     # with the pass (``cute/resident_while.py``).
     resident_while_plans: ResidentWhileMemo = dataclasses.field(default_factory=dict)
@@ -268,11 +302,18 @@ def new_device_state(config: Config) -> CuteDeviceFunctionState:
     ``tcgen05_split_k``: the flat grid holds ``split_k`` CTAs per output tile
     (``block_idx // split_k`` is the tile's program id); the tcgen05 pipeline
     marks the config applied or the launch codegen rejects it
-    (``DeviceFunction.codegen_function_call``).
+    (``DeviceFunction.codegen_function_call``).  A split on the CtaGroup.TWO
+    4-CTA cluster (``tcgen05_cluster_split_k``) keeps one program id per
+    output tile: its splits are the cluster's CTA pairs, which the persistent
+    scheduler places.
     """
     state = new_unseeded_device_state()
     split_k = config.get(TCGEN05_SPLIT_K_CONFIG_KEY, 1)
-    if isinstance(split_k, int) and split_k > 1:
+    if (
+        isinstance(split_k, int)
+        and split_k > 1
+        and tcgen05_cluster_split_k(config) == 1
+    ):
         state.tcgen05.program_id_divisor = split_k
         state.lanes.launch_grid_multiplier = split_k
     return state
@@ -327,6 +368,11 @@ class CuteTcgen05State:
     epi_row_prefetches: list[Tcgen05EpiRowPrefetch] = dataclasses.field(
         default_factory=list
     )
+    # The work tile one step ahead of the epilogue role's, which the role's
+    # scheduler lookahead (``scheduler_pids``) binds when the store stages the
+    # CTA's last tile in the drained A ring (``cute_mma``'s
+    # ``tcgen05_last_tile_staging``); "" when no store does.
+    epi_last_tile_next_work: str = ""
     fragment_epilogue_plan: Tcgen05FragmentEpiloguePlan | None = None
     # Rejected proofs are stable for this per-config codegen state. Keep
     # the tile shape in the key so callers cannot accidentally reuse a
@@ -381,6 +427,16 @@ class CuteTcgen05State:
     epi_role_tile_counter_var: str | None = None
     epi_role_tile_counter_increment_per_tile: bool = True
     cluster_shape: tuple[int, int, int] | None = None
+    # ``tcgen05_fallback_cluster``: the fallback cluster the preferred
+    # ``cluster_shape`` launches with, and the ``cutlass.Constexpr`` body
+    # parameter (``True`` in the fallback body) the cluster-shape-dependent
+    # statements select on (``fallback_cluster_select``).
+    fallback_cluster_shape: tuple[int, int, int] | None = None
+    fallback_cluster_var: str | None = None
+    # The kernel parameters the fallback body receives in place of the
+    # preferred body's (the A/B TMA atoms built without the multicast across
+    # the cluster's N lanes): preferred name -> fallback name.
+    fallback_cluster_twin_args: dict[str, str] = dataclasses.field(default_factory=dict)
     block_shape: tuple[int, int, int] | None = None
     # ``min_blocks_per_mp`` the tcgen05 role launch requires (the
     # epilogue warp groups' 10+-warp block runs without a ``setmaxnreg``
@@ -456,6 +512,9 @@ class CuteFlashState:
 class CuteLaneState:
     """Lane loops, thread axes and the launch shape (``cute_state.lanes``)."""
 
+    # Original schedule induction variables. Rewrite their Int64 ranges only
+    # after the footprint and vector-tail passes have seen the logical loop.
+    wide_pid_loops: set[str] = dataclasses.field(default_factory=set)
     # Physical (axis, thread extent) for grid index/base assignments.
     # The launcher consults only names that survive final AST lowering;
     # this does not depend on blocked/strided index-expression spelling.
@@ -489,15 +548,39 @@ class CuteLaneState:
     vloop_sink_stores: dict[str, CuteVloopStoreFact] = dataclasses.field(
         default_factory=dict
     )
+    # The hoisted tile packets loaded by a predicated load, which leaves
+    # zeros where the packet's guard fails (``LanePacketEmitter.hoist_load``
+    # under ``cute_guarded_lanes``): their lanes take no select against the
+    # mask.  Each with the load it is where that guard is known to hold, as
+    # a template over its ``{pointer}`` (``guarded_lanes`` renders it for a
+    # packet whose whole predicate the guard of its store implies).
+    zero_filled_packets: dict[str, str] = dataclasses.field(default_factory=dict)
+    # The hoisted packets of a looped reduction whose lanes take no select
+    # although their guard turns threads off: no consumer observes those
+    # lanes (``memory_ops._cute_reduction_packet_fill_is_dead``), which hold
+    # the bytes of the in-bounds anchor.  The exact division reads them as
+    # it reads a masked select (``hoist_loop_invariant_recip``).
+    unselected_packets: set[str] = dataclasses.field(default_factory=set)
     # Persistent-reduction lane loops walking several V-wide chunks per
     # thread, by lane variable: V.  The branch-local persistent vectorizer
     # places one packet per chunk in them.
     chunked_reduction_lanes: dict[str, int] = dataclasses.field(default_factory=dict)
+    # The lane loops of masked persistent rows that unroll their lanes
+    # (``CutePersistentReductionEmitter._plan_unrolled_masked_row``), by lane
+    # variable: the lane's index variable.  The branch-local persistent
+    # vectorizer loads their packets predicated, zeros past the row.
+    unrolled_masked_row_lanes: dict[str, str] = dataclasses.field(default_factory=dict)
     # ``cute_vloop_sink`` shaped the code ahead of the sink (it kept the
     # vectorized grid axis on thread x, or respelled a flattened tile's index
     # for it); when no V-loop is sunk after all, codegen restarts with the
     # knob off.
     vloop_sink_shaped_code: bool = False
+    # The vector loops (by constexpr lane variable) with an access whose
+    # address ``cute_vloop_sink`` respelled for the sink: a flattened gather
+    # that is contiguous along the lane (``_cute_flat_gather_sink_pointer``).
+    # The loops inside such a vector loop are the sink's to interchange, so
+    # no component packet takes them (``_cute_component_store_ctx``).
+    vloop_sink_shaped_lanes: set[str] = dataclasses.field(default_factory=set)
     # The sinking pass unrolled a lane loop itself (``cute_lane_unroll``);
     # otherwise the loads-first unroll of ``cute/unroll_lane_loads.py``
     # applies to the sunk lane loops once their packets are placed.
@@ -544,6 +627,15 @@ class CuteLaneState:
     # (instead of building a per-lane V-fold, which would double-count the
     # already-accumulated running sum).  See ``_emit_cute_matmul``.
     matmul_running_sums: set[str] = dataclasses.field(default_factory=set)
+    # The dtype each direct warp reduction combines in (``warp_reduction_sum``,
+    # ``warp_reduction_max`` and the generic ``warp_reduction``), by the text
+    # of the value it reduces: a name, or an expression such as an argmax's
+    # index candidate (``CuteBackend.reduction_expr``, where its caller
+    # passes the dtype).  The call names no
+    # dtype (a grouped helper's identity argument does), so
+    # ``hoist_warp_reduce`` looks up the input name of a call it folds here
+    # to type its V-fold; ``None`` for a text recorded with two dtypes.
+    reduce_input_dtypes: dict[str, str | None] = dataclasses.field(default_factory=dict)
     # Rolled reductions over a symbolic extent expose their trip count as
     # a host-computed ``cutlass.Constexpr`` kernel parameter so the
     # two-pass load fuser can size a per-thread register cache that is
@@ -618,6 +710,34 @@ class CuteLaneState:
     # cross-warp reductions for (None when it rewrote nothing); the
     # launcher refuses to emit a different ``block=`` for such a body.
     shared_reduce_launch_block: tuple[int, int, int] | None = None
+    # A warp-local fragment consumes, but does not set, the final CTA dimensions.
+    shared_fragment_uses_warps: bool = False
+    # Minimum x threads required by the warp-partitioned row sums in this
+    # kernel. Zero means that no row-sum partition was emitted.
+    warp_row_threads: int = 0
+    # A complete physical warp owns a scalar row; all other warps skip it.
+    has_singleton_warp_rows: bool = False
+    spare_row_witness: tuple[str, str, ast.expr] | None = None
+    pending_warp_row_unrolls: list[WarpRowUnroll] = dataclasses.field(
+        default_factory=list
+    )
+    unrolled_warp_row: bool = False
+    # Exact CTA shapes used to assign independent output columns to threads.
+    ordered_column_dims: set[tuple[int, int, int]] = dataclasses.field(
+        default_factory=set
+    )
+    single_row_publication_dims: set[tuple[int, int, int]] = dataclasses.field(
+        default_factory=set
+    )
+    packed_row_publication: bool = False
+    cooperative_pair_producer: PublishedPairs | None = None
+    cooperative_pair_consumer: NormalizedRow | None = None
+    early_indexed_input: Prelude | None = None
+    parallel_row_sum_anchors: dict[str, RowSumAnchor] = dataclasses.field(
+        default_factory=dict
+    )
+    # Row sweeps proven against an exact number of complete physical warps.
+    warp_row_wave_counts: set[int] = dataclasses.field(default_factory=set)
     # The static ``block=`` the launcher call was emitted with
     # (``CuteBackend.launcher_keyword_args``, which runs ahead of the
     # kernel definition's codegen); None before that call, and for a
@@ -625,6 +745,8 @@ class CuteLaneState:
     # estimates the resident CTAs per SM from it.
     launch_block: tuple[int, int, int] | None = None
     owned_root_block_dims: tuple[int, int, int] | None = None
+    # A folded fragment producer shares the ordinary persistent launch.
+    gathered_phase_threads: int | None = None
     # The fused body may run one CTA per (grid index, lane): the launch
     # grid is the PID strategy's grid times this factor (``tcgen05_split_k``
     # sets it to the split as well).
@@ -633,6 +755,14 @@ class CuteLaneState:
     # is distinct from split-K/fused-grid expansion and never applies to a
     # materialized multi-root phase.
     attention_item_group: int = 1
+    # How that root divides its units among CTAs (``cute_mma_dag_partition``):
+    # other than ``item``, the launch grid is ``min(units, SMs)`` persistent
+    # CTAs rather than one CTA per unit.
+    attention_partition: str = "item"
+    # The proved paired attention body releases this kernel's dependents
+    # from its loader's tail (where it renders ``cute_pdl_release:
+    # loader_tail``), so ``passes.pdl`` places no release of its own.
+    pdl_loader_tail_release: bool = False
     # SASS-level checks the launcher runs on the compiled kernel before
     # its first launch (``helion.runtime.cute.sass_check``), declared by
     # the emitters whose instruction forms the DSL's assembler has
@@ -650,6 +780,9 @@ class CuteRootPlans:
     ``PlannedRootEmitter`` entry; every ``PlannedRootEmitter.slot`` names a
     field of this class (checked when the registry is built).
     """
+
+    # Scalar grid origins whose runtime value is not bounded by signed Int64.
+    unbounded_uint64_axes: set[str] = dataclasses.field(default_factory=set)
 
     # Grouped two-phase lowering for structurally proven fixed-token,
     # split-input BF16 rank-1 recurrences.
@@ -675,6 +808,7 @@ class CuteRootPlans:
     # current root because its shared memory exceeds the CTA capacity; a
     # generic-lowering refusal of that root is then a config failure.
     fragment_capacity_decline: tuple[int, int] | None = None
+    fragment_packed_decline: bool = False
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None

@@ -14,7 +14,7 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import import_example
 from helion._testing import onlyBackends
-from helion._testing import skipIfNotCUDA
+from helion._testing import onlyOn
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfTileIR
 import helion.exc as exc
@@ -225,7 +225,9 @@ class TestBarrier(RefEagerTestBase, TestCase):
             config_spec=SimpleNamespace(
                 reduction_block_ids=set(),
                 reduction_loops=[],
+                mark_override_persistent_reductions=lambda overrides: None,
             ),
+            settings=SimpleNamespace(autotune_config_overrides=None),
             backend_name="triton",
             backend=fake_backend,
             subscript_extent_reductions={},
@@ -254,7 +256,7 @@ class TestBarrier(RefEagerTestBase, TestCase):
         self.assertEqual(len(device_ir.rolled_reductions), 1)
         self.assertEqual(len(fake_env.config_spec.reduction_loops), 1)
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager("promoted-seed pid_type is only materialized in compiled mode")
     @skipIfTileIR("TileIR does not support barrier operations")
     def test_reduction_seed_default_config_is_persistent(self) -> None:
@@ -298,9 +300,8 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
 
     @skipIfRefEager("config normalization is only enforced in compiled mode")
     def test_multi_phase_requires_one_cta_per_sm(self) -> None:
-        """The grid barrier waits for every CTA, and the CuTe launcher has no
-        cooperative launch to reject a grid the GPU cannot hold at once: an
-        oversubscribed persistent grid would hang instead of failing."""
+        """The search caps the grid at one CTA per SM. CUDA also checks if the
+        final cooperative launch can keep all those CTAs resident together."""
 
         @helion.kernel(autotune_effort="none")
         def implicit_dependency(x: torch.Tensor) -> torch.Tensor:
@@ -359,13 +360,17 @@ class TestCuteBarrier(RefEagerTestBase, TestCase):
         used to fall back to ``flat`` and raise ``BarrierRequiresPersistent``."""
         x = torch.arange(4, device=DEVICE, dtype=torch.float32)
         spec = barrier_dep_single.bind((x,)).config_spec
-        self.assertEqual(spec.allowed_pid_types, ("persistent_blocked", "flat"))
+        self.assertEqual(
+            spec.allowed_pid_types,
+            ("persistent_blocked", "persistent_interleaved", "flat"),
+        )
         self.assertEqual(spec.default_config().pid_type, "persistent_blocked")
         # A partial user config must keep the persistent choice through normalize
         # (a stripped pid_type would fall back to flat and fail codegen).
         code, out = code_and_output(barrier_dep_single, (x,), block_sizes=[4, 4])
         torch.testing.assert_close(out, x * 2 + 1)
         self.assertIn("_cute_grid_barrier", code)
+        self.assertIn("._helion_cute_cooperative = True", code)
 
     @skipIfRefEager("promoted-seed pid_type is only materialized in compiled mode")
     def test_reduction_seed_default_config_is_persistent(self) -> None:
@@ -585,22 +590,28 @@ class TestCuteOrderedPhases(RefEagerTestBase, TestCase):
         search must reach them; the persistent launch stays the default."""
         x = torch.randn(137, device=DEVICE)
         spec = barrier_multiple.bind((x,)).config_spec
-        self.assertEqual(spec.allowed_pid_types, ("persistent_blocked", "flat"))
+        self.assertEqual(
+            spec.allowed_pid_types,
+            ("persistent_blocked", "persistent_interleaved", "flat"),
+        )
         self.assertEqual(spec.default_config().pid_type, "persistent_blocked")
         generation = spec.create_config_generation()
         configs = [
             generation.unflatten(flat) for flat in generation.random_population_flat(32)
         ]
         self.assertEqual(
-            {config.pid_type for config in configs}, {"persistent_blocked", "flat"}
+            {config.pid_type for config in configs},
+            {"persistent_blocked", "persistent_interleaved", "flat"},
         )
         bound = barrier_multiple.bind((x,))
-        for pid_type in ("persistent_blocked", "flat"):
+        for pid_type in ("persistent_blocked", "persistent_interleaved", "flat"):
             config = next(config for config in configs if config.pid_type == pid_type)
             torch.testing.assert_close(bound.compile_config(config)(x), (x + 3) * 2 - 5)
         # Phases that share a launch cannot be split into ordered launches.
         grouped = barrier_groups.bind((x, x)).config_spec
-        self.assertEqual(grouped.allowed_pid_types, ("persistent_blocked",))
+        self.assertEqual(
+            grouped.allowed_pid_types, ("persistent_blocked", "persistent_interleaved")
+        )
 
     @skipIfRefEager("checks separately launched matmul phases")
     def test_explicit_barrier_matmul_phase_launch(self) -> None:

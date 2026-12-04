@@ -26,11 +26,13 @@ from .ast_read_writes import dead_assignment_elimination
 from .ast_read_writes import dead_expression_elimination
 from .ast_read_writes import definitely_does_not_have_side_effects
 from .compile_environment import CompileEnvironment
+from .cross_loop_report import log_once
 from .device_function import DeviceFunction
 from .emitter_protocols import KernelTransforms
 from .helper_function import CodegenInterface
 from .inductor_lowering import CodegenState
 from .inductor_lowering import codegen_call_with_graph
+from .loop_dependency_checker import mark_intra_loop_raw_barriers
 from .output_header import get_needed_import_lines
 from .program_id import ForEachProgramID
 from .scratch_tensors import drop_unused_scratch_arguments
@@ -40,6 +42,7 @@ from .tile_strategy import DeviceLoopState
 from .tile_strategy import EmitPipelineLoopState
 from .tile_strategy import ForiLoopState
 from .variable_origin import ArgumentOrigin
+from .variable_origin import TensorSizeOrigin
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -266,6 +269,8 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # lives on the pass rather than on the transform so the register-tile
         # retry in ``generate_ast`` emits every placeholder again.
         self.prologue_first_indexing: dict[str, str] = {}
+        # The statement blocks each fused input's placeholder was emitted in.
+        self.prologue_blocks: dict[str, list[list[ast.AST]]] = {}
         self._statement_owner_fx_node: Node | None = None
         self._codegen_results_by_owner_node_id: dict[int, object] = {}
         self.resident_prep_lowering_stack: list[
@@ -295,11 +300,13 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         )
         CodegenInterface.__init__(self, self.device_function)
 
-        # Decide once which sibling for-loops need a tl.debug_barrier()
-        # to make global writes visible to subsequent reads.
-        self._compute_inter_loop_barriers()
-        # Same, for a store->load read-after-write *within* one loop body.
-        self._compute_intra_loop_barriers()
+        # Decide once which sibling for-loops and which accesses within one
+        # loop body need a CTA barrier before them.
+        mark_intra_loop_raw_barriers(
+            self.codegen_graphs,
+            self.host_function.device_ir.root_ids,
+            CompileEnvironment.current().backend,
+        )
 
     def allow_dead_assignments_owned_by_nodes(self, nodes: tuple[Node, ...]) -> None:
         """Allow liveness-based DCE for assignments from proven pure FX nodes.
@@ -364,6 +371,136 @@ class GenerateAST(NodeVisitor, CodegenInterface):
             block_idx
         )
 
+    def unsigned_tile_edge(self, block_idx: int, *, extent: bool) -> str | None:
+        """Unsigned endpoint, or its signed block-bounded distance from the origin."""
+        loops = self.active_device_loops.get(block_idx)
+        owner = loops[-1] if loops else self.current_grid_state
+        if owner is None or block_idx not in owner.block_id_to_info:
+            return None
+        info = owner.block_id_to_info[block_idx]
+        end = info.end_var_name
+        literal = (
+            int(info.grid_end_expr)
+            if isinstance(info.grid_end_expr, sympy.Integer)
+            else int(end)
+            if end is not None and end.isdecimal()
+            else None
+        )
+        if not info.unsigned_grid_end and (literal is None or literal < 2**63):
+            return None
+        if literal is not None and literal >= 2**64:
+            raise exc.InvalidConfig("exclusive tile.end exceeds UInt64")
+        assert end is not None
+        u64 = self.backend.uint64_expr
+        first = u64(self.tile_begin_var(block_idx))
+        stop = u64(str(literal) if literal is not None else end)
+        span = u64(self.device_function.block_size_var(block_idx) or "1")
+        remaining = f"(({stop}) - ({first}))"
+        fits = f"(({first}) <= ({stop})) & (({remaining}) >= ({span}))"
+        if extent:
+            # This quantity is at most the block width even when the exclusive
+            # edge itself needs UInt64. Do not expose its subtraction to users.
+            tail = self.backend.where_expr(f"({first}) < ({stop})", remaining, u64("0"))
+            count = self.backend.where_expr(fits, span, tail)
+            return self.backend.cast_expr(count, self.backend.dtype_str(torch.int64))
+        edge = self.backend.where_expr(fits, f"({first}) + ({span})", stop)
+        name = self.tmpvar(dce=True, prefix="wide_tile_end")
+        self.add_statement(
+            f"{name} = {self.backend.unbounded_uint64_grid_expr(name, edge)}"
+        )
+        return name
+
+    def tile_end_expr(self, block_idx: int) -> str:
+        """The exclusive tile edge, clipped without overflowing the index type."""
+        df = self.device_function
+        begin = self.tile_begin_var(block_idx)
+        block = df.block_size_var(block_idx) or "1"
+        width = df.resolved_block_size(block_idx)
+        loops = self.active_device_loops.get(block_idx)
+        owner = loops[-1] if loops else self.current_grid_state
+        if owner is None or block_idx not in owner.block_id_to_info:
+            return f"{begin} + {block}"
+        info = owner.block_id_to_info[block_idx]
+        masked = owner.strategy.mask_var(block_idx) is not None
+        if self.backend.native_nested_tile_bounds and isinstance(
+            owner, DeviceLoopState
+        ):
+            # A nested loop uses its native counter and clips its final tile to
+            # its own stop. Root grids may need the wider physical edges below.
+            edge = f"{begin} + {block}"
+            if masked:
+                assert info.end_var_name is not None
+                return self.backend.minimum_expr(edge, info.end_var_name)
+            return edge
+        end = info.end_var_name
+        # A device loop's end_expr may be its length, not the absolute end
+        # used in code (e.g. tile(4, 64) has length 60). Prove widths from
+        # the emitted bound or the explicitly absolute root-grid end.
+
+        def literal(text: str | None, expr: sympy.Expr | None) -> int | None:
+            if text is not None and text.removeprefix("-").isdecimal():
+                return int(text)
+            return int(expr) if isinstance(expr, sympy.Integer) else None
+
+        lo = literal(info.begin_var_name, info.begin_expr)
+        hi = literal(end, info.grid_end_expr)
+        if unsigned := self.unsigned_tile_edge(block_idx, extent=False):
+            return unsigned
+        narrow = torch.iinfo(torch.int32)
+        if (
+            lo is not None
+            and hi is not None
+            and narrow.min <= lo <= hi <= narrow.max
+            and (not masked or (type(width) is int and hi + width - 1 <= narrow.max))
+        ):
+            naive = f"{begin} + {block}"
+            if not masked:
+                return naive
+            assert end is not None
+            return self.backend.minimum_expr(naive, end)
+
+        minimum = self.backend.tile_edge_minimum
+
+        if masked and lo == 0 and info.grid_end_expr is not None:
+            origin = self.host_function.expr_to_origin.get(info.grid_end_expr)
+            if origin is not None and isinstance(origin.origin, TensorSizeOrigin):
+                # A root input size and its zero-origin offset are nonnegative.
+                # Cap the width and then the offset, so both the subtraction and
+                # the final sum fit the size's native type, even on a surplus PID.
+                assert end is not None
+                span = minimum(end, block)
+                last = f"({end} - {span})"
+                return f"({minimum(begin, last)} + {span})"
+
+        dtype = self.backend.dtype_str(torch.int64)
+        begin = self.backend.cast_expr(begin, dtype)
+        if not masked:
+            return f"{begin} + {block}"
+        assert end is not None
+        # Both operands must remain signed Int64: a backend's index minimum
+        # can otherwise narrow them back to the ordinary coordinate width.
+
+        if hi is not None and type(width) is int:
+            # Constant-fold the same width-independent clamp used below. A
+            # signed-64 cast may execute at 32 bits on some backends.
+            ceiling = self.backend.cast_expr(str(max(hi, 0) - width), dtype)
+            padded = f"({minimum(begin, ceiling)} + {block})"
+            return (
+                padded
+                if hi >= 0
+                else minimum(padded, self.backend.cast_expr(end, dtype))
+            )
+
+        # Clamp against max(end, 0) - block before adding. The subtraction
+        # fits at any signed width and the padded sum cannot exceed max(end, 0).
+        # For a negative end, the final minimum restores the actual endpoint.
+        stop = self.backend.cast_expr(end, dtype)
+        zero = self.backend.cast_expr("0", dtype)
+        nonnegative = self.backend.where_expr(f"{stop} < {zero}", zero, stop)
+        ceiling = f"(({nonnegative}) - {block})"
+        padded = f"({minimum(begin, ceiling)} + {block})"
+        return minimum(padded, stop)
+
     def index_var(self, block_idx: int) -> str:
         return self.active_device_loops[block_idx][-1].strategy.index_var(block_idx)
 
@@ -394,76 +531,6 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         if loops := self.active_device_loops[block_idx]:
             return loops[-1].strategy.mask_var(block_idx)
         return None
-
-    def _compute_inter_loop_barriers(self) -> None:
-        """Walk every codegen graph; for each pair of consecutive sibling
-        ``_for_loop`` / ``_for_loop_step`` nodes, set ``needs_barrier_before``
-        on the second loop's ``ForLoopGraphInfo`` when their underlying tensor
-        storages have a RAW dependency.
-
-        TileIR shares Triton surface syntax but ``tl.debug_barrier()`` lowers
-        to ``ttg.barrier`` which the TileIR pass pipeline does not legalize,
-        so the analysis is a no-op there.
-        """
-        from ..language._tracing_ops import _for_loop
-        from ..language._tracing_ops import _for_loop_step
-        from .device_ir import ForLoopGraphInfo
-        from .loop_dependency_checker import graph_memory_access_storage_ids
-
-        env = CompileEnvironment.current()
-        if not env.backend.supports_inter_loop_barriers:
-            return
-
-        for graph_info in self.codegen_graphs:
-            # Pending writes accumulate across ALL prior sibling for-loops
-            # since the last emitted barrier.  When a barrier is inserted
-            # before a loop, it flushes all earlier writes, so the pending set
-            # is reset and only writes from loops AFTER the barrier need to be
-            # tracked for subsequent siblings.
-            pending_writes: set[int] = set()
-            for node in graph_info.graph.nodes:
-                if node.op != "call_function":
-                    continue
-                if node.target not in (_for_loop, _for_loop_step):
-                    continue
-                cur_id = node.args[0]
-                assert isinstance(cur_id, int)
-                cur_info = self.codegen_graphs[cur_id]
-                if not isinstance(cur_info, ForLoopGraphInfo):
-                    continue
-                reads, writes = graph_memory_access_storage_ids(
-                    self.codegen_graphs, cur_id
-                )
-                need_barrier = bool(pending_writes & reads)
-                cur_info.needs_barrier_before = need_barrier
-                if need_barrier:
-                    # Barrier flushes everything written before it.
-                    pending_writes.clear()
-                # Accumulate the current loop's writes for future siblings.
-                pending_writes.update(writes)
-
-    def _compute_intra_loop_barriers(self) -> None:
-        """Mark loads that read a tensor an earlier store in the same body wrote,
-        so the Triton ``load`` codegen emits a ``tl.debug_barrier()`` before them
-        (the CuTe ``load`` codegen emits ``cute.arch.sync_threads()``).
-
-        TileIR is excluded for the same reason as ``_compute_inter_loop_barriers``:
-        ``tl.debug_barrier()`` lowers to ``ttg.barrier`` which the TileIR pass
-        pipeline does not legalize.
-        """
-        from .loop_dependency_checker import mark_intra_loop_raw_barriers
-
-        backend = CompileEnvironment.current().backend
-        if not backend.supports_intra_loop_barriers(in_divergent_control_flow=False):
-            return
-        mark_intra_loop_raw_barriers(
-            self.codegen_graphs,
-            self.host_function.device_ir.root_ids,
-            mark_in_divergent_control_flow=backend.supports_intra_loop_barriers(
-                in_divergent_control_flow=True
-            ),
-            atomics=backend.intra_loop_barriers_order_atomics,
-        )
 
     def ensure_module_statements(self, source: str) -> None:
         """Append the module-level statements of ``source`` (an import or a
@@ -996,6 +1063,17 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         # pyrefly: ignore[bad-return, bad-argument-type]
         return node.new(fields)
 
+    @staticmethod
+    def _wrap_root_body(
+        grid_state: DeviceGridState, body: list[ast.AST]
+    ) -> list[ast.AST]:
+        """``body`` wrapped in the grid's lane loops, then given to the grid's
+        body finalizers."""
+        wrapped = grid_state.wrap_body(body)
+        for finalize in grid_state.body_finalizers:
+            finalize(wrapped)
+        return wrapped
+
     def visit_For(self, node: ast.For) -> ast.AST | None:
         assert isinstance(node, ExtendedAST)
         if node._loop_type == LoopType.GRID:
@@ -1110,7 +1188,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                                     self.statements_stack[-1].extend(wrapped_body)
                                 else:
                                     self.statements_stack[-1].extend(
-                                        grid_state.wrap_body(wrapped_body)
+                                        self._wrap_root_body(grid_state, wrapped_body)
                                     )
                                 self.statements_stack[-1].extend(
                                     grid_state.outer_suffix
@@ -1122,7 +1200,7 @@ class GenerateAST(NodeVisitor, CodegenInterface):
                                     grid_state.outer_prefix
                                 )
                                 self.statements_stack[-1].extend(
-                                    grid_state.wrap_body(wrapped_body)
+                                    self._wrap_root_body(grid_state, wrapped_body)
                                 )
                                 self.statements_stack[-1].extend(
                                     grid_state.outer_suffix
@@ -1320,12 +1398,10 @@ class GenerateAST(NodeVisitor, CodegenInterface):
         return not any(kw.arg == "device" for kw in node.keywords)
 
     def _inject_device_kwarg(self, node: ast.Call) -> ast.Call:
-        for name, val in self.host_function.params.arguments.items():
-            if isinstance(val, torch.Tensor):
-                device_expr = expr_from_string(f"{name}.device")
-                new_kw = create(ast.keyword, arg="device", value=device_expr)
-                node.keywords = [*node.keywords, new_kw]
-                return node
+        if (name := self.host_function.first_tensor_param()) is not None:
+            device_expr = expr_from_string(f"{name}.device")
+            new_kw = create(ast.keyword, arg="device", value=device_expr)
+            node.keywords = [*node.keywords, new_kw]
         return node
 
     def host_dead_code_elimination(
@@ -1390,18 +1466,31 @@ if __name__ == "__main__":
 
 
 def _maybe_emit_compact_worklist_builder(codegen: GenerateAST) -> None:
-    """Emit the module-level jnp ``_build_worklist`` for a compact-worklist kernel."""
+    """Emit the module-level worklist builder for a compact-worklist kernel.
+
+    The jnp ``_build_worklist`` runs as XLA ops before the launch; a plan with
+    static inner loops instead gets ``_fill_worklist``, which the launcher runs
+    inside the kernel on SMEM refs.
+    """
     env = CompileEnvironment.current()
     plan = env.compact_worklist_plan
     if plan is None:
         return
     from .pallas.compact_worklist import render_build_worklist
+    from .pallas.compact_worklist import render_fill_worklist
 
-    source, offset_params = render_build_worklist(
-        plan,
-        block_expr=str(env.compact_worklist_block),
-        upper_expr=str(env.compact_worklist_upper),
-    )
+    if plan.static_inner_loops:
+        source, offset_params = render_fill_worklist(
+            plan,
+            block=env.compact_worklist_block,
+            sublane=env.compact_worklist_sublane,
+        )
+    else:
+        source, offset_params = render_build_worklist(
+            plan,
+            block_expr=str(env.compact_worklist_block),
+            upper_expr=str(env.compact_worklist_upper),
+        )
     env.compact_worklist_offset_params = offset_params
     codegen.module_statements.append(statement_from_string(source))
 
@@ -1497,7 +1586,12 @@ def _generate_ast(
                 continue
             return generator.generate(func, config, emit_repro_caller, transforms)
         if len(func.device_ir.phases) > 1:
-            if not str(config.pid_type).startswith("persistent"):
+            pid_type = str(config.pid_type)
+            # A backend that launches the phases in order itself keeps the pid
+            # type it does that under (``Backend.barrier_allows_pid_type``).
+            if not pid_type.startswith(
+                "persistent"
+            ) and not env.backend.barrier_allows_pid_type(pid_type):
                 raise exc.BarrierRequiresPersistent(config.pid_type)
         codegen = GenerateAST(
             func,
@@ -1544,6 +1638,20 @@ def _generate_ast(
                         raise
                     raise failure from error
             env.backend.after_device_codegen(codegen, func, config)
+            if (
+                env.settings.megakernel_timeline is not None
+                and codegen.device_function.timeline is None
+                and env.config_spec.offers_megakernel
+            ):
+                # Kernels no config compiles as a megakernel record nothing.
+                pipeline = config.config.get("cross_loop_pipeline", "barrier")
+                log_once(
+                    f"megakernel_timeline is set, but {func.name} compiles no "
+                    f"megakernel with this config (cross_loop_pipeline={pipeline!r}): "
+                    "nothing is recorded",
+                    logging.getLogger("helion.runtime.timeline"),
+                    logging.WARNING,
+                )
             try:
                 if _bounded_cache_request is None:
                     kernel_def = codegen.device_function.codegen_function_def()

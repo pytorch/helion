@@ -21,6 +21,7 @@ from ..._utils import next_power_of_2
 from ..per_thread_planning import MAX_THREADS_PER_BLOCK
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
     from collections.abc import Mapping
 
 # Threads of one warp: argmin/argmax reduce within one
@@ -102,6 +103,30 @@ def fits_row_packets(
     return vector_width * row_itemsize <= max_bytes
 
 
+# The ``cute_reduction_sequence`` values that combine a device loop's tile
+# across the threads of its lane axis.
+THREADED_SEQUENCES = ("reload", "resident")
+
+
+def sequence_tile_holds_warp_lanes(block_sizes: Iterable[object]) -> bool:
+    """Whether one of the tiles a reduction sequence runs on, of the given
+    ``block_sizes``, is large enough for the threaded sequences
+    (``THREADED_SEQUENCES``); a size that is no integer (a block without a
+    block size of its own) counts as large enough.
+
+    They combine the tile across a power-of-two number of whole warps on its
+    lane axis, each thread walking a lane loop of two or more elements
+    (``resident_sequence.sequence_reduction_expr`` refuses any other
+    layout), so the tile holds two warps' elements or more.  A config whose
+    tiles are all smaller compiles no ``reload`` or ``resident`` sequence,
+    whatever its threads: normalization runs it ``scalar``
+    (``_normalize_cute_lane_knobs``), and so does the flat repair after a
+    shrink (``CuteConfigGenerationExtension.repair_flat_config``)."""
+    return any(
+        type(size) is not int or size >= 2 * WARP_THREADS for size in block_sizes
+    )
+
+
 # The most lanes a persistent row's thread walks as several vectors
 # (``whole_vector_lanes``).
 MAX_VECTOR_ROW_LANES = 32
@@ -135,6 +160,42 @@ def requested_lane_unroll(config: Mapping[str, object]) -> int:
     if config.get("cute_vloop_sink"):
         return 1
     return cast("int", config.get("cute_lane_unroll", 1))
+
+
+def unrolled_masked_row_lanes(size: int, threads: int, vector_width: int) -> int | None:
+    """The lanes each of ``threads`` threads holds of a masked persistent row
+    of static ``size`` elements that unrolls them, or None when the row does
+    not take that layout.
+
+    The row is padded (``size`` is no power of two) and its threads are
+    whole warps that leave lanes to walk: vectors of ``vector_width``
+    elements on one warp or more, or one element per lane (``vector_width``
+    1) on more than one warp.  Each thread holds ``chunks`` vectors
+    ``threads * vector_width`` elements apart (the cyclic scalar lanes at a
+    width of 1), as few chunks as cover the row: 3136 elements on 256
+    threads at a width of 8 take two 16-byte bf16 packets per thread, the
+    second live in the first 136 threads, and 192 elements on 32 threads
+    take one packet, live in 24 of them.  The width divides the row, so each
+    vector lies wholly inside the row or wholly past it, and the lanes are
+    at most ``MAX_VECTOR_ROW_LANES``, a register budget: one constexpr loop
+    unrolls every lane, whose values stay in registers across the row's
+    sweeps (``CutePersistentReductionEmitter._plan_unrolled_masked_row``).
+    A one-warp row of scalar lanes keeps its runtime lane loop."""
+    if (
+        threads < WARP_THREADS
+        or threads % WARP_THREADS
+        or threads > MAX_THREADS_PER_BLOCK
+        or (threads == WARP_THREADS and vector_width <= 1)
+        or size <= 0
+        or size & (size - 1) == 0
+        or vector_width < 1
+        or size % vector_width
+    ):
+        return None
+    lanes = -(-size // (threads * vector_width)) * vector_width
+    if lanes <= 1 or lanes > MAX_VECTOR_ROW_LANES:
+        return None
+    return lanes
 
 
 def walks_live_lanes(

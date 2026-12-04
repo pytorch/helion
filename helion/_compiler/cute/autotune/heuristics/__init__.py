@@ -16,6 +16,7 @@ Role: heuristic (section 6 of ``../../README.md``).
 from __future__ import annotations
 
 from copy import deepcopy
+import functools
 import operator
 from typing import TYPE_CHECKING
 
@@ -23,9 +24,11 @@ from .....autotuner.compiler_coverage import MAX_COMPILER_COVERAGE_CONFIGS
 from .....autotuner.compiler_coverage import CompilerCoverageGroup
 from .....autotuner.compiler_coverage import CoverageDependency
 from .....autotuner.compiler_coverage import CoverageWitness
+from .....autotuner.compiler_coverage import same_value
 from .....exc import InvalidConfig
 from .....runtime.config import Config
 from ....autotuner_heuristics.common import dedupe_configs
+from ...cooperative_grid_init import grid_init_carrier
 from ...grouped_row_union import AB_STAGES_KEY as GROUPED_ROW_UNION_AB_STAGES_KEY
 from ...grouped_row_union import CONFIG_KEY as GROUPED_ROW_UNION_KEY
 from ...grouped_row_union import LEGACY_SCHEDULE
@@ -40,6 +43,9 @@ from ...grouped_row_union import TRANSPOSED_SCHEDULE
 from ...split_k_cluster_config import FINALIZER_KEY
 from ...tcgen05_constants import TCGEN05_CONSUMER_REGS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_WARP_REGISTER_REALLOCATION_CONFIG_KEY
+from ..config_keys import GRID_INIT_KEY
+from ..config_keys import INDEXED_ROW_EPILOGUE_KEY
+from ..config_keys import REUSE_INDEXED_INPUT_KEY
 from ..fragment_knobs import CuteFragmentAtomicAggregationHeuristic
 from ..fragment_knobs import CuteFragmentAtomicConsumerFusionHeuristic
 from ..fragment_knobs import CuteFragmentBatchedLoadsHeuristic
@@ -58,6 +64,7 @@ from ..fragment_knobs import CuteFragmentReductionHeuristic
 from ..fragment_knobs import CuteFragmentRegisterLoadsHeuristic
 from ..fragment_knobs import CuteFragmentRegisterProducersHeuristic
 from ..fragment_knobs import CuteFragmentRegisterSnapshotsHeuristic
+from ..fragment_knobs import CuteFragmentRowCarryHeuristic
 from ..fragment_knobs import CuteFragmentScanExportsHeuristic
 from ..fragment_knobs import CuteFragmentScanHeuristic
 from ..fragment_knobs import CuteFragmentSkipZeroAtomicsHeuristic
@@ -88,6 +95,7 @@ from ..fragment_knobs import register_fragment_reduction_coverage
 from ..fragment_knobs import register_fragment_register_loads_coverage
 from ..fragment_knobs import register_fragment_register_producers_coverage
 from ..fragment_knobs import register_fragment_register_snapshots_coverage
+from ..fragment_knobs import register_fragment_row_carry_coverage
 from ..fragment_knobs import register_fragment_scan_coverage
 from ..fragment_knobs import register_fragment_scan_exports_coverage
 from ..fragment_knobs import register_fragment_skip_zero_atomics_coverage
@@ -100,6 +108,8 @@ from ..fragment_knobs import register_fragment_warp_producer_regions_coverage
 from ..fragment_knobs import register_fragment_warp_results_coverage
 from ..fragment_knobs import register_fragment_warp_scan_coverage
 from ..search_surface import _rolls_a_byte_packet_row
+from ..search_surface import _splittable_store_tier_blocks
+from ..search_surface import sinks_vector_packets
 from .cute import CuteAffineScanHeuristic
 from .cute import CuteAsyncPersistentSubwarpRowsHeuristic
 from .cute import CuteAsyncStateLoadHeuristic
@@ -112,8 +122,10 @@ from .cute import CuteFixedTokenRank1Heuristic
 from .cute import CuteFlashAttentionHeuristic
 from .cute import CuteFlashGatedAttentionHeuristic
 from .cute import CuteFp8GemmSkinnyMHeuristic
+from .cute import CuteGatheredSplitColumnHeuristic
 from .cute import CuteGdnRecurrenceHeuristic
 from .cute import CuteGridLaneJamHeuristic
+from .cute import CuteJammedColumnStoreHeuristic
 from .cute import CuteMaskedRolledClusterHeuristic
 from .cute import CuteNestedRowHeuristic
 from .cute import CutePackedSingleTokenRank1Heuristic
@@ -132,7 +144,9 @@ from .cute import CuteResidentRowWideClusterHeuristic
 from .cute import CuteRolledClusterLadderHeuristic
 from .cute import CuteRolledRowLadderHeuristic
 from .cute import CuteRolledRowLoadsFirstHeuristic
+from .cute import CuteRowRunsHeuristic
 from .cute import CuteScanTileHeuristic
+from .cute import CuteSegmentRootRowHeuristic
 from .cute import CuteSiblingRowHeuristic
 from .cute import CuteSplitColumnReductionHeuristic
 from .cute import CuteStridedReductionHeuristic
@@ -147,6 +161,7 @@ from .cute import CuteTileVecHeuristic
 from .cute import CuteTileVecWarpPerRowHeuristic
 from .cute import CuteTileVecWarpReduceHeuristic
 from .cute import CuteTopKHeuristic
+from .cute import CuteTransposedColumnReductionHeuristic
 from .cute import grouped_full_coverage_configs
 from .cute import grouped_row_union_carrier
 from .cute import grouped_row_union_cluster4_carrier
@@ -164,6 +179,7 @@ from .cute_fragment_threads import CuteFragmentThreadsHeuristic
 from .cute_fragment_threads import register_fragment_threads_coverage
 from .cute_fragment_warp_scan import register_gather_warp_scan_coverage
 from .cute_full_chunk_row import CuteFullChunkRowHeuristic
+from .cute_gathered_bf16_mma import CuteGatheredBf16MmaSeed
 from .cute_gemv_fragment_mma import CuteGemvFragmentMmaHeuristic
 from .cute_gemv_ring_mma import CuteGemvRingMmaHeuristic
 from .cute_grouped_rna import CuteGroupedRnaHeuristic
@@ -173,6 +189,9 @@ from .cute_host_paired_sum import add_host_sum_seeds
 from .cute_integer_loop_reduction import CuteIntegerLoopReductionHeuristic
 from .cute_integer_loop_reduction import register_integer_loop_reduction_coverage
 from .cute_l2_row_swizzle import register_l2_row_swizzle_coverage
+from .cute_lane_carry_rows import CuteLaneCarryRowHeuristic
+from .cute_lane_unrolled_warp_rows import CuteLaneUnrolledWarpRowsHeuristic
+from .cute_lane_unrolled_warp_rows import lane_unrolled_warp_rows_seed_configs
 from .cute_launch_bounds import CutePointwiseMinBlocksHeuristic
 from .cute_launch_bounds import pointwise_min_blocks_seeds
 from .cute_launch_bounds import register_matmul_min_blocks_coverage
@@ -186,11 +205,22 @@ from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
 from .cute_register_chain import CuteRegisterChainHeuristic
+from .cute_register_runs import CuteRegisterRunsHeuristic
+from .cute_register_runs import register_run_seed_configs
 from .cute_register_subblocks import CuteRegisterSubblocksHeuristic
 from .cute_resident_reductions import CuteResidentReductionHeuristic
 from .cute_resident_sequence import CuteResidentSequenceHeuristic
 from .cute_rolled_cluster_packet import CuteRolledClusterPacketHeuristic
+from .cute_row_packets import CuteLaneSplitCtaRowHeuristic
+from .cute_row_packets import CuteLaneSplitRowHeuristic
+from .cute_row_packets import CuteLooplessVectorRowHeuristic
+from .cute_row_packets import row_packet_seed_configs
 from .cute_row_resident import register_row_resident_coverage
+from .cute_row_stream_retention import CuteRowStreamRetentionHeuristic
+from .cute_row_stream_retention import row_stream_retention_seed_configs
+from .cute_shared_operand_rows import CuteSharedOperandRowsHeuristic
+from .cute_shared_operand_rows import record_share_invariant_operand_fires
+from .cute_shared_operand_rows import shared_operand_row_seed_configs
 from .cute_signed_bitfield import add_signed_bitfield_seeds
 from .cute_simt_mma import CuteSimtMmaHeuristic
 from .cute_split_k_cluster import CuteSplitKClusterHeuristic
@@ -203,10 +233,15 @@ from .cute_tile_packing import CuteTilePackWarpPerRowHeuristic
 from .cute_topk_coarse_keys import register_topk_coarse_keys_coverage
 from .cute_topk_coarse_keys import register_topk_key_recovery_coverage
 from .cute_transposed_store_seeds import CuteTransposedStoreSeedsHeuristic
+from .cute_unrolled_masked_rows import CuteUnrolledMaskedRowHeuristic
+from .cute_unrolled_masked_rows import unrolled_masked_row_seed_configs
 from .cute_warp_atomic import CuteWarpAtomicHeuristic
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
+    from collections.abc import Iterator
+    from collections.abc import Sequence
 
     from ....autotuner_heuristics.registry import AutotunerHeuristicType
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
@@ -258,6 +293,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledRowLadderHeuristic,
     CuteRolledRowLoadsFirstHeuristic,
     CuteGridLaneJamHeuristic,
+    CuteJammedColumnStoreHeuristic,
     CuteReductionLaneJamHeuristic,
     CuteReductionLaneJamForwardingHeuristic,
     CuteRolledClusterLadderHeuristic,
@@ -267,11 +303,14 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteTileVecWarpReduceHeuristic,
     CuteTileVecWarpPerRowHeuristic,
     CuteTilePackWarpPerRowHeuristic,
+    CuteGatheredBf16MmaSeed,
     CuteGemvFragmentMmaHeuristic,
     CuteGemvRingMmaHeuristic,
     CuteColumnReductionHeuristic,
     CuteSplitColumnReductionHeuristic,
+    CuteGatheredSplitColumnHeuristic,
     CuteDelinearizedRowReductionHeuristic,
+    CuteTransposedColumnReductionHeuristic,
     CuteSiblingRowHeuristic,
     CuteNestedRowHeuristic,
     CuteResidentRowHeuristic,
@@ -290,6 +329,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteFragmentThreadsHeuristic,
     CuteFragmentPrivateScalarLoopsHeuristic,
     CuteFragmentRegisterLoadsHeuristic,
+    CuteFragmentRowCarryHeuristic,
     CuteFragmentWarpResultsHeuristic,
     CuteFragmentProducerCacheHeuristic,
     CuteFragmentWarpScanHeuristic,
@@ -320,6 +360,9 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteStridedReductionHeuristic,
     CutePrivatizeAtomicsHeuristic,
     CuteTransposedStoreSeedsHeuristic,
+    CuteLaneCarryRowHeuristic,
+    CuteSegmentRootRowHeuristic,
+    CuteRowRunsHeuristic,
 )
 
 
@@ -355,6 +398,7 @@ CUTE_HEURISTICS: tuple[AutotunerHeuristicType, ...] = _ranked(_CUTE_HEURISTIC_CL
 CUTE_SEED_FACT_HEURISTICS: tuple[AutotunerHeuristicType, ...] = (
     CuteRolledClusterPacketHeuristic,
     CutePointwiseMinBlocksHeuristic,
+    CuteLaneSplitCtaRowHeuristic,
 )
 
 
@@ -364,13 +408,96 @@ def register_seed_facts(
     """Backend-wide correctness facts registered before any seed is built."""
     # Imported here: computed_fragment reaches device_ir, which needs the
     # ``helion`` package this registry is imported while initializing.
+    from ...analysis.indexed_row_epilogue import indexed_row_epilogue
+    from ...analysis.indexed_row_phases import indexed_row_phases
     from ...computed_fragment import computed_fragment_specialization_facts
 
     # The appended families outside the ranked tuple register their facts
     # here, the ranked ones through their own ``register_facts``.
-    return computed_fragment_specialization_facts(
+    from ...ordered_column_sum import column_sum_roots
+    from ...ordered_column_sum import has_column_sum_structure
+    from ...single_row_publication import publication_roots
+    from ...warp_row_partition import row_sum_roots
+
+    if (
+        env.config_spec.cute_staged_indexed_row_axes
+        and device_ir.host_function is not None
+    ):
+        with device_ir.host_function:
+            sites = indexed_row_phases(env, device_ir)
+            env.config_spec.cute_reusable_row_inputs = {
+                site.row_axis: site.invariant_rows
+                for site in sites
+                if site.invariant_rows
+            }
+            from ...early_indexed_input import immutable_input
+
+            early = [
+                s.row_axis
+                for s in sites
+                if immutable_input(env, device_ir, s, allow_unbound=True)
+            ]
+            env.config_spec.cute_early_indexed_axis = (
+                early[0] if len(early) == 1 else None
+            )
+            env.config_spec.cute_indexed_row_epilogue_axes = tuple(
+                (
+                    site.row_axis,
+                    *device_ir.task_families[
+                        device_ir.root_ids.index(pair.consumer)
+                    ].logical_axis_order,
+                )
+                for site in sites
+                if (pair := indexed_row_epilogue(env, device_ir, site)) is not None
+            )
+    env.config_spec.cute_column_sum_structure = has_column_sum_structure(env, device_ir)
+    env.config_spec.cute_ordered_column_sum_roots = column_sum_roots(env, device_ir)
+    from ...analysis.selection_handoff import match_selection_handoff
+    from ...analysis.selection_handoff import selection_structure
+    from ...packed_row_publication import possible_row_rms
+
+    env.config_spec.cute_selection_handoff_structure = selection_structure(
         env, device_ir
-    ) | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
+    )
+    if (
+        env.config_spec.cute_selection_handoff_structure
+        and device_ir.host_function is not None
+    ):
+        with device_ir.host_function:
+            pair = match_selection_handoff(env, device_ir)
+            if pair is not None:
+                env.config_spec.cute_selection_handoff_roots = (
+                    pair.producer,
+                    pair.consumer,
+                )
+    env.config_spec.cute_packed_publication_pattern = possible_row_rms(device_ir)
+    env.config_spec.cute_single_row_publication_roots = publication_roots(
+        env, device_ir
+    )
+    env.config_spec.cute_warp_row_reduction_roots = {
+        root: (fact.row_id, fact.k_id, fact.length, fact.reductions)
+        for root, fact in row_sum_roots(env, device_ir).items()
+    }
+    from ...spare_row_prefetch import matrix_for_row
+
+    witnessed = [
+        root
+        for root in env.config_spec.cute_warp_row_reduction_roots
+        if matrix_for_row(env, device_ir, root, allow_unbound=True) is not None
+    ]
+    env.config_spec.cute_spare_row_prefetch_root = (
+        witnessed[0] if len(witnessed) == 1 else None
+    )
+    from ...cooperative_row_normalization import terminal_column
+
+    env.config_spec.cute_normalizable_column = terminal_column(
+        env.config_spec, device_ir
+    )
+    return (
+        computed_fragment_specialization_facts(env, device_ir)
+        | CutePointwiseMinBlocksHeuristic.register_facts(env, device_ir)
+        | CuteLaneSplitCtaRowHeuristic.register_facts(env, device_ir)
+    )
 
 
 def postprocess_seed_configs(
@@ -381,6 +508,19 @@ def postprocess_seed_configs(
     The sequence is the historical one: each step sees the complete prefix the
     steps before it produced and appends after it.
     """
+    from ..indexed_row_epilogue import pointwise_epilogue_carrier
+    from ..indexed_row_epilogue import reusable_row_axes
+    from ..indexed_row_epilogue import supports_row_epilogue
+    from .cute_fragment_topk_network import KEY as NETWORK_KEY
+    from .cute_fragment_topk_network import active_network_roots
+    from .cute_row_publication import add_publication_seeds
+    from .cute_staged_indexed_rows import add_direct_packet_seed
+    from .cute_staged_indexed_rows import add_indexed_row_seed
+    from .cute_warp_row_partition import add_singleton_row_seed
+    from .cute_warp_row_partition import insert_warp_row_seed
+
+    configs = insert_warp_row_seed(env, device_ir, configs)
+    configs = add_indexed_row_seed(env, configs)
     configs = add_host_sum_seeds(env, configs)
     configs = add_signed_bitfield_seeds(env, configs)
     configs = interleave_grouped_rna_seeds(dedupe_configs(configs))
@@ -399,12 +539,13 @@ def postprocess_seed_configs(
     )
     if env.config_spec.cute_resident_reduction_blocks:
         # Keep every existing witness in order and expose both summation trees
-        # on the same general resident schedules.
-        for seed in tuple(configs):
-            if seed.config.get("cute_reduction_schedule") in ("resident", "pipelined"):
-                values = deepcopy(seed.config)
-                values["cute_reduction_local_tree"] = True
-                configs.append(Config.from_dict(values))
+        # on the same general resident schedules, where the tree is complete.
+        for seed in CuteResidentReductionHeuristic.local_tree_seeds(
+            env, device_ir, tuple(configs)
+        ):
+            values = deepcopy(seed.config)
+            values["cute_reduction_local_tree"] = True
+            configs.append(Config.from_dict(values))
     # Preserve the complete old prefix. A declared coverage witness below
     # admits the static-layout policy without displacing coupled schedules
     # from a bounded initial population.
@@ -494,6 +635,170 @@ def postprocess_seed_configs(
         env.config_spec.autotuner_heuristics.append(
             CutePointwiseMinBlocksHeuristic.name
         )
+    # The row-packet families, after every older family.
+    for family, row_seeds in row_packet_seed_configs(env, device_ir):
+        if row_seeds:
+            configs.extend(row_seeds)
+            env.config_spec.autotuner_heuristics.append(family)
+    lane_split_rows = CuteLaneSplitRowHeuristic.get_seed_configs(env, device_ir)
+    if lane_split_rows:
+        configs.extend(lane_split_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneSplitRowHeuristic.name)
+    # The lane-unrolled row at several one-warp rows per CTA.
+    warp_rows = lane_unrolled_warp_rows_seed_configs(env, device_ir, configs)
+    if warp_rows:
+        configs.extend(warp_rows)
+        env.config_spec.autotuner_heuristics.append(
+            CuteLaneUnrolledWarpRowsHeuristic.name
+        )
+    # Twins of the row seeds above with one input stream kept in L2.  Where
+    # the seeds before them take twins (a row over two input streams whose
+    # older seeds name no load policy), the one-vector rows of a row past
+    # the thread cap stay out: the kernel keeps the seeds and twins it had
+    # without them.  The rows are the reduction tile family's own: where it
+    # planted no seed, none is held.
+    held = (
+        [
+            seed
+            for seed in CuteReductionTileHeuristic.past_cap_vector_row_seeds(
+                env, device_ir
+            )
+            if seed in configs
+        ]
+        if CuteReductionTileHeuristic.name in env.config_spec.autotuner_heuristics
+        else []
+    )
+    older = [seed for seed in configs if seed not in held]
+    retention = row_stream_retention_seed_configs(env, device_ir, older) if held else []
+    if not retention:
+        older = configs
+        retention = row_stream_retention_seed_configs(env, device_ir, configs)
+    configs = [*older, *retention]
+    if retention:
+        env.config_spec.autotuner_heuristics.append(
+            CuteRowStreamRetentionHeuristic.name
+        )
+    grid_carrier = next(
+        (seed for seed in configs if grid_init_carrier(env.config_spec, seed.config)),
+        None,
+    )
+    configs = add_publication_seeds(env, device_ir, configs)
+    # Append one twin. Prefer the fully parallel carrier when present and
+    # retain every older ordinary seed, including the independent publisher.
+    derived_epilogue: Config | None = None
+    if env.config_spec.cute_indexed_row_epilogue_axes:
+        candidates = sorted(configs, key=lambda c: bool(c.get("cute_parallel_row_sum")))
+        for seed in reversed(candidates):
+            if supports_row_epilogue(env.config_spec, seed):
+                configs.append(
+                    Config.from_dict(seed.config | {INDEXED_ROW_EPILOGUE_KEY: True})
+                )
+                break
+        else:
+            # A model ending after its down projection has no later RMS root
+            # from which to inherit the scalar consumer geometry.
+            for seed in reversed(candidates):
+                carrier = pointwise_epilogue_carrier(env.config_spec, seed)
+                if carrier is not None:
+                    derived_epilogue = Config.from_dict(
+                        carrier | {INDEXED_ROW_EPILOGUE_KEY: True}
+                    )
+                    break
+    configs = add_singleton_row_seed(env, device_ir, configs)
+    if env.config_spec.cute_reusable_row_inputs:
+        for seed in reversed(configs):
+            if reusable_row_axes(env.config_spec, seed):
+                reused = Config.from_dict(seed.config | {REUSE_INDEXED_INPUT_KEY: True})
+                configs.append(reused)
+                # A deferred top-k witness can land on an older scalar carrier.
+                # Offer the shared selection on the same tiled projection, so
+                # both sides of the scheduling tradeoff enter the population.
+                if not reused.get(NETWORK_KEY) and (
+                    active_network_roots(env.config_spec, reused)
+                    & env.config_spec.cute_shared_selection_network_root_ids
+                ):
+                    configs.append(
+                        Config.from_dict(reused.config | {NETWORK_KEY: True})
+                    )
+                break
+    if derived_epilogue is not None:
+        # Keep this independently derived choice after the pre-existing
+        # producer/reuse seeds. Its addition must not silently change their
+        # carriers or introduce a top-k dependency into tail-peel coverage.
+        configs.append(derived_epilogue)
+    from ...cooperative_row_normalization import add_seed as add_normalization_seed
+    from ...early_indexed_input import add_seed as add_early_input_seed
+    from ...ordered_column_sum import add_column_seed
+    from ...selection_handoff import add_seed as add_selection_seed
+    from ...warp_row_unroll import add_unrolled_row_seed
+    from ..staged_projection_grid import add_staged_grid_seeds
+
+    staged = add_column_seed(
+        env, device_ir, add_staged_grid_seeds(env.config_spec, configs)
+    )
+    if (
+        env.config_spec.target_device_capability is not None
+        and env.config_spec.target_device_capability[0] == 10
+        and env.config_spec.cute_packed_publication_pattern
+        and env.config_spec.cute_single_row_publication_roots
+    ):
+        for c in reversed(staged):
+            if c.get("cute_parallel_row_sum"):
+                staged = add_normalization_seed(
+                    env.config_spec,
+                    [
+                        *staged,
+                        Config.from_dict(
+                            c.config | {"cute_packed_row_publication": True}
+                        ),
+                    ],
+                )
+                break
+    staged = add_early_input_seed(env.config_spec, staged)
+    staged = add_unrolled_row_seed(env.config_spec, staged)
+    staged = add_direct_packet_seed(staged)
+    from ...spare_row_prefetch import add_seed as add_spare_row_seed
+
+    configs = add_spare_row_seed(
+        env, device_ir, add_selection_seed(env, device_ir, staged)
+    )
+    if grid_carrier is not None:
+        configs.append(
+            Config.from_dict(deepcopy(grid_carrier.config) | {GRID_INIT_KEY: True})
+        )
+        env.config_spec.autotuner_heuristics.append("in_kernel_grid_init")
+    # A padded persistent row unrolled on whole warps, after every older
+    # family.
+    unrolled_rows = unrolled_masked_row_seed_configs(env, device_ir, configs)
+    if unrolled_rows:
+        configs.extend(unrolled_rows)
+        env.config_spec.autotuner_heuristics.append(CuteUnrolledMaskedRowHeuristic.name)
+    # The one-vector rows of a row that no reduction loop rolls, after every
+    # older family.
+    loopless_rows = CuteLooplessVectorRowHeuristic.get_seed_configs(env, device_ir)
+    if loopless_rows:
+        configs.extend(loopless_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLooplessVectorRowHeuristic.name)
+    # A lane-split row past one warp, one row per CTA in registers, after
+    # every older family.
+    cta_rows = CuteLaneSplitCtaRowHeuristic.get_seed_configs(env, device_ir)
+    if cta_rows:
+        configs.extend(cta_rows)
+        env.config_spec.autotuner_heuristics.append(CuteLaneSplitCtaRowHeuristic.name)
+    # The persistent rows a row-invariant operand's staging changes, after
+    # every older family: where the knob is live, each with the knob on and
+    # then off (the search times the staging against its twin); elsewhere
+    # without it.
+    shared_rows = shared_operand_row_seed_configs(env, device_ir)
+    if shared_rows:
+        configs.extend(shared_rows)
+        env.config_spec.autotuner_heuristics.append(CuteSharedOperandRowsHeuristic.name)
+    # A tile axis's runs held in registers over a persistent row, after every
+    # older family.
+    runs = register_run_seed_configs(env, device_ir, configs)
+    if runs:
+        configs.extend(runs)
+        env.config_spec.autotuner_heuristics.append(CuteRegisterRunsHeuristic.name)
     return configs
 
 
@@ -510,22 +815,52 @@ def _register_knob_witnesses(
     *,
     key: str,
     mechanism: str,
-    carries: Callable[[Config], bool],
-) -> None:
+    carries: Callable[[Config], bool] = lambda seed: True,
+    candidates: Sequence[Config] | None = None,
+    dependencies: tuple[CoverageDependency, ...] = (),
+    own_without_witnesses: bool = False,
+) -> bool:
     """Cover the boolean knob ``key``, off by default, with a knob-on witness
-    for each of the first compiler seeds that ``carries`` admits, at most
-    ``MAX_COMPILER_COVERAGE_CONFIGS``.  Each carrier is the seed as the
-    search canonicalizes it, kept only when its witness transfers strictly.
+    for each of the first ``candidates`` that ``carries`` admits, at most
+    ``MAX_COMPILER_COVERAGE_CONFIGS``, and say whether any was registered.
+    The candidates are the compiler seeds as the search canonicalizes them
+    unless given (carriers that hold the values ``dependencies`` names, of
+    groups registered earlier); each is kept only when its witness transfers
+    strictly.  ``own_without_witnesses`` registers the group with no witness
+    too: the knob then stays off in the random initial population (a group
+    owns its field), for a knob normalization reads off in most random rows.
     """
     spec = env.config_spec
     # A knob the search surface does not offer here (``cute_flat_fields``)
     # takes no witnesses: none would transfer.
     if key not in spec._flat_fields():
-        return
+        return False
     generation = spec.create_config_generation()
+    if candidates is None:
+        candidates = [seed for _flat, seed in generation.seed_flat_config_pairs()]
+    # A group with dependencies holds its carriers to the legacy mode of every
+    # field another group owns but the ones it depends on, and of its own
+    # (CompilerCoverageGroup.validate_dependencies()). A compiler seed may hold
+    # another mode of such a field (cute_uniform_lane_compares on in a row
+    # seed): it carries no witness of this group, instead of failing the
+    # kernel's binding.
+    declared = {entry.key for entry in dependencies}
+    legacy_modes = (
+        [
+            (group.key, group.legacy)
+            for group in spec.compiler_coverage_groups
+            if group.key not in declared
+        ]
+        + [(key, False)]
+        if dependencies
+        else []
+    )
     carriers: list[Config] = []
-    for _flat, seed in generation.seed_flat_config_pairs():
-        if not carries(seed):
+    for seed in candidates:
+        if not carries(seed) or any(
+            not same_value(seed.config.get(field, legacy), legacy)
+            for field, legacy in legacy_modes
+        ):
             continue
         try:
             generation.strict_config_pair(
@@ -536,7 +871,7 @@ def _register_knob_witnesses(
         carriers.append(seed)
         if len(carriers) == MAX_COMPILER_COVERAGE_CONFIGS:
             break
-    if carriers:
+    if carriers or own_without_witnesses:
         spec.register_compiler_coverage_group(
             CompilerCoverageGroup(
                 mechanism=mechanism,
@@ -545,8 +880,10 @@ def _register_knob_witnesses(
                 domain=(False, True),
                 legacy=False,
                 witnesses=tuple(CoverageWitness(seed, True) for seed in carriers),
+                dependencies=dependencies,
             )
         )
+    return bool(carriers)
 
 
 def register_pair_lane_math_coverage(env: CompileEnvironment) -> None:
@@ -600,6 +937,103 @@ def register_uniform_lane_compares_coverage(env: CompileEnvironment) -> None:
         key="cute_uniform_lane_compares",
         mechanism="cute.uniform_lane_compares",
         carries=carries,
+    )
+
+
+def register_guarded_lanes_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_guarded_lanes`` and ``cute_fmnmx_extrema`` on the first
+    compiler seeds that do not set them and that they change.
+
+    Both knobs are off by default, so every seed renders as before; each
+    witness is an extra candidate, measured like any other.  Under
+    ``cute_fmnmx_extrema`` a seed's fp32 maxima and minima are single
+    instructions, whatever its tiles.  Under ``cute_guarded_lanes`` a seed's
+    lanes run under their stores' guard, so a carrier has a store to guard:
+    a tile that does not divide its extent (a seed whose tiles all divide
+    theirs masks nothing, and most such seeds render the same code with the
+    knob; the search still samples it there).  Whether the knob changes a
+    carrier's code beyond that is decided load by load in the lowering (a
+    packet that loads predicated, a bound the tile masks imply, a store
+    whose guard is known ahead of its lanes), not by the seed's shape: a
+    witness that renders its carrier's code is a source alias, which the
+    search drops once it is rendered, ahead of the DSL compile and the
+    timing.  The N-D packet tile seeds set both knobs themselves
+    (``CutePointwiseVecHeuristic._packet_tile_seeds``) and need no witness.
+    Neither knob is offered to a kernel without its sites
+    (``cute_flat_fields``), where nothing is registered.
+    """
+    spec = env.config_spec
+    blocks = [block.block_id for block in spec.block_sizes]
+
+    def has_partial_tile(seed: Config) -> bool:
+        return any(
+            isinstance(extent, int) and isinstance(tile, int) and extent % tile != 0
+            for extent, tile, _threads, _width in _block_layouts(env, seed, blocks)
+        )
+
+    _register_knob_witnesses(
+        env,
+        key="cute_guarded_lanes",
+        mechanism="cute.guarded_lanes",
+        carries=lambda seed: (
+            seed.config.get("cute_guarded_lanes") is not True and has_partial_tile(seed)
+        ),
+    )
+    _register_knob_witnesses(
+        env,
+        key="cute_fmnmx_extrema",
+        mechanism="cute.fmnmx_extrema",
+        carries=lambda seed: seed.config.get("cute_fmnmx_extrema") is not True,
+    )
+
+
+def register_predicated_element_loads_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_predicated_element_loads``: by the compiler seeds that
+    set it, or else on the first seeds that do not.
+
+    The knob is off by default, so every seed renders as before.  It is
+    offered where a load under an ``extra_mask`` gathers single elements
+    along its tensor's last dim at every config
+    (``predicated_element_loads_offered``), so whatever a seed's tiles, the
+    knob loads those elements predicated and changes its code (but for a
+    seed whose masked loads all carry a cache policy and take no fill, and
+    from whose masks the knob drops no bound: ``hint_element_loads``
+    predicates those with or without the knob.  Where such a load's mask
+    states its gather's bound and ``cute_guarded_lanes`` has not left that
+    term out already, the knob does, so the witness is code of its own).
+
+    The N-D gather tile seeds set the knob themselves
+    (``CutePointwiseVecHeuristic._gather_tile_seed_configs``), at tiles
+    where the masked taps are a thread's whole cost.  Where a kernel has
+    them the group takes no witness: the tile family's own seeds of such a
+    kernel walk whole rows per thread and read several times slower than
+    the gather tiles (22.6 against 9.5 us on the padded max pooling the
+    seeds were measured on), so a witness there would time the knob where
+    it cannot win.  The group still owns the knob, which keeps it off in
+    the random part of the initial population; the search flips it from the
+    seeds.  A kernel offered the knob without gather tiles (a direct load of
+    the row beside the gather) gets a witness on each of its first seeds,
+    an extra candidate measured like any other.  Not offered to a kernel
+    without such a load (``cute_flat_fields``), where nothing is
+    registered.
+    """
+    key = "cute_predicated_element_loads"
+    spec = env.config_spec
+    if key not in spec._flat_fields():
+        return
+    # The canonical seeds, once: to see whether one carries the knob, and
+    # as the witnesses' candidates (the helper's default would canonicalize
+    # them a second time).
+    seeds = [
+        seed for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+    ]
+    seeded = any(seed.config.get(key) is True for seed in seeds)
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.predicated_element_loads",
+        candidates=[] if seeded else seeds,
+        own_without_witnesses=seeded,
     )
 
 
@@ -731,6 +1165,11 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_matmul_min_blocks_coverage(env, device_ir)
     register_pair_lane_math_coverage(env)
     register_uniform_lane_compares_coverage(env)
+    if env.config_spec.cute_share_invariant_operand_fires is None:
+        # Automatic seeds are off: the shape's layout, its bytes and the
+        # pass's declines still decide whether the knob changes code
+        # (``ConfigSpec.cute_share_invariant_operand_fires``).
+        record_share_invariant_operand_fires(env, device_ir)
     serial_output = CuteResidentReductionHeuristic.serial_output_carrier(env, device_ir)
     if serial_output is not None:
         env.config_spec.register_compiler_coverage_group(
@@ -824,6 +1263,9 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_fragment_threads_coverage(
         env, device_ir, resource_carrier=resource_carrier
     )
+    register_fragment_row_carry_coverage(
+        env, device_ir, resource_carrier=resource_carrier
+    )
     register_fragment_register_loads_coverage(
         env, device_ir, resource_carrier=resource_carrier
     )
@@ -901,18 +1343,54 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
 
     register_mxfp8_epilogue_coverage(env)
     register_bool_byte_packets_coverage(env)
+    # Before the tail peel's: its witnesses of sunk nests ride on these.
+    register_defer_tile_reduce_coverage(env)
     register_tail_peel_coverage(env)
+    register_guarded_lanes_coverage(env)
+    register_predicated_element_loads_coverage(env)
+    register_store_packet_tiers_coverage(env)
+    register_accumulate_stores_coverage(env)
+
+
+def register_accumulate_stores_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_accumulate_stores`` on the first compiler seeds that sink
+    a vector loop of packets (``cute_vloop_sink`` with a vector width of two
+    or more), where the kernel stores a value of a reducing loop body that
+    reads none of its reductions (``cute_accumulate_store_sites``).
+
+    The knob is off by default, so every seed renders as before.  A witness
+    runs the stores in the lane split's accumulate pass: each stored value is
+    computed once instead of again in the consume pass, and the sunk packets
+    of the unrolled lanes are still loaded ahead of their stores (a GELU
+    backward's store and channel sum, [128, 256, 24, 24] channels-last bf16,
+    on the column reduction's second seed: 52.7 -> 28.7 us on GB300).  A seed
+    of scalar lanes carries none: there a store between one lane's loads and
+    the next one's keeps one load in flight per lane (34.3 -> 55.4 us on the
+    same kernel).  The group owns its field even without a witness, so the
+    random initial population keeps the knob off: drawn at random it would be
+    on in scalar rows, where it loses.
+    """
+    if not env.config_spec.cute_accumulate_store_sites:
+        return
+    _register_knob_witnesses(
+        env,
+        key="cute_accumulate_stores",
+        mechanism="cute.accumulate_stores",
+        carries=lambda seed: sinks_vector_packets(seed.config),
+        own_without_witnesses=True,
+    )
 
 
 def register_bool_byte_packets_coverage(env: CompileEnvironment) -> None:
     """Cover ``cute_bool_byte_packets`` on the first compiler seeds whose
-    looped reductions can take a bool row's byte packets.
+    looped reductions or persistent vector rows can take a bool row's byte
+    packets.
 
     The knob is off by default, so every seed renders as before.  The
     witnesses are extra candidates, measured like any other: the packets win
     where no later sweep reloads the row from memory (a single sweep, or
     register reloads) and can lose where one reloads it from L2 (the cheaper
-    first sweep leaves less of the row there).  A carrier rolls a reduction
+    first sweep leaves less of the row there).  A carrier runs a reduction
     along the bool row at a vector width one packed integer holds
     (``_rolls_a_byte_packet_row``).
     """
@@ -925,6 +1403,33 @@ def register_bool_byte_packets_coverage(env: CompileEnvironment) -> None:
         mechanism="cute.bool_byte_packets",
         carries=lambda seed: _rolls_a_byte_packet_row(spec, seed.config),
     )
+
+
+def _block_layouts(
+    env: CompileEnvironment, config: Config, blocks: Iterable[int]
+) -> Iterator[tuple[object, object, object, object]]:
+    """``(extent, tile, thread count, vector width)`` of each of ``blocks``
+    under ``config``, as the witness rules of the knobs below read a device
+    loop's layout; nothing for a config without per-block lists of the three.
+    An entry the config does not hold is ``None`` for the tile, 0 for the
+    count and 1 for the width."""
+    spec = env.config_spec
+    sizes = config.config.get("block_sizes")
+    threads = config.config.get("num_threads")
+    widths = config.config.get("cute_vector_widths")
+    if not (
+        isinstance(sizes, (list, tuple))
+        and isinstance(threads, (list, tuple))
+        and isinstance(widths, (list, tuple))
+    ):
+        return
+    for block_id in blocks:
+        yield (
+            env.block_sizes[block_id].size,
+            spec.block_sizes.config_get(list(sizes), block_id, None),
+            spec.num_threads.config_get(list(threads), block_id, 0),
+            spec.cute_vector_widths.config_get(list(widths), block_id, 1),
+        )
 
 
 def register_tail_peel_coverage(env: CompileEnvironment) -> None:
@@ -941,38 +1446,165 @@ def register_tail_peel_coverage(env: CompileEnvironment) -> None:
     there are one wide has no packet to load, and one that spreads the tile
     over more than a warp reduces it through shared memory, which keeps the
     loop whole; none of them carries a witness.
+
+    Where ``cute_defer_tile_reduce`` has witnesses (a loop that adds its
+    tile's sum to a carried value), the knob is covered on those instead, the
+    deferred combine on: the split column reduction's sunk nests load every
+    lane in predicated packets, which the complete tiles then load
+    unpredicated, with no reduce left in the loop to keep it whole.  A field
+    has one coverage group and a group's carriers share its dependencies, so
+    such a kernel's one-warp seeds carry no witness of their own; they carry
+    them again where none of the deferred witnesses takes the knob.
     """
     spec = env.config_spec
     blocks = spec.cute_tail_peel_blocks
     if not blocks:
         return
+    deferred = next(
+        (
+            group
+            for group in spec.compiler_coverage_groups
+            if group.key == "cute_defer_tile_reduce"
+        ),
+        None,
+    )
+    if deferred is not None and _register_knob_witnesses(
+        env,
+        key="cute_tail_peel",
+        mechanism="cute.tail_peel",
+        candidates=[
+            Config.from_dict(witness.carrier.config | {deferred.key: True})
+            for witness in deferred.witnesses
+        ],
+        dependencies=(CoverageDependency(deferred.mechanism, deferred.key, True),),
+    ):
+        return
 
     def carries(seed: Config) -> bool:
-        widths = seed.config.get("cute_vector_widths")
-        sizes = seed.config.get("block_sizes")
-        threads = seed.config.get("num_threads")
-        if not (
-            isinstance(widths, (list, tuple))
-            and isinstance(sizes, (list, tuple))
-            and isinstance(threads, (list, tuple))
-        ):
-            return False
-        for block_id in blocks:
-            extent = env.block_sizes[block_id].size
-            tile = spec.block_sizes.config_get(list(sizes), block_id, None)
-            count = spec.num_threads.config_get(list(threads), block_id, 0)
-            if (
-                spec.cute_vector_widths.config_get(list(widths), block_id, 1) >= 2
-                and isinstance(count, int)
-                and 0 < count <= 32
-                and isinstance(extent, int)
-                and isinstance(tile, int)
-                and tile < extent
-                and extent % tile != 0
-            ):
-                return True
-        return False
+        return any(
+            isinstance(width, int)
+            and width >= 2
+            and isinstance(count, int)
+            and 0 < count <= 32
+            and isinstance(extent, int)
+            and isinstance(tile, int)
+            and tile < extent
+            and extent % tile != 0
+            for extent, tile, count, width in _block_layouts(env, seed, blocks)
+        )
 
     _register_knob_witnesses(
         env, key="cute_tail_peel", mechanism="cute.tail_peel", carries=carries
+    )
+
+
+def register_store_packet_tiers_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_store_packet_tiers`` on the first compiler seeds that give
+    a device loop storing along its tile (``cute_store_tier_blocks``) lanes
+    whose store packets the knob can split.
+
+    The knob is off by default, so every seed renders as before.  A witness
+    stores narrower packets where a row fails the lanes' alignment guard,
+    instead of scalars: the same values, an extra candidate measured like any
+    other.  A seed that gives the loop no such lanes (fewer than four
+    elements, lanes its stored tensors take no packet of, or lanes every row
+    is aligned to) has no packet to split or no guard to fail: the config
+    normalization reads the knob off there, by the same test
+    (``_splittable_store_tier_blocks``), and the witness would be the seed
+    again.  A seed that already sets the knob is its own witness.
+
+    The test reads the stored tensors only.  Every tier keeps the loop's
+    packet loads whole, under their own alignment guard, so where the loop
+    loads along its tile from rows at the stored rows' phase (``out = f(x)``
+    over two tensors of one row stride) a row that fails the store's guard
+    fails the load's too and runs the scalar loop: the narrower arms are
+    emitted and never taken, and such a witness times its carrier's code.
+    The knob changes what runs where the loads' rows are aligned and the
+    stored rows are not (a padded input beside a contiguous output), or
+    where the stored value is not loaded along the tile.
+
+    The seeds that run the loop over several tiles come first, and a seed
+    whose tile covers the loop's extent carries a witness only where none of
+    those does.  The witnesses are a sample of at most
+    ``MAX_COMPILER_COVERAGE_CONFIGS`` seeds in seed order, and the whole-row
+    seeds lead that order: on a loop that also reduces over its tile they
+    are the resident and reload row sequences, which do not compile beside a
+    per-element store, and they would take every witness.
+
+    The group is registered where no seed carries a witness too.  A group
+    owns its field, so the random initial population keeps the knob off, as
+    before the knob existed: drawn at random it would be on in rows whose
+    lanes are too narrow for it, which normalization would have to rewrite.
+    """
+    spec = env.config_spec
+    if not spec.cute_store_tier_blocks:
+        return
+    key = "cute_store_packet_tiers"
+
+    def carries(seed: Config, *, several_tiles: bool) -> bool:
+        if seed.config.get(key) is True:
+            return False
+        blocks = _splittable_store_tier_blocks(spec, seed.config)
+        if not several_tiles:
+            return bool(blocks)
+        return any(
+            isinstance(extent, int) and isinstance(tile, int) and tile < extent
+            for extent, tile, _count, _width in _block_layouts(env, seed, blocks)
+        )
+
+    if not _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.store_packet_tiers",
+        carries=functools.partial(carries, several_tiles=True),
+    ):
+        _register_knob_witnesses(
+            env,
+            key=key,
+            mechanism="cute.store_packet_tiers",
+            carries=functools.partial(carries, several_tiles=False),
+            own_without_witnesses=True,
+        )
+
+
+def walks_a_deferrable_tile_sum(env: CompileEnvironment, config: Config) -> bool:
+    """Whether ``config`` runs a device loop that adds a sum over its tile to
+    a carried value (``cute_carried_tile_sum_blocks``) over several tiles,
+    with several threads on the tile, each with several of its elements, and
+    scalar lanes along it: where ``cute_defer_tile_reduce`` saves
+    cross-thread combines.  A tile that covers the loop's extent combines
+    once already.  The knob leaves the code as it is for a single thread on
+    the tile, which has nothing to combine, for a thread with one element of
+    the tile, which has no lane loop for the split to record, and for vector
+    lanes along the tile, which a lane split the pass does not read folds
+    (``defer_tile_reductions``)."""
+    return any(
+        isinstance(count, int)
+        and count > 1
+        and isinstance(tile, int)
+        and tile > count
+        and not (isinstance(extent, int) and tile >= extent)
+        and width == 1
+        for extent, tile, count, width in _block_layouts(
+            env, config, env.config_spec.cute_carried_tile_sum_blocks
+        )
+    )
+
+
+def register_defer_tile_reduce_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_defer_tile_reduce`` on the first compiler seeds that walk
+    a deferrable tile sum (``walks_a_deferrable_tile_sum``).
+
+    The knob is off by default, so every seed renders as before.  A witness
+    keeps each thread's partial sum through the loop and combines the threads
+    once after it instead of once per tile (a change of summation order); it
+    is an extra candidate, measured like any other.
+    """
+    if not env.config_spec.cute_carried_tile_sum_blocks:
+        return
+    _register_knob_witnesses(
+        env,
+        key="cute_defer_tile_reduce",
+        mechanism="cute.defer_tile_reduce",
+        carries=lambda seed: walks_a_deferrable_tile_sum(env, seed),
     )

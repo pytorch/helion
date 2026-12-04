@@ -31,10 +31,12 @@ from helion._testing import default_cute_mma_support
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_cp_async_a import bmm_into
 from helion._testing.cute_cp_async_a import gemm_into
 from helion._testing.cute_cp_async_a import keyword_addmm_gemm
 from helion._testing.cute_cp_async_a import residual_gemm
 from helion._testing.cute_cp_async_a import two_output_gemm
+from helion._testing.cute_dense_tcgen05 import wrapper_plans
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -237,10 +239,92 @@ def test_odd_gemm_operands_are_staged_and_tma_proven() -> None:
     ]
     assert bound.host_function.backend_rewrote_ast
     # The TMA producers the staged layout unlocks are checked on a GPU by
-    # ``TestCuteStageAlignedOperandsGpu`` below; the CPU target renders the
-    # host prologue only.
+    # ``TestCuteStageAlignedOperandsGpu`` below. The generated host code
+    # makes each copy through a copy kernel of the module
+    # (``lower_host_staged_copies``):
     code = bound.to_code(bound.config_spec.default_config())
-    assert "constant_pad_nd(a, [0, 63])" in code
+    assert "constant_pad_nd" not in code
+    for name in ("a", "b"):
+        assert f"{name} if not {name}.is_neg() else torch.empty_strided(" in code
+        assert (
+            f"{name}_staged = torch.empty((1025, 1088), dtype={name}.dtype, "
+            f"device={name}.device)"
+        ) in code
+        assert f"{name} = {name}_staged[:, :1025]" in code
+
+
+# The persistent 128-row CTA pairs over 64-deep k-blocks.
+_PAIR128_CONFIG = helion.Config(
+    block_sizes=[1, 128, 64, 64],
+    pid_type="persistent_blocked",
+    tcgen05_cluster_m=2,
+    tcgen05_cta_group="two",
+)
+
+
+def test_k_major_rows_stage_through_a_copy_kernel_into_the_k_wide_view() -> None:
+    # bf16 [8, 197, 197] @ [8, 197, 64]: 394-byte K rows (2 mod 16) no
+    # TensorMap addresses. The host copies A into 256-column rows in one pass,
+    # through a copy kernel of the module, where ``constant_pad_nd`` filled
+    # the padded rows and then copied through PyTorch's generic strided copy
+    # (20 + 65 us at 768 matrices on GB300, ahead of a 23 us GEMM):
+    #     a_staged = torch.empty((8, 197, 256), dtype=a.dtype, device=a.device)
+    #     _launcher(_helion_stage_copy_0_helion_bmm_into, (...), a if not a.is_neg()
+    #               else torch.empty_strided(...).copy_(a), a_staged, ...)
+    #     a = a_staged[:, :, :197]
+    # The GEMM's TensorMap is built on the K-wide slice (K = 3 x 64 + 5), so
+    # the last box's K tail is TMA zero-fill: the pad columns, which the copy
+    # leaves unwritten past the 16-byte packet that covers K, are never read.
+    a = torch.empty((8, 197, 197), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((8, 197, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = torch.empty((8, 197, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(bmm_into, a, b, out)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 59])[:, :, :197]"
+    ]
+    # (the flat one-CTA tcgen05 tile over 64-deep k-blocks)
+    config = bound.config_spec.normalized_config(
+        helion.Config(block_sizes=[1, 64, 64, 64])
+    )
+    code = bound.to_code(config)
+    assert "constant_pad_nd" not in code
+    kernel = "_helion_stage_copy_0_helion_bmm_into"
+    allocate = code.index(
+        "a_staged = torch.empty((8, 197, 256), dtype=a.dtype, device=a.device)"
+    )
+    copy = code.index(f"_launcher({kernel}, (")
+    view = code.index("a = a_staged[:, :, :197]")
+    gemm = code.index("_launcher(_helion_bmm_into, ")
+    assert allocate < copy < view < gemm
+    # (a negated view is materialized with its own strides first: the copy
+    # kernel reads the strides it was compiled for)
+    assert (
+        ", a if not a.is_neg() else torch.empty_strided(a.size(), a.stride(), "
+        "dtype=a.dtype, device=a.device).copy_(a), a_staged, block=(256, 1, 1)"
+    ) in code
+    # The GEMM loads the K-wide view through TMA.
+    (plan,) = (p for p in wrapper_plans(code) if p["kind"] == "tcgen05_ab_tma")
+    assert plan["k_total_size"] == 197
+    assert "tma_atom_a" in code
+    # The copy reads at most K elements of a row and stores whole 16-byte
+    # packets into the 256-column rows.
+    assert "if sc_col + sc_j < 197:" in code
+    assert "sc_row * 256 + sc_col, divby=8" in code
+    assert "num_bits_per_copy=128" in code
+    assert f"{kernel}._helion_cute_use_pdl = True" in code
+    # The persistent 128-row CTA pairs, which run tall ragged batches
+    # (``batched_pair128_matrix``), load the same K-wide view.
+    paired = bound.to_code(bound.config_spec.normalized_config(_PAIR128_CONFIG))
+    assert "CtaGroup.TWO" in paired
+    assert f"_launcher({kernel}, (" in paired
+    (plan,) = (p for p in wrapper_plans(paired) if p["kind"] == "tcgen05_ab_tma")
+    assert plan["k_total_size"] == 197
+    # An M-major operand keeps ``constant_pad_nd``, which re-lays it out
+    # K-major (the copy kernel copies rows of the operand's unit-stride axis).
+    wide = _bind(residual_gemm, *_x_transposed_args(1018, 640))
+    wide_code = wide.to_code(wide.config_spec.default_config())
+    assert "a = torch.constant_pad_nd(a, [0, 64])[:, :512]" in wide_code
+    assert "_helion_stage_copy_" not in wide_code
 
 
 def test_only_the_unaligned_operand_is_staged() -> None:
@@ -367,6 +451,166 @@ def test_narrow_gemm_copies_an_m_major_a_with_cp_async() -> None:
         code.count("cp_async_mbarrier_arrive_noinc")
         == 1 + config.config["tcgen05_ab_stages"]
     )
+
+
+def _batched_m_major_args(
+    batch: int, m: int, n: int, k: int, batch_stride: int | None = None
+) -> tuple[torch.Tensor, ...]:
+    # ``x.transpose(1, 2)`` of [batch, k, m] storage: an M-major A whose K rows
+    # are 2 * m bytes apart (attention's ``attn.transpose(1, 2) @ grad``).
+    stride = m * k if batch_stride is None else batch_stride
+    x = torch.empty(batch * stride, dtype=torch.bfloat16, device=CPU_DEVICE)
+    a = x.as_strided((batch, m, k), (stride, 1, m))
+    b = torch.empty((batch, k, n), dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = torch.empty((batch, m, n), dtype=torch.bfloat16, device=CPU_DEVICE)
+    return a, b, out
+
+
+def test_batched_gemm_copies_an_m_major_a_with_cp_async() -> None:
+    # bf16 [8, 196, 196] @ [8, 196, 64] with 392-byte K rows (8 mod 16): no
+    # TensorMap addresses A. The host left it in place (no transposing copy);
+    # the epilogue warps copy each tile's matrix, the base moved by the batch
+    # index:
+    #     tcgen05_cpa_a = cute.make_tensor(cute.make_ptr(cutlass.BFloat16,
+    #         (a.iterator + cutlass.Int64(cutlass.Int32(indices_0))
+    #          * cutlass.Int64(38416)).toint(), ...), ...)
+    bound = _bind(bmm_into, *_batched_m_major_args(8, 196, 64, 196))
+    assert _staging_statements(bound) == []
+    assert bound.config_spec.tcgen05.cp_async_a_provable
+    config = bound.config_spec.default_config()
+    # 8 matrices of two 128-row tiles (16 paired 256-row tiles would leave
+    # most SMs idle), N = 64 wide; the short K loop keeps 64 of its 196 rows
+    # in flight: four 16-deep k-blocks (``_cp_async_a_default``)
+    assert config.config["block_sizes"] == [1, 128, 64, 16]
+    assert config.config["pid_type"] == "flat"
+    assert config.config["tcgen05_ab_stages"] == 4
+    code = bound.to_code(config)
+    assert "constant_pad_nd" not in code
+    assert "'a_cp_async': True" in code
+    assert "tma_atom_a" not in code
+    assert "(a.iterator + cutlass.Int64(cutlass.Int32(indices_0)) * " in code
+    assert "cutlass.Int64(38416)).toint()" in code
+    # Rows k % 2 == 0 start 16-byte aligned, the odd rows 8-byte aligned.
+    for bits in (128, 64):
+        assert f"num_bits_per_copy={bits}" in code
+    # K = 196 = 12 * 16 + 4: each class holds 98 K rows, so every issue
+    # predicates its k-block's 8 class rows on them (the last k-block's rows
+    # past K are zero-filled):
+    #     tcgen05_cpa_0_1_pk[0, _tcgen05_cpa_m, _tcgen05_cpa_k] = (
+    #         tcgen05_cpa_0_1_p[0, _tcgen05_cpa_m, 0]
+    #         and (tcgen05_tma_k_tile + cutlass.Int32(4)) * cutlass.Int32(8)
+    #         + tcgen05_cpa_0_1_c[0, _tcgen05_cpa_m, _tcgen05_cpa_k][1]
+    #         < cutlass.Int32(98))
+    assert "(tcgen05_tma_k_tile + cutlass.Int32(4)) * cutlass.Int32(8) + " in code
+    assert "< cutlass.Int32(98)" in code
+    assert "pred=tcgen05_cpa_0_0_pk)" in code
+    # four k-blocks ahead of the K loop, one refill in it
+    assert code.count("cp_async_mbarrier_arrive_noinc") == 1 + 4
+
+
+@pytest.mark.parametrize(
+    ("k", "block_k", "ab_stages"),
+    # a quarter of the K loop in flight, at least 64 rows; the 128-row
+    # tile's deepest ring (4 stages of 64) holds under half of K = 1024
+    ((196, 16, 4), (512, 64, 2), (1024, 64, 4)),
+)
+def test_short_k_loops_keep_a_quarter_of_k_in_flight(
+    k: int, block_k: int, ab_stages: int
+) -> None:
+    bound = _bind(bmm_into, *_batched_m_major_args(8, 196, 64, k))
+    config = bound.config_spec.default_config().config
+    assert config["block_sizes"] == [1, 128, 64, block_k]
+    assert config["tcgen05_ab_stages"] == ab_stages
+
+
+def test_period_four_rows_take_32_deep_k_blocks_at_least() -> None:
+    # 4084-byte K rows (4 mod 16): four row classes, 16-, 4-, 8- and 4-byte
+    # copies. A 16-deep k-block gives each class 4 rows, under the 16-byte
+    # copy's 8 thread rows, so the shallowest depth is 32: the short K loop's
+    # default keeps its 64 rows in two 32-deep k-blocks, and a 16-deep sample
+    # is projected to 32.
+    x = torch.empty((192, 2042), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((192, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
+    residual = torch.empty((2042, 128), dtype=torch.float32, device=CPU_DEVICE)
+    bound = _bind(residual_gemm, x.T, b, residual)
+    spec = bound.config_spec
+    assert spec.tcgen05.cp_async_a_provable
+    assert spec.tcgen05.cp_async_a_min_block_k == 32
+    config = spec.default_config().config
+    assert config["block_sizes"] == [128, 128, 32]
+    assert config["tcgen05_ab_stages"] == 2
+    assert "num_bits_per_copy=32" in bound.to_code(helion.Config(**config))
+    values = {**config, "block_sizes": [128, 128, 16]}
+    spec.normalize(values, _fix_invalid=True)
+    assert values["block_sizes"] == [128, 128, 32]
+    with pytest.raises(helion.exc.InvalidConfig, match="cp.async producer"):
+        bound.to_code(helion.Config(**{**config, "block_sizes": [128, 128, 16]}))
+
+
+def test_period_four_rows_under_32_deep_k_stay_staged() -> None:
+    # K = 24 over 32772-byte K rows (4 mod 16): no depth fits (16 under the
+    # 32-deep minimum, 32 and 64 past K with no K tail beyond a first
+    # k-block), so the host stages A and the default config renders.
+    x = torch.empty((24, 16386), dtype=torch.bfloat16, device=CPU_DEVICE)
+    w = torch.empty((24, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    out = torch.empty((16386, 64), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(gemm_into, x.T, w, out)
+    assert not bound.config_spec.tcgen05.cp_async_a_provable
+    assert _staging_statements(bound)
+    code = bound.to_code(bound.config_spec.default_config())
+    assert "'a_cp_async': True" not in code
+
+
+def test_cp_async_a_copies_16_and_32_deep_k_blocks() -> None:
+    # The producer copies 16-, 32- or 64-deep k-blocks: a 16-deep one splits
+    # into two classes of 8 rows (``(128, 8)`` class tiles), K = 196 into 13
+    # k-blocks whose class rows run to 98.
+    bound = _bind(bmm_into, *_batched_m_major_args(8, 196, 64, 196))
+    default = bound.config_spec.default_config().config
+    for bk, rows in ((16, 8), (32, 16)):
+        config = helion.Config(
+            **{**default, "block_sizes": [1, 256, 64, bk], "tcgen05_ab_stages": 4}
+        )
+        code = bound.to_code(config)
+        assert "'a_cp_async': True" in code
+        assert f"(128, {rows}), (tile_offset_1 // cutlass.Int32(128)" in code
+        assert f"* cutlass.Int32({rows}) + tcgen05_cpa_0_1_c" in code
+    # A sample's depth stays where the producer copies it and K admits it,
+    # else the deepest within it (8 -> 16, 128 -> 64).
+    for sampled, kept in ((16, 16), (32, 32), (8, 16), (128, 64)):
+        values = {**default, "block_sizes": [1, 128, 64, sampled]}
+        bound.config_spec.normalize(values, _fix_invalid=True)
+        assert values["block_sizes"][3] == kept
+
+
+def test_batched_a_off_a_16_byte_matrix_stride_is_staged() -> None:
+    # Matrices 38420 elements apart (76840 bytes, 8 mod 16): the copies'
+    # 16-byte rows of one matrix would be 8-byte rows of the next, so the
+    # host stages A as before.
+    args = _batched_m_major_args(8, 196, 64, 196, batch_stride=38420)
+    bound = _bind(bmm_into, *args)
+    assert _staging_statements(bound) == [
+        "a = torch.constant_pad_nd(a, [0, 60])[:, :, :196]"
+    ]
+    assert not bound.config_spec.tcgen05.cp_async_a_provable
+
+
+def test_k_tail_zero_fills_the_last_k_block_of_an_m_major_a() -> None:
+    # ``x.T`` of a [1000, 1018] activation: K = 1000 = 15 * 64 + 40, rows in
+    # classes of four (16 class rows a k-block, 250 a class); the copies of
+    # k-block 15 keep its first 10 class rows and zero-fill the other 6.
+    x = torch.empty((1000, 1018), dtype=torch.bfloat16, device=CPU_DEVICE)
+    b = torch.empty((1000, 128), dtype=torch.bfloat16, device=CPU_DEVICE)
+    residual = torch.empty((1018, 128), dtype=torch.float32, device=CPU_DEVICE)
+    bound = _bind(residual_gemm, x.T, b, residual)
+    assert _staging_statements(bound) == []
+    assert bound.config_spec.tcgen05.cp_async_a_provable
+    config = bound.config_spec.default_config()
+    code = bound.to_code(config)
+    assert "* cutlass.Int32(16) + tcgen05_cpa_0_3_c" in code
+    assert "< cutlass.Int32(250)" in code
+    stages = config.config["tcgen05_ab_stages"]
+    assert code.count("cp_async_mbarrier_arrive_noinc") == 1 + min(stages, 16)
 
 
 def test_cp_async_a_pairs_m_subtiles_on_one_b_stage() -> None:
@@ -731,19 +975,29 @@ _skip_without_tcgen05 = pytest.mark.skipif(
 _residual_gemm = helion.kernel(residual_gemm, static_shapes=True)
 _gemm_into = helion.kernel(gemm_into, static_shapes=True)
 _two_output_gemm = helion.kernel(two_output_gemm, static_shapes=True)
+_bmm_into = helion.kernel(bmm_into, static_shapes=True)
 
 
 @pytest.mark.cuda
 @onlyBackends(["cute"])
 @skipIfNotCUDA()
 class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
-    def _check(self, a: torch.Tensor, b: torch.Tensor, staged: tuple[str, ...]) -> None:
+    def _check(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        copied: tuple[str, ...] = (),
+        padded: tuple[str, ...] = (),
+    ) -> None:
+        # ``copied``: staged through the module's copy kernel (rows of the
+        # unit-stride axis); ``padded``: re-laid out by ``constant_pad_nd``.
         bound = _gemm.bind((a, b))
         config = bound.config_spec.default_config()
         code = bound.to_code(config)
         for name in ("a", "b"):
-            self.assertEqual(f"{name} = torch.constant_pad_nd(" in code, name in staged)
-        if staged:
+            self.assertEqual(f"{name}_staged = torch.empty(" in code, name in copied)
+            self.assertEqual(f"{name} = torch.constant_pad_nd(" in code, name in padded)
+        if copied or padded:
             self.assertIn("tma_tensor_a", code)
             self.assertIn("tma_tensor_b", code)
         bound.set_config(config)
@@ -752,12 +1006,30 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
     def test_odd_rows_both_operands(self) -> None:
         a = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, b, ("a", "b"))
+        self._check(a, b, copied=("a", "b"))
 
     def test_odd_k_stages_a_only(self) -> None:
         a = torch.randn(512, 1025, device=DEVICE, dtype=torch.bfloat16)
         b = torch.randn(1025, 512, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, b, ("a",))
+        self._check(a, b, copied=("a",))
+
+    def test_negated_view_operands_are_materialized_with_their_strides(
+        self,
+    ) -> None:
+        # A lazily negated view (``torch._neg_view``) is materialized with
+        # its own strides ahead of the copy kernel
+        # (``torch.empty_strided(...).copy_(a)``): the kernel reads the
+        # strides it was compiled for, which ``resolve_neg()`` would not keep
+        # for rows with gaps between them (strides (1026, 1) -> (1025, 1)),
+        # and the CuTe launcher takes no negated view. Dense and gapped rows.
+        b = torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16)
+        for storage in (
+            torch.randn(1025, 1025, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(1025, 1026, device=DEVICE, dtype=torch.bfloat16)[:, :1025],
+        ):
+            negated = torch._neg_view(storage)
+            self.assertTrue(negated.is_neg())
+            self._check(negated, b, copied=("a", "b"))
 
     def test_transposed_odd_operand(self) -> None:
         a = torch.randn(1025, 512, device=DEVICE, dtype=torch.bfloat16)
@@ -765,11 +1037,46 @@ class TestCuteStageAlignedOperandsGpu(RefEagerTestDisabled, TestCase):
         # ``a.T`` ([512, 1025], strides (1, 512)) has 1024-byte outer strides
         # and stays in place; ``b.T`` ([1025, 512], strides (1, 1025)) has
         # 2050-byte outer strides and is relaid out row-major.
-        self._check(a.T, b.T, ("b",))
+        self._check(a.T, b.T, padded=("b",))
 
     def test_aligned_operands_untouched(self) -> None:
         a = torch.randn(1024, 1024, device=DEVICE, dtype=torch.bfloat16)
-        self._check(a, a, ())
+        self._check(a, a)
+
+    def test_batched_odd_rows_copy_through_the_copy_kernel(self) -> None:
+        # The copy kernel stages each matrix's 394-byte K rows (K = 197:
+        # three 64-deep k-blocks and a 5-column tail, which the K-wide view's
+        # TensorMap zero-fills) into 256-column rows ahead of the GEMM, bf16
+        # and fp16, from a contiguous batch and from rows 1 to 197 of
+        # [8, 198, 197] storage (a 2-byte base, a batch stride of 39006), on
+        # the default, a flat 64-row tile and the persistent 128-row CTA
+        # pairs; the outputs start as NaN.
+        storage = torch.randn(8, 198, 197, device=DEVICE, dtype=torch.bfloat16)
+        for a in (
+            torch.randn(8, 197, 197, device=DEVICE, dtype=torch.bfloat16),
+            torch.randn(8, 197, 197, device=DEVICE, dtype=torch.float16),
+            storage[:, 1:],
+        ):
+            b = torch.randn(8, 197, 64, device=DEVICE, dtype=a.dtype)
+            out = torch.empty(8, 197, 64, device=DEVICE, dtype=a.dtype)
+            bound = _bmm_into.bind((a, b, out))
+            configs = [
+                bound.config_spec.default_config(),
+                bound.config_spec.normalized_config(
+                    helion.Config(block_sizes=[1, 64, 64, 64])
+                ),
+                bound.config_spec.normalized_config(_PAIR128_CONFIG),
+            ]
+            for config in configs:
+                code = bound.to_code(config)
+                self.assertNotIn("constant_pad_nd", code)
+                self.assertIn("a_staged = torch.empty((8, 197, 256)", code)
+                bound.set_config(config)
+                out.fill_(float("nan"))
+                bound(a, b, out)
+                torch.testing.assert_close(
+                    out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
+                )
 
 
 @pytest.mark.cuda
@@ -842,6 +1149,35 @@ class TestCuteCpAsyncOperandGpu(RefEagerTestDisabled, TestCase):
         bound.set_config(config)
         bound(a, b, out)
         torch.testing.assert_close(out, a.float() @ b.float(), rtol=1e-3, atol=1e-2)
+
+    def test_batched_matrices_with_a_k_tail(self) -> None:
+        # bf16 [8, 196, 196] @ [8, 196, 64], A M-major (392-byte K rows): each
+        # matrix copied from its own base, K = 196 ending 4 rows into the last
+        # k-block (zero-filled past K), on the default (128 rows, 16-deep
+        # k-blocks on four stages), and over 64-deep k-blocks on a 256-row
+        # tile (two subtiles, the second 68 rows inside M) and a 128-row one,
+        # into a NaN-filled output.
+        a = torch.randn(8, 196, 196, device=DEVICE, dtype=torch.bfloat16).transpose(
+            1, 2
+        )
+        b = torch.randn(8, 196, 64, device=DEVICE, dtype=torch.bfloat16)
+        out = torch.empty(8, 196, 64, device=DEVICE, dtype=torch.bfloat16)
+        bound = _bmm_into.bind((a, b, out))
+        default = bound.config_spec.default_config()
+        configs = [default] + [
+            helion.Config(**{**default.config, "block_sizes": [1, block_m, 64, 64]})
+            for block_m in (256, 128)
+        ]
+        for config in configs:
+            code = bound.to_code(config)
+            self.assertNotIn("constant_pad_nd", code)
+            self.assertIn("cp_async_mbarrier_arrive_noinc", code)
+            bound.set_config(config)
+            out.fill_(float("nan"))
+            bound(a, b, out)
+            torch.testing.assert_close(
+                out.float(), torch.bmm(a.float(), b.float()), rtol=2e-2, atol=5e-2
+            )
 
     def test_two_outputs_keep_128_row_tiles(self) -> None:
         # Two output stores: the 128-row tile over 239 M tiles.

@@ -124,8 +124,10 @@ class BarrierOnlyAllowedAtTopLevel(BaseError):
 
 class PdlPlacement(BaseError):
     message = (
-        "PDL ops run on the host before the first top level loop (entry) or after "
-        "the last one (exit); hl.pdl_wait() only at entry."
+        "PDL ops run on the host before the first top level device loop (entry) "
+        "or after the last one (exit); hl.pdl_wait() only at entry, hl.prefetch_code() "
+        "before a top level device loop, and at most one hl.pdl_launch_dependents() "
+        "between device loops in a kernel."
     )
 
 
@@ -368,7 +370,7 @@ class MissingEnableTile(BaseError):
 class CuteBackendUnavailable(BaseError):
     message = (
         "The 'cute' backend cannot run in this environment: {0}\n"
-        "The cute backend requires nvidia-cutlass-dsl >= 4.7.0, the "
+        "The cute backend requires nvidia-cutlass-dsl >= 4.8.1, the "
         "apache-tvm-ffi package, and CUDA >= 13."
     )
 
@@ -520,8 +522,8 @@ class BaseWarning(_FixedMessage):
 
 class BlockPtrIndexingUnavailable(BaseWarning):
     message = (
-        "indexing='block_ptr' was requested, but this Triton build has no block "
-        "pointers (removed in Triton 3.9); using pointer indexing instead."
+        "indexing='block_ptr' was requested, but this backend has no block pointers "
+        "(the gluon backend, or Triton >= 3.9); using pointer indexing instead."
     )
 
 
@@ -529,6 +531,20 @@ class TritonOptionUnavailable(BaseWarning):
     message = (
         "The config asks for the Triton option {0!r}, which this Triton build "
         "does not accept; the kernel runs without it."
+    )
+
+
+class ConfigRequestDropped(BaseWarning):
+    message = "The config asks for {0}, which this kernel drops: {1}."
+
+
+class RemoteReadWithoutProducer(BaseWarning):
+    message = (
+        "{0} reads another rank's copy of an allocation that no root of this "
+        "kernel stores ({1}): nothing orders the read after that rank's write, so "
+        "it may see the data before the write lands or after the next launch "
+        "overwrote it. Store the data in an earlier root of this kernel, e.g. a "
+        "publish root, or synchronize the ranks before the launch."
     )
 
 

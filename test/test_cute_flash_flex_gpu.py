@@ -52,6 +52,7 @@ from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_flash import compile_and_source
 import helion.language as hl
+from helion.runtime.cute import flash_flex
 from helion.runtime.kernel import Kernel
 
 if TYPE_CHECKING:
@@ -757,6 +758,105 @@ def test_cooperative_loads_of_the_spatial_vector_table_are_bitwise(
     torch.cuda.synchronize()
     assert torch.equal(out, out_ref)
     assert torch.equal(lse, lse_ref)
+
+
+def _inside_storage(values: torch.Tensor, offset: int) -> torch.Tensor:
+    """``values`` copied into a view starting ``offset`` elements into its
+    storage, so its base is only ``offset * itemsize`` bytes past an aligned
+    allocation."""
+    flat = torch.zeros(
+        values.numel() + offset, dtype=values.dtype, device=values.device
+    )
+    view = flat[offset:].view(values.shape)
+    view.copy_(values)
+    return view
+
+
+@skipIfNotCUDA()
+@pytest.mark.parametrize(
+    ("form", "offset"),
+    [
+        ("vector", 1),
+        ("vector", 4),
+        ("window", 1),
+        ("coop", 1),
+        ("coop", 2),
+        ("coop_int16", 1),
+    ],
+    ids=["vector_2B", "vector_8B", "window_4B", "coop_4B", "coop_8B", "coop_2B"],
+)
+def test_tables_starting_inside_their_storage(form: str, offset: int) -> None:
+    """A score_mod table that is a view starting inside its storage: its base
+    is 2, 4 or 8 bytes aligned, not 16.  The launcher passes the pointer
+    with that alignment (the compiled kernel is keyed on it) and the hook's
+    vector forms -- the per-lane vector of an fp16 column table, the
+    diagonal window of an fp32 relative-position table, the warp-cooperative
+    copies of an int32 (or int16) row table -- read the table in the pieces
+    its base allows (single elements, or two 4-lane halves of an 8-lane fp16
+    vector at 8 bytes; 4- or 8-byte ``cp.async.ca`` copies, or below 4 bytes
+    loads and shared stores, for the cooperative copies).  They used to
+    issue the 16-byte vector (or ``cp.async.cg``) anyway: a misaligned-address
+    fault."""
+    batch, heads, seq = 1, 2, 256
+    overrides: dict[str, object] = {}
+    if form.startswith("coop"):
+        batch, heads, seq = 2, 4, 1024
+        overrides = {
+            **WIDE_OVER_Q,
+            **UNROLLED,
+            cute_flash.FLASH_FLEX_COALESCE_KEY: 128,
+        }
+    q, k, v = _qkv(batch, heads, seq, seq)
+    torch.manual_seed(5)
+    if form == "vector":
+        table = _inside_storage(
+            torch.randn(seq, device=DEVICE, dtype=torch.float16), offset
+        )
+
+        def helion_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return score + hl.load(table, [kv_idx])
+
+        def ref_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return score + table[kv_idx]
+
+        call = "_cute_flex_load_vec("
+    elif form == "window":
+        table = _inside_storage(torch.randn(2 * seq, device=DEVICE), offset)
+
+        # A literal offset (a closure int would be a host scalar), so the
+        # renderer proves the index inside the table: the window form.
+        def helion_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return score + hl.load(table, [q_idx - kv_idx + 255])
+
+        def ref_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return score + table[q_idx - kv_idx + 255]
+
+        call = "_cute_flex_load_window("
+    else:
+        dtype = torch.int16 if form == "coop_int16" else torch.int32
+        dist = _inside_storage(
+            torch.randint(0, 7, (batch, seq, seq), device=DEVICE, dtype=dtype),
+            offset,
+        )
+        bias = torch.randn(heads, 7, device=DEVICE)
+
+        def helion_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return score + hl.load(bias, [h, hl.load(dist, [b, q_idx, kv_idx])])
+
+        def ref_mod(score: Any, b: Any, h: Any, q_idx: Any, kv_idx: Any) -> Any:
+            # (Eager indexes with no int16 tensor.)
+            return score + bias[h, dist[b, q_idx, kv_idx].int()]
+
+        call = "_cute_flex_coop_issue("
+    block_mask = create_block_mask(
+        _causal, batch, heads, seq, seq, device=DEVICE, BLOCK_SIZE=(128, 128)
+    )
+    args = _flex_args(q, k, v, helion_mod, block_mask)
+    fn, _ = _compile_flex(args, overrides, expect_in_code=call)
+    out, lse = fn(*args)
+    torch.cuda.synchronize()
+    out_ref, lse_ref = _reference(q, k, v, ref_mod, block_mask)
+    _assert_close_to_reference(out, lse, out_ref, lse_ref)
 
 
 @skipIfNotCUDA()
@@ -1755,7 +1855,7 @@ def test_tail_split_matches_the_unsplit_grid(
     """``cute_flash_flex_tail_split``: the grid's last partial wave runs as
     split units merged in the kernel; the full waves run unsplit.  A grid
     of one full wave plus a tail the device's idle SMs hold eight times
-    (``8 * SMs // 8 + 16`` items: a ragged query length, a random table
+    (eight items per batch-head: a ragged query length, a random table
     mask with an empty row): within the merge's rounding of the unsplit
     grid (the unsplit units bitwise, the tail items within the split-KV
     tolerance), close to torch, repeat launches bitwise.  Both walk orders
@@ -1766,8 +1866,11 @@ def test_tail_split_matches_the_unsplit_grid(
     query length (the units' merge stores through the plain output view,
     which the TMA epilogue binds only for a ragged length otherwise)."""
     sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-    # One full wave plus a tail of 8..16 items (eight pairs per batch-head).
-    bh_total = sm_count // 8 + 2
+    # One full wave plus a tail of at most 16 items (eight per batch-head)
+    # over the fewest even batch-heads past one wave, so head 1 (the empty
+    # row's) exists and the grouped heads pair up: 20 batch-heads on 148
+    # SMs (a tail of 12) and on 152 (a tail of 8).
+    bh_total = next(bh for bh in range(2, sm_count, 2) if 8 * bh > sm_count)
     heads = next(h for h in (4, 2, 1) if bh_total % h == 0)
     batch = bh_total // heads
     # GQA: half as many KV heads (the cursor walk's per-item rows and the
@@ -1915,16 +2018,11 @@ def _tail_grid(
     return args, block_mask, (q, k, v)
 
 
-@skipIfNotCUDA()
-@onlyBackends(["cute"])
-@_MULTI_COMPILE_TIMEOUT
-def test_tail_split_forced_timeout_leaves_the_merge_to_the_last_arriver() -> None:
-    """A tail unit polls the generation word a bounded number of times
-    before it gives its slice up; at 0 polls (``HELION_CUTE_FLASH_FLEX_TAIL
-    _SPIN_POLLS``, read at render time) no unit but the item's last arriver
-    merges anything, and that unit claims and merges every slice: the
-    output is bitwise the free run's (whose units each merge their own),
-    and repeat launches are bitwise."""
+@functools.cache
+def _tail_timeout_kernels() -> tuple[Any, ...]:
+    """The grid of the forced-timeout tests and its two kernels: one config
+    rendered with the default 1024 polls of the generation word (the free
+    run) and with none (the forced timeout).  The two share a workspace."""
     sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
     args, block_mask, (q, k, v) = _tail_grid(2048 - 64, sm_count // 8 + 2, 4)
     base = {**PAIR_DESC, cute_flash.FLASH_PERSISTENT_KEY: False}
@@ -1942,6 +2040,20 @@ def test_tail_split_forced_timeout_leaves_the_merge_to_the_last_arriver() -> Non
             expect_in_code="flash_split_polls < cutlass.Int32(0)",
             kernel=_fresh_flex_kernel(),
         )
+    return args, block_mask, (q, k, v), free_fn, timeout_fn
+
+
+@skipIfNotCUDA()
+@onlyBackends(["cute"])
+@_MULTI_COMPILE_TIMEOUT
+def test_tail_split_forced_timeout_leaves_the_merge_to_the_last_arriver() -> None:
+    """A tail unit polls the generation word a bounded number of times
+    before it gives its slice up; at 0 polls (``HELION_CUTE_FLASH_FLEX_TAIL
+    _SPIN_POLLS``, read at render time) no unit but the item's last arriver
+    merges anything, and that unit claims and merges every slice: the
+    output is bitwise the free run's (whose units each merge their own),
+    and repeat launches are bitwise."""
+    args, block_mask, (q, k, v), free_fn, timeout_fn = _tail_timeout_kernels()
     out_free, lse_free = free_fn(*args)
     out_timeout, lse_timeout = timeout_fn(*args)
     torch.cuda.synchronize()
@@ -1954,6 +2066,88 @@ def test_tail_split_forced_timeout_leaves_the_merge_to_the_last_arriver() -> Non
         torch.cuda.synchronize()
         assert torch.equal(out_again, out_free)
         assert torch.equal(lse_again, lse_free)
+
+
+@skipIfNotCUDA()
+@onlyBackends(["cute"])
+@_MULTI_COMPILE_TIMEOUT
+def test_tail_split_does_not_take_a_rank_of_an_earlier_launch() -> None:
+    """A tail unit that runs out of polls waits for its own arrival rank.
+    The rank words of the workspace are never reset: a rank carries the
+    generation of the launch that wrote it, and one that an earlier launch
+    left behind is not this launch's.  The ranks planted here in every rank
+    word are such leftovers (the rank before the last, the last and the
+    first, under the generation that the launch before left, and under
+    none); a unit that took one made neither its last poll nor the sweep,
+    and no unit merged its group.
+
+    The sweep is checked by what it leaves in the workspace: at 0 polls no
+    unit but the last arriver sets a claim bit, and its sweep sets them all,
+    so a launch that completes leaves every claim bit set in the word of
+    each group that a launch bumps.  The outputs are checked as well.  The
+    launches have a query and a value tensor of their own, so that no block
+    that another test released holds their output, and this test fills its
+    outputs with NaN before it releases them, the first launch's included:
+    whichever block the allocator hands a launch, in this run of the test
+    or in a second one in the same process, a row that the launch leaves
+    unwritten differs from the first launch's."""
+    args, _block_mask, (q, _k, v), _free_fn, timeout_fn = _tail_timeout_kernels()
+    generator = torch.Generator(device=DEVICE).manual_seed(11)
+    q_own, v_own = (
+        torch.randn(like.shape, generator=generator, device=DEVICE).to(like.dtype)
+        for like in (q, v)
+    )
+    args = (q_own, args[1], v_own, *args[3:])
+
+    def launch() -> tuple[torch.Tensor, torch.Tensor]:
+        out, lse = timeout_fn(*args)
+        torch.cuda.synchronize()
+        return out, lse
+
+    def release(out: torch.Tensor, lse: torch.Tensor) -> None:
+        out.fill_(float("nan"))
+        lse.fill_(float("nan"))
+
+    # A workspace of this test's own: the kernel's first launch builds it.
+    with patch.dict(flash_flex._FLEX_SPLIT_WORKSPACE_CACHE, clear=True):
+        out_first, lse_first = launch()
+        ((key, workspace),) = flash_flex._FLEX_SPLIT_WORKSPACE_CACHE.items()
+        _device, _stream, items, splits, head_dim_v, banks = key
+        partial, stats, counters = flash_flex.flex_split_workspace_elems(
+            items, splits, head_dim_v, banks
+        )
+        bank = items * 2 * 4
+        assert splits == 4 and counters == bank * banks
+        words = workspace[partial + stats :].view(torch.int32)
+        generations = words[bank : 2 * bank]
+        ranks = words[2 * bank :].view(bank, splits)
+        # The groups that a launch bumps: the four of every live stage.
+        seen = generations.clone()
+        again = launch()
+        live = generations != seen
+        claims = (1 << splits) - 1
+        assert live.any()
+        assert bool(((generations[live] & claims) == claims).all())
+        assert torch.equal(again[0], out_first) and torch.equal(again[1], lse_first)
+        release(*again)
+        del again
+        for tagged in (True, False):
+            for stale in (splits - 1, splits, 1):
+                # What the launch before left: its rank under the generation
+                # that its bump wrote, which the words hold now.
+                left = (generations >> 12) << 12 if tagged else generations * 0
+                ranks[:] = left[:, None] | stale
+                out, lse = launch()
+                # The sweep itself: a last arriver that took a planted rank
+                # made none, and its groups' words hold the bump alone.
+                swept = (generations[live] & claims) == claims
+                assert bool(swept.all()), (tagged, stale)
+                assert not out.isnan().any() and not lse.isnan().any(), (tagged, stale)
+                assert torch.equal(out, out_first), (tagged, stale)
+                assert torch.equal(lse, lse_first), (tagged, stale)
+                release(out, lse)
+                del out, lse
+        release(out_first, lse_first)
 
 
 @skipIfNotCUDA()
@@ -2006,7 +2200,9 @@ def test_tail_split_gqa_grid_replays_under_a_cuda_graph() -> None:
     of 4; a CUDA-graph capture of the launch (the workspace and its counters
     captured with it) replays the eager result bitwise, three times."""
     sm_count = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-    bh_total = next(bh for bh in range(sm_count // 8 + 2, 4 * sm_count) if bh % 4 == 0)
+    # The fewest batch-heads in fours (two query heads per KV head) past one
+    # full wave of eight items each: 20 on 148 SMs and on 152.
+    bh_total = next(bh for bh in range(4, 4 * sm_count, 4) if 8 * bh > sm_count)
     args, block_mask, (q, k, v) = _tail_grid(2048 - 64, bh_total, 4, kv_heads=2)
     base = {**PAIR_DESC, cute_flash.FLASH_PERSISTENT_KEY: False}
     tail_fn, tail_cfg = _compile_flex(

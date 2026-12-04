@@ -334,17 +334,23 @@ def prove_full_tile_schedule_facts(
     gemm: NativeGemm | None,
     *,
     output_dtypes: tuple[torch.dtype, ...] = (torch.float16, torch.bfloat16),
+    leading_batch: bool = False,
 ) -> Tcgen05FullTileScheduleFacts | None:
     """Admit one aligned rank-two MMA with a supported single epilogue
-    storing one of ``output_dtypes``."""
+    storing one of ``output_dtypes``. ``leading_batch`` admits instead one
+    leading batch axis in front of each operand and of the output (the
+    split-K workspace producer's partition axis: its ``[P, M, chunk]`` and
+    ``[P, chunk, N]`` views into ``[P, M, N]`` partials), each matrix of the
+    batch the rank-two MMA the facts describe."""
     if gemm is None:
         return None
     operands = gemm.candidate.operands
+    rank = 3 if leading_batch else 2
     if (
-        operands.has_leading_passthrough
+        operands.has_leading_passthrough is not leading_batch
         or (operands.m_block_id, operands.n_block_id, operands.k_block_id) != gemm.axes
-        or operands.lhs.source_fake.ndim != 2
-        or operands.rhs.source_fake.ndim != 2
+        or operands.lhs.source_fake.ndim != rank
+        or operands.rhs.source_fake.ndim != rank
         or operands.lhs.source_fake.dtype
         not in (torch.float16, torch.bfloat16, torch.float8_e4m3fn)
         or operands.rhs.source_fake.dtype != operands.lhs.source_fake.dtype
@@ -357,7 +363,9 @@ def prove_full_tile_schedule_facts(
             leaf.broadcast_axis not in (0, 1, 2)
             for leaf in gemm.chain.auxiliary_tensor_loads
         )
-        or gemm.output.ndim != 2
+        # (the batch's epilogue reads nothing beside its accumulator)
+        or (leading_batch and bool(gemm.chain.auxiliary_tensor_loads))
+        or gemm.output.ndim != rank
         or gemm.output.dtype not in output_dtypes
     ):
         return None

@@ -17,7 +17,7 @@ runs:
         uv pip install \
           --find-links https://storage.googleapis.com/jax-releases/libtpu_releases.html \
           --pre \
-          'jax==0.12.0.1' 'jaxlib==0.12.0.1' 'libtpu==0.0.52' 'tpu-info==0.14.2' 'jaxtyping' 'frozendict' 'immutabledict'
+          'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.53.2' 'tpu-info==0.14.2'
         # Install Bazel
         if ! command -v bazel &> /dev/null; then
           sudo curl -L https://github.com/bazelbuild/bazelisk/releases/download/v1.27.0/bazelisk-linux-amd64 -o /usr/local/bin/bazel
@@ -51,16 +51,13 @@ runs:
         # Build torch_tpu wheel
         sudo apt-get install -y libpython3-dev
         export TORCH_SOURCE=$(python -c "import torch; import os; print(os.path.dirname(os.path.dirname(torch.__file__)))")
-        bazel build -c opt //ci/wheel:torch_tpu_wheel \
-          --config=wheel_common \
-          --config=no_rbe \
-          --spawn_strategy=sandboxed,local \
+        bazel build //ci/wheel:torch_tpu_wheel \
+          --config=wheel_base \
           --config=helion_public_caching_readwrite \
           --config=local_torch \
           --repo_env=TORCH_SOURCE=$TORCH_SOURCE \
           --repo_env=HERMETIC_PYTHON_VERSION=3.12 \
-          --define PYTHON_VERSION=3.12 \
-          --action_env=JAX_PLATFORMS=cpu
+          --define PYTHON_VERSION=3.12
         uv pip install bazel-bin/ci/wheel/*.whl
         cd -
         rm -rf /tmp/torch_tpu

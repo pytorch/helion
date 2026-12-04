@@ -42,6 +42,7 @@ from ..autotuner.config_fragment import ConfigSpecFragment
 from ..autotuner.config_spec import FULL_EXTENT_CATEGORIES
 from ..autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from ..autotuner.config_spec import VALID_CROSS_LOOP_PIPELINES
+from ..autotuner.config_spec import CrossLoopTmemPrefetchSpec
 from ..autotuner.config_spec import MatmulWithReductionEpilogueFact
 from ..autotuner.config_spec import ReductionCategory
 from ..autotuner.config_spec import ReductionDescriptor
@@ -70,6 +71,8 @@ from .compile_environment import _symint_expr
 from .compile_environment import warning
 from .container_identity import compare_container_identity
 from .container_identity import record_opaque_container_result
+from .cross_loop_dsmem import dsmem_slab_facts
+from .device_assertion import device_assertion_context
 from .fragment_call import guard_fragment_call_input
 from .fragment_comparison import guard_fragment_comparison
 from .fx_side_effects import is_impure_node
@@ -86,6 +89,8 @@ from .matmul_utils import torch_matmul_replacement
 from .merge_reduction_dims import _MERGE_OPS
 from .merge_reduction_dims import chain_reduction_dims
 from .merge_reduction_dims import merge_reduction_dims
+from .mxfp8 import find_packed_mxfp8
+from .mxfp8 import native_packed_mxfp8_target
 from .node_masking import defer_pallas_load_masks
 from .node_masking import mask_loop_carries
 from .node_masking import remove_unnecessary_masking
@@ -194,16 +199,40 @@ def _host_tensor_stride(
     return symbolic(value, dim % tensor.ndim)
 
 
+def combine_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
+    def reject_assertion(*args: object, **kwargs: object) -> None:
+        # Combine calls have no effect contract: an unused result can discard
+        # the entire callback, even when the backend lowers ordinary assertions.
+        raise CompileEnvironment.current().backend.unsupported(
+            "device assertions in hl.reduce or hl.associative_scan combine functions"
+        )
+
+    table = select_decomp_table().copy()
+    table[torch.ops.aten._assert_async.default] = reject_assertion
+    table[torch.ops.aten._assert_async.msg] = reject_assertion
+    return table
+
+
 def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., object]]:
     from ..language._gelu_tanh_approx import install_gelu_decomp
 
     decomp_table = select_decomp_table().copy()
+    # An inherited no-op for the message overload would erase both checks.
+    # Keep FX's effectful message form unless the backend explicitly overrides it.
+    decomp_table.pop(torch.ops.aten._assert_async.msg, None)
+    decomp_table[torch.ops.aten._assert_async.default] = lambda predicate: (
+        torch.ops.aten._assert_async.msg(predicate, "")
+    )
     if CompileEnvironment.has_current():
         CompileEnvironment.current().backend.decomp_table_overrides(decomp_table)
     # Normally, aten.stack is decomposed to aten.unsqueeze + aten.cat, but it's difficult to
     # figure out the right Triton implementation for aten.cat. As a workaround, we disable
     # the decomp for aten.stack and implement aten.stack in Triton (codegen_stack) instead.
     decomp_table.pop(torch.ops.aten.stack.default, None)
+    # Every backend lowers aten.topk itself (topk_lowering). Inductor's table
+    # can decompose a small-k topk into argmax rounds and an aten.cat, which
+    # would bypass that lowering.
+    decomp_table.pop(torch.ops.aten.topk.default, None)
     # Override lerp.Scalar to avoid data-dependent guard on the weight parameter.
     decomp_table[torch.ops.aten.lerp.Scalar] = _lerp_scalar_decomp
     # Map F.gelu(x, approximate="tanh") to a single _gelu_tanh_approx FX
@@ -409,10 +438,10 @@ class NodeArgsGraphInfo(GraphInfo):
 @dataclasses.dataclass
 class ForLoopGraphInfo(NodeArgsGraphInfo):
     block_ids: list[int]
-    # Precomputed by GenerateAST._compute_inter_loop_barriers: True iff a
+    # Precomputed by mark_intra_loop_raw_barriers: True iff a
     # tl.debug_barrier() must be emitted immediately before this for-loop's
-    # outer prefix to make global writes from the previous sibling for-loop
-    # in this scope visible.  Not copied across graph copies; recomputed.
+    # outer prefix to order the accesses of the previous sibling for-loops in
+    # this scope before its own.  Not copied across graph copies; recomputed.
     needs_barrier_before: bool = False
 
     @property
@@ -744,6 +773,17 @@ def device_loop_bounds(
     return value(begins[position]), value(ends[position])
 
 
+def _iter_loop_graphs(
+    device_ir: DeviceIR, graphs: Sequence[GraphInfo], block_ids: list[int]
+) -> Iterator[GraphInfo]:
+    grids = dict(zip(device_ir.root_ids, device_ir.grid_block_ids, strict=True))
+    for info in graphs:
+        if (isinstance(info, ForLoopGraphInfo) and info.block_ids == block_ids) or (
+            isinstance(info, RootGraphInfo) and grids.get(info.graph_id) == block_ids
+        ):
+            yield info
+
+
 def iter_loop_graph_nodes(
     fn: DeviceFunction, block_ids: list[int]
 ) -> Iterator[torch.fx.Node]:
@@ -753,25 +793,12 @@ def iter_loop_graph_nodes(
     ``_for_loop_step`` node is followed by the nodes of the nested for-loop
     graph it names (other nested graphs are not descended).  A graph belongs
     to the loop when it is the for-loop graph over ``block_ids`` or the root
-    graph of the phase whose grid block ids are ``block_ids``.  Reads only
-    ``fn.codegen.codegen_graphs`` and the current device IR's ``grid_block_ids``.
+    graph whose grid block ids are ``block_ids``.
     """
     from ..language._decorators import is_api_func
 
-    grid_block_ids = HostFunction.current().device_ir.grid_block_ids
     graphs = fn.codegen.codegen_graphs
     graph_by_id = {graph_info.graph_id: graph_info for graph_info in graphs}
-
-    def matches_loop(graph_info: GraphInfo) -> bool:
-        if isinstance(graph_info, ForLoopGraphInfo):
-            return graph_info.block_ids == block_ids
-        if not isinstance(graph_info, RootGraphInfo):
-            return False
-        phase_index = graph_info.phase_index
-        return (
-            0 <= phase_index < len(grid_block_ids)
-            and grid_block_ids[phase_index] == block_ids
-        )
 
     def walk(graph: torch.fx.Graph) -> Iterator[torch.fx.Node]:
         for node in graph.nodes:
@@ -786,9 +813,10 @@ def iter_loop_graph_nodes(
                     if nested is not None:
                         yield from walk(nested.graph)
 
-    for graph_info in graphs:
-        if matches_loop(graph_info):
-            yield from walk(graph_info.graph)
+    for graph_info in _iter_loop_graphs(
+        HostFunction.current().device_ir, graphs, block_ids
+    ):
+        yield from walk(graph_info.graph)
 
 
 class ReductionLoopGraphInfo(ForLoopGraphInfo):
@@ -1237,6 +1265,9 @@ class DeviceIR:
         self.task_families: list[TaskFamily] = []
         self.grid_block_ids: list[list[int]] = []
         self.noncanonical_task_origin_block_ids: set[int] = set()
+        # Root-loop axes among those whose begin and step are integer literals
+        # in the int32 range: their indices, ``begin + pid * step``, are int32.
+        self.int32_literal_task_origin_block_ids: set[int] = set()
         # A CuTe codegen view can restrict reduction strategies to one launch.
         # Axis identities and configuration slots remain owned by the full IR.
         self.codegen_active_block_ids: frozenset[int] | None = None
@@ -1292,6 +1323,17 @@ class DeviceIR:
         graph_info_cls: type[GraphInfo] = GraphInfo,
         **kwargs: object,
     ) -> int:
+        if graph_info_cls is HelperFunctionGraphInfo:
+            # A discarded combine never reaches helper codegen. Reject its
+            # effectful Helion API calls here; unused pure calls can disappear.
+            if any(
+                node.op == "call_function"
+                and is_api_func(node.target)
+                and is_impure_node(node)
+                for node in graph.nodes
+            ):
+                raise exc.NotAllowedInHelperFunction
+        resolve_scalar_index_aliases(graph)
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
         graph_id = len(self.graphs)
         self.graphs.append(graph_info_cls(graph_id=graph_id, graph=graph, **kwargs))
@@ -1586,6 +1628,11 @@ class DeviceIR:
                 if allow_loop or reason is not None
             }
             self._record_legacy_reduction_loops(rolled, retired, num_original_graphs)
+            # The override's entries name the slots by these positions, which
+            # the legacy layout above can reorder.
+            env.config_spec.mark_override_persistent_reductions(
+                env.settings.autotune_config_overrides or {}
+            )
 
         env.backend.rewrite_device_ir(
             DeviceIRStage.REDUCTION_LOOPS_REGISTERED, self.host_function, self
@@ -2232,7 +2279,7 @@ class DeviceIR:
             return (
                 node.op == "call_function"
                 and node.target not in (memory_ops.load, inline_asm_elementwise)
-                and not node.is_impure()
+                and not is_impure_node(node)
             )
 
         for graph_info in self.graphs:
@@ -2502,6 +2549,18 @@ class WalkDeviceAST(NodeVisitor):
 
     def generic_visit(self, node: ast.AST) -> None:
         raise exc.StatementNotSupported(type(node).__name__)
+
+    # pyrefly: ignore [bad-override]
+    def visit(self, node: ast.AST) -> object:
+        result = super().visit(node)
+        # A specialized size read here (``x.size(1)``) is a SymInt the shape
+        # env has replaced by a constant: an int, as a host read is
+        # (``SymIntType.proxy``), not a symnode of the graph.
+        if isinstance(result, torch.SymInt):
+            constant = result.node.maybe_as_int()
+            if constant is not None:
+                return constant
+        return result
 
     def _assign(
         self, target: ast.AST, value: object, origin: _StaticOrigin = None
@@ -3841,8 +3900,9 @@ class WalkDeviceAST(NodeVisitor):
                 # stride can be a size expression or lack a host symbol origin.
                 func = functools.partial(_host_tensor_stride, tensor, origin, source)
 
-        # pyrefly: ignore [bad-argument-type]
-        result = _CheckForIndexCalls.retry_call(func, args, kwargs)
+        with device_assertion_context(func, args, kwargs):
+            # pyrefly: ignore [bad-argument-type]
+            result = _CheckForIndexCalls.retry_call(func, args, kwargs)
         if (
             func is tuple
             and len(args) == 1
@@ -4012,34 +4072,26 @@ def _literal_sequence_is(
     )
 
 
-def _root_loop_has_canonical_task_origin(
+def _root_loop_begin_and_step(
     iter_expr: ast.expr,
-    rank: int,
-    *,
-    supports_step: bool,
-) -> bool:
-    """Return whether local PIDs map to zero-based, unit-stride coordinates."""
+) -> tuple[ast.expr | None, ast.expr | None] | None:
+    """The begin and step expressions a root loop's ``hl.grid``/``hl.tile``
+    call spells out (None: the default zero begin or unit step), or None
+    when they are not spelled out."""
     if not isinstance(iter_expr, ast.Call) or not iter_expr.args:
-        return False
+        return None
     if any(isinstance(arg, ast.Starred) for arg in iter_expr.args) or any(
         keyword.arg is None for keyword in iter_expr.keywords
     ):
         # ``hl.tile(*ranges)`` or ``hl.grid(n, **options)``: the begin and
         # the step are not spelled out.
-        return False
+        return None
     if len(iter_expr.args) == 1 or (
-        len(iter_expr.args) >= 2
-        and isinstance(iter_expr.args[1], ast.Constant)
-        and iter_expr.args[1].value is None
+        isinstance(iter_expr.args[1], ast.Constant) and iter_expr.args[1].value is None
     ):
-        zero_start = True
+        begin = None
     else:
-        zero_start = _literal_sequence_is(iter_expr.args[0], rank=rank, value=0)
-    if not zero_start:
-        return False
-    if not supports_step:
-        return True
-
+        begin = iter_expr.args[0]
     step = (
         iter_expr.args[2]
         if len(iter_expr.args) >= 3
@@ -4048,7 +4100,48 @@ def _root_loop_has_canonical_task_origin(
             None,
         )
     )
+    return begin, step
+
+
+def _root_loop_has_canonical_task_origin(
+    iter_expr: ast.expr,
+    rank: int,
+    *,
+    supports_step: bool,
+) -> bool:
+    """Return whether local PIDs map to zero-based, unit-stride coordinates."""
+    bounds = _root_loop_begin_and_step(iter_expr)
+    if bounds is None:
+        return False
+    begin, step = bounds
+    if begin is not None and not _literal_sequence_is(begin, rank=rank, value=0):
+        return False
+    if not supports_step:
+        return True
     return step is None or _literal_sequence_is(step, rank=rank, value=1)
+
+
+def _root_loop_int32_literal_axes(iter_expr: ast.expr, rank: int) -> list[int]:
+    """The axes of a root loop whose begin and step are integer literals in
+    the int32 range (or the defaults)."""
+    bounds = _root_loop_begin_and_step(iter_expr)
+    if bounds is None:
+        return []
+
+    def literal(expr: ast.expr | None, axis: int) -> bool:
+        if expr is None:
+            return True
+        assert isinstance(expr, ExtendedAST)
+        info = expr._type_info
+        if isinstance(info, SequenceType):
+            items = info.unpack()
+            info = items[axis] if len(items) == rank else None
+        if not isinstance(info, TypeInfo) or not info.is_literal():
+            return False
+        value = info.as_literal()
+        return type(value) is int and -(2**31) <= value < 2**31
+
+    return [axis for axis in range(rank) if all(literal(expr, axis) for expr in bounds)]
 
 
 class WalkHostAST(NodeVisitor):
@@ -4099,6 +4192,10 @@ class WalkHostAST(NodeVisitor):
             )
             if not canonical_origin:
                 self.device_ir.noncanonical_task_origin_block_ids.update(block_ids)
+                self.device_ir.int32_literal_task_origin_block_ids.update(
+                    block_ids[axis]
+                    for axis in _root_loop_int32_literal_axes(node.iter, len(block_ids))
+                )
             from .tile_dependency import TaskAxis
             from .tile_dependency import TaskFamily
 
@@ -4260,7 +4357,71 @@ def _register_atomic_tunables(atomic_count: int) -> None:
     )
 
 
-def _register_tensor_descriptor_layout_guards(device_ir: DeviceIR) -> None:
+def _number_prefetches(device_ir: DeviceIR) -> list[torch.fx.Node]:
+    """Give each prefetch its ``prefetch_indexing`` slot
+    (``memory_ops.PREFETCH_SLOT_META``), one per ``hl.prefetch`` in code
+    generation order, and return them in slot order.  It runs before
+    reduction rolling copies the nodes (copies keep their meta), so every
+    lowering of a prefetch reads its slot."""
+    from ..language import memory_ops
+
+    prefetches = list(
+        dict.fromkeys(
+            node
+            for _graph_id, node in codegen_node_order(
+                device_ir.graphs, device_ir.root_ids, unreached=False
+            )
+            if node.op == "call_function" and node.target is memory_ops.prefetch
+        )
+    )
+    for slot, node in enumerate(prefetches):
+        node.meta[memory_ops.PREFETCH_SLOT_META] = slot
+    return prefetches
+
+
+def _register_prefetch_tunables(
+    prefetches: list[torch.fx.Node], box_possible: list[torch.fx.Node]
+) -> None:
+    """Register the prefetch_indexing tunable, one entry per prefetch, when
+    some prefetch can take the box form (``Backend.prefetch_box_possible``):
+    for the others "tensor_descriptor" compiles what "pointer" does."""
+    if not box_possible:
+        return
+
+    from ..autotuner.config_fragment import EnumFragment
+    from ..autotuner.config_fragment import ListOf
+
+    env = CompileEnvironment.current()
+    env.config_spec.prefetch_indexing = ListOf(
+        EnumFragment(choices=env.config_spec.valid_prefetch_indexing_types()),
+        length=len(prefetches),
+    )
+
+
+def _box_possible_prefetches(prefetches: list[torch.fx.Node]) -> list[torch.fx.Node]:
+    """The prefetches some config can give the box form
+    (``Backend.prefetch_box_possible``)."""
+    env = CompileEnvironment.current()
+
+    def value(arg: object) -> object:
+        return arg.meta.get("val") if isinstance(arg, torch.fx.Node) else arg
+
+    result = []
+    for node in prefetches:
+        tensor, index, extra_mask = node.args
+        tensor = value(tensor)
+        assert isinstance(tensor, torch.Tensor)
+        assert isinstance(index, (list, tuple))
+        if env.backend.prefetch_box_possible(
+            tensor, [value(i) for i in index], extra_mask is not None
+        ):
+            result.append(node)
+    return result
+
+
+def _register_tensor_descriptor_layout_guards(
+    device_ir: DeviceIR, box_prefetches: list[torch.fx.Node]
+) -> None:
     env = CompileEnvironment.current()
 
     from .._compat import supports_tensor_descriptor
@@ -4290,6 +4451,13 @@ def _register_tensor_descriptor_layout_guards(device_ir: DeviceIR) -> None:
                 return True
         return False
 
+    # A box-form prefetch (``prefetch_indexing``) keys the kernel on its base's
+    # alignment (a misaligned base keeps the pointer form); its map needs
+    # nothing else.
+    for node in box_prefetches:
+        tensor = tensor_arg_value(node.args[0])
+        assert isinstance(tensor, torch.Tensor)
+        env.register_prefetch_alignment_guard(tensor)
     # The slots of the configs that roll no reduction; one that rolls can
     # reorder them (``BoundKernel`` maps them through
     # ``DeviceIR.config_memory_op_fact_pairs``).
@@ -4309,6 +4477,16 @@ def _register_tensor_descriptor_layout_guards(device_ir: DeviceIR) -> None:
                 atomic_op_index=slot,
                 has_derived_block_extent=has_derived_block_extent(node),
             )
+    # The native packed MXFP8 lowering loads its dot's operands and scale
+    # words through host descriptors whatever ``indexing`` says.  This is
+    # ``native_packed_mxfp8_kernel``, keeping the match.
+    if (
+        native_packed_mxfp8_target(env)
+        and (found := find_packed_mxfp8(device_ir.graphs)) is not None
+    ):
+        for operand in found[1]:
+            for tensor in (operand.tensor, operand.scale.tensor):
+                env.register_native_packed_mxfp8_guard(tensor)
 
 
 def _root_phases(phases: list[KernelPhase], root_count: int) -> tuple[int, ...]:
@@ -4401,7 +4579,10 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
     device_ir = DeviceIR()
     device_ir.host_function = func
     with func, device_ir, compile_lock:
-        CompileEnvironment.current().renew_pinned_subscript_extents()
+        env = CompileEnvironment.current()
+        env.renew_pinned_subscript_extents()
+        if env.backend.joins_factory_extents(func):
+            env.renew_factory_pinned_extents()
         visitor = WalkHostAST(device_ir)
         for stmt in func.body:
             visitor.visit(stmt)
@@ -4459,15 +4640,18 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         if warp_specialize_specs:
             from .loop_dependency_checker import intra_loop_raw_reread_block_ids
 
-            # A loop that stores and then re-reads the same storage cannot be
-            # warp-specialized (see intra_loop_raw_reread_block_ids); its
-            # slot stays in the config space pinned to None.
-            reread_block_ids = intra_loop_raw_reread_block_ids(
-                device_ir.graphs,
-                device_ir.root_ids,
-                device_ir.grid_block_ids,
-                atomics=backend.intra_loop_barriers_order_atomics,
-            )
+            # A loop that stores and then re-reads the same storage (or reads
+            # and then overwrites it) cannot be warp-specialized (see
+            # intra_loop_raw_reread_block_ids); its slot stays in the config
+            # space pinned to None.
+            # The walk reads the IR's task origins (index ranges).
+            with HostFunction.current().lent_device_ir(device_ir):
+                reread_block_ids = intra_loop_raw_reread_block_ids(
+                    device_ir.graphs,
+                    device_ir.root_ids,
+                    device_ir.grid_block_ids,
+                    backend,
+                )
             for spec in warp_specialize_specs:
                 if reread_block_ids.intersection(spec.block_ids):
                     spec.pinned = True
@@ -4511,6 +4695,7 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             for block_id in unused_rdims:
                 block = CompileEnvironment.current().block_sizes[block_id]
                 block.retire_reduction()
+        prefetches = _number_prefetches(device_ir)
         device_ir.register_rollable_reductions()
         backend.register_search_surface(device_ir, config_spec)
         if len(device_ir.root_ids) > 1 and not backend.roots_fissioned(
@@ -4555,24 +4740,34 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
         if len(device_ir.task_families) > 1 and not env.backend.roots_fissioned(env):
             # Ranks check that they agree at the first launch, not here.
             group_name = env.process_group_name
+            group = (
+                _dist_utils._resolve_process_group(group_name)
+                if group_name is not None
+                else None
+            )
             device_ir.tile_dependency_graph = build_tile_dependency_graph(
                 tile_accesses,
                 device_ir=device_ir,
                 root_phases=source_root_phases,
                 world_size=(
-                    torch.distributed.get_world_size(
-                        _dist_utils._resolve_process_group(group_name)
-                    )
-                    if group_name is not None
-                    else 1
+                    torch.distributed.get_world_size(group) if group is not None else 1
                 ),
             )
             cross_rank = device_ir.tile_dependency_graph.crosses_ranks()
+            if config_spec.supports_config_key("cross_loop_inband_protocol"):
+                config_spec.cross_loop_inband_protocol.length = len(
+                    device_ir.tile_dependency_graph.lamport_candidate_ids
+                )
             _install_dependency_phases(
                 device_ir,
                 visitor.root_nodes,
                 device_ir.tile_dependency_graph,
                 source_phase_starts,
+            )
+            # Dropped hint edges were the kernel's only dependencies.
+            config_spec.cross_loop_pipeline_retired = (
+                bool(device_ir.tile_dependency_graph.unordered_hint_reads)
+                and not device_ir.implicit_dependency_starts
             )
             if device_ir.implicit_dependency_starts and not (
                 env.backend.lower_dependency_phases_as_ordered_launches(func, device_ir)
@@ -4593,17 +4788,19 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                     "tile dependencies require a persistent blocked kernel for "
                     "tile-dependency scheduling"
                 )
-                env.require_persistent_blocked(reason)
                 # Peer transports order static and dynamic schedules alike; only
-                # static ones mark guard-skipped tasks for inband scatters.
+                # static ones, and dynamic ones with a gluon ring's claimed roots
+                # (ConfigSpec.normalize checks the config), mark guard-skipped
+                # tasks for inband scatters.
                 graph = device_ir.tile_dependency_graph
+                config_spec.inband_scatter = any(
+                    graph.scatter_position(allocation_id) is not None
+                    for allocation_id in graph.inband_allocation_ids
+                )
                 allowed = (
                     ("static", "dynamic") if cross_rank else VALID_CROSS_LOOP_PIPELINES
                 )
-                if any(
-                    graph.scatter_position(allocation_id) is not None
-                    for allocation_id in graph.inband_allocation_ids
-                ):
+                if config_spec.inband_scatter and env.backend_name != "gluon":
                     allowed = ("static",)
                 choices = tuple(
                     pipeline
@@ -4616,10 +4813,37 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
                         "tile dependencies that require cross_loop_pipeline in "
                         f"{allowed}",
                     )
+                if (
+                    not cross_rank
+                    and choices == ("barrier",)
+                    and env.backend.barrier_allows_pid_type("persistent_interleaved")
+                ):
+                    # Both persistent layouts preserve the barrier. Arrival
+                    # counters and peer transport still need blocked ownership.
+                    env.require_persistent(
+                        reason="local grid barriers require a persistent kernel"
+                    )
+                else:
+                    env.require_persistent_blocked(reason)
                 config_spec.enable_cross_loop_pipeline(choices=choices)
+                if config_spec.supports_config_key("cross_loop_tmem_prefetch"):
+                    for block_ids in env.backend.tmem_prefetch_candidates(device_ir):
+                        config_spec.cross_loop_tmem_prefetch.append(
+                            CrossLoopTmemPrefetchSpec(block_ids)
+                        )
+                if config_spec.supports_config_key("cross_loop_dsmem"):
+                    config_spec.cross_loop_dsmem.length = len(graph.dsmem_candidates)
+                    config_spec.cross_loop_dsmem_slabs = dsmem_slab_facts(
+                        graph, device_ir.root_ids
+                    )
         config_spec.multi_phase = len(device_ir.phases) > 1
         if config_spec.supports_config_key("pallas_load_buffer_count"):
             config_spec.pallas_load_buffer_count.length = sum(
+                isinstance(arg, torch.Tensor)
+                for arg in LiftGraphArgs(dict(func.params.arguments)).get_graph_args()
+            )
+        if config_spec.supports_config_key("pallas_worklist_buffer_count"):
+            config_spec.pallas_worklist_buffer_count.length = sum(
                 isinstance(arg, torch.Tensor)
                 for arg in LiftGraphArgs(dict(func.params.arguments)).get_graph_args()
             )
@@ -4637,7 +4861,9 @@ def lower_to_device_ir(func: HostFunction) -> DeviceIR:
             [f.indexing_index for f in memory_op_facts if f.kind == "store"],
         )
         _register_atomic_tunables(_count_device_atomics(device_ir))
-        _register_tensor_descriptor_layout_guards(device_ir)
+        box_prefetches = _box_possible_prefetches(prefetches)
+        _register_prefetch_tunables(prefetches, box_prefetches)
+        _register_tensor_descriptor_layout_guards(device_ir, box_prefetches)
 
         # Accumulator facts are a standalone, reduction-agnostic fact layer (any heuristic
         # may read them), so build them independently of the reduction facts. Must run
@@ -4699,6 +4925,27 @@ class HelperFunctionGraphInfo(NodeArgsGraphInfo):
         from .helper_function import codegen_helper_function_graph_info
 
         return codegen_helper_function_graph_info(self, state)
+
+
+def resolve_scalar_index_aliases(graph: torch.fx.Graph) -> None:
+    """A local name for a scalar tensor still indexes from the argument's storage."""
+    from ..language._tracing_ops import _host_tensor
+    from ..language.atomic_ops import ATOMIC_OPS
+
+    for alias in graph.find_nodes(op="call_function", target=_new_var):
+        source = alias.args[0]
+        while isinstance(source, torch.fx.Node) and source.target is _new_var:
+            source = source.args[0]
+        if not isinstance(source, torch.fx.Node) or source.target is not _host_tensor:
+            continue
+        tensor = source.meta["val"]
+        if not isinstance(tensor, torch.Tensor) or tensor.ndim != 0:
+            continue
+        for user in tuple(alias.users):
+            if user.target in (hl.load, hl.store) or user.target in ATOMIC_OPS:
+                indices = user.args[1]
+                if isinstance(indices, (list, tuple)) and alias in indices:
+                    user.update_arg(1, [source if i is alias else i for i in indices])
 
 
 def validate_host_tensor_usage(graph: torch.fx.Graph) -> None:

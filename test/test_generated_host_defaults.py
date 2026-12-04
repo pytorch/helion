@@ -12,6 +12,7 @@ import uuid
 
 import pytest
 import torch
+from torch._dynamo.testing import rand_strided
 from torch._inductor.codecache import PyCodeCache
 
 import helion
@@ -19,6 +20,7 @@ from helion._testing import cpu_render_target
 from helion._testing import import_path
 from helion._testing import matchesBackends
 from helion._testing import skipIfMetal
+from helion._testing import skipIfRefEager
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.tunable_fragments import load_host_function
 from helion._testing.tunable_fragments import pallas_host_observer
@@ -81,6 +83,7 @@ def _float_bits(value):
         "7ff0000000000001",
     ],
 )
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nonfinite_constexpr_host_output_preserves_bits(bits):
     value = struct.unpack("!d", bytes.fromhex(bits))[0]
     tensor = torch.ones(8)
@@ -95,6 +98,7 @@ def test_nonfinite_constexpr_host_output_preserves_bits(bits):
 
 
 @pytest.mark.parametrize("container", [tuple, list, dict])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nested_nonfinite_constexpr_host_output(container):
     bits = "fff8000000000042"
     nan = struct.unpack("!d", bytes.fromhex(bits))[0]
@@ -116,6 +120,7 @@ def test_nested_nonfinite_constexpr_host_output(container):
 
 
 @pytest.mark.parametrize("container", [None, tuple])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nonfinite_constexpr_cached_bind_preserves_selected_bits(container):
     kernel = helion.kernel(_return_constexpr.fn, autotune_effort="none")
     tensor = torch.ones(8)
@@ -149,12 +154,173 @@ def test_nonfinite_constexpr_cached_bind_preserves_selected_bits(container):
 
 
 @pytest.mark.parametrize("container", [set, frozenset])
+@skipIfRefEager("checks a compile-time error, which ref mode does not raise")
 def test_nonfinite_constexpr_keeps_unsupported_container_refusal(container):
     with cpu_render_target(), pytest.raises(helion.exc.UnsupportedPythonType):
         cpu_bind(_return_constexpr, (torch.ones(8), container((float("nan"),))))
 
 
+@helion.kernel(autotune_effort="none")
+def _return_named_like_the_script(x, float: hl.constexpr, _float_unpack: hl.constexpr):  # noqa: A002
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.numel()):
+        out[tile] = x[tile]
+    return out, float, _float_unpack
+
+
+def _exact(value):
+    """``value`` with every float as its bits and every container as its
+    type, to compare what a repro script passes with what it was given."""
+    if isinstance(value, float):
+        return ("float", _float_bits(value))
+    if isinstance(value, (list, tuple)):
+        return (type(value).__name__, [_exact(item) for item in value])
+    if isinstance(value, dict):
+        return ("dict", [(_exact(key), _exact(item)) for key, item in value.items()])
+    if isinstance(value, torch.Tensor):
+        return ("tensor", value.shape, value.dtype, value.device, value.requires_grad)
+    return value
+
+
+def _run_repro_caller(source, caller, kernel_name):
+    """Run the function ``caller`` of a repro script and return the arguments
+    that it passes to the kernel."""
+    function = next(
+        node
+        for node in ast.parse(source).body
+        if isinstance(node, ast.FunctionDef) and node.name == caller
+    )
+    seen = []
+    namespace = {
+        "torch": torch,
+        "hl": hl,
+        "rand_strided": rand_strided,
+        kernel_name: lambda *args: seen.append(args),
+    }
+    exec(
+        compile(ast.Module(body=[function], type_ignores=[]), "<repro>", "exec"),
+        namespace,
+    )
+    namespace[caller]()
+    (arguments,) = seen
+    return arguments
+
+
+_PAYLOAD_NAN = struct.unpack("!d", bytes.fromhex("fff8000000000042"))[0]
+_REPRO_VALUE = (
+    [_PAYLOAD_NAN, float("inf"), 1.5],
+    {"low": float("-inf"), "nan": _PAYLOAD_NAN, 2: -0.0},
+    (_PAYLOAD_NAN,),
+    None,
+    'a"b\\c',
+    torch.float16,
+    torch.device("cpu"),
+)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_repro_caller_passes_the_bound_values():
+    """The caller that ``to_code(emit_repro_caller=True)`` writes passes the
+    kernel what it was bound with: a float bit for bit, also in a list, a
+    tuple and a dictionary, each written as what it is. ``repr`` gives the
+    names ``inf`` and ``nan`` for the values that are not finite."""
+    tensor = torch.ones(8)
+    with cpu_render_target():
+        bound = cpu_bind(_return_constexpr, (tensor, _REPRO_VALUE))
+        source = bound.to_code(
+            bound.config_spec.default_config(), emit_repro_caller=True
+        )
+    x, actual = _run_repro_caller(source, "call", _return_constexpr.name)
+    assert _exact(x) == _exact(tensor)
+    assert _exact(actual) == _exact(_REPRO_VALUE)
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_repro_caller_names_nothing_that_a_parameter_is_named():
+    """The caller binds the kernel's parameters as its variables: what it
+    writes for a value names none of them, a ``float`` or the name under
+    which it imports ``struct.unpack``."""
+    tensor = torch.ones(8)
+    values = (tensor, float("-inf"), _PAYLOAD_NAN)
+    with cpu_render_target():
+        bound = cpu_bind(_return_named_like_the_script, values)
+        source = bound.to_code(
+            bound.config_spec.default_config(), emit_repro_caller=True
+        )
+    assert "from struct import unpack as _float_unpack_\n" in source
+    actual = _run_repro_caller(source, "call", _return_named_like_the_script.name)
+    assert _exact(actual) == _exact(values)
+
+
+def test_logged_repro_script_passes_the_given_values():
+    """The script that ``HELION_PRINT_REPRO`` logs passes the kernel the
+    arguments of the call: floats bit for bit, lists, tuples and dictionaries
+    as what they are, a tensor inside one with its layout, and
+    ``hl.constexpr(...)`` as that."""
+    kernel = helion.kernel(
+        _return_named_like_the_script.fn, autotune_effort="none", print_repro=True
+    )
+    tensor = torch.ones(8)
+    inner = torch.ones(2, 6, requires_grad=True)[:, ::2]
+    arguments = (tensor, [*_REPRO_VALUE, inner], hl.constexpr(_PAYLOAD_NAN))
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (tensor, 1.0, 2.0))
+    logged = []
+    bound.maybe_log_repro(logged.append, arguments, bound.config_spec.default_config())
+    (script,) = logged
+    assert "    from struct import unpack as _float_unpack_\n" in script
+    actual = _run_repro_caller(script, "helion_repro_caller", kernel.name)
+    assert _exact(actual) == _exact(arguments)
+    assert actual[1][-1].stride() == inner.stride()
+
+    # A call without such a value: the script is the text it was.
+    logged.clear()
+    bound.maybe_log_repro(
+        logged.append, (tensor, 1.5, (2, "x")), bound.config_spec.default_config()
+    )
+    (script,) = logged
+    assert "struct" not in script
+    assert "    float = 1.5\n    _float_unpack = (2, 'x')\n" in script
+
+
+@helion.kernel(autotune_effort="none", print_repro=True)
+def _scale_and_count(x, scale: float, flag: bool, count: int, shift):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.numel()):
+        out[tile] = x[tile] * scale + count + shift
+    return out, flag
+
+
+@skipIfRefEager("reads compiler state, which ref mode does not build")
+def test_logged_repro_script_of_a_failed_code_generation_passes_the_bound_scalars():
+    """A code generation that fails logs the script from the binding's trace,
+    in which a bool and a float argument are symbols without a value, an int
+    is a symbol with one and ``hl.constexpr(...)`` is its bare value. The
+    script passes what the binding was made with, where ``repr`` gives the
+    symbols' names."""
+    tensor = torch.ones(8)
+    arguments = (tensor, 3.5, True, 7, hl.constexpr(-0.0))
+    logged = []
+    with cpu_render_target():
+        bound = cpu_bind(_scale_and_count, arguments)
+        log_repro = bound.maybe_log_repro
+        with (
+            patch.object(
+                bound,
+                "maybe_log_repro",
+                lambda log, args, config=None: log_repro(logged.append, args, config),
+            ),
+            patch.object(bound, "to_triton_code", side_effect=RuntimeError("no code")),
+            pytest.raises(RuntimeError, match="no code"),
+        ):
+            bound.compile_config(bound.config_spec.default_config())
+    (script,) = logged
+    actual = _run_repro_caller(script, "helion_repro_caller", _scale_and_count.name)
+    assert _exact(actual) == _exact(arguments)
+
+
 @pytest.mark.parametrize("value", [-0.0, (1.5, [2, "nan"], {"x": -0.0})])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_finite_constexpr_host_literal_is_unchanged(value):
     tensor = torch.ones(8)
     with cpu_render_target():
@@ -223,6 +389,7 @@ def _torch_defaults(
 
 
 @pytest.mark.parametrize("standalone", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_generated_torch_defaults_remain_available(standalone, load_standalone):
     if standalone and matchesBackends(["metal"]):
         pytest.skip("Metal does not support dependency-free export")
@@ -272,6 +439,7 @@ def test_generated_torch_defaults_remain_available(standalone, load_standalone):
 
 
 @pytest.mark.parametrize("template", [_fragment_default, _factory_default])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_generated_module_load_does_not_evaluate_user_default_expression(template):
     tensor = torch.empty(17)
     defaults = template.fn.__defaults__
@@ -288,6 +456,7 @@ def test_generated_module_load_does_not_evaluate_user_default_expression(templat
         entry(tensor)
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_compiled_public_calls_keep_evaluated_default_identity():
     kernel = helion.kernel(_factory_default.fn, autotune_effort="none")
     tensor = torch.empty(17)
@@ -317,6 +486,7 @@ def test_compiled_public_calls_keep_evaluated_default_identity():
         assert len(DEFAULT_CALLS) == calls
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_shared_code_cache_does_not_share_mutable_default_objects():
     first_default, second_default = [2, 16], [2, 16]
     tensor = torch.empty(17)
@@ -347,6 +517,7 @@ def test_shared_code_cache_does_not_share_mutable_default_objects():
 
 
 @skipIfMetal("Metal does not support dependency-free export")
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_standalone_keeps_typed_scalar_and_signed_zero_defaults(load_standalone):
     original = _positional_default.fn
     fn = FunctionType(
@@ -379,6 +550,7 @@ def test_standalone_keeps_typed_scalar_and_signed_zero_defaults(load_standalone)
 
 
 @pytest.mark.parametrize("mode", ["removed", "extra", "removed_extra"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_generated_parameter_changes_preserve_trailing_default_alignment(mode):
     tensor = torch.empty(17)
     with cpu_render_target():
@@ -413,6 +585,7 @@ def test_generated_parameter_changes_preserve_trailing_default_alignment(mode):
             assert entry(tensor) is None
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_positional_only_literal_defaults_remain_available_in_generated_code():
     tensor = torch.empty(17)
     with cpu_render_target():
@@ -455,6 +628,7 @@ def _complex_default(x, unused: hl.constexpr = 1 + 2j):
     return x
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_raw_source_preserves_recursive_immutable_tuple_default():
     tensor = torch.empty(17)
     with cpu_render_target():
@@ -467,6 +641,7 @@ def test_raw_source_preserves_recursive_immutable_tuple_default():
 
 
 @pytest.mark.parametrize("value", [1 + 2j, complex(-0.0, -0.0)])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_raw_source_preserves_complex_literal_default(value):
     tensor = torch.empty(17)
     original = _complex_default.fn
@@ -511,6 +686,7 @@ def _default_float_bits(value):
 )
 @pytest.mark.parametrize("form", ["float", "tuple", "complex"])
 @pytest.mark.parametrize("standalone", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_raw_nonfinite_defaults_preserve_bits(bits, form, standalone, load_standalone):
     if standalone and matchesBackends(["metal"]):
         pytest.skip("Metal does not support dependency-free export")
@@ -556,6 +732,7 @@ def _float_unpack(x, value: hl.constexpr = 0.0):
     return x, value
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nonfinite_literal_import_does_not_shadow_kernel_name():
     value = struct.unpack("!d", bytes.fromhex("7ff8000000000042"))[0]
     original = _float_unpack.fn
@@ -572,6 +749,7 @@ def test_nonfinite_literal_import_does_not_shadow_kernel_name():
         assert _float_bits(entry.__defaults__[0]) == _float_bits(value)
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_tuple_with_mutable_element_remains_explicit_in_raw_source():
     tensor = torch.empty(17)
     original = _tuple_default.fn
@@ -594,6 +772,7 @@ def _callable_default(x, epilogue=lambda value: value + 1):
     return x
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_normalized_arguments_keep_callable_default_for_raw_entry():
     tensor = torch.empty(17)
     kernel = helion.kernel(_callable_default.fn, autotune_effort="none")
@@ -612,6 +791,7 @@ def test_normalized_arguments_keep_callable_default_for_raw_entry():
         assert entry(*args, _launcher=lambda *a, **kw: None) is tensor
 
 
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_direct_search_callable_default_reaches_reloaded_host():
     tensor = torch.empty(17)
     kernel = helion.kernel(_callable_default.fn, autotune_effort="none")

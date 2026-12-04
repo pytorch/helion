@@ -192,12 +192,15 @@ def _(
 
 
 def _dot_dimensions(
-    lhs: torch.Tensor, rhs: torch.Tensor
+    lhs: torch.Tensor, rhs: torch.Tensor, k_packing: tuple[int, int] = (1, 1)
 ) -> tuple[int | torch.SymInt, int | torch.SymInt, int | torch.SymInt]:
-    """Return the M, N, and K problem extents for a dot."""
+    """Return the M, N, and K problem extents for a dot (K as ``lhs`` stores it;
+    ``k_packing``: each operand's elements per stored K position)."""
     m, k = lhs.shape[-2:]
     k2, n = rhs.shape[-2:]
-    assert k == k2, f"Mismatched K dimensions for dot: {k} vs {k2}"
+    assert k * k_packing[0] == k2 * k_packing[1], (
+        f"Mismatched K dimensions for dot: {k} vs {k2}"
+    )
     return m, n, k
 
 
@@ -226,14 +229,20 @@ def _static_problem_extent(
     return None if problem_extent is None else _static_dim_value(env, problem_extent)
 
 
-def enforce_dot_requirements(lhs: torch.Tensor, rhs: torch.Tensor) -> int:
-    """Record a matmul fact and apply backend-independent dot constraints."""
-    m, n, k = _dot_dimensions(lhs, rhs)
+def enforce_dot_requirements(
+    lhs: torch.Tensor,
+    rhs: torch.Tensor,
+    k_packing: tuple[int, int] = (1, 1),
+    mma_dtypes: tuple[torch.dtype, torch.dtype] | None = None,
+) -> int:
+    """Record a matmul fact and apply backend-independent dot constraints
+    (``mma_dtypes``: the operands' dtypes in the MMA, else their own)."""
+    m, n, k = _dot_dimensions(lhs, rhs, k_packing)
 
     from ..autotuner.config_spec import SMALL_DIM_BLOCK_SIZE_OVERSHOOT
 
     env = CompileEnvironment.current()
-    a, b, c = min_dot_size(lhs.device, lhs.dtype, rhs.dtype)
+    a, b, c = min_dot_size(lhs.device, *(mma_dtypes or (lhs.dtype, rhs.dtype)))
     # M and N are the output tile dims; K is the contraction loop.
     for shape, min_size, is_output_dim in (
         (m, a, True),
@@ -419,10 +428,10 @@ VALID_SCALED_FORMATS = frozenset({"e2m1", "e4m3", "e5m2", "bf16", "fp16"})
 @_decorators.api(is_device_only=True)
 def dot_scaled(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
@@ -434,13 +443,43 @@ def dot_scaled(
     such as FP4 (e2m1), FP8 (e4m3, e5m2), BF16, and FP16. Each input tensor has an
     associated scale factor tensor and format string.
 
+    Operands: an ``"e2m1"`` operand packs two K elements per byte, the low nibble
+    first (``uint8`` or ``torch.float4_e2m1fn_x2``; mat1 ``[M, K // 2]``, mat2
+    ``[K // 2, N]``). ``"e4m3"`` / ``"e5m2"`` operands are ``float8_e4m3fn`` /
+    ``float8_e5m2`` tensors or their ``uint8`` bit patterns, ``"bf16"`` / ``"fp16"``
+    operands ``bfloat16`` / ``float16`` tensors or their ``uint16`` bit patterns.
+
+    Scales: one per group of ``K // scale.size(1)`` consecutive K elements of a row
+    (mat1_scale ``[M, groups]``, mat2_scale ``[N, groups]``). ``uint8`` / ``int8``
+    scales are E8M0 exponent bytes, the factor ``2 ** (byte - 127)``, except byte
+    255, E8M0's NaN (as in ``float8_e8m0fnu`` storage). In reference mode, wider
+    integer scales keep ``2 ** (v - 127)``, with no NaN (the compiled backends
+    reject them or never see them). Floating-point scales (``float8_e8m0fnu``,
+    ``float8_e4m3fn``) are the factor itself.
+    ``float8_e4m3fn`` scales are unsigned (UE4M3): reference mode, the Gluon
+    backend's decomposition and the native block-scaled MMAs ignore the sign bit,
+    so a scale counts as its magnitude. Triton's own decomposition of
+    ``tl.dot_scaled`` (targets and tiles without a native block-scaled MMA) reads
+    a set sign bit as negative, so a scale with its sign bit set is unspecified on
+    the compiled Triton backend (NVFP4 scales never carry it). Note that Triton's
+    own interpreter (``TRITON_INTERPRET=1``, not Helion's reference mode) may
+    decode scales differently (it can read every scale as an E8M0 exponent byte,
+    ``float8_e4m3fn`` ones included), and that where Triton decomposes
+    ``tl.dot_scaled`` (sm_90, and SM100 tiles its block-scaled MMA does not take)
+    E8M0 byte 0 may read as 0.0 rather than ``2 ** -127``.
+    The compiled Triton and Gluon backends take E8M0 scales as ``uint8`` bytes;
+    ``float8_e8m0fnu`` scales are for reference mode and the CuTe backend's native
+    block-scaled plans.
+
     Args:
         mat1: First matrix (2D tensor of packed data)
-        mat1_scale: Scale factors for mat1 (2D tensor)
-        mat1_format: Format string for mat1 (one of "e2m1", "e4m3", "e5m2", "bf16", "fp16")
+        mat1_scale: Scale factors for mat1 (2D tensor), or None for a bf16 / fp16 mat1
+        mat1_format: Format string for mat1 (one of "e2m1", "e4m3", "e5m2", "bf16",
+            "fp16")
         mat2: Second matrix (2D tensor of packed data)
-        mat2_scale: Scale factors for mat2 (2D tensor)
-        mat2_format: Format string for mat2 (one of "e2m1", "e4m3", "e5m2", "bf16", "fp16")
+        mat2_scale: Scale factors for mat2 (2D tensor), or None for a bf16 / fp16 mat2
+        mat2_format: Format string for mat2 (one of "e2m1", "e4m3", "e5m2", "bf16",
+            "fp16")
         acc: Optional accumulator tensor (2D, float32 or float16)
         out_dtype: Optional output dtype for the multiplication
 
@@ -453,19 +492,19 @@ def dot_scaled(
 @_decorators.prepare_args(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> tuple[
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
     str,
     torch.Tensor,
-    torch.Tensor,
+    torch.Tensor | None,
     str,
     torch.Tensor | None,
     torch.dtype | None,
@@ -486,14 +525,17 @@ def _(
     if mat2.ndim != 2:
         raise ValueError(f"hl.dot_scaled: mat2 must be a 2D tensor, got {mat2.ndim}D")
 
-    if mat1_scale.ndim != 2:
-        raise ValueError(
-            f"hl.dot_scaled: mat1_scale must be a 2D tensor, got {mat1_scale.ndim}D"
-        )
-    if mat2_scale.ndim != 2:
-        raise ValueError(
-            f"hl.dot_scaled: mat2_scale must be a 2D tensor, got {mat2_scale.ndim}D"
-        )
+    for name, scale, fmt in (
+        ("mat1_scale", mat1_scale, mat1_format),
+        ("mat2_scale", mat2_scale, mat2_format),
+    ):
+        if scale is None:
+            if fmt not in ("bf16", "fp16"):
+                raise ValueError(f"hl.dot_scaled: {name} is None for a {fmt} operand")
+        elif scale.ndim != 2:
+            raise ValueError(
+                f"hl.dot_scaled: {name} must be a 2D tensor, got {scale.ndim}D"
+            )
 
     if acc is not None:
         expected_shape = [mat1.shape[0], mat2.shape[-1]]
@@ -516,8 +558,12 @@ def _(
             f"hl.dot_scaled: out_dtype must be a torch.dtype or None, got {type(out_dtype)}"
         )
 
-    # Enforce minimum block sizes so autotuner picks valid configs.
-    enforce_dot_requirements(mat1, mat2)
+    # Enforce minimum block sizes so autotuner picks valid configs. A packed
+    # e2m1 operand stores two K elements per byte; beside a 16-bit operand an
+    # 8-bit one is upcast for the MMA.
+    packing = (2 if mat1_format == "e2m1" else 1, 2 if mat2_format == "e2m1" else 1)
+    wide = max(mat1.dtype, mat2.dtype, key=lambda dtype: dtype.itemsize)
+    enforce_dot_requirements(mat1, mat2, packing, (wide, wide))
     # K must be >= 32 because scale tensors have shape [dim, K // 32].
     env = CompileEnvironment.current()
     k_dim = mat1.shape[-1]
@@ -540,10 +586,10 @@ def _(
 @_decorators.register_fake(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
@@ -558,22 +604,64 @@ def _(
 _decorators.post_create_proxy(dot_scaled)(_associate_latest_matmul_fact)
 
 
+# The value of each E2M1 code (sign bit, then the magnitude code) and the float
+# dtypes whose bit patterns an e4m3 / e5m2 / bf16 / fp16 operand may be stored as.
+_E2M1_MAGNITUDES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_E2M1_VALUES = _E2M1_MAGNITUDES + tuple(-value for value in _E2M1_MAGNITUDES)
+_FORMAT_DTYPES = {
+    "e4m3": torch.float8_e4m3fn,
+    "e5m2": torch.float8_e5m2,
+    "bf16": torch.bfloat16,
+    "fp16": torch.float16,
+}
+_BIT_PATTERN_DTYPES = {
+    "e4m3": torch.uint8,
+    "e5m2": torch.uint8,
+    "bf16": torch.uint16,
+    "fp16": torch.uint16,
+}
+
+
 @_decorators.ref(dot_scaled)
 def _(
     mat1: torch.Tensor,
-    mat1_scale: torch.Tensor,
+    mat1_scale: torch.Tensor | None,
     mat1_format: str,
     mat2: torch.Tensor,
-    mat2_scale: torch.Tensor,
+    mat2_scale: torch.Tensor | None,
     mat2_format: str,
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    def _dequant(data: torch.Tensor, scale: torch.Tensor, fmt: str) -> torch.Tensor:
-        data_f32 = data.to(torch.float32)
-        # Scale is in e8m0 format (uint8): value = 2^(byte - 127)
-        # e.g. byte=127 means 2^0=1.0, byte=0 means 2^(-127), byte=254 means 2^127
-        scale_f32 = torch.pow(2.0, scale.to(torch.float32) - 127.0)
+    def _dequant(
+        data: torch.Tensor, scale: torch.Tensor | None, fmt: str
+    ) -> torch.Tensor:
+        """``data`` [rows, K] times its per-group ``scale`` [rows, groups], in float32
+        (the operand and scale encodings of the ``hl.dot_scaled`` docstring)."""
+        if fmt == "e2m1":
+            packed = data.view(torch.uint8)
+            nibbles = torch.stack((packed & 15, packed >> 4), dim=-1).flatten(-2)
+            table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=data.device)
+            data_f32 = table[nibbles.long()]
+        elif data.dtype == _BIT_PATTERN_DTYPES.get(fmt):
+            data_f32 = data.view(_FORMAT_DTYPES[fmt]).to(torch.float32)
+        else:
+            data_f32 = data.to(torch.float32)
+        if scale is None:
+            return data_f32
+        if scale.is_floating_point():
+            # A floating-point scale (float8_e8m0fnu, float8_e4m3fn) is the factor;
+            # E4M3 scales are UE4M3, so their sign bit is ignored.
+            scale_f32 = scale.to(torch.float32)
+            if scale.dtype == torch.float8_e4m3fn:
+                scale_f32 = scale_f32.abs()
+        elif scale.element_size() == 1:
+            # E8M0 exponent bytes (uint8 or int8 storage) are the float8_e8m0fnu
+            # values of the same bytes: byte 127 is 1.0, byte 0 is 2 ** -127, and
+            # byte 255 is NaN.
+            scale_f32 = scale.view(torch.float8_e8m0fnu).to(torch.float32)
+        else:
+            scale_f32 = torch.pow(2.0, scale.to(torch.float32) - 127.0)
         k_data = data_f32.shape[-1]
         k_scale = scale_f32.shape[-1]
         if k_scale < k_data:

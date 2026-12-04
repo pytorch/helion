@@ -11,12 +11,14 @@ from typing import Literal
 from typing import cast
 
 import torch
+from torch.utils._pytree import tree_map_only
 
 from .ast_extension import create
 from .ast_extension import create_arg
 from .ast_extension import create_arguments
 from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
+from .compile_environment import CompileEnvironment
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -83,74 +85,52 @@ CombineFunction = CombineFunctionBasic | CombineFunctionTuple
 
 def create_combine_function_wrapper(
     combine_fn: CombineFunction,
+    operands: torch.Tensor | tuple[torch.Tensor, ...],
     *,
-    is_tuple_input: bool,
     target_format: Literal["tuple", "unpacked"],
+    reduction_mode: Literal["compiled", "eager"] | None = None,
 ) -> CombineFunction:
-    """
-    Create a wrapper around combine_fn that converts between different combine function formats.
-
-    Args:
-        combine_fn: The original combine function
-        is_tuple_input: Whether the input is a tuple
-        target_format: Either 'tuple' or 'unpacked'. The 'tuple' option expects
-            (left_tuple, right_tuple) inputs, while 'unpacked' expects
-            (left_elem0, left_elem1, ..., right_elem0, right_elem1, ...) inputs
-
-    Returns:
-        A wrapper function that converts between the formats
-    """
-    # Extract the actual function (handles @helion.kernel decorated functions)
+    """Adapt a Python combine to the argument layout used by its caller."""
     actual_fn = extract_helper_function(combine_fn)
+    if not isinstance(operands, (tuple, list)):
+        # FX gets exactly the two operands, including for a callback with
+        # keyword-only defaults or **kwargs.
+        return lambda left, right: actual_fn(left, right)
 
-    # For single tensor inputs, no conversion needed
-    if not is_tuple_input:
-        return actual_fn
-
-    # Inspect the original function signature to determine its format
+    size = len(operands)
     sig = inspect.signature(actual_fn)
-    param_count = len(sig.parameters)
-
-    # Determine the original format based on parameter count
-    # If it has 2 parameters, it's tuple format: (left_tuple, right_tuple)
-    # If it has 4+ parameters, it's unpacked format: (left_elem0, left_elem1, ..., right_elem0, right_elem1, ...)
-    original_format = "tuple" if param_count < 4 else "unpacked"
-
-    # If the original format matches target format, no conversion needed
-    if target_format == original_format:
-        return actual_fn
-    combine_fn = cast("CombineFunctionTuple", combine_fn)
-
-    # Create conversion wrapper
-    if target_format == "tuple" and original_format == "unpacked":
-        # Convert from unpacked to tuple format
-        # Target: (left_tuple, right_tuple)
-        # Original: (left_elem0, left_elem1, ..., right_elem0, right_elem1, ...)
-        def tuple_wrapper(
-            left_tuple: tuple[torch.Tensor, ...], right_tuple: tuple[torch.Tensor, ...]
-        ) -> tuple[torch.Tensor, ...]:
-            return combine_fn(*left_tuple, *right_tuple)
-
-        return tuple_wrapper
-
-    if target_format == "unpacked" and original_format == "tuple":
-        # Convert from tuple to unpacked format
-        # Target: (left_elem0, left_elem1, ..., right_elem0, right_elem1, ...)
-        # Original: (left_tuple, right_tuple)
-        def unpacked_wrapper(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
-            num_args = len(args)
-            assert (num_args % 2) == 0
-            half = num_args // 2
-            left_tuple = args[:half]
-            right_tuple = args[half:]
-            return combine_fn((*left_tuple,), (*right_tuple,))
-
-        return unpacked_wrapper
-
-    # Should not reach here
-    raise ValueError(
-        f"Unsupported conversion from {original_format} to {target_format}"
+    # Previously, converting a decorated reduction called the Kernel again
+    # and failed. Use its working eager layout on the newly compilable path.
+    # Plain compiled callbacks and scans retain their existing convention.
+    prefer_eager = reduction_mode == "eager" or (
+        reduction_mode == "compiled" and actual_fn is not combine_fn
     )
+    count = len(sig.parameters)
+    flat = count == 2 * size if prefer_eager and size > 1 else count >= 4
+    packed_args = (None, None)
+    flat_args = packed_args * size
+    try:
+        sig.bind(*(flat_args if flat else packed_args))
+    except TypeError:
+        sig.bind(*(packed_args if flat else flat_args))
+        flat = not flat
+
+    # Give FX only the actual operands. Passing the original signature would
+    # also create placeholders for default parameters Python should supply.
+    fn = cast("CombineFunctionTuple", actual_fn)
+    if target_format == "tuple":
+
+        def from_tuples(
+            left: tuple[torch.Tensor, ...], right: tuple[torch.Tensor, ...]
+        ) -> tuple[torch.Tensor, ...]:
+            return fn(*left, *right) if flat else fn(left, right)
+
+        return from_tuples
+
+    def from_flat(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return fn(*args) if flat else fn(args[:size], args[size:])
+
+    return from_flat
 
 
 class HelperCodegen(CodegenInterface):
@@ -172,11 +152,44 @@ class HelperFunctionManager:
     def __init__(self) -> None:
         self.helper_functions: dict[str, HelperFunctionGraphInfo] = {}
         self._final_names: dict[str, str] = {}
+        self._by_structure: dict[tuple[object, ...], str] = {}
 
     def register_helper_function(
         self, helper_graph_info: HelperFunctionGraphInfo, final_name: str
     ) -> None:
-        """Register a helper function to be generated at global scope."""
+        """Register a helper function to be generated at global scope; one
+        identical to a registered helper (every reduction's combine function)
+        shares its definition."""
+        graph = helper_graph_info.graph
+        index = {node: i for i, node in enumerate(graph.nodes)}
+
+        def ref(node: torch.fx.Node) -> torch.fx.node.Argument:
+            return ("node", index[node])
+
+        def value(node: torch.fx.Node) -> str:
+            # The generated body depends on each value's dtype (casts, constants).
+            return repr(
+                tree_map_only(
+                    torch.Tensor,
+                    lambda t: (t.dtype, tuple(t.shape)),
+                    node.meta.get("val"),
+                )
+            )
+
+        structure = tuple(
+            (
+                node.op,
+                str(node.target),
+                repr(torch.fx.node.map_arg(node.args, ref)),
+                repr(torch.fx.node.map_arg(node.kwargs, ref)),
+                value(node),
+            )
+            for node in graph.nodes
+        )
+        same = self._by_structure.setdefault(structure, helper_graph_info.name)
+        if same != helper_graph_info.name:
+            self._final_names[helper_graph_info.name] = self._final_names[same]
+            return
         self.helper_functions[helper_graph_info.name] = helper_graph_info
         self._final_names[helper_graph_info.name] = final_name
 
@@ -210,7 +223,11 @@ class HelperFunctionManager:
                 name=final_name,
                 args=create_arguments(args),
                 body=func_body,
-                decorator_list=[expr_from_string("triton.jit")],
+                decorator_list=[
+                    expr_from_string(
+                        CompileEnvironment.current().backend.helper_decorator
+                    )
+                ],
                 type_params=[],
             )
 

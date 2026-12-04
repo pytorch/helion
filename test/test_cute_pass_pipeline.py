@@ -35,8 +35,10 @@ DEVICE_BODY_PROLOGUE_NAMES = [
 ]
 
 DEVICE_BODY_PASS_NAMES = [
+    "insert_deferred_barriers",
     "finalize_shared_reduce_groups",
     "fuse_two_pass_loads",
+    "unroll_proved_warp_rows",
     "drop_scratch_stores",
     "vectorize_branch_local_persistent_fragments",
     "hoist_warp_reduce_from_vloop",
@@ -86,6 +88,7 @@ DEVICE_BODY_PASS_NAMES = [
     "hoist_exact_invariant_divisions",
     "cut_carried_values",
     "jam_grid_lanes",
+    "issue_packets_first",
 ]
 
 KERNEL_DEF_PASS_NAMES = [
@@ -99,7 +102,22 @@ KERNEL_DEF_PASS_NAMES = [
     "validate_shared_arenas",
     "pack_half_extremum_folds",
     "pair_lane_math",
+    "stage_indexed_row_tiles",
     "select_native_warp_reductions",
+    "stage_cta_loads",
+    "stage_cta_stores",
+    "guard_lanes",
+    # Ahead of the hints: the masked element loads of
+    # ``cute_predicated_element_loads``.
+    "predicate_element_loads",
+    # After the table: the element hints of ``cute_scalar_load_hints``, on
+    # the loads every earlier pass left plain.
+    "hint_element_loads",
+    # After every pass that rewrites a load: a row-invariant operand of
+    # several row groups, staged through shared memory once per CTA from the
+    # final load calls.
+    "share_row_invariant_operands",
+    "validate_parallel_row_sum",
 ]
 
 

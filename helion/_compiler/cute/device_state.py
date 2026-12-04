@@ -24,6 +24,7 @@ from .state import CuteFlashState
 from .state import CuteLaneState
 from .state import CuteRootPlans
 from .state import CuteTcgen05State
+from .tcgen05_constants import TCGEN05_TWO_CTA_MAX_K_TILES
 
 if TYPE_CHECKING:
     import ast
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from torch.fx.node import Node
 
     from .aux_tensor import Tcgen05AuxTensorDescriptor
+    from .cache_policy_loads import CachePolicy
     from .cute_epilogue import Tcgen05GroupedTailEpilogueMatch
     from .cute_mma import _Tcgen05AuxPipelinePlan
     from .cute_mma import _Tcgen05SchedPipelinePlan
@@ -322,6 +324,22 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     tail_tma_store_atom: str = ""
     tail_tma_store_tensor: str = ""
     role_local_tile_counter: str = ""
+    # The CTA's last output tile stages its subtiles in the drained A ring
+    # (``cute_mma``'s ``tcgen05_last_tile_staging``): the A ring's SMEM pointer
+    # and the work tile one step ahead of the epilogue role's, which the
+    # role's scheduler lookahead binds (the tile is the last when that one is
+    # not valid); "" on every other store.
+    last_tile_smem: str = ""
+    last_tile_next_work: str = ""
+    # The K-split cluster's partial exchange (``tcgen05_cluster_split_k``):
+    # the pair's split index, the receive buffer and its transaction mbarrier
+    # (``split_k_exchange.render_split_k_cluster_exchange``); "" on every other
+    # store. The buffer holds fp32 partials, or the 16-bit output dtype's
+    # (``split_k_cluster_exchange_dtype``, ``tcgen05_split_k_exchange="output"``).
+    split_k_cluster_idx: str = ""
+    split_k_cluster_recv: str = ""
+    split_k_cluster_recv_bar: str = ""
+    split_k_cluster_exchange_dtype: torch.dtype | None = None
     use_role_local_epi: bool = False
     use_tma_store_epilogue: bool = False
     tma_store_full_tiles_only: bool = False
@@ -408,6 +426,9 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     # with the MMA and epilogue roles after PID remapping.
     output_offsets: tuple[str, str] | None = None
     ab_load_warp_count: int = 1
+    # The K tiles the role-local pair runs (``tcgen05_two_cta_max_k_tiles`` of
+    # the operand dtype).
+    max_two_cta_k_tiles: int = TCGEN05_TWO_CTA_MAX_K_TILES
     one_shot_role_scheduler: bool = False
     # Dedicated scheduler warp count for ROLE_LOCAL_WITH_SCHEDULER. Default
     # zero keeps MONOLITHIC's historical role IDs; one adds a scheduler warp
@@ -432,6 +453,17 @@ class CuteTcgen05MatmulPlan(_CuteTcgen05OrientationMixin):
     store_warp_count: int = 0
     persistence_model: str = "static_persistent"
     cluster_n: int = 1
+    # K splits per output tile on the cluster's N lanes
+    # (``tcgen05_cluster_split_k``): 2 makes the two CTA pairs of a
+    # ``cluster_n=2`` cluster split one tile's K instead of taking two N
+    # tiles; the scheduler then counts ``cluster_split_k`` virtual N tiles
+    # per output tile.
+    cluster_split_k: int = 1
+    # ``tcgen05_fallback_cluster``: the 4-CTA cluster launches with its pair
+    # as the fallback; both bodies walk this (2, 2, 1) schedule, and a
+    # static grid launches a slot per four SMs instead of per co-resident
+    # 4-CTA cluster.
+    fallback_cluster: bool = False
     l2_swizzle_size: int = 1
     tma_store_full_tiles_only: bool = False
     # M-paired tiles: number of 256-row UMMA subtiles per work tile along M
@@ -741,10 +773,13 @@ class CuteDeviceFunctionState:
     """
 
     def __init__(self) -> None:
+        self.private_grid_init_arg: str | None = None
         self.tcgen05 = CuteTcgen05State()
         self.flash = CuteFlashState()
         self.lanes = CuteLaneState()
         self.root_plans = CuteRootPlans()
+        self.installed_staged_roots: set[int] = set()
+        self.staged_indexed_block: tuple[int, int, int] | None = None
         # Kernel-wide per-node lowering facts.
         self.explicit_rng_seed_exprs: set[str] = set()
         self.uniform_comparison_marker: str | None = None
@@ -752,11 +787,34 @@ class CuteDeviceFunctionState:
         # (``lower_uniform_comparisons``), which its tuple assignment does not
         # show: ``sweep_values`` types a carried dropout mask from them.
         self.uniform_cutoff_dtypes: dict[str, str] = {}
+        # Variable name -> ``max`` / ``min``: the variables that hold the
+        # result of an elementwise maximum or minimum, recorded as each is
+        # emitted (``handler_ops._nan_extremum``), and their plain copies
+        # (``tracing_ops``).  An extremum that reads one of its own kind
+        # chains with it.
+        self.extremum_results: dict[str, str] = {}
         self.signed_byte_packets: dict[Node, SignedBytePacket] = {}
         # The load_eviction_policies slot each load node took
         # (``memory_ops._cute_load_eviction_slot``): a load lowered again (a
         # matmul operand re-lowered under a block remap) keeps its slot.
         self.load_eviction_slots: dict[Node, int] = {}
+        # Tensor name -> (cutlass type of its elements, policy): the cache
+        # policy the tensor's plain element loads take at the end of the
+        # pipeline under ``cute_scalar_load_hints`` or
+        # ``cute_narrow_load_hints``
+        # (``scalar_policy_loads.hint_element_loads``).  The first load slot
+        # of the tensor, in lowering order, that names such a policy sets it
+        # (``cache_policy_loads.element_load_hint``).  None for a tensor that
+        # takes no hint: one of its 2-byte element loads spells out a policy
+        # of its own (``spelled_hint_excludes_element_hints``).
+        self.element_load_hints: dict[str, tuple[str, str] | None] = {}
+        # Tensor name -> the cache policy every load of a bf16, fp16 or int16
+        # tensor names, or None once two of its loads name different ones
+        # (``cache_policy_loads.record_element_packet_policy``), under any
+        # config: the packets that load such a tensor's elements in place of
+        # its element loads after lowering take it, as those element loads
+        # have no placeholder to carry it.
+        self.element_packet_policies: dict[str, CachePolicy | None] = {}
         # Merging / splitting reshapes lowered so far: True when each thread
         # holds the element at its own coordinates (proven by
         # ``cute_reshape._chain_keeps_thread_elements``), False when the

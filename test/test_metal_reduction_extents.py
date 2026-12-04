@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
+import logging
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
@@ -13,10 +15,12 @@ from helion import exc
 from helion._compiler.metal.backend import MetalBackend
 from helion._compiler.metal.backend import _lane_floor
 from helion._compiler.metal.lane_fold import unroll_lane_folds
+from helion._compiler.metal.mpp_matmul import _jam_lane_loop
 from helion._compiler.metal.mpp_matmul import names_read
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
+from helion._testing.metal import render_msl
 import helion.language as hl
 
 if TYPE_CHECKING:
@@ -76,6 +80,75 @@ def test_specialized_persistent_reduction_still_renders() -> None:
     )
     assert "_block_dims=(128, 1, 1)" in code
     assert "in range(2)" in code
+
+
+def test_override_of_none_keeps_a_wide_row_in_folded_lanes() -> None:
+    # autotune_config_overrides={"reduction_loops": [None]} keeps a row of
+    # 1536, past the 1024 threads of a threadgroup, persistent: its threads
+    # walk the row in a lane loop the sum folds
+    # (``MetalBackend.walks_wide_persistent_reductions``).  Without the
+    # override the thread budget rolls it into chunks.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=True,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        codes.append(bound.to_code(bound.config_spec.default_config()))
+    rolled, laned = codes
+    assert "roffset" in rolled
+    assert "slice_lane" not in rolled
+    assert "roffset" not in laned
+    match = re.search(r"for (slice_lane_\d+) in range\((\d+)\)", laned)
+    assert match is not None
+    span = re.search(rf"{match.group(1)} \* (\d+)", laned)
+    assert span is not None
+    assert int(match.group(2)) * int(span.group(1)) >= 1536
+    assert "_metal_lane_fold('sum'" in laned
+
+
+def test_override_of_none_rolls_a_row_of_runtime_extent(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Metal fixes a persistent row's threads and lanes at codegen, so it
+    # refuses a row of runtime extent (static_shapes=False), which compiled
+    # rolled.  The default config, which keeps the override's None, renders
+    # rolled as without the override, with one warning.
+    def row_sum(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+        for rows in hl.tile(x.size(0)):
+            out[rows] = x[rows, :].sum(-1)
+        return out
+
+    codes = []
+    for overrides in ({}, {"reduction_loops": [None]}):
+        kernel = helion.kernel(
+            row_sum,
+            backend="metal",
+            static_shapes=False,
+            autotune_config_overrides=overrides,
+        )
+        bound = cpu_bind(kernel, (torch.randn(16, 1536),))
+        default = bound.config_spec.default_config()
+        with caplog.at_level(logging.WARNING, logger="helion.autotuner.config_spec"):
+            codes.append(bound.to_code(default))
+    assert default.reduction_loops == [None]
+    assert codes[0] == codes[1]
+    (message,) = [
+        record.getMessage()
+        for record in caplog.records
+        if "autotune_config_overrides" in record.getMessage()
+    ]
+    assert "a ':' dimension of runtime extent" in message
 
 
 @helion.kernel(backend="metal", static_shapes=True)
@@ -193,3 +266,176 @@ def _broadcast_model(code: str, x: torch.Tensor) -> torch.Tensor:
         namespace["tgid"] = (row, 0, 0)
         namespace[device.name](_Pointer(x), _Pointer(out))
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grid_lane_argmax(x: torch.Tensor) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.empty([m], dtype=torch.int64, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[1, None]):
+        out[tile_m] = torch.argmax(x[tile_m, tile_n], -1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def grid_lane_sum_in_branch(x: torch.Tensor, flag: int) -> torch.Tensor:
+    m, n = x.size()
+    out = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[1, None]):
+        if flag > 0:
+            out[tile_m] = x[tile_m, tile_n].sum(-1)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("kernel", "args", "op"),
+    [
+        (grid_lane_argmax, (), "argmax"),
+        (grid_lane_sum_in_branch, (1,), "sum"),
+    ],
+    ids=["argmax", "sum_in_branch"],
+)
+def test_grid_lane_loop_reduction_rejected(
+    kernel: helion.Kernel, args: tuple[object, ...], op: str
+) -> None:
+    """A root tile's lane loop is split around its reductions
+    (``GridLaneSplit``) except where no split applies: argmax has no lane
+    fold, and a reduction in a branch is not a top-level statement of the
+    lane loop."""
+    bound = cpu_bind(kernel, (torch.randn(4, 64), *args))
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match=re.escape(f"{op} reduction over an axis strided by a tile lane loop"),
+    ):
+        bound.to_code(helion.Config(block_sizes=[64], num_threads=[16]))
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_where_positive(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """A K loop's row sums under an if on a per-element predicate."""
+    m, k = x.size()
+    out = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for _g in hl.grid(1):
+        for tile_m in hl.tile(m):
+            acc = hl.zeros([tile_m], dtype=torch.float32)
+            if c[tile_m] > 0:
+                for tile_k in hl.tile(k):
+                    acc = acc + x[tile_m, tile_k].sum(1)
+            out[tile_m] = acc
+    return out
+
+
+def test_collective_under_a_per_element_predicate_rejected() -> None:
+    """A reduction whose block spans threads combines through a threadgroup
+    collective, whose barriers every thread must reach; under an if on a
+    predicate over M with M's rows on threads, some threads skip them, so
+    it is refused.  With K on one thread it combines in registers, and with
+    M's rows on one thread's lanes every thread tests the same element, so
+    both lower."""
+    bound = cpu_bind(row_sums_where_positive, (torch.randn(16, 64), torch.randn(16)))
+    with pytest.raises(
+        exc.BackendUnsupported,
+        match=re.escape("a reduction across threads (a threadgroup collective) under"),
+    ):
+        bound.to_code(helion.Config(block_sizes=[16, 64], num_threads=[16, 64]))
+    for num_threads in ([16, 1], [1, 64]):
+        bound.to_code(helion.Config(block_sizes=[16, 64], num_threads=num_threads))
+
+
+@helion.kernel(backend="metal")
+def row_sum_where(x: torch.Tensor, c: torch.Tensor) -> torch.Tensor:
+    """A row sum over a ':' dim under an if on a per-row predicate."""
+    m, _ = x.size()
+    out = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        value = hl.zeros([tile_m], dtype=torch.float32)
+        if c[tile_m] > 0:
+            value = x[tile_m, :].sum(1)
+        out[tile_m] = value
+    return out
+
+
+@helion.kernel(backend="metal")
+def row_sum_if(x: torch.Tensor, flag: torch.Tensor) -> torch.Tensor:
+    """A row sum over a ':' dim under an if on a scalar predicate."""
+    m, _ = x.size()
+    out = torch.zeros([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        value = hl.zeros([tile_m], dtype=torch.float32)
+        if flag[0] > 0:
+            value = x[tile_m, :].sum(1)
+        out[tile_m] = value
+    return out
+
+
+def test_rolled_reduction_under_an_if_rejected() -> None:
+    """A rolled reduction's loop wraps the if and its result is combined
+    after the loop, where the if's body can't read it: refused at every
+    config, on a per-row predicate (with M on threads, on one thread's
+    lanes, at one row) and on a scalar one, which the persistent form
+    lowers."""
+    match = re.escape("a rolled reduction (reduction_loops) under an if")
+    x = torch.randn(16, 256)
+    per_row = cpu_bind(row_sum_where, (x, torch.randn(16)))
+    scalar = cpu_bind(row_sum_if, (x, torch.randn(1)))
+    for bound, config in (
+        (per_row, helion.Config(block_sizes=[16], reduction_loops=[64])),
+        (
+            per_row,
+            helion.Config(block_sizes=[16], reduction_loops=[64], num_threads=[1]),
+        ),
+        (per_row, helion.Config(block_sizes=[1], reduction_loops=[64])),
+        (scalar, helion.Config(block_sizes=[16], reduction_loops=[64])),
+    ):
+        with pytest.raises(exc.BackendUnsupported, match=match):
+            bound.to_code(config)
+    scalar.to_code(helion.Config(block_sizes=[16], reduction_loops=[None]))
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sums_and_positives(x: torch.Tensor, kept: torch.Tensor) -> torch.Tensor:
+    """Each row's sum over a ':' dim, and the row's positive elements stored
+    under an if on each element of that dim."""
+    out = torch.empty([x.size(0)], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(x.size(0)):
+        row = x[tile_m, :]
+        out[tile_m] = row.float().sum(-1)
+        if row > 0:
+            kept[tile_m, :] = row
+    return out
+
+
+def test_lane_fold_beside_a_lane_dependent_if_rejected() -> None:
+    """A row walked in lanes (1024 elements on 32 threads) sums through a
+    jam of its lane loop, which can't copy an if on the row's elements per
+    lane: refused, rather than an internal assertion."""
+    x = torch.empty(15, 1024, dtype=torch.float16)
+    config = helion.Config(block_sizes=[4], num_warps=4)
+    with pytest.raises(
+        exc.BackendUnsupported, match="has control flow on a lane-dependent value"
+    ):
+        render_msl(row_sums_and_positives, (x, torch.empty_like(x)), config)
+
+
+def test_lane_loops_the_jam_cant_copy_rejected() -> None:
+    """The jam copies each lane-dependent statement per lane: a ``while``
+    that reads a lane-dependent value in a folded lane loop, and an ``if``
+    on one in a lane loop around an MPP op, are refused."""
+    body = ast.parse(
+        "for slice_lane_0 in range(2):\n"
+        "    v = tl.load(x + slice_lane_0)\n"
+        "    while v:\n"
+        "        v = v - 1\n"
+        "    s = _metal_lane_fold('sum', v, slice_lane_0, 'float')\n"
+    ).body
+    with pytest.raises(exc.BackendUnsupported, match=r"\(while v:\)"):
+        unroll_lane_folds(body, names_read)
+    (loop,) = ast.parse(
+        "for lane_0 in range(2):\n"
+        "    v = tl.load(x + lane_0)\n"
+        "    if v:\n"
+        "        tl.store(x + lane_0, v)\n"
+    ).body
+    assert isinstance(loop, ast.For)
+    with pytest.raises(exc.BackendUnsupported, match=r"lane-dependent value \(v\)"):
+        _jam_lane_loop(loop, set())

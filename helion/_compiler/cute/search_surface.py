@@ -24,6 +24,7 @@ import sympy
 import torch
 
 from ... import exc
+from ...autotuner.config_fragment import EnumFragment
 from ...autotuner.config_spec import CuteLaneLayoutSpec
 from ...autotuner.config_spec import CuteReductionReloadSpec
 from ...autotuner.config_spec import CuteVectorWidthSpec
@@ -33,6 +34,7 @@ from ..compile_environment import FixedBlockSizeSource
 from . import target_facts
 from .autotune.flash_surface import enable_cute_flash_gated_search
 from .autotune.flash_surface import enable_cute_flash_search
+from .state import CuteSearchFacts
 from .state import cute_env_state
 from .tcgen05_config import facts
 
@@ -68,6 +70,38 @@ def _cute_tcgen05_output_store_facts(
     if not widths:
         return None, 1
     return max(widths), len(stores)
+
+
+def _cute_tcgen05_plain_epilogue(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
+    """Whether one MMA's epilogue stores its tile once and reads no other
+    tensor: the store-chain analysis of
+    ``aux_tensor.host_function_has_tcgen05_aux_kernel_pattern``, which runs
+    after planning (``tcgen05.aux_kernel_detected``)."""
+    from .aux_tensor import analyze_tcgen05_matmul_store_chains
+
+    stores = analyze_tcgen05_matmul_store_chains(
+        device_ir.graphs, node, prove_aux_only_reorder=False
+    )
+    return (
+        stores is not None
+        and len(stores) == 1
+        and not stores[0][1].auxiliary_tensor_loads
+    )
+
+
+def _cute_tcgen05_radix_store(device_ir: DeviceIR, node: torch.fx.Node) -> bool:
+    """Whether one MMA's epilogue stores through a hierarchical (view/permute)
+    destination layout the MMA store analysis admitted (``radix_store``: a
+    head merge fused into a bmm's store)."""
+    from .aux_tensor import analyze_tcgen05_matmul_store_chains
+    from .radix_store import proven_radix_store_layout
+
+    stores = analyze_tcgen05_matmul_store_chains(
+        device_ir.graphs, node, prove_aux_only_reorder=False
+    )
+    return stores is not None and any(
+        proven_radix_store_layout(store) is not None for store, _chain in stores
+    )
 
 
 def _finalize_cute_tcgen05_search_planning(
@@ -184,16 +218,46 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     register_search_surface``, after ``register_rollable_reductions``):
     lane vector widths, tile packing, exact division, signed bitfields and
     the flash / gated-flash / tcgen05 GEMM search surfaces."""
+    from .scalar_fragment_assertion import validate_assertion_graphs
+
+    config_spec.backend_facts = CuteSearchFacts(
+        has_scalar_fragment_assertion=any(
+            info.graph.find_nodes(
+                op="call_function", target=torch.ops.aten._assert_async.msg, sort=False
+            )
+            for info in device_ir.graphs
+        )
+    )
+    if config_spec.backend_facts.has_scalar_fragment_assertion:
+        validate_assertion_graphs(device_ir)
     env = CompileEnvironment.current()
     env_state = cute_env_state(env)
     register_lane_vector_width_specs(config_spec)
+    from .analysis.indexed_row_phases import indexed_row_phases
+    from .analysis.routed_row_schema import register_row_schema
+    from .guarded_lanes import has_guarded_lane_sites
     from .half_extremum_folds import has_half_extremum_reduction
+    from .handler_ops import has_fp32_extrema
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_exps_or_divisions
+    from .predicated_element_loads import has_masked_gather_sites
+    from .share_row_invariant_operands import has_row_invariant_operands
     from .signed_bitfield import has_signed_byte_field
     from .tile_packing import tile_pack_counts
 
+    register_row_schema(env, device_ir)
+    indexed_sites = indexed_row_phases(env, device_ir)
+    # Dependency phases are installed after static IR registration. Their real
+    # joins and installed device schedules are checked on the selected render.
+    if len(device_ir.root_ids) > 1 and not env.settings.persistent_reserved_sms:
+        config_spec.cute_staged_row_domains = tuple(
+            (site.row_axis, site.instances, site.rows) for site in indexed_sites
+        )
+    config_spec.cute_staged_indexed_row_axes = tuple(
+        (site.row_axis, site.k_axis, site.rows, site.k, site.paired)
+        for site in indexed_sites
+    )
     config_spec.cute_tile_pack_counts = tile_pack_counts(env, device_ir)
 
     # Under ``Settings.cute_exact_division``, an fp32 quotient by a scalar or
@@ -203,6 +267,27 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         env.settings.cute_exact_division
         and has_hoistable_fp32_divisions(info.graph for info in device_ir.graphs)
     )
+    # A load whose mask is more than its tiles' own (a computed or gathered
+    # coordinate, an ``extra_mask``): running the lanes under their stores'
+    # guard is tunable at every extent (on pointwise kernels,
+    # ``guarded_lanes_offered``).
+    config_spec.cute_guarded_lane_sites = has_guarded_lane_sites(device_ir)
+    # An fp32 maximum or minimum of two computed values: its one-instruction
+    # form is tunable (it can lose on a memory-bound gather; on pointwise
+    # kernels, ``fmnmx_extrema_offered``).
+    config_spec.cute_fmnmx_extrema_sites = has_fp32_extrema(device_ir)
+    # A load under an ``extra_mask`` that gathers along its tensor's last
+    # dim and takes no packets there: its lanes are single elements under a
+    # mask at every config, so their predicated form is tunable (on
+    # pointwise kernels, ``predicated_element_loads_offered``).
+    config_spec.cute_masked_gather_sites = has_masked_gather_sites(env, device_ir)
+    # A row reduction that loads an operand indexed by the reduction dimension
+    # alone (a LayerNorm's weight and bias, ``w[:]``) beside the rows it
+    # tiles: staging it once per CTA of several row groups is tunable at
+    # every extent (the pass proves the rest per config).
+    config_spec.cute_share_invariant_operand_sites = bool(
+        config_spec.reduction_loops
+    ) and has_row_invariant_operands(device_ir)
     # Exps (sigmoids lower through one), exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;
@@ -225,17 +310,24 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # sinking its V-loop and unrolling its lanes are tunable at every extent,
     # though the seeds that sink it fit only some.
     from .autotune.heuristics.cute import CuteStridedReductionHeuristic
+    from .autotune.heuristics.cute import lane_rows_stay_in_registers
 
     config_spec.cute_strided_reduction_sites = (
         CuteStridedReductionHeuristic.strided_reduction(env, device_ir) is not None
     )
+    # Whether a row of this kernel may stay in registers on vector lanes: no
+    # two of its memory accesses can need a thread barrier, which that
+    # layout has no place for.
+    config_spec.cute_register_lane_rows = lane_rows_stay_in_registers(env, device_ir)
+    config_spec.cute_local_grid_init_available = env.process_group_name is None
     config_spec.cute_signed_bitfield_bf16_available = (
         config_spec.target_device_capability == (10, 0)
         and any(has_signed_byte_field(info.graph) for info in device_ir.graphs)
     )
-    # The reductions that may roll along a bool row a load reads: their byte
-    # packets are tunable (``cute_bool_byte_packets``), not in a kernel with
-    # a matmul (its facts are recorded by now).
+    # The reductions that may roll along a bool row a load reads, and the
+    # persistent rows without a ``reduction_loops`` slot that read one: their
+    # byte packets are tunable (``cute_bool_byte_packets``), not in a kernel
+    # with a matmul (its facts are recorded by now).
     from .memory_ops import bool_reduction_row_blocks
 
     config_spec.cute_bool_byte_packet_blocks = (
@@ -253,6 +345,88 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         if config_spec.matmul_facts
         else tail_peel_blocks(device_ir, config_spec)
     )
+    # A device loop that stores along its tile into the last dimension of a
+    # packet-dtype tensor of two or more dimensions: narrower store packets
+    # where a row's alignment fails at run time are tunable
+    # (``cute_store_packet_tiers``).  The packets the stored tensors' layout
+    # leaves, and the lanes it aligns every row to, are recorded beside the
+    # blocks, for the config normalization.
+    from .store_packet_layout import aligned_row_multiples
+    from .store_packet_layout import new_axis_stores
+    from .store_packet_layout import sliced_store_dims
+    from .store_packet_layout import store_packet_lane_limits
+    from .store_packet_layout import unaligned_store_tensors
+    from .store_tier_blocks import store_tier_blocks
+
+    config_spec.cute_store_tier_blocks = (
+        frozenset()
+        if config_spec.matmul_facts
+        else store_tier_blocks(device_ir, config_spec)
+    )
+    config_spec.cute_store_tier_packet_lanes = (
+        {}
+        if config_spec.matmul_facts
+        else store_packet_lane_limits(device_ir, config_spec)
+    )
+    config_spec.cute_store_tier_row_multiples = (
+        {}
+        if config_spec.matmul_facts
+        else aligned_row_multiples(device_ir, config_spec)
+    )
+    # The stored tensors whose base no 16-byte packet lands on: the store
+    # policy (``cute_store_policy``) renames no flush into them.  The store
+    # subscripts that are slices, whose lanes are no tile's.  And whether a
+    # store has a ``None`` subscript, behind which the store facts do not
+    # say whose lanes a flush holds.
+    config_spec.cute_unaligned_store_tensors = (
+        frozenset() if config_spec.matmul_facts else unaligned_store_tensors(device_ir)
+    )
+    config_spec.cute_sliced_store_dims = (
+        frozenset() if config_spec.matmul_facts else sliced_store_dims(device_ir)
+    )
+    config_spec.cute_new_axis_stores = not config_spec.matmul_facts and new_axis_stores(
+        device_ir
+    )
+    # A device loop whose reductions over its own tile are all sums added to
+    # a value it carries: combining the sums' threads once after the loop is
+    # tunable (``cute_defer_tile_reduce``), not in a kernel with a matmul.
+    from .lane_loops.defer_tile_reductions import carried_tile_sum_blocks
+
+    config_spec.cute_carried_tile_sum_blocks = (
+        frozenset() if config_spec.matmul_facts else carried_tile_sum_blocks(device_ir)
+    )
+    # An hl.tile loop body that reduces and stores a value that reads none of
+    # its reductions: running the store in the lane split's accumulate pass
+    # is tunable (``cute_accumulate_stores``), not in a kernel with a matmul.
+    from .lane_loops.split import accumulate_store_sites
+
+    config_spec.cute_accumulate_store_sites = (
+        not config_spec.matmul_facts and accumulate_store_sites(device_ir)
+    )
+    # A flattened gather along one tile stored along another, in dtypes that
+    # have packets: staging the stores in shared memory is tunable
+    # (``cute_staged_store``), and so are the gather's packet loads
+    # (``cute_vloop_sink``, ``cute_lane_unroll``).  Not in a kernel with a
+    # matmul, and not under dynamic shapes: the staged store needs a static
+    # launch grid, and packet loads without it are the layout's slowest
+    # form.  The setting decides, not an extent, so the search space is the
+    # same at every shape.
+    from .flat_gather_lane import lane_gather_stores
+
+    config_spec.cute_lane_gather_store_sites = (
+        env.settings.static_shapes
+        and not config_spec.matmul_facts
+        and bool(lane_gather_stores(env, device_ir))
+    )
+    # A load contiguous along another tile than a store of the same graph (a
+    # transposing copy): ``cute_staged_load`` is tunable, at static shapes.
+    from .staged_loads import transposed_load_sites
+
+    config_spec.cute_transposed_load_sites = (
+        env.settings.static_shapes
+        and not config_spec.matmul_facts
+        and transposed_load_sites(env, device_ir)
+    )
     # A max, a min or an ``any`` whose warp reduction ``redux.sync`` takes on
     # this target: ``cute_warp_fp32_redux`` is tunable.
     from .native_warp_reduction import has_native_redux_reduction
@@ -268,8 +442,13 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .analysis.attention_match import detect_flash_search_surface
     from .cute_flash_bwd import detect_flash_bwd_search_surface
     from .cute_flash_gated import detect_flash_gated_search_surface
+    from .scalar_fragment_assertion import requires_assertion_owner
 
     detect_flash_bwd_search_surface(device_ir)
+    if requires_assertion_owner(config_spec):
+        # Forward flash, gated attention and tcgen05 would fix the tile
+        # sizes for a native root that cannot issue the fragment assertion.
+        return
     flash_shape = detect_flash_search_surface(device_ir)
     gated_surface = (
         None
@@ -310,6 +489,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     else:
         from .cute_mma import _rank3_grouped_root_axes
         from .cute_mma import analyze_cute_mma_node
+        from .cute_mma import batched_ab_tma_provable
         from .cute_mma import tcgen05_fragment_epilogue_source_tiles_reachable
         from .tcgen05.search_plan import _plan_cute_tcgen05_search_candidate
         from .tcgen05.search_plan import enable_cute_tcgen05_search
@@ -414,6 +594,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     or candidate.operands.rhs.source_to_logical_order is not None
                 ),
                 operand_casts=candidate in cast_candidates,
+                batched_ab_tma=(
+                    candidate.operands.has_leading_passthrough
+                    and batched_ab_tma_provable(env, candidate.operands)
+                ),
             )
             planning_results.append(planning_result)
             search_plan = planning_result.plan
@@ -462,14 +646,10 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
             pass
         elif single_analysis:
             candidate, lhs, search_plan = search_candidates[0]
-            output_store_facts = _cute_tcgen05_output_store_facts(
-                device_ir,
-                next(
-                    node
-                    for item, _lhs, _rhs, node in mma_candidates
-                    if item is candidate
-                ),
+            mma_node = next(
+                node for item, _lhs, _rhs, node in mma_candidates if item is candidate
             )
+            output_store_facts = _cute_tcgen05_output_store_facts(device_ir, mma_node)
             config_spec._cute_tcgen05_config.fission_bundle = (
                 env_state.fission_plan is not None
             )
@@ -492,6 +672,8 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                 warp_mma_plain_kernel=len(mma_candidates) == 1,
                 output_dtype_bytes=output_store_facts[0],
                 output_stores=output_store_facts[1],
+                plain_epilogue=_cute_tcgen05_plain_epilogue(device_ir, mma_node),
+                radix_store=_cute_tcgen05_radix_store(device_ir, mma_node),
             )
             if (
                 len(mma_candidates) == 1
@@ -553,6 +735,11 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
                     for candidate, _lhs, _rhs, node in mma_candidates
                 },
             )
+    # The tcgen05 search is planned (on, or off as under a flash surface):
+    # from here on a batched fp32 dot the search did not take gets no operand
+    # analysis (``cute_mma._batched_tf32_tma_operands``), so the lowering
+    # that took it before keeps it.
+    config_spec.tcgen05.search_planned = True
 
 
 def detect_collective_knobs(
@@ -584,11 +771,16 @@ def register_reduction_specializations(
     rdims = [bs for bs in env.block_sizes if bs.reduction]
     from ..runtime_tensor_guards import register_tensor_alias_specializations
     from .flat_gather_lane import register_flat_gather_factor_specializations
+    from .memory_ops import key_masked_load_zero_extents
     from .memory_ops import register_persistent_vec_alignment_specializations
 
     # Explicit tile loops can also use vector memory transactions,
     # even when no persistent reduction block or contraction exists.
     register_persistent_vec_alignment_specializations(env)
+    # A packet of a load under an ``extra_mask`` reads an element of its
+    # tensor where the mask fails, so the binding has to say which of
+    # those tensors are empty.
+    key_masked_load_zero_extents(env, device_ir)
     # A flat gather scaled by an ``int`` argument packs its lanes
     # only when the argument is a multiple of the packet width.
     register_flat_gather_factor_specializations(env, device_ir)
@@ -770,6 +962,111 @@ def register_reduction_layout_slots(
                 CuteReductionReloadSpec(block_id=rdim.block_id)
             )
             reload_blocks.add(rdim.block_id)
+    if rdims:
+        register_run_thread_slots(env, device_ir, num_thread_blocks)
+
+
+class RegisterRunThreadsSpec(NumThreadsSpec):
+    """The ``num_threads`` slot of a register run axis
+    (``register_run_thread_slots``): 0, a thread per element (what the axis
+    ran on before it had a slot, and what a config without the slot means),
+    or 1, one thread holding every run of its elements
+    (``lane_loops/run_lanes.py``), which only an axis of
+    ``ConfigSpec.cute_register_run_blocks`` takes (``holds_runs``): on any
+    other the value 1 normalizes to 0.  The choices are the same on every
+    axis, so the search space does not depend on the extents."""
+
+    def __init__(self, *, block_id: int, size_hint: int, holds_runs: bool) -> None:
+        super().__init__(block_id=block_id, size_hint=size_hint)
+        self.holds_runs = holds_runs
+
+    def _normalize(self, name: str, value: object) -> int | None:
+        # ``num_threads=[1, 32, 2]``: no choice of the slot.
+        if type(value) is not int or value not in (0, 1):
+            raise exc.InvalidConfig(f"{name} must be 0 or 1, got {value!r}")
+        return value if self.holds_runs else 0
+
+    def _fragment(self, base: ConfigSpec) -> EnumFragment:
+        if base.search_surface.pins_thread_knobs(base, self.block_id):
+            return EnumFragment((0,))
+        return EnumFragment((0, 1))
+
+    def _omitted_from_legacy_configs(self) -> bool:
+        return True
+
+
+def register_run_thread_slots(
+    env: CompileEnvironment, device_ir: DeviceIR, num_thread_blocks: set[int]
+) -> None:
+    """A ``num_threads`` slot (``RegisterRunThreadsSpec``), appended after
+    the others, for each tile axis of a root loop that the kernel reduces
+    over and whose block is a fixed size: a BatchNorm's runs
+    ``x[tile_x, tile_q, :]``, ``Q`` images of ``W`` pixels, summed over the
+    row and then over ``tile_q``.  A thread per run walks the runs' rows
+    apart and combines the run sums across threads; one thread holds every
+    run (``ConfigSpec.cute_register_run_blocks``, ``holds_runs``) where the
+    block covers the whole axis, of static extent, the axis begins at 0 and
+    holds 2 to half the lanes a thread holds (``MAX_VECTOR_ROW_LANES``).
+    The run unroll writes each run's index from the tile's begin taken as 0
+    and runs the block's one tile, so an axis that begins elsewhere
+    (``hl.tile([0, 2], [8, 6], block_size=[None, 4])``), at a begin the
+    iterator does not show, or that its block does not cover keeps a thread
+    per run.  Only the kernel's structure decides whether an axis has the
+    slot, never its extents or bounds: the search space
+    (``structural_fingerprint``) is then the same across shapes, which
+    ``autotune_multi`` requires, and on an axis that cannot hold its runs
+    the slot normalizes to a thread per run."""
+    from ..inductor_lowering import ReductionLowering
+    from .reduction_lanes import MAX_VECTOR_ROW_LANES
+    from .transposed_stores import root_tile_begin
+
+    grid_ids = {
+        env.canonical_block_id(block_id)
+        for block_ids in device_ir.grid_block_ids
+        for block_id in block_ids
+    }
+    reduced = {
+        env.canonical_block_id(lowering.block_index)
+        for graph_info in device_ir.graphs
+        for node in graph_info.graph.nodes
+        if isinstance(lowering := node.meta.get("lowering"), ReductionLowering)
+    }
+    for block_id in sorted((reduced & grid_ids) - num_thread_blocks):
+        info = env.block_sizes[block_id]
+        source = info.block_size_source
+        if info.reduction or not isinstance(source, FixedBlockSizeSource):
+            continue
+        size = _static_int(env, source.value)
+        begin = root_tile_begin(device_ir, block_id)
+        runs = (
+            size
+            if size is not None
+            and size == _static_int(env, info.numel)
+            and begin is not None
+            and begin == 0
+            and 2 <= size <= MAX_VECTOR_ROW_LANES // 2
+            else None
+        )
+        env.config_spec.num_threads.append(
+            RegisterRunThreadsSpec(
+                block_id=block_id, size_hint=size or 1, holds_runs=runs is not None
+            )
+        )
+        if runs is not None:
+            env.config_spec.cute_register_run_blocks[block_id] = runs
+
+
+def _static_int(env: CompileEnvironment, value: object) -> int | None:
+    """``value`` (an int, a SymInt or a sympy expression) as an int, when
+    the specialization fixes it."""
+    if isinstance(value, int):
+        return value
+    if isinstance(value, torch.SymInt):
+        value = value._sympy_()
+    if not isinstance(value, sympy.Expr):
+        return None
+    value = env.specialize_expr(value)
+    return int(value) if isinstance(value, (int, sympy.Integer)) else None
 
 
 def admit_register_tile_reduction(
@@ -902,19 +1199,24 @@ def record_tile_loop_facts(
     func: HostFunction | None, device_ir: DeviceIR, analysis: DeviceIRAnalysis | None
 ) -> None:
     """After the structural analysis: tile loop paths, the reduction blocks
-    on each and the path of each tile strategy, boundary-only grid blocks,
+    on each, the blocks reduced inside their innermost loops and the path of
+    each tile strategy, boundary-only grid blocks,
     the sizes of the paths' fixed blocks, the loops the planner never
     flattens and whether an fp32 dot is exact on this target."""
     env = CompileEnvironment.current()
     config_spec = env.config_spec
     from ..per_thread_planning import tile_loop_keeps_nd_layout
     from .loop_nesting import boundary_only_grid_blocks
+    from .loop_nesting import innermost_loop_reduction_blocks
     from .loop_nesting import tile_loop_facts
 
     path_reductions, strategy_paths = tile_loop_facts(
         env, device_ir, device_ir.graphs, config_spec.reduction_block_ids
     )
     config_spec.cute_tile_loop_path_reductions = path_reductions
+    config_spec.cute_innermost_loop_reduction_blocks = innermost_loop_reduction_blocks(
+        device_ir, device_ir.graphs
+    )
     config_spec.cute_tile_strategy_paths = strategy_paths
     fixed = {
         block_id: source.value
@@ -996,8 +1298,15 @@ def restore_pointwise_flatten_choices(
     # Not for a kernel that may re-bind a tile dim to another block (a
     # blockwise transpose, a right-aligned lower-rank operand): its
     # exchange pairs elements within the unflattened per-block tile.  Nor
-    # for a loop whose block size sizes an ``hl.arange``: it counts
-    # positions in a rectangular tile.
+    # for a loop whose block size sizes an ``hl.arange``, nor, deferred by
+    # tile.index, one whose tile.index an ``hl.split``, ``hl.join`` or
+    # element-moving reshape takes: they count or exchange positions in a
+    # rectangular tile (rectangular_tile_block_ids).  A loop that reads
+    # tile.block_size as a value comes back pinned (pin_unflattened_loops
+    # pinned its candidate), so a config saved with its slot still loads.
+    from .cute_reshape import kernel_may_rebind_block_ids
+    from .cute_reshape import rectangular_tile_block_ids
+
     env = CompileEnvironment.current()
     spec = env.config_spec
     if (
@@ -1005,16 +1314,20 @@ def restore_pointwise_flatten_choices(
         and not len(spec.flatten_loops)
         and spec.cute_reflatten_candidates
     ):
-        from .cute_reshape import block_size_arange_block_ids
-        from .cute_reshape import kernel_may_rebind_block_ids
-
         if not kernel_may_rebind_block_ids(device_ir.graphs):
-            arange_block_ids = block_size_arange_block_ids(device_ir.graphs)
+            # The choices that tile.index deferred also keep off its
+            # exchanges (rectangular_tile_block_ids).
+            rectangular: dict[bool, set[int]] = {}
             for fspec in sorted(
                 spec.cute_reflatten_candidates, key=lambda f: f.block_ids[0]
             ):
+                exchanges = spec.reads_tile_index(fspec)
+                if exchanges not in rectangular:
+                    rectangular[exchanges] = rectangular_tile_block_ids(
+                        device_ir.graphs, exchanges=exchanges
+                    )
                 if not any(
-                    env.canonical_block_id(block_id) in arange_block_ids
+                    env.canonical_block_id(block_id) in rectangular[exchanges]
                     for block_id in fspec.block_ids
                 ):
                     spec.flatten_loops.append(fspec)

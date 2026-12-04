@@ -20,6 +20,9 @@ from test.test_cute_tcgen05_fixed_chain import CPU_DEVICE
 
 import helion
 from helion._compiler.cute import cute_register_subblocks as family
+from helion._compiler.cute.autotune.mma_dag_surface import (
+    _normalize_cute_register_subblocks,
+)
 from helion._testing import DEVICE
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -262,6 +265,26 @@ def _plain_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
             a[tile_n, rows, cols], b[tile_n, rows, tile_k]
         )
     return out
+
+
+def _batch_grid_dot(a, b, begin: hl.constexpr, stop: hl.constexpr, step: hl.constexpr):
+    out = torch.zeros_like(a)
+    for batch in hl.grid(begin, stop, step):
+        rows = hl.arange(16)
+        cols = hl.arange(16)
+        out[batch, rows, cols] = hl.dot(a[batch, rows, cols], b[batch, rows, cols])
+    return out
+
+
+@pytest.mark.parametrize("bounds", [(0, 8, 2), (7, -1, -1), (1, 8, 1)])
+def test_noncanonical_register_batch_grid_declines(bounds):
+    x = torch.empty((8, 16, 16), dtype=torch.bfloat16, device=CPU_DEVICE)
+    bound = _bind(_batch_grid_dot, (x, x, *bounds))
+    program, reason = _program(bound)
+    assert program is None and reason and "zero-based, unit-step" in reason
+    assert bound.config_spec.cute_register_subblocks_facts is None
+    with pytest.raises(InvalidConfig, match="available only for roots"), bound.env:
+        bound.config_spec.normalized_config(_config(bound, **{KEY: family.MODE_ON}))
 
 
 def _acc_dot(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -960,6 +983,20 @@ def test_knob_normalization() -> None:
         )
         assert on.config[WARPS] == 2 and on.config[PREFETCH] == 0
         assert "cute_fp32_dot" not in on.config  # inert fragment knobs are pinned
+        explicit = on.config | {
+            "cute_fragment_half_mma": True,
+            "cute_gathered_page_pipeline": True,
+            "cute_gathered_page_stages": 8,
+        }
+        _normalize_cute_register_subblocks(spec, explicit, fix_invalid=False)
+        assert (
+            not {
+                "cute_fragment_half_mma",
+                "cute_gathered_page_pipeline",
+                "cute_gathered_page_stages",
+            }
+            & explicit.keys()
+        )
         # the promoted default carries the family and its first seed
         assert spec.default_config().config.get(KEY) == "on"
         off = spec.normalized_config(

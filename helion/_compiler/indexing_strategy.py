@@ -4,6 +4,7 @@ import ast
 import collections
 import dataclasses
 import logging
+import math
 import operator
 import threading
 from typing import TYPE_CHECKING
@@ -15,21 +16,25 @@ import sympy
 import torch
 from torch._inductor.utils import triton_type
 from torch._prims_common import compute_required_storage_length
+from torch._prims_common import is_integer_dtype
+import torch.utils._pytree as pytree
 
 from .. import exc
+from .._compat import block_ptr_offsets_must_fit_int32
 from .._compat import fp8_block_ptr_padding_broken
 from .._compat import get_tensor_descriptor_fn_name
-from .._compat import supports_block_ptr
 from .._compat import tensor_descriptor_supports_dtype
 from .._utils import next_power_of_2
 from .ast_extension import expr_from_string
 from .compile_environment import CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
 from .compile_environment import CompileEnvironment
 from .compile_environment import _symint_expr
+from .compile_environment import _to_sympy
 from .compile_environment import warning
 from .device_function import DeviceFunction
 from .dtype_utils import cast_ast
 from .host_function import HostFunction
+from .loop_dependency_checker import RESTORES_ITSELF_META
 from .utils import compute_slice_size
 from .variable_origin import BlockSizeOrigin
 from .variable_origin import GridOrigin
@@ -43,6 +48,7 @@ if TYPE_CHECKING:
     from ..runtime.config import IndexingLiteral
     from .device_function import TensorDescriptorArg
     from .device_ir import GraphInfo
+    from .generate_ast import GenerateAST
     from .inductor_lowering import CodegenState
 
     SymIntLike = torch.SymInt | int
@@ -962,7 +968,9 @@ def _contiguous_integer_tensor_index_base(
                 return None
             fake = value.meta.get("val")
             if isinstance(fake, torch.Tensor) and fake.ndim == 0:
-                return _scalar_tensor_index_ast(state, fake, result)
+                # The scalar is an arithmetic operand of the proven integer
+                # index (an iota plus a Boolean also has integer dtype).
+                return _scalar_tensor_index_ast(state, fake, result, direct_index=False)
             return result
         return None
 
@@ -1004,6 +1012,150 @@ def _resolve_configured_extent(
     return int(result) if result.is_Integer else None
 
 
+def _concrete_extents(shape: list[int | torch.SymInt]) -> list[int]:
+    env = CompileEnvironment.current()
+    config = DeviceFunction.current().config
+    return [
+        size
+        if (size := _resolve_configured_extent(d, config)) is not None
+        else env.size_hint(d)
+        for d in shape
+    ]
+
+
+def proves_multiple(state: CodegenState, value: object, divisor: int) -> bool:
+    """Prove a power-of-two factor of a scalar base, including across captures."""
+    from ..language.tile_ops import tile_begin
+
+    if divisor == 1:
+        return True
+    if isinstance(value, int):
+        return value % divisor == 0
+    if not isinstance(value, torch.fx.Node):
+        return False
+    if (cap := _captured_value(value)) is not None and cap[1] is None:
+        return proves_multiple(state, cap[0], divisor)
+    if (
+        value.target
+        in (
+            operator.add,
+            operator.sub,
+            torch.ops.aten.add.Tensor,
+            torch.ops.aten.sub.Tensor,
+        )
+        and value.kwargs.get("alpha", 1) == 1
+    ):
+        return all(proves_multiple(state, term, divisor) for term in value.args[:2])
+    if value.target in (operator.mul, torch.ops.aten.mul.Tensor):
+        for factor, other in (value.args[:2], value.args[:2][::-1]):
+            if isinstance(factor, int):
+                return proves_multiple(
+                    state, other, divisor // math.gcd(divisor, factor)
+                )
+    if (
+        value.target in (operator.floordiv, torch.ops.aten.floor_divide.default)
+        and isinstance(quotient := value.args[1], int)
+        and quotient > 0
+    ):
+        # a // q is a multiple of d when a is a multiple of q * d (exact).
+        return proves_multiple(state, value.args[0], divisor * quotient)
+    if value.target is tile_begin and isinstance(arg := value.args[0], torch.fx.Node):
+        env = CompileEnvironment.current()
+        if (block := env.resolve_block_id(arg.meta.get("val"))) is not None:
+            block = _resolve_codegen_block_id(state, block)
+            width = env.block_sizes[block].from_config(state.device_function.config)
+            if loops := state.codegen.active_device_loops.get(block):
+                info = loops[-1].block_id_to_info.get(block)
+                return (
+                    isinstance(width, int)
+                    and width % divisor == 0
+                    and info is not None
+                    and info.begin_expr is not None
+                    and env.known_multiple(info.begin_expr, divisor)
+                )
+    return False
+
+
+def _aligned_loop_start(state: CodegenState, tile: torch.SymInt, divisor: int) -> bool:
+    """Prove the lower bound of a bare tile, e.g. a parent tile's begin."""
+    from ..language._tracing_ops import _for_loop
+    from .device_ir import ForLoopGraphInfo
+    from .device_ir import control_flow_parent_entries
+
+    origin = _block_size_origin(tile)
+    if origin is None or state.fx_node is None:
+        return False
+    df = state.device_function
+    loop = next(i for i in df.graph_infos() if i.graph is state.fx_node.graph)
+    if not isinstance(loop, ForLoopGraphInfo) or origin.block_id not in loop.block_ids:
+        return False
+    parent, _ = control_flow_parent_entries(df.graph_infos())[loop.graph_id]
+    if parent.target is not _for_loop:
+        return False
+    starts = cast("list[object]", parent.args[1])
+    return proves_multiple(
+        state, starts[loop.block_ids.index(origin.block_id)], divisor
+    )
+
+
+def whole_box_descriptor(
+    state: CodegenState, indexing: BlockedSubscriptIndexing, subscript: list[object]
+) -> bool:
+    """Whether a descriptor load needs no guard: true when every axis whose
+    range is unproven has its origin at a whole-box multiple (a negative origin
+    then misses the tensor entirely) and the contiguous origin is aligned. A
+    box that may be dead then gets an aligned out-of-bounds origin instead
+    (``tl.where``), which TMA zero-fills, so the load has no branch. A ring
+    load requires this (it cannot switch to a pointer load); another load
+    takes it when it holds, else the guarded TMA and pointer arms."""
+    tensor = indexing.base
+    layout = CompileEnvironment.current().tensor_descriptor_layout_signature(tensor)
+    assert layout is not None and layout[0] is not None
+    contiguous = layout[0]
+    unknown = set(range(tensor.ndim)) - indexing.proven_descriptor_axes
+    subs = [(n, k) for n, k in enumerate(subscript) if k is not None]
+    for dim, ((pos, k), width) in enumerate(
+        zip(subs, _concrete_extents(indexing.block_shape), strict=True)
+    ):
+        divisor = width if dim in unknown else 1
+        if dim == contiguous and dim not in indexing.aligned_descriptor_axes:
+            divisor = max(divisor, 16 // tensor.element_size())
+        if divisor != 1:
+            # The tile's origin advances by the configured width from its start.
+            if (
+                width % divisor == 0
+                and isinstance(k, torch.SymInt)
+                and _aligned_loop_start(state, k, divisor)
+            ):
+                continue
+            info = (
+                _contiguous_integer_tensor_index_at(state, k, pos)
+                if isinstance(k, torch.Tensor)
+                else None
+            )
+            if info is None or not all(
+                proves_multiple(state, term, divisor) for _, term in info.base_terms
+            ):
+                return False
+    if predicate := indexing.descriptor_box_live(state):
+        # Descriptor extents fit int32. One past a non-contiguous axis is a
+        # representable, aligned OOB box even if the contiguous extent is INT_MAX.
+        outer = 1 if contiguous == 0 else 0
+        live = state.codegen.lift(
+            expr_from_string(predicate), dce=True, prefix="box_live"
+        )
+        for dim in unknown | {outer}:
+            miss = (
+                state.device_function.tensor_size(tensor, dim).name
+                if dim == outer
+                else "0"
+            )
+            indexing.offsets[dim] = (
+                f"tl.where({live.id}, {indexing.offsets[dim]}, {miss})"
+            )
+    return True
+
+
 def _tensor_dimension_fits_int32(size: int | torch.SymInt) -> bool:
     """Prove that a descriptor dimension and its coordinates fit int32."""
     if isinstance(size, int):
@@ -1015,16 +1167,25 @@ def _tensor_dimension_fits_int32(size: int | torch.SymInt) -> bool:
 
 
 def _scalar_tensor_index_ast(
-    state: CodegenState, index: torch.Tensor, index_ast: ast.AST
+    state: CodegenState,
+    index: torch.Tensor,
+    index_ast: ast.AST,
+    *,
+    direct_index: bool = True,
 ) -> ast.AST:
     if (isinstance(index_ast, ast.Name) and index_ast.id == "_host_tensor") or (
         isinstance(index_ast, ast.Call)
         and isinstance(index_ast.func, ast.Name)
         and index_ast.func.id == "_host_tensor"
     ):
+        if direct_index and not is_integer_dtype(index.dtype):
+            raise exc.InvalidIndexingType(
+                f"a scalar tensor with dtype {index.dtype}; "
+                "scalar tensor indices must have an integer dtype"
+            )
         tensor_name = state.device_function.tensor_arg(index).name
         index_ast = expr_from_string(
-            CompileEnvironment.current().backend.scalar_load_expr(tensor_name)
+            CompileEnvironment.current().backend.scalar_tensor_index_expr(tensor_name)
         )
     return index_ast
 
@@ -1038,14 +1199,28 @@ def _scalar_tensor_index_expr(
 
 
 def _in_warp_specialized_loop(state: CodegenState) -> bool:
-    env = CompileEnvironment.current()
-    specialized = state.device_function.config.range_warp_specializes
+    return in_warp_specialized_loop(
+        state.device_function, state.codegen, requested=False
+    )
+
+
+def in_warp_specialized_loop(
+    device_function: DeviceFunction, codegen: GenerateAST, *, requested: bool
+) -> bool:
+    """Whether an active loop warp-specializes with Triton (or, ``requested``,
+    by its config, whichever backend implements it)."""
+    config = device_function.config
+    specialized = (
+        config.range_warp_specializes
+        if requested
+        else CompileEnvironment.current().backend.range_warp_specializes(config)
+    )
     return any(
         loops
-        and env.config_spec.range_warp_specialize.config_get(
+        and CompileEnvironment.current().config_spec.range_warp_specialize.config_get(
             specialized, block_idx, None
         )
-        for block_idx, loops in state.codegen.active_device_loops.items()
+        for block_idx, loops in codegen.active_device_loops.items()
     )
 
 
@@ -1121,9 +1296,9 @@ class IndexingStrategy:
         if indexing_literal == "tensor_descriptor":
             return TensorDescriptorIndexingStrategy()
         if indexing_literal == "block_ptr":
-            if not supports_block_ptr():
-                # Triton >= 3.9 removed block pointers; keep configs that
-                # name them working by lowering them as pointer indexing.
+            if not CompileEnvironment.current().backend.supports_block_ptr_indexing():
+                # Triton >= 3.9 and Gluon have no block pointers; keep configs
+                # that name them working by lowering them as pointer indexing.
                 global _warned_block_ptr_fallback
                 if not _warned_block_ptr_fallback:
                     _warned_block_ptr_fallback = True
@@ -1301,8 +1476,11 @@ class _PointerLoadContiguity:
             # Blocklist symbolic begins; the proof evaluates a concrete program-0 tile.
             if begin is None or not begin.is_number:
                 return False
-            bs = self._const_int(env.block_sizes[bid].from_config(self.state.config))
-            if bs is None or bs <= 0:
+            try:
+                bs = env.block_sizes[bid].from_config_int(self.state.config)
+            except exc.InvalidConfig:
+                return False
+            if bs <= 0:
                 return False
             self.extents[ti] = bs
             self.begins[ti] = int(begin)
@@ -1466,6 +1644,9 @@ class _PointerLoadContiguity:
 class PointerIndexingStrategy(IndexingStrategy):
     """Generate the original pointer math to load/store from tensors"""
 
+    def __init__(self, *, wide_offsets: bool = False) -> None:
+        self.wide_offsets = wide_offsets
+
     def codegen_load(
         self,
         state: CodegenState,
@@ -1475,7 +1656,9 @@ class PointerIndexingStrategy(IndexingStrategy):
         eviction_policy: ast.AST | None,
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
-        indexing = SubscriptIndexing.create(state, fake_tensor, subscript, extra_mask)
+        indexing = SubscriptIndexing.create(
+            state, fake_tensor, subscript, extra_mask, wide_offsets=self.wide_offsets
+        )
         extra = ""
         if indexing.has_mask():
             # For FP8 dtypes, use other=0.0 (float literal) instead of other=0 (int literal)
@@ -1560,7 +1743,12 @@ class PointerIndexingStrategy(IndexingStrategy):
         cache_modifier: ast.AST | None,
     ) -> ast.AST:
         indexing = SubscriptIndexing.create(
-            state, fake_tensor, subscript, extra_mask, for_store=True
+            state,
+            fake_tensor,
+            subscript,
+            extra_mask,
+            for_store=True,
+            wide_offsets=self.wide_offsets,
         )
         name = state.device_function.tensor_arg(fake_tensor).name
         output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
@@ -1609,9 +1797,15 @@ class PointerIndexingStrategy(IndexingStrategy):
         subscript: list[object],
         value: ast.AST,
         sem: ast.AST,
+        extra_mask: ast.AST | None = None,
     ) -> ast.AST:
         indexing = SubscriptIndexing.create(
-            state, fake_tensor, subscript, for_store=True
+            state,
+            fake_tensor,
+            subscript,
+            extra_mask,
+            for_store=True,
+            wide_offsets=self.wide_offsets,
         )
         name = state.device_function.tensor_arg(fake_tensor).name
         output_size = SubscriptIndexing.compute_shape(fake_tensor, subscript, state)
@@ -1665,13 +1859,34 @@ class BlockPtrIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
-        indexing = BlockedSubscriptIndexing.create(state, fake_tensor, subscript)
+        indexing = BlockedSubscriptIndexing.create(
+            state,
+            fake_tensor,
+            subscript,
+            prove_origins=block_ptr_offsets_must_fit_int32(),
+        )
         if indexing.needs_pointer():
             return PointerIndexingStrategy().codegen_load(
                 state,
                 fake_tensor,
                 subscript,
                 extra_mask,
+                eviction_policy,
+                cache_modifier,
+            )
+        if not indexing.narrows_wide_offsets():
+            # Keep the tensor's bounds, which the block pointer's boundary
+            # check gave, as the descriptor path's fallback does.
+            lanes = indexing.descriptor_lane_mask(state)
+            return PointerIndexingStrategy(wide_offsets=True).codegen_load(
+                state,
+                fake_tensor,
+                subscript,
+                lanes
+                if extra_mask is None
+                else expr_from_string(
+                    "{lanes} & {extra}", lanes=lanes, extra=extra_mask
+                ),
                 eviction_policy,
                 cache_modifier,
             )
@@ -1718,11 +1933,26 @@ class BlockPtrIndexingStrategy(IndexingStrategy):
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
         indexing = BlockedSubscriptIndexing.create(
-            state, fake_tensor, subscript, for_store=True
+            state,
+            fake_tensor,
+            subscript,
+            for_store=True,
+            prove_origins=block_ptr_offsets_must_fit_int32(),
         )
         if indexing.needs_pointer():
             return PointerIndexingStrategy().codegen_store(
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            )
+        if not indexing.narrows_wide_offsets():
+            # Keep the tensor's bounds, as codegen_load does (extra_mask is
+            # None here).
+            return PointerIndexingStrategy(wide_offsets=True).codegen_store(
+                state,
+                fake_tensor,
+                subscript,
+                value,
+                indexing.descriptor_lane_mask(state),
+                cache_modifier,
             )
         store_value = indexing.reshape_store(state, value)
         store_value = cast_ast(store_value, fake_tensor.dtype)
@@ -1762,8 +1992,12 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             return False
 
         # Additional tensor descriptor requirements:
-        # 1) ndim must be between 2 and 5
-        if not (2 <= fake_tensor.ndim <= 5):
+        # 1) ndim must be between 2 and 5, every extent positive (a dynamic
+        # extent's class keys its emptiness)
+        env = CompileEnvironment.current()
+        if not (2 <= fake_tensor.ndim <= 5) or any(
+            env.size_hint(size) == 0 for size in fake_tensor.size()
+        ):
             return False
         # A bool tensor keeps pointer indexing: no descriptor takes ``*i1``.
         if not tensor_descriptor_supports_dtype(fake_tensor.dtype):
@@ -1772,7 +2006,6 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         # 2) Exactly one dimension must be contiguous. Triton may permute the
         # descriptor so this dimension is last, but support checks are easier
         # to express in the original tensor dimension order.
-        env = CompileEnvironment.current()
         config = DeviceFunction.current().config
         element_size = fake_tensor.element_size()
         layout_signature = env.tensor_descriptor_layout_signature(fake_tensor)
@@ -1804,18 +2037,24 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             # classifier. Keep its descriptor access on pointer indexing.
             return False
 
-        def valid_block_size(
-            block_size: int | torch.SymInt | None,
-            stride: int | torch.SymInt,
-            idx: int,
-            dim_size: int | torch.SymInt,
-        ) -> bool:
+        exceed = env.backend.tiles_exceed_extents
+
+        def valid_block_size(block_size: int | torch.SymInt | None, idx: int) -> bool:
+            """``idx``: the tensor dimension."""
             if (
                 not isinstance(block_size, int)
                 or block_size <= 0
                 or (
                     env.device.type == "cuda"
                     and block_size > CUDA_TENSOR_DESCRIPTOR_MAX_BLOCK_SIZE
+                    # A contiguous dim wider than the 128-byte swizzle is
+                    # issued as several boxes of at most 256.
+                    and not (
+                        exceed
+                        and idx == stride_one_dim
+                        and block_size * element_size % 128 == 0
+                        and block_size * element_size <= 1024
+                    )
                 )
                 or block_size & (block_size - 1) != 0
             ):
@@ -1834,27 +2073,31 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     return False
 
             # CUDA TMA descriptors require boxDim <= tensorDim in every
-            # dimension (see PR #2555). For a statically-known size we compare
-            # directly; for a symbolic/dynamic dimension (e.g. an unspecialized
-            # matmul M) we compare against the size hint, which is the
-            # dimension's extent while the autotuner benchmarks. Matmul
-            # block-size overshoot can raise a block above a small dynamic dim,
-            # which would otherwise build an invalid descriptor and crash with a
-            # misaligned-address error.
-            dim_extent = (
-                dim_size if isinstance(dim_size, int) else env.size_hint(dim_size)
-            )
-            if block_size > dim_extent:
+            # dimension (see PR #2555) unless the backend's tiles exceed
+            # extents. For a statically-known size we compare directly; for a
+            # symbolic/dynamic dimension (e.g. an unspecialized matmul M) we
+            # compare against the size hint, which is the dimension's extent
+            # while the autotuner benchmarks. Matmul block-size overshoot can
+            # raise a block above a small dynamic dim, which would otherwise
+            # build an invalid descriptor and crash with a misaligned-address
+            # error.
+            if not exceed and block_size > env.size_hint(fake_tensor.size(idx)):
                 return False
 
             # Tensor-descriptor path (TMA + WGMMA / stmatrix writes)
             # moves data in 16-byte chunks. Enforce a 16-byte minimum so the
             # generated stores stay aligned and avoid misaligned-address errors.
-            # Leading batch dims sit outside the 2D smem tile and need only fit.
-            batch = isinstance(stride, int) and any(
-                isinstance(s, int) and 1 < s < stride for s in fake_tensor.stride()
+            # Leading batch dims sit outside the 2D smem tile and need only fit:
+            # the tile is the descriptor's last two dims (the contiguous one
+            # moved last).
+            order = [d for d in range(fake_tensor.ndim) if d != stride_one_dim]
+            batch = idx in order[: fake_tensor.ndim - 2]
+            # TMA itself constrains only the contiguous box dimension; a load's
+            # other tile dimension needs only a swizzle atom of rows.
+            outer_load = (
+                exceed and not for_store and idx != stride_one_dim and block_size >= 8
             )
-            return batch or block_size * element_size >= 16
+            return batch or outer_load or block_size * element_size >= 16
 
         # 4) Validate subscript forms and collect the descriptor block_shape in
         # tensor-dimension order. Scalar indices become block_shape=1, which is
@@ -1863,13 +2106,22 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         descriptor_block_shape: list[int | torch.SymInt] = []
         sizes = fake_tensor.size()
         strides = fake_tensor.stride()
-        if env.index_dtype == torch.int64 and (
-            not config.host_tensor_descriptors
-            or not all(_tensor_dimension_fits_int32(size) for size in sizes)
+        if env.index_dtype == torch.int64 and not env.backend.host_tensor_descriptors(
+            config
         ):
             # Preserve the established fallback for device-created descriptors.
-            # Host descriptors can safely use per-dimension int32 coordinates
-            # after the extent proof above, even when pointer indexing is int64.
+            return False
+        # Both host and device descriptors take signed Int32 tile coordinates.
+        # Direct inputs key this width class in their descriptor layout guard.
+        if not all(
+            _tensor_dimension_fits_int32(size)
+            or (
+                env.dispatch_guards_enforced
+                and has_layout_guard
+                and env.size_hint(size) < 2**31
+            )
+            for size in sizes
+        ):
             return False
         size_stride = collections.deque(zip(sizes, strides, strict=True))
         for i, k in enumerate(subscript):
@@ -1888,7 +2140,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 block_size = env.allocate_reduction_dimension(slice_size).from_config(
                     config
                 )
-                if not valid_block_size(block_size, stride, i, size):
+                if not valid_block_size(block_size, len(descriptor_block_shape)):
                     return False
                 assert isinstance(block_size, int)
                 descriptor_block_shape.append(block_size)
@@ -1901,14 +2153,14 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     if tile_info.block_size is not None
                     else env.block_sizes[tile_info.block_id].from_config(config)
                 )
-                if not valid_block_size(block_size, stride, i, size):
+                if not valid_block_size(block_size, len(descriptor_block_shape)):
                     return False
                 assert isinstance(block_size, int)
                 descriptor_block_shape.append(block_size)
             elif isinstance(k, torch.SymInt):
                 if (origin := _block_size_origin(k)) is not None:
                     block_size = env.block_sizes[origin.block_id].from_config(config)
-                    if not valid_block_size(block_size, stride, i, size):
+                    if not valid_block_size(block_size, len(descriptor_block_shape)):
                         return False
                     assert isinstance(block_size, int)
                     descriptor_block_shape.append(block_size)
@@ -1921,7 +2173,9 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                     if not _scalar_symint_can_codegen_as_scalar(k):
                         return False
             elif isinstance(k, torch.Tensor):
-                if not config.host_tensor_descriptors:
+                if not CompileEnvironment.current().backend.host_tensor_descriptors(
+                    config
+                ):
                     # Device-produced descriptor coordinates are part of the
                     # host-descriptor feature; keep the legacy device-created
                     # descriptor path unchanged.
@@ -1933,7 +2187,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 if info is None:
                     return False
                 block_size = _resolve_configured_extent(info.extent, config)
-                if not valid_block_size(block_size, stride, i, size):
+                if not valid_block_size(block_size, len(descriptor_block_shape)):
                     return False
                 assert block_size is not None
                 descriptor_block_shape.append(block_size)
@@ -1944,12 +2198,7 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         # least 16 bytes. This catches cases like g[batch, tile_t, head], where
         # scalar head indexing would emit block_shape=[1, block_t, 1] and the
         # stride-one dimension would move only one element.
-        return valid_block_size(
-            descriptor_block_shape[stride_one_dim],
-            fake_tensor.stride(stride_one_dim),
-            stride_one_dim,
-            fake_tensor.size(stride_one_dim),
-        )
+        return valid_block_size(descriptor_block_shape[stride_one_dim], stride_one_dim)
 
     def codegen_load(
         self,
@@ -1969,11 +2218,30 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 eviction_policy,
                 cache_modifier,
             )
-        indexing = BlockedSubscriptIndexing.create(state, fake_tensor, subscript)
+        indexing = BlockedSubscriptIndexing.create(
+            state, fake_tensor, subscript, for_descriptor=True
+        )
+        if indexing.broadcasts_tile and not indexing.pad_overshoot():
+            # The box holds a broadcast tile dim as 1 (see ``needs_pointer``).
+            return PointerIndexingStrategy().codegen_load(
+                state,
+                fake_tensor,
+                subscript,
+                extra_mask,
+                eviction_policy,
+                cache_modifier,
+            )
 
+        # A whole-box origin needs no guard: a dead box reads zeros from TMA.
+        guarded = not whole_box_descriptor(state, indexing, subscript)
         # Load from tensor descriptor with permuted offsets
+        backend = CompileEnvironment.current().backend
         load_expr = expr_from_string(
-            f"{indexing.tensor_descriptor(state)}.load({indexing.offsets_str_permuted(state)})"
+            backend.descriptor_call(
+                "load",
+                indexing.tensor_descriptor(state),
+                indexing.offsets_str_permuted(state),
+            )
         )
 
         # Apply inverse permutation to the loaded result if needed
@@ -1985,6 +2253,22 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
             )
 
         result = indexing.reshape_load(state, load_expr)
+        if guarded and (native := indexing.native_descriptor_box()):
+            fallback = PointerIndexingStrategy(wide_offsets=True).codegen_load(
+                state,
+                fake_tensor,
+                subscript,
+                indexing.descriptor_lane_mask(state),
+                eviction_policy,
+                cache_modifier,
+            )
+            result = expr_from_string(
+                f"{{box}} if {native} else {{fallback}}", box=result, fallback=fallback
+            )
+        if guarded and (live := indexing.descriptor_box_live(state)):
+            shape = state.tile_strategy.shape_str(indexing.reshaped_size)
+            zero = backend.zeros_expr(shape, backend.dtype_str(fake_tensor.dtype))
+            result = expr_from_string(f"{{box}} if {live} else {zero}", box=result)
 
         if extra_mask is not None:
             result = expr_from_string(
@@ -2011,11 +2295,19 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 state, fake_tensor, subscript, value, extra_mask, cache_modifier
             )
         indexing = BlockedSubscriptIndexing.create(
-            state, fake_tensor, subscript, for_store=True
+            state, fake_tensor, subscript, for_store=True, for_descriptor=True
         )
+        if indexing.broadcasts_tile and not indexing.pad_overshoot():
+            return PointerIndexingStrategy().codegen_store(
+                state, fake_tensor, subscript, value, extra_mask, cache_modifier
+            )
         state.device_function.note_tma_store(
             warp_specialized=_in_warp_specialized_loop(state)
         )
+        if state.fx_node is not None and state.fx_node.meta.get(RESTORES_ITSELF_META):
+            # Its copy from an earlier iteration may still be in flight.
+            for statement in state.device_function.async_store_drain():
+                state.add_statement(statement)
 
         # Apply permutation to the value being stored if needed
         desc_arg = indexing.tensor_descriptor_arg(state)
@@ -2029,9 +2321,26 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 store_val=store_value,
             )
 
-        return expr_from_string(
-            f"{indexing.tensor_descriptor(state)}.store({indexing.offsets_str_permuted(state)}, {{value}})",
+        backend = CompileEnvironment.current().backend
+        store = expr_from_string(
+            backend.descriptor_call(
+                "store",
+                indexing.tensor_descriptor(state),
+                f"{indexing.offsets_str_permuted(state)}, {{value}}",
+            ),
             value=store_value,
+        )
+        return indexing.guarded_descriptor_store(
+            state,
+            store,
+            lambda: PointerIndexingStrategy(wide_offsets=True).codegen_store(
+                state,
+                fake_tensor,
+                subscript,
+                value,
+                indexing.descriptor_lane_mask(state),
+                cache_modifier,
+            ),
         )
 
     # Ops supported by TMA cp.reduce.async.bulk.tensor via Triton descriptor API
@@ -2069,8 +2378,10 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
         if not self.is_supported(state, fake_tensor, subscript, for_store=True):
             return fallback(op, state, fake_tensor, subscript, value, sem)
         indexing = BlockedSubscriptIndexing.create(
-            state, fake_tensor, subscript, for_store=True
+            state, fake_tensor, subscript, for_store=True, for_descriptor=True
         )
+        if indexing.broadcasts_tile and not indexing.pad_overshoot():
+            return fallback(op, state, fake_tensor, subscript, value, sem)
         state.device_function.note_tma_store(
             warp_specialized=_in_warp_specialized_loop(state)
         )
@@ -2083,10 +2394,33 @@ class TensorDescriptorIndexingStrategy(IndexingStrategy):
                 value=atomic_value,
             )
 
-        return expr_from_string(
+        atomic = expr_from_string(
             f"{indexing.tensor_descriptor(state)}.{op}({indexing.offsets_str_permuted(state)}, {{value}})",
             value=atomic_value,
         )
+
+        def misaligned() -> ast.AST:
+            if op in ("atomic_min", "atomic_max") and fake_tensor.dtype in (
+                torch.float16,
+                torch.bfloat16,
+            ):
+                # Native TMA has half-precision extrema, Triton's pointer
+                # atomics do not. Only a live box ineligible for TMA fails.
+                message = f"{op} on {fake_tensor.dtype} requires a 16-byte-aligned descriptor address and nonnegative coordinates"
+                return expr_from_string(
+                    CompileEnvironment.current().backend.device_error_stmt(message)
+                )
+            return PointerIndexingStrategy(wide_offsets=True).codegen_atomic(
+                op,
+                state,
+                fake_tensor,
+                subscript,
+                value,
+                sem,
+                indexing.descriptor_lane_mask(state),
+            )
+
+        return indexing.guarded_descriptor_store(state, atomic, misaligned)
 
 
 class StackIndexingStrategy:
@@ -2364,8 +2698,7 @@ class SubscriptIndexing(NamedTuple):
         input_size = collections.deque(tensor.size())
         output_size: list[int | torch.SymInt] = []
         env = CompileEnvironment.current()
-        tensor_indexers = [k for k in index if isinstance(k, torch.Tensor)]
-        should_broadcast = env.should_broadcast_tensor_indexers(index)
+        group = env.tensor_indexer_broadcast_group(index)
         for position, k in enumerate(index):
             if k is None:
                 output_size.append(1)
@@ -2373,6 +2706,7 @@ class SubscriptIndexing(NamedTuple):
                 input_size.popleft()
             elif (
                 state is not None
+                and (group is None or not isinstance(k, torch.Tensor))
                 and (
                     tile_info := _get_tile_with_offset_info(k, state.fx_node, position)
                 )
@@ -2425,12 +2759,10 @@ class SubscriptIndexing(NamedTuple):
                     output_size.append(1)
             elif isinstance(k, torch.Tensor):
                 input_size.popleft()
-                if not should_broadcast:
+                if group is None:
                     output_size.extend(env.tensor_indexer_dims(k))
-                elif k is tensor_indexers[0]:
-                    output_size.extend(
-                        env.tensor_indexer_broadcast_shape(tensor_indexers)
-                    )
+                elif position == group[0]:
+                    output_size.extend(env.tensor_indexer_broadcast_shape(group[1]))
             else:
                 raise exc.InvalidIndexingType(k)
         assert len(input_size) == 0, "invalid subscript"
@@ -2469,6 +2801,7 @@ class SubscriptIndexing(NamedTuple):
         extra_mask: ast.AST | None = None,
         *,
         for_store: bool = False,
+        dtype: str | None = None,
     ) -> PerDimIndexing:
         """Walk a subscript and return per-dimension index expressions and mask.
 
@@ -2493,19 +2826,20 @@ class SubscriptIndexing(NamedTuple):
         broadcast_masks: dict[str, None] = {}
         output_size = SubscriptIndexing.compute_shape(fake_value, index, state)
         env = CompileEnvironment.current()
-        dtype = env.index_type()
-        tensor_indexers = [k for k in index if isinstance(k, torch.Tensor)]
-        should_broadcast = env.should_broadcast_tensor_indexers(index)
+        dtype = dtype or env.index_type()
+        group = env.tensor_indexer_broadcast_group(index)
         tensor_indexer_broadcast_dims = 0
         # Track dimensions where we need to broadcast from size-1 to block_size
         size1_broadcast_dims: list[tuple[int, int | torch.SymInt]] = []
-        if should_broadcast:
+        if group is not None:
+            _, tensor_indexers = group
             tensor_indexer_broadcast_dims = len(
                 env.tensor_indexer_broadcast_shape(tensor_indexers)
             )
             is_cartesian = (
                 tensor_indexer_broadcast_dims >= 2
                 and len(tensor_indexers) == tensor_indexer_broadcast_dims
+                and all(t.ndim > 0 for t in tensor_indexers)
                 and all(
                     t.ndim == 1
                     or sum(1 for d in t.size() if env.size_hint(d) != 1) <= 1
@@ -2525,9 +2859,8 @@ class SubscriptIndexing(NamedTuple):
             cur_output_idx: int,
         ) -> tuple[str, dict[str, None]]:
             assert tensor_indexer_broadcast_dims > 0
-            tensor_idx = next(
-                i for i, t in enumerate(tensor_indexers) if t is index_elem
-            )
+            assert group is not None
+            tensor_idx = position - group[0]
             first_tensor_out_idx = (
                 cur_output_idx
                 if tensor_idx == 0
@@ -2620,8 +2953,11 @@ class SubscriptIndexing(NamedTuple):
                 if k < 0:
                     k += fake_value.size(len(index_values))
                 block_dims.append(False)
-                index_values.append(state.device_function.literal_expr(k))
-            elif (
+                literal = state.device_function.literal_expr(k)
+                # Counted back from a symbolic size, the index is a sum, which
+                # the offset multiplies by the dim's stride.
+                index_values.append(literal if isinstance(k, int) else f"({literal})")
+            elif (group is None or not isinstance(k, torch.Tensor)) and (
                 tile_info := _get_tile_with_offset_info(k, state.fx_node, n)
             ) is not None:
                 # Tensor marked as tile.index + offset
@@ -2801,18 +3137,24 @@ class SubscriptIndexing(NamedTuple):
             elif isinstance(k, torch.Tensor):
                 ast_index = state.ast_args[1]
                 assert isinstance(ast_index, (list, tuple))
+                cur_output_idx = output_idx
+                if group is not None and n == group[0]:
+                    output_idx += tensor_indexer_broadcast_dims
+                if k.ndim == 0:
+                    # A scalar broadcasts in the pointer sum without being sliced.
+                    index_var = _scalar_tensor_index_expr(state, k, ast_index[n])
+                    block_dims.append(False)
+                    index_values.append(f"({index_var})")
+                    continue
                 index_var = state.codegen.lift(ast_index[n], prefix="index").id
-
                 # Use broadcast handling for: multiple tensors, or single tensor with ndim > 1
-                if should_broadcast:
+                if group is not None:
                     idx_val, new_masks = handle_broadcast_tensor(
-                        n, k, index_var, output_idx
+                        n, k, index_var, cur_output_idx
                     )
                     block_dims.append(True)
                     index_values.append(idx_val)
                     mask_values.update(new_masks)
-                    if k is tensor_indexers[0]:
-                        output_idx += tensor_indexer_broadcast_dims
                     continue
 
                 expand = (
@@ -2874,12 +3216,13 @@ class SubscriptIndexing(NamedTuple):
         extra_mask: ast.AST | None = None,
         *,
         for_store: bool = False,
+        wide_offsets: bool = False,
     ) -> SubscriptIndexing:
-        per_dim = SubscriptIndexing.compute_per_dim_indexing(
-            state, fake_value, index, extra_mask, for_store=for_store
-        )
         env = CompileEnvironment.current()
-        dtype = env.index_type()
+        dtype = env.backend.dtype_str(torch.int64) if wide_offsets else env.index_type()
+        per_dim = SubscriptIndexing.compute_per_dim_indexing(
+            state, fake_value, index, extra_mask, for_store=for_store, dtype=dtype
+        )
 
         def _is_size_one(size: int | torch.SymInt) -> bool:
             return env.known_equal(size, 1)
@@ -2891,6 +3234,10 @@ class SubscriptIndexing(NamedTuple):
         for i, idx in enumerate(per_dim.dim_index_exprs):
             if not _is_size_one(fake_value.size(i)):
                 stride = state.device_function.tensor_stride(fake_value, i).name
+                if wide_offsets:
+                    # Descriptor coordinates are Int32; the strided storage
+                    # address of a live fallback lane need not fit that width.
+                    idx = env.backend.cast_expr(idx, dtype)
                 index_expr.append(f"{idx} * {stride}")
                 block_shaped |= per_dim.block_dims[i]
         if not index_expr:
@@ -2918,8 +3265,17 @@ class BlockedSubscriptIndexing:
     offsets: list[str] = dataclasses.field(default_factory=list)
     block_shape: list[int | torch.SymInt] = dataclasses.field(default_factory=list)
     reshaped_size: list[int | torch.SymInt] = dataclasses.field(default_factory=list)
+    proven_descriptor_axes: set[int] = dataclasses.field(default_factory=set)
+    # Dims whose offset derives from a root block with Int64 coordinates
+    # (TileStrategy.wide_root_blocks); recorded with prove_origins.
+    wide_axes: set[int] = dataclasses.field(default_factory=set)
+    aligned_descriptor_axes: set[int] = dataclasses.field(default_factory=set)
     # A tile wider than 1 landed on a size-1 dim, which the block holds as 1
     broadcasts_tile: bool = False
+    # Per such dim: its index in ``block_shape``, the tile's block size and id.
+    broadcast_dims: list[tuple[int, int | torch.SymInt, int]] = dataclasses.field(
+        default_factory=list
+    )
 
     def needs_pointer(self) -> bool:
         """Whether pointer indexing must stand in: the block holds a broadcast
@@ -2932,6 +3288,26 @@ class BlockedSubscriptIndexing:
             env.known_equal(size, 1) for size in self.block_shape
         )
 
+    def pad_overshoot(self) -> bool:
+        """Widen the box over broadcast dims whose tile spans a one-element
+        extent (a matmul block overshooting a size-1 dim): TMA zero-fills a
+        load's padded lanes and drops a store's, as the pointer path's mask
+        would.  False (box unchanged) if a wider loop indexes a broadcast dim."""
+        env = CompileEnvironment.current()
+        sizes = [
+            env.block_sizes[env.canonical_block_id(block_id)].size
+            for _, _, block_id in self.broadcast_dims
+        ]
+        if not all(
+            isinstance(size, (int, torch.SymInt)) and env.known_equal(size, 1)
+            for size in sizes
+        ):
+            return False
+        for dim, block_size, _ in self.broadcast_dims:
+            self.block_shape[dim] = block_size
+        self.broadcasts_tile = False
+        return True
+
     def make_block_ptr(self, state: CodegenState) -> ast.AST:
         name = state.device_function.tensor_arg(self.base).name
         fn = state.device_function
@@ -2942,8 +3318,49 @@ class BlockedSubscriptIndexing:
             [fn.tensor_stride(self.base, i).name for i in range(self.base.ndim)]
         )
         block_shape = state.tile_strategy.shape_str(self.block_shape)
+        # Before Triton 3.8, block pointers take Int32 offsets only: narrow
+        # the offsets of roots with Int64 coordinates, which the caller keeps
+        # only where narrows_wide_offsets shows the cast exact.
+        offsets = "[{}]".format(
+            ", ".join(
+                f"tl.cast({off}, tl.int32)" if dim in self.wide_axes else off
+                for dim, off in enumerate(self.offsets)
+            )
+        )
         return expr_from_string(
-            f"tl.make_block_ptr({name}, [{shape}], [{strides}], {self.offsets_str()}, {block_shape}, {self.order!r})",
+            f"tl.make_block_ptr({name}, [{shape}], [{strides}], {offsets}, {block_shape}, {self.order!r})",
+        )
+
+    def narrows_wide_offsets(self) -> bool:
+        """Whether each offset of a root with Int64 coordinates
+        (``wide_axes``, recorded before Triton 3.8) narrows to Int32 exactly:
+        its origin is proven inside its dim, and the dim fits Int32. Else the
+        caller uses pointer indexing within the tensor's bounds: narrowed, a
+        distant origin of 2**32 would land on element 0."""
+        return all(
+            dim in self.proven_descriptor_axes and self._dim_fits_int32(dim)
+            for dim in self.wide_axes
+        )
+
+    def _dim_fits_int32(self, dim: int) -> bool:
+        """Whether every coordinate inside ``dim`` of the base fits Int32: a
+        size proven below 2**31, or the size of an argument's dim under an
+        Int32 index dtype, which ``_resolve_index_widths`` chooses only when
+        each argument fits (and no wide empty argument widens the grid). The
+        index dtype does not bound other sizes of a tensor the kernel
+        allocates."""
+        size = self.base.size(dim)
+        if _tensor_dimension_fits_int32(size):
+            return True
+        env = CompileEnvironment.current()
+        if env.index_dtype != torch.int32 or env.wide_empty_grid:
+            return False
+        expr = _to_sympy(size)
+        return any(
+            _to_sympy(arg_size) == expr
+            for arg in pytree.tree_leaves(dict(HostFunction.current().params.arguments))
+            if isinstance(arg, torch.Tensor)
+            for arg_size in arg.size()
         )
 
     def tensor_descriptor(self, state: CodegenState) -> str:
@@ -2963,12 +3380,80 @@ class BlockedSubscriptIndexing:
         offsets = self.offsets
         if desc_arg.permutation is not None:
             offsets = [offsets[i] for i in desc_arg.permutation]
-        if DeviceFunction.current().config.host_tensor_descriptors:
-            # Host-descriptor coordinates are int32 even when a scalar tensor
-            # subscript independently carries int64 values. Descriptor selection
-            # proves each dimension fits before this narrowing conversion.
-            offsets = [f"tl.cast({offset}, tl.int32)" for offset in offsets]
-        return f"[{', '.join(offsets)}]"
+        return f"[{', '.join(f'tl.cast({off}, tl.int32)' for off in offsets)}]"
+
+    def descriptor_box_live(self, state: CodegenState) -> str | None:
+        """A live box overlaps each descriptor axis before narrowing its origin."""
+        terms = []
+        for dim, (off, width) in enumerate(
+            zip(self.offsets, self.block_shape, strict=True)
+        ):
+            if dim in self.proven_descriptor_axes:
+                continue
+            size = state.device_function.tensor_size(self.base, dim).name
+            span = state.device_function.literal_expr(width)
+            # Compare the upper limit before casting (an index can be UInt64).
+            # A live origin then lies in (-span, size), both representable.
+            terms.extend(
+                (f"(({off}) < ({size}))", f"(tl.cast(({off}), tl.int64) > -({span}))")
+            )
+        return " & ".join(terms) or None
+
+    def descriptor_lane_mask(self, state: CodegenState) -> ast.AST:
+        """Preserve TMA's zero-fill/drop for individual lanes of a partial box."""
+        masks = []
+        for dim, (off, width) in enumerate(
+            zip(self.offsets, self.block_shape, strict=True)
+        ):
+            size = state.device_function.tensor_size(self.base, dim).name
+            w = state.device_function.literal_expr(width)
+            subs = ", ".join(":" if i == dim else "None" for i in range(self.ndim))
+            lane = f"(tl.cast(({off}), tl.int64) + tl.arange(0, {w})[{subs}])"
+            masks.append(f"(({lane} >= 0) & ({lane} < {size}))")
+        return self.reshape_load(state, expr_from_string(" & ".join(masks)))
+
+    def native_descriptor_box(self) -> str | None:
+        # The descriptor layout proves every non-contiguous stride and the
+        # base address are 16-byte aligned; only the contiguous offset remains.
+        layout = CompileEnvironment.current().tensor_descriptor_layout_signature(
+            self.base
+        )
+        assert layout is not None and layout[0] is not None
+        axis = layout[0]
+        align = 16 // self.base.element_size()
+        # An intersecting box can begin before the tensor. A negative origin,
+        # even an aligned one, is not a valid hardware TMA address.
+        terms = [
+            f"(({off}) >= 0)"
+            for dim, off in enumerate(self.offsets)
+            if dim not in self.proven_descriptor_axes
+            # On a width-one axis, the enclosing overlap guard proves >= 0.
+            and not CompileEnvironment.current().known_equal(self.block_shape[dim], 1)
+        ]
+        if axis not in self.aligned_descriptor_axes and align != 1:
+            terms.append(f"(({self.offsets[axis]}) % {align} == 0)")
+        return " & ".join(terms) or None
+
+    def guarded_descriptor_store(
+        self, state: CodegenState, op: ast.AST, fallback: Callable[[], ast.AST]
+    ) -> ast.AST:
+        native = self.native_descriptor_box()
+        live = self.descriptor_box_live(state)
+        if not native and not live:
+            return op
+        stmt: ast.stmt = ast.Expr(value=cast("ast.expr", op))
+        if native:
+            stmt = ast.If(
+                test=cast("ast.expr", expr_from_string(native)),
+                body=[stmt],
+                orelse=[ast.Expr(value=cast("ast.expr", fallback()))],
+            )
+        if live:
+            stmt = ast.If(
+                test=cast("ast.expr", expr_from_string(live)), body=[stmt], orelse=[]
+            )
+        state.add_statement(stmt)
+        return ast.Constant(value=None)
 
     @property
     def ndim(self) -> int:
@@ -3028,14 +3513,19 @@ class BlockedSubscriptIndexing:
         allow_descriptor_coordinates: bool = False,
         for_store: bool = False,
     ) -> bool:
-        def tile_ends_short(block_index: int, size: int | torch.SymInt) -> bool:
-            """Whether the tile's loop ends short of the dim it indexes.  The
-            block is only bounded by the dim, so a store would write past the
-            loop, and a load whose masked value matters would read data there
-            instead of 0."""
+        def tile_overruns_loop(block_index: int, size: int | torch.SymInt) -> bool:
+            """Whether a tile of the loop may reach past the loop's end into the
+            dim it indexes: the loop ends short of the dim and its tiles are not
+            all whole.  The block is only bounded by the dim, so a store would
+            write past the loop, and a load whose masked value matters would
+            read data there instead of 0."""
             loop_state = state.codegen.active_device_loops[block_index][-1]
             info = loop_state.block_id_to_info.get(block_index)
             if info is None:
+                return False
+            if state.codegen.mask_var(block_index) is None:
+                # The tile strategy proved every tile whole (the loop's extent
+                # is a multiple of the block size): it masks nothing.
                 return False
             if for_store:
                 return not info.is_end_matching_keyed(size)
@@ -3049,6 +3539,13 @@ class BlockedSubscriptIndexing:
         # a large total tensor numel does not impose this linear-offset limit.
         env = CompileEnvironment.current()
         if env.index_dtype == torch.int64 and not allow_descriptor_coordinates:
+            return False
+        group = env.tensor_indexer_broadcast_group(index)
+        if group is not None and any(
+            len(sources) > 1
+            for sources in env.tensor_indexer_broadcast_sources(group[1])
+        ):
+            # Paired coordinates share an output lane; a block would load their Cartesian product.
             return False
         input_sizes = collections.deque(fake_tensor.size())
         contiguous_tensor_indices = 0
@@ -3064,7 +3561,7 @@ class BlockedSubscriptIndexing:
                     state.codegen.offset_var(block_index)
                 except NotImplementedError:
                     return False
-                if tile_ends_short(block_index, input_size):
+                if tile_overruns_loop(block_index, input_size):
                     return False
             elif isinstance(k, torch.SymInt):
                 if (origin := _block_size_origin(k)) is not None:
@@ -3073,7 +3570,7 @@ class BlockedSubscriptIndexing:
                         state.codegen.offset_var(block_index)
                     except NotImplementedError:
                         return False
-                    if tile_ends_short(block_index, input_size):
+                    if tile_overruns_loop(block_index, input_size):
                         # TODO(jansel): a load could lower to block_ptr+tl.where
                         # see test/test_loops.py::TestLoops::test_data_dependent_bounds2
                         return False
@@ -3087,12 +3584,15 @@ class BlockedSubscriptIndexing:
                     if allow_descriptor_coordinates
                     else None
                 )
+                # The index adds no masked lanes, and TMA fills lanes past the
+                # tensor's end with zeros: a load whose masked lanes must read
+                # 0 (a reduction or dot operand) keeps that value.
                 contiguous = (
                     info is not None
                     and _contiguous_integer_tensor_index_base(state, info) is not None
                     and (
                         state.fx_node is None
-                        or "masked_value" not in state.fx_node.meta
+                        or state.fx_node.meta.get("masked_value") in (None, 0)
                     )
                 )
                 if (
@@ -3126,12 +3626,24 @@ class BlockedSubscriptIndexing:
         index: list[object],
         *,
         for_store: bool = False,
+        for_descriptor: bool = False,
+        prove_origins: bool = False,
     ) -> BlockedSubscriptIndexing:
+        """``prove_origins`` records ``proven_descriptor_axes`` for a block
+        pointer too, as a descriptor does (``for_descriptor``)."""
         res = BlockedSubscriptIndexing(
             fake_value,
             reshaped_size=SubscriptIndexing.compute_shape(fake_value, index, state),
         )
         env = CompileEnvironment.current()
+        records_axes = for_descriptor or prove_origins
+
+        def note_wide(block: int) -> None:
+            # The loop that binds the block now: roots sharing a registered
+            # block size are separate strategies.
+            loops = state.codegen.active_device_loops.get(block)
+            if prove_origins and loops and block in loops[-1].strategy.wide_root_blocks:
+                res.wide_axes.add(len(res.offsets))
 
         def is_wide(block_size: int | torch.SymInt, block_id: int) -> bool:
             if env.known_equal(block_size, 1):
@@ -3152,12 +3664,89 @@ class BlockedSubscriptIndexing:
                 env.resolve_broadcast_dim(size, block_id, offset)
             return env.known_equal(size, 1)
 
+        def record_literal(start: int | torch.SymInt) -> None:
+            if not records_axes:
+                return
+            dim = len(res.offsets)
+            # Descriptor selection excludes empty dimensions, so zero always
+            # overlaps the box, including an entire slice or a broadcast axis.
+            origin = _to_sympy(start)
+            if env.known_multiple(origin, 16 // fake_value.element_size()):
+                res.aligned_descriptor_axes.add(dim)
+            if origin == 0 or (
+                env.known_nonnegative(origin)
+                and env.known_nonnegative(
+                    sympy.Add(
+                        _to_sympy(fake_value.size(dim)), sympy.Mul(-1, origin), -1
+                    )
+                )
+            ):
+                res.proven_descriptor_axes.add(dim)
+
+        def record_matched_tile(block: int, offset: int | torch.SymInt = 0) -> None:
+            if not records_axes:
+                return
+            loops = state.codegen.active_device_loops.get(block)
+            if not loops:
+                return
+            info = loops[-1].block_id_to_info.get(block)
+            dim = len(res.offsets)
+            width = env.block_sizes[block].from_config(state.device_function.config)
+            part = _resolve_configured_extent(offset, state.device_function.config)
+            align = 16 // fake_value.element_size()
+            if (
+                info is not None
+                and info.begin_expr is not None
+                and isinstance(width, int)
+                and width % align == 0
+                and env.known_multiple(
+                    sympy.Add(
+                        info.begin_expr, part if part is not None else _to_sympy(offset)
+                    ),
+                    align,
+                )
+            ):
+                res.aligned_descriptor_axes.add(dim)
+            if info is None or info.begin_expr is None:
+                return
+            size = fake_value.size(dim)
+            if not (info.begin_expr == 0 and info.is_end_matching_keyed(size)):
+                # A loop of whole tiles may cover only a subrange of this axis.
+                # Use the absolute stop and compile-time facts, never size hints.
+                end = (
+                    info.grid_end_expr
+                    if info.grid_end_expr is not None
+                    else info.end_expr
+                )
+                if end is None or state.codegen.mask_var(block) is not None:
+                    return
+                bounds = [
+                    env.specialize_expr(v)
+                    for v in (info.begin_expr, end, _to_sympy(size))
+                ]
+                if not all(isinstance(v, sympy.Integer) for v in bounds):
+                    return
+                first, stop, limit = map(int, bounds)
+                if not 0 <= first < stop <= limit:
+                    return
+            # A whole tile's subtile origins also stay in this dimension.
+            if env.known_equal(offset, 0):
+                res.proven_descriptor_axes.add(dim)
+            elif state.codegen.mask_var(block) is None:
+                if (
+                    isinstance(part, int)
+                    and isinstance(width, int)
+                    and 0 <= part < width
+                ):
+                    res.proven_descriptor_axes.add(dim)
+
         for n, k in enumerate(index):
             if k is None:
                 pass  # handled by reshaped_size
             elif isinstance(k, int):
                 if k < 0:
                     k += fake_value.size(len(res.offsets))
+                record_literal(k)
                 res.offsets.append(state.device_function.literal_expr(k))
                 res.block_shape.append(1)
             elif (
@@ -3168,27 +3757,64 @@ class BlockedSubscriptIndexing:
                 if not is_size_one(
                     fake_value.size(len(res.offsets)), block_id, tile_info.offset
                 ):
+                    record_matched_tile(block_id, tile_info.offset)
+                    note_wide(block_id)
                     offset_var = state.codegen.offset_var(block_id)
                     offset_expr = state.device_function.literal_expr(tile_info.offset)
                     res.offsets.append(f"({offset_var} + {offset_expr})")
                     res.block_shape.append(tile_info.resolved_block_size_var(env))
                 else:
+                    block_size = tile_info.resolved_block_size_var(env)
+                    if is_wide(block_size, block_id):
+                        res.broadcasts_tile = True
+                        res.broadcast_dims.append(
+                            (len(res.block_shape), block_size, block_id)
+                        )
+                    record_literal(0)
                     res.offsets.append("0")
                     res.block_shape.append(1)
-                    res.broadcasts_tile |= is_wide(
-                        tile_info.resolved_block_size_var(env), block_id
-                    )
             elif isinstance(k, torch.SymInt):
                 if (origin := _block_size_origin(k)) is not None:
                     block_id = _resolve_codegen_block_id(state, origin.block_id)
                     if not is_size_one(fake_value.size(len(res.offsets)), block_id):
+                        record_matched_tile(block_id)
+                        note_wide(block_id)
                         res.offsets.append(state.codegen.offset_var(block_id))
                         res.block_shape.append(k)
                     else:
+                        if is_wide(k, block_id):
+                            res.broadcasts_tile = True
+                            res.broadcast_dims.append(
+                                (len(res.block_shape), k, block_id)
+                            )
+                        record_literal(0)
                         res.offsets.append("0")
                         res.block_shape.append(1)
-                        res.broadcasts_tile |= is_wide(k, block_id)
                 else:
+                    # A bare hl.grid or tile.begin is the defining loop's
+                    # origin. Its arithmetic and scalar tensor indices are not.
+                    symbol = _symint_expr(k)
+                    if records_axes and isinstance(symbol, sympy.Symbol):
+                        source = HostFunction.current().expr_to_origin.get(symbol)
+                        origin = source.origin if source is not None else None
+                        if type(origin) is GridOrigin or isinstance(
+                            origin, TileBeginOrigin
+                        ):
+                            record_matched_tile(
+                                _resolve_codegen_block_id(state, origin.block_id)
+                            )
+                    # Arithmetic on a grid index or tile.begin carries its
+                    # root's width, through a temporary too.
+                    if prove_origins and symbol is not None:
+                        for free in symbol.free_symbols:
+                            source = HostFunction.current().expr_to_origin.get(free)
+                            origin = source.origin if source is not None else None
+                            if type(origin) is GridOrigin or isinstance(
+                                origin, TileBeginOrigin
+                            ):
+                                note_wide(
+                                    _resolve_codegen_block_id(state, origin.block_id)
+                                )
                     if (index_ast := _subscript_index_ast(state, n)) is not None:
                         res.offsets.append(
                             state.codegen.lift(index_ast, prefix="index").id
@@ -3238,11 +3864,17 @@ class BlockedSubscriptIndexing:
                     rdim = env.allocate_reduction_dimension(slice_size)
                     if _has_active_codegen_block(state, rdim.block_id):
                         offset_var = state.codegen.offset_var(rdim.block_id)
+                        if offset_var == "0":
+                            record_literal(start)
+                        else:
+                            record_matched_tile(rdim.block_id, start)
                         res.offsets.append(f"({start_expr} + {offset_var})")
                     else:
+                        record_literal(start)
                         res.offsets.append(start_expr)
                     res.block_shape.append(rdim.var)
                 else:
+                    record_literal(start)
                     res.offsets.append(start_expr)
                     res.block_shape.append(1)
             else:

@@ -14,7 +14,6 @@ import math
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
 import threading
@@ -44,6 +43,7 @@ from helion._dist_utils import is_master_rank
 if TYPE_CHECKING:
     from _csv import Writer as CsvWriter
 
+    from .._compiler.backend import Backend
     from ..runtime.config import Config
     from ..runtime.settings import Settings
     from .base_search import _AutotunableKernel
@@ -229,13 +229,24 @@ class AutotuningLogger:
         return self._trace_sink is not None
 
     @_logging_errors()
-    def record_selected_config(self, config: Config) -> None:
+    def record_selected_config(
+        self, config: Config, *, measured_as: Config | None = None
+    ) -> None:
+        """Record the config the search returns.  ``measured_as`` is the
+        config its kernel was timed under where that is another one (a
+        search can return a simpler config of the measured kernel): the
+        event then carries its id as ``measured_config_id``, the id of the
+        kernel's trial rows."""
         if self._trace_sink is not None:
+            fields: dict[str, object] = {}
+            if measured_as is not None:
+                fields["measured_config_id"] = canonical_config_id(measured_as)
             self._trace_sink.record(
                 "selected",
                 self._trace_algorithm,
                 config_id=canonical_config_id(config),
                 config=config.config,
+                **fields,
             )
 
     @_logging_errors()
@@ -270,19 +281,6 @@ class AutotuningLogger:
         """Record native-source progress separately from configuration timings."""
         if self._trace_sink is not None:
             self._trace_sink.record(event, "native_source", **fields)
-
-    @_logging_errors()
-    def record_handoff_chat(self, transcript: Path, session_id: str) -> Path | None:
-        """Save each full agent conversation beside the autotune log files."""
-        filename = self._settings.autotune_log
-        if not filename:
-            return None
-        path = (
-            Path(filename).with_suffix(f".handoff.{session_id}.chat.jsonl").absolute()
-        )
-        path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(transcript, path)
-        return path
 
     @_logging_errors()
     def record_handoff_measurement(
@@ -918,7 +916,7 @@ def format_triton_compile_failure(
         "Triton compile failed. This likely indicates a bug in Triton. "
         "Skipping failing config.\n"
         f"Config: {kernel.format_kernel_decorator(config, kernel.settings)}\n"
-        f"Error: {type(err).__name__}: {err}\n"
+        f"Error: {type(err).__name__}: {runtime_error_message(err)}\n"
         f"{SUPPRESSED_TRITON_CODE_MSG}"
     )
 
@@ -950,15 +948,67 @@ _EXPECTED_TRITON_ERRORS_RE: re.Pattern[str] = re.compile(
     )
 )
 
+# Errors after which the process's CUDA context fails every later call, so
+# the worker that raised one is replaced: the ones CUDA's headers document
+# that way (``CUresult`` in ``cuda.h``; ``cudaError`` in ``driver_types.h``
+# marks the same ones). Most carry "This leaves the process in an
+# inconsistent state and any further CUDA work will return the same error";
+# after a device-side assert "The context cannot be used anymore", and after
+# the MPS server terminated its client "the process must be terminated and
+# relaunched". Each is listed three times: by a part of the runtime's error
+# string (``cudaGetErrorString``), which is PyTorch's wording; under the
+# driver's name for it (``CUDA_ERROR_ILLEGAL_ADDRESS``), which is what a
+# launcher that calls the driver itself raises; and under the runtime's name
+# (``cudaErrorIllegalAddress``), which is what a launcher raises that reads
+# its launch's result as a ``cudaError_t``.
 _UNRECOVERABLE_RUNTIME_ERROR_RE: re.Pattern[str] = re.compile(
     "|".join(
         map(
             re.escape,
             [
+                "invalid access of peer GPU memory",
+                "CUDA_ERROR_CONTAINED",
+                "cudaErrorContained",
                 "illegal memory access",
-                "misaligned address",
-                "unspecified launch failure",
+                "CUDA_ERROR_ILLEGAL_ADDRESS",
+                "cudaErrorIllegalAddress",
+                "launch timed out and was terminated",
+                "CUDA_ERROR_LAUNCH_TIMEOUT",
+                "cudaErrorLaunchTimeout",
+                "device-side assert triggered",
+                "CUDA_ERROR_ASSERT",
+                "cudaErrorAssert",
+                "hardware stack error",
+                "CUDA_ERROR_HARDWARE_STACK_ERROR",
+                "cudaErrorHardwareStackError",
                 "illegal instruction",
+                "CUDA_ERROR_ILLEGAL_INSTRUCTION",
+                "cudaErrorIllegalInstruction",
+                "misaligned address",
+                "CUDA_ERROR_MISALIGNED_ADDRESS",
+                "cudaErrorMisalignedAddress",
+                "not supported on global/shared address space",
+                "CUDA_ERROR_INVALID_ADDRESS_SPACE",
+                "cudaErrorInvalidAddressSpace",
+                "invalid program counter",
+                "CUDA_ERROR_INVALID_PC",
+                "cudaErrorInvalidPc",
+                "unspecified launch failure",
+                "CUDA_ERROR_LAUNCH_FAILED",
+                "cudaErrorLaunchFailure",
+                "tensor memory not completely freed",
+                "CUDA_ERROR_TENSOR_MEMORY_LEAK",
+                "cudaErrorTensorMemoryLeak",
+                "MPS client has been terminated",
+                "CUDA_ERROR_MPS_CLIENT_TERMINATED",
+                "cudaErrorMpsClientTerminated",
+                "external entity outside of CUDA",
+                "CUDA_ERROR_EXTERNAL_DEVICE",
+                "cudaErrorExternalDevice",
+                # Not CUDA's: an XPU device that was lost, under Unified
+                # Runtime's and Level Zero's names for it.
+                "UR_RESULT_ERROR_DEVICE_LOST",
+                "ZE_RESULT_ERROR_DEVICE_LOST",
             ],
         )
     ),
@@ -966,8 +1016,41 @@ _UNRECOVERABLE_RUNTIME_ERROR_RE: re.Pattern[str] = re.compile(
 )
 
 
-def match_unrecoverable_runtime_error(err: BaseException) -> bool:
-    return bool(_UNRECOVERABLE_RUNTIME_ERROR_RE.search(str(err)))
+# A restored SDK exception can print differently outside its worker. Keep its
+# type for normal exception dispatch, and its remote diagnostic for policy.
+_WORKER_MESSAGE = "_helion_benchmark_worker_message"
+
+
+def _exception_attributes(err: BaseException) -> dict[str, object]:
+    # An exception subclass can override __dict__ or forbid setting attributes.
+    return BaseException.__dict__["__dict__"].__get__(err)
+
+
+def _remember_worker_message(err: BaseException, message: str) -> None:
+    _exception_attributes(err)[_WORKER_MESSAGE] = message
+
+
+def runtime_error_message(err: BaseException) -> str:
+    """Read a runtime diagnostic even when an SDK or user formatter raises."""
+    message = _exception_attributes(err).get(_WORKER_MESSAGE)
+    if isinstance(message, str):
+        return str.__str__(message)
+    try:
+        # Copy the text before a user str subclass can override formatting or pickling.
+        return str.__str__(str(err))
+    except Exception:
+        # BaseException's own arguments, without invoking a subclass property
+        # or formatting arbitrary values (which can fail again, e.g. a tensor).
+        args = BaseException.__dict__["args"].__get__(err)
+        return (
+            ", ".join(arg for arg in args if type(arg) is str)
+            or "<message unavailable>"
+        )
+
+
+def match_unrecoverable_runtime_error(err: BaseException | str) -> bool:
+    message = err if isinstance(err, str) else runtime_error_message(err)
+    return bool(_UNRECOVERABLE_RUNTIME_ERROR_RE.search(message))
 
 
 # A device allocation that failed: in PyTorch's caching allocator, the CUDA /
@@ -979,8 +1062,27 @@ _DEVICE_OUT_OF_MEMORY_RE: re.Pattern[str] = re.compile(
 
 def match_device_out_of_memory(err: BaseException) -> bool:
     return isinstance(err, CudaOOMError) or bool(
-        _DEVICE_OUT_OF_MEMORY_RE.search(str(err))
+        _DEVICE_OUT_OF_MEMORY_RE.search(runtime_error_message(err))
     )
+
+
+def log_candidate_compile_failure(
+    log: AutotuningLogger,
+    settings: Settings,
+    backend: Backend,
+    error: BaseException,
+    message: str,
+) -> None:
+    """Log that a candidate config failed to compile, by the autotuner's
+    policy for such failures: nothing under ``autotune_ignore_errors``, a
+    debug line where the backend (or the Triton classification) expects the
+    failure, else a warning; both with the traceback."""
+    if settings.autotune_ignore_errors:
+        return
+    action = backend.classify_autotune_exception(error) or classify_triton_exception(
+        error
+    )
+    (log.debug if action == "debug" else log.warning)(message, exc_info=True)
 
 
 def classify_triton_exception(err: BaseException) -> Literal["raise", "warn", "debug"]:
@@ -1002,10 +1104,10 @@ def classify_triton_exception(err: BaseException) -> Literal["raise", "warn", "d
     if isinstance(err, IntelGPUError) or err.__class__.__name__ == "IntelGPUError":
         return "warn"
 
-    msg = str(err)
+    msg = runtime_error_message(err)
     if "PassManager::run failed" in msg:
         return "warn"
-    if _EXPECTED_TRITON_ERRORS_RE.search(msg) or match_unrecoverable_runtime_error(err):
+    if _EXPECTED_TRITON_ERRORS_RE.search(msg) or match_unrecoverable_runtime_error(msg):
         return "debug"
     return "raise"
 
@@ -1119,7 +1221,7 @@ def dump_triton_failure(
     triton_version = getattr(triton, "__version__", "unknown")
 
     error_type = type(err).__qualname__
-    error_msg = str(err)
+    error_msg = runtime_error_message(err)
     if remote_traceback:
         tb_text = remote_traceback
     else:

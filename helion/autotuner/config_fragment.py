@@ -572,12 +572,20 @@ class ListOf(ConfigSpecFragment):
             raise ValueError(f"Expected list of length {self.length}, got {current!r}")
 
         neighbors: list[object] = []
+        # The search keys each position's neighbors take, for the uniform
+        # lists below, and whether every neighbor is a plain list.
+        proposed: list[set[Hashable]] = []
+        plain = True
         # For each position, try all neighbors from the inner fragment
         for i in range(self.length):
+            keys: set[Hashable] = set()
             for neighbor_value in self.inner.pattern_neighbors(current[i], radius):
                 neighbor = current.copy()
                 neighbor[i] = neighbor_value
                 neighbors.append(neighbor)
+                keys.add(_config_value_key(neighbor_value))
+                plain = plain and type(neighbor) is list
+            proposed.append(keys)
         # Also propose uniform lists (every element set to the same value):
         # element-at-a-time moves can require crossing worse mixed
         # configurations (e.g. flipping five memory ops from pointer to
@@ -591,10 +599,31 @@ class ListOf(ConfigSpecFragment):
             ]:
                 if not any(_same_search_value(value, prior) for prior in values):
                     values.append(value)
+            current_keys = [_config_value_key(item) for item in current]
             for value in values:
                 uniform = [value] * self.length
-                if not _same_search_value(uniform, current) and not any(
-                    _same_search_value(uniform, prior) for prior in neighbors
+                if _same_search_value(uniform, current):
+                    continue
+                if not plain:
+                    # A list subclass whose copy keeps its type: its neighbors'
+                    # keys carry the type, so compare them one by one.
+                    if not any(
+                        _same_search_value(uniform, prior) for prior in neighbors
+                    ):
+                        neighbors.append(uniform)
+                    continue
+                # Each neighbor above is a plain list differing from
+                # ``current`` at one position at most, so the uniform list
+                # repeats one only where ``current`` differs from it at that
+                # position alone (or nowhere, for a list subclass whose copy is
+                # a plain list) and the position proposed the value; the values
+                # are distinct, and so are their uniform lists.
+                key = _config_value_key(value)
+                differing = [
+                    i for i, item_key in enumerate(current_keys) if item_key != key
+                ]
+                if len(differing) > 1 or not any(
+                    key in proposed[i] for i in (differing or range(self.length))
                 ):
                     neighbors.append(uniform)
         return neighbors

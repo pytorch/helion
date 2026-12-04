@@ -6,29 +6,43 @@ the hardware where each kernel's checked-in heuristics apply.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 import importlib.util
 import inspect
 import math
 import os
+import runpy
 import subprocess
 import sys
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 import unittest
+from unittest.mock import MagicMock
 from unittest.mock import patch
 
 import pytest
 import torch
+from torch._dynamo import config as dynamo_config
 from torch._environment import is_fbcode
+from torch._functorch import config as functorch_config
+from torch._inductor import config as inductor_config
+from torch._subclasses.fake_tensor import FakeTensorMode
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch.testing._internal.distributed.fake_pg import FakeStore
 
 import helion
+from helion._compat import GLUON_REQUIREMENT
+from helion._compat import supports_gluon
+from helion._compat import supports_torch_compile_template_lowering
+from helion._compiler.cute import cooperative_grid_ptx
+from helion._hardware import HardwareInfo
 from helion._hardware import get_hardware_info
 from helion._testing import DEVICE
 from helion._testing import PRETUNED_KERNELS_DIR
 from helion._testing import TestCase
+from helion._testing import import_example
 from helion._testing import is_cuda
 from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
@@ -36,9 +50,12 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfSharedMemoryLessThan
+from helion._testing import skipUnlessGluon
 from helion._testing import slowIfBackends
+import helion.language as hl
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
 
@@ -53,6 +70,24 @@ def _current_compute_capability() -> str | None:
         return None
 
 
+def _skip_unless_sm100(test: unittest.TestCase) -> None:
+    """Skip a device test of an entry for an example's kernel (norm backward,
+    gather_gemv) elsewhere than on the GPU its table is for: an entry takes
+    the file of its GPU's own compute capability, so another one of the
+    family (SM103) has no table. The GPU is the current one, which holds the
+    tensors that the tests make."""
+    if (
+        not is_cuda()
+        or get_hardware_info(
+            torch.device("cuda", torch.cuda.current_device())
+        ).compute_capability
+        != "sm100"
+    ):
+        test.skipTest(
+            "The entries for examples' kernels are pretuned for NVIDIA SM100 alone."
+        )
+
+
 def _pretuned_kernel_directory(name: str) -> Path:
     megakernel = PRETUNED_KERNELS_DIR / "megakernels" / name
     if megakernel.is_dir():
@@ -62,10 +97,11 @@ def _pretuned_kernel_directory(name: str) -> Path:
 
 
 def _require_four_sm100_gpus() -> None:
-    """Skip distributed TP4 pretuned-kernel checks without four local B200s."""
+    """Skip distributed TP4 pretuned-kernel checks without four local SM100-family
+    GPUs (B200 or GB300)."""
     if not is_cuda() or torch.cuda.device_count() < 4:
         pytest.skip("distributed TP4 pretuned kernels require four SM100 GPUs")
-    if any(torch.cuda.get_device_capability(device) != (10, 0) for device in range(4)):
+    if any(torch.cuda.get_device_capability(device)[0] != 10 for device in range(4)):
         pytest.skip("distributed TP4 pretuned kernels require four SM100 GPUs")
 
 
@@ -107,6 +143,17 @@ def _import_pretuned_heuristic(name: str, compute: str = "sm100"):
         sys.modules[module_name] = module
         spec.loader.exec_module(module)
     return sys.modules[module_name]
+
+
+def _import_pretuned_runner():
+    """A fresh ``pretuned_kernels/run.py`` module, so a test can patch it freely."""
+    spec = importlib.util.spec_from_file_location(
+        "_pretuned_runner", PRETUNED_KERNELS_DIR / "run.py"
+    )
+    assert spec is not None and spec.loader is not None
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    return runner
 
 
 @pytest.mark.parametrize(
@@ -196,6 +243,468 @@ def test_qwen3_decode_layer_has_explicit_runtime_metadata_contract() -> None:
     assert max(module.CONTEXT_LENGTHS) <= module.CONTEXT
 
 
+@pytest.mark.cpu_only
+def test_runner_registers_b200_flash_mla_cute() -> None:
+    from pretuned_kernels.megakernels.flash_mla import flash_mla as mla
+
+    runner = _import_pretuned_runner()
+    name = "flash_mla_cute"
+    assert {"flash_mla", name} <= set(runner.KERNELS)
+    assert runner._supported_hardware(name) == {"b200"}
+    assert "skipped" in runner.run_kernel(name, "h100")
+    metrics = {
+        "helion_wins": 1,
+        "total": 1,
+        "geomean": 1.25,
+        "best_speedup": 1.25,
+        "baselines": {
+            name: {"wins": 1, "total": 1, "geomean": speedup, "best_speedup": speedup}
+            for name, speedup in (
+                ("helion_triton", 1.25),
+                ("flashinfer_trtllm_gen", 1.5),
+            )
+        },
+    }
+    with patch.object(mla, "main", return_value=metrics) as compare:
+        assert runner.run_kernel(name, "b200") == {
+            "kernel": name,
+            "pretuned_hardware": ["b200"],
+            "cudagraph": True,
+            **metrics,
+        }
+        compare.assert_called_once_with(verbose=True, include_cute=True)
+        compare.reset_mock()
+        runpy.run_module(
+            "pretuned_kernels.megakernels.flash_mla.flash_mla_cute", run_name="__main__"
+        )
+        compare.assert_called_once_with(verbose=True, include_cute=True)
+
+
+def _norm_bwd_arguments(
+    name: str,
+    shape: tuple[int, int],
+    dtype: torch.dtype = torch.float32,
+    strided: int | None = None,
+) -> tuple[object, ...]:
+    """What a norm backward heuristic reads of a call's arguments: the shape,
+    dtype and layout of each tensor (layer norm: grad_out, x, mean, rstd,
+    weight and the bias-gradient flag; RMS norm: grad_out, x, weight, rsqrt).
+    The tensor at position ``strided`` is not contiguous."""
+    m, n = shape
+    layer = name == "layer_norm_bwd_cute"
+    extents = (
+        [(m, n), (m, n), (m,), (m,), (n,)] if layer else [(m, n), (m, n), (n,), (m, 1)]
+    )
+    tensors = [
+        SimpleNamespace(
+            shape=torch.Size(extent),
+            dtype=dtype,
+            is_contiguous=lambda contiguous=position != strided: contiguous,
+        )
+        for position, extent in enumerate(extents)
+    ]
+    return (*tensors, True) if layer else tuple(tensors)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("name", ["layer_norm_bwd_cute", "rms_norm_bwd_cute"])
+def test_norm_bwd_cute_is_its_examples_kernel_with_a_config_per_input(
+    name: str,
+) -> None:
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    runner = _import_pretuned_runner()
+    kernel = getattr(module, name)
+    # One definition: the example's function, for the CuTe backend, under the
+    # structural policy that the configs were searched in.
+    example = import_example(name.removesuffix("_bwd_cute"))
+    assert kernel.fn is getattr(example, name.removesuffix("_cute")).fn
+    assert kernel.settings.backend == "cute"
+    assert kernel.cute_structural_policy == module._example_kernel.SEARCH_POLICY
+    # A kernel per input shape, which the table is keyed on and which the
+    # configs that sum in the kernel need, whatever the environment says.
+    assert kernel.settings.static_shapes is True
+    with patch.dict(os.environ, {"HELION_STATIC_SHAPES": "0"}):
+        dynamic = helion.kernel(getattr(example, name.removesuffix("_cute")).fn)
+        assert dynamic.settings.static_shapes is False
+        rebuilt = module._example_kernel.pretuned_cute_kernel(dynamic, module.__file__)
+        assert rebuilt.settings.static_shapes is True
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"b200"}
+    # A config for each of the benchmark's inputs, which main() sweeps.
+    keys = getattr(heuristic, f"_KEYS_{name}")
+    configs = getattr(heuristic, f"_CONFIGS_{name}")
+    select = getattr(heuristic, f"autotune_{name}")
+    assert keys == module.SHAPES and len(configs) == len(keys)
+    for index, shape in enumerate(keys):
+        assert select(*_norm_bwd_arguments(name, shape)) is configs[index]
+    # ... and for no other input: another shape, another dtype, no bias
+    # gradient.
+    m, n = keys[0]
+    assert select(*_norm_bwd_arguments(name, (m, n + 1))) is None
+    assert select(*_norm_bwd_arguments(name, (m + 1, n))) is None
+    assert select(*_norm_bwd_arguments(name, (m, n), torch.float16)) is None
+    count = 5 if name == "layer_norm_bwd_cute" else 4
+    if name == "layer_norm_bwd_cute":
+        tensors = _norm_bwd_arguments(name, (m, n))[:count]
+        assert select(*tensors) is configs[0]
+        assert select(*tensors, False) is None
+    # ... nor for another layout of a tuned shape: a kernel is compiled for
+    # its tensors' strides, and a config of the table need not compile for a
+    # transposed ``x`` (the store of its gradient has no unit stride).
+    for position in range(count):
+        assert select(*_norm_bwd_arguments(name, (m, n), strided=position)) is None
+    # (The same with tensors: ``x`` as the transpose of an (N, M) tensor.)
+    arguments = _norm_bwd_arguments(name, (m, n))
+    tensors = [torch.empty(argument.shape) for argument in arguments[:count]]
+    assert select(*tensors, *arguments[count:]) is configs[0]
+    tensors[1] = torch.empty(n, m).T
+    assert tensors[1].shape == (m, n)
+    assert select(*tensors, *arguments[count:]) is None
+
+
+_GATHER_GEMV_DTYPES = (torch.int8, torch.int64, torch.bfloat16)
+
+
+def _gather_gemv_arguments(
+    size: int,
+    *,
+    matrices: int = 8,
+    gathered: int = 2,
+    dtypes: tuple[torch.dtype, ...] = _GATHER_GEMV_DTYPES,
+    strided: int | None = None,
+    shifted: int | None = None,
+) -> tuple[object, ...]:
+    """What the gather_gemv heuristic reads of a call's arguments ``(w, idx,
+    x)``: the shape, dtype, layout and address of each tensor.  The tensor at
+    position ``strided`` is not contiguous, and the data of the one at
+    position ``shifted`` starts two bytes past a 16-byte boundary."""
+    extents = [(matrices, size, size), (gathered,), (size,)]
+    return tuple(
+        SimpleNamespace(
+            shape=torch.Size(extent),
+            dtype=dtype,
+            is_contiguous=lambda contiguous=position != strided: contiguous,
+            data_ptr=lambda address=4096 + 2 * (position == shifted): address,
+        )
+        for position, (extent, dtype) in enumerate(zip(extents, dtypes, strict=True))
+    )
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_gather_gemv_cute_is_its_examples_kernel_with_a_config_per_input() -> None:
+    name = "gather_gemv_cute"
+    module = _import_pretuned_kernel_module(name)
+    heuristic = _import_pretuned_heuristic(name)
+    runner = _import_pretuned_runner()
+    kernel = module.gather_gemv_cute
+    # One definition: the example's function, for the CuTe backend, under the
+    # structural policy that the configs were searched in, bound per shape.
+    assert kernel.fn is import_example("gather_gemv").gather_gemv.fn
+    assert kernel.settings.backend == "cute"
+    assert kernel.cute_structural_policy == module._example_kernel.SEARCH_POLICY
+    assert kernel.settings.static_shapes is True
+    assert name in runner.KERNELS
+    assert runner._supported_hardware(name) == {"b200"}
+    # A config for each of the benchmark's inputs, which main() sweeps.
+    keys = heuristic._KEYS_gather_gemv_cute
+    configs = heuristic._CONFIGS_gather_gemv_cute
+    select = heuristic.autotune_gather_gemv_cute
+    assert keys == module.SHAPES and len(configs) == len(keys)
+    assert (heuristic._MATRICES, heuristic._GATHERED) == (
+        module.MATRICES,
+        module.GATHERED,
+    )
+    for index, size in enumerate(keys):
+        assert select(*_gather_gemv_arguments(size)) is configs[index]
+    # ... and for no other input: another size, another count of matrices
+    # (eight of S = 16384 have 2**31 elements, which takes 64-bit indices) or
+    # of gathered ones, another dtype of any tensor, a tensor that is not
+    # contiguous, weights or a vector whose data starts off a 16-byte
+    # boundary (the ring loads 16-byte packets of both; the indices' address
+    # does not count).
+    size = keys[0]
+    assert select(*_gather_gemv_arguments(size + 256)) is None
+    assert select(*_gather_gemv_arguments(size, matrices=4)) is None
+    assert select(*_gather_gemv_arguments(size, gathered=3)) is None
+    for position, other in enumerate((torch.bfloat16, torch.int32, torch.float16)):
+        dtypes = (
+            *_GATHER_GEMV_DTYPES[:position],
+            other,
+            *_GATHER_GEMV_DTYPES[position + 1 :],
+        )
+        assert select(*_gather_gemv_arguments(size, dtypes=dtypes)) is None
+    for position in range(3):
+        assert select(*_gather_gemv_arguments(size, strided=position)) is None
+    for position, expected in enumerate((None, configs[0], None)):
+        assert select(*_gather_gemv_arguments(size, shifted=position)) is expected
+    # (The same with tensors: the vector as every other element of a longer
+    # one.)
+    w, idx, x = (
+        torch.empty(argument.shape, dtype=argument.dtype)
+        for argument in _gather_gemv_arguments(size)
+    )
+    assert select(w, idx, x) is configs[0]
+    strided = torch.empty(2 * size, dtype=torch.bfloat16)[::2]
+    assert strided.shape == x.shape
+    assert select(w, idx, strided) is None
+    # (... and as the elements of a longer one after its first: contiguous,
+    # two bytes off the boundary.)
+    shifted = torch.empty(size + 1, dtype=torch.bfloat16)[1:]
+    assert shifted.shape == x.shape and shifted.is_contiguous()
+    assert x.data_ptr() % 16 == 0 and shifted.data_ptr() % 16 == 2
+    assert select(w, idx, shifted) is None
+    # The baseline on the Triton backend has a config for each input too.
+    assert list(module._TRITON_CONFIGS) == keys
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_an_examples_pretuned_kernel_selects_its_config_or_searches() -> None:
+    name = "rms_norm_bwd_cute"
+    helper = _import_pretuned_kernel_module(name)._example_kernel
+    entry = PRETUNED_KERNELS_DIR / name / f"{name}.py"
+    tuned = {"block_sizes": [16, 1]}
+    search = MagicMock()
+    search.return_value.autotune.return_value = "searched"
+    # The kernel's tensors are on the machine's second GPU.
+    second = torch.device("cuda", 1)
+    bound = SimpleNamespace(
+        env=SimpleNamespace(device=second), compile_config=MagicMock()
+    )
+
+    def select(*args: object) -> dict[str, object] | None:
+        return tuned if args == ("tuned",) else None
+
+    def autotuner(*args: object, **options: object) -> object:
+        return helper._TunedOrSearched(entry, bound, args, options)
+
+    with (
+        patch.object(helper, "default_autotuner_fn", search),
+        patch.object(helper, "log") as log,
+    ):
+        with patch.object(helper, "tuned_configs", return_value=select) as found:
+            # The heuristic's config, which the kernel compiles with, without
+            # a search.
+            assert autotuner("tuned").autotune() == helion.Config.from_dict(tuned)
+            found.assert_called_once_with(entry, second)
+            bound.compile_config.assert_called_once_with(helion.Config.from_dict(tuned))
+            search.assert_not_called()
+            log.warning.assert_not_called()
+            # A config that the backend declines for this binding (tensors of
+            # the same shapes whose data starts off a 16-byte boundary, a GPU
+            # with less shared memory): the search, which skips such a
+            # candidate, and a line that says why a pretuned kernel searches.
+            # Any other error of the compile is the caller's.
+            for declined in (
+                helion.exc.BackendUnsupported("cute", "no proved lowering"),
+                helion.exc.InvalidConfig("not a config of this kernel"),
+            ):
+                bound.compile_config.side_effect = declined
+                assert autotuner("tuned").autotune() == "searched"
+                search.assert_called_once_with(bound, ("tuned",))
+                search.reset_mock()
+                log.warning.assert_called_once()
+                assert log.warning.call_args.args[1:] == (
+                    name,
+                    type(declined).__name__,
+                    declined,
+                )
+                log.reset_mock()
+            bound.compile_config.side_effect = RuntimeError("a compiler bug")
+            with pytest.raises(RuntimeError, match="a compiler bug"):
+                autotuner("tuned").autotune()
+            search.assert_not_called()
+            bound.compile_config.side_effect = None
+            bound.compile_config.reset_mock()
+            # No config for the arguments: the example's search, with the
+            # options that the caller gave.
+            assert autotuner("other", budget=1).autotune() == "searched"
+            search.assert_called_once_with(bound, ("other",), budget=1)
+            search.return_value.autotune.assert_called_once_with(skip_cache=False)
+            # A search that the caller forces.
+            search.reset_mock()
+            found.reset_mock()
+            assert autotuner("tuned").autotune(skip_cache=True) == "searched"
+            search.return_value.autotune.assert_called_once_with(skip_cache=True)
+            found.assert_not_called()
+            bound.compile_config.assert_not_called()
+        # No heuristic file for the kernel's GPU.
+        search.reset_mock()
+        with patch.object(helper, "tuned_configs", return_value=None):
+            assert autotuner("tuned").autotune() == "searched"
+        search.assert_called_once_with(bound, ("tuned",))
+    # The entry's file is looked up for the GPU that holds the kernel's
+    # tensors, not for the machine's first one: here an H100 comes first and a
+    # B200 second. A table holds configs measured on one kind of GPU, so no
+    # other kind takes it: not the GPUs of later capabilities that come third
+    # and fourth, which an AOT kernel's lookup gives the B200's file.
+    hardware = {
+        0: ("NVIDIA H100", "sm90"),
+        1: ("NVIDIA B200", "sm100"),
+        2: ("NVIDIA B300", "sm103"),
+        3: ("NVIDIA RTX 5090", "sm120"),
+    }
+
+    def hardware_of(device: torch.device) -> HardwareInfo:
+        gpu, compute = hardware[device.index]
+        return HardwareInfo("cuda", gpu, "13.2", compute)
+
+    heuristic = entry.with_name(f"_helion_aot_{name}_cuda_sm100.py")
+    with patch.object(helper, "get_hardware_info", hardware_of):
+        assert helper.heuristic_file(entry, second) == heuristic
+        for ordinal, aot_falls_back in ((0, False), (2, True), (3, True)):
+            other = torch.device("cuda", ordinal)
+            compatible = hardware_of(other).get_compatible_compute_ids()
+            assert ("sm100" in compatible) is aot_falls_back
+            assert helper.heuristic_file(entry, other) is None
+            assert helper.tuned_configs(entry, other) is None
+        loaded = helper.tuned_configs(entry, second)
+    arguments = _norm_bwd_arguments(name, (2048, 1024))
+    assert loaded.__name__ == f"autotune_{name}"
+    assert loaded(*arguments)["cute_host_paired_sum"] == "epilogue"
+
+
+@pytest.mark.cpu_only
+def test_run_sweep_reports_the_median_of_its_rounds() -> None:
+    bench = _import_pretuned_kernel_module("_bench", PRETUNED_KERNELS_DIR / "_bench.py")
+    # Milliseconds per call and round: one slow reading of each call.
+    readings = {
+        "helion0": [1.0, 9.0, 1.0],
+        "base0": [2.0, 2.0, 8.0],
+        "helion1": [7.0, 4.0, 4.0],
+        "base1": [2.0, 6.0, 2.0],
+    }
+    ran: list[str] = []
+    timed: list[str] = []
+
+    def call(name: str) -> object:
+        def run() -> None:
+            ran.append(name)
+
+        run.name = name  # type: ignore[attr-defined]
+        return run
+
+    def make_calls(shape: int) -> tuple:
+        return call(f"helion{shape}"), [("base", call(f"base{shape}"))], str(shape)
+
+    def reading(fn: object, use_cudagraph: bool, warmup: int, rep: int) -> float:
+        timed.append(fn.name)  # type: ignore[attr-defined]
+        return readings[fn.name][timed.count(fn.name) - 1]  # type: ignore[attr-defined]
+
+    with patch.object(bench, "_bench", reading):
+        metrics = bench.run_sweep(
+            [0, 1],
+            make_calls,
+            use_cudagraph=False,
+            rounds=3,
+            verbose=False,
+            shape_header="shape",
+        )
+    # Every call ran once before the first reading (its compile), and each
+    # round times every shape, the implementations in a balanced order.
+    assert ran == ["helion0", "base0", "helion1", "base1"]
+    assert timed == [
+        *("helion0", "base0", "helion1", "base1"),
+        *("base0", "helion0", "base1", "helion1"),
+        *("base0", "helion0", "base1", "helion1"),
+    ]
+    # The medians: 1 against 2 ms, and 4 against 2 ms.
+    assert metrics["helion_wins"] == 1 and metrics["total"] == 2
+    assert metrics["best_speedup"] == 2.0
+    assert metrics["baselines"]["base"]["geomean"] == 1.0
+    for options in ({"rounds": 0}, {"rounds": 2, "pre_captured_cudagraph": True}):
+        with pytest.raises(ValueError, match="rounds"):
+            bench.run_sweep(
+                [0],
+                make_calls,
+                use_cudagraph=False,
+                verbose=False,
+                shape_header="shape",
+                **options,
+            )
+
+
+@pytest.mark.cpu_only
+def test_backward_call_clears_the_leaves_gradients_in_the_call() -> None:
+    bench = _import_pretuned_kernel_module("_bench", PRETUNED_KERNELS_DIR / "_bench.py")
+    x = torch.tensor([1.0, 2.0, 3.0], requires_grad=True)
+    weight = torch.tensor([2.0, 2.0, 2.0], requires_grad=True)
+    forwards = []
+
+    def forward(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+        forwards.append(None)
+        return x * weight
+
+    # As TritonBench's backward function: the forward runs once, and each call
+    # drops the gradients of the leaves before it runs backward, so none
+    # accumulates over the repetitions that a timer makes.
+    call = bench.backward_call(forward, (x, weight), torch.ones(3))
+    assert len(forwards) == 1 and x.grad is None and weight.grad is None
+    call()
+    first = x.grad
+    assert first is not None
+    for _ in range(2):
+        call()
+        assert x.grad is not None and x.grad is not first
+        torch.testing.assert_close(x.grad, weight.detach())
+        torch.testing.assert_close(weight.grad, x.detach())
+    assert len(forwards) == 1
+
+
+def test_runner_supported_hardware_parses_cuda_and_rocm_heuristics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _import_pretuned_runner()
+    monkeypatch.setattr(runner, "_kernel_directory", lambda _name: tmp_path)
+
+    for suffix in (
+        "cuda_sm90",
+        "cuda_sm100",
+        "cuda_sm121",
+        "rocm_gfx950",
+        "rocm_gfx942",
+    ):
+        (tmp_path / f"_helion_aot_softmax_{suffix}.py").touch()
+    (tmp_path / "_helion_aot_softmax_unrelated.py").touch()
+    # A legacy ROCm name with target features loads only on a GPU with exactly
+    # those features, so it does not count as pretuned for the arch.
+    (tmp_path / "_helion_aot_softmax_rocm_gfx90a:sramecc+:xnack-.py").touch()
+    # A sibling kernel sharing the name as a prefix keeps its own heuristics.
+    (tmp_path / "_helion_aot_softmax_bf16_cuda_sm103.py").touch()
+    (tmp_path / "_helion_aot_softmax_bf16_rocm_gfx90a.py").touch()
+    # Structural-policy files are not plain heuristics.
+    for policy in ("cuda_sm103", "rocm_gfx1100", "rocm_gfx1100:xnack-"):
+        (tmp_path / f"_helion_aot_softmax_{policy}__policy_abc.py").touch()
+    assert runner._supported_hardware("softmax") == {
+        "h100",
+        "b200",
+        "sm121",
+        "mi350x",
+        "gfx942",
+    }
+
+
+def test_runner_compute_capability_uses_rocm_base_arch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runner = _import_pretuned_runner()
+
+    def hardware(device_kind: str, compute_capability: str) -> None:
+        info = HardwareInfo(device_kind, compute_capability, "0", compute_capability)
+        monkeypatch.setattr(runner, "get_hardware_info", lambda: info)
+
+    # torch reports gfx950 as capability (9, 5), which must not become "sm95";
+    # a report with target features gives the same arch.
+    for compute_capability in ("gfx950", "gfx950:sramecc+:xnack-"):
+        hardware("rocm", compute_capability)
+        assert runner._compute_capability() == "gfx950"
+    hardware("cuda", "sm90")
+    assert runner._compute_capability() == "sm90"
+
+
 def test_kda_decode_uses_existing_tuning_surface() -> None:
     module = _import_pretuned_kernel_module("kda_decode")
     heuristic = _import_pretuned_heuristic("kda_decode")
@@ -203,13 +712,7 @@ def test_kda_decode_uses_existing_tuning_surface() -> None:
         "pretuned_kernels.megakernels.kda_decode._standalone"
     )
 
-    runner_path = PRETUNED_KERNELS_DIR / "run.py"
-    runner_spec = importlib.util.spec_from_file_location(
-        "_kda_pretuned_runner", runner_path
-    )
-    assert runner_spec is not None and runner_spec.loader is not None
-    runner = importlib.util.module_from_spec(runner_spec)
-    runner_spec.loader.exec_module(runner)
+    runner = _import_pretuned_runner()
     assert "kda_decode" in runner.KERNELS
     assert runner._supported_hardware("kda_decode") == {"b200"}
 
@@ -298,6 +801,31 @@ def test_kda_decode_uses_existing_tuning_surface() -> None:
     }
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("expected", [(2,), (0, 1, 2)])
+def test_flash_mla_reference_masks_each_query(expected: tuple[int, ...]) -> None:
+    module = _import_pretuned_kernel_module("flash_mla")
+    # Zero queries give uniform attention. Across the reversed physical pages,
+    # the last three causal prefixes average to 0/63, 64/64, and 130/65.
+    heads = module.NUM_HEADS
+    q = torch.zeros(1, len(expected), heads, module.QK_DIM, dtype=torch.bfloat16)
+    kv = torch.zeros(2, 1, module.CACHE_BLOCK_SIZE, module.QK_DIM, dtype=q.dtype)
+    kv[1, 0, -1] = 64
+    kv[0, 0, 0] = 66
+    out = module.reference(
+        {
+            "query": q,
+            "kv_cache": kv,
+            "block_tables": torch.tensor([[1, 0]], dtype=torch.int32),
+            "seq_lens": torch.tensor([65], dtype=torch.int32),
+        }
+    )
+    want = torch.tensor(expected, dtype=q.dtype).view(1, -1, 1, 1)
+    torch.testing.assert_close(
+        out, want.expand(1, len(expected), heads, module.KV_LORA_RANK), atol=0, rtol=0
+    )
+
+
 def test_flash_mla_key_keeps_context_and_pool_runtime() -> None:
     module = _import_pretuned_kernel_module("flash_mla")
     heuristic = _import_pretuned_heuristic("flash_mla")
@@ -338,6 +866,87 @@ def test_flash_mla_key_keeps_context_and_pool_runtime() -> None:
     ):
         with pytest.raises(ValueError):
             key(*changed)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+@pytest.mark.parametrize("cpp", [False, True])
+def test_flash_mla_key_infers_metadata_without_a_fake_pointer(cpp: bool) -> None:
+    # Exercise the preset key itself; the separate compiler-wide C++ fake
+    # issue is documented in KNOWN_GAPS.md (cpp-fake-mode-tile-provenance).
+    module = _import_pretuned_kernel_module("flash_mla")
+    supports_cpp = hasattr(dynamo_config, "use_cpp_fake_tensor")
+    if cpp and not supports_cpp:
+        pytest.skip("this PyTorch does not offer C++ fake tensors")
+    with (
+        dynamo_config.patch(use_cpp_fake_tensor=cpp) if supports_cpp else nullcontext(),
+        functorch_config.patch(fake_tensor_allow_unsafe_data_ptr_access=False),
+        FakeTensorMode(),
+        patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)),
+        patch.object(
+            cooperative_grid_ptx, "grid_sync_asm", return_value="ret;"
+        ) as leaf,
+    ):
+        cuda = torch.device("cuda", 0)
+        q = torch.empty((1, 1, 16, 576), dtype=torch.bfloat16, device=cuda)
+        kv = torch.empty((16, 1, 64, 576), dtype=q.dtype, device=cuda)
+        table = torch.empty((1, 1024), dtype=torch.int32, device=cuda)
+        seq = torch.empty((1,), dtype=table.dtype, device=cuda)
+        fake_args = (q, kv, table, seq, module.MLA_SCALE)
+        assert module._cute_key(*fake_args) == 1
+        preset = _import_pretuned_heuristic("flash_mla_cute")
+        assert preset.key_flash_mla_cute(*fake_args) == 1
+        config = preset.autotune_flash_mla_cute(*fake_args)
+        assert config == dict(module.flash_mla_cute.configs[0])
+        # Fake tensors exercise the actual automatic index transition without
+        # allocating a multi-gigabyte KV pool on device.
+        limit = torch.iinfo(torch.int32).max // (64 * 576)
+        for pages in (limit, limit + 1):
+            pool = kv.new_empty((pages, 1, 64, 576))
+            if pages == limit:
+                assert module._cute_key(q, pool, table, seq, module.MLA_SCALE) == 1
+            else:
+                with pytest.raises(ValueError, match="int32 indexing"):
+                    module._cute_key(q, pool, table, seq, module.MLA_SCALE)
+        with (
+            patch.object(module.flash_mla_cute.settings, "index_dtype", torch.int64),
+            pytest.raises(ValueError, match="int32 indexing"),
+        ):
+            module._cute_key(*fake_args)
+        with pytest.raises(ValueError, match="single-query"):
+            module._cute_key(q[..., :512], kv, table, seq, module.MLA_SCALE)
+        inputs = (q, kv, table, seq)
+        for i, arg in enumerate(inputs):
+            args = [*inputs]
+            args[i] = torch._neg_view(arg)
+            with pytest.raises(ValueError, match="resolved negative views"):
+                module._cute_key(*args, module.MLA_SCALE)
+        leaf.return_value = None
+        with pytest.raises(RuntimeError, match="cooperative-groups"):
+            module._cute_key(q, kv, table, seq, module.MLA_SCALE)
+
+
+@pytest.mark.cpu_only
+@onlyBackends(["cute"])
+def test_flash_mla_checks_the_grid_operation_on_first_use() -> None:
+    module = _import_pretuned_kernel_module("flash_mla")
+    toolkit = cooperative_grid_ptx._Toolkit(cooperative_grid_ptx, (), frozenset({100}))
+    with (
+        patch.object(cooperative_grid_ptx, "_toolkit", return_value=toolkit),
+        patch.object(
+            cooperative_grid_ptx, "_compile_grid_sync", return_value=None
+        ) as compile_leaf,
+    ):
+        assert cooperative_grid_ptx.grid_toolkit_installed((10, 0))
+        assert not module._cute_grid_available()
+        assert not module._cute_grid_available()
+        compile_leaf.assert_called_once_with(toolkit, 100)
+    with patch.object(
+        cooperative_grid_ptx,
+        "grid_sync_asm",
+        side_effect=cooperative_grid_ptx.GridCompilerUnavailable("NVRTC unavailable"),
+    ):
+        assert not module._cute_grid_available()
 
 
 @skipIfRefEager("tile dependencies are built only in compiled mode")
@@ -386,110 +995,35 @@ def test_deepseek_v3_tp_megakernels_compile() -> None:
         dist.destroy_process_group()
 
 
-@skipIfRefEager("tile dependencies are built only in compiled mode")
-@skipIfNotTriton("the TP4 megakernels are pinned to backend='triton'")
-def test_muse_spark_tp4_megakernels_compile() -> None:
-    if _current_compute_capability() != "sm100":
-        pytest.skip("the TP4 megakernels are pretuned for SM100")
-    lm = _import_muse_spark_module("lm_head")
-    router = _import_muse_spark_module("router")
-    moe = _import_muse_spark_module("moe_tp4")
-    from pretuned_kernels.megakernels.muse_spark._common import ExpertInputs
+def muse_experts_of(ids, out, distinct_table, expert_of) -> torch.Tensor:
+    for j in hl.tile(out.size(0), block_size=1):
+        words, counts, before, _ = distinct_table(ids[:])
+        out[j] = expert_of(words, counts, before, j.begin)
+    return out
 
-    dist.init_process_group(backend="fake", store=FakeStore(), rank=0, world_size=4)
-    try:
-        group = dist.group.WORLD
-        tokens = 16
-        f32 = {"device": DEVICE, "dtype": torch.float32}
-        u8 = {"device": DEVICE, "dtype": torch.uint8}
-        expert_inputs = ExpertInputs.zeros(tokens, DEVICE)
 
-        hidden, weight = lm.make_inputs(0, 0, tokens)
-        padded = -(-lm.VOCAB_SHARD // lm.G_BLOCK) * lm.G_BLOCK
-        lm_args = (
-            hidden,
-            weight,
-            torch.zeros((tokens, padded), **f32),
-            torch.zeros((tokens, lm.WORLD_SIZE, lm.VOCAB_SHARD), **f32),
-            group.group_name,
-            lm.WORLD_SIZE,
-            lm.LOGIT_SCALE,
-            lm.LOGIT_CAP,
-        )
+@skipIfRefEager("expert_of runs inside a compiled kernel")
+@skipIfNotTriton("the test kernel runs in the triton lane")
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_muse_spark_expert_of(index_dtype: torch.dtype) -> None:
+    from pretuned_kernels.megakernels.muse_spark import _moe
 
-        weights = router.prepare_weights(router.make_full_weights(0), 0)
-        n_local = router.EXPERT_HIDDEN // router.WORLD_SIZE
-        router_args = (
-            router.make_input(0, tokens),
-            weights.pooler,
-            weights.router.view(router.SPLIT_R, -1, router.NUM_EXPERTS),
-            weights.pre_expert_norm,
-            weights.router_bias,
-            torch.zeros((router.SPLIT_P, n_local, tokens), **f32),
-            torch.zeros((router.SPLIT_R, tokens, router.NUM_EXPERTS), **f32),
-            torch.zeros((tokens, n_local), device=DEVICE, dtype=torch.bfloat16),
-            torch.zeros((tokens, router.NUM_EXPERTS), **f32),
-            expert_inputs.fp4,
-            expert_inputs.scales,
-            expert_inputs.per_token_scale,
-            expert_inputs.packed,
-            torch.zeros((tokens, router.TOPK), device=DEVICE, dtype=torch.int32),
-            group.group_name,
-            0,
-            router.NORM_EPS,
-            router.GLOBAL_SCALE_INV,
-            router.ROUTER_MULTIPLIER,
-            router.ROUTE_SCALE,
-            router.ROUTE_EPS,
-        )
-
-        experts, hidden_size = moe.NUM_EXPERTS, moe.HIDDEN
-        local = moe.INTERMEDIATE // moe.WORLD_SIZE
-        e4m3 = torch.float8_e4m3fn
-        bank = moe.build_moe_tp4_verify_bank(
-            w13=torch.zeros((experts, 2 * local, hidden_size // 2), **u8),
-            w13_scale=torch.zeros((experts, 2 * local, hidden_size // 16), **u8).view(
-                e4m3
-            ),
-            w2=torch.zeros((experts, hidden_size, local // 2), **u8),
-            w2_scale=torch.zeros((experts, hidden_size, local // 16), **u8).view(e4m3),
-            group=group,
-        )
-        slots = tokens * moe.TOPK
-        quarter = hidden_size // moe.WORLD_SIZE
-        alphas = torch.ones((experts,), **f32)
-        moe_args = (
-            bank.weights,
-            bank.weights2,
-            bank.scales,
-            expert_inputs.fp4,
-            expert_inputs.scales.view(torch.uint8).reshape(moe.MOE_TOKENS, -1),
-            expert_inputs.per_token_scale,
-            expert_inputs.packed,
-            expert_inputs.packed.view(-1),
-            alphas,
-            alphas,
-            alphas,
-            torch.zeros((slots, moe.MOE_TOKENS, moe.INTERMEDIATE // 2), **u8),
-            torch.zeros((slots, moe.MOE_TOKENS, moe.INTERMEDIATE // 16), **u8),
-            torch.zeros((slots, quarter), device=DEVICE, dtype=torch.bfloat16),
-            torch.zeros((slots, quarter // moe.TILE_M), **f32),
-            torch.ones((hidden_size,), device=DEVICE, dtype=torch.bfloat16),
-            torch.zeros((tokens, hidden_size), device=DEVICE, dtype=torch.bfloat16),
-            group.group_name,
-            0,
-            moe.WORLD_SIZE,
-            moe.NORM_EPS,
-        )
-
-        for kernel, args in (
-            (lm.muse_spark_lm_head, lm_args),
-            (router.muse_spark_router, router_args),
-            (moe.muse_spark_moe_tp4, moe_args),
-        ):
-            kernel.bind(args).to_triton_code(kernel.configs[0])
-    finally:
-        dist.destroy_process_group()
+    kernel = helion.kernel(
+        muse_experts_of,
+        config=helion.Config(block_sizes=[]),
+        index_dtype=index_dtype,
+        static_shapes=True,
+    )
+    # Experts in every bitmap word, the top bit of the last one included. The
+    # 128 ids (a power of two) load unmasked: a masked slot would read expert 0.
+    ids = torch.tensor(
+        [3, 31, 32, 40, 63, 64, 100, 128, 160, 200, 224, 250, 255] * 9 + [5] * 11,
+        device=DEVICE,
+        dtype=torch.int32,
+    )
+    expected = torch.unique(ids)
+    out = kernel(ids, torch.zeros_like(expected), _moe.distinct_table, _moe.expert_of)
+    torch.testing.assert_close(out, expected)
 
 
 @skipIfRefEager("tile dependencies are built only in compiled mode")
@@ -562,10 +1096,26 @@ def test_muse_spark_moe_ep4_compiles() -> None:
     "name", ["deepseek_v3_moe_nvfp4_tp", "deepseek_v3_attention_nvfp4_tp"]
 )
 def test_deepseek_v3_tp_megakernels_run_on_four_ranks(name: str) -> None:
+    # main() checks every rank's output against the matched references.
+    if not importlib.util.find_spec("vllm"):
+        pytest.skip(f"{name}'s references need vLLM")
+    _run_on_four_ranks(name)
+
+
+def _run_on_four_ranks(
+    name: str, *args: str, directory: Path | None = None, needs: Sequence[str] = ()
+) -> None:
+    """Run the module's __main__ on four ranks (torchrun), with ``args``; skip
+    unless the modules it imports (``needs``) import."""
     _require_four_sm100_gpus()
     if _under_xdist():
         pytest.skip("four-rank runs need every local GPU")
-    # main() checks every rank's output against the matched references.
+    for module in needs:
+        try:
+            importlib.import_module(module)
+        except ImportError:
+            pytest.skip(f"the check imports {module}")
+    directory = directory or _pretuned_kernel_directory(name)
     subprocess.run(
         [
             sys.executable,
@@ -573,7 +1123,8 @@ def test_deepseek_v3_tp_megakernels_run_on_four_ranks(name: str) -> None:
             "torch.distributed.run",
             "--standalone",
             "--nproc-per-node=4",
-            str(_pretuned_kernel_directory(name) / f"{name}.py"),
+            str(directory / f"{name}.py"),
+            *args,
         ],
         env={
             **os.environ,
@@ -586,39 +1137,123 @@ def test_deepseek_v3_tp_megakernels_run_on_four_ranks(name: str) -> None:
 
 @pytest.mark.slow
 @skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+def test_deepseek_v3_tp_verify_megakernel_checks_on_four_ranks() -> None:
+    # correctness_check() compares every rank with the single-GPU verify kernel.
+    _run_on_four_ranks("deepseek_v3_moe_nvfp4_tp_verify")
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the Muse Spark megakernels are pinned to Triton and Gluon")
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("name", ["layer", "lm_head", "moe_ep4"])
+def test_muse_spark_megakernels_check_on_four_ranks(name: str) -> None:
+    if name in ("layer", "lm_head") and not supports_gluon():
+        pytest.skip(f"the gluon backend needs {GLUON_REQUIREMENT}")
+    if name != "lm_head" and not importlib.util.find_spec("flashinfer"):
+        pytest.skip("the check lays its expert weights out with FlashInfer")
+    # --check runs only the FP64 checks, so sglang is not needed.
+    _run_on_four_ranks(
+        name, "--check", directory=PRETUNED_KERNELS_DIR / "megakernels" / "muse_spark"
+    )
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
 @pytest.mark.timeout(1800)
 @pytest.mark.parametrize(
     "name",
     [
-        "router",
-        "lm_head",
-        "moe_tp4",
-        "moe_ep4",
+        "qwen3_5_moe_tp4",
+        "qwen3_5_gdn_mixer_tp4",
+        "qwen3_5_attn_mixer_tp4",
+        "qwen3_5_layer_tp4",
     ],
 )
-def test_muse_spark_megakernels_check_on_four_ranks(name: str) -> None:
-    _require_four_sm100_gpus()
-    if _under_xdist():
-        pytest.skip("four-rank runs need every local GPU")
-    if name.startswith("moe_") and not importlib.util.find_spec("flashinfer"):
-        pytest.skip("the MoE check lays its weights out with FlashInfer")
-    # --check runs only the FP64 checks, so sglang is not needed.
-    subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "torch.distributed.run",
-            "--standalone",
-            "--nproc-per-node=4",
-            str(PRETUNED_KERNELS_DIR / "megakernels" / "muse_spark" / f"{name}.py"),
-            "--check",
+def test_qwen3_5_megakernels_check_on_four_ranks(name: str) -> None:
+    # The MoE checks against a torch reference and the merged layer against the
+    # standalone kernels; the mixers check every stage against SGLang's kernels
+    # (module paths of its 2026-10-20 operator regroup), the attention also
+    # against FlashInfer's.
+    ops = "sglang.kernels.ops."
+    quant = ops + "quantization.fp8_kernel"
+    needs = {
+        "qwen3_5_gdn_mixer_tp4": [
+            ops + "mamba.causal_conv1d_triton",
+            ops + "attention.linear.gdn_replayssm_spec_decode",
+            ops + "attention.fla.layernorm_gated",
+            quant,
         ],
-        env={
-            **os.environ,
-            "PYTHONPATH": str(PRETUNED_KERNELS_DIR.parent),
-            "NVSHMEM_DISABLE_CUDA_VMM": "1",
-        },
-        check=True,
+        "qwen3_5_attn_mixer_tp4": [
+            "sglang.srt.layers.rotary_embedding",
+            "sglang.srt.layers.quantization.utils",
+            ops + "attention.fused_qk_rmsnorm_rope_gate",
+            ops + "kvcache.fused_fp8_qkv_kv_cache",
+            ops + "elementwise.elementwise",
+            "flashinfer",
+            quant,
+        ],
+    }
+    _run_on_four_ranks(name, "--check", needs=needs.get(name, ()))
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "glm5_3_moe_tp4",
+        "glm5_3_attn_front_tp4",
+        "glm5_3_attn_out_tp4",
+        "glm5_3_indexer_tp4",
+        "glm5_3_draft_eh_tp4",
+        "glm5_3_lm_head_tp4",
+    ],
+)
+def test_glm5_3_megakernels_check_on_four_ranks(name: str) -> None:
+    # Each check compares every rank with its torch reference (FP64 for the LM
+    # head) at every served window, and a second launch bitwise.
+    _run_on_four_ranks(
+        name, "--check", directory=PRETUNED_KERNELS_DIR / "megakernels" / "glm5_3_tp4"
+    )
+
+
+@pytest.mark.slow
+@skipIfRefEager("Pretuned kernels use AOT; ref-eager bypasses heuristic logic.")
+@skipIfNotTriton("the gluon tests run in the triton lane")
+@skipUnlessGluon()
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(
+    "name",
+    [
+        "kda_tp4",
+        "mla_frontidx_tp4",
+        "mla_out_tp4",
+        "moe_tp4",
+        "dense_tp4",
+        "mla_front_tp4",
+        "mtp_eh_tp4",
+        "mtp_attn_out_tp4",
+        "mtp_moe_tp4",
+        "mtp_lm_head_tp4",
+    ],
+)
+def test_glm5_3_flash_megakernels_check_on_four_ranks(name: str) -> None:
+    # Each check compares every rank with its torch reference on synthetic
+    # weights (FP64 for the LM head; the mHC tails all-reduce rank-dependent
+    # partials) and repeats a launch for the same bits.
+    _run_on_four_ranks(
+        name,
+        "--check",
+        directory=PRETUNED_KERNELS_DIR / "megakernels" / "glm5_3_flash_tp4",
     )
 
 
@@ -1020,6 +1655,11 @@ _GEOMEAN_NOISE_BAND = 0.10
 # The SM100 megakernels pass backend="triton" to their decorator, so a cute run
 # would repeat the Triton run.
 _PINNED_TO_TRITON = "megakernel is pinned to backend='triton'"
+# The spec-decode verify megakernels pass backend="gluon"; the gluon tests run in
+# the triton lane.
+_PINNED_TO_GLUON = "megakernel is pinned to backend='gluon'"
+# The speculative-decoding windows the verify megakernels are pretuned for.
+_VERIFY_TOKENS = (8, 16)
 
 
 @onlyBackends(["triton", "cute"])
@@ -1195,6 +1835,115 @@ class TestPretunedKernelsCorrectness(TestCase):
             self.skipTest("gpt_oss_moe correctness requires vLLM with FlashInfer.")
         module.correctness_check()
 
+    @onlyBackends(["cute"])
+    def test_flash_mla_cute_pretuned(self) -> None:
+        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
+            self.skipTest("requires an SM100 device")
+        module = _import_pretuned_kernel_module("flash_mla")
+        kernel = module.flash_mla_cute
+        self.assertIs(kernel.fn, module.flash_mla.fn)
+        if not module._cute_grid_available():
+            requirement = cooperative_grid_ptx.grid_sync_requirement((10, 0))
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail(f"SM100 CuTe CI must run the MLA preset: {requirement}")
+            self.skipTest(requirement)
+        # 513 pages require repeated softmax updates within a split. Within
+        # each page, the nine 64-column QK panels wrap the eight-stage ring.
+        data = module._make_inputs(32769, seed=41)
+        args = module._kernel_args(data)
+        # The same graph and pointers must observe new page IDs and the new
+        # live length. The CuTe preset must never cache them in the config key.
+        kernel(*args)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = kernel(*args)
+        graph.replay()
+        torch.testing.assert_close(
+            output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
+        )
+        table = data["block_tables"]
+        table.copy_(table.roll(1, 1))
+        table[0, 0] = -1
+        table[0, 1] = -data["kv_cache"].shape[0]
+        # Both signed page IDs are live at 65 tokens; only the first is live
+        # at 31. These replays use the same graph and storage addresses.
+        for length in (65, 31):
+            data["seq_lens"].fill_(length)
+            graph.replay()
+            torch.testing.assert_close(
+                output.float(), module.reference(data).float(), atol=0.02, rtol=0.05
+            )
+        with self.assertRaisesRegex(ValueError, "single-query"):
+            kernel.bind((args[0].expand(1, 2, -1, -1), *args[1:]))
+        query = data["query"]
+        offset_query = query.new_empty(query.numel() + 1)[1:].view_as(query)
+        with self.assertRaisesRegex(ValueError, "16-byte aligned"):
+            kernel.bind((offset_query, *args[1:]))
+        # The lazy and materialized negatives have equal logical values but
+        # different storage values. A warm eager bind may only use the latter.
+        for i in (0, 1):
+            lazy = list(args)
+            lazy[i] = torch._neg_view(args[i])
+            with self.assertRaisesRegex(ValueError, "resolved negative views"):
+                kernel(*lazy)
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_flash_mla_cute_compiled_alignment(self) -> None:
+        if (
+            not is_cuda()
+            or torch.cuda.get_device_capability() != (10, 0)
+            or not supports_torch_compile_template_lowering()
+        ):
+            self.skipTest("requires SM100 and torch.compile template lowering")
+        module = _import_pretuned_kernel_module("flash_mla")
+        if not module._cute_grid_available():
+            self.skipTest("requires matching NVRTC and cooperative-groups headers")
+        data = module._make_inputs(65, seed=41)
+        args = module._kernel_args(data)
+        expected = module.reference(data).float()
+        eager = torch.compile(module.flash_mla_cute, backend="eager", fullgraph=True)
+        # Exercise the copying policy even if this installation normally asks
+        # Inductor to assert alignment instead. Older versions always copy.
+        options = (
+            {"alignment_asserts_inputs": False}
+            if hasattr(inductor_config, "alignment_asserts_inputs")
+            else {}
+        )
+        compiled = torch.compile(module.flash_mla_cute, fullgraph=True, options=options)
+        for run in (eager, compiled):
+            torch.testing.assert_close(
+                run(*args).float(), expected, atol=0.02, rtol=0.05
+            )
+
+        for name in ("query", "kv_cache"):
+            src = data[name]
+            lazy_args = module._kernel_args({**data, name: torch._neg_view(src)})
+            for run in (eager, compiled):
+                with self.assertRaisesRegex(
+                    (ValueError, RuntimeError), "resolved negative views"
+                ):
+                    run(*lazy_args)
+            shifted = src.new_empty(src.numel() + 1)[1:].view_as(src)
+            shifted.copy_(-src)
+            changed = {**data, name: shifted}
+            actual_args = module._kernel_args(changed)
+            other = module.reference(changed).float()
+            self.assertFalse(torch.equal(expected, other))
+            # An unallocated operand does not exempt the other (real) pointer.
+            counterpart = 1 if name == "query" else 0
+            mixed = list(actual_args)
+            mixed[counterpart] = FakeTensorMode().from_tensor(args[counterpart])
+            with self.assertRaisesRegex(ValueError, "16-byte aligned"):
+                module._cute_key(*mixed)
+            # Eager dispatch checks the caller's pointer. The default
+            # Inductor graph realigns its input before the generated launch.
+            with self.assertRaisesRegex(ValueError, "16-byte aligned"):
+                eager(*actual_args)
+            torch.testing.assert_close(
+                compiled(*actual_args).float(), other, atol=0.02, rtol=0.05
+            )
+
     @pytest.mark.timeout(600)
     @skipIfCute(_PINNED_TO_TRITON)
     def test_flash_mla(self):
@@ -1205,13 +1954,11 @@ class TestPretunedKernelsCorrectness(TestCase):
             self.skipTest("flash_mla correctness requires FlashInfer.")
         module.correctness_check()
 
-    @pytest.mark.timeout(600)
-    @skipIfCute(_PINNED_TO_TRITON)
-    def test_muse_spark_swa(self):
-        if not is_cuda() or torch.cuda.get_device_capability() != (10, 0):
-            self.skipTest("muse_spark_swa is pretuned for NVIDIA SM100.")
-        # The FP64 check needs no sglang; only main()'s baseline does.
-        module = _import_muse_spark_module("swa")
+    @skipIfCute("mxfp8_gemm is pinned to backend='triton'; see mxfp8_gemm_cute")
+    def test_mxfp8_gemm(self):
+        if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("mxfp8_gemm is pretuned for NVIDIA SM100.")
+        module = _import_pretuned_kernel_module("mxfp8_gemm")
         module.correctness_check()
 
     @pytest.mark.timeout(900)
@@ -1223,6 +1970,79 @@ class TestPretunedKernelsCorrectness(TestCase):
         if not module.has_vllm():
             self.skipTest("deepseek_v3_moe_nvfp4 correctness requires vLLM.")
         module.correctness_check()
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_llama32_1b_verify_layer_bf16(self):
+        # The FP32 PyTorch reference needs no vLLM.
+        module = _import_pretuned_kernel_module("llama32_1b_verify_layer_bf16")
+        for tokens in _VERIFY_TOKENS:
+            module.correctness_check(tokens)
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_qwen3_verify_layer_bf16(self):
+        module = _import_pretuned_kernel_module("qwen3_verify_layer_bf16")
+        for tokens in _VERIFY_TOKENS:
+            module.correctness_check(tokens)
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_deepseek_v3_moe_nvfp4_verify(self):
+        module = _import_pretuned_kernel_module("deepseek_v3_moe_nvfp4_verify")
+        for tokens in _VERIFY_TOKENS:
+            module.correctness_check(tokens)
+
+    def test_mxfp8_reference_decodes_e8m0(self) -> None:
+        """The MXFP8 GEMMs' reference reads a scale byte e as 2**(e - 127),
+        and 255 as NaN (E8M0)."""
+        module = _import_pretuned_kernel_module("mxfp8_gemm")
+        ones = torch.ones(1, 32, dtype=torch.float8_e4m3fn)
+        for byte, expected in ((126, 16.0), (128, 64.0), (255, math.nan)):
+            with self.subTest(byte=byte):
+                result = module.reference_mxfp8_gemm(
+                    ones,
+                    ones,
+                    torch.tensor([[byte]], dtype=torch.uint8),
+                    torch.tensor([[127]], dtype=torch.uint8),
+                )
+                torch.testing.assert_close(
+                    result.float(), torch.tensor([[expected]]), equal_nan=True
+                )
+
+    def _run_gpt_oss_check(self, name: str) -> None:
+        # The FP32 PyTorch reference needs neither SGLang nor a checkpoint.
+        if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest(f"{name} is pretuned for NVIDIA SM100.")
+        _import_pretuned_kernel_module(name).correctness_check()
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_gpt_oss_decode_layer(self):
+        self._run_gpt_oss_check("gpt_oss_decode_layer")
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_gpt_oss_verify_layer(self):
+        self._run_gpt_oss_check("gpt_oss_verify_layer")
+
+    @pytest.mark.slow
+    @pytest.mark.timeout(900)
+    @skipIfCute(_PINNED_TO_GLUON)
+    @skipUnlessGluon()
+    def test_kda_mtp_verify(self):
+        # T=8 only; the FP32 PyTorch reference needs no SGLang.
+        _import_pretuned_kernel_module("kda_mtp_verify").correctness_check()
 
 
 @onlyBackends(["cute"])
@@ -1268,13 +2088,215 @@ class TestPretunedCuteCodegen(TestCase):
     def test_interleaved_swiglu(self) -> None:
         self._run_tcgen05_fragment_epilogue_correctness("interleaved_swiglu")
 
-    def test_tcgen05_fragment_epilogues_are_registered_for_b200(self) -> None:
-        path = PRETUNED_KERNELS_DIR / "run.py"
-        spec = importlib.util.spec_from_file_location("_pretuned_runner", path)
-        assert spec is not None and spec.loader is not None
-        runner = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(runner)
-        for name in ("projection_rotary", "interleaved_swiglu"):
+    def test_mxfp8_gemm_cute(self) -> None:
+        if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
+        module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
+        module.correctness_check()
+
+    def test_mxfp8_gemm_cute_untuned_small_k(self) -> None:
+        """An untuned shape takes the nearest tuned config, which loads its
+        scales through a TMA that cannot map the one scale word per row of
+        a K of at most 128: such a shape gets the config without it."""
+        if not is_cuda() or torch.cuda.get_device_capability()[0] != 10:
+            self.skipTest("mxfp8_gemm_cute is pretuned for NVIDIA SM100.")
+        module = _import_pretuned_kernel_module("mxfp8_gemm_cute")
+        module.correctness_check([(128, 256, 128), (8, 512, 96)])
+
+    @onlyBackends(["cute"])
+    def test_norm_bwd_cute(self) -> None:
+        """The norm backward entries run their examples' kernels with the
+        configs of their tables: an input of the table does not search."""
+        _skip_unless_sm100(self)
+        for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
+            with self.subTest(name=name):
+                module = _import_pretuned_kernel_module(name)
+                kernel = getattr(module, name)
+                kernel.reset()
+                searched = AssertionError("an input of the table searched")
+                with patch.object(
+                    module._example_kernel, "default_autotuner_fn", side_effect=searched
+                ):
+                    module.correctness_check()
+                (bound,) = kernel._bound_kernels.values()
+                # The smallest input's config has the kernel sum its rows.
+                self.assertEqual(
+                    bound._config.config["cute_host_paired_sum"], "epilogue"
+                )
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_norm_bwd_cute_at_the_other_inputs(self) -> None:
+        """Every config of the norm backward tables compiles and computes the
+        gradients of its input (``main()`` times the configs without checking
+        them): the inputs after the smallest, which test_norm_bwd_cute runs."""
+        _skip_unless_sm100(self)
+        for name in ("layer_norm_bwd_cute", "rms_norm_bwd_cute"):
+            module = _import_pretuned_kernel_module(name)
+            kernel = getattr(module, name)
+            heuristic = _import_pretuned_heuristic(name)
+            table = dict(
+                zip(
+                    getattr(heuristic, f"_KEYS_{name}"),
+                    getattr(heuristic, f"_CONFIGS_{name}"),
+                    strict=True,
+                )
+            )
+            searched = AssertionError("an input of the table searched")
+            with patch.object(
+                module._example_kernel, "default_autotuner_fn", side_effect=searched
+            ):
+                for shape in module.SHAPES[1:]:
+                    with self.subTest(name=name, shape=shape):
+                        module.correctness_check([shape])
+            # The kernel that an input bound has that input's config.
+            bound_configs = {
+                tuple(map(int, bound.fake_args[1].shape)): bound._config
+                for bound in kernel._bound_kernels.values()
+            }
+            for shape in module.SHAPES[1:]:
+                with self.subTest(name=name, shape=shape):
+                    self.assertEqual(
+                        bound_configs[shape], helion.Config.from_dict(table[shape])
+                    )
+
+    @onlyBackends(["cute"])
+    def test_norm_bwd_cute_other_tensors_of_a_tuned_shape(self) -> None:
+        """Tensors of a tuned shape that are not the benchmark's compute their
+        gradients as well, with the config that the search gives the entry: a
+        transposed ``x``, which the heuristic's key leaves out, and data that
+        starts off a 16-byte boundary, which the key takes and the backend
+        declines the table's config for (when this test was written)."""
+        _skip_unless_sm100(self)
+        name = "rms_norm_bwd_cute"
+        module = _import_pretuned_kernel_module(name)
+        # An entry of the test's own, so that its bindings are not the
+        # module's: no table config is compiled here.
+        kernel = module._example_kernel.pretuned_cute_kernel(
+            import_example("rms_norm").rms_norm_bwd,
+            PRETUNED_KERNELS_DIR / name / f"{name}.py",
+        )
+        shape = module.SHAPES[0]
+        leaf, weight = module._inputs(shape)
+        with torch.no_grad():
+            weight.uniform_()
+        grad_out = 0.1 * torch.randn_like(leaf)
+        expected = torch.autograd.grad(
+            module._rms_norm_torch(leaf, weight), (leaf, weight), grad_out
+        )
+        x = leaf.detach()
+        rsqrt = module._inverse_rms(x)
+
+        def shifted(tensor: torch.Tensor) -> torch.Tensor:
+            # Contiguous, one element into its buffer.
+            view = tensor.new_empty(tensor.numel() + 1)[1:].view_as(tensor)
+            return view.copy_(tensor)
+
+        searches = []
+
+        def search(bound: object, args: object, **options: object) -> object:
+            # (The kernel's default config stands in for a search's choice.)
+            searches.append(args)
+            default = bound.config_spec.default_config()  # type: ignore[attr-defined]
+            return SimpleNamespace(autotune=lambda *, skip_cache=False: default)
+
+        with (
+            patch.object(module._example_kernel, "default_autotuner_fn", search),
+            torch.no_grad(),
+        ):
+            actual = kernel(grad_out, x.T.contiguous().T, weight, rsqrt)
+            self.assertEqual(len(searches), 1)
+            for got, want in zip(actual, expected, strict=True):
+                torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+            actual = kernel(shifted(grad_out), shifted(x), weight, rsqrt)
+            for got, want in zip(actual, expected, strict=True):
+                torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute(self) -> None:
+        """The gather_gemv entry runs its example's kernel with the config of
+        its table: an input of the table does not search."""
+        _skip_unless_sm100(self)
+        name = "gather_gemv_cute"
+        module = _import_pretuned_kernel_module(name)
+        heuristic = _import_pretuned_heuristic(name)
+        kernel = module.gather_gemv_cute
+        kernel.reset()
+        searched = AssertionError("an input of the table searched")
+        with patch.object(
+            module._example_kernel, "default_autotuner_fn", side_effect=searched
+        ):
+            module.correctness_check()
+        (bound,) = kernel._bound_kernels.values()
+        self.assertEqual(
+            bound._config,
+            helion.Config.from_dict(heuristic._CONFIGS_gather_gemv_cute[0]),
+        )
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute_at_the_other_inputs(self) -> None:
+        """Every config of the gather_gemv table compiles and computes the
+        result of its input (``main()`` times the configs on weights of
+        zeros): the inputs after the smallest, which test_gather_gemv_cute
+        runs.  The largest takes 2 GiB of weights and as much again for the
+        reference of one gathered matrix."""
+        _skip_unless_sm100(self)
+        name = "gather_gemv_cute"
+        module = _import_pretuned_kernel_module(name)
+        heuristic = _import_pretuned_heuristic(name)
+        kernel = module.gather_gemv_cute
+        table = dict(
+            zip(
+                heuristic._KEYS_gather_gemv_cute,
+                heuristic._CONFIGS_gather_gemv_cute,
+                strict=True,
+            )
+        )
+        searched = AssertionError("an input of the table searched")
+        with patch.object(
+            module._example_kernel, "default_autotuner_fn", side_effect=searched
+        ):
+            for size in module.SHAPES[1:]:
+                with self.subTest(size=size):
+                    module.correctness_check([size])
+        # The kernel that an input bound has that input's config.
+        bound_configs = {
+            int(bound.fake_args[2].shape[0]): bound._config
+            for bound in kernel._bound_kernels.values()
+        }
+        for size in module.SHAPES[1:]:
+            with self.subTest(size=size):
+                self.assertEqual(
+                    bound_configs[size], helion.Config.from_dict(table[size])
+                )
+
+    @pytest.mark.slow
+    @onlyBackends(["cute"])
+    def test_gather_gemv_cute_triton_baseline(self) -> None:
+        """The baseline of the gather_gemv entry on the Triton backend, which
+        only ``main()`` runs, compiles with each of its checked-in configs and
+        computes the result of its input."""
+        _skip_unless_sm100(self)
+        module = _import_pretuned_kernel_module("gather_gemv_cute")
+        for size in module.SHAPES:
+            with self.subTest(size=size):
+                args, expected = module._random_case(size)
+                baseline = module._helion_triton(size)
+                module._assert_close(baseline(*args), expected)
+                (bound,) = baseline._bound_kernels.values()
+                self.assertEqual(
+                    bound._config, helion.Config(**module._TRITON_CONFIGS[size])
+                )
+
+    def test_b200_kernels_are_registered(self) -> None:
+        runner = _import_pretuned_runner()
+        for name in (
+            "projection_rotary",
+            "interleaved_swiglu",
+            "mxfp8_gemm",
+            "mxfp8_gemm_cute",
+        ):
             with self.subTest(name=name):
                 self.assertIn(name, runner.KERNELS)
                 self.assertEqual(runner._supported_hardware(name), {"b200"})

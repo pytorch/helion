@@ -86,7 +86,10 @@ def _tensor_storage_disjoint_prepared_guard(
     span is read once and every pair is re-evaluated against its pinned
     entry.  A pair the classifier proved disjoint through differing devices
     may be rejected here (the spans are compared regardless), which only
-    costs a fallback to the full dispatch path.
+    costs a fallback to the full dispatch path.  A pair's spans are compared
+    before either is asked whether it is empty: every call evaluates the
+    predicate of every pair, and two storages that hold elements apart are
+    the common answer.
     """
     namespace: dict[str, object] = {}
     lines = ["def guard(args):"]
@@ -106,8 +109,8 @@ def _tensor_storage_disjoint_prepared_guard(
         strict=True,
     ):
         predicate = (
-            f"(start_{left} == end_{left} or start_{right} == end_{right}"
-            f" or end_{left} <= start_{right} or end_{right} <= start_{left})"
+            f"(end_{left} <= start_{right} or end_{right} <= start_{left}"
+            f" or start_{left} == end_{left} or start_{right} == end_{right})"
         )
         conditions.append(predicate if disjoint else f"not {predicate}")
     lines.append(f"    return {' and '.join(conditions) or 'True'}")

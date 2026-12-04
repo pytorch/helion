@@ -38,8 +38,12 @@ from torch.fx import Node
 
 from ....._utils import prev_power_of_2
 from .....autotuner.config_spec import _CUTE_LANE_UNROLL_CHOICES
+from .....autotuner.config_spec import _CUTE_VECTOR_WIDTH_CHOICES
 from .....autotuner.config_spec import SIZED_REDUCTION_CATEGORIES
 from .....autotuner.config_spec import get_valid_eviction_policies
+from .....exc import InvalidConfig
+from .....language._gelu_tanh_approx import _gelu_erf
+from .....language._gelu_tanh_approx import _gelu_tanh_approx
 from .....language._tracing_ops import _host_tensor
 from .....language.inline_asm_ops import inline_asm_elementwise
 from .....language.memory_ops import load as language_load
@@ -50,6 +54,7 @@ from ....autotuner_heuristics.common import dedupe_configs
 from ....autotuner_heuristics.common import is_canonical_row_reduction
 from ....autotuner_heuristics.common import op_name_parts
 from ....autotuner_heuristics.registry import AutotunerHeuristic
+from ....compile_environment import CompileEnvironment
 from ....compile_environment import ConfigValueExpression
 from ....compile_environment import FixedBlockSizeSource
 from ....compile_environment import _symint_sympy_expr
@@ -57,10 +62,16 @@ from ....compile_environment import _to_sympy
 from ....loop_dependency_checker import _storage_ids
 from ....loop_dependency_checker import graph_memory_access_storage_ids
 from ....loop_dependency_checker import intra_loop_raw_reread_block_ids
+from ....loop_dependency_checker import memory_write_target
+from ....loop_dependency_checker import opaque_access_target
+from ....loop_dependency_checker import reaches_through_pointers
+from ....runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from ....utils import compute_slice_size
 from ....utils import normalize_slice
+from ... import flat_gather_lane
 from ... import jam_grid_lanes
 from ... import target_facts
+from ...analysis.match_common import node_tensor
 from ...cutedsl_compat import cp_async_supported
 from ...cutedsl_compat import tcgen05_runtime_n_ptx_compatible
 from ...cutedsl_compat import warn_tcgen05_runtime_n_ptx_fallback
@@ -69,6 +80,7 @@ from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import _tile_index_block
 from ...flat_gather_lane import row_is_multiple_of
 from ...fuse_two_pass_loads import FORWARDED_DTYPES
+from ...grouped_d_shift import d_shift_searched
 from ...grouped_full_coverage import FULL_COVERAGE_PIPELINES
 from ...grouped_full_coverage import full_coverage_index_domain
 from ...grouped_full_coverage import full_coverage_pipeline_supported
@@ -96,8 +108,11 @@ from ...mma_support import cute_fp32_dot_uses_tf32
 from ...packed_matmul import contraction_axis_for_fact
 from ...pdl_release import CUTE_PDL_SPREAD_KEY
 from ...reduction_lanes import WARP_THREADS
+from ...reduction_lanes import fit_reduction_threads
 from ...reduction_lanes import walks_live_lanes
 from ...register_tile_admission import register_tile_reduction_levels
+from ...staged_stores import INDEX_LIMIT
+from ...staged_stores import PACKET_BYTES
 from ...strategies import TCGEN05_L2_SWIZZLE_SIZE_CONFIG_KEY
 from ...strategies import TCGEN05_PERSISTENCE_MODEL_CONFIG_KEY
 from ...strategies import TCGEN05_STRATEGY_CONFIG_KEY
@@ -165,6 +180,7 @@ from ..config_keys import _cute_chunk_recurrence_config_is_safe
 from ..flash_surface import cute_flash_gated_seed_configs
 from ..flash_surface import cute_flash_seed_configs
 from ..flash_surface import pdl_searched
+from ..search_surface import cute_lane_carry_row
 from ..search_surface import cute_lone_row_reduction
 from ..search_surface import enable_cute_affine_scan_search
 from ..search_surface import enable_cute_async_load_pipeline
@@ -175,6 +191,13 @@ from ..search_surface import enable_cute_gdn_recurrence_search
 from ..search_surface import enable_cute_packet_prefetch
 from ..search_surface import enable_cute_proven_bounds
 from ..search_surface import enable_cute_topk_search
+from ..search_surface import extremum_packet_loads
+from ..search_surface import fmnmx_extrema_offered
+from ..search_surface import guarded_lanes_offered
+from ..search_surface import loads_gather_along
+from ..search_surface import loads_take_packets
+from ..search_surface import packet_tile_storage_order
+from ..search_surface import predicated_element_loads_offered
 
 log = logging.getLogger(__name__)
 
@@ -191,7 +214,6 @@ if TYPE_CHECKING:
     from .....autotuner.config_spec import PointwiseElementwiseFact
     from .....autotuner.config_spec import ReductionLoopSpec
     from ....autotuner_heuristics.registry import CompilerHeuristicSpecializationFact
-    from ....compile_environment import CompileEnvironment
     from ....device_ir import DeviceIR
     from ...cute_mma import Tcgen05GroupedWorklistAnalysis
     from ...gdn_recurrence import GdnRecurrenceGeometry
@@ -780,6 +802,12 @@ class CuteAsyncStateLoadHeuristic(AutotunerHeuristic):
         return Config.from_dict(values)
 
 
+def _loads_32_byte_packets(spec: ConfigSpec) -> bool:
+    """Whether the target loads a 32-byte packet in one instruction (sm_100
+    and later); an unknown target does not."""
+    return (spec.target_device_capability or (0, 0)) >= (10, 0)
+
+
 def _cute_static_block_extent(env: CompileEnvironment, block_id: int) -> int | None:
     size = env.block_sizes[block_id].size
     if not isinstance(size, (int, torch.SymInt)):
@@ -820,6 +848,21 @@ def _cute_seed_vec_width(
     )
 
 
+def _has_one_sized_reduction_loop(spec: ConfigSpec) -> bool:
+    """One reduction loop that carries a sized reduction, and no matmul.
+
+    The loop must carry a reduction: a pointwise kernel's rollable full
+    slice (rope's half dim) registers a reduction loop too, and one row per
+    CTA is the wrong family for it."""
+    if len(spec.reduction_loops) != 1 or spec.matmul_facts:
+        return False
+    fact = spec.reduction_kernel_fact
+    return fact is not None and any(
+        descriptor.category in SIZED_REDUCTION_CATEGORIES
+        for descriptor in fact.reductions
+    )
+
+
 def _is_row_reduction_over_tiles(env: CompileEnvironment) -> bool:
     """A row reduction whose rows are indexed by several tile axes.
 
@@ -830,23 +873,117 @@ def _is_row_reduction_over_tiles(env: CompileEnvironment) -> bool:
     canonical form.  CuTe-only: the Triton heuristics keep the shared gate.
     """
     spec = env.config_spec
-    if len(spec.block_sizes) < 2 or len(spec.reduction_loops) != 1:
-        return False
-    if spec.matmul_facts:
-        return False
-    # The loop must carry a reduction: a pointwise kernel's rollable full
-    # slice (rope's half dim) registers a reduction loop too, and one row
-    # per CTA is the wrong family for it.
-    fact = spec.reduction_kernel_fact
-    if fact is None or not any(
-        descriptor.category in SIZED_REDUCTION_CATEGORIES
-        for descriptor in fact.reductions
-    ):
+    if len(spec.block_sizes) < 2 or not _has_one_sized_reduction_loop(spec):
         return False
     return all(
         max(bs_spec.min_size, bs_spec.autotuner_min) <= 1
         for bs_spec in spec.block_sizes
     )
+
+
+def _row_tile_groups(
+    env: CompileEnvironment, device_ir: DeviceIR, row: int | None = None
+) -> list[list[int]] | None:
+    """The block sizes that tile the rows of the kernel's reduction loop, or
+    ``None`` when the row heuristics' layouts do not fit the kernel.  One
+    list per root loop over the rows (one for loops that share their block
+    sizes), as block ids from the outermost tile axis to the innermost.
+
+    The row heuristics seed layouts of one row: rows per CTA on the block
+    sizes, and threads, packets and loop trips on the loop's block.
+    ``is_canonical_row_reduction`` and ``_is_row_reduction_over_tiles`` count
+    block sizes and reduction loops, which two kinds of kernel pass whose
+    rows the layouts do not fit:
+
+    * A kernel that reduces a second block (a half row ``x[tile, :half]``
+      beside the whole row, the rows of a second tensor of another width).
+      A graph rolls one reduction dim
+      (``DeviceIR.register_rollable_reductions``), so the second block has no
+      loop and stays persistent beside the row, where the lowering refuses
+      the row layouts: it finds no single owner for the stores that follow
+      the second reduction and no schedule for a reduction nested in the
+      row's lanes.
+    * A kernel with a block size that is no tile axis of the rows: an
+      ``hl.tile`` device loop nested in the row loop, the tile of a root
+      loop that neither reduces nor sweeps the rows, a registered block size
+      that a second loop uses over another extent.  The seeds set every
+      block size to one "row" per CTA.  So every block size is a tile axis
+      of a root loop over the rows, one that reduces rows of that width or
+      sweeps them (the graphs that roll the row's block:
+      ``DeviceIR.rolled_reductions``), and two such loops share no block
+      size unless they have the same ones in the same order.  A loop over
+      the rows may have none (an ``hl.grid`` loop, whose rows no block size
+      counts), and several may each have their own (a q and a k
+      normalization in two root loops: one row per CTA is one row of
+      either).
+
+    A list comes in its root loop's order, which is not the order the block
+    sizes were registered in: ``hl.tile([b, m], block_size=[None, size])``
+    registers the inner axis' block size first.
+    """
+    spec = env.config_spec
+    grid = spec.kernel_grid_fact
+    fact = spec.reduction_kernel_fact
+    reductions = fact.reductions if fact is not None else ()
+    if row is None:
+        row = spec.reduction_loops[0].block_id
+    if grid is None or any(descriptor.block_id != row for descriptor in reductions):
+        return None
+    block_sizes = spec.block_sizes.valid_block_ids()
+    if any(
+        not isinstance(env.block_sizes[block_id].size, (int, torch.SymInt))
+        for block_id in block_sizes
+    ):
+        return None
+    # The root loops over the rows: those that reduce them and those that
+    # sweep them.
+    row_roots = {
+        grid.root_id_for_graph(descriptor.graph_id) for descriptor in reductions
+    } | {
+        grid.root_id_for_graph(rolled.original_graph_id)
+        for rolled in device_ir.rolled_reductions
+        if rolled.used_rdim and row in rolled.rolled_block_ids
+    }
+    # The block sizes among the axes of each, in loop order: one list for
+    # loops that have the same ones.
+    groups: list[list[int]] = []
+    for root in grid.roots:
+        axes = [block_id for block_id in root.block_ids if block_id in block_sizes]
+        if root.root_graph_id in row_roots and axes and axes not in groups:
+            groups.append(axes)
+    # Every block size once: lists that share one without being equal
+    # repeat it.  A graph outside every root loop has no axes to read.
+    if not row_roots <= {root.root_graph_id for root in grid.roots} or sorted(
+        block_id for axes in groups for block_id in axes
+    ) != sorted(block_sizes):
+        return None
+    return groups
+
+
+def _row_tile_axes(
+    env: CompileEnvironment, device_ir: DeviceIR, row: int | None = None
+) -> list[int] | None:
+    """The tile axes of the rows, outermost first, when the row loops that
+    have block sizes all have the same ones (``_row_tile_groups``), else
+    ``None``.  The layouts that put several rows in a CTA read it: they give
+    the innermost of these axes their rows, which is one axis only here.
+    ``row``: the reduced block, when the kernel has no reduction loop."""
+    groups = _row_tile_groups(env, device_ir, row)
+    return groups[0] if groups is not None and len(groups) == 1 else None
+
+
+def _is_sole_row_reduction(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether the kernel's reduction loop walks the one block it reduces,
+    in rows that every block size tiles (``_row_tile_groups``)."""
+    return _row_tile_groups(env, device_ir) is not None
+
+
+def _is_canonical_sole_row_reduction(
+    env: CompileEnvironment, device_ir: DeviceIR
+) -> bool:
+    """``is_canonical_row_reduction`` on a kernel whose rows the row layouts
+    fit (``_is_sole_row_reduction``)."""
+    return is_canonical_row_reduction(env) and _is_sole_row_reduction(env, device_ir)
 
 
 class CuteReductionTileHeuristic(AutotunerHeuristic):
@@ -881,7 +1018,9 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        return is_canonical_row_reduction(env) or _is_row_reduction_over_tiles(env)
+        return (
+            is_canonical_row_reduction(env) or _is_row_reduction_over_tiles(env)
+        ) and _is_sole_row_reduction(env, device_ir)
 
     @classmethod
     def get_seed_config(
@@ -921,6 +1060,7 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         device_ir: DeviceIR,
         *,
         packet_bytes: int = 16,
+        block_id: int | None = None,
     ) -> Config | None:
         """One ``packet_bytes`` vector per thread across a warp-aligned CTA.
 
@@ -928,22 +1068,36 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         V exactly covers each thread's slice, so the layout needs
         ``num_threads = N / V`` on the reduction block.  Requires a persistent
         (unrolled) static power-of-two extent -- a dynamic extent is masked and
-        never vectorized, whatever its size hint -- and at least one full warp
-        of threads.  ``packet_bytes=32`` seeds the SM100 32-byte packet (half
-        the threads, one LDG.256 per thread: batch_softmax's 1024-wide fp16
-        rows run at quack's speed with 64 threads x V16 where 128 x V8 is 5%
-        and the rolled forms 10-25% slower).
+        never vectorized, whatever its size hint -- and whole warps of threads,
+        at least one and at most the reduction thread cap: the threads, not
+        the extent, meet the cap.  ``packet_bytes=32`` seeds the SM100 32-byte
+        packet (half the threads, one LDG.256 per thread: batch_softmax's
+        1024-wide fp16 rows run at quack's speed with 64 threads x V16 where
+        128 x V8 is 5% and the rolled forms 10-25% slower).
+
+        ``block_id`` is the reduced row, by default the block of the kernel's
+        reduction loop.  A row with a loop is left persistent (``None`` in
+        its ``reduction_loops`` slot); past the cap it takes the layout where
+        the normalized seed stays persistent and gets no seed where it rolls
+        (``two_packet_rolled_row_seed_config`` seeds the rolled form).  It
+        stays persistent where ``cute_config_forms_wide_vector_row`` keeps it
+        so (2048 bf16 elements on 256 threads of one 16-byte packet), and
+        where the row's ``reduction_loops`` slot is pinned
+        (``persistent_reason``), which normalization never rolls.  A row
+        without one (``CuteLooplessVectorRowHeuristic``) is persistent at any
+        width, so only its ``N / V`` threads must fit the budget, and the
+        seed names no loop.
         """
         spec = env.config_spec
-        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         max_threads = spec.max_reduction_threads or 1024
-        block_id = rl_spec.block_id
+        if block_id is None:
+            block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        looped = block_id in spec.reduction_loops.valid_block_ids()
         extent = _cute_static_block_extent(env, block_id)
         if extent is None:
             return None
         if (
-            extent > max_threads
-            or extent & (extent - 1)
+            extent & (extent - 1)
             or block_id not in spec.num_threads.valid_block_ids()
             or block_id not in spec.cute_vector_widths.valid_block_ids()
         ):
@@ -959,18 +1113,78 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if vec not in choices or extent % vec:
             return None
         threads = extent // vec
-        if threads < 32 or threads % 32:
+        if threads < 32 or threads % 32 or threads > max_threads:
             return None
         seed: dict[str, Any] = {
             "block_sizes": [1] * len(spec.block_sizes),
             "num_threads": _seq_config_list(spec.num_threads, {block_id: threads}),
-            "reduction_loops": [None],
-            "cute_vector_widths": _seq_config_list(
-                spec.cute_vector_widths, {block_id: vec}
-            ),
-            **cls._row_reload_entries(spec, block_id),
         }
-        return Config(**seed)
+        if looped:
+            seed["reduction_loops"] = _seq_config_list(
+                spec.reduction_loops, {block_id: None}
+            )
+        seed["cute_vector_widths"] = _seq_config_list(
+            spec.cute_vector_widths, {block_id: vec}
+        )
+        seed.update(cls._row_reload_entries(spec, block_id))
+        config = Config(**seed)
+        if looped and extent > max_threads:
+            # Past the cap, normalization rolls a row that
+            # ``cute_config_forms_wide_vector_row`` declines (an argmax's, a
+            # kernel of several roots'): without this check 64 x 2048 bf16
+            # argmax rows get two more seeds that normalize to its loop of 32,
+            # and two root loops of 2048-wide sums two that normalize to a
+            # loop of 1024.  No train or carried kernel has one;
+            # test_a_row_past_the_cap_that_rolls_takes_no_one_vector_seed
+            # pins the argmax rows.
+            try:
+                normalized = spec.normalized_config(config)
+            except InvalidConfig:
+                return None
+            if (
+                spec.reduction_loops.config_get(normalized.reduction_loops, block_id, 0)
+                is not None
+                or spec.num_threads.config_get(normalized.num_threads, block_id, 0)
+                != threads
+            ):
+                return None
+        return config
+
+    @classmethod
+    def past_cap_vector_row_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """The one-vector rows ``get_seed_configs`` plants for a row whose
+        reduction loop slot is past the reduction thread cap
+        (``multiwarp_vector_row_seed_config``: the 16-byte packet and, on
+        SM100, the 32-byte one), none for a row within the cap.
+        ``postprocess_seed_configs`` drops them where the seeds before them
+        take row-stream retention twins."""
+        spec = env.config_spec
+        if not spec.reduction_loops:
+            return []
+        block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        extent = _cute_static_block_extent(env, block_id)
+        if extent is None or extent <= (spec.max_reduction_threads or 1024):
+            return []
+        return cls.vector_row_seed_configs(env, device_ir)
+
+    @classmethod
+    def vector_row_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR, block_id: int | None = None
+    ) -> list[Config]:
+        """The one-vector rows of ``multiwarp_vector_row_seed_config`` over
+        ``block_id``, in the order ``get_seed_configs`` plants them: the
+        16-byte packet, then, where the target loads them, the 32-byte one
+        (twice the vector width, so never the same seed)."""
+        seeds = [
+            cls.multiwarp_vector_row_seed_config(
+                env, device_ir, packet_bytes=packet_bytes, block_id=block_id
+            )
+            for packet_bytes in (16, 32)
+            if packet_bytes == 16 or _loads_32_byte_packets(env.config_spec)
+        ]
+        return [seed for seed in seeds if seed is not None]
 
     ROLLED_ROW_PACKETS_PER_THREAD = 2
 
@@ -1067,6 +1281,43 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
             return None
         return Config.from_dict(deepcopy(rolled.config) | {"reduction_loops": [None]})
 
+    @classmethod
+    def one_packet_rolled_row_seed_config(
+        cls, env: CompileEnvironment, rolled: Config
+    ) -> Config | None:
+        """The rolled row with one 32-byte packet per thread instead of two
+        16-byte ones.
+
+        ``rolled``, the two-packet rolled row
+        (``two_packet_rolled_row_seed_config``), keeps its threads, chunk and
+        register reloads; the vector width doubles where the target loads 32
+        bytes (sm_100).  That moves elements between threads: a thread of
+        the two-packet row loads two V-wide packets ``threads * V`` elements
+        apart, one in each half of the trip, and here it loads the ``2 * V``
+        adjacent elements of one packet, so the threads cover the trip in a
+        single run.  The search rarely takes that step itself:
+        the two-packet row ties or loses to the scalar narrow chunk, so its
+        path ends before the width is drawn.  A pooled LayerNorm over fp32
+        rows of 768 (96 threads, one trip) read 2.62 us in this form against
+        2.78 for the two-packet row and 2.72-2.75 for the scalar picks of
+        three cold searches (B200, kernel alone with a cold L2).
+        """
+        spec = env.config_spec
+        if not _loads_32_byte_packets(spec):
+            return None
+        block_id = cast("ReductionLoopSpec", spec.reduction_loops[0]).block_id
+        vec = cls.ROLLED_ROW_PACKETS_PER_THREAD * spec.cute_vector_widths.config_get(
+            cast("list[int]", rolled.config["cute_vector_widths"]), block_id, 1
+        )
+        return Config.from_dict(
+            deepcopy(rolled.config)
+            | {
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {block_id: vec}
+                )
+            }
+        )
+
     WARP_ROWS_PER_CTA = (2, 4)
     WARP_ROWS_MAX_EXTENT = 4096
 
@@ -1089,10 +1340,13 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         block_id = rl_spec.block_id
         extent = _cute_static_block_extent(env, block_id)
-        if extent is None or not spec.block_sizes:
+        axes = _row_tile_axes(env, device_ir)
+        if extent is None or not axes:
             return []
-        row_index = len(spec.block_sizes) - 1
-        row_block = spec.block_sizes[row_index].block_id
+        # The innermost tile axis of the rows, which need not be the last
+        # block size registered.
+        row_block = axes[-1]
+        row_index = spec.block_sizes.block_id_to_index(row_block)
         if (
             extent > cls.WARP_ROWS_MAX_EXTENT
             or block_id not in spec.num_threads.valid_block_ids()
@@ -1116,28 +1370,61 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         for rows in cls.WARP_ROWS_PER_CTA:
             if not _block_size_value_reachable(spec, row_index, rows):
                 continue
-            block_sizes = [1] * len(spec.block_sizes)
-            block_sizes[row_index] = rows
-            seed: dict[str, Any] = {
-                "block_sizes": block_sizes,
-                "num_threads": _seq_config_list(
-                    spec.num_threads, {row_block: rows, block_id: 32}
-                ),
-                "reduction_loops": [extent],
-                "cute_vector_widths": _seq_config_list(
-                    spec.cute_vector_widths, {block_id: vec}
-                ),
-                **cls._row_reload_entries(spec, block_id),
-            }
-            if block_id in spec.cute_lane_layouts.valid_block_ids():
-                seed["cute_lane_layouts"] = _seq_config_list(
-                    spec.cute_lane_layouts, {block_id: "strided"}
-                )
+            seed = cls.rolled_rows_seed(
+                spec,
+                row_index=row_index,
+                block_id=block_id,
+                extent=extent,
+                rows=rows,
+                threads=32,
+                vec=vec,
+            )
             try:
                 seeds.append(Config(**seed))
             except Exception:
                 continue
         return seeds
+
+    @classmethod
+    def rolled_rows_seed(
+        cls,
+        spec: ConfigSpec,
+        *,
+        row_index: int,
+        block_id: int,
+        extent: int,
+        rows: int,
+        threads: int,
+        vec: int,
+        slice_threads: Mapping[int, int] | None = None,
+        slice_widths: Mapping[int, int] | None = None,
+    ) -> dict[str, Any]:
+        """The config values of the warp rows' form: ``rows`` rows per CTA on
+        the tile axis ``row_index`` with as many threads on it, ``threads``
+        threads and ``vec``-wide packets on the reduced row ``block_id``, the
+        row of ``extent`` elements one rolled trip, strided lanes and
+        register-prefetch reloads.  ``slice_threads`` and ``slice_widths`` add
+        thread counts and vector widths for other blocks."""
+        block_sizes = [1] * len(spec.block_sizes)
+        block_sizes[row_index] = rows
+        row_block = spec.block_sizes[row_index].block_id
+        seed: dict[str, Any] = {
+            "block_sizes": block_sizes,
+            "num_threads": _seq_config_list(
+                spec.num_threads,
+                {row_block: rows, block_id: threads, **(slice_threads or {})},
+            ),
+            "reduction_loops": [extent],
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, {block_id: vec, **(slice_widths or {})}
+            ),
+            **cls._row_reload_entries(spec, block_id),
+        }
+        if block_id in spec.cute_lane_layouts.valid_block_ids():
+            seed["cute_lane_layouts"] = _seq_config_list(
+                spec.cute_lane_layouts, {block_id: "strided"}
+            )
+        return seed
 
     @classmethod
     def _row_reload_entries(cls, spec: ConfigSpec, block_id: int) -> dict[str, Any]:
@@ -1158,15 +1445,8 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
         if primary is None:
             return None
         seeds = [primary]
-        for packet_bytes in (16, 32):
-            if packet_bytes == 32 and not (
-                (env.config_spec.target_device_capability or (0, 0)) >= (10, 0)
-            ):
-                continue
-            alternate = cls.multiwarp_vector_row_seed_config(
-                env, device_ir, packet_bytes=packet_bytes
-            )
-            if alternate is not None and alternate not in seeds:
+        for alternate in cls.vector_row_seed_configs(env, device_ir):
+            if alternate not in seeds:
                 seeds.append(alternate)
         rolled = cls.two_packet_rolled_row_seed_config(env, device_ir)
         if rolled is not None and rolled not in seeds:
@@ -1186,6 +1466,13 @@ class CuteReductionTileHeuristic(AutotunerHeuristic):
                 )
             if persistent not in seeds:
                 seeds.append(persistent)
+        one_packet = (
+            None
+            if rolled is None
+            else cls.one_packet_rolled_row_seed_config(env, rolled)
+        )
+        if one_packet is not None and one_packet not in seeds:
+            seeds.append(one_packet)
         for warp_rows in cls.warp_rows_seed_configs(env, device_ir):
             if warp_rows not in seeds:
                 seeds.append(warp_rows)
@@ -1243,14 +1530,19 @@ def _register_tile_lane_split_orders_memory(
     in-place recurrent step) and needs none.
     """
     graphs = device_ir.graphs
-    if intra_loop_raw_reread_block_ids(
-        graphs, device_ir.root_ids, device_ir.grid_block_ids
-    ):
-        return True
-    shared: set[int] = set()
-    for root_id in device_ir.root_ids:
-        reads, writes = graph_memory_access_storage_ids(graphs, root_id)
-        shared |= reads & writes
+    host_function = device_ir.host_function
+    assert host_function is not None
+    # The walks below tell the ops whose inputs name the kernel's memory by
+    # those inputs' host origins (``opaque_access_target``).
+    with host_function:
+        if intra_loop_raw_reread_block_ids(
+            graphs, device_ir.root_ids, device_ir.grid_block_ids, env.backend
+        ):
+            return True
+        shared: set[int] = set()
+        for root_id in device_ir.root_ids:
+            reads, writes = graph_memory_access_storage_ids(graphs, root_id)
+            shared |= reads & writes
     if not shared:
         return False
     for info in graphs:
@@ -1265,6 +1557,107 @@ def _register_tile_lane_split_orders_memory(
             ):
                 return True
     return False
+
+
+def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+    """Whether no two memory accesses of the kernel can need an order across
+    the threads of a row held in registers on vector lanes
+    (``ConfigSpec.cute_register_lane_rows``).
+
+    Such a row's lane loop is split into passes around the reduction, and a
+    thread barrier has no place between the per-lane statements of a pass
+    (``cute/lane_loops/split.py`` and ``cute/lane_loops/barriers.py`` refuse
+    it), so a kernel that needs one is refused in that layout where its
+    rolled rows, which walk the row trip by trip, compile.  The barrier
+    analysis reads the generated statements; this reads the device IR and
+    fails closed.  It holds when the kernel has a rollable reduction, every
+    storage the kernel writes is touched by atomics alone (the barrier
+    analysis orders no two atomics) or by one store of the grid body and
+    nothing else, and every tensor the kernel writes is proven apart from
+    every other tensor its device code names
+    (``tensor_pairs_with_proven_disjoint_storage``, the proof the lane split
+    asks: it orders no read and write of tensors that may alias).
+
+    Anything else keeps the row rolled: an atomic beside another kind of
+    access of its tensor, an op that may reach memory through its arguments
+    (``opaque_access_target``), a stack tensor, a store under a device loop
+    or a branch (a loop repeats it, a branch hides it), a second access of a
+    stored tensor (a workspace row written before the reduction and read
+    back after it; ``out[tile, 0] = s`` beside ``out[tile, :] = ...``, whose
+    threads race on one element; also a row read and written in place,
+    which the barrier analysis proves to stay in its thread for some forms
+    of the load only: not for one with a cache hint), and a written tensor
+    beside another that may share its memory: a view of it (``out =
+    x.view_as(x)``) or a second argument on its buffer (``x = buffer[:n]``
+    and ``out = buffer[n:]``; two arguments are apart only by the storage
+    spans of the inputs the kernel is bound with, read here from the example
+    inputs because the binding has not recorded its facts yet).  The graphs
+    of the rolled reductions repeat the grid body's statements for the
+    rolled form and are not read.
+    """
+    # Imported here: device_ir imports the backends while it is initialized.
+    from ....device_ir import ReductionLoopGraphInfo
+    from ....host_function import HostFunction
+
+    spec = env.config_spec
+    graphs = device_ir.graphs
+    if not spec.reduction_loops:
+        return False
+    roots = set(device_ir.root_ids)
+    origins = HostFunction.current().tensor_to_origin
+    # Storage -> its loads and stores, each with whether it is in a grid body.
+    accesses: dict[int, list[tuple[torch.fx.Node, bool]]] = {}
+    stored: set[int] = set()
+    atomic: set[int] = set()
+    # The host tensors the device code names, and those a memory op writes.
+    tensors: dict[int, torch.Tensor] = {}
+    written: set[int] = set()
+    for info in graphs:
+        if isinstance(info, ReductionLoopGraphInfo):
+            continue
+        for node in info.graph.nodes:
+            named = node_tensor(node)
+            if named is not None and named in origins:
+                tensors[id(named)] = named
+            if node.op != "call_function":
+                continue
+            if opaque_access_target(node) is not None:
+                return False
+            if node.target is language_load:
+                target = node.args[0]
+            elif (target := memory_write_target(node)) is None:
+                continue
+            if reaches_through_pointers(target):
+                return False
+            if node.target is not language_load:
+                tensor = node_tensor(target)
+                if tensor not in origins:
+                    # No proof for a write to something the host function
+                    # does not know as a tensor.
+                    return False
+                written.add(id(tensor))
+            storages = _storage_ids(graphs, info.graph_id, target)
+            if node.target not in (language_load, language_store):
+                atomic |= storages
+                continue
+            for storage in storages:
+                accesses.setdefault(storage, []).append((node, info.graph_id in roots))
+            if node.target is language_store:
+                stored |= storages
+    if not atomic.isdisjoint(accesses):
+        return False
+    # One store of the grid body and nothing else.
+    for storage in stored:
+        if [in_grid_body for _node, in_grid_body in accesses[storage]] != [True]:
+            return False
+    # Two arguments can be views of one buffer, which no storage id shows.
+    apart = tensor_pairs_with_proven_disjoint_storage(env, tensors, allow_unbound=True)
+    return all(
+        frozenset((write, other)) in apart
+        for write in written
+        for other in tensors
+        if other != write
+    )
 
 
 class CuteRegisterTileHeuristic(AutotunerHeuristic):
@@ -1310,6 +1703,9 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
     backend = "cute"
     priority = 30
     promote_seed_to_default = True
+    # The narrower tile of a short grid depends on the SM count
+    # (_short_grid_tile).
+    CACHE_SPECIALIZATION_FACTS = frozenset({"device_num_sm"})
     VECTOR_THREADS = 8
 
     @classmethod
@@ -1350,6 +1746,17 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
         if vec <= 1:
             return None
         tile_block = min(int(numel), cls.VECTOR_THREADS * vec)
+        if tile_block == int(numel):
+            # An extent of fewer than VECTOR_THREADS vectors is tiled by the
+            # widest power of two that divides it, as block sizes are powers of
+            # two: a column sum over 48 bf16 columns takes 16 (three tiles of
+            # two vector threads). The extent itself, block_sizes=[48], is no
+            # block size; as the promoted default it failed every config
+            # before the first ran ("config[block_sizes][0] must be a power
+            # of two, got 48").
+            tile_block = prev_power_of_2(tile_block)
+            while tile_block > vec and int(numel) % tile_block:
+                tile_block //= 2
         if tile_block % vec or (int(numel) % tile_block):
             return None
         tile_threads = tile_block // vec
@@ -1425,7 +1832,9 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config] | None:
-        """``[primary, primary + schedule knobs, finer tile + schedule knobs]``.
+        """``[primary, primary + schedule knobs, finer tile + schedule knobs,
+        narrower tile + schedule knobs]`` (``_short_grid_tile``: for a grid of
+        fewer CTAs than half the SMs).
 
         The primary stays the autotune-off default.  The alternates make the
         schedule knobs searchable (``_flat_fields`` offers a knob only when a
@@ -1467,7 +1876,96 @@ class CuteRegisterTileHeuristic(AutotunerHeuristic):
                 {tile_block_id: tile_threads, reduction_block_id: finer},
             )
             alternates.append(Config.from_dict(finer_seed))
+        narrow = cls._short_grid_tile(env, device_ir, geometry)
+        if narrow is not None:
+            narrow_block, narrow_vec = narrow
+            narrow_seed = deepcopy(primary.config) | cls.SCHEDULE_KNOBS
+            narrow_seed["block_sizes"] = [
+                narrow_block if block_id == tile_block_id else 1
+                for block_id in spec.block_sizes.valid_block_ids()
+            ]
+            narrow_seed["cute_vector_widths"] = _seq_config_list(
+                spec.cute_vector_widths, {tile_block_id: narrow_vec}
+            )
+            alternates.append(Config.from_dict(narrow_seed))
         return [primary, *alternates]
+
+    @classmethod
+    def _short_grid_tile(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        geometry: tuple[int, int, int, int, int, int],
+    ) -> tuple[int, int] | None:
+        """``(tile block, vector width)`` of a narrower register tile for a
+        grid of fewer CTAs than half the SMs (the tiles of the vectorized
+        block times the CTAs of the grid's other blocks,
+        ``_other_block_ctas()``): the tile and its vectors halved together,
+        the same vector and reduction threads taking half the columns each,
+        while the grid stays that short and the vectors keep two elements or
+        more; None when the tile already fills that many CTAs. The primary's
+        eight vector threads of 16-byte vectors leave a column sum over a few
+        hundred columns a dozen CTAs, too few to fill the GPU."""
+        tile_block_id, tile_block, _tile_threads, _reduction, _threads, vec = geometry
+        num_sm = _device_num_sm(env)
+        if num_sm is None:
+            return None
+        numel = int(env.block_sizes[tile_block_id].numel)
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if other_ctas is None:
+            return None
+        # The primary's tile divides the extent, and so does each half of it:
+        # the tile is its vector threads' packets, of 4 elements or more.
+        block, width = tile_block, vec
+        while numel // block * other_ctas < num_sm // 2 and width > 2:
+            block //= 2
+            width //= 2
+        if block == tile_block:
+            return None
+        return block, width
+
+
+def _device_num_sm(env: CompileEnvironment) -> int | None:
+    """The SM count of the kernel's device, or None where the device has
+    none to report (a CPU bind, a mocked host)."""
+    from .....runtime import get_num_sm
+
+    try:
+        return get_num_sm(env.device)
+    except (AssertionError, NotImplementedError):
+        return None
+
+
+def _other_block_ctas(
+    env: CompileEnvironment, device_ir: DeviceIR, block_id: int
+) -> int | None:
+    """The CTAs of the grid's blocks other than ``block_id``: one per element
+    of each tunable block, as the seeds that tile one block give the others,
+    and one per tile of a block of fixed size (``hl.tile(n, block_size=1)``,
+    which has no autotuner block size). None for a kernel of several root
+    loops, whose launch adds the roots' grids (``ForEachProgramID``)."""
+    if len(device_ir.grid_block_ids) != 1:
+        return None
+    tunable = {item.block_id: item.size_hint for item in env.config_spec.block_sizes}
+    ctas = 1
+    for other in device_ir.grid_block_ids[0]:
+        if other == block_id:
+            continue
+        if other in tunable:
+            ctas *= tunable[other]
+            continue
+        info = env.block_sizes[other]
+        if not isinstance(info.size, (int, torch.SymInt)):
+            continue
+        extent = env.size_hint(info.size)
+        source = info.block_size_source
+        block = (
+            env.size_hint(source.value)
+            if isinstance(source, FixedBlockSizeSource)
+            else 1
+        )
+        ctas *= -(-extent // max(block, 1))
+    return ctas
 
 
 def _cute_tile_seed_vec_width_for_dtype(dtype: torch.dtype | None) -> int:
@@ -1639,13 +2137,11 @@ def _cute_tile_vector_axis(
     return (outer_block_id, block_id, vec, extent) if vec > 1 else None
 
 
-def _stride_one_accesses(
+def _memory_accesses(
     device_ir: DeviceIR,
-) -> Iterator[tuple[torch.Tensor, int, list[object]] | None]:
-    """Each load and store of ``device_ir`` as ``(tensor, its stride-1 dim,
-    the subscripts of its dims)``, ``None`` for one whose tensor or indices
-    are not plain.  An operand with no stride-1 dim (a broadcast, stride 0
-    everywhere) sets no lane axis and is skipped."""
+) -> Iterator[tuple[torch.Tensor, list[object]] | None]:
+    """Each load and store of ``device_ir`` as ``(tensor, the subscripts of
+    its dims)``, ``None`` for one whose tensor or indices are not plain."""
     for graph_info in device_ir.graphs:
         for node in graph_info.graph.nodes:
             if node.op != "call_function" or node.target not in (
@@ -1665,16 +2161,45 @@ def _stride_one_accesses(
             ):
                 yield None
                 continue
-            stride1 = next(
-                (
-                    dim
-                    for dim in range(fake.ndim)
-                    if isinstance(fake.stride(dim), int) and fake.stride(dim) == 1
-                ),
-                None,
-            )
-            if stride1 is not None:
-                yield fake, stride1, [idx for idx in index_list if idx is not None]
+            yield fake, [idx for idx in index_list if idx is not None]
+
+
+def _stride_one_accesses(
+    device_ir: DeviceIR,
+) -> Iterator[tuple[torch.Tensor, int, list[object]] | None]:
+    """Each load and store of ``device_ir`` (``_memory_accesses``) as
+    ``(tensor, its stride-1 dim, the subscripts of its dims)``, ``None`` for
+    one whose tensor or indices are not plain.  An operand with no stride-1
+    dim (a broadcast, stride 0 everywhere) sets no lane axis and is
+    skipped."""
+    for access in _memory_accesses(device_ir):
+        if access is None:
+            yield None
+            continue
+        fake, subscripts = access
+        stride1 = next(
+            (
+                dim
+                for dim in range(fake.ndim)
+                if isinstance(fake.stride(dim), int) and fake.stride(dim) == 1
+            ),
+            None,
+        )
+        if stride1 is not None:
+            yield fake, stride1, subscripts
+
+
+def _reduction_blocks_of_extent(
+    env: CompileEnvironment, size: int | torch.SymInt
+) -> list[int]:
+    """The reduction blocks whose one extent is ``size``."""
+    return [
+        info.block_id
+        for info in env.block_sizes
+        if info.reduction
+        and isinstance(info.size, (int, torch.SymInt))
+        and env.known_equal(info.size, size)
+    ]
 
 
 def _slice_reduction_blocks(
@@ -1685,13 +2210,7 @@ def _slice_reduction_blocks(
     if not isinstance(subscript, slice) or subscript.step not in (None, 1):
         return None
     size = compute_slice_size(subscript, fake.shape[dim])
-    return size, [
-        info.block_id
-        for info in env.block_sizes
-        if info.reduction
-        and isinstance(info.size, (int, torch.SymInt))
-        and env.known_equal(info.size, size)
-    ]
+    return size, _reduction_blocks_of_extent(env, size)
 
 
 def _cute_persistent_contiguous_block(
@@ -2299,14 +2818,25 @@ class CutePersistentLaneUnrollHeuristic(AutotunerHeuristic):
 
 
 def _masked_persistent_row(
-    env: CompileEnvironment, row_block_size: int
+    env: CompileEnvironment, row_block_size: int, *, rollable: bool = False
 ) -> tuple[int, int, int] | None:
     """The row and reduction block ids and the row's length, for a kernel
     whose one reduction runs persistent (no ``reduction_loops`` slot may roll
     it, ``cute_lone_row_reduction``) over a static, masked row longer than a
-    warp, beside one tile axis whose block may be ``row_block_size``."""
+    warp, beside one tile axis whose block may be ``row_block_size``.  With
+    ``rollable``, also a row whose one ``reduction_loops`` slot may roll it,
+    which a seed then leaves persistent (``reduction_loops`` None)."""
     spec = env.config_spec
     blocks = cute_lone_row_reduction(spec, spec.cute_reduction_reloads)
+    rolled = False
+    if blocks is None and rollable:
+        blocks = cute_lone_row_reduction(
+            spec,
+            spec.cute_reduction_reloads,
+            spec.cute_vector_widths,
+            rollable=True,
+        )
+        rolled = True
     if blocks is None:
         return None
     row_block_id, reduction_block_id = blocks
@@ -2318,6 +2848,11 @@ def _masked_persistent_row(
         return None
     row_spec = cast("Any", spec.block_sizes[0])
     if not row_spec.min_size <= row_block_size <= row_spec.max_size:
+        return None
+    # A row matched as rollable may take fewer rows per CTA than the
+    # search's floor (25216 rows of 192 exceed the grid budget at one row
+    # per CTA); a persistent row keeps its seeds below it, as before.
+    if rolled and row_block_size < row_spec.autotuner_min:
         return None
     return row_block_id, reduction_block_id, size
 
@@ -2333,16 +2868,19 @@ class CutePersistentUnpaddedRowsHeuristic(AutotunerHeuristic):
     warps per 768-wide row.  The primary seed takes the widest vector the
     row's narrowest loaded element allows (8 for bf16: 96 threads for 768
     columns) that leaves whole warps, the alternate the next narrower one
-    (4: 192 threads); both run one row per CTA with register reloads.  Only
-    a row no ``reduction_loops`` slot may roll is seeded
-    (``_masked_persistent_row``), and no row an ``hl.reduce`` reduces, which
-    keeps its padding (``cute_user_reduce_block_ids``): a rollable row of the
-    same width (a plain softmax over 768 columns) takes the knob too, but no
-    seed offers it the whole-warp thread count, which the search's
-    power-of-two thread counts never reach.  The knob's search choices open
-    on the kernel's structure, not on these seeds.  They only seed: the
-    unpadded row sums in another order and contracts its multiply-adds
-    differently (see ``cute_unpadded_rows`` in ``Config``).
+    (4: 192 threads); both run one row per CTA with register reloads.  A row
+    one ``reduction_loops`` slot may roll is seeded too, persistent
+    (``reduction_loops`` None), where normalization keeps it so (a row within
+    ``reduction_loop_limits``: 1024 elements, 32 for an arg reduction): a
+    LayerNorm over 768 columns with two dropout masks (better-benchmark's
+    mean_var_236af) as one row of 96 threads (three warps) per CTA takes
+    10.9 us against 12.2 us for the one-trip loop over the row the search
+    settled on, which the search's power-of-two thread counts never reach.
+    No row an ``hl.reduce`` reduces is seeded, which keeps its padding
+    (``cute_user_reduce_block_ids``).  The knob's search choices open on the
+    kernel's structure, not on these seeds.  They only seed: the unpadded row
+    sums in another order and contracts its multiply-adds differently (see
+    ``cute_unpadded_rows`` in ``Config``).
     """
 
     name = "cute_persistent_unpadded_rows"
@@ -2361,7 +2899,7 @@ class CutePersistentUnpaddedRowsHeuristic(AutotunerHeuristic):
         spec = env.config_spec
         if not spec.supports_config_key("cute_unpadded_rows"):
             return None
-        row = _masked_persistent_row(env, cls.ROW_BLOCK_SIZE)
+        row = _masked_persistent_row(env, cls.ROW_BLOCK_SIZE, rollable=True)
         if row is None:
             return None
         row_block_id, reduction_block_id, size = row
@@ -2424,8 +2962,38 @@ class CutePersistentUnpaddedRowsHeuristic(AutotunerHeuristic):
                 ),
                 "cute_unpadded_rows": True,
             }
-            seeds.append(Config(**seed))
+            if spec.reduction_loops:
+                seed["reduction_loops"] = [None]
+            config = Config(**seed)
+            # Normalization rolls a persistent slot past its limit
+            # (reduction_loop_limits: 1024 elements on CuTe, 32 for an arg
+            # reduction), and turns the knob off for the loop it makes: the
+            # seed would be a padded loop the search reaches anyway.
+            normalized = spec.normalized_config(config).config
+            if normalized.get("cute_unpadded_rows") is not True:
+                continue
+            seeds.append(config)
+        # Possibly none (a row past the limit): an empty list seeds nothing,
+        # where None would send the framework to get_seed_config(), which
+        # plans the seeds again.
         return seeds
+
+
+def _row_lanes_hold_tile(spec: ConfigSpec, tile_threads: int) -> bool:
+    """Whether a persistent row under a device loop (``cute_lane_carry_row``)
+    would walk synthetic lanes beside ``tile_threads`` threads on the loop's
+    tile: a thread per element of its padded extent does not fit the CTA
+    with them.  The row's lane loop then sits around the device loop and the
+    tile's own lane loop, where the owner validation refuses the row's
+    reductions ("reduction marker is nested in a different lane owner"), so
+    a seed that puts a vector of the tile on several threads never compiles
+    there."""
+    blocks = cute_lane_carry_row(spec)
+    if blocks is None:
+        return False
+    padded = next_power_of_2(spec.cute_static_reduction_extents[blocks[1]])
+    budget = cast("int", spec.max_reduction_threads)
+    return fit_reduction_threads(min(padded, budget), tile_threads) < padded
 
 
 class CuteTileVecHeuristic(AutotunerHeuristic):
@@ -2478,8 +3046,18 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        # The lane-carry family imports this module.
+        from .cute_lane_carry_rows import CuteLaneCarryRowHeuristic
+
         axis = _cute_tile_vector_axis(env, device_ir)
-        if axis is None:
+        if axis is None or CuteLaneCarryRowHeuristic.is_eligible(env, device_ir):
+            # The inner tile is a device loop of rows that carries values
+            # beside a row's reduction: the lane-carry family seeds that
+            # nest, several rows per thread included, in the form its
+            # lowering proves.  A vector of the rows on one thread is
+            # proven for some row bodies only ("vector lane reduction has
+            # no complete scalar ownership proof" for the others), and
+            # beside lanes of the row for none (``_row_lanes_hold_tile``).
             return []
         outer_block_id, inner_block_id, vec, _extent = axis
         spec = env.config_spec
@@ -2498,6 +3076,9 @@ class CuteTileVecHeuristic(AutotunerHeuristic):
             shapes.append((cls.WIDE_BLOCK, cls.WIDE_THREADS))
         seeds: list[Config] = []
         for block, threads in shapes:
+            if _row_lanes_hold_tile(spec, threads):
+                # A row reduced under the tile's loop, with nothing carried.
+                continue
             seed: dict[str, Any] = {
                 "block_sizes": _seq_config_list(
                     spec.block_sizes, {outer_block_id: 1, inner_block_id: block}
@@ -3705,6 +4286,17 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
         for threads in (256, 128, 512):
             if row_extent % (threads * vec) == 0 and row_extent // threads <= 64:
                 candidates.append((1, row_extent, threads))
+        # 1024 threads hold a row of 8192 bf16 elements (4096 float32) as one
+        # packet each. Fewer threads fold several packets per thread, which
+        # the CuTe backend refuses where the row's tail is masked ("cross-lane
+        # reduction fold"): a BatchNorm over 6144 elements per channel that
+        # updates its running statistics in place behind the reduction
+        # (better-benchmark's var_mean_0c1c9fc832f4_2a5a9625) renders only
+        # the three narrow seeds below, 11.9-35.4 us on GB300, and the 1024
+        # thread seed, 5.1 us (its best searched config: 5.0 us). Only that
+        # row, one packet per thread, takes it, after the seeds above.
+        if row_extent == 1024 * vec:
+            candidates.append((1, row_extent, 1024))
         if row_extent <= 2048 and row_extent % (32 * vec) == 0:
             candidates.append((4, row_extent, 32))
         wide_chunk = min(1024, high)
@@ -3790,6 +4382,261 @@ class CuteSiblingRowHeuristic(AutotunerHeuristic):
                     )
                 )
         return dedupe_configs([*seeds, *packet_seeds])
+
+
+class _SeedListHeuristic(AutotunerHeuristic):
+    """A heuristic whose seed is the first of its ``get_seed_configs``,
+    eligible where it plants any."""
+
+    backend = "cute"
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return bool(cls.get_seed_configs(env, device_ir))
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        seeds = cls.get_seed_configs(env, device_ir)
+        return seeds[0] if seeds else None
+
+
+def _strided_row_seed(
+    spec: ConfigSpec,
+    grid_ids: Collection[int],
+    rows: Collection[int],
+    threads: int,
+    vec: int,
+    **values: object,
+) -> Config:
+    """One row per CTA: one thread on each grid block of ``grid_ids`` with a
+    thread slot, and ``threads`` threads of ``vec``-element packets on
+    strided lanes along each block of ``rows``; ``values`` hold the block
+    sizes and loops."""
+    thread_ids = spec.num_threads.valid_block_ids()
+    return Config.from_dict(
+        {
+            **values,
+            "num_threads": _seq_config_list(
+                spec.num_threads,
+                {
+                    **{b: 1 for b in grid_ids if b in thread_ids},
+                    **dict.fromkeys(rows, threads),
+                },
+            ),
+            "cute_vector_widths": _seq_config_list(
+                spec.cute_vector_widths, dict.fromkeys(rows, vec)
+            ),
+            "cute_lane_layouts": _seq_config_list(
+                spec.cute_lane_layouts, dict.fromkeys(rows, "strided")
+            ),
+        }
+    )
+
+
+class CuteSegmentRootRowHeuristic(_SeedListHeuristic):
+    """Row seeds for a kernel of several roots, each a row grid whose tile
+    loops pass over rows of one extent.
+
+    helion.inductor emits a reduction over a cat's parts along a pointwise
+    axis as one root per part (segment loops), as DenseNet's BatchNorm
+    over a cat of 64 + 5 * 32 channels. The roots' grid and loop blocks are
+    config entries of their own, shared by the roots over parts of one
+    length (that kernel's six roots have 6 block sizes, 3 for the part of 64
+    and 3 for the five of 32): few random configs give all six roots
+    layouts that compile together (1 of 20 random configs of that kernel
+    rendered, measured before the roots of one length shared their blocks),
+    and no other heuristic seeds the kernel. Every root gets the
+    same row config instead: one row per CTA (a grid tile of 1 on every grid
+    axis) and the rounded row as one chunk or two, a packet per thread,
+    strided lanes. That kernel runs 4.33 us at the two-chunk seed, where
+    the cat's one root with a masked load per part runs 8.06 us at its best
+    searched config (GB300)."""
+
+    name = "cute_segment_root_rows"
+    priority = 108
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
+        roots = [tuple(ids) for ids in device_ir.grid_block_ids]
+        if spec.matmul_facts or spec.reduction_loops or len(roots) < 2:
+            return []
+        paths = tile_loop_paths(device_ir, device_ir.graphs)
+        if not paths or any(len(path) != 2 or len(path[1]) != 1 for path in paths):
+            return []
+        # Every root a row grid with tile loops of their own, one block each.
+        if {path[0] for path in paths} != set(roots):
+            return []
+        grid_ids = tuple(dict.fromkeys(b for ids in roots for b in ids))
+        inner_ids = tuple(dict.fromkeys(path[1][0] for path in paths))
+        if set(grid_ids) & set(inner_ids):
+            return []
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        if set(block_specs) != {*grid_ids, *inner_ids} or any(
+            len(item.block_ids) != 1 for item in spec.block_sizes
+        ):
+            return []
+        hints = {block_specs[block_id].size_hint for block_id in inner_ids}
+        if len(hints) != 1 or not _CuteColumnSeedHeuristic._lane_knobs(spec, inner_ids):
+            return []
+        vec = min(
+            _cute_tile_seed_vec_width_for_dtype(
+                _cute_tile_inner_block_dtype(env, device_ir, block_id)
+            )
+            for block_id in inner_ids
+        )
+        if vec <= 1:
+            return []
+        if any(
+            not (fragment.low <= 1 <= fragment.high)
+            for fragment in (block_specs[b]._fragment(spec) for b in grid_ids)
+        ):
+            return []
+        inner_fragments = [block_specs[b]._fragment(spec) for b in inner_ids]
+        low = max(fragment.low for fragment in inner_fragments)
+        high = min(fragment.high for fragment in inner_fragments)
+        (hint,) = hints
+        row_extent = 1 << (max(1, hint) - 1).bit_length()
+        return [
+            _strided_row_seed(
+                spec,
+                grid_ids,
+                inner_ids,
+                chunk // vec,
+                vec,
+                block_sizes=_seq_config_list(
+                    spec.block_sizes,
+                    {**dict.fromkeys(grid_ids, 1), **dict.fromkeys(inner_ids, chunk)},
+                ),
+            )
+            for chunk in dict.fromkeys((row_extent // 2, row_extent))
+            if 32 <= chunk // vec <= 1024 and low <= chunk <= high
+        ]
+
+
+def _row_runs(device_ir: DeviceIR) -> int:
+    """The most runs of one tensor that a kernel's loads read side by side:
+    loads in one graph of one tensor, with a full slice, whose subscripts
+    agree but for one integer index, as ``x[tile, 0, :]`` through
+    ``x[tile, 15, :]`` read 16 runs.  1 when no two loads do."""
+    runs: dict[tuple[object, ...], set[int]] = collections.defaultdict(set)
+    for info in device_ir.graphs:
+        for node in info.graph.nodes:
+            if node.op != "call_function" or node.target is not language_load:
+                continue
+            tensor, subscript = node.args[0], node.args[1]
+            if not isinstance(subscript, (list, tuple)):
+                continue
+            ints = [i for i, entry in enumerate(subscript) if type(entry) is int]
+            if len(ints) != 1 or not any(isinstance(e, slice) for e in subscript):
+                continue
+            # Slices are unhashable before Python 3.12.
+            key = (
+                info.graph_id,
+                tensor,
+                *(
+                    None
+                    if i == ints[0]
+                    else str(entry)
+                    if isinstance(entry, slice)
+                    else entry
+                    for i, entry in enumerate(subscript)
+                ),
+            )
+            runs[key].add(subscript[ints[0]])
+    return max((len(found) for found in runs.values()), default=1)
+
+
+class CuteRowRunsHeuristic(_SeedListHeuristic):
+    """Packet seeds for a persistent row that loads several runs of one
+    tensor.
+
+    helion.inductor reads a BatchNorm's rdim, N runs of H * W contiguous
+    elements per channel that split 16-byte packets, as one load per run
+    over a persistent run, ``x[tile, 0, :]`` through ``x[tile, N - 1, :]``,
+    and adds the runs' values before each reduction (its unrolled runs).
+    The default persistent row (``reduction_loops`` None) of a run that is
+    no power of two renders as one warp of scalar lanes, and no other
+    heuristic seeds a vector layout for it.  One loop chunk of the run's
+    power of two with a packet per thread reads every run in vector loads
+    instead, and the runs stay in registers through the statistics.  The
+    unrolled runs of
+    better-benchmark's var_mean_0c1c9fc832f4_f584d38d (training BatchNorm
+    over an NCHW [16, 128, 28, 28] bf16, 16 runs of 784 per channel,
+    in-place running statistics; helion.inductor now reads such runs of
+    whole packets flat) ran best with a chunk of 1024 over 256 threads of 4
+    elements, and those of 0c1c9fc832f4_56f0f473 (8 runs of 784 over 512
+    channels) over 128 threads of 8: which packet wins depends on the runs
+    and the channels, so every packet width is a seed.
+
+    Seeds: a grid tile of 1 on every grid axis (one row per CTA), the run's
+    power of two as one chunk, a thread per packet for packets of 16 bytes
+    and narrower down to 2 elements, from 32 to the reduction's most
+    threads, and strided lanes.
+    """
+
+    name = "cute_row_runs"
+    priority = 109
+    CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
+
+    @staticmethod
+    def packet_layouts(
+        spec: ConfigSpec, chunk: int, widest: int
+    ) -> list[tuple[int, int]]:
+        """``(threads, vector width)`` of a chunk of ``chunk`` elements on a
+        thread per packet, for packets of ``widest`` elements and its halves
+        down to 2, from a warp to the reduction's most threads."""
+        max_threads = spec.max_reduction_threads or 1024
+        return [
+            (chunk // vec, vec)
+            for vec in (widest >> shift for shift in range(widest.bit_length()))
+            if vec >= 2 and 32 <= chunk // vec <= max_threads
+        ]
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
+        if not _has_one_sized_reduction_loop(spec) or _row_runs(device_ir) < 2:
+            return []
+        rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
+        if rl_spec.pinned:
+            return []
+        rdim = rl_spec.block_id
+        grid_ids = {b for ids in device_ir.grid_block_ids for b in ids}
+        # Every block a grid block that takes one row per CTA.
+        if {item.block_id for item in spec.block_sizes} != grid_ids or any(
+            not (item._fragment(spec).low <= 1 <= item._fragment(spec).high)
+            for item in spec.block_sizes
+        ):
+            return []
+        if not _CuteColumnSeedHeuristic._lane_knobs(spec, (rdim,)):
+            return []
+        widest = _cute_tile_seed_vec_width_for_dtype(
+            _cute_tile_inner_block_dtype(env, device_ir, rdim)
+        )
+        chunk = next_power_of_2(rl_spec.size_hint)
+        fragment = rl_spec._fragment(spec)
+        if widest <= 1 or not fragment.low <= chunk <= fragment.high:
+            return []
+        return [
+            _strided_row_seed(
+                spec,
+                grid_ids,
+                (rdim,),
+                threads,
+                vec,
+                block_sizes=[1] * len(spec.block_sizes),
+                reduction_loops=[chunk],
+            )
+            for threads, vec in cls.packet_layouts(spec, chunk, widest)
+        ]
 
 
 def _dependent_launch(spec: ConfigSpec) -> dict[str, bool]:
@@ -4551,6 +5398,75 @@ class _CuteColumnSeedHeuristic(AutotunerHeuristic):
     SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
     @classmethod
+    def _shape_seeds(
+        cls,
+        spec: ConfigSpec,
+        plan: tuple[int, int, torch.Tensor],
+        shapes: tuple[tuple[int, int | None, int | None], ...],
+        vec: int | None = None,
+        blocks: Mapping[int, int] | None = None,
+        **knobs: object,
+    ) -> list[Config]:
+        """A seed of ``plan``'s column and reduced tiles for each shape
+        ``(column threads, row threads, rows per chunk)`` the tiles'
+        fragments hold, every other block one split (or its size in
+        ``blocks``) on one thread: the column tile that many packets wide,
+        the whole loop's rows per chunk for None rows, and
+        ``_column_row_threads`` row threads for None threads.  Packets are 16
+        bytes unless ``vec`` gives their width in elements; ``knobs`` go into
+        every seed."""
+        column_block_id, reduced_block_id, source = plan
+        if vec is None:
+            vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        column_fragment = block_specs[column_block_id]._fragment(spec)
+        reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
+        column_extent = next_power_of_2(max(1, block_specs[column_block_id].size_hint))
+        whole = next_power_of_2(max(1, block_specs[reduced_block_id].size_hint))
+        splits = {
+            item.block_id: 1
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        }
+        seeds: list[Config] = []
+        for column_threads, fixed_threads, chunk_rows in shapes:
+            columns = column_threads * vec
+            rows = min(chunk_rows or whole, whole, reduced_fragment.high)
+            row_threads = (
+                _column_row_threads(128, rows)
+                if fixed_threads is None
+                else fixed_threads
+            )
+            if not (
+                columns <= column_extent
+                and column_fragment.low <= columns <= column_fragment.high
+                and reduced_fragment.low <= rows
+                and rows >= row_threads
+            ):
+                continue
+            seeds.append(
+                cls._seed(
+                    spec,
+                    column_block_id,
+                    reduced_block_id,
+                    vec,
+                    {
+                        **splits,
+                        **(blocks or {}),
+                        column_block_id: columns,
+                        reduced_block_id: rows,
+                    },
+                    {
+                        **splits,
+                        column_block_id: column_threads,
+                        reduced_block_id: row_threads,
+                    },
+                    **knobs,
+                )
+            )
+        return seeds
+
+    @classmethod
     def _match(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> tuple[int, int, torch.Tensor] | None:
@@ -4803,11 +5719,16 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
     match takes any such loop nest, so batched column sums (``x[tile_b,
     tile_r, tile_c]`` summed over the rows) and broadcast-sum contractions
     (``torch.sum(a[tm, tk][:, :, None] * b[tk, tn][None, :, :], dim=1)``)
-    get these seeds too; seeds only add configs.
+    get these seeds too; seeds only add configs.  A loop that evaluates erf
+    or tanh (a GELU backward fused into the split's first kernel) also gets
+    a seed of half-width packets with packed fp32 math (``_polynomial_seed``).
     """
 
     name = "cute_split_column_reduction"
     priority = 99
+    # The fewest CTAs a grid of two splits per CTA keeps for the two-split
+    # seed: several per SM of a B200 or GB300.
+    TWO_SPLIT_MIN_CTAS = 1024
 
     @classmethod
     def _match(
@@ -4889,17 +5810,6 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
             return []
         column_block_id, reduced_block_id, source = plan
         spec = env.config_spec
-        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
-        block_specs = {item.block_id: item for item in spec.block_sizes}
-        column_fragment = block_specs[column_block_id]._fragment(spec)
-        reduced_fragment = block_specs[reduced_block_id]._fragment(spec)
-        column_extent = next_power_of_2(max(1, block_specs[column_block_id].size_hint))
-        whole = next_power_of_2(max(1, block_specs[reduced_block_id].size_hint))
-        splits = {
-            item.block_id: 1
-            for item in spec.block_sizes
-            if item.block_id not in (column_block_id, reduced_block_id)
-        }
         # (column threads, row threads, rows per chunk), measured on B200 for
         # the bf16 BatchNorm backward sums of 2384-row splits over 32 channels
         # (sum_sum_643db2887a01) and the Welford partials of 680-row splits
@@ -4911,42 +5821,292 @@ class CuteSplitColumnReductionHeuristic(_CuteColumnSeedHeuristic):
         # rows each on the second (65 us).  ``None`` is that whole split per
         # chunk, its 128 row threads halved (``_column_row_threads``) for the
         # rows the chunk gets once clamped.
-        shapes: tuple[tuple[int, int | None, int | None], ...] = (
-            (2, 16, 128),
-            (4, None, None),
-            (4, 8, 128),
+        seeds = cls._shape_seeds(
+            spec, plan, ((2, 16, 128), (4, None, None), (4, 8, 128))
         )
-        seeds: list[Config] = []
-        for column_threads, fixed_threads, chunk_rows in shapes:
-            columns = column_threads * vec
-            rows = min(chunk_rows or whole, whole, reduced_fragment.high)
-            row_threads = (
-                _column_row_threads(128, rows)
-                if fixed_threads is None
-                else fixed_threads
-            )
-            if not (
-                columns <= column_extent
-                and column_fragment.low <= columns <= column_fragment.high
-                and reduced_fragment.low <= rows
-                and rows >= row_threads
-            ):
-                continue
-            seeds.append(
-                cls._seed(
-                    spec,
-                    column_block_id,
-                    reduced_block_id,
-                    vec,
-                    {**splits, column_block_id: columns, reduced_block_id: rows},
-                    {
-                        **splits,
-                        column_block_id: column_threads,
-                        reduced_block_id: row_threads,
-                    },
+        # Two splits per thread: the split axis the loop nest tiles last
+        # (Inductor's split of the rows, beside the column tile) at a block
+        # of 2 held as a vector of two, so that each thread walks two
+        # splits' rows at once, over the 4 x 16 threads of chunks of 64
+        # rows, where the grid keeps TWO_SPLIT_MIN_CTAS CTAs or more.
+        # Measured on GB300 (trace timer) for the fused add, two stores and
+        # channel sum of better-benchmark's sum_66751dee67d6 ([128, 8, 392,
+        # 80] fp32 split sums of an H/W-swapped channels-last pair, kernel
+        # 0; 2560 CTAs): 70.1 us with cute_accumulate_stores (its coverage
+        # witness), 68.4 with deferred tile reduce too, where the shapes
+        # above read 109.7-152.3 us with the knob and the best search
+        # configs 64.3-66.0; one split per thread at the same threads 89.9
+        # us, two splits at 8 row threads x 128 rows 80.9 us.  On bf16
+        # split sums of 1024-3072 such CTAs it ranks second or third among
+        # the seeds (sum_3a6aa9bca77f, sum_652074457206, sum_2f4a2365eba8),
+        # on smaller grids it halves an already short grid (sum_4a4493837e6e's
+        # 49 splits x 12 column tiles: 10.4 us, the best seed 4.8 us).
+        block_specs = {item.block_id: item for item in spec.block_sizes}
+        splits = [
+            b for b in block_specs if b not in (column_block_id, reduced_block_id)
+        ]
+        if splits:
+            inner_split = max(splits)
+            vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+            ctas = math.prod(
+                -(-block_specs[block_id].size_hint // tile)
+                for block_id, tile in (
+                    *((b, 2 if b == inner_split else 1) for b in splits),
+                    (column_block_id, 4 * vec),
                 )
             )
+            split_fragment = block_specs[inner_split]._fragment(spec)
+            if (
+                ctas >= cls.TWO_SPLIT_MIN_CTAS
+                and split_fragment.low <= 2 <= split_fragment.high
+            ):
+                seeds += cls._shape_seeds(
+                    spec,
+                    plan,
+                    ((4, 16, 64),),
+                    blocks={inner_split: 2},
+                    cute_vector_widths=_seq_config_list(
+                        spec.cute_vector_widths,
+                        {column_block_id: vec, inner_split: 2},
+                    ),
+                )
+        polynomial = cls._polynomial_seed(env, device_ir, plan)
+        if polynomial is not None:
+            seeds.append(polynomial)
         return dedupe_configs(seeds)
+
+    # The device-loop targets whose fp32 forms are polynomial evaluations of
+    # a dozen or more instructions per element (``cute.math.erf``,
+    # ``cute.math.tanh``): the aten ops and the single nodes ``F.gelu``
+    # becomes in device code (``helion/language/_gelu_tanh_approx.py``).
+    _POLYNOMIAL_MATH: ClassVar[tuple[object, ...]] = (
+        torch.ops.aten.erf.default,
+        torch.ops.aten.tanh.default,
+        _gelu_erf,
+        _gelu_tanh_approx,
+    )
+
+    @classmethod
+    def _polynomial_seed(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        plan: tuple[int, int, torch.Tensor],
+    ) -> Config | None:
+        """A seed of half-width packets when the split's loop evaluates erf or
+        tanh, as a GELU backward fused into the split's first kernel does::
+
+            for tile_s, tile_c in hl.tile([splits, C]):
+                acc = hl.zeros([tile_s, tile_c], dtype=torch.float32)
+                for tile_r in hl.tile(rows):
+                    x = x_in[tile_s, tile_r, tile_c].to(torch.float32)
+                    y = g[tile_s, tile_r, tile_c] * (
+                        0.5 * (1 + torch.erf(x * 0.7071)) + x * pdf(x)
+                    )
+                    y_out[tile_s, tile_r, tile_c] = y.to(torch.bfloat16)
+                    acc = acc + torch.sum(y, -2)
+
+        Those polynomials, not memory, bound the kernel, and a 16-byte packet
+        holds twice the values each thread keeps live through them.  So: 8-byte
+        packets on 4 column threads, 8 row threads over chunks of 64 rows (a
+        warp per CTA), the column vector sunk and its row loop unrolled 8 deep,
+        and, where the kernel offers them, packed fp32 pairs
+        (``cute_pair_lane_math``), the tile sum combined once
+        (``cute_defer_tile_reduce``) and the stores in the accumulating pass
+        (``cute_accumulate_stores``).
+
+        Measured on GB300 (trace timer, one process), it beats the searched
+        config of five better-benchmark split sums over 128-row splits (the
+        commit that added it has the table): sum_139a3020e8bf_58ff2bc5
+        ([64, 128, 3072] bf16, the case above) 33.4 us against 34.6, where
+        16-byte packets read 37.4 us, and the shape without packed pairs
+        38.3, without the single combine 37.5.  Over splits of 256-512 rows,
+        and for sigmoid or exp loops, it loses (by 9-130%) to configs the
+        search finds itself; seeds only add configs.  Under ``fast_math`` erf
+        and tanh take their approximate forms (and packed pairs are not
+        offered), so the 16-byte seeds stand alone.
+        """
+        if env.settings.fast_math:
+            return None
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None or not any(
+            node.target in cls._POLYNOMIAL_MATH for node in nest[2]
+        ):
+            return None
+        _column_block_id, reduced_block_id, source = plan
+        spec = env.config_spec
+        knobs: dict[str, object] = {}
+        if spec.cute_pair_lane_math_sites:
+            knobs["cute_pair_lane_math"] = True
+        if reduced_block_id in spec.cute_carried_tile_sum_blocks:
+            knobs["cute_defer_tile_reduce"] = True
+        if spec.cute_accumulate_store_sites:
+            knobs["cute_accumulate_stores"] = True
+        # SEED_DTYPES are 16- and 32-bit: a half packet holds 4 or 2.
+        half = _cute_tile_seed_vec_width_for_dtype(source.dtype) // 2
+        seeds = cls._shape_seeds(
+            spec, plan, ((4, 8, 64),), vec=half, blocks=None, **knobs
+        )
+        return seeds[0] if seeds else None
+
+
+class CuteGatheredSplitColumnHeuristic(_CuteColumnSeedHeuristic):
+    """Seed a split column reduction whose loop reads its columns through a
+    flat gather contiguous along the column tile (cute/flat_gather_lane.py),
+    which ``cute_vloop_sink`` loads in 16-byte packets as it does a tile: the
+    first kernel of a split sum that helion.inductor reindexes a copy onto,
+    storing every element it gathers. The heads merge of an attention output
+    beside its sum over the rows (better-benchmark's sum_2f4a2365eba8 and
+    sum_76fb9946e296, kernel 0 of [256, 512, 64] bf16)::
+
+        for tile_z, tile_y, tile_x in hl.tile([256, 4, 64]):
+            acc = hl.zeros([tile_z, tile_y, tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(128):
+                tmp0 = in0[
+                    (
+                        64
+                        * (
+                            (
+                                tile_r.index.reshape([tile_r, 1])
+                                + 128 * tile_z.index.reshape([tile_z, 1, 1, 1])
+                            )
+                            % 512
+                        )
+                        + 32768 * tile_y.index.reshape([tile_y, 1, 1])
+                        + 131072 * (tile_z.index.reshape([tile_z, 1, 1, 1]) // 4)
+                    )
+                    + tile_x.index
+                ].to(torch.float32)
+                tmp2 = tmp0 * tmp1
+                out0[tile_z, tile_y, tile_r, tile_x] = tmp2.to(torch.bfloat16)
+                acc = acc + torch.sum(tmp2, -2)
+            out1[tile_z, tile_y, tile_x] = acc
+
+    ``CuteSplitColumnReductionHeuristic`` takes tile loads only, and without
+    a seed the search is a draw: on GB300 two of eight cold searches of the
+    2f4a2365eba8 kernel above ended at 8.0 and 11.1 us, against 5.3-6.9 for
+    the others, all on scalar lanes (the search floors the split axis at 4
+    splits per CTA, ``raise_grid_block_minimums``). Seed one split per CTA,
+    the column tile as 8 threads of 16-byte packets (64 bf16 columns),
+    ``ROW_THREADS`` row threads with a strided lane layout over the split's
+    rows (up to ``ROWS`` per chunk), sinking on and the row lane loop
+    unrolled 8 deep, as the column seeds do: 6.34 us for that kernel
+    (trace timer, kernel alone), against 7.50 for its best past search
+    config and 7.3-8.6 for the split column heuristic's shapes (the commit
+    that added it has the other kernels).
+    """
+
+    name = "cute_gathered_split_column"
+    # After the others (a seed only).
+    priority = 107
+    COLUMN_THREADS = 8
+    ROW_THREADS = 16
+    ROWS = 128
+
+    @classmethod
+    def _match(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor] | None:
+        """``(column_block_id, reduced_block_id, source)`` when the kernel's
+        single grid loop tiles two or more axes, its single device loop
+        reduces the rows of tiles that span every grid axis, no load of it
+        is the split column heuristic's, and it loads the 16/32-bit
+        ``source`` through one gathered index ``row + tile.index`` of a grid
+        tile, the column, on a stride-1 dim."""
+        if CuteSplitColumnReductionHeuristic._match(env, device_ir) is not None:
+            return None
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None or len(nest[0]) < 2:
+            return None
+        grid_blocks, reduced_block_id, calls = nest
+        if not cls._lane_knobs(env.config_spec, (*grid_blocks, reduced_block_id)):
+            return None
+        grid_symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var)
+            for block_id in grid_blocks
+        }
+        reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        match: tuple[int, int, torch.Tensor] | None = None
+        reduces_rows = False
+        for node in calls:
+            if node.target is language_load:
+                tensor, subscript = _load_operands(node)
+                if (
+                    match is not None
+                    or tensor is None
+                    or tensor.dtype not in cls.SEED_DTYPES
+                    or not isinstance(subscript, (list, tuple))
+                    or len(subscript) != tensor.ndim
+                ):
+                    continue
+                gathers = [
+                    (dim, index)
+                    for dim, index in enumerate(subscript)
+                    if isinstance(index, Node)
+                    and isinstance(index.meta.get("val"), torch.Tensor)
+                ]
+                if len(gathers) != 1:
+                    continue
+                ((dim, index),) = gathers
+                stride = tensor.stride(dim)
+                if not (isinstance(stride, int) and stride == 1):
+                    continue
+                split = flat_gather_lane.match_flat_gather_lane(index, env)
+                if (
+                    split is not None
+                    and split.lane_block_id in grid_blocks
+                    and split.lane_block_id
+                    not in device_ir.noncanonical_task_origin_block_ids
+                ):
+                    match = (split.lane_block_id, reduced_block_id, tensor)
+                continue
+            sizes = _reduced_sizes(node, reduced_symbol)
+            if (
+                sizes is not None
+                and len(sizes) == len(grid_blocks) + 1
+                and set(sizes) - {reduced_symbol} == grid_symbols
+            ):
+                reduces_rows = True
+        return match if reduces_rows else None
+
+    @classmethod
+    def _plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor] | None:
+        """The match when sinking can load the gather in packets of the
+        seed's width for this binding (``flat_gather_sink_vec_width``: rows of
+        whole packets, an aligned base, the same width for every gather of the
+        loop) and the column tile's extent is a multiple of the packet: an
+        unsunk V-loop wraps the whole body and repeats its serial work per
+        lane."""
+        match = cls._match(env, device_ir)
+        if match is None:
+            return None
+        column_block_id, reduced_block_id, source = match
+        vec = _cute_tile_seed_vec_width_for_dtype(source.dtype)
+        sunk = flat_gather_lane.flat_gather_sink_vec_width(
+            env, device_ir, {column_block_id}, {reduced_block_id}
+        )
+        # The sink proves one packet width for every gather of the loop (16
+        # bytes of the widest dtype): a seed of other packets would not sink.
+        if sunk != vec or not env.specialized_multiple(
+            env.block_sizes[column_block_id].numel, vec
+        ):
+            return None
+        return match
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        plan = cls._plan(env, device_ir)
+        if plan is None:
+            return []
+        return cls._shape_seeds(
+            env.config_spec,
+            plan,
+            ((cls.COLUMN_THREADS, cls.ROW_THREADS, cls.ROWS),),
+        )
 
 
 class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
@@ -5116,10 +6276,7 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
         reduced_block_id, source, index, dim = match
         spec = env.config_spec
         # A 32-byte vector is one load on SM100+, two 16-byte ones before.
-        capability = spec.target_device_capability
-        packet_bytes = _CUTE_VECTOR_MAX_BYTES * (
-            2 if capability is not None and capability >= (10, 0) else 1
-        )
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
         # A loop that does not start at 0 (``hl.tile(3, rows)``) loads no
         # aligned packet: the lowering needs the lane base a multiple of V.
         vec = (
@@ -5142,6 +6299,11 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
         chunk = max(fragment.low, min(cls.THREADS * vec * cls.UNROLL, fragment.high))
         vec = max(1, min(vec, chunk // cls.UNROLL))
         threads = max(1, min(cls.THREADS, chunk // (vec * cls.UNROLL)))
+        if _row_lanes_hold_tile(spec, threads):
+            # The loop also reduces a row under it whose lanes would sit
+            # around the tile's: the seed never compiles there, and the
+            # row's structure keeps ``cute_lane_unroll`` searchable.
+            return None
         others = {
             item.block_id: 1
             for item in spec.block_sizes
@@ -5160,6 +6322,190 @@ class CuteDelinearizedRowReductionHeuristic(AutotunerHeuristic):
                 ),
                 "cute_lane_unroll": cls.UNROLL,
                 "cute_uniform_lane_compares": True,
+            }
+        )
+
+
+class CuteTransposedColumnReductionHeuristic(AutotunerHeuristic):
+    """Seed a device-loop column sum whose input is contiguous along the
+    reduced rows: the copy of a permuted tensor and its sums over the
+    permuted dim, which helion.inductor emits for ``x.permute(...)``'s clone
+    and the sum that follows it::
+
+        for tile_y, tile_x in hl.tile([Y, X]):
+            acc = hl.zeros([tile_y, tile_x], dtype=torch.float32)
+            for tile_r in hl.tile(R):
+                v = x[tile_y, tile_r, tile_x].to(torch.float32)  # x: r stride 1
+                out[tile_y, tile_r, tile_x] = v.to(torch.bfloat16)  # out: x stride 1
+                acc = acc + torch.sum(v, -2)
+            sums[tile_y, tile_x] = acc
+
+    The column heuristics put the column tile on the input's stride-1 dim,
+    which here is the reduced one, so none seeds the kernel, and its fast
+    layout is a narrow corner of the space: a register transpose that reads
+    whole sectors along ``r`` and writes whole sectors along ``x``.  Seed it:
+    ``ROW_THREADS`` threads along the loop tile, each loading one packet of
+    it (32 bytes on SM100+, ``target_facts.widest_packet_bytes``), and
+    ``COLUMN_THREADS`` threads along the column tile, one column each, so a
+    warp's store of a row writes 16 consecutive columns; one element of every
+    other grid axis per CTA.  Measured on GB300 (trace timer) on the first
+    kernels of better-benchmark's sum_3759dcabdc6f_687c0b28 ([32, 128, 1024]
+    bf16, r contiguous) and sum_35b8acdece58_1e7ad64a: 5.22 and 3.71 us,
+    against 6.4-7.3 and 3.5-4.4 us for the configs unseeded searches ended
+    on; its neighbors lose (64-row tiles 8.96 / 5.60 us, 32 columns 8.42 /
+    6.30, 8 columns 6.53 / 4.00, 16-byte packets 9.41 / 5.47).
+
+    The packet halves until the loop's extent, the input's base address and
+    its other strides are multiples of it (``_packet_layout_aligned``), down
+    to one-element lanes, which a loop that does not start at 0 also takes.
+    The tiles clamp to short extents (a power of two that the extent holds).
+    Any reduction of the loop's tile matches (an ``amax`` as well as a sum):
+    the layout is the loads' and the stores', whatever combines the values.
+    """
+
+    name = "cute_transposed_column_reduction"
+    backend = "cute"
+    priority = 106
+    ROW_THREADS = 2
+    COLUMN_THREADS = 16
+    SEED_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+
+    @classmethod
+    def _match(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, torch.Tensor, int] | None:
+        """``(column_block_id, reduced_block_id, source, dim)`` when the
+        kernel's single grid loop holds a single device loop that loads the
+        16/32-bit float ``source`` with the loop's tile on its stride-1 dim
+        ``dim`` and a grid tile, the column, on another dim (the grid tile on
+        the smallest of those strides), and reduces values over the loop's
+        tile that keep the column innermost.  A row sum over the loop's tile (the
+        reduced tile innermost, as in ``x[tile_m, tile_r].sum(-1)``) reads
+        rows already contiguous and is the row heuristics' case."""
+        nest = _device_loop_reduction(env, device_ir)
+        if nest is None:
+            return None
+        grid_blocks, reduced_block_id, calls = nest
+        spec = env.config_spec
+        if not all(
+            {*grid_blocks, reduced_block_id}.issubset(sequence.valid_block_ids())
+            for sequence in (spec.num_threads, spec.cute_vector_widths)
+        ):
+            return None
+        reduced_symbol = _symint_sympy_expr(env.block_sizes[reduced_block_id].var)
+        grid_symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var): block_id
+            for block_id in grid_blocks
+        }
+
+        def tile_block(index: object) -> int | None:
+            if not isinstance(index, Node):
+                return None
+            value = index.meta.get("val")
+            if not isinstance(value, torch.SymInt):
+                return None
+            symbol = _symint_sympy_expr(value)
+            if symbol == reduced_symbol:
+                return reduced_block_id
+            return grid_symbols.get(symbol)
+
+        match: tuple[int, int, torch.Tensor, int] | None = None
+        # The innermost dims of the values the loop reduces over its tile:
+        # a column sum keeps a grid tile innermost (``torch.sum(v, -2)`` of a
+        # ``[tile_y, tile_r, tile_x]`` value), a row sum the reduced tile.
+        innermost: set[object] = set()
+        for node in calls:
+            if node.target is language_load:
+                tensor, subscript = _load_operands(node)
+                if not (
+                    match is None
+                    and tensor is not None
+                    and tensor.dtype in cls.SEED_DTYPES
+                    and isinstance(subscript, (list, tuple))
+                    and len(subscript) == tensor.ndim
+                ):
+                    continue
+                blocks = [tile_block(index) for index in subscript]
+                strides = [tensor.stride(dim) for dim in range(tensor.ndim)]
+                if not all(isinstance(stride, int) for stride in strides):
+                    continue
+                lane_dims = [
+                    dim
+                    for dim in range(tensor.ndim)
+                    if blocks[dim] == reduced_block_id and strides[dim] == 1
+                ]
+                columns = sorted(
+                    (cast("int", strides[dim]), cast("int", blocks[dim]))
+                    for dim in range(tensor.ndim)
+                    if blocks[dim] in grid_blocks and cast("int", strides[dim]) > 1
+                )
+                if len(lane_dims) == 1 and columns:
+                    match = (columns[0][1], reduced_block_id, tensor, lane_dims[0])
+                continue
+            sizes = _reduced_sizes(node, reduced_symbol)
+            if sizes:
+                innermost.add(sizes[-1])
+        if match is None:
+            return None
+        column_symbol = _symint_sympy_expr(env.block_sizes[match[0]].var)
+        return match if column_symbol in innermost else None
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        return cls.get_seed_config(env, device_ir) is not None
+
+    @classmethod
+    def get_seed_config(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> Config | None:
+        match = cls._match(env, device_ir)
+        if match is None:
+            return None
+        column_block_id, reduced_block_id, source, dim = match
+        spec = env.config_spec
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
+        vec = max(1, packet_bytes // source.dtype.itemsize)
+        if reduced_block_id in device_ir.noncanonical_task_origin_block_ids:
+            # (``hl.tile(3, rows)``: no lane base is a multiple of a width)
+            vec = 1
+        while vec > 1 and not (
+            env.block_sizes[reduced_block_id].known_multiple(vec)
+            and _packet_layout_aligned(env, source, dim, vec)
+        ):
+            vec //= 2
+        row_fragment = spec.block_sizes.block_id_lookup(reduced_block_id)._fragment(
+            spec
+        )
+        column_fragment = spec.block_sizes.block_id_lookup(column_block_id)._fragment(
+            spec
+        )
+        rows = max(row_fragment.low, min(cls.ROW_THREADS * vec, row_fragment.high))
+        columns = max(
+            column_fragment.low, min(cls.COLUMN_THREADS, column_fragment.high)
+        )
+        vec = max(1, min(vec, rows))
+        others = {
+            item.block_id: 1
+            for item in spec.block_sizes
+            if item.block_id not in (column_block_id, reduced_block_id)
+        }
+        return Config.from_dict(
+            {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes,
+                    {**others, column_block_id: columns, reduced_block_id: rows},
+                ),
+                "num_threads": _seq_config_list(
+                    spec.num_threads,
+                    {
+                        **others,
+                        column_block_id: columns,
+                        reduced_block_id: max(1, rows // vec),
+                    },
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {reduced_block_id: vec}
+                ),
             }
         )
 
@@ -5186,7 +6532,11 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     ``WHOLE_CHUNK_ROWS`` rows also gets a seed that covers it in one chunk,
     and a seed whose chunk is longer than the reduction runs it in one pass
     of a clamped chunk; a grid of too few CTAs gets a narrower tile with up
-    to 1024 threads per CTA (``_narrow_tile_shape``).
+    to 1024 threads per CTA (``_narrow_tile_shape``).  A 16-bit input whose
+    rows start on L2 lines also gets line-per-warp twins: a warp along the
+    tile at the packet that makes it read one line of a row
+    (``_line_warp_shapes``).  The input is the matched load's
+    (``strided_reduction``): the first one, where a kernel reduces several.
 
     Disjoint from ``CuteColumnReductionHeuristic`` (a serial device-loop
     reduction, no reduction loops) and from ``CuteRegisterTileHeuristic``:
@@ -5220,11 +6570,17 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
     # neighboring CTAs, so it keeps the default policy
     # (``_rows_own_their_lines``).
     STREAM_LINE_BYTES = 128
+    # A reduction of at most this many rows also gets a line-per-warp twin
+    # with one reduction thread, which walks every row of its columns in
+    # lanes of ``SINGLE_THREAD_ROW_LANES`` rows (``_line_warp_shapes``).
+    SINGLE_THREAD_ROWS = 64
+    SINGLE_THREAD_ROW_LANES = 8
 
     @classmethod
     def _narrow_tile_shape(
         cls,
         env: CompileEnvironment,
+        device_ir: DeviceIR,
         tile_block_id: int,
         vec: int,
         tile_threads: int,
@@ -5244,19 +6600,14 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         a chunk stays shorter than the ``rows`` reduced);
         ``(tile threads, reduction threads, rows per chunk, lane unroll)``.
         """
-        from .....runtime import get_num_sm
-
-        try:
-            num_sm = get_num_sm(env.device)
-        except (AssertionError, NotImplementedError):
+        num_sm = _device_num_sm(env)
+        if num_sm is None:
             return None
         spec = env.config_spec
         extent = spec.block_sizes.block_id_lookup(tile_block_id).size_hint
-        other_ctas = math.prod(
-            item.size_hint
-            for item in spec.block_sizes
-            if item.block_id != tile_block_id
-        )
+        other_ctas = _other_block_ctas(env, device_ir, tile_block_id)
+        if other_ctas is None:
+            return None
         target = cls.NARROW_MIN_CTAS_PER_SM * num_sm
         default_columns = tile_threads * vec
         if num_sm <= 0 or other_ctas * -(-extent // default_columns) >= target:
@@ -5292,6 +6643,129 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
             reduction_threads * cls.NARROW_UNROLL,
             cls.NARROW_UNROLL,
         )
+
+    @staticmethod
+    def _strides_multiple_of(
+        env: CompileEnvironment, source: torch.Tensor, elements: int
+    ) -> bool:
+        """Whether every dimension of ``source`` steps by one element or by
+        a whole number of ``elements``."""
+        return all(
+            source.stride(dim) == 1
+            or env.specialized_multiple(source.stride(dim), elements)
+            for dim in range(source.ndim)
+        )
+
+    @classmethod
+    def _line_warp_shapes(
+        cls,
+        env: CompileEnvironment,
+        source: torch.Tensor,
+        vec: int,
+        rows: tuple[int, int, int],
+        one_chunk: tuple[int, int, int] | None,
+        whole: int,
+        row_lane_choices: Collection[object],
+    ) -> list[tuple[int, int, int, int, int, int]]:
+        """Twins of the 16-byte shapes with one L2 line of a row per warp.
+
+        The packet is the line's share of a warp's thread
+        (``STREAM_LINE_BYTES / WARP_THREADS``: 4 bytes, two elements of a
+        16-bit input) and the tile is that warp, so the block width scales
+        with the packet (64 columns) and every warp instruction reads exactly
+        one line of one row.  The rows keep the geometry of the 16-byte shapes
+        with 16 reduction threads: ``rows`` (the measured 16-thread
+        shape's reduction threads, chunk and unroll) and ``one_chunk`` (the
+        one-chunk seed's, when the reduction has it), so the lane trips follow
+        from the reduction's length as theirs do.  TorchInductor lays out its
+        looped reduction of such an input the same way (two elements a thread,
+        a warp a row's line).  ``(tile threads, reduction threads, rows per
+        chunk, lane unroll, vector width, row lanes)`` (row lanes 1 but for
+        the one-thread twin below), none when
+
+        - the line's share is no narrower than ``vec`` or under two elements
+          (fp32: one element, which nothing sinks); or
+        - the rows of ``source`` start inside a line (a stride that is not a
+          whole number of lines): a warp's 128 bytes then straddle two lines,
+          each shared with the neighboring CTA's warp, which is not the
+          layout above.  A rule from that geometry, not a measured loss: no
+          such input was timed with a twin.
+
+        Both read ``source`` alone, the input of the first load the reduction
+        matches (``strided_reduction``), as the seeds' packet width does
+        (``_plan``).  So the order of a kernel's loads counts: one that
+        streams a second input whose rows start inside a line keeps its
+        twins, without a hint on that input (below), and gets none when that
+        input's load comes first.
+
+        A reduction too short for a 16-thread twin's rows gets none of those:
+        ``whole``, the power of two the chunk is clamped to, holds fewer rows
+        than the twin's reduction threads times its unroll (under 33 rows
+        for the 16-thread shape), so what would run is not the twin's shape
+        but a narrower packet of a clamped seed already listed.  (The
+        one-thread twin below is for exactly such reductions.)  The caller drops
+        a twin wider than the tile's block sizes reach.  The eviction hints
+        are the policy helper's at the twin's own block width: a streamed
+        input whose one-line rows do not own their line
+        (``_rows_own_their_lines``) or that is loaded twice gets none, and
+        the twin is seeded without it.
+
+        Measured on B200 with a cold L2 on bf16 [128, 196, 768] token sums
+        (two streamed inputs): 15.2-15.7 us with 16 reduction threads at
+        every chunk from 16 to 256 rows, against 16.4 us for the 16-byte
+        configs three cold searches ended on and 15.9-16.2 us for Inductor's
+        kernel; 18.5 to 19.4 us with 8 reduction threads, 18.3 without the
+        evict-first policy.  A search that starts from the 16-byte seeds
+        rarely gets there: from its 16.9 us incumbent of 8 reduction threads,
+        one such search read 23.9 us with the packet alone narrowed to 8
+        bytes and 37.0 us at 4, since the block width (and there the
+        reduction threads) have to change with it.  A twin seeded without a
+        hint can win too: a cold search of the per-chunk Welford partials of
+        a bf16 BatchNorm input, which load their input twice, ended in this
+        layout (3.04 us in its final selection against 3.46 us for the
+        16-byte pick of a search without the twin).
+
+        A reduction of at most ``SINGLE_THREAD_ROWS`` rows (one chunk) also
+        gets a twin with one reduction thread: each thread walks every row of
+        its two columns in lanes of ``SINGLE_THREAD_ROW_LANES`` rows, so the
+        CTA combines nothing across threads.  Over such short rows that
+        combine costs more than the reduction threads gain.  Measured on
+        GB300 with the L2 flushed before every call, before any search, on
+        channels-last BatchNorm + activation means of better-benchmark:
+        12.1 us over 49 rows of 960 channels ([512, 49, 960] bf16) against
+        16.9 us for the first 16-byte seed and 21.0 us for the 16-thread
+        twin; 6.1 against 8.7 and 9.5 us over 49 rows of 1280 channels
+        ([128, 49, 1280]); 14.9 against 12.9 and 17.9 us over 49 rows of
+        2304 channels, where the 16-byte seed stays ahead.  Over 81 rows
+        ([128, 81, 2304]) it took 27.7 against 25.6 and 23.3 us, and over
+        196 rows ([128, 196, 1536]) 18.5 against 17.8 and 18.2, so longer
+        reductions do not get it.  The row lanes' width (4, 8 or 16 rows),
+        lane layout, unroll and CTA order changed those times by under 2%;
+        32 or 128 columns per CTA instead of a warp's 64 cost 15-30%.  Of
+        two full searches of the first kernel without the twin, one ended in
+        its layout (10.9 us) and the other at 13.5 us; stock Inductor takes
+        12.3 us.
+        """
+        itemsize = source.dtype.itemsize
+        line_vec = cls.STREAM_LINE_BYTES // (WARP_THREADS * itemsize)
+        line_elements = cls.STREAM_LINE_BYTES // itemsize
+        if not (
+            2 <= line_vec < vec and cls._strides_multiple_of(env, source, line_elements)
+        ):
+            return []
+        shapes = [
+            (WARP_THREADS, reduction_threads, chunk, unroll, line_vec, 1)
+            for reduction_threads, chunk, unroll in filter(None, (rows, one_chunk))
+            if min(chunk, whole) >= reduction_threads * unroll
+        ]
+        if (
+            whole <= cls.SINGLE_THREAD_ROWS
+            and cls.SINGLE_THREAD_ROW_LANES in row_lane_choices
+        ):
+            shapes.append(
+                (WARP_THREADS, 1, whole, 1, line_vec, cls.SINGLE_THREAD_ROW_LANES)
+            )
+        return shapes
 
     @classmethod
     def _match(
@@ -5406,11 +6880,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         vec = full
         while vec >= 2 and not (
             env.specialized_multiple(env.block_sizes[tile_block_id].numel, vec)
-            and all(
-                source.stride(dim) == 1
-                or env.specialized_multiple(source.stride(dim), vec)
-                for dim in range(source.ndim)
-            )
+            and cls._strides_multiple_of(env, source, vec)
         ):
             vec //= 2
         if vec < 2:
@@ -5457,7 +6927,10 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # [128, 324, 1536] (channels-last BatchNorm-ReLU pool and spatial
         # mean), where 8 reduction threads with an 8-deep unroll keep the
         # most 16-byte loads in flight per thread.
-        measured = [(16, 8, 128, 8), (32, 8, 64, 8), (16, 16, 128, 4)]
+        # The last one's rows (16 reduction threads, 128-row chunks, a
+        # 4-deep unroll) are also the line-per-warp twins'.
+        sixteen_thread_rows = (16, 128, 4)
+        measured = [(16, 8, 128, 8), (32, 8, 64, 8), (16, *sixteen_thread_rows)]
         # The 128-row-chunk shape the one-chunk seed extends.
         base_index = 0
         if widen > 1:
@@ -5487,7 +6960,7 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # The narrow seed joins when the first seed launches too few CTAs;
         # the one-chunk seed extends the 128-row-chunk shape.
         narrow = cls._narrow_tile_shape(
-            env, tile_block_id, vec, shapes[0][0], rl_spec.size_hint
+            env, device_ir, tile_block_id, vec, shapes[0][0], rl_spec.size_hint
         )
         if narrow is not None:
             shapes.append(narrow)
@@ -5499,18 +6972,40 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
         # token sums: 25.4 us with 16 reduction threads, 26.4 with 8, against
         # 30.9 us for the first seed's 128-row chunks, on B200 with a cold
         # L2).  The unroll sets the thread count: 16 rows a thread.
-        if base[2] < whole <= cls.WHOLE_CHUNK_ROWS:
-            shapes.append(
-                (
-                    base[0],
-                    whole // cls.WHOLE_CHUNK_UNROLL,
-                    whole,
-                    cls.WHOLE_CHUNK_UNROLL,
-                )
-            )
+        one_chunk = (
+            (whole // cls.WHOLE_CHUNK_UNROLL, whole, cls.WHOLE_CHUNK_UNROLL)
+            if base[2] < whole <= cls.WHOLE_CHUNK_ROWS
+            else None
+        )
+        if one_chunk is not None:
+            shapes.append((base[0], *one_chunk))
+        row_lane_choices = (
+            spec.cute_vector_widths.block_id_lookup(reduction_block_id)
+            ._fragment(spec)
+            .choices
+        )
+        packet_shapes = [
+            *((*shape, vec, 1) for shape in shapes),
+            *cls._line_warp_shapes(
+                env,
+                source,
+                vec,
+                sixteen_thread_rows,
+                one_chunk,
+                whole,
+                row_lane_choices,
+            ),
+        ]
         hint_streams = spec.supports_config_key("load_eviction_policies")
-        for tile_threads, reduction_threads, chunk, unroll in shapes:
-            columns = tile_threads * vec
+        for (
+            tile_threads,
+            reduction_threads,
+            chunk,
+            unroll,
+            packet,
+            row_lanes,
+        ) in packet_shapes:
+            columns = tile_threads * packet
             # A chunk that reaches the reduction's length (a measured shape's
             # over at most 128 rows, the narrow seed's over up to 1024) is
             # clamped to the reduction's power of two: the seed runs the
@@ -5547,7 +7042,8 @@ class CuteStridedReductionHeuristic(AutotunerHeuristic):
                     },
                 ),
                 "cute_vector_widths": _seq_config_list(
-                    spec.cute_vector_widths, {tile_block_id: vec}
+                    spec.cute_vector_widths,
+                    {tile_block_id: packet, reduction_block_id: row_lanes},
                 ),
                 "reduction_loops": [chunk],
                 "cute_vloop_sink": True,
@@ -5592,7 +7088,7 @@ class CuteReductionWideChunkHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        if not is_canonical_row_reduction(env):
+        if not _is_canonical_sole_row_reduction(env, device_ir):
             return False
         spec = env.config_spec
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
@@ -5643,7 +7139,7 @@ class CuteRolledRowLadderHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        return is_canonical_row_reduction(env)
+        return _is_canonical_sole_row_reduction(env, device_ir)
 
     @classmethod
     def get_seed_config(
@@ -5730,7 +7226,9 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
         # more candidate.  No reduction is required: a row-store sweep
         # without one (a cross-entropy backward whose one-hot sum is folded
         # away, ``out[tile, :] = f(x[tile, :])``) is the same loads-bound
-        # walk.
+        # walk.  For the same reason a kernel whose rows the layout does not
+        # fit (``_row_tile_groups``) stays eligible, for the knob alone
+        # (``get_seed_config``).
         if not is_canonical_row_reduction(env):
             return False
         spec = env.config_spec
@@ -5743,6 +7241,16 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
     def get_seed_config(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> Config | None:
+        if not _is_sole_row_reduction(env, device_ir):
+            # The lowering refuses the row layout beside a second reduced
+            # block, and a block size off the row tiles is no row axis.  The
+            # seed keeps the knob on the default layout: the search surface
+            # opens ``cute_lane_unroll`` on a seed that sets it
+            # (``cute_flat_fields``), so declining would close the knob on
+            # these kernels.  Where the default layout forms no lane loop
+            # that takes the unroll, normalization sets it back to 1 and the
+            # candidate is the default config.
+            return Config(cute_lane_unroll=cls.UNROLL)
         spec = env.config_spec
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         rdim_id = rl_spec.block_id
@@ -5773,18 +7281,38 @@ class CuteRolledRowLoadsFirstHeuristic(AutotunerHeuristic):
         under ``cute_proven_bounds``: its complete chunks then run apart and
         lose their bounds predicates (``peel_partial_chunks``), 21.25 instead
         of 24.6 instructions per element in BERT's folded cross-entropy
-        backward (30522 = 14 * 2048 + 1850)."""
+        backward (30522 = 14 * 2048 + 1850).
+
+        A row shorter than the chunk also gets the seed with the chunk of the
+        row's own power of two, one trip of the rolled loop, which the seed
+        cannot express: its chunk normalizes such a row to a persistent one.
+        Both forms render beside a buffer the kernel updates in place behind
+        its reduction (a BatchNorm's running statistics), the persistent
+        row's write-back behind a CTA barrier (``insert_deferred_barriers``).
+        A BatchNorm over an NCHW [8, 2048, 7, 7] bf16 image (rows of 392
+        elements, better-benchmark's var_mean_0c1c9fc832f4_c99f0cec) runs
+        the one-trip seed in 4.13 us on GB300, where its other seeds take
+        8.5-10.2 us and two full searches ended at 3.90 and 4.86."""
         seed = cls.get_seed_config(env, device_ir)
         if seed is None:
             return []
+        if not _is_sole_row_reduction(env, device_ir):
+            # The knob alone: no chunk to peel.
+            return [seed]
         spec = env.config_spec
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
         extent = env.specialize_expr(env.block_sizes[rl_spec.block_id].numel)
         chunk = cast("list[int]", seed.config["reduction_loops"])[0]
+        if not isinstance(extent, (int, sympy.Integer)):
+            return [seed]
+        if int(extent) < chunk:
+            trip = next_power_of_2(int(extent))
+            if trip == chunk:
+                return [seed]
+            return [seed, Config.from_dict({**seed.config, "reduction_loops": [trip]})]
         if (
             not spec.cute_proven_bounds_enabled
-            or not isinstance(extent, (int, sympy.Integer))
-            or int(extent) <= chunk
+            or int(extent) == chunk
             or int(extent) % chunk == 0
         ):
             return [seed]
@@ -5885,12 +7413,16 @@ def _unit_dims(tensor: torch.Tensor) -> list[int]:
 
 
 def _stride_one_loads(
-    graph: torch.fx.Graph, among: Collection[torch.fx.Node] | None = None
+    graph: torch.fx.Graph,
+    among: Collection[torch.fx.Node] | None = None,
+    *,
+    stores: bool = False,
 ) -> list[tuple[torch.Tensor, list[sympy.Expr | None], int]]:
     """``(tensor, sizes, unit_dim)`` for each load in ``graph`` of a tensor
-    (each of ``among`` only, when given) and each dimension ``unit_dim``
-    that may be its stride-1 dimension (``_unit_dims``).  ``sizes`` are the
-    loaded value's sizes as sympy expressions per dimension of the tensor
+    (each of ``among`` only, when given; each store instead with
+    ``stores``) and each dimension ``unit_dim`` that may be its stride-1
+    dimension (``_unit_dims``).  ``sizes`` are the loaded (stored) value's
+    sizes as sympy expressions per dimension of the tensor
     (``None`` where static, or where a scalar index drops the dimension), so
     a tile's symbol names the dimension it walks.  The subscripts align
     them: a scalar index (``bias[0, ...]``) takes no dimension of the value,
@@ -5899,15 +7431,16 @@ def _stride_one_loads(
     for node in graph.nodes:
         if (
             node.op != "call_function"
-            or node.target is not language_load
+            or node.target is not (language_store if stores else language_load)
             or (among is not None and node not in among)
-            or len(node.args) < 2
+            or len(node.args) < (3 if stores else 2)
             or not isinstance(node.args[0], torch.fx.Node)
             or not isinstance(node.args[1], (list, tuple))
         ):
             continue
+        stored = node.args[2] if stores else node
         tensor = node.args[0].meta.get("val")
-        value = node.meta.get("val")
+        value = stored.meta.get("val") if isinstance(stored, torch.fx.Node) else None
         if not (isinstance(tensor, torch.Tensor) and isinstance(value, torch.Tensor)):
             continue
         sizes: list[sympy.Expr | None] = []
@@ -6123,6 +7656,183 @@ class CuteGridLaneJamHeuristic(AutotunerHeuristic):
             "cute_grid_lane_jam": True,
         }
         return Config(**seed)
+
+
+# Threads along the lane axis of a ``CuteJammedColumnStoreHeuristic`` seed,
+# each with one packet's lanes: 8 and 4 (x tiles of 64 and 32 bf16 columns),
+# then the fallbacks that keep a seed at every static shape.
+_COLUMN_STORE_THREADS = (8, 4)
+_COLUMN_STORE_FALLBACK_THREADS = (2, 1)
+# The CTA a ``CuteJammedColumnStoreHeuristic`` seed may ask for.
+_COLUMN_STORE_MAX_THREADS = 1024
+
+
+class CuteJammedColumnStoreHeuristic(_SeedListHeuristic):
+    """Seed jammed lanes where a device loop loads along its own axis and
+    stores along a grid axis.
+
+    better-benchmark's 471fe712 (``out0[y, r, x] = in0[y, r, x] * c`` and the
+    sum over r) reads ``in0`` contiguous along r and writes ``out0``
+    contiguous along x.  Its searched configs put one x per thread and r on
+    32-byte packets: every ``out0`` store is 2 bytes, the warp's store
+    requests outnumber its loads by 16 to 1 and it stalls on the store queue
+    (ncu: lg_throttle 3083 cycles per warp against Triton's 86).  This seed
+    gives each thread one packet's x as blocked grid lanes (8 bf16), puts the
+    loop's chunk on threads of 32-byte packets along r and turns on
+    ``cute_grid_lane_jam``: the lanes' loads of one x stay 32-byte packets
+    along r, and the lanes' stores of one r become one 16-byte packet along
+    x (``jam_grid_lanes._vectorize_stores``), a transpose in registers.  On a
+    GB300 that took 471fe712's kernel from 16.2-17.4 us to 14.3 (64 columns
+    on 8 threads) and G02's 687c0b28 from 4.98 to 4.58 (32 on 4); two seeds
+    give both tiles.  It plants where a tile loop directly in the root loads
+    a tensor whose stride-1 dimension the loop walks and stores a tensor
+    whose stride-1 dimension a grid axis tiles (``_plan``), at every static
+    shape: the tiles that divide the lane axis, else the widest of
+    ``_COLUMN_STORE_FALLBACK_THREADS`` that does (one thread of
+    ``_packet_lanes`` lanes always does), so that the knob is searchable at
+    every shape (``autotune_multi`` needs one search space).  The loop's
+    packets are the widest the target moves (32 bytes from sm_100, 16
+    before), and a seed's CTA stays within ``_COLUMN_STORE_MAX_THREADS``.
+    The jam proves the rest and leaves anything else rolled."""
+
+    name = "cute_jammed_column_store"
+    priority = 110
+
+    @classmethod
+    def _plan(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> tuple[int, int, int, int] | None:
+        """``(lane_block, lanes, loop_block, width)``: the grid axis whose
+        tile a device loop's store has on its tensor's stride-1 dimension,
+        the lanes of one packet of that tensor along it, the loop's block and
+        the loop's vector width (the target's widest packet of the tensors it
+        loads along its own axis, within the vector width choices).  One
+        root, one device loop directly in it, both a walked load and such a
+        store in the loop, static lanes; None else."""
+        from ....device_ir import ForLoopGraphInfo
+        from ....device_ir import ReductionLoopGraphInfo
+
+        spec = env.config_spec
+        if (
+            spec.matmul_facts
+            or spec.reduction_loops
+            or len(device_ir.grid_block_ids) != 1
+        ):
+            return None
+        grid = device_ir.grid_block_ids[0]
+        paths = tile_loop_paths(device_ir, device_ir.graphs)
+        if not paths or any(len(path) != 2 or len(path[1]) != 1 for path in paths):
+            return None
+        symbols = {
+            _symint_sympy_expr(env.block_sizes[block_id].var): block_id
+            for block_id in grid
+        }
+        loops = [
+            graph
+            for graph in device_ir.graphs
+            if isinstance(graph, ForLoopGraphInfo)
+            and not isinstance(graph, ReductionLoopGraphInfo)
+            and len(graph.block_ids) == 1
+        ]
+        if len(loops) != 1:
+            return None
+        (loop,) = loops
+        loop_block = loop.block_ids[0]
+        loop_symbol = _symint_sympy_expr(env.block_sizes[loop_block].var)
+        walked = [
+            tensor
+            for tensor, sizes, unit in _stride_one_loads(loop.graph)
+            if sizes[unit] == loop_symbol
+        ]
+        stored: list[tuple[int, torch.Tensor, int]] = []
+        for tensor, sizes, unit in _stride_one_loads(loop.graph, stores=True):
+            symbol = sizes[unit]
+            if symbol is not None and symbol in symbols:
+                stored.append((symbols[symbol], tensor, unit))
+        if not walked or not stored:
+            return None
+        lane_block, tensor, unit = stored[0]
+        lanes = _packet_lanes(env, tensor, unit, lane_block)
+        if lanes is None:
+            return None
+        # One packet of the widest the target moves (32 bytes from sm_100,
+        # 16 before) per lane of the loop, within the vector width choices.
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
+        width = max(
+            1,
+            min(
+                max(_CUTE_VECTOR_WIDTH_CHOICES),
+                *(packet_bytes // walk.dtype.itemsize for walk in walked),
+            ),
+        )
+        return lane_block, lanes, loop_block, width
+
+    @classmethod
+    def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        spec = env.config_spec
+        return cls._plan(env, device_ir) is not None and all(
+            item.block_id in sequence.valid_block_ids()
+            for sequence in (spec.num_threads, spec.cute_vector_widths)
+            for item in spec.block_sizes
+        )
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config] | None:
+        plan = cls._plan(env, device_ir)
+        if plan is None:
+            return None
+        lane_block, lanes, loop_block, width = plan
+        spec = env.config_spec
+        extents = {item.block_id: item.size_hint for item in spec.block_sizes}
+        chunk = _key_chunk(extents[loop_block], width)
+        loop_threads = max(1, chunk // width)
+
+        def fits(lane_threads: int) -> bool:
+            # The jam needs the lane axis unmasked (a tile that divides it),
+            # and the CTA no more than its thread limit.
+            return (
+                extents[lane_block] % (lanes * lane_threads) == 0
+                and lane_threads * loop_threads <= _COLUMN_STORE_MAX_THREADS
+            )
+
+        choices = [t for t in _COLUMN_STORE_THREADS if fits(t)]
+        if not choices:
+            # A seed at every static shape keeps the knob searchable there
+            # (``autotune_multi`` needs one search space): the widest
+            # fallback the lane axis takes unmasked (one thread of
+            # ``lanes``, which divide it, always does).
+            choices = [next(t for t in _COLUMN_STORE_FALLBACK_THREADS if fits(t))]
+        seeds: list[Config] = []
+        for lane_threads in choices:
+            tile = lanes * lane_threads
+            blocks: dict[int, int] = {}
+            threads: dict[int, int] = {}
+            widths: dict[int, int] = {}
+            layouts: dict[int, str] = {}
+            for item in spec.block_sizes:
+                block_id = item.block_id
+                layouts[block_id] = "blocked"
+                if block_id == lane_block:
+                    blocks[block_id] = tile
+                    threads[block_id] = lane_threads
+                elif block_id == loop_block:
+                    blocks[block_id] = chunk
+                    threads[block_id] = loop_threads
+                    widths[block_id] = min(width, chunk)
+                else:
+                    blocks[block_id] = 1
+                    threads[block_id] = 1
+            seed: dict[str, Any] = {
+                "block_sizes": [blocks[item.block_id] for item in spec.block_sizes],
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(spec.cute_vector_widths, widths),
+                "cute_lane_layouts": _seq_config_list(spec.cute_lane_layouts, layouts),
+                "cute_grid_lane_jam": True,
+            }
+            seeds.append(Config(**seed))
+        return seeds
 
 
 # The operations whose results ``fuse_two_pass_loads`` carries from a looped
@@ -6363,11 +8073,13 @@ class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
         """Also requires a packet the jam can prove (``_packet_lanes``: a
         dynamic shape leaves the lane loop rolled, and the seed's knob would
-        change nothing), an N-D grid tile (the jam takes the lane index as
-        the tile offset plus the lane; a one-axis tile lays out flattened
-        unless the planner keeps it N-D, ``cute_nd_tile_loops``, and its
-        lanes index through an alias of the flattened offset, which the jam
-        keeps rolled), every block size to tile a root grid axis (the seed tiles
+        change nothing), an N-D grid tile (where this seed is measured: a
+        one-axis tile lays out flattened unless the planner keeps it N-D,
+        ``cute_nd_tile_loops``, and its lanes, which index through a copy of
+        the flattened offset, jam when the knob is set
+        (``_read_lane_index_copies``), as CutePrivatizeAtomicsHeuristic's jam
+        seed sets it on a one-axis grid tile), every block
+        size to tile a root grid axis (the seed tiles
         them by its lanes or by 1, which would leave a device loop's block
         one element on one thread) and every block the seed sets to have its
         slots: threads for all, a reload mode for the reduction.  Nor may a
@@ -6527,10 +8239,7 @@ class CuteReductionLaneJamHeuristic(AutotunerHeuristic):
         # whole, twice
         # ``_CUTE_VECTOR_MAX_BYTES`` from sm_100 on: its loads would stay
         # scalar.
-        capability = spec.target_device_capability
-        packet_bytes = _CUTE_VECTOR_MAX_BYTES * (
-            2 if capability is not None and capability >= (10, 0) else 1
-        )
+        packet_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
         seeds = [primary]
         for width in cls.ALTERNATE_VECTOR_WIDTHS:
             if (
@@ -6667,7 +8376,7 @@ class CuteRolledClusterLadderHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        if not is_canonical_row_reduction(env):
+        if not _is_canonical_sole_row_reduction(env, device_ir):
             return False
         spec = env.config_spec
         rl_spec = cast("ReductionLoopSpec", spec.reduction_loops[0])
@@ -6792,7 +8501,46 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
     retains the original row bound on its loads and reduction inputs. Seed
     both one wide chunk and several short chunks at the same register
     footprint so the search can compare load scheduling and occupancy.
+
+    Those seeds cache each thread's slice in registers for the later sweeps
+    (``cute_reduction_reloads`` ``register``), so they size the cluster for
+    ``REGISTER_TARGET_ELEMENTS`` elements of the row per thread and drop a
+    seed above ``REGISTER_MAX_ELEMENTS``: a wide row takes a large cluster.
+    Each thread count is also seeded with the later sweeps reading the CTA's
+    slice again from global memory (``gmem``; it is still in L2), with no
+    cache to hold, at ``GMEM_ELEMENTS`` elements per thread, twice the
+    register target and so half the cluster up to the cap of 16 (both are
+    16 at 262144 bf16 columns and 128 threads), in chunks of
+    ``GMEM_PACKETS_PER_CHUNK`` packets per thread of the widest vector load,
+    at ``GMEM_THREADS_PER_SM`` resident threads per SM.  The search cannot
+    reach that point from a register seed one knob at a time: each knob
+    alone is slower.  Measured on B200 (750 W) at better-benchmark's softmax
+    ``amax_sum_7079`` (bf16 ``[8192, 262144]``) in the final selection's
+    steady windows, against the 256-thread register seed's best config
+    (cluster 16, one 16384-element chunk, three blocks per SM):
+
+        + gmem reloads                                  +7.5%
+        + 128 threads                                   +2.5%
+        + eight blocks per SM                           +0.1%
+        + 16-element vectors                            -3.3%
+        256-thread gmem seed (cluster 8, chunks of 8192,
+        four blocks per SM, 16-element vectors), tuned  -6.2%
+
+    That gmem config is slower again with cluster 16 (+19%), with 128 threads
+    and eight blocks per SM (+21%), with 8-element vectors (+4%) or with
+    three blocks per SM (+7%); its 128 elements per thread spill under
+    register reloads (+190%).
     """
+
+    # A register seed's elements of the row per thread: what its cluster is
+    # sized for, and the most a seed keeps.
+    REGISTER_TARGET_ELEMENTS = 64
+    REGISTER_MAX_ELEMENTS = 128
+    # A gmem seed's elements of the row per thread, its chunk's packets per
+    # thread, and its resident threads per SM.
+    GMEM_ELEMENTS = 128
+    GMEM_PACKETS_PER_CHUNK = 2
+    GMEM_THREADS_PER_SM = 1024
 
     name = "cute_masked_rolled_cluster"
     backend = "cute"
@@ -6813,14 +8561,12 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
-        if not is_canonical_row_reduction(env):
+        if not _is_canonical_sole_row_reduction(env, device_ir):
             return []
         spec = env.config_spec
         reduction = cast("ReductionLoopSpec", spec.reduction_loops[0])
-        if spec.target_device_capability is None or spec.target_device_capability < (
-            9,
-            0,
-        ):
+        capability = spec.target_device_capability
+        if capability is None or capability < (9, 0):
             return []
         numel = env.specialize_expr(env.block_sizes[reduction.block_id].numel)
         if not isinstance(numel, sympy.Integer):
@@ -6828,18 +8574,57 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
         extent = int(numel)
         if extent < 16384:
             return []
-        vec = _cute_tile_seed_vec_width_for_dtype(
-            _cute_tile_inner_block_dtype(env, device_ir, reduction.block_id)
-        )
-        if vec <= 1 or extent % vec:
+        dtype = _cute_tile_inner_block_dtype(env, device_ir, reduction.block_id)
+        vec = _cute_tile_seed_vec_width_for_dtype(dtype)
+        if dtype is None or vec <= 1 or extent % vec:
             return []
         row_block = spec.block_sizes[0].block_id
         sweeps = _rolled_row_sweeps(device_ir)
         scalar_row = _rolled_scalar_row_output(sweeps)
         online_pair = _rolled_online_pair_seedable(env, sweeps)
-        seeds: list[Config] = []
+
+        def make_seed(
+            threads: int,
+            chunk: int,
+            cluster: int,
+            width: int,
+            reload: str,
+            min_blocks: int,
+        ) -> Config:
+            return Config.from_dict(
+                {
+                    "block_sizes": [1],
+                    "num_threads": _seq_config_list(
+                        spec.num_threads,
+                        {row_block: 1, reduction.block_id: threads},
+                    ),
+                    "reduction_loops": [chunk],
+                    "cute_vector_widths": _seq_config_list(
+                        spec.cute_vector_widths, {reduction.block_id: width}
+                    ),
+                    "cute_lane_layouts": _seq_config_list(
+                        spec.cute_lane_layouts,
+                        {reduction.block_id: "strided"},
+                    ),
+                    # One entry per block with a reload slot: a slice swept
+                    # beside the row has one too.
+                    "cute_reduction_reloads": _seq_config_list(
+                        spec.cute_reduction_reloads,
+                        {reduction.block_id: reload},
+                    ),
+                    "cute_cluster_n": cluster,
+                    "cute_cluster_warp_online": online_pair,
+                    "cute_scalar_epilogue": scalar_row,
+                    "cute_min_blocks_per_mp": min_blocks,
+                }
+            )
+
+        def cluster_for(threads: int, elements: int) -> int:
+            return min(16, max(2, next_power_of_2(-(-extent // (threads * elements)))))
+
+        register_seeds: list[Config] = []
         for threads in (256, 128, 512):
-            cluster = min(16, max(2, next_power_of_2(-(-extent // (threads * 64)))))
+            cluster = cluster_for(threads, cls.REGISTER_TARGET_ELEMENTS)
             wide_chunk = next_power_of_2(extent) // cluster
             for chunk in dict.fromkeys((wide_chunk, min(wide_chunk, 4096))):
                 if chunk < threads * vec or (
@@ -6849,34 +8634,44 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
                     continue
                 slice_len = -(-extent // (cluster * chunk)) * chunk
                 elements = slice_len // threads
-                if elements > 128:
+                if elements > cls.REGISTER_MAX_ELEMENTS:
                     continue
-                seeds.append(
-                    Config.from_dict(
-                        {
-                            "block_sizes": [1],
-                            "num_threads": _seq_config_list(
-                                spec.num_threads,
-                                {row_block: 1, reduction.block_id: threads},
-                            ),
-                            "reduction_loops": [chunk],
-                            "cute_vector_widths": _seq_config_list(
-                                spec.cute_vector_widths, {reduction.block_id: vec}
-                            ),
-                            "cute_lane_layouts": _seq_config_list(
-                                spec.cute_lane_layouts,
-                                {reduction.block_id: "strided"},
-                            ),
-                            "cute_reduction_reloads": ["register"],
-                            "cute_cluster_n": cluster,
-                            "cute_cluster_warp_online": online_pair,
-                            "cute_scalar_epilogue": scalar_row,
-                            "cute_min_blocks_per_mp": 3
-                            if elements > 64
-                            else max(1, 768 // threads),
-                        }
+                register_seeds.append(
+                    make_seed(
+                        threads,
+                        chunk,
+                        cluster,
+                        vec,
+                        "register",
+                        3 if elements > 64 else max(1, 768 // threads),
                     )
                 )
+        # At 262144 bf16 columns: 256 threads in a cluster of 8 with chunks of
+        # 8192 and four blocks per SM, 128 threads in a cluster of 16 with
+        # chunks of 4096 and eight, 512 threads in a cluster of 4 with chunks
+        # of 16384 and two.
+        gmem_seeds: list[Config] = []
+        wide = target_facts.widest_packet_bytes(capability) // dtype.itemsize
+        if extent % wide == 0:
+            for threads in (256, 128, 512):
+                cluster = cluster_for(threads, cls.GMEM_ELEMENTS)
+                chunk = threads * wide * cls.GMEM_PACKETS_PER_CHUNK
+                if chunk * cluster > next_power_of_2(extent) or (
+                    spec.max_reduction_loop is not None
+                    and chunk > spec.max_reduction_loop
+                ):
+                    continue
+                gmem_seeds.append(
+                    make_seed(
+                        threads,
+                        chunk,
+                        cluster,
+                        wide,
+                        "gmem",
+                        max(1, cls.GMEM_THREADS_PER_SM // threads),
+                    )
+                )
+        seeds = [*register_seeds, *gmem_seeds]
         independent = [
             Config.from_dict(
                 deepcopy(seed.config) | {"cute_independent_reduction": True}
@@ -6885,11 +8680,12 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
         ]
         # The register-row lowering (and the scalar epilogue's kept inputs)
         # only act when no later sweep consumes the row; elsewhere these
-        # copies would render the very same kernel as their parents.
+        # copies would render the very same kernel as their parents.  Nor do
+        # they act on a row reloaded from gmem.
         register_rows = (
             [
                 Config.from_dict(deepcopy(seed.config) | {"cute_register_row": True})
-                for seed in seeds
+                for seed in register_seeds
             ]
             if scalar_row
             else []
@@ -6908,11 +8704,13 @@ class CuteMaskedRolledClusterHeuristic(AutotunerHeuristic):
         native_redux = (
             [
                 Config.from_dict(deepcopy(seed.config) | {"cute_warp_fp32_redux": True})
-                for seed in ([*register_rows, *kept_inputs] or seeds)
+                for seed in (
+                    [*register_rows, *kept_inputs, *gmem_seeds]
+                    if register_rows
+                    else seeds
+                )
             ]
-            if has_native_redux_reduction(
-                device_ir, spec.target_device_capability, with_any=False
-            )
+            if has_native_redux_reduction(device_ir, capability, with_any=False)
             else []
         )
         return dedupe_configs(
@@ -7798,7 +9596,14 @@ def _tcgen05_grouped_mn_device_tile_seeds(
 
     These are additive proposals. Row geometry, output buffering, and optional
     worker balancing remain choices measured by the autotuner.
+
+    A tile carries the bounded D shift, and is sized for its fixed
+    descriptors, only where a search proposes the shift
+    (``grouped_d_shift.d_shift_searched``). Otherwise it is the same tile
+    sized with its three mutable descriptors, and it stores through its
+    group's own descriptor, based on the group's first row inside the output.
     """
+    shifted = spec._cute_tcgen05_config.grouped_d_shift_search_enabled
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
         or not spec._cute_tcgen05_config.grouped_d_shift_supported
@@ -7853,8 +9658,8 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                             c_stages=c_stages,
                             cluster_m=2,
                             orientation="mn",
-                            immutable_ab_tensormaps=True,
-                            immutable_d_tensormap=True,
+                            immutable_ab_tensormaps=shifted,
+                            immutable_d_tensormap=shifted,
                         )
                         if required <= capacity_bytes:
                             break
@@ -7873,9 +9678,10 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                             "tcgen05_grouped_worklist_orientation": "mn",
                             "tcgen05_grouped_worklist_mma_n": column_tile,
                             TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY: True,
-                            TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY: True,
                         }
                     )
+                    if shifted:
+                        candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
                     variants = [candidate]
                     if spec._cute_tcgen05_config.grouped_balanced_workers_supported:
                         balanced = deepcopy(candidate)
@@ -8016,6 +9822,9 @@ def _tcgen05_grouped_prefix_adaptive_n_m256_seeds(spec: ConfigSpec) -> list[Conf
 
 def _tcgen05_grouped_prefix_adaptive_n_seeds(spec: ConfigSpec) -> list[Config]:
     """Preserve M128 recipes, then append the M256 worker policies."""
+    if not spec._cute_tcgen05_config.grouped_d_shift_search_enabled:
+        # Every recipe stores through the bounded D shift.
+        return []
     return [
         *_tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec),
         *_tcgen05_grouped_prefix_adaptive_n_m256_seeds(spec),
@@ -8210,6 +10019,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             analysis.ab_k_fusion_supported
         )
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
+        spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
+            analysis.d_shift_supported and d_shift_searched()
+        )
         # The pure typed device-worklist palette can exceed the nominal search
         # population as physical layouts/panel policies compose. Keep its legal
         # normalized seeds after that unchanged prefix; no sampler budget grows.
@@ -8262,6 +10074,10 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         model.grouped_prefix_adaptive_n_profiles = prefix_profiles
         model.grouped_prefix_adaptive_n_profile = prefix_profiles.get(128)
         model.grouped_prefix_adaptive_n_supported = bool(prefix_profiles)
+        # True does not mean that a search proposes the recipes: they store
+        # through the bounded D shift, so ``is_eligible``,
+        # ``_tcgen05_grouped_prefix_adaptive_n_seeds`` and
+        # ``surface.flat_fields`` also ask ``grouped_d_shift_search_enabled``.
         model.grouped_prefix_adaptive_n_search_enabled = bool(prefix_profiles) and all(
             _block_size_value_reachable(spec, index, size)
             for index, size in enumerate((256, 128, 64))
@@ -8527,7 +10343,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         ),
                     ]
                 )
-        if spec._cute_tcgen05_config.grouped_d_shift_supported:
+        if spec._cute_tcgen05_config.grouped_d_shift_search_enabled:
             shifted = []
             for seed in seeds:
                 if seed.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True:
@@ -8572,9 +10388,11 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
-        return (
-            cls._eligible_inputs(env, device_ir) is not None
-            or env.config_spec._cute_tcgen05_config.grouped_prefix_adaptive_n_search_enabled
+        model = env.config_spec._cute_tcgen05_config
+        return cls._eligible_inputs(env, device_ir) is not None or (
+            model.grouped_prefix_adaptive_n_search_enabled
+            # The recipes are proposed only with the bounded D shift.
+            and model.grouped_d_shift_search_enabled
         )
 
     @classmethod
@@ -9903,13 +11721,8 @@ class CuteTcgen05ClusterM2Heuristic(AutotunerHeuristic):
         fact = facts[0]
         if fact.static_m is None or fact.static_n is None:
             return True
-        from .....runtime import get_num_sm
-
-        try:
-            num_sm = get_num_sm(env.device)
-        except (AssertionError, NotImplementedError):
-            return True
-        if num_sm <= 0:
+        num_sm = _device_num_sm(env)
+        if num_sm is None or num_sm <= 0:
             return True
         clusters = (fact.static_m // TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_M) * (
             fact.static_n // TCGEN05_TWO_CTA_FP8_SMALL_GRID_BLOCK_N
@@ -10122,9 +11935,347 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        # The contiguous-axis family, complete and in its order, then the
+        # component-packet seeds (whether or not that family has any: its
+        # tiles follow the contiguous axis, which a component axis of two
+        # elements cannot fill).  A kernel of several root grids has its
+        # multi-root seeds alone.
+        seeds = cls._contiguous_axis_seed_configs(env, device_ir)
+        seeds.extend(
+            seed
+            for seed in cls._component_packet_seeds(env, device_ir)
+            if seed not in seeds
+        )
+        return seeds
+
+    @classmethod
+    def _contiguous_axis_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
         spec = env.config_spec
         if spec.kernel_grid_fact is not None and len(spec.kernel_grid_fact.roots) > 1:
             return cls._multi_root_seed_configs(env)
+        # The tile seeds keep their order; a gather stored along another
+        # tile adds its register tiles after them, and a kernel whose loads
+        # all gather along its stride-1 axis its one-element tiles: those
+        # take no packets, so they are planted whether or not the tile
+        # family, whose packets must divide the extent, has any seed.
+        seeds = cls._tile_seed_configs(env, device_ir)
+        for family in (
+            cls._lane_gather_seed_configs(env, device_ir),
+            cls._gather_tile_seed_configs(env),
+        ):
+            seeds.extend(
+                seed
+                for seed in family
+                if all(seed.config != previous.config for previous in seeds)
+            )
+        return seeds
+
+    # The register tile of a flattened gather stored along another tile: the
+    # threads per CTA of its seeds (its packets are the staged store's,
+    # ``PACKET_BYTES``).  The CTA's shared-memory image and its barrier grow
+    # with the threads, and with few threads a store instruction flushes few
+    # packets: on the ConvBert unfold (bf16, 9 slots) 64 and 128 threads
+    # measured fastest, 32 slightly and 256 clearly behind.
+    LANE_GATHER_THREADS = (64, 128)
+
+    @classmethod
+    def _lane_gather_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """Register tiles for a flattened gather along one tile stored along
+        another (``lane_gather_stores``: ``out[tile_n, tile_k] = x_flat[tile_n
+        .index[:, None] + C * tile_k.index[None, :]]``, an unfold).
+
+        A thread takes one packet of ``V`` consecutive lane elements for
+        every element of the other tiles: ``num_threads`` ``NT`` on the lane
+        tile with a block of ``V * NT``, and one tile on each other block,
+        walked as lane loops the thread unrolls.  With ``cute_vloop_sink``
+        each gather is then one predicated 16-byte packet load
+        (``uniform_load_predicates`` proves a window mask one value per
+        packet).  The thread's stores are ``V`` scalars a row apart per
+        packet, though, 16 times the L2 traffic of the scalar layout, so the
+        seed always carries ``cute_staged_store``, which flushes the CTA's
+        contiguous tile in packets (never plant the layout without it: with
+        direct stores it is the slowest form of the kernel, several times
+        slower than the scalar layout).
+
+        Planted only where the lowering proves the packets and the staged
+        store from static facts: static extents; for every flattened gather
+        along the lane tile, the row offset a static multiple of ``V`` and
+        the gathered tensor's base aligned for the packet; the lane tile's
+        extent a multiple of ``V``; a contiguous output with an aligned base
+        (an argument's is read from the example input, as a gathered
+        tensor's is) that no load of the kernel may alias and that is the
+        only tensor the kernel stores into (a kernel with an atomic never
+        gets here: it has no pointwise fact, so this heuristic does not
+        run); the lane tile on the output's first dimension; every tensor
+        below 2**31 elements (the staged store's proof holds every index to
+        32 bits); and an image within the static shared-memory budget.  Not
+        where every other extent of the output is 1: its stores are then
+        contiguous along the lane tile, and the tile seeds write them as
+        packets.  The knobs it sets are open on the kernel's structure
+        (``cute_lane_gather_store_sites``), so the search space does not
+        follow these conditions.
+        """
+        spec = env.config_spec
+        sites = (
+            flat_gather_lane.lane_gather_stores(env, device_ir)
+            if spec.cute_lane_gather_store_sites
+            else []
+        )
+        stores = {id(site.store) for site in sites}
+        lanes = {site.split.lane_block_id for site in sites}
+        if len(stores) != 1 or len(lanes) != 1:
+            return []
+        # One store and one lane tile, a site per flattened gather along it.
+        store_blocks = sites[0].store_blocks
+        blocks = [block_id for block_id in store_blocks if block_id is not None]
+        (lane,) = lanes
+        output = node_tensor(sites[0].store.args[0])
+        sources = [
+            source
+            for site in sites
+            if (source := node_tensor(site.gather.args[0])) is not None
+        ]
+        # The staged store declines a kernel that stores into anything but
+        # the one output, and without it this layout is the slowest: no seed
+        # for such a kernel.
+        if any(
+            node.op == "call_function"
+            and node.target is language_store
+            and node_tensor(node.args[0]) is not output
+            for graph_info in device_ir.graphs
+            for node in graph_info.graph.nodes
+        ):
+            return []
+        valid = set(spec.num_threads.valid_block_ids()) & set(
+            spec.cute_vector_widths.valid_block_ids()
+        )
+        if (
+            output is None
+            or len(sources) != len(sites)
+            or len(blocks) != len(store_blocks)
+            or blocks[0] != lane
+            or len(set(blocks)) != len(blocks)
+            or len(blocks) != output.ndim
+            or {spec_item.block_id for spec_item in spec.block_sizes} != set(blocks)
+            or not set(blocks) <= valid
+            or not all(isinstance(size, int) for size in output.shape)
+            or not output.is_contiguous()
+            or all(size == 1 for size in output.shape[1:])
+            or any(output.dtype.itemsize != source.dtype.itemsize for source in sources)
+            # The staged store's proof holds every index to 32 bits.
+            or max(output.numel(), *(source.numel() for source in sources))
+            >= INDEX_LIMIT
+        ):
+            return []
+        # The sites' dtypes have 2- or 4-byte elements (``lane_gather_stores``),
+        # every gathered tensor's those of the output.
+        vec = PACKET_BYTES // output.dtype.itemsize
+        fragments = {item.block_id: item._fragment(spec) for item in spec.block_sizes}
+        extents = [cast("int", size) for size in output.shape]
+        # One tile on every other block: the smallest block its extent fits.
+        inner = {
+            block_id: 1 << (extent - 1).bit_length()
+            for block_id, extent in zip(blocks[1:], extents[1:], strict=True)
+        }
+        host_function = device_ir.host_function
+        if (
+            host_function is None
+            or vec <= 1
+            or vec
+            not in spec.cute_vector_widths.block_id_lookup(lane)._fragment(spec).choices
+            or extents[0] % vec
+            or not all(
+                fragments[block_id].low <= size <= fragments[block_id].high
+                for block_id, size in inner.items()
+            )
+        ):
+            return []
+        environment = (
+            contextlib.nullcontext() if CompileEnvironment.has_current() else env
+        )
+        with environment, host_function:
+            # The packets of every gather, not only the first one's.
+            if not (
+                all(
+                    row_is_multiple_of(site.split.row, vec, env, static=True)
+                    and _packet_layout_aligned(env, source, site.gather_dim, vec)
+                    for site, source in zip(sites, sources, strict=True)
+                )
+                and flat_gather_lane.base_aligned_for_seed(env, output, PACKET_BYTES)
+            ):
+                return []
+            # The staged store waits for the end of the CTA, so it declines
+            # unless every tensor the kernel loads is proven apart from the
+            # output; the seed needs the same proof, from the example inputs.
+            loaded = {
+                id(tensor): tensor
+                for graph_info in device_ir.graphs
+                for node in graph_info.graph.nodes
+                if node.op == "call_function"
+                and node.target is language_load
+                and (tensor := node_tensor(node.args[0])) is not None
+                and tensor in host_function.tensor_to_origin
+            }
+            apart = tensor_pairs_with_proven_disjoint_storage(
+                env, {id(output): output, **loaded}, allow_unbound=True
+            )
+            if id(output) in loaded or any(
+                frozenset((id(output), other)) not in apart for other in loaded
+            ):
+                return []
+        row_bytes = math.prod(extents[1:]) * output.dtype.itemsize
+        seeds: list[Config] = []
+        for threads in cls.LANE_GATHER_THREADS:
+            block = vec * threads
+            if (
+                not fragments[lane].low <= block <= fragments[lane].high
+                or block > extents[0]
+                or block * row_bytes > target_facts.static_smem_budget()
+            ):
+                continue
+            seed: dict[str, Any] = {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes, {lane: block, **inner}
+                ),
+                "num_threads": _seq_config_list(
+                    spec.num_threads, {lane: threads, **dict.fromkeys(inner, 1)}
+                ),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {lane: vec}
+                ),
+                "cute_vloop_sink": True,
+                "cute_lane_unroll": _CUTE_LANE_UNROLL_CHOICES[-1],
+                "cute_staged_store": True,
+            }
+            if spec.cute_proven_bounds_enabled:
+                seed["cute_proven_bounds"] = True
+            seeds.append(Config.from_dict(seed))
+        return seeds
+
+    # N-D gather tile seed: the threads per CTA, and the most of them along
+    # the stride-1 axis (two warps).
+    GATHER_TILE_THREADS = 256
+    GATHER_TILE_ROW_THREADS = 64
+
+    @classmethod
+    def _gather_tile_seed_configs(cls, env: CompileEnvironment) -> list[Config]:
+        """One element per thread, a run of the stride-1 axis per warp.
+
+        A kernel whose loads gather along the stride-1 axis of its store (a
+        strided or padded window over an NCHW image: ``x[tile_p, 2 * h - 1 +
+        i, 2 * w - 1 + j]``) loads single elements whatever its vector
+        widths, so the primary's packets per thread only buy scalar loads
+        that are several elements apart: a warp's load instruction then
+        spans that many times the sectors, and on the pool below the load
+        unit, not the instruction count, bounds the kernel.  Here every
+        thread takes one output element, the threads of thread x walk the
+        stride-1 axis (the smallest power of two that covers the row, at
+        most ``GATHER_TILE_ROW_THREADS``, so a warp's loads of one tap are
+        one contiguous run of a row), and the rest of the CTA's
+        ``GATHER_TILE_THREADS`` threads take one element each of the
+        outermost storage axis (independent streams); the axes between keep
+        a tile of one and the loop order is the storage order.  The sibling
+        halves the run and doubles the streams.
+
+        The seeds carry ``cute_predicated_element_loads``, and
+        ``cute_guarded_lanes`` and ``cute_fmnmx_extrema`` where the kernel
+        is offered them: with one element per thread the masked taps are the
+        whole cost of a thread, and the family is seeded where their
+        predicated form applies (``predicated_element_loads_offered``).
+        Planted where every load along the stride-1 axis gathers there
+        (``loads_gather_along``; a kernel with a direct load of the row
+        streams it in packets and keeps its packet seeds) and one store lays
+        out all the tiles, at every extent of that axis: a thread takes one
+        element, so nothing has to divide the row (the tile family's
+        packets must, and has no seed for a row of odd length).
+
+        ResNet's padded 3x3 stride-2 max pooling over ``[512, 112, 112]``
+        bf16 (better-benchmark's pointwise_ef561a2def29), kernel time in its
+        port behind the BatchNorm kernel that writes its input, interleaved
+        on B200: 6.8 to 6.9 us at tiles of ``[4, 1, 64]`` with these knobs
+        and 8.0 to 8.5 us at the same tiles without them, against 7.2 us at
+        the best tiles without the predicated loads (four elements per
+        thread, guarded lanes and fmnmx extrema on).  Alone with its input
+        flushed from L2, which is how a search times a kernel, tiles of two
+        rows and two columns per thread read lower with the same knobs (8.1
+        against 9.5 us), so a search explores from these seeds rather than
+        keeping them.
+        """
+        spec = env.config_spec
+        candidates = [block.block_id for block in spec.block_sizes]
+        if not predicated_element_loads_offered(spec):
+            return []
+        # The tiles from the stride-1 axis outward, as the stores lay them
+        # out: the order with one of them as that axis.
+        storage = next(
+            (
+                order
+                for block in candidates
+                if (order := packet_tile_storage_order(spec, candidates, block))
+                is not None
+            ),
+            None,
+        )
+        if (
+            storage is None
+            or len(spec.loop_orders) != 1
+            or not loads_gather_along(spec, storage[0])
+        ):
+            return []
+        vec_block = storage[0]
+        order_spec = spec.loop_orders[0]
+        threaded = set(spec.num_threads.valid_block_ids())
+        if (
+            set(order_spec.block_ids) != set(candidates)
+            or not {
+                storage[0],
+                storage[-1],
+            }
+            <= threaded
+        ):
+            return []
+        fragments = {item.block_id: item._fragment(spec) for item in spec.block_sizes}
+        extent = spec.block_sizes.block_id_lookup(vec_block).size_hint
+        run = min(cls.GATHER_TILE_ROW_THREADS, 1 << max(extent - 1, 0).bit_length())
+        ids = list(order_spec.block_ids)
+        knobs: dict[str, Any] = {"cute_predicated_element_loads": True}
+        if guarded_lanes_offered(spec):
+            knobs["cute_guarded_lanes"] = True
+        if fmnmx_extrema_offered(spec):
+            knobs["cute_fmnmx_extrema"] = True
+        seeds: list[Config] = []
+        for row in dict.fromkeys((run, max(run // 2, 1))):
+            streams = min(cls.GATHER_TILE_THREADS // row, fragments[storage[-1]].high)
+            if not fragments[vec_block].low <= row <= fragments[vec_block].high:
+                continue
+            threads = {vec_block: row, storage[-1]: streams}
+            seeds.append(
+                Config.from_dict(
+                    {
+                        "block_sizes": _seq_config_list(
+                            spec.block_sizes,
+                            {**dict.fromkeys(candidates, 1), **threads},
+                        ),
+                        "num_threads": _seq_config_list(spec.num_threads, threads),
+                        "cute_vector_widths": _seq_config_list(
+                            spec.cute_vector_widths, {}
+                        ),
+                        "loop_orders": [[ids.index(block_id) for block_id in storage]],
+                        **knobs,
+                    }
+                )
+            )
+        return seeds
+
+    @classmethod
+    def _tile_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        spec = env.config_spec
         if not spec.pointwise_facts:
             return []
         fact = spec.pointwise_facts[0]
@@ -10181,9 +12332,21 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             None,
         )
         fragments = {s.block_id: s._fragment(spec) for s in spec.block_sizes}
+        # A group whose tile.index the kernel reads (helion.inductor's pads
+        # and cats: ``tmp0 = (tile_x.index).to(torch.int64)``) decodes every
+        # element's indices from the flat offset once flattened
+        # (``indices_1 = offsets_0_1_2 % 384``, ``indices_0 = offsets_0_1_2 //
+        # 24576`` beside each packet), where its tiles keep them as tile
+        # indices.  It flattens only where its stride-1 axis takes no packets
+        # (vec <= 1: a pad to rows of 23923 bf16), and a narrow axis that
+        # takes them keeps the tile seeds: given the flattened seeds of a
+        # GhostNet cat over [128, 64, 384], a full search selected a tile
+        # config of 7.0 us on GB300, where one from the tile seeds had
+        # selected 4.6.
+        index_group = flatten_group is not None and spec.reads_tile_index(flatten_group)
         # Flatten when one axis cannot supply a full CTA of vector packets.
         narrow = fragments[vec_block].high < cls.NT * full_vec
-        flatten = vec <= 1 or (flatten_group is not None and narrow)
+        flatten = vec <= 1 or (flatten_group is not None and narrow and not index_group)
         tile_ids = [vec_block]
         if flatten:
             if flatten_group is None:
@@ -10259,7 +12422,12 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
             return []
         seeds = [primary]
         base_variants: list[dict[str, Any]] = [primary.config]
-        if not flatten and len(spec.block_sizes) > 1 and flatten_group is not None:
+        if (
+            not flatten
+            and len(spec.block_sizes) > 1
+            and flatten_group is not None
+            and not index_group
+        ):
             flat_seed: dict[str, Any] = deepcopy(primary.config)
             flat_seed["flatten_loops"] = [
                 group is flatten_group for group in spec.flatten_loops
@@ -10386,6 +12554,413 @@ class CutePointwiseVecHeuristic(AutotunerHeuristic):
                 for seed in list(seeds)
                 if not seed.config.get("cute_rng_packet", False)
             )
+        # Last, so the families above keep their seeds and their order.
+        seeds.extend(
+            cls._packet_tile_seeds(env, device_ir, fact, candidates, vec_block)
+        )
+        return seeds
+
+    # N-D packet tile seed: the bytes of a lane's packet and the threads per
+    # CTA and per warp; the CTAs-per-SM minimum of the twin, and the packets
+    # an extremum has to fold for it (``_packet_tile_seeds``).
+    PACKET_TILE_PACKET_BYTES = 16
+    PACKET_TILE_THREADS = 128
+    PACKET_TILE_WARP = 32
+    PACKET_TILE_MIN_CTAS_PER_SM = 1
+    PACKET_TILE_MIN_CTAS_LOADS = 8
+
+    @classmethod
+    def _packet_tile_seeds(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+        fact: PointwiseElementwiseFact,
+        candidates: list[int],
+        vec_block: int,
+    ) -> list[Config]:
+        """A CTA of packets across several tile axes, threads in storage order.
+
+        A kernel that gathers its loads through computed coordinates (a
+        pooling window, a stencil) cannot flatten its tile axes, and its
+        stride-1 axis is often too short for a CTA of packets (64 channels
+        of a channels-last activation are eight 16-byte packets).  The
+        primary then seeds one row of packets per CTA: eight threads each.
+        Here the tile holds the largest power-of-two run of the row that
+        divides it, one packet per thread, and the rest of the CTA's
+        ``PACKET_TILE_THREADS`` threads take one element each of the next
+        storage axes, the first of them filling the warp: a warp then loads
+        whole runs of the stride-1 axis, the other axes keep a tile of one
+        (no serial loop), and the loop order is the storage order, so the
+        packet threads are thread x and the CTAs walk memory in order.  With
+        the packet threads on another thread axis each warp's loads touch a
+        fraction of many rows and every row is fetched by several warps
+        (2.7x slower on the pool below).  The sibling puts every remaining
+        thread on the next storage axis.
+
+        The seeds carry ``cute_guarded_lanes`` (and ``cute_fmnmx_extrema``
+        where the kernel has an fp32 extremum): one packet per thread only
+        pays once a thread that the tile masks turn off skips its loads and
+        the lanes carry no selects, so the family is seeded where that
+        lowering applies (``guarded_lanes_offered``).  Like the other
+        pointwise seeds they also set ``cute_proven_bounds`` where the
+        kernel is offered it.  Inception-v3's 3x3
+        max pooling over ``[128, 147, 147, 64]`` bf16
+        (better-benchmark's pointwise_b0a24575ebc9), timed interleaved on
+        B200: 72 us at tiles of ``[1, 4, 4, 64]`` with these knobs, 118 at
+        the best config a search of 701 found without them, and 198 with
+        the same tiles and W on thread x.  These tiles lie below the floor
+        ``raise_grid_block_minimums`` puts under the search's block sizes
+        where the grid is large, so the search reaches them through the
+        seeds.
+
+        Where one fp32 extremum folds ``PACKET_TILE_MIN_CTAS_LOADS`` packets
+        of a lane or more (``extremum_packet_loads``: the nine taps of that
+        pool) the first shape is seeded once more with
+        ``cute_min_blocks_per_mp`` named, as the wide-row and broadcast-hoist
+        seeds name it.  The taps are independent loads, and whether a lane
+        has them all in flight is ptxas's choice.  Compiled for sm_100a at
+        these tiles (bf16, fp16 and fp32 lanes; windows of one, two and
+        three rows; 24, 64 and 192 channels):
+
+        - up to five packet loads, the minimum changes nothing: the kernel's
+          code is the seed's, byte for byte;
+        - six and seven are issued together with or without it;
+        - from eight on, ptxas left without a minimum issues five to seven
+          of the loads, folds them and issues the rest (31 to 40 registers);
+          with a minimum of 1 it issues them all before the first extremum
+          (40 registers at eight loads, 44 to 48 at nine, 56 at twelve), and
+          on that pool it does the same at 2, 3 and 4.
+
+        So the twin is another kernel from eight packets on, and below that
+        a duplicate of the seed, which is not seeded.  The extrema of
+        widened half lanes assemble to packed half-precision instructions, a
+        few per tap, so such a lane does little besides wait for its loads:
+        that pool, flushed per call and without load hints, runs 2.0 us of
+        70 faster with the minimum at equal tiles.  It is seeded because a
+        search that meets these tiles only without a minimum may find one
+        by mutating another tile and stay there.
+
+        A window may also change the layout: the taps of a pooling window
+        over a channels-last activation, stored into a channel-first buffer
+        whose stride-1 axis is the image row.  The loads still take their
+        packets along the channels, so a lane's values are stored one
+        element each whatever the tiles, and which elements one store
+        instruction of a warp writes is the thread layout's to choose.
+        Where the stores agree on such a layout and the loads gather for
+        them (``packet_tile_storage_order`` with
+        ``layout_changing_gathers``), the same shapes are seeded with the
+        packet threads on thread x and the other tiles behind them in the
+        stores' order: the threads that fill the warp then run along the
+        stores' stride-1 axis, and a store instruction writes one run of
+        consecutive elements per packet thread (four runs of eight at four
+        packet threads) where a warp filled along another axis writes 32
+        elements on as many lines.  A 3x3 stride-2 max pooling of
+        ``[128, 35, 35, 288]`` bf16 into 288 of the channels of a
+        ``[128, 768, 17, 17]`` buffer (better-benchmark's
+        pointwise_06377502b8f5), kernel time in its port on B200: 27 to 30
+        us at tiles of ``[1, 1, 32, 32]`` (the image row on thread y)
+        against 48 to 51 us at the pick of a search of 577 configs, which
+        timed the packet threads on thread x in 23 of them and never under
+        ``cute_guarded_lanes``.
+
+        The loads gather (``gathers_for_stores``) where more of them run
+        along the tiles than the kernel has stores of the tiles, the taps of
+        a window with fewer outputs than taps however their coordinates are
+        written, or where one of them reaches a tile through a computed
+        coordinate (a strided window, a subsample, a copy through a view of
+        a tile's index).  Stores through computed coordinates count as
+        stores.  What is left has one load of the tiles themselves per
+        store, a copy, and it is not seeded here:
+        ``CuteTransposedStoreSeedsHeuristic`` reads the tiles of such a load
+        and seeds the layouts that pack the stores, and one packet load per
+        eight stored elements does not pay for scalar stores.  Timed on
+        B200s with 288 bf16 channels into channel-first ``[288, 8960, 17]``
+        buffers (one input set, two processes per GPU), these seeds against
+        the best other compiler seed of the kernel:
+
+        - a 3x3 stride-1 max window written ``tile.index + i``: 99 to 113
+          us against 291, a transposed-store seed (that family reads the
+          tile of ``tile.index + i`` and takes the window for a copy);
+        - the maxima of every two image rows, ``x[2h]`` and ``x[2h + 1]``,
+          a window along H alone (W, the stores' stride-1 tile, is read
+          through its tile): 94 to 98 us against 406 to 422;
+        - the sum of two activations under a row mask: 94 to 100 us against
+          285 to 295;
+        - every other image row, one load: 82 to 84 us against 379 to 394;
+        - two or three taps written ``tile.index + i``, which the
+          transposed-store family seeds too: two and three along the image
+          row 85 to 88 and 88 to 91 us, behind that family's 60 to 62 and
+          76 to 78, and an image row and the next 84 to 88 behind 60 to 62,
+          so such a search starts from both families;
+        - one load of the tiles per store, seeded for the measurement only:
+          a copy one column over (``tile.index + 1``) 84 to 86 us against
+          the 50 to 52 of its transposed-store seed, two such copies in one
+          kernel 162 to 173 against 95 to 100, and the maximum and the
+          minimum of two neighbors, to a buffer each, 160 to 168 against
+          132 to 138.
+
+        The minimum is a twin's, not the seed's own, and only the packets an
+        extremum folds itself count: a lane whose packets reach the extremum
+        through other arithmetic, or that has no extremum (an average
+        pooling's sum), gets no twin, because there the split is often the
+        faster code: the 3x3 average pooling of pointwise_2fd75199c31d (nine
+        masked taps, a sum and a count division per lane) runs 33.5 us
+        without a minimum (40 registers, 12 CTAs per SM) and 35.4 with one
+        (48 registers, 10 CTAs).
+        """
+        spec = env.config_spec
+        if not guarded_lanes_offered(spec) or len(candidates) < 2:
+            return []
+        layout = cls._packet_layout(
+            env,
+            fact,
+            candidates,
+            vec_block,
+            cls.PACKET_TILE_PACKET_BYTES,
+            cls.PACKET_TILE_THREADS,
+        )
+        # The packet block, then the other tiles as the stores lay them out:
+        # the storage order where the packets are the stores' stride-1 axis.
+        storage = packet_tile_storage_order(
+            spec, candidates, vec_block, layout_changing_gathers=True
+        )
+        if (
+            layout is None
+            or storage is None
+            or len(spec.loop_orders) != 1
+            or not loads_take_packets(spec, vec_block)
+        ):
+            return []
+        order_spec = spec.loop_orders[0]
+        if set(order_spec.block_ids) != set(candidates):
+            return []
+        vec, inner, _, fragments = layout
+        # The largest power-of-two tile that divides the row: no thread of
+        # the packet axis is masked off.
+        tile = min(inner & -inner, cls.PACKET_TILE_THREADS * vec)
+        lanes = tile // vec
+        if not fragments[vec_block].low <= tile <= fragments[vec_block].high:
+            return []
+        rest = cls.PACKET_TILE_THREADS // lanes
+        fill = min(rest, max(1, cls.PACKET_TILE_WARP // lanes))
+        shapes = [(fill, rest // fill), (rest, 1)] if len(storage) > 2 else [(rest, 1)]
+        ids = list(order_spec.block_ids)
+        knobs: dict[str, Any] = {"cute_guarded_lanes": True}
+        if fmnmx_extrema_offered(spec):
+            knobs["cute_fmnmx_extrema"] = True
+        if spec.cute_proven_bounds_enabled:
+            knobs["cute_proven_bounds"] = True
+        n_evict = (
+            spec.load_eviction_policies.length
+            if spec.supports_config_key("load_eviction_policies")
+            else 0
+        )
+        hinted = bool(n_evict) and "l2_last" in get_valid_eviction_policies(env.backend)
+        seeds: list[Config] = []
+        for index, shape in enumerate(dict.fromkeys(shapes)):
+            threads = {vec_block: lanes}
+            for axis, count in zip(storage[1:], shape, strict=False):
+                threads[axis] = min(count, fragments[axis].high)
+            values: dict[str, Any] = {
+                "block_sizes": _seq_config_list(
+                    spec.block_sizes,
+                    {**dict.fromkeys(candidates, 1), **threads, vec_block: tile},
+                ),
+                "num_threads": _seq_config_list(spec.num_threads, threads),
+                "cute_vector_widths": _seq_config_list(
+                    spec.cute_vector_widths, {vec_block: vec}
+                ),
+                "loop_orders": [[ids.index(block_id) for block_id in storage]],
+                **knobs,
+            }
+            seeds.append(Config.from_dict(values))
+            if index == 0 and hinted:
+                # The first shape's hinted twin, as the primary seeds it.
+                seeds.append(
+                    Config.from_dict(
+                        deepcopy(values)
+                        | {"load_eviction_policies": ["l2_last"] * n_evict}
+                    )
+                )
+        folded = extremum_packet_loads(device_ir, vec_block)
+        if folded >= cls.PACKET_TILE_MIN_CTAS_LOADS and spec.supports_config_key(
+            "cute_min_blocks_per_mp"
+        ):
+            # An extremum of enough packets that ptxas splits their loads:
+            # the first shape again with the register budget to issue them
+            # together (docstring).  Last, so the seeds above keep their
+            # places.
+            seeds.append(
+                Config.from_dict(
+                    deepcopy(seeds[0].config)
+                    | {"cute_min_blocks_per_mp": cls.PACKET_TILE_MIN_CTAS_PER_SM}
+                )
+            )
+        return seeds
+
+    # Component-packet seeds: the threads per CTA of each.  Their dtypes are
+    # the lowering's own list (``target_facts.COMPONENT_PACKET_DTYPES``).
+    COMPONENT_PACKET_THREADS = (128, 256)
+
+    @classmethod
+    def _component_packet_seeds(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        """One component packet per thread for a store that a tile's last two
+        axes index along a lane dim and its components.
+
+        ``out[tile_e, tile_c]`` on a tensor with K contiguous elements per
+        element of ``tile_e``'s dim (``select_scatter`` into the real parts of
+        ``[elements, 2]`` pairs) stores scalars however the components are
+        laid out on threads, and a vector loop over the K components stores
+        one small packet per element.  The lowering stores one packet per V
+        elements when a thread walks all K components of its V-wide lanes
+        (``cute/memory_ops._cute_component_store_ctx``), a layout the
+        contiguous-axis seeds above never take: they tile and thread the
+        component axis.  These seeds give each of
+        ``COMPONENT_PACKET_THREADS`` threads one packet of the device's
+        widest store (V elements of K components), the component tile whole
+        on the thread and innermost in the loop order.  On B200 that layout
+        beat the best one a search found without the packet on
+        better-benchmark's sum_sum_sum_907cbb3d9f19 (12.6M fp32 pairs, timed
+        in its graph); that study's hand kernels read no better at 8
+        elements per thread and worse at 32 threads per CTA.
+
+        The store's layout decides: its last two subscripts are distinct
+        tiles of one loop order, the last on a unit-stride dim that its
+        largest block covers, the lane's stride that dim's extent, and the
+        components of one element fewer than a 16-byte packet (eight bf16
+        heads fill one: a vector loop over them already stores and loads
+        whole packets, which this layout would trade for scalar loads).
+
+        A seed is planted only where the store itself fits the packet: its
+        dtype is one the lowering packs (fp16, bf16, fp32), and the lane's
+        extent is a known multiple of the seed's vector width, the proof the
+        lowering asks of a chunk that must not straddle the extent
+        (``BlockSizeInfo.known_multiple``: a run-time extent proves nothing).
+        What the lowering proves on the kernel around the store is not
+        checked here.  A lane body that also reads the tensor
+        (``x[tile_e, tile_c] = x[tile_e, tile_c] * 2``) and a caller's view
+        whose base or rows are not aligned to the packet keep their scalar
+        stores (``component_group_refusal``, ``_cute_component_store_ctx``):
+        such a kernel's seeds are this thread layout with scalar stores.
+        The seeds set no key whose search choices follow from a seed, so the
+        structural fingerprint is the same with and without them.
+
+        A kernel of several root grids gets none: a seed sizes the store's
+        tile alone and would leave every other root at its default blocks,
+        where the multi-root seeds (``_multi_root_seed_configs``) size each
+        root.
+        """
+        spec = env.config_spec
+        if spec.matmul_facts or len(device_ir.phases) > 1:
+            return []
+        if spec.kernel_grid_fact is not None and len(spec.kernel_grid_fact.roots) > 1:
+            return []
+        tiled = (
+            set(spec.block_sizes.valid_block_ids())
+            & set(spec.num_threads.valid_block_ids())
+            & set(spec.cute_vector_widths.valid_block_ids())
+        )
+        # The lowering's limit on a component packet
+        # (``_cute_component_store_ctx``).
+        max_bytes = target_facts.widest_packet_bytes(spec.target_device_capability)
+        seeds: list[Config] = []
+        for fact in spec.memory_op_facts:
+            blocks = fact.subscript_block_ids
+            if (
+                fact.kind != "store"
+                or fact.dtype is None
+                or fact.dtype not in target_facts.COMPONENT_PACKET_DTYPES
+                or fact.ndim < 2
+                or len(blocks) != fact.ndim
+                or len(fact.subscript_strides) != fact.ndim
+                or len(fact.subscript_extents) != fact.ndim
+            ):
+                continue
+            lane, component = blocks[-2], blocks[-1]
+            components = fact.subscript_extents[-1]
+            if (
+                lane is None
+                or component is None
+                or lane == component
+                or not {lane, component} <= tiled
+                or fact.subscript_strides[-1] != 1
+                or fact.subscript_strides[-2] != components
+                or components < 2
+                or components * fact.dtype.itemsize >= 16
+            ):
+                continue
+            order = next(
+                (
+                    item
+                    for item in spec.loop_orders
+                    if {lane, component} <= set(item.block_ids)
+                ),
+                None,
+            )
+            component_sizes = spec.block_sizes.block_id_lookup(component)._fragment(
+                spec
+            )
+            lane_sizes = spec.block_sizes.block_id_lookup(lane)._fragment(spec)
+            width = max_bytes // (components * fact.dtype.itemsize)
+            choices = cast(
+                "tuple[int, ...]",
+                spec.cute_vector_widths.block_id_lookup(lane)._fragment(spec).choices,
+            )
+            lane_extent = env.block_sizes[lane].size
+            if (
+                order is None
+                or component_sizes.high != components
+                or width < 2
+                or width not in choices
+                # ``BlockSizeInfo.known_multiple``'s proof, asked of the
+                # environment the heuristic was given: the seeds are also
+                # read from a bound kernel, where no environment is current.
+                or not isinstance(lane_extent, (int, torch.SymInt))
+                or not env.known_multiple(_to_sympy(lane_extent), width)
+            ):
+                continue
+            # Lane and components innermost, in that order; the other axes
+            # of the tile keep their places.
+            positions = [
+                index
+                for index, block_id in enumerate(order.block_ids)
+                if block_id not in (lane, component)
+            ]
+            positions += [order.block_ids.index(lane), order.block_ids.index(component)]
+            for threads in cls.COMPONENT_PACKET_THREADS:
+                block = max(lane_sizes.low, min(lane_sizes.high, threads * width))
+                block = 1 << (block.bit_length() - 1)
+                if block % width or block // width < 2:
+                    continue
+                sizes = {
+                    block_id: cast(
+                        "int",
+                        spec.block_sizes.block_id_lookup(block_id)
+                        ._fragment(spec)
+                        .default(),
+                    )
+                    for block_id in spec.block_sizes.valid_block_ids()
+                }
+                sizes.update({lane: block, component: components})
+                seed = Config.from_dict(
+                    {
+                        "block_sizes": _seq_config_list(spec.block_sizes, sizes),
+                        "num_threads": _seq_config_list(
+                            spec.num_threads,
+                            {lane: min(threads, block // width), component: 1},
+                        ),
+                        "cute_vector_widths": _seq_config_list(
+                            spec.cute_vector_widths, {lane: width, component: 1}
+                        ),
+                        "loop_orders": _seq_config_list(
+                            spec.loop_orders, {order.block_id: positions}
+                        ),
+                    }
+                )
+                if seed not in seeds:
+                    seeds.append(seed)
         return seeds
 
     # Row-tile seed: the bytes of a lane's packet, the fewest lanes a row
@@ -11107,7 +13682,7 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
         host_function = device_ir.host_function
         if host_function is None or not env.config_spec.tcgen05.search_enabled:
             return frozenset()
-        from ...cute_mma import host_function_cp_async_a_provable
+        from ...cute_mma import host_function_cp_async_a_layouts
         from ...cute_mma import host_function_exact_aux_tma_provable
         from ...cute_mma import host_function_matmul_operands_tma_provable
         from ...cute_mma import host_function_matmul_output_matches_extents
@@ -11139,14 +13714,21 @@ class CuteTcgen05ClusterM2FfiHeuristic(CuteTcgen05ClusterM2Heuristic):
             # strided or column-major residual / gate view (codegen refuses
             # them with ``TCGEN05_AUX_TMA_ILLEGAL_TENSOR_REASON``).
             aux_provable = host_function_exact_aux_tma_provable(env, host_function)
-            cp_async_a = not provable and host_function_cp_async_a_provable(
-                env, host_function
+            cp_async_a_layouts = (
+                None
+                if provable
+                else host_function_cp_async_a_layouts(env, host_function)
             )
+            cp_async_a = cp_async_a_layouts is not None
         finally:
             env.compiler_fact_specialization_facts = saved
         env.config_spec.tcgen05.matmul_operands_tma_provable = provable
         env.config_spec.tcgen05.matmul_inputs_tma_provable = inputs_provable
         env.config_spec.tcgen05.cp_async_a_provable = cp_async_a
+        if cp_async_a_layouts is not None:
+            env.config_spec.tcgen05.cp_async_a_min_block_k = max(
+                layout.min_block_k for layout in cp_async_a_layouts
+            )
         env.config_spec.tcgen05.exact_aux_tma_provable = aux_provable
         env.config_spec.tcgen05.matmul_output_matches_extents = output_matches
         return facts

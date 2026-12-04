@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import operator
 import re
 import unittest
@@ -15,6 +16,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfNotTriton
 from helion._testing import skipIfRefEager
@@ -1149,7 +1151,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
         torch.testing.assert_close(buffer[4:], torch.zeros_like(buffer[4:]))
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_release_acquire_atomics_sync_program(self):
@@ -1242,7 +1244,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
             self.assertEqual(code.find(barrier_call, atomic) != -1, after)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_row_release_acquire_atomics_with_several_rows_per_thread(self):
@@ -1310,7 +1312,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
                     self.assertLess(fence, code.index(".load()", atomic))
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_per_element_release_acquire_atomics_sync_program(self):
@@ -1432,7 +1434,7 @@ class TestAtomicOperations(RefEagerTestBase, TestCase):
                 torch.testing.assert_close(result, expected, rtol=1e-4, atol=1e-4)
 
     @onlyBackends(["triton", "cute"])
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfTileIR("TileIR does not legalize tl.debug_barrier")
     @skipIfRefEager("program-level atomic synchronization is codegen-only")
     def test_release_atomic_in_branch(self):
@@ -3874,7 +3876,11 @@ def _local_histogram_consumer_negative(x, mode: hl.constexpr):
             value = hl.zeros([17], dtype=x.dtype)
             for _iteration in range(2):
                 hl.atomic_add(histogram, [indices], x[row, :])
-                value = hl.cumsum(histogram, dim=0)
+                value = hl.cumsum(
+                    histogram,
+                    dim=0,
+                    dtype=None if x.dtype.is_floating_point else x.dtype,
+                )
         elif mode == "loop_allocation":
             value = hl.zeros([17], dtype=x.dtype)
             for _iteration in range(2):
@@ -5071,6 +5077,30 @@ def _fragment_ordered_codegen(kernel, args, threads=128):
         return bound.to_code(config)
 
 
+def _fragment_snapshot_branches(fn: ast.FunctionDef) -> list[ast.If]:
+    """Find the uniform guards that read a shared slot into a register before the fence."""
+    branches = []
+    for load, fence, branch in zip(
+        fn.body[:-2], fn.body[1:-1], fn.body[2:], strict=True
+    ):
+        match load:
+            case ast.Assign(
+                targets=[ast.Name(id=register)],
+                value=ast.Subscript(
+                    value=ast.Name(id=slot), slice=ast.Constant(value=0)
+                ),
+            ):
+                if (
+                    slot.startswith("fragment_buffer")
+                    and ast.unparse(fence) == "cute.arch.sync_threads()"
+                    and isinstance(branch, ast.If)
+                    and isinstance(branch.test, ast.Name)
+                    and branch.test.id == register
+                ):
+                    branches.append(branch)
+    return branches
+
+
 def _fragment_publication_args(rows, width, sem, device="cpu"):
     x = torch.arange(rows * width, dtype=torch.int32, device=device).reshape(
         rows, width
@@ -6062,6 +6092,13 @@ class TestFragmentTerminalLoopCPU(unittest.TestCase):
                 loop_op = next(
                     op for op in block.operations if op.operation.name == "scf.for"
                 )
+                # Check the effective operands, independently of redundant casts.
+                self.assertEqual(list(loop_op.operands)[:2], list(block.arguments))
+                step = loop_op.operands[2]
+                self.assertEqual(step.owner.operation.name, "arith.constant")
+                self.assertEqual(
+                    ir.IntegerAttr(step.owner.attributes["value"]).value, 1
+                )
                 self.assertEqual(str(loop_op.body.arguments[0].type), "i64")
                 self.assertNotIn("arith.trunci", str(module))
 
@@ -6349,13 +6386,19 @@ class TestFragmentPrivateScalarLoopNative(TestCase):
                     cute_fragment_threads=128,
                     cute_fragment_private_scalar_loops=True,
                 )
-                expected = torch.tensor(0.0, dtype=torch.float32, device=DEVICE)
-                for column in range(begin, end):
-                    if 0 <= column < x.size(1):
-                        expected = expected + x[0, column]
-                torch.testing.assert_close(result, expected.reshape(1), rtol=0, atol=0)
+                expected = _private_loop_sum_reference(x, begin, end)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
                 torch.testing.assert_close(x, before, rtol=0, atol=0)
                 self.assertEqual(int(counter[0]), 3)
+
+
+def _private_loop_sum_reference(x: torch.Tensor, begin: int, end: int) -> torch.Tensor:
+    # Unmasked scalar indices use Python's signed range; outside it the
+    # fragment adds zero. Sum in the same order as the scalar loop.
+    expected = x.new_zeros((1,))
+    for column in range(max(begin, -x.size(1)), min(end, x.size(1))):
+        expected = expected + x[0, column]
+    return expected
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
@@ -6402,13 +6445,8 @@ class TestFragmentPrivateMaskedLoopCPU(unittest.TestCase):
                         scalar_args={"begin": begin, "end": end},
                         lane_order=list(reversed(range(32))),
                     )
-                    expected = torch.tensor(0.0, dtype=torch.float32)
-                    for column in range(begin, end):
-                        if 0 <= column < x.size(1):
-                            expected = expected + x[0, column]
-                    torch.testing.assert_close(
-                        result, expected.reshape(1), rtol=0, atol=0
-                    )
+                    expected = _private_loop_sum_reference(x, begin, end)
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
                     self.assertEqual(int(counter[0]), 3)
 
 
@@ -6768,7 +6806,7 @@ class TestFragmentAtomicAggregationCPU(unittest.TestCase):
                 text = str(emitted)
                 self.assertIn("nvvm.match.sync", text)
                 self.assertIn("nvvm.redux.sync", text)
-                self.assertIn("nvvm.vote.sync  ballot", text)
+                self.assertRegex(text, r"nvvm\.vote\.sync\s+ballot\b")
                 self.assertIn("nvvm.atomicrmw", text)
                 self.assertIn("#nvvm.mem_scope<cta>", text)
 
@@ -8518,7 +8556,6 @@ class TestFragmentBranchLocalAtomicsCPU(unittest.TestCase):
                     _check_branch_refinement(args)
 
     def test_unused_epochs_finish_inside_each_arm_and_join(self):
-        import ast
         from unittest.mock import patch
 
         from helion._compiler.cute.computed_fragment import FragmentCompiler
@@ -8555,11 +8592,7 @@ class TestFragmentBranchLocalAtomicsCPU(unittest.TestCase):
             for n in tree.body
             if isinstance(n, ast.FunctionDef) and n.name.startswith("_helion_")
         )
-        branch = next(
-            n
-            for n in fn.body
-            if isinstance(n, ast.If) and isinstance(n.test, ast.Subscript)
-        )
+        (branch,) = _fragment_snapshot_branches(fn)
         self.assertEqual(ast.unparse(branch.body[-1]), "cute.arch.sync_threads()")
         self.assertEqual(ast.unparse(branch.orelse[-1]), "cute.arch.sync_threads()")
         self.assertEqual(
@@ -12483,7 +12516,6 @@ def _fragment_uniform_local_epochs(x, lengths, out):
 @onlyBackends(["cute"])
 class TestFragmentUniformLocalBranchEpochsCPU(unittest.TestCase):
     def test_pending_arms_retire_and_sequential_join_preserves_outer_capture(self):
-        import ast
         from unittest.mock import patch
 
         from helion._compiler.cute.computed_fragment import FragmentCompiler
@@ -12509,11 +12541,7 @@ class TestFragmentUniformLocalBranchEpochsCPU(unittest.TestCase):
             )
         self.assertEqual(len(entries), 4)
         fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef))
-        branches = [
-            n
-            for n in fn.body
-            if isinstance(n, ast.If) and isinstance(n.test, ast.Subscript)
-        ]
+        branches = _fragment_snapshot_branches(fn)
         self.assertEqual(len(branches), 2)
         for branch in branches:
             self.assertEqual(
@@ -16219,7 +16247,7 @@ class TestDerivedFrameSnapshotsCPU(unittest.TestCase):
 
 
 @onlyBackends(["cute"])
-@unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+@onlyOn(["cuda", "rocm", "xpu"])
 class TestDerivedFrameSnapshotsNative(unittest.TestCase):
     @skipUnlessCuteAvailable("requires CuTe DSL")
     def test_typed_snapshot_keys_across_nested_frames(self):

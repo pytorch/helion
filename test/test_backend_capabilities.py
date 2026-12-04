@@ -8,9 +8,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.fx import Graph
 
+import helion
 from helion import exc
 from helion._compiler import backend_registry
 from helion._compiler.aten_lowering import AtenLowering
@@ -20,9 +22,14 @@ from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._compiler.device_ir import IfGraphInfo
 from helion._compiler.device_ir import RootGraphInfo
 from helion._compiler.device_ir import iter_loop_graph_nodes
+from helion._compiler.per_thread_planning import _graph_used_block_ids
+from helion._testing import skipIfRefEagerMark
+from helion._testing.cute_codegen import cpu_bind
 from helion.autotuner.config_spec import BlockSizeSpec
 from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.config_spec import NumThreadsSpec
+from helion.autotuner.search_surface import BackendSearchSurface
+import helion.language as hl
 from helion.language import _tracing_ops
 from helion.language._decorators import BackendDispatchTable
 
@@ -45,14 +52,21 @@ class TestCapabilityHooks(unittest.TestCase):
             self.assertEqual(str(error), f"Backend '{name}' does not support: a detail")
 
     def test_table(self) -> None:
-        for name, backend in _backends().items():
+        for registered, backend in _backends().items():
             codegen_name = backend.codegen_name
-            with self.subTest(backend=name):
+            # The gluon backend answers as Triton, whose lowering it compiles.
+            name = "triton" if registered == "gluon" else registered
+            with self.subTest(backend=registered):
                 self.assertEqual(
                     backend.reserved_device_names(),
-                    frozenset({"_"}) if name == "cute" else frozenset(),
+                    {
+                        "cute": frozenset({"_"}),
+                        "metal": frozenset({"helion_phase"}),
+                    }.get(name, frozenset()),
                 )
                 self.assertEqual(backend.output_only_names(), [])
+                # An MPS kernel takes no part in a process group.
+                self.assertEqual(backend.kernels_sync_across_ranks, name != "metal")
                 self.assertEqual(
                     backend.lowers_integer_powers, codegen_name in ("triton", "cute")
                 )
@@ -63,6 +77,7 @@ class TestCapabilityHooks(unittest.TestCase):
                 )
                 self.assertFalse(backend.prefers_wall_clock_bench())
                 triton_barriers = codegen_name == "triton" and name != "tileir"
+                self.assertEqual(backend.uses_triton_compiler, name == "triton")
                 self.assertEqual(backend.supports_inter_loop_barriers, triton_barriers)
                 self.assertEqual(
                     backend.supports_intra_loop_barriers(
@@ -82,7 +97,11 @@ class TestCapabilityHooks(unittest.TestCase):
                 for pid_type in ("flat", "xyz", "persistent_interleaved"):
                     self.assertEqual(
                         backend.barrier_allows_pid_type(pid_type),
-                        pid_type == "flat" and name == "cute",
+                        (
+                            pid_type in ("flat", "persistent_interleaved")
+                            and name == "cute"
+                        )
+                        or (pid_type == "flat" and name == "metal"),
                     )
                 self.assertEqual(backend.supports_augmented_assign, name != "cute")
                 self.assertEqual(backend.folds_static_program_counts, name == "cute")
@@ -155,8 +174,16 @@ class TestCapabilityHooks(unittest.TestCase):
         device_function, device_ir, program_id and tile_dispatch keep their
         documented no-op defaults on every other backend: ``None`` / ``False``
         answers, the input returned unchanged, and no mutation of the lists
-        they are handed.  The defaults never look at their arguments."""
+        they are handed.  The defaults never look at their arguments.  Metal
+        overrides ``validate_codegen_config``, ``rewrite_lowered_root`` and
+        ``after_device_codegen`` for ``hl.barrier()`` and kernels with several
+        roots, which ``test_metal_phase_codegen.py`` and
+        ``test_metal_multi_root.py`` test; its ``after_device_codegen`` does
+        nothing before a root was lowered."""
         arg = SimpleNamespace()
+        ctx = SimpleNamespace(
+            device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
+        )
         for name, backend in _backends().items():
             if name == "cute":
                 continue
@@ -164,18 +191,21 @@ class TestCapabilityHooks(unittest.TestCase):
                 error = backend.unsupported("a root")
                 body: list[object] = [arg]
                 self.assertIsNone(backend.tile_begin_expr(arg, 0))
-                self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
-                self.assertEqual(body, [arg])
-                self.assertIs(backend.explain_root_failure(arg, error), error)
-                self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
+                if name != "metal":
+                    self.assertFalse(backend.rewrite_lowered_root(arg, arg, body))
+                    self.assertEqual(body, [arg])
+                    self.assertIsNone(backend.validate_codegen_config(arg, arg, arg))
+                # Metal's does nothing before a root was lowered.
                 self.assertIsNone(backend.after_device_codegen(arg, arg, arg))
+                self.assertIs(backend.explain_root_failure(arg, error), error)
                 self.assertIsNone(backend.prepare_device_loop(arg, arg, arg))
                 outputs: list[object] = [arg]
                 self.assertIsNone(
                     backend.finish_device_loop_body(arg, arg, outputs, {})
                 )
                 self.assertEqual(outputs, [arg])
-                self.assertEqual(backend.finalize_kernel_def(arg, [], arg), [])
+                if name != "gluon":  # gluon finalizes its ring and pipelining
+                    self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
                 statements: list[object] = [arg]
                 result = backend.finalize_host_statements(arg, arg, statements)
                 self.assertIs(result[0], statements)
@@ -265,7 +295,9 @@ class TestLoopGraphWalker(unittest.TestCase):
 
     def test_pre_order_descends_for_loop_steps_only(self) -> None:
         fn, root, step, branch = self._fixture()
-        host = SimpleNamespace(device_ir=SimpleNamespace(grid_block_ids=[[0, 1]]))
+        host = SimpleNamespace(
+            device_ir=SimpleNamespace(root_ids=[0], grid_block_ids=[[0, 1]])
+        )
         with patch(
             "helion._compiler.host_function.HostFunction.current", return_value=host
         ):
@@ -288,13 +320,63 @@ class TestLoopGraphWalker(unittest.TestCase):
             self.assertTrue(_loop_contains_matmul(fn, [0, 1]))
             self.assertTrue(_loop_contains_matmul(fn, [3]))
 
-    def test_phase_index_out_of_range_matches_nothing(self) -> None:
+    def test_roots_in_one_phase_only_match_their_own_grid(self) -> None:
         fn, _root, _step, _branch = self._fixture()
-        host = SimpleNamespace(device_ir=SimpleNamespace(grid_block_ids=[]))
+        other_root = Graph()
+        x = other_root.placeholder("x")
+        other_root.output(x)
+        fn.codegen.codegen_graphs.append(
+            RootGraphInfo(graph_id=3, graph=other_root, phase_index=0)
+        )
+        host = SimpleNamespace(
+            device_ir=SimpleNamespace(root_ids=[0, 3], grid_block_ids=[[0, 1], [4]])
+        )
+        with patch(
+            "helion._compiler.host_function.HostFunction.current", return_value=host
+        ):
+            self.assertTrue(_loop_contains_matmul(fn, [0, 1]))
+            self.assertFalse(_loop_contains_matmul(fn, [4]))
+            self.assertEqual(
+                list(iter_loop_graph_nodes(fn, [4])), list(other_root.nodes)
+            )
+
+    def test_root_without_grid_matches_nothing(self) -> None:
+        fn, _root, _step, _branch = self._fixture()
+        host = SimpleNamespace(
+            device_ir=SimpleNamespace(root_ids=[], grid_block_ids=[])
+        )
         with patch(
             "helion._compiler.host_function.HostFunction.current", return_value=host
         ):
             self.assertEqual(list(iter_loop_graph_nodes(fn, [0, 1])), [])
+
+
+@pytest.mark.cpu_only
+@skipIfRefEagerMark("reads compiler state, which ref mode does not build")
+def test_used_block_ids_follow_roots_not_barrier_phases() -> None:
+    @helion.kernel(backend="triton", static_shapes=True)
+    def kernel(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        first = torch.empty_like(x)
+        second = torch.empty_like(x)
+        third = torch.empty_like(x)
+        for row, col in hl.tile(x.shape):
+            first[row, col] = x[row, col] + 1
+        for row, col in hl.tile(x.shape):
+            second[row, col] = x[row, col] + 2
+        hl.barrier()
+        for row, col in hl.tile(x.shape):
+            third[row, col] = x[row, col] + 3
+        return first, second, third
+
+    bound = cpu_bind(kernel, (torch.zeros(8, 16),))
+    host = bound.host_function
+    ir = host.device_ir
+    fn = SimpleNamespace(codegen=SimpleNamespace(codegen_graphs=ir.graphs))
+    assert len(ir.phases) == 2
+    assert len(ir.root_ids) == 3
+    with bound.env, host:
+        for grid in ir.grid_block_ids:
+            assert _graph_used_block_ids(fn, grid) == set(grid)
 
 
 class TestBackendDispatchTable(unittest.TestCase):
@@ -330,6 +412,7 @@ class TestBackendDispatchTable(unittest.TestCase):
         self.assertIs(lowering.codegen_impls["cute"], handler)
 
 
+@pytest.mark.cpu_only
 class TestSpecWithoutBackendState(unittest.TestCase):
     """A spec of a backend whose search surface stores no per-spec state
     (``new_spec_state`` returns ``None`` for every backend but CuTe) builds
@@ -357,6 +440,27 @@ class TestSpecWithoutBackendState(unittest.TestCase):
         self.assertEqual(config["block_sizes"], [32])
         self.assertEqual(config["num_warps"], 4)
 
+    def test_every_non_cute_spec_admits_a_search_proposal_as_it_is(self) -> None:
+        # A proposal that reaches a search from outside its flat fields (the
+        # configs of an LLM's reply) is benchmarked as normalization left it
+        # unless its backend keeps one of its options out of its searches,
+        # and none of these does
+        # (``BackendSearchSurface.repair_search_proposal``).
+        default = BackendSearchSurface.repair_search_proposal
+        for name, backend in _backends().items():
+            if name == "cute":
+                continue
+            with self.subTest(backend=name):
+                spec = self._spec(backend)
+                surface = type(spec.search_surface)
+                self.assertIs(surface.repair_search_proposal, default)
+                config = spec.default_config()
+                before = config.to_json()
+                proposal, returned = spec.search_proposal(config)
+                self.assertIs(proposal, config)
+                self.assertEqual(returned, ())
+                self.assertEqual(config.to_json(), before)
+
     def test_every_non_cute_spec_builds_its_default_config(self) -> None:
         for name, backend in _backends().items():
             if name == "cute":
@@ -366,6 +470,40 @@ class TestSpecWithoutBackendState(unittest.TestCase):
                 self.assertIsNone(spec.tcgen05)
                 self.assertFalse(spec.search_surface.pins_thread_knobs(spec, 0))
                 self.assertEqual(spec.default_config().block_sizes, [32])
+
+    def test_every_non_cute_spec_compiles_an_unsearched_config_as_it_is(self) -> None:
+        # ``autotune_config_overrides`` act on a search. A config the kernel
+        # selects without one (a cache hit, the default of a kernel that
+        # does not autotune) is compiled as it is: only CuTe holds such a
+        # config to any override (``BackendSearchSurface.overrides_without_search``).
+        default = BackendSearchSurface.overrides_without_search
+        held = BackendSearchSurface.overrides_held_without_search
+        for name, backend in _backends().items():
+            if name == "cute":
+                continue
+            with self.subTest(backend=name):
+                spec = self._spec(backend)
+                surface = type(spec.search_surface)
+                self.assertIs(surface.overrides_without_search, default)
+                self.assertIs(surface.overrides_held_without_search, held)
+                config = spec.default_config()
+                before = config.to_json()
+                for overrides in (
+                    None,
+                    {},
+                    {"block_sizes": [1]},
+                    {"num_warps": 1, "indexing": "block_ptr"},
+                    {"cute_pdl": False},
+                    {"cute_pdl_capture_overlap": False},
+                ):
+                    self.assertIs(spec.unsearched_config(config, overrides), config)
+                    # So no override is part of what an AOT export is keyed by.
+                    self.assertIsNone(spec.unsearched_overrides_identity(overrides))
+                    # A custom autotuner may hand back a plain dict of
+                    # options, which ``set_config`` reads as well.
+                    options = dict(config.config)
+                    self.assertIs(spec.unsearched_config(options, overrides), options)
+                self.assertEqual(config.to_json(), before)
 
 
 if __name__ == "__main__":

@@ -39,6 +39,7 @@ from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
 from ..variable_origin import GridOrigin
 from ..variable_origin import NameOrigin
+from ._ast_pass_utils import own_nodes
 from .atomic_pointer import cute_coord_pointer_expr
 from .atomic_privatization import privatizes
 from .cute_reshape import cute_lane_loops_active
@@ -251,7 +252,9 @@ def _codegen_cute_atomic_rmw(
     keyword_names: list[str],
 ) -> ast.AST:
     from ..compile_environment import CompileEnvironment
+    from .emitters.memory_access import resolve_scalar_index_args
 
+    state = resolve_scalar_index_args(state)
     target = state.proxy_arg(0)
     index = state.proxy_arg(1)
     sem = expr_from_string(repr(state.proxy_arg(len(state.ast_args) - 1)))
@@ -420,11 +423,26 @@ def _cute_atomic_predicates(
         HELION_ATOMIC_UNIFORM_LANES_ATTR,
         _cute_uniform_lane_vars(state, indexed_block_ids),
     )
+    from .emitters.memory_access import scalar_index_bound
+
+    scalar_bounds = []
+    expressions = state.ast_args[1]
+    assert isinstance(expressions, (list, tuple))
+    # None inserts an output dim without consuming a source dim.
+    dim = 0
+    for item, expr in zip(index, expressions, strict=True):
+        if item is not None:
+            if isinstance(item, torch.Tensor) and item.ndim == 0:
+                bound = scalar_index_bound(state, state.proxy_tensor_arg(0), dim, expr)
+                if bound is not None:
+                    scalar_bounds.append(bound)
+            dim += 1
     return [
         predicate
         for predicate in (
             _cute_active_mask_predicate(state, indexed_block_ids),
             _cute_leader_predicate(leader_axes),
+            *scalar_bounds,
             *(extra_predicates or []),
         )
         if predicate is not None
@@ -1491,7 +1509,7 @@ def _guard_on_later_axes(statements: list[ast.stmt], launch: frozenset[int]) -> 
                 )
             )
             continue
-        if any(_later_axes(node, launch) for node in _own_nodes(statement)):
+        if any(_later_axes(node, launch) for node in own_nodes(statement)):
             raise exc.BackendUnsupported("cute", _LATER_AXIS_ATOMIC_RESULT)
 
 
@@ -1519,16 +1537,6 @@ def _nested_statement_lists(statement: ast.stmt) -> Iterator[list[ast.stmt]]:
                 yield clause.body
         elif nested:
             yield nested
-
-
-def _own_nodes(statement: ast.stmt) -> Iterator[ast.AST]:
-    """The nodes of ``statement`` outside the statement lists it holds."""
-    for field, value in ast.iter_fields(statement):
-        if field in _STATEMENT_LIST_FIELDS:
-            continue
-        for item in value if isinstance(value, list) else [value]:
-            if isinstance(item, ast.AST):
-                yield from ast.walk(item)
 
 
 def _cute_uniform_lane_vars(

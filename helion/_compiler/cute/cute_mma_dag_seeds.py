@@ -27,6 +27,9 @@ from .cute_mma_dag import AXIS_ROOT
 from .cute_mma_dag import MMA_DAG_AUX_KEY
 from .cute_mma_dag import MMA_DAG_AUX_REGISTER
 from .cute_mma_dag import MMA_DAG_AUX_RING
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY
+from .cute_mma_dag import MMA_DAG_BOUNDARY_PREFETCH_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_KEY
 from .cute_mma_dag import MMA_DAG_CLUSTER_MAX
 from .cute_mma_dag import MMA_DAG_DERIVED_EXCHANGE
@@ -41,12 +44,18 @@ from .cute_mma_dag import MMA_DAG_EPILOGUE_STREAMED
 from .cute_mma_dag import MMA_DAG_EXCHANGE_AUTO
 from .cute_mma_dag import MMA_DAG_EXCHANGE_KEY
 from .cute_mma_dag import MMA_DAG_KEY
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_BOTH
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_KEY
+from .cute_mma_dag import MMA_DAG_KEY_CLIP_LEADING
 from .cute_mma_dag import MMA_DAG_LOADS_KEY
 from .cute_mma_dag import MMA_DAG_LOADS_LANE
 from .cute_mma_dag import MMA_DAG_LOADS_TMA
 from .cute_mma_dag import MMA_DAG_LOOKAHEAD_KEY
 from .cute_mma_dag import MMA_DAG_LOOKAHEAD_OFF
 from .cute_mma_dag import MMA_DAG_LOOKAHEAD_ON
+from .cute_mma_dag import MMA_DAG_PARTITION_BALANCED
+from .cute_mma_dag import MMA_DAG_PARTITION_KEY
+from .cute_mma_dag import MMA_DAG_PARTITION_SKEW_KEY
 from .cute_mma_dag import MMA_DAG_PASS_WARP_STAGES
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_ATTENTION_SCOPED
@@ -55,9 +64,11 @@ from .cute_mma_dag import MMA_DAG_PASS_WARPS_MMA
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_OFF
 from .cute_mma_dag import MMA_DAG_PASS_WARPS_ON
 from .cute_mma_dag import MMA_DAG_PERSISTENT_KEY
+from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_EARLY
 from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_KEY
 from .cute_mma_dag import MMA_DAG_PROBABILITY_SCHEDULE_SERIAL
 from .cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
+from .cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from .cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
 from .cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from .cute_mma_dag import MMA_DAG_SPLIT_FIXUP
@@ -80,8 +91,12 @@ from .cute_mma_dag import mma_dag_pass_warps_lead
 from .cute_mma_dag import mma_dag_pass_warps_reason
 from .cute_mma_dag import mma_dag_seed_configs
 from .cute_mma_dag import mma_dag_seed_variants
+from .cute_mma_dag import paged_attention_key_clip_choices
+from .cute_mma_dag import paged_attention_page_order_choices
+from .cute_mma_dag import paged_attention_partition_look_choices
 from .cute_mma_dag import paged_attention_pass_warp_choices
 from .cute_mma_dag import paged_attention_probability_choices
+from .cute_mma_dag import paged_attention_register_quota_choices
 from .cute_mma_dag import paged_attention_v_lag_choices
 from .cute_mma_dag_tcgen05 import tcgen05_corner_seeds
 from .cute_mma_dag_tcgen05 import tcgen05_lookahead_stages
@@ -90,6 +105,20 @@ from .cute_mma_dag_tcgen05 import tcgen05_seed_configs
 from .cute_mma_dag_tcgen05 import tcgen05_split_seed
 from .cute_mma_dag_tcgen05 import tcgen05_split_twins
 from .cutedsl_compat import hinted_cp_async_available
+from .paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_BUCKETED
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
+from .paged_attention_page_order import MMA_DAG_PAGE_ORDER_REVERSED
+from .paged_attention_page_order import PAGE_ORDER_HEAD
+from .paged_attention_registers import MMA_DAG_REGISTER_QUOTAS_KEY
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_KEY
+from .paged_attention_shared_memory import MMA_DAG_PARTITION_LOOK_SPARE
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_KEY
+from .paged_attention_shared_memory import MMA_DAG_VALUE_RING_TILES_KEY
+from .paged_attention_shared_memory import PAIRED_DEFAULT_VALUE_RING
+from .pdl_release import CUTE_PDL_CAPTURE_DEFAULT
+from .pdl_release import CUTE_PDL_RELEASE_DEFAULT
+from .pdl_release import capture_policy_available
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -101,6 +130,35 @@ if TYPE_CHECKING:
 # The warp-mode tile ladder's seeds and the leading tensor-memory seeds.
 SEED_TILES = 8
 SEED_TCGEN05 = 4
+# The range skew of the balanced paged-attention seed for kernels without a
+# window, in pages.
+PARTITION_SEED_SKEW = 8
+# The page counts of the boundary-prefetch seeds, beside the default's none:
+# what one unit's requests bring into L2 ahead of a unit, by the amount.
+BOUNDARY_PREFETCH_SEED_PAGES = (8, 12)
+# The depth the prefetching seeds of a windowed one-wave grid take in a cold
+# launch, beside the default's none: the one depth measured to gain.
+BOUNDARY_PREFETCH_COLD_SEED_PAGES = 2
+# The tiles of the raw V ring the range-ahead seeds take, beside the ring
+# counted in pages: the one count measured, and the largest a persistent
+# CTA of 40 query columns holds on a B200.
+VALUE_RING_TILES_SEED = 5
+# The lead of the tail-release seed for kernels without a window, in pages,
+# beside the release's own four.
+RELEASE_LEAD_SEED_PAGES = 16
+# The depth of the raw V ring that seed's counterpart takes, in pages per
+# head, beside the default's two.
+VALUE_RING_SEED_PAGES = 3
+# The page count of the boundary-prefetch seed in bucketed page order: the
+# pages a unit still streams in source order, its head. A prefetch requests
+# a unit's first pages in source order, and behind the head a bucketed
+# stream takes other pages first.
+PAGE_ORDER_PREFETCH_SEED_PAGES = PAGE_ORDER_HEAD
+# The lead of the clipped page that the first of the reversed-order seeds
+# takes, beside ``VALUE_RING_SEED_PAGES`` of raw V per head; the second
+# keeps the page last and the default ring. The reversed-order seed of the
+# balanced partition takes this lead with that partition's default ring.
+CLIPPED_PAGE_LEAD_SEED = 8
 
 Tile = tuple["Mapping[int, int]", int, int]
 # A ranked ladder entry (``mma_dag_seed_configs``): block sizes by id, warps, stages.
@@ -743,8 +801,19 @@ class MmaDagSeedPlanner:
             and MMA_DAG_EPILOGUE_STREAMED in spec.cute_mma_dag_epilogue.choices
         )
         seeds: list[Config] = []
+        paired_head: list[Config] = []
         sleeping: list[Config] = []
-        early_retirement: list[Config] = []
+        late_retirement: list[Config] = []
+        key_clip_seeds: list[Config] = []
+        partition_seeds: list[Config] = []
+        prefetch_seeds: list[Config] = []
+        release_lead_seeds: list[Config] = []
+        page_order_seeds: list[Config] = []
+        store_policy_seeds: list[Config] = []
+        cold_prefetch_seeds: list[Config] = []
+        range_ahead_seeds: list[Config] = []
+        partition_look_seeds: list[Config] = []
+        scale_hint_seeds: list[Config] = []
         query_tma: list[Config] = []
         value_metadata: list[Config] = []
         value_metadata_policies: list[Config] = []
@@ -814,8 +883,10 @@ class MmaDagSeedPlanner:
             from .paged_attention_config import paged_attention_config_reason
             from .paged_attention_config import paged_attention_required_knobs
 
-            # A measured default is not implied by semantic recognition.
-            # Append the explicit topology after the ordinary seed ranking.
+            # Semantic recognition alone implies no default: the explicit
+            # topologies follow the ordinary seed ranking. The exception is
+            # the paired family, which leads every seed (``paired_head``
+            # below).
             sizes = {
                 axis.block_id: 1 if axis.kind == AXIS_LEAD else axis.extent
                 for axis in facts.axes
@@ -869,6 +940,26 @@ class MmaDagSeedPlanner:
                     "load_eviction_policies": [""] * eviction_length,
                 }
                 if (
+                    pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED
+                    and capture_policy_available(spec)
+                ):
+                    # The proved paired kernel's dependent launch is guarded
+                    # at capture time (``capture_pdl``): seed what an absent
+                    # ``cute_pdl`` normalizes to. Timing one eager launch
+                    # cannot rank this policy, so every paired seed has it;
+                    # an override that contradicts it declines it at transfer
+                    # (``_decline_overridden_capture_policy``).
+                    # A search whose benchmark observes the policy gets the
+                    # other policies on the leading seed (``paired_head``).
+                    config.update(CUTE_PDL_CAPTURE_DEFAULT)
+                # Where the kernel's default clips the leading side alone, one
+                # counterpart per V lag clips both sides (seeded below).
+                key_clips = paged_attention_key_clip_choices(attention, pass_warps)
+                seed_both_clips = (
+                    key_clips[0] == MMA_DAG_KEY_CLIP_LEADING
+                    and MMA_DAG_KEY_CLIP_BOTH in key_clips
+                )
+                if (
                     paged_attention_config_reason(facts, sizes, config) is None
                     and mma_dag_config_reason(
                         facts,
@@ -880,11 +971,641 @@ class MmaDagSeedPlanner:
                     )
                     is None
                 ):
+                    if pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED:
+                        # Rank 0, the autotune-off default of every kernel
+                        # with the pair proof: the paired schedule with the
+                        # V load two tiles behind K, streaming L2 hints on
+                        # the TMA operands and, where proved, the query map
+                        # and the early probability schedule. It is the
+                        # fastest of the attention seeds on windowed and on
+                        # full attention, and the per-key ``attention``
+                        # schedule the slowest. Like every paired seed it
+                        # carries the schedule's retirement and
+                        # dependent-launch defaults and takes the kernel's
+                        # default key clip.
+                        head = {
+                            **config,
+                            MMA_DAG_V_LAG_KEY: 2,
+                            MMA_DAG_EARLY_TMEM_RETIREMENT_KEY: True,
+                            "load_eviction_policies": policy_bundle(
+                                "streaming" if "streaming" in priorities else ""
+                            ),
+                        }
+                        if attention.query_tma_available:
+                            head[MMA_DAG_QUERY_TMA_KEY] = True
+                        if MMA_DAG_PROBABILITY_SCHEDULE_EARLY in probability_choices:
+                            head[MMA_DAG_PROBABILITY_SCHEDULE_KEY] = (
+                                MMA_DAG_PROBABILITY_SCHEDULE_EARLY
+                            )
+                        paired_head.append(Config.from_dict(head))
+                        if (
+                            MMA_DAG_PARTITION_BALANCED in attention.partition_choices
+                            and attention.partition_units > spec.num_sm
+                        ):
+                            # More units than SMs: one unit per CTA runs in
+                            # waves, and the last wave leaves SMs idle while
+                            # its longest units finish. The leading family
+                            # with equal shares of the pages on one wave of
+                            # CTAs follows the other seeds (below); with
+                            # every unit on an SM of its own the partition
+                            # only adds its plan and its merges, and no seed
+                            # names it. B200, 148 SMs, us per call, one unit
+                            # per CTA against balanced: 320 requests 64.1 /
+                            # 59.3 (2047-key window) and 699 / 653 (211
+                            # pages); 200 requests 40.0 / 41.1 and 769 /
+                            # 757 (391 pages); 128 requests 25.2 / 26.1.
+                            balanced = {
+                                **head,
+                                MMA_DAG_PARTITION_KEY: MMA_DAG_PARTITION_BALANCED,
+                            }
+                            partition_seeds.append(Config.from_dict(balanced))
+                            if (
+                                not attention.windowed
+                                and PARTITION_SEED_SKEW
+                                in attention.partition_skew_choices
+                                and spec.cute_mma_dag_partition_skew_searched
+                            ):
+                                # Shares that fall from the first CTA to the
+                                # last, where the search samples the skew:
+                                # elsewhere the benchmark cannot rank this
+                                # seed against the one above, and it would
+                                # only compile and time one more kernel.
+                                # B200, no window, us per call without
+                                # a skew / 8 / 16 pages: 320 requests of 211
+                                # pages 653.0 / 652.4 / 652.7, 200 requests of
+                                # 391 pages 756.7 / 753.1 / 757.4 (over six
+                                # cases each 0.2% and 0.4% better at 8, 0.3%
+                                # and 0.1% worse at 16). A window's few pages
+                                # lose to any skew they would apply whole (8
+                                # pages on shares of 39 and 25: 7% and 10%
+                                # more time), which is why a launch applies
+                                # at most a thirty-second of its share: no
+                                # seed names a skew there.
+                                skewed = {
+                                    **balanced,
+                                    MMA_DAG_PARTITION_SKEW_KEY: PARTITION_SEED_SKEW,
+                                }
+                                if spec.cute_pdl_capture_overlap_searched:
+                                    # With the skew, releasing the dependents
+                                    # at entry beat the loader's tail, the
+                                    # default of one wave. Same B200 cases,
+                                    # handwritten / Helion over twelve, by the
+                                    # means of 3 x 20 samples, in two runs.
+                                    # The four configs side by side: balanced
+                                    # 0.987, with the skew 0.991, with the
+                                    # entry release 0.990, with both 0.993.
+                                    # Three of them again: balanced 0.988,
+                                    # with the skew 0.990, with both 0.994.
+                                    # A cold search of the 320-request kernel
+                                    # settled on both. Only a bank cycle
+                                    # shows a search the release; elsewhere
+                                    # the seed keeps the default.
+                                    skewed["cute_pdl_release"] = (
+                                        CUTE_PDL_RELEASE_DEFAULT
+                                    )
+                                partition_seeds.append(Config.from_dict(skewed))
+                        # The leading family with each seeded boundary
+                        # prefetch: the prefetch seeds, and the families the
+                        # reversed-order seeds repeat.
+                        prefetch_families: list[dict[str, object]] = []
+                        if (
+                            spec.cute_mma_dag_boundary_prefetch is not None
+                            and spec.cute_mma_dag_boundary_prefetch_searched
+                        ):
+                            # The benchmark cycles input banks, the regime
+                            # in which a boundary prefetch can pay, and the
+                            # search samples it: the leading family follows
+                            # the other seeds with 8 and with 12 pages per
+                            # served unit. No shape selects one: on a B200
+                            # with two or three banks, 2047-key window, us
+                            # per call against none, 8 / 12 pages took 0.9 /
+                            # 1.0 off 128 requests, 0.95 / 1.3 off 200 and
+                            # 1.4 / 1.0 off 320, and either added about 3
+                            # us to 320 requests of 211 pages; with six
+                            # banks or more the gain at 128 requests is a
+                            # loss, and with requests of unequal length 12
+                            # pages cost about 1 us where 8 kept at most 0.3.
+                            # The step from none is too small and too
+                            # coupled (the pages, and for a one-wave grid
+                            # the release) to be found reliably without a
+                            # seed. Elsewhere no seed names the knob.
+                            prefetch_families = [
+                                {**head, MMA_DAG_BOUNDARY_PREFETCH_KEY: pages}
+                                for pages in BOUNDARY_PREFETCH_SEED_PAGES
+                            ]
+                            prefetch_seeds.extend(
+                                Config.from_dict(family) for family in prefetch_families
+                            )
+                        if (
+                            spec.cute_mma_dag_release_lead is not None
+                            and spec.cute_pdl_capture_overlap_searched
+                            and attention.one_wave_units
+                            and not attention.windowed
+                        ):
+                            # The benchmark times back-to-back captured
+                            # calls, the only regime that shows when the
+                            # next call may start, and the search samples
+                            # the lead of the tail release: the leading
+                            # family follows the other seeds with 16 pages
+                            # for a kernel without a window, on a grid of
+                            # one wave, where the release is the loader's.
+                            # B200, two banks, us per call against the
+                            # release's four pages: 8 and 16 pages took 1.0
+                            # off 128 requests of 211 pages and 2.0 off 128
+                            # of 391 at two calls per sample, and 1.9 / 2.4
+                            # and 4.25 / 5.4 at six. A window's few pages
+                            # lose to it (16 pages added 2.0 to 3.4 us to a
+                            # 17-page window at 128 requests), so no seed
+                            # names a lead there, and none outside a search
+                            # that samples the release.
+                            longer_lead = {
+                                **head,
+                                MMA_DAG_RELEASE_LEAD_KEY: RELEASE_LEAD_SEED_PAGES,
+                            }
+                            release_lead_seeds.append(Config.from_dict(longer_lead))
+                            if (
+                                spec.cute_mma_dag_value_ring is not None
+                                and VALUE_RING_SEED_PAGES
+                                in spec.cute_mma_dag_value_ring.choices
+                            ):
+                                # Once more with a raw V ring of three pages
+                                # per head and V issued with its K. The
+                                # deeper ring gains only beside the longer
+                                # lead (or a page order that shortens the
+                                # stream's period): alone it read within
+                                # noise at twelve calls a sample (-0.5 us
+                                # over eight cases, +0.8 on one), on top of
+                                # the lead 2.0 us less, so a search that
+                                # moves one knob at a time from a config
+                                # without the lead would drop it. And it
+                                # needs the V requests in step with K's:
+                                # with V three tiles behind, the pair
+                                # gained 1.0 us on one case where it gained
+                                # 3.1 with none, which the kernel without
+                                # the pair cannot tell apart (264.19
+                                # against 264.22 us).
+                                release_lead_seeds.append(
+                                    Config.from_dict(
+                                        {
+                                            **longer_lead,
+                                            MMA_DAG_VALUE_RING_KEY: VALUE_RING_SEED_PAGES,
+                                            MMA_DAG_V_LAG_KEY: 0,
+                                        }
+                                    )
+                                )
+                        if (
+                            spec.cute_mma_dag_page_order is not None
+                            and attention.one_wave_units
+                            and not attention.windowed
+                        ):
+                            # A kernel without a window on a grid of one
+                            # wave, whose units can have enough interior
+                            # pages: the leading family follows the other
+                            # seeds in bucketed page order, in every timing
+                            # regime, and where the seeds above name the
+                            # longer lead, the last of them once more in
+                            # that order: the one with the deeper ring where
+                            # the device holds that ring, the lead alone
+                            # otherwise. B200, 128 requests of
+                            # 211 and 391 pages over two input banks,
+                            # handwritten / Helion over twelve cases: the
+                            # order alone took 0.9856 to 0.9925, and on top
+                            # of the lead and the ring 0.9942 to 0.9999. A
+                            # search finds neither reliably on its own: each
+                            # of the three moves a call by less than the
+                            # benchmark's timer step.
+                            bucketed = {
+                                MMA_DAG_PAGE_ORDER_KEY: MMA_DAG_PAGE_ORDER_BUCKETED
+                            }
+                            page_order_seeds.append(
+                                Config.from_dict({**head, **bucketed})
+                            )
+                            if release_lead_seeds:
+                                combined = {
+                                    **release_lead_seeds[-1].config,
+                                    **bucketed,
+                                }
+                                page_order_seeds.append(Config.from_dict(combined))
+                                if (
+                                    MMA_DAG_VALUE_RING_KEY in combined
+                                    and spec.cute_mma_dag_boundary_prefetch is not None
+                                    and spec.cute_mma_dag_boundary_prefetch_searched
+                                    and PAGE_ORDER_PREFETCH_SEED_PAGES
+                                    in spec.cute_mma_dag_boundary_prefetch.choices
+                                ):
+                                    # Where the search also samples a
+                                    # boundary prefetch and seeds it (above),
+                                    # the lead, the ring and the order once
+                                    # more on that family, with the pages of
+                                    # the order's head: what a prefetch
+                                    # requests in source order and a bucketed
+                                    # stream still streams first. A search
+                                    # does not walk there from the seed
+                                    # without a prefetch: of four cold
+                                    # searches of 128 requests none timed the
+                                    # three with a four-page prefetch, and
+                                    # set by hand that form read one timer
+                                    # step (1.0 us of 260 and of 480) below
+                                    # the returned config on two of the
+                                    # cases. (On the other two the hand-set
+                                    # config, one with four pages and one
+                                    # without a prefetch, read one step
+                                    # above.) As a seed the form is timed in
+                                    # every such search, and the final
+                                    # selection's pinned-seed slot takes it
+                                    # where it reads best among the seeds.
+                                    page_order_seeds.append(
+                                        Config.from_dict(
+                                            {
+                                                **combined,
+                                                MMA_DAG_BOUNDARY_PREFETCH_KEY: (
+                                                    PAGE_ORDER_PREFETCH_SEED_PAGES
+                                                ),
+                                            }
+                                        )
+                                    )
+                        # The balanced seed in reversed page order, where
+                        # the planner names one (below).
+                        balanced_reversed: dict[str, object] | None = None
+                        if (
+                            spec.cute_mma_dag_page_order is not None
+                            and MMA_DAG_PAGE_ORDER_REVERSED
+                            in spec.cute_mma_dag_page_order.choices
+                        ):
+                            # A kernel with a sliding window that is offered
+                            # the reversed walk: the leading family, and
+                            # each boundary-prefetch seed where there are
+                            # any, follow the other seeds twice in reversed
+                            # order, in every timing regime. First with the
+                            # clipped page 8 pages ahead of the walk's end
+                            # and three pages of raw V per head (where the
+                            # device holds them), then with the page last
+                            # and the default ring. Both keep the family's
+                            # V lag of two: with V issued with its K the
+                            # first form lost its gains. Which form gains is
+                            # a property of the case, so a search has to
+                            # time both, and it does not walk to the first
+                            # one knob at a time: where that form gains
+                            # most, the order alone and the order beside the
+                            # ring read the source order's step. (The
+                            # measurements: this package's README.md, under
+                            # "Special-purpose emitters", where it describes
+                            # ``cute_mma_dag_page_order="reversed"``.)
+                            families = [head, *prefetch_families]
+                            reversed_order = {
+                                MMA_DAG_PAGE_ORDER_KEY: MMA_DAG_PAGE_ORDER_REVERSED
+                            }
+                            deeper_ring = (
+                                spec.cute_mma_dag_clipped_page_lead is not None
+                                and CLIPPED_PAGE_LEAD_SEED
+                                in spec.cute_mma_dag_clipped_page_lead.choices
+                                and spec.cute_mma_dag_value_ring is not None
+                                and VALUE_RING_SEED_PAGES
+                                in spec.cute_mma_dag_value_ring.choices
+                            )
+                            for family in families:
+                                if deeper_ring:
+                                    page_order_seeds.append(
+                                        Config.from_dict(
+                                            {
+                                                **family,
+                                                **reversed_order,
+                                                MMA_DAG_CLIPPED_PAGE_LEAD_KEY: (
+                                                    CLIPPED_PAGE_LEAD_SEED
+                                                ),
+                                                MMA_DAG_VALUE_RING_KEY: (
+                                                    VALUE_RING_SEED_PAGES
+                                                ),
+                                            }
+                                        )
+                                    )
+                                page_order_seeds.append(
+                                    Config.from_dict({**family, **reversed_order})
+                                )
+                            if (
+                                partition_seeds
+                                and spec.cute_mma_dag_clipped_page_lead is not None
+                                and CLIPPED_PAGE_LEAD_SEED
+                                in spec.cute_mma_dag_clipped_page_lead.choices
+                                and MMA_DAG_PAGE_ORDER_REVERSED
+                                in paged_attention_page_order_choices(
+                                    attention,
+                                    pass_warps,
+                                    False,
+                                    MMA_DAG_PARTITION_BALANCED,
+                                )
+                            ):
+                                # More units than SMs, so the seeds above
+                                # name the balanced partition, which runs
+                                # the walk there: its seed follows once
+                                # more in reversed order with the clipped
+                                # page 8 pages ahead of a unit's end, in
+                                # every timing regime. In source order each
+                                # unit of a persistent CTA ends on its
+                                # newest page's tile, which raises the
+                                # maximum and rescales ahead of the unit's
+                                # epilogue. Whether the walk gains is a
+                                # property of the case and of its data, so
+                                # a search has to time it. B200, 320
+                                # requests of a 2047-key window in the SDG
+                                # eval harness (zero prompt K and V), steps
+                                # of 1.024 us against the source order: one
+                                # step less at draft position 512 and 0.5
+                                # to 0.7 us less without a step at draft
+                                # position 0; one step more at position
+                                # 1023, draft and verify, and in half or
+                                # more of the legs at verify position 512.
+                                # And a search does not walk there one knob
+                                # at a time: the order alone, with the page
+                                # last, read 0.15 us of that kernel's 0.75.
+                                balanced_reversed = {
+                                    **partition_seeds[0].config,
+                                    **reversed_order,
+                                    MMA_DAG_CLIPPED_PAGE_LEAD_KEY: (
+                                        CLIPPED_PAGE_LEAD_SEED
+                                    ),
+                                }
+                                page_order_seeds.append(
+                                    Config.from_dict(balanced_reversed)
+                                )
+                        if attention.windowed and spec.supports_config_key(
+                            "cute_store_policy"
+                        ):
+                            # A kernel with a sliding window: the leading
+                            # family follows the other seeds once more with
+                            # its output stores under the L2 evict-last
+                            # hint, and so does its balanced form where the
+                            # seeds above name one. Same values at the same
+                            # addresses; what the hint changes is how long
+                            # the lines of an output stay in L2, which a
+                            # search reads only as a fraction of a timer
+                            # step, so it does not walk there reliably from
+                            # the plain stores. No seed names the hint for a
+                            # kernel without a window, whose calls are ten
+                            # times longer and read within noise. (The
+                            # measurements: this package's README.md, under
+                            # "Special-purpose emitters", where it describes
+                            # ``cute_store_policy`` on the paired schedule.)
+                            evict_last = {"cute_store_policy": "l2_evict_last"}
+                            store_policy_seeds.append(
+                                Config.from_dict({**head, **evict_last})
+                            )
+                            if partition_seeds:
+                                store_policy_seeds.append(
+                                    Config.from_dict(
+                                        {**partition_seeds[0].config, **evict_last}
+                                    )
+                                )
+                            if balanced_reversed is not None:
+                                # And its reversed-order form, where the
+                                # seeds above name one: the walk was
+                                # measured on balanced configs that store
+                                # under the hint.
+                                store_policy_seeds.append(
+                                    Config.from_dict(
+                                        {**balanced_reversed, **evict_last}
+                                    )
+                                )
+                        if (
+                            balanced_reversed is not None
+                            and spec.cute_mma_dag_boundary_prefetch_ahead is not None
+                            and spec.cute_mma_dag_boundary_prefetch_searched
+                            and spec.cute_mma_dag_value_ring_tiles is not None
+                            and VALUE_RING_TILES_SEED
+                            in spec.cute_mma_dag_value_ring_tiles.choices
+                        ):
+                            # A windowed kernel on a grid of more units
+                            # than SMs, where the search samples the
+                            # boundary prefetches: the balanced seed in
+                            # reversed order follows once per distance of
+                            # the range-ahead prefetch, each with a raw V
+                            # ring of five tiles, and each once more with its
+                            # output stores under the L2 evict-last hint
+                            # where the seeds above name that hint. The
+                            # three gain together and not one by one, so a
+                            # search that steps one knob at a time from
+                            # the walk sees nothing and drops each. B200,
+                            # 320 requests of a 2047-key window in the SDG
+                            # eval harness, frozen harness, us per call at
+                            # two calls a sample against the source order
+                            # (4 legs): the walk -0.58 +- 0.08, the walk
+                            # with the prefetch -0.51 +- 0.07, the walk
+                            # with the ring -0.68 +- 0.09, none of them a
+                            # timer step; all three -1.16 +- 0.08, one
+                            # step in 11 of 12 legs. Which distance: 48
+                            # CTAs -1.11 +- 0.07, 96 CTAs -1.45 +- 0.10, so
+                            # a search times both. At 12 calls a sample
+                            # the walk's forms read slower than the source
+                            # order at 296 and 320 requests on that GPU, so
+                            # what a search's bank cycles make of the seed
+                            # is the search's to say.
+                            evict_last_form = (
+                                [{"cute_store_policy": "l2_evict_last"}]
+                                if store_policy_seeds
+                                else []
+                            )
+                            triples = [
+                                {
+                                    **balanced_reversed,
+                                    MMA_DAG_BOUNDARY_PREFETCH_AHEAD_KEY: distance,
+                                    MMA_DAG_VALUE_RING_TILES_KEY: VALUE_RING_TILES_SEED,
+                                }
+                                for distance in (
+                                    spec.cute_mma_dag_boundary_prefetch_ahead.choices
+                                )
+                                if distance
+                            ]
+                            range_ahead_seeds.extend(
+                                Config.from_dict({**triple, **form})
+                                for form in ({}, *evict_last_form)
+                                for triple in triples
+                            )
+                            if (
+                                spec.cute_mma_dag_partition_look is not None
+                                and MMA_DAG_PARTITION_LOOK_SPARE
+                                in spec.cute_mma_dag_partition_look.choices
+                            ):
+                                # Each of those seeds once more with the
+                                # spare warp's look for a unit's lowest
+                                # part. The look is the group's decision
+                                # at an earlier time and bit-identical,
+                                # and whether it gains is the bind's, so a
+                                # search times both. (The measurements:
+                                # this package's README.md, under
+                                # "Special-purpose emitters", where it
+                                # describes ``cute_mma_dag_partition_look``.)
+                                # A seed is a legal config: none where the
+                                # device does not hold the look's stage
+                                # beside the seed's own raw V ring.
+                                look_triples = [
+                                    triple
+                                    for triple in triples
+                                    if MMA_DAG_PARTITION_LOOK_SPARE
+                                    in paged_attention_partition_look_choices(
+                                        attention,
+                                        pass_warps,
+                                        False,
+                                        MMA_DAG_PARTITION_BALANCED,
+                                        triple.get(
+                                            MMA_DAG_VALUE_RING_KEY,
+                                            PAIRED_DEFAULT_VALUE_RING,
+                                        ),
+                                        triple.get(MMA_DAG_VALUE_RING_TILES_KEY, 0),
+                                    )
+                                ]
+                                look = {
+                                    MMA_DAG_PARTITION_LOOK_KEY: (
+                                        MMA_DAG_PARTITION_LOOK_SPARE
+                                    )
+                                }
+                                store_forms = ({}, *evict_last_form)
+                                partition_look_seeds.extend(
+                                    Config.from_dict({**triple, **form, **look})
+                                    for form in store_forms
+                                    for triple in look_triples
+                                )
+                                if "streaming" in priorities and None not in (
+                                    attention.tma_load_slots
+                                ):
+                                    # Every attention seed above hints its
+                                    # four TMA operands alike, these with
+                                    # streaming. Under a window that hint
+                                    # costs on the two scale operands (B200,
+                                    # 200 and 320 requests of a 2047-key
+                                    # window: +0.20 to +0.95 us per call
+                                    # against the default policy in twelve of
+                                    # twelve cases); without a window the
+                                    # default costs (8 to 12 timer steps,
+                                    # about 1.5%), so only these seeds name
+                                    # it. The look's seeds under the store
+                                    # hint (the plain ones where no seed names
+                                    # it) follow once more with the scales
+                                    # under the default policy and raw K and
+                                    # raw V streaming, that form once per
+                                    # other admitted register split, and each
+                                    # of those once more with both key clips
+                                    # where the default clips the leading side
+                                    # alone: a split with both clips reads
+                                    # about 0.25 us ahead of the form without
+                                    # them, which one differs by bind and by
+                                    # session, and a final selection does not
+                                    # rank them. (The measurements and their
+                                    # limits: this package's README.md, under
+                                    # "Special-purpose emitters", where it
+                                    # describes the look's seeds.)
+                                    raw_slots = attention.tma_load_slots[::2]
+                                    policies = [
+                                        "streaming" if slot in raw_slots else ""
+                                        for slot in range(eviction_length)
+                                    ]
+                                    hinted = [
+                                        {
+                                            **triple,
+                                            **store_forms[-1],
+                                            **look,
+                                            "load_eviction_policies": policies,
+                                        }
+                                        for triple in look_triples
+                                    ]
+                                    splits = [
+                                        {},
+                                        *(
+                                            {MMA_DAG_REGISTER_QUOTAS_KEY: quotas}
+                                            for quotas in (
+                                                paged_attention_register_quota_choices(
+                                                    attention, pass_warps
+                                                )[1:]
+                                            )
+                                        ),
+                                    ]
+                                    both = {MMA_DAG_KEY_CLIP_KEY: MMA_DAG_KEY_CLIP_BOTH}
+                                    clips = ({}, both) if seed_both_clips else ({},)
+                                    scale_hint_seeds.extend(
+                                        Config.from_dict({**seed, **split, **clip})
+                                        for clip in clips
+                                        for split in splits
+                                        for seed in hinted
+                                    )
+                        if (
+                            attention.windowed
+                            and spec.cute_mma_dag_boundary_prefetch_cold is not None
+                            and spec.cute_mma_dag_boundary_prefetch_searched
+                            and BOUNDARY_PREFETCH_COLD_SEED_PAGES
+                            in spec.cute_mma_dag_boundary_prefetch_cold.choices
+                        ):
+                            # A kernel with a sliding window on a grid of
+                            # fewer units than SMs, where the search samples
+                            # the sibling prefetch: every seed above that
+                            # prefetches follows once more with that
+                            # prefetch's depth of two pages in a cold
+                            # launch. Its requests pay for a later launch
+                            # over the same pages, by 0.1 to 0.4 us of a
+                            # 23 us call with three input banks and by
+                            # nothing with six: less than the timer step a
+                            # search reads, on top of whichever prefetching
+                            # form wins, so a search times it on each of
+                            # them and does not rely on a step. (The
+                            # measurements: ``cute_mma_dag``, at the key.)
+                            cold_prefetch_seeds.extend(
+                                Config.from_dict(
+                                    {
+                                        **seed.config,
+                                        MMA_DAG_BOUNDARY_PREFETCH_COLD_KEY: (
+                                            BOUNDARY_PREFETCH_COLD_SEED_PAGES
+                                        ),
+                                    }
+                                )
+                                for seed in (*prefetch_seeds, *page_order_seeds)
+                                if seed.config.get(MMA_DAG_BOUNDARY_PREFETCH_KEY)
+                            )
+                        if spec.cute_pdl_capture_overlap_searched:
+                            # The benchmark times back-to-back captured
+                            # calls and the search samples the policy: seed
+                            # its diagonal on the leading family. The seed
+                            # above overlaps and releases from the loader's
+                            # tail; these overlap with the automatic release
+                            # and launch without dependent launch. The steps
+                            # between the three are too small for a search
+                            # to walk reliably from one end.
+                            off = {
+                                key: value
+                                for key, value in head.items()
+                                if key not in CUTE_PDL_CAPTURE_DEFAULT
+                            }
+                            paired_head.extend(
+                                (
+                                    Config.from_dict(
+                                        {
+                                            **head,
+                                            "cute_pdl_release": CUTE_PDL_RELEASE_DEFAULT,
+                                        }
+                                    ),
+                                    Config.from_dict({**off, "cute_pdl": False}),
+                                )
+                            )
+                        # The leading seed runs the default register split
+                        # (it names none). One counterpart per other admitted
+                        # split follows it: which split is fastest is an
+                        # outcome of the assembler's scheduling, so the search
+                        # measures each on the leading family instead of
+                        # walking to it one mutation at a time.
+                        paired_head.extend(
+                            Config.from_dict(
+                                {**head, MMA_DAG_REGISTER_QUOTAS_KEY: quotas}
+                            )
+                            for quotas in paged_attention_register_quota_choices(
+                                facts.attention, pass_warps
+                            )[1:]
+                        )
                     for occupancy in occupancies:
                         for v_lag in paged_attention_v_lag_choices(facts, pass_warps):
                             seed = {**config, self.occupancy_key: occupancy}
                             if pass_warps == MMA_DAG_PASS_WARPS_ATTENTION_PAIRED:
                                 seed[MMA_DAG_V_LAG_KEY] = v_lag
+                                # The schedule's default, spelled out: the
+                                # late-retirement counterparts below differ
+                                # from these seeds in this key alone.
+                                seed[MMA_DAG_EARLY_TMEM_RETIREMENT_KEY] = True
                             for policy in priorities:
                                 seed_config = {
                                     **seed,
@@ -921,14 +1642,23 @@ class MmaDagSeedPlanner:
                                                 }
                                             )
                                         )
-                                    early_retirement.append(
+                                    late_retirement.append(
                                         Config.from_dict(
                                             {
                                                 **seed_config,
-                                                MMA_DAG_EARLY_TMEM_RETIREMENT_KEY: True,
+                                                MMA_DAG_EARLY_TMEM_RETIREMENT_KEY: False,
                                             }
                                         )
                                     )
+                                    if seed_both_clips:
+                                        key_clip_seeds.append(
+                                            Config.from_dict(
+                                                {
+                                                    **seed_config,
+                                                    MMA_DAG_KEY_CLIP_KEY: MMA_DAG_KEY_CLIP_BOTH,
+                                                }
+                                            )
+                                        )
                                     sleeping.append(
                                         Config.from_dict(
                                             {
@@ -968,8 +1698,7 @@ class MmaDagSeedPlanner:
         # Probe query transport once per paired V lag, after the old prefix.
         seeds.extend(query_tma)
         # One seed per P schedule and V lag, bundled with available query TMA.
-        # Capture overlap requires the caller's immutable-graph opt-in, so no
-        # compiler seed enables it. Keep the topology/cache prefix independent.
+        # Keep the topology/cache prefix independent.
         seeds.extend(probability_seeds)
         # Keep the original metadata/default-policy prefix. Seed metadata with
         # the existing TMA policy ladder too: a default-policy metadata seed can
@@ -990,7 +1719,60 @@ class MmaDagSeedPlanner:
         # of relying on two independently unprofitable neighbor moves. Preserve
         # the old prefix and leave the other scheduling knobs uncrossed.
         seeds.extend(value_metadata_probability)
-        # Keep every old seed in order. One ordinary paired counterpart per
-        # V lag exposes retirement independently of PDL and cache policy.
-        seeds.extend(early_retirement)
-        return seeds
+        # Keep every old seed in order. Paired seeds retire the allocation
+        # early, the schedule's default; one counterpart per V lag keeps the
+        # final join.
+        seeds.extend(late_retirement)
+        # Every seed above takes the kernel's default key clip, also as the
+        # promoted no-config default (``drop_paired_knob_pins``). Where that
+        # is the leading clip, one paired counterpart per V lag also clips
+        # the trailing side, with the paired seeds' retirement and
+        # dependent-launch defaults; the trailing clip alone is left to the
+        # search.
+        seeds.extend(key_clip_seeds)
+        # Every seed above runs one unit per CTA, the default. Where the
+        # units outnumber the SMs, the leading family follows on the balanced
+        # partition, and for a kernel without a window once more with a range
+        # skew where the search samples the skew.
+        seeds.extend(partition_seeds)
+        # None of them prefetches. Where the benchmark cycles input banks,
+        # the leading family follows once per seeded page count.
+        seeds.extend(prefetch_seeds)
+        # And all of them release with the tail release's own lead. Where the
+        # benchmark observes the release, the leading family of a kernel
+        # without a window follows once with a longer one.
+        seeds.extend(release_lead_seeds)
+        # All of them stream their pages in source order. The leading family
+        # of a kernel without a window follows in bucketed order, and with
+        # it the last of the lead's seeds, once more with a boundary
+        # prefetch of the order's head where a prefetch is seeded. The
+        # leading family of a kernel offered the reversed walk, and each of
+        # its boundary-prefetch seeds, follow twice in reversed order.
+        seeds.extend(page_order_seeds)
+        # All of them store their outputs with the plain stores. The leading
+        # family of a kernel with a sliding window follows under the L2
+        # evict-last hint, with one unit per CTA and, where the seeds above
+        # name the balanced partition, on it.
+        seeds.extend(store_policy_seeds)
+        # None of them requests anything in a launch without a head start.
+        # On a one-wave grid of a kernel with a sliding window, each seed
+        # that prefetches follows with the sibling form's cold depth, where
+        # the search samples that prefetch.
+        seeds.extend(cold_prefetch_seeds)
+        # And none prefetches on a persistent partition or counts its raw V
+        # ring in tiles. Where the units of a windowed kernel outnumber the
+        # SMs and the search samples the prefetches, the balanced seed in
+        # reversed order follows with the range-ahead prefetch at each
+        # distance and a ring of five tiles, and again under the store hint.
+        seeds.extend(range_ahead_seeds)
+        # And in none the spare warp looks for a unit's lowest part. The
+        # range-ahead seeds follow once more with that look.
+        seeds.extend(partition_look_seeds)
+        # And every attention seed hints its four TMA operands alike. The
+        # look's seeds under the store hint follow once more with the two
+        # scale operands under the default policy, that form once per other
+        # admitted register split, and each of those once more with both
+        # key clips.
+        seeds.extend(scale_hint_seeds)
+        # The paired head leads; every other seed keeps its order.
+        return [*paired_head, *(seed for seed in seeds if seed not in paired_head)]

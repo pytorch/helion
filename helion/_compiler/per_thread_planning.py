@@ -539,8 +539,7 @@ def _graph_used_block_ids(
 ) -> set[int]:
     from ..language import memory_ops
     from .compile_environment import CompileEnvironment
-    from .device_ir import ForLoopGraphInfo
-    from .device_ir import RootGraphInfo
+    from .device_ir import _iter_loop_graphs
     from .device_ir import control_flow_child_graph_ids
     from .host_function import HostFunction
     from .variable_origin import BlockSizeOrigin
@@ -596,25 +595,9 @@ def _graph_used_block_ids(
         if block_info.reduction:
             used.add(block_id)
 
-    def graph_matches_loop(graph_info: GraphInfo) -> bool:
-        if isinstance(graph_info, ForLoopGraphInfo):
-            return graph_info.block_ids == block_ids
-        if not isinstance(graph_info, RootGraphInfo):
-            return False
-        phase_index = graph_info.phase_index
-        return (
-            0 <= phase_index < len(device_ir.grid_block_ids)
-            and device_ir.grid_block_ids[phase_index] == block_ids
-        )
-
-    graph_by_id = {
-        graph_info.graph_id: graph_info for graph_info in fn.codegen.codegen_graphs
-    }
-    pending = [
-        graph_info
-        for graph_info in fn.codegen.codegen_graphs
-        if graph_matches_loop(graph_info)
-    ]
+    graphs = fn.codegen.codegen_graphs
+    graph_by_id = {graph_info.graph_id: graph_info for graph_info in graphs}
+    pending = list(_iter_loop_graphs(device_ir, graphs, block_ids))
     visited: set[int] = set()
     while pending:
         graph_info = pending.pop()
@@ -904,7 +887,23 @@ def plan_per_thread_loop_strategy(
                 for grid_block_id in grid_block_ids
             )
 
-        consumed_grid_axes = grid_thread_axes(grid_ids) if is_device_loop else 0
+        # A device loop runs beside the grid tiles of its own root only: root
+        # loops never share a CTA, and the launch lays every root's grid tiles
+        # on the same axes.  Counting every root's grid axes left a device
+        # loop of a three-root kernel (a BatchNorm's statistics and normalize
+        # loops in each of three parts of a cat) no axis: it ran its whole
+        # tile in a lane loop, one thread per (x, chunk), and where one
+        # loop's stores are read back by the next the barrier pass refused
+        # the config.  The root is the first tile of the loop's path.  Where
+        # no path holds the loop (a backend without tile_loop_paths(), Metal)
+        # every root's grid axes count, as before: the count knows neither
+        # the loop's root nor the device loops around it, and an axis past
+        # the third is one a backend that does not demote extra axes cannot
+        # launch (Metal's thread_index raises there).
+        consumed_grid_axes = 0
+        if is_device_loop:
+            path = _tile_loop_path(backend.tile_loop_paths(fn), block_ids)
+            consumed_grid_axes = grid_thread_axes(path[0] if path else grid_ids)
         available_axes = max(0, 3 - reduction_axis_reserve - consumed_grid_axes)
 
         def takes_axis(i: int, threads: int) -> bool:

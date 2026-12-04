@@ -11,6 +11,7 @@ import torch
 
 import helion
 from helion._compiler.ast_extension import convert
+from helion._compiler.cute.lane_invariant_division import LaunchExtents
 from helion._compiler.cute.lane_invariant_division import _Rewriter
 from helion._compiler.cute.lane_invariant_division import divide_vector_bases
 from helion._testing import cpu_render_target
@@ -49,6 +50,7 @@ def _divide(
     *,
     compare_bases: bool = False,
     extended: bool = False,
+    launch: LaunchExtents | None = None,
 ) -> str:
     module = ast.parse(source)
     if extended:
@@ -60,6 +62,7 @@ def _divide(
         constexpr_values=constexpr_values or {},
         rename_groups=rename_groups,
         compare_bases=compare_bases,
+        launch=launch,
     )
     return ast.unparse(ast.Module(body=result, type_ignores=[]))
 
@@ -121,13 +124,164 @@ def test_a_rebound_base_is_not_divided() -> None:
     assert "channel = indices_0 // hw" in result
 
 
-def test_remainders_and_other_lanes_are_left_alone() -> None:
-    result = _rewrite(
-        "        within = indices_0 % hw\n"
-        "        lane_term = (cutlass.Int32(vec_lane_0) + 8) // hw\n"
-    )
-    assert "within = indices_0 % hw" in result
+def test_other_lanes_are_left_alone() -> None:
+    result = _rewrite("        lane_term = (cutlass.Int32(vec_lane_0) + 8) // hw\n")
     assert "lane_term = (cutlass.Int32(vec_lane_0) + 8) // hw" in result
+
+
+# The PROLOGUE's launch: 256 threads (its lane bases step by 256 threads),
+# 64 blocks of 8192 elements.
+_LAUNCH = LaunchExtents(threads=(256, 1, 1), blocks=(64, 1, 1))
+
+
+@pytest.mark.parametrize(
+    ("hw", "base_shift", "launch", "rewritten"),
+    [
+        # 784 = 98 * 8, and the base, a sum of launch coordinates, constants
+        # and the lane counter, lies in [0, 64 * 8192).
+        (784, "", _LAUNCH, True),
+        # 196 = 24.5 * 8: a vector may wrap around.
+        (196, "", _LAUNCH, False),
+        # A base 8192 below the block's start is still a multiple of 8 (the
+        # quotient divides it), but it may be negative, where CuTe's
+        # truncating remainder is not the floor remainder.
+        (784, " - 8192", _LAUNCH, False),
+        # Without the grid's extent, the block index bounds nothing.
+        (784, "", LaunchExtents(threads=(256, 1, 1)), False),
+    ],
+)
+def test_a_truncating_remainder_of_a_nonnegative_base_is_the_base_remainder_plus_the_lane(
+    hw: int, base_shift: str, launch: LaunchExtents, rewritten: bool
+) -> None:
+    """A flat tile's de-linearized index ``offset % d`` (CuTe's truncating
+    ``%``): of a base proved nonnegative, a multiple of 8 below the next
+    multiple of ``d``, every lane's remainder is the base's plus the lane."""
+    source = PROLOGUE.format(
+        hw=hw,
+        step=8,
+        vector_loop="cutlass.range_constexpr(8)",
+        body="        within = indices_0 % hw\n        channel = indices_0 // hw\n",
+    ).replace(
+        "offsets_base_0 = pid_flat * _BLOCK_SIZE_0",
+        f"offsets_base_0 = pid_flat * _BLOCK_SIZE_0{base_shift}",
+    )
+    result = _divide(source, {"_BLOCK_SIZE_0": 8192}, launch=launch)
+    assert ("within = lane_base_0 % hw + vec_lane_0" in result) is rewritten, result
+    assert ("within = indices_0 % hw" in result) is not rewritten, result
+    assert ("channel = lane_base_0 // hw" in result) is (hw == 784), result
+
+
+WRAPPING = """
+pid = cutlass.Int32(cute.arch.block_idx()[0])
+base = pid * 1073741824
+for vec_lane_0 in cutlass.range_constexpr(8):
+    idx = base + cutlass.Int32(vec_lane_0)
+    remainder = {remainder}
+"""
+
+
+def test_a_base_that_may_wrap_keeps_the_signed_remainder() -> None:
+    """Block 2's base wraps to -2**31, where lane 1's truncating remainder
+    by 16 is -15 and the rewrite would give 1: the interval of ``pid *
+    2**30`` leaves Int32, so nothing proves the base nonnegative."""
+    launch = LaunchExtents(threads=(1, 1, 1), blocks=(4, 1, 1))
+    result = _divide(WRAPPING.format(remainder="idx % 16"), launch=launch)
+    assert "remainder = idx % 16" in result, result
+
+
+@pytest.mark.parametrize(
+    "unsigned",
+    [
+        "base = cutlass.Int64(negative + cutlass.Uint64(16)) * 1073741824 * 2",
+        # The unsigned value through a name, and through a name computed from
+        # one: neither may read as the signed constant its cast strips to.
+        "u = cutlass.Uint64(16)\nbase = cutlass.Int64(negative + u) * 1073741824 * 2",
+        (
+            "u = cutlass.Uint64(15)\nu2 = u + 1\n"
+            "base = cutlass.Int64(negative + u2) * 1073741824 * 2"
+        ),
+    ],
+)
+def test_an_unsigned_operand_bounds_nothing(unsigned: str) -> None:
+    """``negative + cutlass.Uint64(16)`` promotes to unsigned and zero-extends
+    -16 to 2**32 - 16, so the sum is 2**32 and the signed Int64 product wraps
+    to -2**63: no interval covers a value with an unsigned operand, and the
+    signed remainder stays per lane."""
+    source = (
+        "pid = cutlass.Int32(cute.arch.block_idx()[0])\n"
+        "negative = pid * 8 - 16\n"
+        f"{unsigned}\n"
+        "for vec_lane_0 in cutlass.range_constexpr(8):\n"
+        "    idx = base + cutlass.Int32(vec_lane_0)\n"
+        "    remainder = idx % 16\n"
+    )
+    launch = LaunchExtents(threads=(1, 1, 1), blocks=(1, 1, 1))
+    result = _divide(source, launch=launch)
+    assert "remainder = idx % 16" in result, result
+
+
+@pytest.mark.parametrize(
+    "launch", [None, LaunchExtents(threads=(128, 1, 1), blocks=(4, 1, 1))]
+)
+def test_a_carried_base_from_a_bounded_start_keeps_its_factor(
+    launch: LaunchExtents | None,
+) -> None:
+    """A carried lane base that steps by 8 from a bounded start (a constant,
+    or a launch coordinate with the launch's extents) moves its bound every
+    iteration: the bound is dropped, and the factor 8 still divides the
+    vector's base."""
+    for start in ("cutlass.Int32(0)", "cutlass.Int32(cute.arch.thread_idx()[0]) * 8"):
+        source = (
+            f"base = {start}\n"
+            "for step in range(4):\n"
+            "    base = base + 8\n"
+            "    for v in cutlass.range_constexpr(8):\n"
+            "        idx = base + cutlass.Int32(v)\n"
+            "        channel = idx // 784\n"
+        )
+        result = _divide(source, launch=launch)
+        assert "channel = base // 784" in result, result
+
+
+def test_unsigned_marks_do_not_use_up_the_carried_rounds() -> None:
+    """A chain of carried copies, the last fed by an unsigned value: the marks
+    would reach one more copy each round, but every carried name starts
+    marked, so the factor 8 converges and the quotient divides the base."""
+    source = (
+        "a = cutlass.Int32(cute.arch.thread_idx()[0]) * 8\n"
+        "b = a\n"
+        "c = a\n"
+        "d = a\n"
+        "u = cutlass.Uint32(8)\n"
+        "for step in range(8):\n"
+        "    a = b\n"
+        "    b = c\n"
+        "    c = d\n"
+        "    d = cutlass.Int32(u)\n"
+        "    for v in cutlass.range_constexpr(8):\n"
+        "        idx = a + cutlass.Int32(v)\n"
+        "        channel = idx // 784\n"
+    )
+    result = _divide(source)
+    assert "channel = a // 784" in result, result
+
+
+def test_an_unsigned_remainder_takes_the_base_remainder_wrapped_or_not() -> None:
+    """``Uint32(idx) % Uint32(16)`` divides the bits of the wrapped base,
+    which the lane below 8 leaves without carry: the rewrite is exact."""
+    result = _divide(
+        WRAPPING.format(remainder="cutlass.Uint32(idx) % cutlass.Uint32(16)")
+    )
+    assert (
+        "remainder = cutlass.Uint32(base) % cutlass.Uint32(16) + vec_lane_0" in result
+    ), result
+
+
+def test_a_truncating_remainder_off_a_multiple_of_the_vector_keeps_the_lane() -> None:
+    """``(offset + 3) % 784``: its base is 3 past a multiple of 8, so a vector
+    can cross a multiple of 784 and the remainder stays per lane."""
+    result = _rewrite("        within = (indices_0 + 3) % hw\n")
+    assert "within = (indices_0 + 3) % hw" in result, result
 
 
 REMAINDER = (
@@ -438,9 +592,11 @@ def test_nested_carried_loops_pass_over_their_bodies_a_linear_number_of_times(
         iteration(self, loop, counter)
 
     monkeypatch.setattr(_Rewriter, "iteration", counted)
-    result = _divide(_nested_pipelined(6))
-    assert "channel = base // 784" in result, result
-    assert passes < 3 * 6, passes
+    for launch in (None, LaunchExtents(threads=(128, 1, 1), blocks=(4, 1, 1))):
+        passes = 0
+        result = _divide(_nested_pipelined(6), launch=launch)
+        assert "channel = base // 784" in result, result
+        assert passes < 3 * 6, (launch, passes)
 
 
 @pytest.mark.parametrize("cast", ["cutlass.Int64", "cutlass.Uint32"])

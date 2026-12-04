@@ -305,16 +305,19 @@ def _match_affine_product(
     return None
 
 
-def _rewrite_sum(graph: torch.fx.Graph, reduction: torch.fx.Node) -> bool:
+def _rewrite_sum(
+    graph: torch.fx.Graph, reduction: torch.fx.Node
+) -> torch.fx.Node | None:
+    """Factor ``reduction``; the node that replaces it, or None."""
     if not _is_fp32_tensor(reduction):
-        return False
+        return None
     matched_sum = _match_sum(reduction)
     if matched_sum is None:
-        return False
+        return None
     product, dims = matched_sum
     matched_product = _match_affine_product(product, dims)
     if matched_product is None:
-        return False
+        return None
     (
         base,
         scalar,
@@ -340,7 +343,7 @@ def _rewrite_sum(graph: torch.fx.Graph, reduction: torch.fx.Node) -> bool:
             direction_broadcast_value,
         )
     ):
-        return False
+        return None
     reduction_value = cast("torch.Tensor", reduction_value)
     product_value = cast("torch.Tensor", product_value)
     direction_value = cast("torch.Tensor", direction_value)
@@ -352,16 +355,16 @@ def _rewrite_sum(graph: torch.fx.Graph, reduction: torch.fx.Node) -> bool:
             torch.broadcast_shapes(direction_value.shape, weight_value.shape)
         )
     except RuntimeError:
-        return False
+        return None
     reduced_input_shape = tuple(product_value.shape[dim] for dim in dims)
     if len(dot_product_shape) != len(dims) or not all(
         starmap(_same_size, zip(dot_product_shape, reduced_input_shape, strict=True))
     ):
-        return False
+        return None
     broadcast_dot_shape = _shape(direction_broadcast)
     scalar_shape = _shape(scalar)
     if broadcast_dot_shape is None or scalar_shape is None:
-        return False
+        return None
     weight_broadcast_shape = _shape(weight_broadcast)
     if (
         weight_broadcast_shape is None
@@ -373,17 +376,17 @@ def _rewrite_sum(graph: torch.fx.Graph, reduction: torch.fx.Node) -> bool:
             )
         )
     ):
-        return False
+        return None
     reduced_output_shape = tuple(
         size for dim, size in enumerate(product_value.shape) if dim not in dims
     )
     if len(scalar_shape) != len(reduced_output_shape) or not all(
         starmap(_same_size, zip(scalar_shape, reduced_output_shape, strict=True))
     ):
-        return False
+        return None
     expanded_shape = _materialized_shape(graph, tuple(product_value.shape))
     if expanded_shape is None:
-        return False
+        return None
 
     with graph.inserting_before(reduction):
         base_product = _new_call(
@@ -470,25 +473,28 @@ def _rewrite_sum(graph: torch.fx.Graph, reduction: torch.fx.Node) -> bool:
         )
 
     reduction.replace_all_uses_with(factored)
-    return True
+    return factored
 
 
-def factor_affine_reductions(graph: torch.fx.Graph, *, fast_math: bool) -> int:
-    """Factor eligible affine reductions in ``graph`` and return the count.
+def factor_affine_reductions(
+    graph: torch.fx.Graph, *, fast_math: bool
+) -> dict[torch.fx.Node, torch.fx.Node]:
+    """Factor eligible affine reductions in ``graph``; return each factored
+    reduction with the node that replaces it.
 
     ``fast_math`` is an explicit argument so the numeric-policy gate remains
     visible and directly testable at the only public entry point.
     """
+    replaced: dict[torch.fx.Node, torch.fx.Node] = {}
     if not fast_math:
-        return 0
-    changed = 0
+        return replaced
     for node in list(graph.nodes):
-        if _rewrite_sum(graph, node):
-            changed += 1
-    if changed:
+        if (factored := _rewrite_sum(graph, node)) is not None:
+            replaced[node] = factored
+    if replaced:
         graph.eliminate_dead_code(is_impure_node=is_impure_node)
         graph.lint()
-    return changed
+    return replaced
 
 
 def _mutation_roots(node: ast.AST) -> set[str]:

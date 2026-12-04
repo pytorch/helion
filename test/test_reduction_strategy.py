@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import operator
+import re
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import Any
@@ -19,7 +20,6 @@ from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.compile_environment import LoopSpecBlockSizeSource
 from helion._compiler.device_function import DeviceFunction
 from helion._compiler.device_ir import ReductionLoopGraphInfo
-from helion._compiler.flydsl.backend import FlyDSLBackend
 from helion._compiler.metal.backend import MetalBackend
 from helion._compiler.reduction_strategy import PersistentReductionStrategy
 from helion._testing import cpu_render_target
@@ -51,11 +51,29 @@ if TYPE_CHECKING:
     from helion._compiler.backend import Backend
 
 
-@pytest.mark.parametrize("backend_type", [MetalBackend, FlyDSLBackend])
+class _ThreadLevel64Backend(MetalBackend):
+    # A thread-level backend whose reductions use at most 64 threads (one AMD
+    # wavefront); stands in for FlyDSL's thread cap only, so this test does not
+    # import FlyDSL (test_flydsl_launcher.py pins the cap to the real backend).
+    @property
+    def name(self) -> str:
+        return "_test_thread_level_64"
+
+    def max_reduction_threads(self) -> int | None:
+        return 64
+
+
+@pytest.mark.parametrize(
+    ("backend_type", "max_threads"),
+    [(MetalBackend, 1024), (_ThreadLevel64Backend, 64)],
+)
 @pytest.mark.parametrize("tile_size", [4, 8, 16])
 @pytest.mark.parametrize("graph_reduction", [False, True])
 def test_merged_reduction_preserves_backend_thread_coverage(
-    backend_type: type[Backend], tile_size: int, graph_reduction: bool
+    backend_type: type[Backend],
+    max_threads: int,
+    tile_size: int,
+    graph_reduction: bool,
 ) -> None:
     # Exercise the real backend hooks without requiring Metal or ROCm devices.
     # Small merged reductions must not acquire CuTe lanes; larger reductions
@@ -112,7 +130,7 @@ def test_merged_reduction_preserves_backend_thread_coverage(
     ):
         strategy = PersistentReductionStrategy(fn, 0)
 
-    expected_threads = min(tile_size**2, 64 if backend.name == "flydsl" else 1024)
+    expected_threads = min(tile_size**2, max_threads)
     assert strategy._reduction_thread_count() == expected_threads
     assert strategy._synthetic_cute_lane_var is None
 
@@ -141,6 +159,78 @@ def test_reduction_over_runtime_extent_is_rejected(backend: str) -> None:
 
     with pytest.raises(ReductionOnNonTile):
         kernel.bind((torch.randn(17), 32))
+
+
+@pytest.mark.parametrize("dim", [0, -1])
+def test_gather_rejects_a_scalar_source(dim: int) -> None:
+    @helion.kernel(**_BIND_ONLY)
+    def kernel(x: torch.Tensor, ids: torch.Tensor, dim: hl.constexpr) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for _ in hl.grid(1):
+            out[0] = torch.gather(x[0], dim, ids[0])
+        return out
+
+    with (
+        cpu_render_target(),
+        pytest.raises(
+            exc.BackendUnsupported, match="torch.gather with a scalar source"
+        ),
+    ):
+        cpu_bind(kernel, (torch.tensor([7.0]), torch.tensor([0]), dim))
+
+
+def _selection_beside_row_sum() -> helion.Kernel:
+    @helion.kernel(**_BIND_ONLY)
+    def kernel(x: torch.Tensor, y: torch.Tensor, op: hl.constexpr) -> torch.Tensor:
+        out = torch.empty_like(x)
+        sums = torch.empty([y.size(0)], dtype=y.dtype, device=y.device)
+        for i in hl.grid(x.size(0)):
+            if op == "topk":
+                values, _ = torch.topk(x[i], 1)
+            elif op == "sort":
+                values, _ = torch.sort(x[i])
+            else:
+                values, _ = torch.sort(x[i], stable=True)
+            out[i] = values
+            sums[i] = y[i, :].sum(-1)
+        return out
+
+    return kernel
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        "topk",
+        "sort",
+        # CuTe takes a stable sort as a selection (``sort_lowering``).
+        pytest.param("stable_sort", marks=skipUnlessBackends(["cute"])),
+    ],
+)
+def test_selection_rejects_a_0dim_source(op: str) -> None:
+    """A selection of a 0-dim value is refused with the reason, not an
+    IndexError in loop pinning or reduction rolling."""
+    with (
+        cpu_render_target(),
+        pytest.raises(exc.BackendUnsupported, match="of a 0-dim value"),
+    ):
+        cpu_bind(_selection_beside_row_sum(), (torch.randn(4), torch.randn(4, 64), op))
+
+
+@skipUnlessBackends(["triton", "metal"])
+def test_inductor_stable_sort_of_a_0dim_value_rolls() -> None:
+    """Inductor's stable sort of a 0-dim value (the value itself, at index
+    0) compiles beside a row reduction rolled in chunks of 16."""
+    with cpu_render_target():
+        bound = cpu_bind(
+            _selection_beside_row_sum(),
+            (torch.randn(4), torch.randn(4, 64), "stable_sort"),
+        )
+        config = bound.config_spec.default_config()
+        config.config["reduction_loops"] = [16]
+        code = bound.to_code(config)
+    # The row sum rolls: a loop over the 64 columns in chunks of 16.
+    assert re.search(r"for roffset_\d+ in tl\.range\(0, 64, ", code), code
 
 
 def test_pallas_block_size_slice_keeps_its_extent() -> None:
@@ -279,6 +369,75 @@ def _tile_argmax_over_one(x: torch.Tensor) -> torch.Tensor:
     out = torch.empty(x.shape[:2], dtype=torch.int64, device=x.device)
     for tile_a, tile_b in hl.tile(x.shape[:2]):
         out[tile_a, tile_b] = torch.argmax(x[tile_a, tile_b, :], dim=-1)
+    return out
+
+
+def _tile_plus_block_size(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        out[tile_a, tile_b] = x[tile_a, tile_b] + tile_b.block_size
+    return out
+
+
+def _tile_plus_lookup(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        out[tile_a, tile_b] = x[tile_a, tile_b] + lookup[tile_b.block_size // 2]
+    return out
+
+
+def _tile_plus_numel(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        tile = x[tile_a, tile_b]
+        out[tile_a, tile_b] = tile + tile.numel()
+    return out
+
+
+def _tile_plus_loop_count(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        acc = x[tile_a, tile_b]
+        for _ in hl.grid(tile_b.block_size):
+            acc = acc + 1
+        out[tile_a, tile_b] = acc
+    return out
+
+
+def _tile_plus_branch_input(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        half = tile_b.block_size / 2
+        if lookup[0] >= 0:
+            out[tile_a, tile_b] = x[tile_a, tile_b] + half
+    return out
+
+
+def _tile_plus_sliced_sum(x: torch.Tensor, lookup: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        out[tile_a, tile_b] = x[tile_a, tile_b] + lookup[tile_b.block_size // 2 :].sum()
+    return out
+
+
+def _tile_reshaped_by_half_its_block(
+    x: torch.Tensor, lookup: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        tile = x[tile_a, tile_b].reshape([tile_a, 2, tile_b.block_size // 2])
+        out[tile_a, tile_b] = tile.reshape([tile_a, tile_b])
+    return out
+
+
+def _tile_regrouped_by_half_its_block(
+    x: torch.Tensor, lookup: torch.Tensor
+) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile_a, tile_b in hl.tile(x.size()):
+        half = torch.sym_int(tile_b.block_size / 2)
+        tile = x[tile_a, tile_b].reshape([tile_a, 2, half])
+        out[tile_a, tile_b] = tile.reshape([tile_a, tile_b])
     return out
 
 
@@ -468,6 +627,74 @@ def test_op_along_a_tile_dim_pins_flatten_loops(
         )
         bound.config_spec.normalize(config)
         assert config.flatten_loops == [not p for p in pinned]
+
+
+@pytest.mark.parametrize(
+    ("backend", "fn", "gain"),
+    # Each way of reading a block size on each backend; a lane runs only the
+    # cases of its own backend.
+    [
+        pytest.param(backend, fn, gain, marks=mark)
+        for backend, mark in (("triton", _TRITON), ("cute", _CUTE))
+        for fn, gain in (
+            (_tile_plus_block_size, 16.0),
+            (_tile_plus_lookup, 8.0),
+            (_tile_plus_numel, 64.0),
+            # A loop bound, an input of a branch body and a slice bound.
+            (_tile_plus_loop_count, 16.0),
+            (_tile_plus_branch_input, 8.0),
+            (_tile_plus_sliced_sum, float(sum(range(8, 64)))),
+        )
+    ],
+)
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_a_block_size_read_as_a_value_pins_flatten_loops(
+    backend: str, fn: Callable[..., torch.Tensor], gain: float, tmp_path, monkeypatch
+) -> None:
+    # A flattened tile's dims share one block size: flattened over [4, 16],
+    # tile_b.block_size would read _BLOCK_SIZE_0_1 and add 64 to every
+    # element, lookup[tile_b.block_size // 2] would read lookup[32], the
+    # numel of a [4, 16] tile would be 64 * 64, hl.grid(tile_b.block_size)
+    # would run 64 times, a branch body would add 64 / 2, and
+    # lookup[tile_b.block_size // 2 :] would start at 32.  The loop stays
+    # unflattened, and a config saved with it flattened still loads,
+    # unflattened.
+    x, lookup = torch.zeros(8, 32), torch.arange(64, dtype=torch.float32)
+    with cpu_target():
+        bound = cpu_bind(
+            helion.kernel(fn, backend=backend, static_shapes=True), (x, lookup)
+        )
+        assert [spec.pinned for spec in bound.config_spec.flatten_loops] == [True]
+        config = helion.Config(block_sizes=[4, 16], flatten_loops=[True])
+        bound.config_spec.normalize(config)
+        assert config.flatten_loops == [False]
+        code = bound.to_code(config)
+    assert "_BLOCK_SIZE_0_1" not in code, code
+    if backend == "triton":
+        out = interpret_triton_selection(
+            code, (x, lookup), tmp_path / "block_size.py", monkeypatch
+        )
+        torch.testing.assert_close(out, torch.full_like(x, gain))
+
+
+@skipUnlessBackends(["cute"])
+@pytest.mark.parametrize(
+    "fn", [_tile_reshaped_by_half_its_block, _tile_regrouped_by_half_its_block]
+)
+@helion._testing.skipIfRefEager("requires compiler IR")
+def test_a_block_size_that_only_shapes_pins_nothing(
+    fn: Callable[..., torch.Tensor],
+) -> None:
+    # tile_b.block_size // 2, and torch.sym_int(tile_b.block_size / 2)
+    # through SymFloat arithmetic, only size a reshape: no value reads the
+    # block size, and the choice CuTe re-offers this pointwise kernel stays
+    # free.
+    with cpu_target():
+        bound = cpu_bind(
+            helion.kernel(fn, backend="cute", static_shapes=True),
+            (torch.zeros(8, 32), torch.zeros(64)),
+        )
+    assert [spec.pinned for spec in bound.config_spec.flatten_loops] == [False]
 
 
 def _consumer_row_first(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

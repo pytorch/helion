@@ -117,6 +117,36 @@ def _try(tensor: torch.Tensor) -> torch.Tensor | None:
     )
 
 
+@pytest.fixture
+def audited_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admit the library build, which the helper asks first, so that an
+    unaudited build is not what declines the test's calls."""
+    monkeypatch.setattr(single_sum, "_compatible_aten_sum", lambda: True)
+
+
+def test_unaudited_build_declines_before_every_other_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # As for the paired helper: no dispatch state, argument or header is read.
+    monkeypatch.setattr(single_sum, "_compatible_aten_sum", lambda: False)
+    monkeypatch.setattr(torch._C, "_is_torch_function_mode_enabled", _forbidden)
+    monkeypatch.setattr(single_sum, "_compatible_aten_half_cast", _forbidden)
+    monkeypatch.setattr(single_sum, "_get_current_dispatch_mode_stack", _forbidden)
+    monkeypatch.setattr(single_sum, "_ordinary_tensor", _forbidden)
+    monkeypatch.setattr(single_sum, "plan_for_single", _forbidden)
+    assert (
+        try_single_sum_cast(
+            object(),
+            object(),
+            dtype_is_tensor=True,
+            layout="mapped",
+            _launcher=_forbidden,
+        )
+        is None
+    )
+
+
+@pytest.mark.usefixtures("audited_build")
 def test_cpu_fallback_preserves_autograd_and_aliases() -> None:
     tensor = torch.randn(17, 20, requires_grad=True)
     assert _try(tensor) is None
@@ -126,6 +156,7 @@ def test_cpu_fallback_preserves_autograd_and_aliases() -> None:
     assert output.data_ptr() != tensor.data_ptr()
 
 
+@pytest.mark.usefixtures("audited_build")
 def test_dispatch_and_unknown_tensor_methods_decline_before_operations() -> None:
     tensor = torch.ones(3, 8)
 
@@ -175,7 +206,9 @@ def test_singleton_cancellation_domain_retains_original_sum_and_cast(
     monkeypatch.setattr(
         torch.Tensor, "device", property(lambda self: torch.device("cuda"))
     )
-    monkeypatch.setattr(single_sum, "_compatible_aten_sum", _forbidden)
+    # The build is asked first; the missing plan must decline before the
+    # half-cast header is read and before any launch.
+    monkeypatch.setattr(single_sum, "_compatible_aten_sum", lambda: True)
     monkeypatch.setattr(single_sum, "_compatible_aten_half_cast", _forbidden)
     assert (
         try_single_sum_cast(
@@ -266,6 +299,7 @@ def test_single_fresh_output_launch_order_and_fallback_gates(
     assert _try(tensor) is None
 
 
+@pytest.mark.usefixtures("audited_build")
 def test_runtime_subclasses_duals_and_nonordinary_views_are_not_admitted() -> None:
     tensor = torch.ones(3, 8)
 

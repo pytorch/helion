@@ -61,6 +61,7 @@ from helion._compiler.cute.runtime_hooks import _CuteReductionExtent
 from helion._compiler.cute.runtime_hooks import _CuteReductionExtentExtractor
 from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
+from helion._testing import skipIfRefEager
 from helion.autotuner import EnumFragment
 from helion.autotuner import IntegerFragment
 from helion.autotuner import LocalAutotuneCache
@@ -149,6 +150,7 @@ def test_callable_fast_key_keeps_fragment_alias_relationships(kind):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("nested", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_callable_float_defaults_preserve_signed_zero_in_cached_programs(nested):
     @helion.kernel(autotune_effort="none")
     def apply_default(x, fn):
@@ -202,6 +204,7 @@ def test_callable_float_defaults_preserve_signed_zero_in_cached_programs(nested)
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_bool_and_integer_bind_to_their_own_program(wrapped, nested):
     def add_direct(x, scalar: hl.constexpr):
         out = torch.empty_like(x, dtype=torch.int64)
@@ -251,6 +254,7 @@ def test_constexpr_bool_and_integer_bind_to_their_own_program(wrapped, nested):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_float_binding_preserves_signed_zero(wrapped):
     fn = _dynamic_add_scalar.fn if wrapped else _dynamic_add_constexpr.fn
     kernel = helion.kernel(fn, autotune_effort="none")
@@ -285,6 +289,7 @@ def test_constexpr_float_binding_preserves_signed_zero(wrapped):
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_float_keys_preserve_nan_payloads(wrapped):
     fn = _dynamic_add_scalar.fn if wrapped else _dynamic_add_constexpr.fn
     kernel = helion.kernel(fn, autotune_effort="none")
@@ -358,6 +363,7 @@ def _nested_constexpr_float(x: torch.Tensor, values: hl.constexpr) -> torch.Tens
 
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nested_constexpr_float_identity(wrapped):
     kernel = helion.kernel(_nested_constexpr_float.fn, autotune_effort="none")
     tensor = torch.empty(17)
@@ -420,6 +426,7 @@ def _dynamic_add_scalar_list(x: torch.Tensor, values: list[int]) -> torch.Tensor
 @onlyBackends(["triton", "cute"])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("float_first", [False, True])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nested_finite_constexpr_preserves_type_in_both_cache_orders(
     wrapped, float_first
 ):
@@ -791,6 +798,53 @@ class TestFastDispatchKey(unittest.TestCase):
         self.assertFalse(guard(({"pair": [x], "scale": 2},)))
         self.assertFalse(guard(({"pair": [x, y], "other": 2},)))
         self.assertFalse(guard(({"pair": [x, torch.empty_like(x)], "scale": 2},)))
+
+    def test_prepared_guard_checks_a_parameter_in_the_tensor_guard(self) -> None:
+        """A ``Parameter`` reads its metadata as the tensor it wraps does, so
+        the one C++ guard of the plain tensors checks it too, with its exact
+        type and ``requires_grad`` as for a plain tensor: the generated guard
+        compares none of its metadata in Python."""
+        x = torch.empty(64)
+        weight = torch.nn.Parameter(torch.empty(64))
+        guard = _make_prepared_arg_guard(_static_add1, ([x, weight],))
+        names = guard.__globals__
+        self.assertIn("cxx_tensor_check", names)
+        self.assertFalse(
+            [
+                name
+                for name in names
+                if name.startswith(("dtype_", "shape_", "stride_", "device_"))
+            ]
+        )
+
+        def parameter(data: torch.Tensor, **kwargs: bool) -> torch.nn.Parameter:
+            return torch.nn.Parameter(data, **kwargs)
+
+        self.assertTrue(guard(([torch.empty(64), parameter(torch.empty(64))],)))
+        for other in (
+            # A plain tensor in the Parameter's place, and the reverse.
+            [x, torch.empty(64)],
+            [parameter(torch.empty(64)), weight],
+            # A Parameter that autograd does not track.
+            [x, parameter(torch.empty(64), requires_grad=False)],
+            # Another dtype, shape and strides.
+            [x, parameter(torch.empty(64, dtype=torch.float64))],
+            [x, parameter(torch.empty(65))],
+            [x, parameter(torch.empty(128)[::2])],
+        ):
+            self.assertFalse(guard((other,)))
+        # Static indices keep a Parameter on the Python comparisons, as they
+        # keep a plain tensor there.
+        marked = parameter(torch.empty(64))
+        marked._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        python_guard = _make_prepared_arg_guard(_static_add1, ([x, marked],))
+        self.assertTrue(
+            [name for name in python_guard.__globals__ if name.startswith("dtype_")]
+        )
+        again = parameter(torch.empty(64))
+        again._dynamo_static_indices = {0}  # type: ignore[attr-defined]
+        self.assertTrue(python_guard(([torch.empty(64), again],)))
+        self.assertFalse(python_guard(([torch.empty(64), parameter(torch.empty(64))],)))
 
     def test_prepared_guard_does_not_retain_tensors_with_gc_disabled(self) -> None:
         gc_was_enabled = gc.isenabled()
@@ -2276,6 +2330,7 @@ def test_nested_fragment_fast_key_and_prepared_guard_snapshot_domain(kind):
 
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_mutation_routes_actual_cached_dispatch_to_new_bound(keyed):
     # Real bind/type propagation/cache publication, replacing only native
     # execution with a return of the selected BoundKernel identity.
@@ -2310,6 +2365,7 @@ def test_fragment_mutation_routes_actual_cached_dispatch_to_new_bound(keyed):
 
 
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_nan_fragment_mutation_invalidates_prepared_cached_dispatch():
     kernel = helion.kernel(_register_dispatch_fragment.fn, autotune_effort="none")
     first_bits, changed_bits = "7ff8000000000001", "fff8000000000002"
@@ -2385,6 +2441,7 @@ def _register_annotated_container_dispatch_fragment(x, fragments: hl.constexpr):
 @pytest.mark.parametrize("annotation", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_constexpr_container_mutation_rebinds_cached_dispatch(annotation, keyed):
     original = (
         _register_annotated_container_dispatch_fragment
@@ -2543,6 +2600,7 @@ def _read_annotated_fragment_offset(x, fragment: hl.constexpr):
 @pytest.mark.parametrize("annotation", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_extra_state_keeps_distinct_cached_bindings(
     boolean, annotation, keyed
 ):
@@ -2620,6 +2678,7 @@ def _compare_fragment_pair(x, pair: hl.constexpr):
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("keyed", [False, True])
 @onlyBackends(["triton", "cute"])
+@skipIfRefEager("reads compiler state, which ref mode does not build")
 def test_fragment_equality_partition_routes_cached_binding(
     fragment_type, wrapped, keyed
 ):

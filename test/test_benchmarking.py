@@ -4377,8 +4377,14 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     # The examples run without the fast_math setting, so no seed carries a
     # polynomial exp2 packet: each such seed keeps its structure on the exact
     # default packet instead (the same raw and effective counts).
-    assert policy["raw_config_count"] == (15 if causal else 34)
-    assert len(policy["effective_config_ids"]) == (15 if causal else 33)
+    # The causal surface also seeds the persistent causal pair under both
+    # loop forms (the CLC scheduler, and the static loop at the whole-grid
+    # launch group) on the fragment defaults and on each of its five
+    # one-item bodies: the three measured bodies and the two polynomial
+    # packets' own, on the exact default packet like their seeds (twelve
+    # seeds).
+    assert policy["raw_config_count"] == (27 if causal else 34)
+    assert len(policy["effective_config_ids"]) == (27 if causal else 33)
     # Generation zero retains every seed and every structural coverage row;
     # their union may exceed the nominal 100 rows (the dense hd64 surface's
     # resident lowerings widen the design and it seeds the two fa4_local_tma
@@ -4408,17 +4414,22 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
         # onto it without the setting) and the staggered descending split
         # walk at ring 5 with the output in the Q stages (one seed: the
         # target seed's and the fragment defaults' parents produce the same
-        # structure).
-        ("causal_attention_output", (2, 32, 524288, 128), 8, 8),
+        # structure), and the persistent causal pair under both loop forms
+        # on the fragment defaults and on the resident packet's body (four
+        # seeds).
+        ("causal_attention_output", (2, 32, 524288, 128), 12, 12),
         ("attention_output", (1, 32, 524288, 64), 24, 23),
         # Every plain causal hd64 surface seeds the staggered walk at ring 4
-        # once on top of its measured bodies.
-        ("causal_attention_output", (1, 32, 1048576, 64), 18, 18),
+        # once on top of its measured bodies, and the persistent causal pair
+        # under both loop forms on the fragment defaults, on each measured
+        # body and on the body of the hybrid packet, which keeps its
+        # structure on the exact default packet (ten seeds).
+        ("causal_attention_output", (1, 32, 1048576, 64), 28, 28),
         ("attention_output", (8, 32, 524288, 64), 1, 1),
-        ("causal_attention_output", (8, 32, 786432, 64), 15, 15),
+        ("causal_attention_output", (8, 32, 786432, 64), 25, 25),
         ("attention_relu_output", (2, 32, 524288, 64), 24, 23),
-        ("causal_attention_relu_output", (2, 32, 1048576, 64), 15, 15),
-        ("causal_attention_output", (2, 32, 65536, 64), 20, 20),
+        ("causal_attention_relu_output", (2, 32, 1048576, 64), 25, 25),
+        ("causal_attention_output", (2, 32, 65536, 64), 30, 30),
     ),
 )
 @skipUnlessCuteAvailable("binding a cute-backend kernel requires the CuTe DSL")
@@ -8577,6 +8588,8 @@ def test_attention_capture_autotune_metrics_records_search_counts():
         num_compile_failures=1,
         num_worker_failures=2,
         num_isolated_rebenchmark_timeouts=4,
+        num_worker_job_exceptions=7,
+        num_isolated_rebenchmark_exceptions=5,
         num_accuracy_failures=3,
         num_successful_candidate_measurements=9,
         num_unique_sources=11,
@@ -8599,6 +8612,8 @@ def test_attention_capture_autotune_metrics_records_search_counts():
             "num_compile_failures": 1,
             "num_worker_failures": 2,
             "num_isolated_rebenchmark_timeouts": 4,
+            "num_worker_job_exceptions": 7,
+            "num_isolated_rebenchmark_exceptions": 5,
             "num_accuracy_failures": 3,
             "num_successful_candidate_measurements": 9,
             "num_unique_sources": 11,
@@ -11034,3 +11049,81 @@ def test_cudagraph_auto_skips_nested_capture(monkeypatch):
         return "nested"
 
     assert benchmarking._maybe_cudagraph_replay(fn) is fn
+
+
+def _two_launch_host(a: object) -> object:
+    return a
+
+
+_two_launch_host._helion_cute_kernels = (object(), object())  # pyrefly: ignore [missing-attribute]
+_two_launch_host._helion_cute_launches = 2  # pyrefly: ignore [missing-attribute]
+
+
+def _two_variant_host(a: object) -> object:
+    return a
+
+
+# A bounded cache declares two kernels and launches one of them.
+_two_variant_host._helion_cute_kernels = (object(), object())  # pyrefly: ignore [missing-attribute]
+
+
+def _one_launch_host(a: object) -> object:
+    return a
+
+
+_one_launch_host._helion_cute_kernels = (object(),)  # pyrefly: ignore [missing-attribute]
+
+
+def test_multi_launch_calls_are_timed_as_graph_replays(monkeypatch) -> None:
+    # A generated host function that launches two kernels on every call (the
+    # split-K workspace schedule's producer and reducer) is timed as a CUDA
+    # graph replay where the caller's window asks for it, so its host launch
+    # gap stays out of the reading; one launch keeps the eager call (a bounded
+    # cache declares two kernels and launches one), and
+    # HELION_BENCHMARK_CUDAGRAPH=0 still opts out.
+    two = functools.partial(_two_launch_host, 1)
+    one = functools.partial(_one_launch_host, 1)
+    variants = functools.partial(_two_variant_host, 1)
+    assert benchmarking._launches_several_kernels(two)
+    assert not benchmarking._launches_several_kernels(one)
+    assert not benchmarking._launches_several_kernels(variants)
+    assert not benchmarking._launches_several_kernels(lambda: None)
+    captured = []
+
+    def replay_of(fn):
+        captured.append(fn)
+        return lambda: "replayed"
+
+    monkeypatch.setattr(benchmarking, "_cudagraph_unavailable_reason", lambda: None)
+    monkeypatch.setattr(benchmarking, "_make_cudagraph_replay", replay_of)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: None)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    assert (
+        benchmarking._maybe_cudagraph_replay(two, replay_launches=True)() == "replayed"
+    )
+    assert captured == [two]
+    # only a window that reads the replay like its rivals asks for it
+    assert benchmarking._maybe_cudagraph_replay(two) is two
+    assert benchmarking._maybe_cudagraph_replay(one, replay_launches=True) is one
+    assert (
+        benchmarking._maybe_cudagraph_replay(variants, replay_launches=True) is variants
+    )
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "0")
+    assert benchmarking._maybe_cudagraph_replay(two, replay_launches=True) is two
+
+
+def test_search_trace_reads_only_the_replays_several_kernels_ask_for(
+    monkeypatch,
+) -> None:
+    # do_bench reads a search's candidate from the trace when its replay is
+    # one the call's several kernels asked for, as it reads the eager calls
+    # of the candidate's one-kernel rivals; a replay the caller or
+    # HELION_BENCHMARK_CUDAGRAPH=1 asked for keeps the batched event timer.
+    two = functools.partial(_two_launch_host, 1)
+    one = functools.partial(_one_launch_host, 1)
+    monkeypatch.delenv("HELION_BENCHMARK_CUDAGRAPH", raising=False)
+    assert benchmarking._replays_for_launches(two, default_cudagraph=False)
+    assert not benchmarking._replays_for_launches(one, default_cudagraph=False)
+    assert not benchmarking._replays_for_launches(two, default_cudagraph=True)
+    monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
+    assert not benchmarking._replays_for_launches(two, default_cudagraph=False)

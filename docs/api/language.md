@@ -2,6 +2,10 @@
 
 The `helion.language` module contains the core DSL constructs for writing GPU kernels.
 
+Operation and dtype coverage depends on the selected backend. Inline Triton
+code and target-specific assembly are not portable across all backends; see
+{doc}`../backends` when choosing a target or porting a kernel.
+
 ## Loop Constructs
 
 ### tile()
@@ -42,6 +46,52 @@ for tile_i, tile_j in hl.tile([height, width]):
 for tile in hl.tile(0, 1000, block_size=64):
     pass
 ```
+
+When a tile indexes a dimension known to have size one, Triton and CuTe
+broadcast the input value across the live lanes. An explicit lane mask still
+applies to each lane: with four live lanes, an all-true mask and input
+`torch.ones(1)`, the sum is four. Eager reference mode slices the input and can
+instead produce one. This rule describes loads.
+
+A shifted or strided root grid counts the coordinates reachable on each axis.
+A literal zero stride raises `helion.exc.InvalidAPIUsage` when the kernel is
+bound. A zero host scalar stride raises `ValueError` before launch; a zero
+device tensor stride signals a device error.
+The persistent scheduler uses signed 64-bit counts, including products of axes
+and sums of roots. A static grid with `2**63` or more programs is rejected
+at compile time. A host-computed count that large raises `OverflowError`
+before launch (an empty Cartesian product needs no programs). When the bounds are
+device tensors, Triton and CuTe signal a device error instead of reading the
+tensors back to the host. Triton emits an assertion with a diagnostic;
+CuTe emits a device trap without message text. Neither requires debug mode.
+
+Each persistent worker reads a device tensor bound before visiting its own
+root tiles. Writing the bound while another worker might still read it is
+an unsupported data race. Keep shared bounds unchanged until the grid finishes.
+
+A root tile with a loaded `uint64` stop still uses signed vector
+indices: a reached tile may end at `2**63`, but a stop above that boundary
+signals a device error. An empty range needs no such check. Scalar `hl.grid`
+retains its separate support for unsigned coordinates. On TileIR,
+requesting a coordinate such as `tile.end` that may need the full
+`uint64` range raises `helion.exc.InvalidConfig` at compile time.
+
+Runtime Python bounds (including plain zero-origin tile stops and expressions such as
+`n + 5`) must also fit signed 64 bits for a live range. An unrepresentable
+bound raises `OverflowError` before launch, even when the trip count is small.
+If a tensor supplies the other endpoint, the host still checks its own bound
+without reading the device tensor back. For an empty Cartesian product, an
+out-of-range Python bound can be ignored only if the generated launch no longer
+passes it or an unrepresentable value derived from it to the device. Otherwise
+the host raises `OverflowError` before converting that integer. A runtime
+Python stride passed to the device must also fit signed 64 bits; this
+applies even when a device tensor supplies an endpoint.
+
+For a flattened multidimensional grid, the product of the axis lengths must
+also fit signed 64-bit arithmetic **before** dividing by the number of elements
+per tile. For example, flattening axes of lengths `2**31` and `2**32` is
+unsupported even with 256 elements per tile: the grid has `2**55` programs,
+but its element count is `2**63`.
 
 **Grid vs Loop Behavior**:
 - When used at the top level of a kernel function, `tile()` becomes the grid of the kernel (parallel blocks)
@@ -98,10 +148,19 @@ lets Helion apply the masking implicitly for indices beyond each lane's true len
 .. autofunction:: store
 ```
 
+A negative integer literal counts from the end of its dimension; for
+example, `out[-1, :] = row` writes the last row.
+
 ### prefetch()
 
 ```{eval-rst}
 .. autofunction:: prefetch
+```
+
+### prefetch_code()
+
+```{eval-rst}
+.. autofunction:: prefetch_code
 ```
 
 ### atomic_add()
@@ -313,13 +372,60 @@ The `Tile` class represents a portion of an iteration space with the following k
 .. autofunction:: reduce
 ```
 
+(tuple-callback-layouts)=
+#### Tuple callback layouts
+
+For a tuple of `n` input tensors, the combine function can take either two
+tuples (`left, right`) or `2*n` element tensors (all left elements, then all
+right elements). If only one call fits the Python signature, Helion uses it.
+
+For two or more inputs, use a signature that accepts only the layout your
+callback expects. Optional positional parameters or `*args` can make both
+layouts fit; with a plain Python callback, an eager reduction can then
+succeed even when the same callback fails to compile. For a pair of tensors, use keyword-only options
+such as `def combine(left, right, *, i=0, j=1)` to receive two tuples.
+To receive the four element tensors, declare four required positional
+parameters.
+
+For a singleton input tuple, both layouts have two operands. A callback
+that accepts them receives tuples with fewer than four declared parameters
+and element tensors with four or more. For example, this callback receives
+two one-element tuples and returns one reduced value:
+
+```python
+def add_one(left, right):
+    return (left[0] + right[0],)
+
+(total,) = hl.reduce(add_one, (values,), dim=0)
+```
+
+Earlier eager reductions did the reverse for some singleton signatures: an
+exactly two-parameter function got element tensors, and a function with
+four or more parameters got tuples. Update the former to index `left[0]`
+and `right[0]` as above. To keep using tuples with configurable options,
+close over those options in a two-parameter function: both singleton
+layouts have two positional arguments, so keyword-only options cannot
+disambiguate them.
+
+For a single tensor passed as `values` instead of `(values,)`, the callback
+receives and returns tensors.
+
+
 ## Scan Operations
+
+`cumsum` and `cumprod` promote integer and boolean inputs to `torch.int64`
+by default, as PyTorch does. To scan in a different dtype, pass `dtype=`.
+Pallas rejects unsupported 64-bit scan dtypes instead of narrowing them.
+For integer `cumsum` on Pallas, supply an explicit supported dtype such as
+`torch.int32`. Calling `associative_scan` directly never applies this promotion.
 
 ### associative_scan()
 
 ```{eval-rst}
 .. autofunction:: associative_scan
 ```
+
+For tuple inputs, see {ref}`tuple-callback-layouts`.
 
 ### cumsum()
 
@@ -335,6 +441,11 @@ The `Tile` class represents a portion of an iteration space with the following k
 
 ### tile_index()
 
+On CuTe, `tile.index` uses at least `torch.int32` when the configured index
+dtype is an 8- or 16-bit integer. This lets a tile cross that dtype's limit
+without wrapping its physical coordinates. It does not change the dtype of
+a tensor loaded from memory.
+
 ```{eval-rst}
 .. autofunction:: tile_index
 ```
@@ -346,6 +457,10 @@ The `Tile` class represents a portion of an iteration space with the following k
 ```
 
 ### tile_end()
+
+The exclusive edge can require a wider integer type than `tile.index`.
+In particular, a ragged CuTe tile can return a signed 64-bit edge even when
+its input uses 32-bit indexing.
 
 ```{eval-rst}
 .. autofunction:: tile_end
@@ -399,4 +514,4 @@ The `Tile` class represents a portion of an iteration space with the following k
 .. autofunction:: dot_scaled
 ```
 
-`dot_scaled()` performs block-scaled matrix multiplication using low-precision formats (e.g., `e2m1`, `e4m3`, `e5m2`). Each input matrix has an associated per-block scale tensor and format string. This maps to Triton's `tl.dot_scaled` for hardware-accelerated scaled dot products on supported architectures.
+`dot_scaled()` performs block-scaled matrix multiplication using low-precision formats (e.g., `e2m1`, `e4m3`, `e5m2`). Each input matrix has an associated per-block scale tensor and format string. The lowering depends on the backend: for example, Triton uses `tl.dot_scaled`, while CuTe uses its own block-scaled matrix instructions. Supported formats and layouts depend on the backend and hardware.

@@ -16,6 +16,7 @@ from .._compiler.variable_origin import TileBeginOrigin
 from .._compiler.variable_origin import TileCountOrigin
 from .._compiler.variable_origin import TileEndOrigin
 from .._compiler.variable_origin import TileIdOrigin
+from .._utils import cdiv
 from . import _decorators
 
 if TYPE_CHECKING:
@@ -58,27 +59,27 @@ def tile_index(tile: TileInterface) -> torch.Tensor:
 @_decorators.register_fake(tile_index)
 def _(tile: torch.SymInt) -> torch.Tensor:
     assert isinstance(tile, torch.SymInt)
-    # Disable at TRACE time like the other tile ops: the codegen-time
-    # disable alone runs after device-IR analysis, which is too late for
-    # the cute pointwise flatten re-registration to see it.
-    _disable_flatten_get_tile(tile)
+    # Decide at TRACE time, like the other tile ops: codegen runs after
+    # device-IR analysis, too late for its pointwise flatten re-registration
+    # to see the choice disabled, or (a backend that reflattens pointwise
+    # tiles) deferred (_disable_flatten_get_tile).
+    _disable_flatten_get_tile(tile, per_element=True)
     env = CompileEnvironment.current()
-    base = torch.empty([tile], dtype=env.index_dtype, device=env.device)
+    base = torch.empty(
+        [tile], dtype=env.backend.tile_index_dtype(env.index_dtype), device=env.device
+    )
     return env.new_index_result(base, [tile])
 
 
 @_decorators.codegen(tile_index, "common")
 def _(state: CodegenState) -> ast.AST:
-    index = _disable_flatten_get_tile(state.proxy_arg(0), state)
+    index = _disable_flatten_get_tile(state.proxy_arg(0), state, per_element=True)
     return expr_from_string(state.codegen.index_var(index))
 
 
 @_decorators.ref(tile_index)
 def _(tile: RefTile) -> torch.Tensor:
-    env = CompileEnvironment.current()
-    return torch.arange(
-        tile._slice.start, tile._slice.stop, dtype=torch.int32, device=env.device
-    )
+    return tile.index
 
 
 @_decorators.api(tiles_as_sizes=True)
@@ -123,12 +124,31 @@ def _resolve_tile_block_id(
     return env.resolve_codegen_block_id(index, state.codegen, state.fx_node.graph)
 
 
-def _disable_flatten_get_tile(tile: object, state: CodegenState | None = None) -> int:
-    """Helper to extract tile index from state."""
+def _disable_flatten_get_tile(
+    tile: object, state: CodegenState | None = None, *, per_element: bool = False
+) -> int:
+    """Helper to extract tile index from state.
+
+    ``per_element``: the op gives each element its own index (``tile.index``),
+    where the other ops give the tile one value (``tile.begin``).
+    """
     assert isinstance(tile, torch.SymInt), (type(tile), tile)
     env = CompileEnvironment.current()
     index = _resolve_tile_block_id(tile, state)
     assert index is not None
+    if per_element and env.backend.reflattens_pointwise_tiles():
+        # A backend that re-offers pointwise flatten choices decodes every
+        # element's per-dim indices from the flat offset when it flattens a
+        # tile (its reflattens_pointwise_tiles shows the code), so tile.index
+        # stays the element's own index there.  The choice waits for the
+        # kernel to prove pure pointwise, as that of a partial access does
+        # (update_allow_flattened).  Codegen leaves the spec alone: dropping
+        # the re-offered choice while the first config is generated fails
+        # the next one the search tries with "InvalidConfig: Too many values
+        # for config['flatten_loops'], expected 0, got 1".
+        if state is None:
+            env.config_spec.defer_flatten_loop(index, per_element=True)
+        return index
     # The functions in this file can't be used in flattened loops.
     env.config_spec.flatten_loops.disable_block_id(index)
     # Also drop any cute pointwise re-registration candidate for this loop:
@@ -176,23 +196,7 @@ def _(tile: torch.SymInt) -> torch.SymInt:
 @_decorators.codegen(tile_end, "common")
 def _(state: CodegenState) -> ast.AST:
     index = _disable_flatten_get_tile(state.proxy_arg(0), state)
-    offset_var = state.codegen.tile_begin_var(index)
-    block_size_var = state.device_function.block_size_var(index)
-    if block_size_var is None:
-        block_size_var = "1"
-    naive_exp = f"{offset_var} + {block_size_var}"
-    if state.codegen.mask_var(index) is not None:
-        # if masking is used, we must update the end bound of the last tile
-        end_var = (
-            state.codegen.active_device_loops[index][-1]
-            .block_id_to_info[index]
-            .end_var_name
-        )
-        assert end_var is not None
-        backend = CompileEnvironment.current().backend
-        return expr_from_string(backend.minimum_expr(naive_exp, end_var))
-    # If we don't have a mask, we can simply return the offset + block size
-    return expr_from_string(naive_exp)
+    return expr_from_string(state.codegen.tile_end_expr(index))
 
 
 @_decorators.ref(tile_end)
@@ -251,6 +255,8 @@ def _(state: CodegenState) -> ast.AST:
     index = _disable_flatten_get_tile(state.proxy_arg(0), state)
     # Use device loop metadata to compute cdiv(end - begin, block_size)
     loop_info = state.codegen.active_device_loops[index][-1].block_id_to_info[index]
+    if (count := loop_info.root_tile_count) is not None:
+        return expr_from_string(count)
     begin_var = loop_info.begin_var_name or "0"
     end_var = loop_info.end_var_name
     assert end_var is not None
@@ -264,11 +270,7 @@ def _(state: CodegenState) -> ast.AST:
 
 @_decorators.ref(tile_count)
 def _(tile: RefTile) -> int:
-    # Number of tiles covering [begin, end) at granularity block_size
-    begin = tile._slice.start
-    end = tile._slice.stop
-    bs = tile._block_size
-    return (end - begin + bs - 1) // bs
+    return cdiv(tile._extent_end - tile._extent_begin, tile._block_size)
 
 
 @_decorators.api(tiles_as_sizes=True)

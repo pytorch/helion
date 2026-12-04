@@ -432,6 +432,35 @@ def test_grouped_worklist_nm_runtime_tile_table_mapping() -> None:
     assert cursor == len(records)
 
 
+@pytest.mark.parametrize("l2_swizzle_size", [1, 8])
+def test_grouped_worklist_nm_runtime_tile_table_is_built_on_the_host(
+    l2_swizzle_size: int,
+) -> None:
+    """The launcher keeps the table for every eager stream, behind a
+    blocking copy from the host.  Under a default device (``torch.device``
+    as a context, ``torch.set_default_device``) a factory without a device
+    makes a device tensor, whose values are queued on the building stream
+    alone: the table is a host tensor whatever the default is."""
+    rows = [[2, 0, 257, 448], [0, 448, 513, 672], [1, 1120, 65, 224]]
+    problem_sizes = [(12_800, row[3], 128, 1) for row in rows]
+
+    def build() -> torch.Tensor:
+        return _tcgen05_grouped_runtime_nm_tile_records(
+            rows,
+            problem_sizes,
+            source_tile_m=224,
+            source_tile_n=256,
+            l2_swizzle_size=l2_swizzle_size,
+        )
+
+    expected = build()
+    # A default device without data stands in for a GPU.
+    with torch.device("meta"):
+        records = build()
+    assert records.device.type == "cpu"
+    assert torch.equal(records, expected)
+
+
 @pytest.mark.parametrize(
     "problem_size",
     (
@@ -807,9 +836,9 @@ def test_grouped_worklist_nm_runtime_direct_clc_uses_exact_record_ids() -> None:
     assert "_cute_issue_clc_query_nomulticast" in code
     assert "StaticPersistentGroupTileScheduler.create" not in code
     assert "tcgen05_grouped_runtime_tile_records.iterator" in code
-    assert (
-        "_runtime_direct_linear_idx = tcgen05_work_tile_smem[cutlass.Int32(2)]" in code
-    )
+    # (the 2-CTA cluster's consumers read the mailbox stage whole before
+    # releasing it to the leader)
+    assert "_runtime_direct_linear_idx = tcgen05_role_local_0_mailbox[2]" in code
     assert (
         "tcgen05_clc_cluster_bidz = cutlass.Int32(cute.arch.block_idx()[2])"
     ) in code

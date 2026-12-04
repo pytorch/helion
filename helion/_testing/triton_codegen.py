@@ -4,16 +4,55 @@ from __future__ import annotations
 
 import ast
 from contextlib import ExitStack
+from contextlib import contextmanager
+import dataclasses
+from functools import partial
 import importlib.util
 import sys
+from types import MappingProxyType
+from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
 
+from .cute_codegen import cuda_metadata_trace
+
 if TYPE_CHECKING:
     from collections.abc import Generator
+    from collections.abc import Mapping
     from pathlib import Path
+
+    from triton.runtime.jit import JITFunction
+
+    from ..runtime.kernel import BoundKernel
+
+
+def descriptor_coordinates(
+    source: str, op: str, *, descriptor: str | None = None
+) -> list[tuple[str, ...]]:
+    """Return each descriptor operation's coordinates without its ABI int32 casts."""
+
+    def coordinate(arg: ast.expr) -> str:
+        if (
+            isinstance(arg, ast.Call)
+            and ast.unparse(arg.func) == "tl.cast"
+            and len(arg.args) == 2
+            and ast.unparse(arg.args[1]) == "tl.int32"
+        ):
+            arg = arg.args[0]
+        return ast.unparse(arg)
+
+    calls = (node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call))
+    return [
+        tuple(coordinate(arg) for arg in call.args[0].elts)
+        for call in sorted(calls, key=lambda node: (node.lineno, node.col_offset))
+        if isinstance(call.func, ast.Attribute)
+        and call.func.attr == op
+        and (descriptor is None or ast.unparse(call.func.value) == descriptor)
+        and call.args
+        and isinstance(call.args[0], ast.List)
+    ]
 
 
 @pytest.fixture
@@ -43,6 +82,141 @@ def cpu_codegen() -> Generator[None, None, None]:
         yield
 
 
+# The config every Gluon ring test starts from: tensor-descriptor operands, one
+# persistent worker a SM, a two-stage ring (read-only: tests spread it).
+GLUON_RING_CONFIG: Mapping[str, object] = MappingProxyType(
+    {
+        "indexing": "tensor_descriptor",
+        "pid_type": "persistent_blocked",
+        "num_sm_multiplier": 1,
+        "num_stages": 2,
+    }
+)
+
+
+def gluon_tail_ring_config(
+    bound: BoundKernel, *, task_loop: int = -1, **extra: object
+) -> dict[str, object]:
+    """The ring config of the ``cross_loop_tmem_prefetch`` tests (their
+    ``scale_then_*`` kernels): the ``task_loop``-th
+    warp-specializable loop warp-specialized, 128-row weight tiles over K steps
+    of 64, a four-stage ring; ``extra`` overrides."""
+    slots: list[bool | None] = [None] * len(bound.config_spec.range_warp_specialize)
+    slots[task_loop] = True
+    block_sizes = [32, 64, 128, 32, 64]
+    block_sizes += [64] * (len(bound.config_spec.block_sizes) - len(block_sizes))
+    return {
+        **GLUON_RING_CONFIG,
+        "block_sizes": block_sizes,
+        "range_warp_specializes": slots,
+        "cross_loop_pipeline": "static",
+        "num_warps": 4,
+        "num_stages": 4,
+        **extra,
+    }
+
+
+# The sm100 device properties the Gluon ring lowering reads (read-only: a
+# modelled device extends them): an SM's 2048 thread slots and shared memory,
+# 228 KB a SM and 227 KB a CTA.
+SM100_DEVICE_PROPERTIES: Mapping[str, int] = MappingProxyType(
+    {
+        "max_threads_per_multi_processor": 2048,
+        "shared_memory_per_multiprocessor": 233472,
+        "shared_memory_per_block_optin": 232448,
+    }
+)
+
+
+@contextmanager
+def gluon_cpu_codegen() -> Generator[None, None, None]:
+    """Generate Gluon (``backend="gluon"``) source in a CPU-only process for a
+    148-SM sm100 target: kernels trace on ``cuda:0`` as on the GPU
+    (``cute_codegen.cuda_metadata_trace``, so kernels with cross-loop
+    dependencies bind), the Gluon, warp-specialization and tensor-descriptor
+    probes report support, the device properties are
+    ``SM100_DEVICE_PROPERTIES``, the dsmem transports' residency probe sees
+    every SM in clusters of any size (``_cluster_capacity``), and initializing
+    CUDA fails the test."""
+    device = SimpleNamespace(**SM100_DEVICE_PROPERTIES)
+    with ExitStack() as stack:
+        stack.enter_context(cuda_metadata_trace())
+        for name, value in (
+            ("torch.cuda.get_device_properties", device),
+            ("helion._compat.supports_gluon", True),
+            ("helion._compat._supports_tensor_descriptor", True),
+            ("helion.language.loops._supports_warp_specialize", True),
+            ("helion.autotuner.config_spec.num_compute_units", 148),
+        ):
+            stack.enter_context(patch(name, return_value=value))
+        stack.enter_context(
+            patch(
+                "helion._compiler.cross_loop_dsmem.get_cluster_capacity",
+                side_effect=_cluster_capacity,
+            )
+        )
+        yield
+
+
+def _cluster_capacity(device: object, cluster_size: int) -> int:
+    """A model of ``launcher.get_cluster_capacity`` on a 148-SM GPU whose GPCs
+    all divide into clusters of any size (the driver's answer is smaller on
+    real parts: a GPC's leftover SMs stay idle)."""
+    return 148 // cluster_size * cluster_size
+
+
+def interpret_triton_kernel(
+    kernel: JITFunction,
+    grid: tuple[int, ...],
+    *args: object,
+    selected_ops: set[str] | None = None,
+    physical_pid: int | None = None,
+    **kwargs: object,
+) -> object:
+    """Interpret a launch on CPU and restore Triton builtins before native compilation."""
+    from triton.runtime.interpreter import InterpretedFunction
+    from triton.runtime.interpreter import _patch_lang
+    from triton.runtime.jit import JITFunction
+
+    # The standard library was imported before interpreter mode. Dispatch
+    # its existing JIT helpers through the same interpreter, without
+    # replacing top-k/sort arithmetic with a reference implementation.
+    def device_call(
+        function: JITFunction, *values: object, **options: object
+    ) -> object:
+        if selected_ops is not None and function.fn.__name__ in ("sort", "topk"):
+            selected_ops.add(function.fn.__name__)
+        interpreted = InterpretedFunction(function.fn)
+        # InterpretedFunction.__call__ patches each helper's language
+        # namespace without restoring it. Helpers may import tl.core,
+        # which the outer grid's tl patch does not cover.
+        scope = _patch_lang(function.fn)
+        try:
+            return interpreted.rewrite()(*values, **options)
+        finally:
+            scope.restore()
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(JITFunction, "__call__", device_call))
+        if physical_pid is not None:
+            from triton.runtime.interpreter import interpreter_builder
+
+            # Execute one physical program of a large 1-D launch; the kernel
+            # still sees the original grid size and the real Int32 program ID.
+            (size,) = grid
+            set_grid_idx = interpreter_builder.set_grid_idx
+
+            def select(x: int, y: int, z: int) -> None:
+                interpreter_builder.set_grid_dim(size, 1, 1)
+                set_grid_idx(physical_pid, y, z)
+
+            stack.enter_context(
+                patch.object(interpreter_builder, "set_grid_idx", select)
+            )
+            grid = (1,)
+        return InterpretedFunction(kernel.fn)[grid](*args, **kwargs)
+
+
 def interpret_triton_selection(
     source: str,
     inputs: tuple[object, ...],
@@ -56,10 +230,17 @@ def interpret_triton_selection(
     host wrapper, runs on ``inputs``. The names of the ``sort`` and ``topk``
     helpers the kernel calls are added to ``selected_ops``.
     """
-    from triton.runtime.interpreter import InterpretedFunction
-    from triton.runtime.interpreter import _patch_lang
-    from triton.runtime.jit import JITFunction
+    from triton.runtime.interpreter import interpreter_builder
 
+    # Compiled kernels check integer overflow only in debug mode, and the
+    # ordered images (_emit_ordered_image) rely on unsigned wraparound. The
+    # interpreter checks by default, so turn that off to run the body as
+    # compiled.
+    monkeypatch.setattr(
+        interpreter_builder,
+        "options",
+        dataclasses.replace(interpreter_builder.options, sanitize_overflow=False),
+    )
     path.write_text(source)
     spec = importlib.util.spec_from_file_location("selection_interpreter_fixture", path)
     assert spec is not None and spec.loader is not None
@@ -67,33 +248,11 @@ def interpret_triton_selection(
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
 
-    def launch(
-        kernel: JITFunction, grid: tuple[int, ...], *args: object, **kwargs: object
-    ) -> object:
-        # The standard library was imported before interpreter mode. Dispatch
-        # its existing JIT helpers through the same interpreter, without
-        # replacing top-k/sort arithmetic with a reference implementation.
-        def device_call(
-            function: JITFunction, *values: object, **options: object
-        ) -> object:
-            if selected_ops is not None and function.fn.__name__ in ("sort", "topk"):
-                selected_ops.add(function.fn.__name__)
-            interpreted = InterpretedFunction(function.fn)
-            # InterpretedFunction.__call__ patches each helper's language
-            # namespace without restoring it. Helpers may import tl.core,
-            # which the outer grid's tl patch does not cover.
-            scope = _patch_lang(function.fn)
-            try:
-                return interpreted.rewrite()(*values, **options)
-            finally:
-                scope.restore()
-
-        with patch.object(JITFunction, "__call__", device_call):
-            return InterpretedFunction(kernel.fn)[grid](*args, **kwargs)
-
     function = next(
         node.name
         for node in reversed(ast.parse(source).body)
         if isinstance(node, ast.FunctionDef)
     )
-    return vars(module)[function](*inputs, _launcher=launch)
+    return vars(module)[function](
+        *inputs, _launcher=partial(interpret_triton_kernel, selected_ops=selected_ops)
+    )

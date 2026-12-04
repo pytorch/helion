@@ -805,9 +805,35 @@ def _node_dtype_kwarg(node: Node) -> torch.dtype | None:
 sort_lowering = register_lowering(torch.ops.aten.sort.default)
 
 
+def _make_gather_lowering(lowering: AtenLowering, node: Node) -> Lowering:
+    source = cast("Node", node.args[0]).meta["val"]
+    if source.ndim == 0:
+        raise exc.BackendUnsupported(
+            CompileEnvironment.current().backend_name,
+            "torch.gather with a scalar source",
+        )
+    return lowering
+
+
 # A gather's masked-off lanes read the source at (masked) index 0, which is
 # real data, so its masked value is unknown.
-gather_lowering = register_lowering(torch.ops.aten.gather.default)
+gather_lowering = register_lowering(
+    torch.ops.aten.gather.default, _make_gather_lowering
+)
 
 
 topk_lowering = register_lowering(torch.ops.aten.topk.default)
+
+
+def topk_args(node: torch.fx.Node) -> tuple[torch.fx.Node, int, int, bool]:
+    """``(source, k, dim, largest)`` of a ``torch.topk`` node, ``dim`` made
+    non-negative."""
+    source, k = node.args[:2]
+    dim = node.args[2] if len(node.args) > 2 else node.kwargs.get("dim", -1)
+    largest = node.args[3] if len(node.args) > 3 else node.kwargs.get("largest", True)
+    assert isinstance(source, torch.fx.Node)
+    assert isinstance(k, int), f"topk k must be int, got {type(k)}"
+    assert isinstance(dim, int), f"topk dim must be int, got {type(dim)}"
+    assert isinstance(largest, bool), f"topk largest must be bool, got {type(largest)}"
+    ndim = source.meta["val"].ndim
+    return source, k, dim % ndim if ndim else 0, largest

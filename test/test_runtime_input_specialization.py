@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import dataclasses
+import gc
 import inspect
+import itertools
 import operator
+import os
 import random
+import tempfile
 import threading
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -12,6 +17,7 @@ from typing import Any
 from typing import Hashable
 from typing import cast
 import unittest
+from unittest.mock import Mock
 from unittest.mock import patch
 import weakref
 
@@ -26,6 +32,7 @@ from torch.fx.experimental.symbolic_shapes import DimDynamic
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
+from helion._compiler.backend import Backend
 from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.compile_environment import RuntimeInputSpecialization
 from helion._compiler.compile_environment import _symint_free_symbols
@@ -35,6 +42,8 @@ from helion._compiler.cute.memory_ops import (
 from helion._compiler.cute.memory_ops import _persistent_vec_alignment_matrix_signature
 from helion._compiler.cute.memory_ops import _persistent_vec_alignment_prepared_guard
 from helion._compiler.cute.memory_ops import runtime_tensor_has_specialized_alignment
+from helion._compiler.cute.runtime_hooks import _CuteReductionExtent
+from helion._compiler.cute.runtime_hooks import _CuteReductionExtentExtractor
 from helion._compiler.cute.search_surface import _finalize_cute_tcgen05_search_planning
 from helion._compiler.cute.tcgen05.search_plan import (
     _plan_cute_tcgen05_search_candidate,
@@ -57,10 +66,14 @@ from helion._compiler.type_info import TypeInfo
 from helion._compiler.variable_origin import ArgumentOrigin
 from helion._compiler.variable_origin import NameOrigin
 from helion._testing import DEVICE
+from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfRefEager
+from helion._testing import skipUnlessBackends
 from helion._testing.binding_state import with_binding_state
 from helion.autotuner.base_cache import BoundKernelInMemoryCacheKey
+from helion.autotuner.benchmark_provider import _searching_candidates
+from helion.autotuner.render_pool import RenderAhead
 import helion.language as hl
 from helion.language.constexpr import ConstExpr
 from helion.runtime.cute.launcher import _Tcgen05GroupedWorklistCompatibilityClassifier
@@ -249,6 +262,7 @@ class TestCuteRuntimeInputSpecialization(unittest.TestCase):
             specialized_strides=set(),
             tensor_descriptor_layout_guards={},
             runtime_input_specializations={},
+            torch_mode_sensitive=False,
             specialize_expr=lambda expr: expr,
             size_hint=lambda size: hints[str(size)],
             get_block_id=lambda size: block_ids.get(str(size)),
@@ -638,6 +652,934 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
         self.assertEqual(replacement_calls, 1)
         self.assertEqual(stale_calls, 0)
 
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_late_rekey_outside_a_call_keeps_the_bound_key(self) -> None:
+        """A config that is compiled on a binding outside a call
+        (``set_config``) publishes its late specialization without the
+        arguments of a call.  The binding keeps the key that the cache holds
+        it under, extended by the new extractor.  Its example inputs are not
+        asked for what that key holds, so inputs resized in place since the
+        bind (a guard fact turns, a specialized size changes) do not move
+        the binding to the class of another call.  They are what code
+        generation read, and an extractor that is not keyed by the bind-time
+        hints is evaluated on them."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            hl.specialize(x.size(1))
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out
+
+        def late(descriptor: Hashable) -> Any:
+            return lambda _args: descriptor
+
+        def reads_the_example(descriptor: Hashable) -> Any:
+            return lambda args: (descriptor, tuple(args[0].shape))
+
+        def bind(rows: int, columns: int) -> BoundKernel:
+            return add_one.bind((torch.randn(rows, columns, device=DEVICE),))
+
+        def key_of(bound: BoundKernel) -> Any:
+            (key,) = (
+                key for key, cached in add_one._bound_kernels.items() if cached is bound
+            )
+            return key
+
+        for resized in (None, (0, 32), (0, 64), (320, 64)):
+            with self.subTest(resized=resized):
+                add_one.reset()
+                x = torch.randn(320, 32, device=DEVICE)
+                bound = add_one.bind((x,))
+                # A guard that code generation relies on: the rows are not 0.
+                size = cast("sympy.Symbol", bound.fake_args[0].size(0)._sympy_())
+                bound.env.keyed_size_equalities.add((size, sympy.Integer(0)))
+                bound._publish_guarded_input_facts()
+                (fact,) = bound._guarded_input_facts()
+                self.assertEqual(
+                    [fact((torch.empty(n, 32, device=DEVICE),)) for n in (0, 320, 640)],
+                    [True, False, False],
+                )
+                held = key_of(bound).extra_results
+                if resized is not None:
+                    x.resize_(*resized)
+                for descriptor in ("tail", "tail2"):
+                    bound._extend_descriptor_specializations({}, [descriptor], late)
+                    # 640 rows of 32 columns are the bound's class, whatever
+                    # its example holds by now.
+                    self.assertIs(bind(640, 32), bound)
+                    for other in ((0, 32), (0, 64), (320, 64), (640, 64)):
+                        self.assertIsNot(bind(*other), bound)
+                bound._extend_descriptor_specializations(
+                    {}, ["read"], reads_the_example
+                )
+                self.assertEqual(
+                    key_of(bound).extra_results,
+                    (*held, "tail", "tail2", ("read", tuple(x.shape))),
+                )
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_late_rekey_in_a_call_needs_arguments_that_give_the_bound_key(
+        self,
+    ) -> None:
+        """The compile of a call publishes its late specialization on the
+        arguments of the call (``CompileEnvironment.runtime_args``).
+        Arguments that do not give the key that the cache holds the binding
+        under (its holder called it with inputs of another class: a guard
+        fact turns, a specialized size changes) say nothing about the
+        binding for the new extractor: it leaves the cache instead of
+        serving the calls of that class."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            hl.specialize(x.size(1))
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] + 1
+            return out
+
+        def late(descriptor: Hashable) -> Any:
+            return lambda _args: descriptor
+
+        def bind(rows: int, columns: int) -> BoundKernel:
+            return add_one.bind((torch.randn(rows, columns, device=DEVICE),))
+
+        for called_with in (None, (0, 32), (0, 64), (320, 64)):
+            with self.subTest(called_with=called_with):
+                add_one.reset()
+                x = torch.randn(320, 32, device=DEVICE)
+                bound = add_one.bind((x,))
+                # A guard that code generation relies on: the rows are not 0.
+                size = cast("sympy.Symbol", bound.fake_args[0].size(0)._sympy_())
+                bound.env.keyed_size_equalities.add((size, sympy.Integer(0)))
+                bound._publish_guarded_input_facts()
+                (fact,) = bound._guarded_input_facts()
+                self.assertEqual(
+                    [fact((torch.empty(n, 32, device=DEVICE),)) for n in (0, 320, 640)],
+                    [True, False, False],
+                )
+                arguments = (
+                    x
+                    if called_with is None
+                    else torch.randn(*called_with, device=DEVICE),
+                )
+                with bound.env.use_runtime_args(arguments):
+                    bound._extend_descriptor_specializations({}, ["tail"], late)
+                # 640 rows of 32 columns are the bound's class.
+                self.assertEqual(bind(640, 32) is bound, called_with is None)
+                for other in ((0, 32), (0, 64), (320, 64), (640, 64)):
+                    self.assertIsNot(bind(*other), bound)
+                if called_with is None:
+                    continue
+                # The cache no longer holds the bound.  A second descriptor
+                # that it comes across re-keys nothing: the binding that
+                # replaced it stays cached, and the bound stays out.
+                replacement = bind(*called_with)
+                with bound.env.use_runtime_args(arguments):
+                    bound._extend_descriptor_specializations({}, ["tail2"], late)
+                self.assertIs(bind(*called_with), replacement)
+                self.assertIsNot(bind(640, 32), bound)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_code_generated_outside_a_call_from_changed_data_leaves_the_cache(
+        self,
+    ) -> None:
+        """Code generation reads some keys from argument data, each time it
+        runs (the tails of a grouped GEMM's layout tensors).  Outside a call
+        it reads the binding's example, which can have changed in place
+        since the descriptor was keyed.  The code of a config that is
+        compiled then is for another class of inputs than the binding's key
+        names: the binding leaves the cache and no dispatch reaches it,
+        whether that compile comes across a new descriptor as well or not.
+        With the example as it was, the binding keeps its key."""
+
+        @helion.kernel(autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def reads_data(descriptor: Hashable) -> Any:
+            return lambda args: (descriptor, float(args[0][0]))
+
+        def filled(value: float) -> torch.Tensor:
+            # 256 elements leave no ragged last tile, which the Pallas
+            # interpreter cannot copy (a DMA slice of a traced size).
+            return torch.full((256,), value, device=DEVICE)
+
+        for changed, also_new in itertools.product((False, True), repeat=2):
+            with self.subTest(changed=changed, also_new=also_new):
+                add_one.reset()
+                slot: dict[Hashable, set[Hashable]] = {}
+                x = filled(1.0)
+                bound = add_one.bind((x,))
+                bound._extend_descriptor_specializations(slot, ["tail"], reads_data)
+                # Calls of the binding's class, so that the dispatch caches
+                # hold it.
+                for _ in range(2):
+                    torch.testing.assert_close(add_one(x), filled(2.0))
+                    torch.testing.assert_close(bound(x), filled(2.0))
+                schema = list(add_one._specialize_extra[bound._base_spec_key])
+                # A backend without eager prepared calls builds none.
+                prepared_before = add_one._prepared_call
+                if bound.env.backend.supports_eager_prepared_call:
+                    assert prepared_before is not None
+                    self.assertIs(prepared_before.bound, bound)
+                generation = add_one._specialization_generation
+                if changed:
+                    x.fill_(3.0)
+                bound._extend_descriptor_specializations(
+                    slot, ["tail", "tail2"] if also_new else ["tail"], reads_data
+                )
+                # A fast path that fetched the binding before this point
+                # compares the generation before it launches: it moves when
+                # the binding leaves the cache, as when the schema grows.
+                self.assertEqual(
+                    add_one._specialization_generation == generation,
+                    not changed and not also_new,
+                )
+                if prepared_before is not None:
+                    self.assertEqual(
+                        prepared_before.matches(add_one, (filled(1.0),)),
+                        not changed and not also_new,
+                    )
+                self.assertEqual(add_one.bind((filled(1.0),)) is bound, not changed)
+                self.assertIsNot(add_one.bind((filled(3.0),)), bound)
+                published = add_one._specialize_extra[bound._base_spec_key]
+                if not changed:
+                    (key,) = (
+                        key
+                        for key, cached in add_one._bound_kernels.items()
+                        if cached is bound
+                    )
+                    self.assertEqual(
+                        key.extra_results[len(schema) - 1 :],
+                        (("tail", 1.0), *([("tail2", 1.0)] if also_new else [])),
+                    )
+                    self.assertEqual(len(published), len(schema) + also_new)
+                    continue
+                # Nothing routes a call to the binding any more, and it
+                # published nothing with the code that its key does not name.
+                self.assertEqual(published, schema)
+                self.assertNotIn(bound, add_one._bound_kernels.values())
+                self.assertNotIn(bound, add_one._dispatch_cache.values())
+                prepared = add_one._prepared_call
+                self.assertTrue(prepared is None or prepared.bound is not bound)
+                self.assertIsNone(bound._direct_prepared_call)
+                for value in (1.0, 3.0):
+                    torch.testing.assert_close(
+                        add_one(filled(value)), filled(value + 1)
+                    )
+                    torch.testing.assert_close(bound(filled(value)), filled(value + 1))
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_a_search_generates_code_from_the_arguments_that_key_it(self) -> None:
+        """An explicit search runs on the binding of its arguments, whose
+        example can be other tensors of the same class.  Code generation
+        reads some keys from argument data (the tails of a grouped GEMM's
+        layout tensors), and what the search publishes late is evaluated on
+        the arguments of the search.  So the search hands code generation
+        the tensors of its arguments, by parameter name: the key names the
+        class that the code was generated from."""
+
+        @helion.kernel(autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def reads_data(descriptor: Hashable) -> Any:
+            return lambda args: (descriptor, float(args[0][0]))
+
+        def filled(value: float) -> torch.Tensor:
+            # 256 elements leave no ragged last tile, which the Pallas
+            # interpreter cannot copy (a DMA slice of a traced size).
+            return torch.full((256,), value, device=DEVICE)
+
+        example, searched = filled(1.0), filled(3.0)
+        bound = add_one.bind((example,))
+        read: list[object] = []
+        evaluated_on: list[object] = []
+
+        def search(
+            self: Any, bound: BoundKernel, args: Any, *, force: bool = True
+        ) -> helion.Config:
+            # What code generation reads (``BoundKernel.to_code``), and what
+            # a late specialization of the search is evaluated on.
+            with bound._runtime_arg_values_for_codegen():
+                read.append(bound.env.runtime_arg_values_by_name["x"])
+            evaluated_on.append(bound.env.runtime_args)
+            bound._extend_descriptor_specializations({}, ["tail"], reads_data)
+            return helion.Config(block_sizes=[32])
+
+        with patch.object(type(bound.env.backend), "autotune", search):
+            add_one.autotune((searched,))
+        self.assertEqual(len(read), 1)
+        self.assertIs(read[0], searched)
+        self.assertEqual(evaluated_on, [(searched,)])
+        (key,) = (
+            key for key, cached in add_one._bound_kernels.items() if cached is bound
+        )
+        self.assertEqual(key.extra_results[-1], ("tail", 3.0))
+        self.assertIs(add_one.bind((filled(3.0),)), bound)
+        self.assertIsNot(add_one.bind((filled(1.0),)), bound)
+        torch.testing.assert_close(add_one(searched), filled(4.0))
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_late_rekey_keys_a_hint_sized_extent_by_the_hints(self) -> None:
+        """Code generation takes some keys from the bind-time hints: a CuTe
+        persistent reduction lays its threads out for the hint of its extent
+        and keys the extent's power-of-2 bucket once the config is compiled.
+        Compiled outside a call, the binding is keyed with the bucket of its
+        hints, whatever its example holds by then (one widened in place
+        gives another).  Compiled by a call, the binding is checked against
+        the call: arguments that give the keys published so far and another
+        bucket than the code has take the binding out of the cache instead
+        of having it serve that bucket."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def bucket(descriptor: Any) -> Any:
+            return PreparedMetadataSpecializationExtractor(
+                _CuteReductionExtentExtractor(descriptor, ("x",))
+            )
+
+        def bind(elements: int) -> BoundKernel:
+            return add_one.bind((torch.randn(elements, device=DEVICE),))
+
+        source = TensorPropertySource(LocalSource("x"), TensorProperty.SIZE, 0)
+        for widened, in_call in itertools.product((False, True), repeat=2):
+            with self.subTest(widened=widened, in_call=in_call):
+                add_one.reset()
+                x = torch.randn(320, device=DEVICE)
+                bound = add_one.bind((x,))
+                size = cast("sympy.Symbol", bound.fake_args[0].size(0)._sympy_())
+                extent = _CuteReductionExtent(size, (size,), (source,))
+                self.assertEqual(bucket(extent).extractor.bound_value(bound.env), 512)
+                if widened:
+                    x.resize_(1024)
+                    self.assertEqual(bucket(extent)((x,)), 1024)
+                    self.assertEqual(
+                        bucket(extent).extractor.bound_value(bound.env), 512
+                    )
+                with (
+                    bound.env.use_runtime_args((x,))
+                    if in_call
+                    else contextlib.nullcontext()
+                ):
+                    bound._extend_descriptor_specializations({}, [extent], bucket)
+                # 400 elements are in the bucket of 320, and 1024 are not.
+                self.assertEqual(bind(400) is bound, not (widened and in_call))
+                self.assertIsNot(bind(1024), bound)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_first_call_in_another_hint_bucket_runs_its_own_binding(self) -> None:
+        """A binding made at one size and first called at another compiles
+        during that call, and the compile is what publishes the bucket of a
+        reduction extent.  The call's bucket is then not the one that the
+        code was laid out for: the call runs on the binding of its own key,
+        not on the code that it has just compiled from the bind-time hints."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def bucket(descriptor: Any) -> Any:
+            return PreparedMetadataSpecializationExtractor(
+                _CuteReductionExtentExtractor(descriptor, ("x",))
+            )
+
+        source = TensorPropertySource(LocalSource("x"), TensorProperty.SIZE, 0)
+        bound = add_one.bind((torch.randn(320, device=DEVICE),))
+        size = cast("sympy.Symbol", bound.fake_args[0].size(0)._sympy_())
+        extent = _CuteReductionExtent(size, (size,), (source,))
+        ensure_config_exists = BoundKernel.ensure_config_exists
+        ran: list[int] = []
+
+        def compile_and_publish(self: BoundKernel, args: Any) -> None:
+            ensure_config_exists(self, args)
+            if self is bound:
+                # What the CuTe backend does once a compiled config holds a
+                # bucketed reduction (``register_compiled``).
+                self._extend_descriptor_specializations({}, [extent], bucket)
+                run = self._run
+                assert run is not None
+
+                def counted(*call_args: Any) -> object:
+                    ran.append(call_args[0].size(0))
+                    return run(*call_args)
+
+                self._run = counted  # pyrefly: ignore[bad-assignment]
+
+        x = torch.randn(1024, device=DEVICE)
+        with patch.object(BoundKernel, "ensure_config_exists", compile_and_publish):
+            result = add_one(x)
+        torch.testing.assert_close(result, x + 1)
+        # The binding made at 320 compiled and published, and ran nothing.
+        self.assertIsNotNone(bound._run)
+        self.assertEqual(ran, [])
+        self.assertIsNot(add_one.bind((x,)), bound)
+        self.assertIsNot(add_one.bind((torch.randn(400, device=DEVICE),)), bound)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_first_call_that_leaves_defaults_out_publishes_with_them(self) -> None:
+        """The compile of a first call publishes its late specialization on
+        the arguments of the call, and the extractors of the signature read
+        them by position: the defaults that the call leaves out are among
+        them.  A specialized default is read at its own position, and the
+        key of the shorter call (its alias) puts the defaults behind the
+        arguments that the call gave."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def scaled(x: torch.Tensor, scale: int = 2) -> torch.Tensor:
+            hl.specialize(scale)
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * scale
+            return out
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def shifted(
+            x: torch.Tensor, w: torch.Tensor, shift: float = 0.5
+        ) -> torch.Tensor:
+            hl.specialize(w.size(0))
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + w[0] + shift
+            return out
+
+        def bucket(descriptor: Any) -> Any:
+            return PreparedMetadataSpecializationExtractor(
+                _CuteReductionExtentExtractor(descriptor, ("x",))
+            )
+
+        source = TensorPropertySource(LocalSource("x"), TensorProperty.SIZE, 0)
+        # 256 elements leave no ragged last tile, which the Pallas
+        # interpreter cannot copy (a DMA slice of a traced size).
+        x = torch.randn(256, device=DEVICE)
+        w = torch.full((3,), 2.0, device=DEVICE)
+        cases: dict[str, tuple[Kernel, tuple[object, ...], tuple[object, ...], Any]] = {
+            "specialized default": (scaled, (x,), (x, 2), x * 2),
+            "alias of the shorter call": (shifted, (x, w), (x, w, 0.5), x + 2.5),
+        }
+        for name, (kernel, short, whole, expected) in cases.items():
+            with self.subTest(name):
+                bound = kernel.bind(short)
+                size = cast("sympy.Symbol", bound.fake_args[0].size(0)._sympy_())
+                extent = _CuteReductionExtent(size, (size,), (source,))
+                ensure_config_exists = BoundKernel.ensure_config_exists
+
+                def compile_and_publish(
+                    self: BoundKernel,
+                    args: Any,
+                    extent: Any = extent,
+                    ensure_config_exists: Any = ensure_config_exists,
+                ) -> None:
+                    ensure_config_exists(self, args)
+                    # What the CuTe backend does once a compiled config
+                    # holds a bucketed reduction (``register_compiled``).
+                    self._extend_descriptor_specializations({}, [extent], bucket)
+
+                with patch.object(
+                    BoundKernel, "ensure_config_exists", compile_and_publish
+                ):
+                    result = kernel(*short)
+                torch.testing.assert_close(result, expected)
+                # The call compiled its binding and left it in the cache,
+                # for the call with the defaults and the one without.
+                self.assertIsNotNone(bound._run)
+                self.assertIs(kernel.bind(short), bound)
+                self.assertIs(kernel.bind(whole), bound)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_first_call_whose_search_went_to_another_binding_runs_there(self) -> None:
+        """While a first call waits to compile, a late specialization that
+        another binding of the signature publishes takes the call's binding
+        out of the cache.  The search of the call then goes to the binding
+        that the cache holds for the arguments (``BoundKernel.autotune``),
+        and the call's binding stays without code: the call runs on that
+        other binding."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def add_one(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] + 1
+            return out
+
+        def bucket(descriptor: Any) -> Any:
+            return PreparedMetadataSpecializationExtractor(
+                _CuteReductionExtentExtractor(descriptor, ("x",))
+            )
+
+        source = TensorPropertySource(LocalSource("x"), TensorProperty.SIZE, 0)
+        small = torch.randn(320, device=DEVICE)
+        first = add_one.bind((small,))
+        size = cast("sympy.Symbol", first.fake_args[0].size(0)._sympy_())
+        extent = _CuteReductionExtent(size, (size,), (source,))
+        # The bucket of the extent sets the bindings of two sizes apart.
+        first._extend_descriptor_specializations({}, [extent], bucket)
+        x = torch.randn(1024, device=DEVICE)
+        bound = add_one.bind((x,))
+        self.assertIsNot(bound, first)
+        ensure_config_exists = BoundKernel.ensure_config_exists
+
+        def waited(self: BoundKernel, args: Any) -> None:
+            if self is not bound:
+                ensure_config_exists(self, args)
+                return
+            # Another binding of the signature publishes a late
+            # specialization: the cache keeps that binding alone.
+            first._extend_descriptor_specializations({}, [extent], bucket)
+            # What ``BoundKernel.autotune`` does with the search then.
+            rebound = self.kernel.bind(tuple(args))
+            assert rebound is not self
+            ensure_config_exists(rebound, args)
+
+        with patch.object(BoundKernel, "ensure_config_exists", waited):
+            result = add_one(x)
+        torch.testing.assert_close(result, x + 1)
+        self.assertIsNone(bound._run)
+        replacement = add_one.bind((x,))
+        self.assertIsNot(replacement, bound)
+        self.assertIsNotNone(replacement._run)
+
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    def test_failed_search_goes_to_the_binding_that_the_backend_keys(self) -> None:
+        """A search that ends without a config, by the baseline's
+        ``InvalidConfig`` or by ``NoConfigFound``, asks the backend what the
+        code of its configs showed (``Backend.after_failed_search``).  Where
+        the backend keys something that sets the arguments apart from the
+        binding, the search runs on the binding of the arguments and the
+        first one stays without code; where it keys nothing, the error is
+        raised as it was.  The backend is not asked where another search
+        cannot follow the failed one: behind an unrecoverable error, which
+        may have left the device in a bad state, and in a distributed
+        search, whose ranks would not decide alike."""
+
+        def make() -> Kernel:
+            # Two configs: a first call has to search, whatever the effort.
+            @helion.kernel(
+                static_shapes=False,
+                configs=[
+                    helion.Config(block_sizes=[16]),
+                    helion.Config(block_sizes=[32]),
+                ],
+            )
+            def add_one(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile in hl.tile(x.size(0)):
+                    out[tile] = x[tile] + 1
+                return out
+
+            return add_one
+
+        def bucket(descriptor: Any) -> Any:
+            return PreparedMetadataSpecializationExtractor(
+                _CuteReductionExtentExtractor(descriptor, ("x",))
+            )
+
+        source = TensorPropertySource(LocalSource("x"), TensorProperty.SIZE, 0)
+        x = torch.randn(1024, device=DEVICE)
+
+        def case(
+            error: Exception,
+            *,
+            keyed: bool,
+            through_call: bool,
+            asked: bool = True,
+            distributed: bool = False,
+        ) -> None:
+            add_one = make()
+            first = add_one.bind((torch.randn(320, device=DEVICE),))
+            self.assertIs(add_one.bind((x,)), first)
+            if distributed:
+                first.env.process_group_name = "ranks"
+            size = cast("sympy.Symbol", first.fake_args[0].size(0)._sympy_())
+            extent = _CuteReductionExtent(size, (size,), (source,))
+            backend = type(first.env.backend)
+            searched: list[BoundKernel] = []
+            asks: list[BoundKernel] = []
+
+            def search(
+                self: Any, bound: BoundKernel, args: Any, *, force: bool = True
+            ) -> helion.Config:
+                searched.append(bound)
+                if bound is first:
+                    raise error
+                return helion.Config(block_sizes=[32])
+
+            def key_the_extent(self: Any, bound: BoundKernel, args: Any) -> None:
+                asks.append(bound)
+                if keyed:
+                    bound._extend_descriptor_specializations({}, [extent], bucket)
+
+            def run() -> None:
+                if through_call:
+                    torch.testing.assert_close(add_one(x), x + 1)
+                else:
+                    add_one.autotune((x,))
+
+            with (
+                patch.object(backend, "autotune", search),
+                patch.object(backend, "after_failed_search", key_the_extent),
+            ):
+                if keyed and asked:
+                    run()
+                else:
+                    with self.assertRaises(type(error)) as raised:
+                        run()
+                    self.assertIs(raised.exception, error)
+            self.assertEqual(asks, [first] if asked else [])
+            if not (keyed and asked):
+                self.assertEqual(searched, [first])
+                self.assertIs(add_one.bind((x,)), first)
+                return
+            replacement = add_one.bind((x,))
+            self.assertIsNot(replacement, first)
+            self.assertEqual(searched, [first, replacement])
+            self.assertIsNone(first._run)
+            self.assertIsNotNone(replacement._run)
+            torch.testing.assert_close(add_one(x), x + 1)
+
+        def no_reference() -> Exception:
+            # As the baseline of a search whose reference config does not
+            # run on the arguments.
+            return helion.exc.InvalidConfig("no config ran")
+
+        def unrecoverable() -> Exception:
+            error = no_reference()
+            error.__cause__ = RuntimeError(
+                "CUDA error: an illegal memory access was encountered"
+            )
+            return error
+
+        # As a search none of whose candidates ran on the arguments.
+        no_candidate = helion.exc.NoConfigFound
+        with self.subTest("keyed, a call"):
+            case(no_reference(), keyed=True, through_call=True)
+        with self.subTest("keyed, autotune"):
+            case(no_candidate(), keyed=True, through_call=False)
+        with self.subTest("not keyed, a call"):
+            case(no_candidate(), keyed=False, through_call=True)
+        with self.subTest("not keyed, autotune"):
+            case(no_reference(), keyed=False, through_call=False)
+        with self.subTest("unrecoverable"):
+            case(unrecoverable(), keyed=True, through_call=True, asked=False)
+        with self.subTest("distributed"):
+            case(
+                no_candidate(),
+                keyed=True,
+                through_call=False,
+                asked=False,
+                distributed=True,
+            )
+
+    @pytest.mark.cpu_only
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    @skipUnlessBackends(["cute"])
+    def test_failed_search_keys_the_extents_that_the_arguments_outgrow(self) -> None:
+        """What the CuTe backend keys after a failed search: the reduction
+        extents that the configs of that search sized from the bind-time
+        hints and that its arguments put in a larger power-of-2 bucket, whose
+        layout guard none of them passes.  It reads the configs that the
+        search compiled, whether this process generated their code or a
+        render worker did, and no other: not what the binding rendered
+        before, and not what an earlier search compiled.  Arguments in the
+        buckets of the bind key nothing.  A tensor inside a container
+        argument is read like any other."""
+
+        def make(container: bool) -> Kernel:
+            if container:
+
+                @helion.kernel(static_shapes=False, autotune_effort="none")
+                def double_of(xs: tuple[torch.Tensor]) -> torch.Tensor:
+                    x = xs[0]
+                    out = torch.empty_like(x)
+                    for tile_m in hl.tile(x.size(0)):
+                        out[tile_m, :, :] = x[tile_m, :, :] * 2
+                    return out
+
+                return double_of
+
+            @helion.kernel(static_shapes=False, autotune_effort="none")
+            def double(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile_m in hl.tile(x.size(0)):
+                    out[tile_m, :, :] = x[tile_m, :, :] * 2
+                return out
+
+            return double
+
+        def rendered_by_a_worker(bound: BoundKernel, config: helion.Config) -> Any:
+            with tempfile.TemporaryDirectory() as tmp:
+                pool = RenderAhead(
+                    bound,
+                    [config],
+                    jobs=1,
+                    timeout=120,
+                    facts=None,
+                    result_path=lambda: os.path.join(tmp, "render.pkl"),
+                    log=Mock(),
+                )
+                try:
+                    return pool.take(0)
+                finally:
+                    pool.close()
+
+        def case(from_worker: bool, container: bool) -> None:
+            double = make(container)
+
+            def of(*shape: int) -> tuple[object, ...]:
+                x = torch.randn(shape)
+                return ((x,),) if container else (x,)
+
+            small, within, wider = of(48, 4, 16), of(48, 4, 8), of(48, 4, 32)
+            first = double.bind(small)
+            default = first.config_spec.default_config()
+            halved = helion.Config(
+                **{
+                    **default.config,
+                    "block_sizes": [
+                        max(1, b // 2) for b in default.config["block_sizes"]
+                    ],
+                }
+            )
+            # The binding has rendered the layout before any search.
+            self.assertIn("larger bucket", first.to_triton_code(default))
+            searched: list[BoundKernel] = []
+            compiles: list[Any] = []
+            keyed: list[Hashable] = []
+
+            def search(
+                self: Any, bound: BoundKernel, args: Any, *, force: bool = True
+            ) -> helion.Config:
+                searched.append(bound)
+                if bound is not first:
+                    keyed.extend(
+                        descriptor
+                        for descriptors in (
+                            double._cute_reduction_extent_descriptors.values()
+                        )
+                        for descriptor in descriptors
+                    )
+                    return default
+                with _searching_candidates():
+                    for compile_config in compiles:
+                        compile_config()
+                raise helion.exc.NoConfigFound
+
+            def fails(arguments: tuple[object, ...]) -> None:
+                with self.assertRaises(helion.exc.NoConfigFound):
+                    double.autotune(arguments)
+                self.assertIs(double.bind(arguments), first)
+                self.assertFalse(double._cute_reduction_extent_descriptors)
+
+            def load_a_worker_render() -> None:
+                rendered = rendered_by_a_worker(first, halved)
+                self.assertEqual(rendered.status, "ok", rendered.error)
+                self.assertNotIn(
+                    first._normalized_config_copy(halved),
+                    first._cute_reduction_extents,
+                )
+                first.prime_rendered_code(halved, rendered.code, rendered.record)
+                first.compile_config(halved, allow_print=False)
+
+            def compile_here() -> None:
+                first.compile_config(default, allow_print=False)
+
+            with patch.object(Backend, "autotune", search):
+                # A search that compiled no config keys nothing, whatever the
+                # binding rendered before it.
+                fails(wider)
+                # Nor does one whose arguments stay in the buckets of its
+                # configs' layouts.
+                compiles.append(compile_here)
+                fails(within)
+                # Nor does the next search for what that one compiled.
+                compiles.clear()
+                fails(wider)
+                compiles.append(load_a_worker_render if from_worker else compile_here)
+                double.autotune(wider)
+            replacement = double.bind(wider)
+            self.assertIsNot(replacement, first)
+            self.assertEqual(searched, [first] * 4 + [replacement])
+            self.assertIsNone(first._run)
+            self.assertIsNotNone(replacement._run)
+            # Of the two extents of the layout, only the one that the
+            # arguments outgrew was keyed for the search of the replacement.
+            (descriptor,) = keyed
+            self.assertEqual(
+                [size.idx for size in cast("_CuteReductionExtent", descriptor).sizes],
+                [2],
+            )
+            if from_worker:
+                # What the worker sent is what this process records for the
+                # config when it generates the code itself.
+                config = first._normalized_config_copy(halved)
+                sent = first._cute_reduction_extents[config]
+                first.to_triton_code(halved)
+                self.assertEqual(first._cute_reduction_extents[config], sent)
+
+        for from_worker, container in ((False, False), (True, False), (False, True)):
+            with (
+                self.subTest(from_worker=from_worker, container=container),
+                cpu_render_target(),
+            ):
+                case(from_worker, container)
+
+    @pytest.mark.cpu_only
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    @skipUnlessBackends(["cute"])
+    def test_config_compiled_outside_a_call_keys_the_bucket_of_the_hints(self) -> None:
+        """``set_config`` on a binding compiles a config with no call and no
+        search behind it.  The CuTe backend keys the bucket of each
+        hint-sized reduction extent of that config, and nothing holds the
+        arguments that the binding was made for: it keeps weak references to
+        its tensor arguments alone.  The binding is keyed from the key that
+        the cache holds it under and the buckets of its hints, with no
+        argument read.  It stays the binding of its class where its tensor
+        comes in a container, where a specialized number stands beside the
+        tensor, where its example is gone and where the example was resized
+        in place since the bind."""
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def double(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :, :] = x[tile_m, :, :] * 2
+            return out
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def double_of(xs: tuple[torch.Tensor]) -> torch.Tensor:
+            x = xs[0]
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :, :] = x[tile_m, :, :] * 2
+            return out
+
+        @helion.kernel(static_shapes=False, autotune_effort="none")
+        def scaled(x: torch.Tensor, scale: int = 2) -> torch.Tensor:
+            hl.specialize(scale)
+            out = torch.empty_like(x)
+            for tile_m in hl.tile(x.size(0)):
+                out[tile_m, :, :] = x[tile_m, :, :] * scale
+            return out
+
+        cases: dict[str, tuple[Kernel, Any]] = {
+            "container": (double_of, lambda x: ((x,),)),
+            "specialized number": (scaled, lambda x: (x, 2)),
+            "example gone": (double, lambda x: (x,)),
+            "example resized": (double, lambda x: (x,)),
+        }
+        for name, (kernel, args_of) in cases.items():
+            with self.subTest(name), cpu_render_target():
+                kernel.reset()
+                x = torch.randn(48, 4, 16)
+                bound = kernel.bind(args_of(x))
+                if name == "example gone":
+                    del x
+                    gc.collect()
+                    self.assertFalse(
+                        [
+                            ref
+                            for ref in bound._runtime_tensor_refs_by_name.values()
+                            if ref()
+                        ]
+                    )
+                elif name == "example resized":
+                    x.resize_(48, 4, 32)
+                bound.set_config(bound.config_spec.default_config())
+                self.assertTrue(kernel._cute_reduction_extent_descriptors)
+                # The class of the bind, and not the next bucket.
+                self.assertIs(kernel.bind(args_of(torch.randn(48, 4, 16))), bound)
+                self.assertIsNot(kernel.bind(args_of(torch.randn(48, 4, 32))), bound)
+                if name == "specialized number":
+                    self.assertIs(kernel.bind((torch.randn(48, 4, 16),)), bound)
+                    self.assertIsNot(kernel.bind((torch.randn(48, 4, 16), 3)), bound)
+
+    @pytest.mark.slow
+    @skipIfRefEager("a late specialization re-keys a compiled bound kernel")
+    @skipUnlessBackends(["cute"])
+    def test_first_call_search_in_a_larger_hint_bucket_runs_its_own_binding(
+        self,
+    ) -> None:
+        """A binding made at one size takes the search of a first call in a
+        larger power-of-2 bucket: the configs that a search compiles key no
+        bucket.  Every config of the binding raises its layout guard on the
+        arguments, and the search of the call runs on a binding made for
+        them instead of ending without a config: where the reference config
+        of the search fails, where an eager baseline stands in for it and
+        every candidate fails, and where render workers generated the
+        candidates' code."""
+
+        def make(**settings: Any) -> Kernel:
+            @helion.kernel(static_shapes=False, **settings)
+            def double(x: torch.Tensor) -> torch.Tensor:
+                out = torch.empty_like(x)
+                for tile_m in hl.tile(x.size(0)):
+                    out[tile_m, :, :] = x[tile_m, :, :] * 2
+                return out
+
+            return double
+
+        small = torch.randn(48, 4, 16, device=DEVICE)
+        wider = torch.randn(48, 4, 32, device=DEVICE)
+        probe = make(autotune_effort="none").bind((small,))
+        default = probe.config_spec.default_config()
+        halved = helion.Config(
+            **{
+                **default.config,
+                "block_sizes": [max(1, b // 2) for b in default.config["block_sizes"]],
+            }
+        )
+        for config in (default, halved):
+            self.assertIn("larger bucket", probe.to_triton_code(config))
+
+        def eager(x: torch.Tensor) -> torch.Tensor:
+            return x * 2
+
+        cases: dict[str, dict[str, Any]] = {
+            "reference config": {"configs": [default, halved]},
+            "every candidate": {
+                "configs": [default, halved],
+                "autotune_baseline_fn": eager,
+            },
+            "render workers": {
+                "autotune_effort": "quick",
+                "autotune_budget_seconds": 10,
+                "autotune_baseline_fn": eager,
+                # Whatever HELION_AUTOTUNE_PRECOMPILE says: the case is the
+                # candidates that forked workers render.
+                "autotune_precompile": "fork",
+            },
+        }
+        for name, settings in cases.items():
+            with self.subTest(name):
+                double = make(**settings)
+                first = double.bind((small,))
+                self.assertIs(double.bind((wider,)), first)
+                torch.testing.assert_close(double(wider), wider * 2, rtol=0, atol=0)
+                self.assertIsNone(first._run)
+                replacement = double.bind((wider,))
+                self.assertIsNot(replacement, first)
+                self.assertIsNotNone(replacement._run)
+                if name == "render workers":
+                    # The candidates of the first search were loaded from
+                    # the workers' source, with the workers' records.
+                    self.assertTrue(first._render_only_configs)
+
     @pytest.mark.cpu_only
     def test_disjoint_fact_rejects_post_bind_alias_change(self) -> None:
         state_source = LocalSource("state", is_input=True)
@@ -725,6 +1667,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
             specialized_strides=set(),
             tensor_descriptor_layout_guards={},
             runtime_input_specializations={"state_ring_alias": specialization},
+            torch_mode_sensitive=False,
         )
         kernel = SimpleNamespace(signature=inspect.signature(lambda state, other: None))
         bound = SimpleNamespace(
@@ -1108,6 +2051,7 @@ class TestRuntimeInputSpecialization(unittest.TestCase):
                 specialized_strides=set(),
                 tensor_descriptor_layout_guards={},
                 runtime_input_specializations=dict(ordered_entries),
+                torch_mode_sensitive=False,
             )
             kernel = SimpleNamespace(
                 signature=inspect.signature(lambda first, second: None)
@@ -1400,7 +2344,10 @@ class TestLayoutProvenance(unittest.TestCase):
             self.assertIsInstance(literal, StaticShape)
             self.assertEqual(literal.name, "1")
 
-            host = SimpleNamespace(params=SimpleNamespace(arguments={"x": fake_input}))
+            host = SimpleNamespace(
+                params=SimpleNamespace(arguments={"x": fake_input}),
+                compiler_state=SimpleNamespace(static_peer_layouts=()),
+            )
             with patch(
                 "helion._compiler.host_function.HostFunction.current",
                 return_value=host,
@@ -1442,6 +2389,12 @@ class TestDerivedInputStorageProvenance(unittest.TestCase):
                 self.assertIsNone(
                     env.tensor_descriptor_alignment_source(x.flatten()[1:])
                 )
+                # A view a multiple of 16 bytes past its owner (a row block)
+                # shares the owner's base alignment.
+                for view in (x[1:], x.flatten()[4:]):
+                    self.assertEqual(
+                        env.tensor_descriptor_alignment_source(view), source
+                    )
                 self.assertIsNone(env.tensor_storage_input_source(x.clone()))
 
     def test_derived_storage_owner_rejects_ambiguity_and_unknown_layout(self) -> None:

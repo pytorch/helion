@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import Protocol
+from typing import TypeVar
 
 if TYPE_CHECKING:
     from .config import Config
@@ -45,6 +46,12 @@ class StructuralPolicy(Protocol):
         """Snapshot the effective structural settings without activating them."""
         ...
 
+    def matches_settings(self, settings: Settings) -> bool:
+        """Whether :meth:`from_settings` of ``settings`` is this policy,
+        without building one: every call of a policy-bound kernel asks.  False
+        where :meth:`from_settings` would raise."""
+        ...
+
 
 class StructuralConfig:
     """A detached Config snapshot and the policy that defines its axes.
@@ -74,6 +81,13 @@ class StructuralConfig:
 
     def identity(self) -> str:
         raise NotImplementedError
+
+
+# What an autotuner may hand a kernel, which ``BoundKernel.set_config`` reads:
+# a ``Config``, a plain dict of its options, or a policy envelope around one.
+SelectedConfig = TypeVar(
+    "SelectedConfig", bound="Config | dict[str, object] | StructuralConfig"
+)
 
 
 class StructuralPolicyError(ValueError):

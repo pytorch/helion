@@ -52,6 +52,7 @@ V-loop (a packet's lanes, one fragment slot per lane) that happens in
 from __future__ import annotations
 
 import ast
+from collections import Counter
 from collections import OrderedDict
 from dataclasses import dataclass
 import functools
@@ -133,6 +134,73 @@ FUSE_CARRY_SOURCE_ATTR = "_helion_fuse_carry_source"
 FUSE_CARRY_TWIN_ATTR = "_helion_fuse_carry_twin"
 
 _PERSISTENT_BRANCH_VEC_LOAD = "_helion_persistent_branch_vec_load"
+
+
+def private_register_caches(body: list[ast.stmt]) -> dict[str, frozenset[str]]:
+    """This pass's register caches in ``body`` that the body proves private,
+    each with its slot reads and writes (``ast.dump`` of each subscript,
+    without attributes): memory of the thread alone, which no tensor access
+    can alias.
+
+    A cache counts where its name, of ``FUSE_CACHE_PREFIX``, is bound once,
+    by ``cute.make_rmem_tensor`` (a shared-memory cache is no register
+    fragment), and every other use of the name subscripts it at an index of
+    names, constants and arithmetic, so the fragment never escapes into a
+    call, an alias or an attribute.  ``vectorize_affine_tile_lanes`` then
+    loads and stores a sweep's elements as packets beside the cache's
+    slots."""
+    allocations: Counter[str] = Counter()
+    escaped: set[str] = set()
+    accesses: dict[str, set[str]] = {}
+
+    def plain_index(index: ast.expr) -> bool:
+        return all(
+            isinstance(
+                part,
+                (
+                    ast.Name,
+                    ast.Constant,
+                    ast.BinOp,
+                    ast.UnaryOp,
+                    ast.operator,
+                    ast.unaryop,
+                    ast.expr_context,
+                ),
+            )
+            for part in ast.walk(index)
+        )
+
+    def visit(node: ast.AST, parent: ast.AST | None) -> None:
+        if isinstance(node, ast.Name) and node.id.startswith(FUSE_CACHE_PREFIX):
+            if (
+                isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent.ctx, (ast.Load, ast.Store))
+                and plain_index(parent.slice)
+            ):
+                accesses.setdefault(node.id, set()).add(
+                    ast.dump(parent, include_attributes=False)
+                )
+            elif (
+                isinstance(parent, ast.Assign)
+                and len(parent.targets) == 1
+                and parent.targets[0] is node
+                and isinstance(parent.value, ast.Call)
+                and call_path_str(parent.value.func) == "cute.make_rmem_tensor"
+            ):
+                allocations[node.id] += 1
+            else:
+                escaped.add(node.id)
+        for child in ast.iter_child_nodes(node):
+            visit(child, node)
+
+    for statement in body:
+        visit(statement, None)
+    return {
+        name: frozenset(slots)
+        for name, slots in accesses.items()
+        if allocations[name] == 1 and name not in escaped
+    }
 
 
 def _pure_scalar_definition(stmt: ast.stmt) -> tuple[str, ast.expr] | None:

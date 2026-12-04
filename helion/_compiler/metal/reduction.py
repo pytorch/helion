@@ -69,7 +69,7 @@ if TYPE_CHECKING:
     from ..tile_dispatch import TileStrategyDispatch
 
 #: Prefix of the generated module-level globals that carry threadgroup scratch
-#: declarations from codegen to ``metal_jit._generate_msl``.  Mirrors how
+#: declarations from codegen to ``metal_jit._generate_msl_kernel``.  Mirrors how
 #: ``_BLOCK_SIZE_*`` globals reach the same place.
 TG_BUFFER_GLOBAL_PREFIX = "_METAL_TG_BUF_"
 
@@ -191,9 +191,10 @@ def plan_reduced_tile_axes(
       onto axes of its own, so the sibling would claim a fresh axis and every
       thread on it would repeat the body.
 
-    Blocks within one multi-block strategy keep their order (``loop_orders``
-    does not move Metal thread axes), so a reduction over the inner block of
-    ``hl.tile([m, n])`` stays strided and takes the ``strided`` collective
+    Blocks within one multi-block strategy take thread axes in its loop
+    order (``loop_orders``, by default the tile's), so a reduction over the
+    block that order puts second (the inner block of ``hl.tile([m, n])``
+    by default) stays strided and takes the ``strided`` collective
     (``masked`` when the stride is not a power of two).
     """
     from ..cute.execution_plans import CuTeGridExecutionPlan
@@ -422,7 +423,8 @@ def combine_expr(reduction_type: str, lhs: str, rhs: str) -> str:
         return f"({lhs} + {rhs})"
     if reduction_type == "prod":
         return f"({lhs} * {rhs})"
-    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does not.
+    # c10::metal::max/min propagate NaN, matching torch semantics; ::metal:: does
+    # not, nor do the copies a fast_math kernel carries (c10_helpers.FAST_HELPERS).
     return f"c10.metal.{reduction_type}({lhs}, {rhs})"
 
 

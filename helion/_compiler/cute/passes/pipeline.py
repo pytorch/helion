@@ -65,6 +65,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import Callable
 from typing import NamedTuple
 from typing import cast
@@ -91,6 +92,7 @@ if TYPE_CHECKING:
     from ...device_function import DeviceBodyContext
     from ...device_function import DeviceFunction
     from ..bounded_loop_cache import OwnedFragment
+    from ..lane_invariant_division import LaunchExtents
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -629,6 +631,12 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
     )
 
 
+def _unroll_proved_warp_rows(s: _DeviceBodyState) -> None:
+    from ..warp_row_unroll import unroll_proved_sweeps
+
+    unroll_proved_sweeps(s.fn, s.kernel_body)
+
+
 def _scratch_tensor_names(s: _DeviceBodyState) -> frozenset[str]:
     """The kernel arguments that are kernel-local scratch tensors (found
     once; the forwarding and the store drop both ask).  Not a placeholder
@@ -674,6 +682,7 @@ def _vectorize_branch_local_persistent_fragments(s: _DeviceBodyState) -> None:
         wide_packet_hints=hint_wide_packets(s.ctx.config.cute_wide_packet_hints),
         rename_groups=s.ctx.rename_groups,
         chunked_lanes=s.fn.cute_state.lanes.chunked_reduction_lanes,
+        predicated_lanes=s.fn.cute_state.lanes.unrolled_masked_row_lanes,
     )
 
 
@@ -684,14 +693,25 @@ def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
     # from ~396 to ~99 (4x fewer SHFL trees).  The collapse stage needs
     # the post-rename canonical map to see through loop-carried alias
     # vars (``v_1`` renaming to ``mi``).
+    from ..hoist_warp_reduce import KernelTensors
     from ..hoist_warp_reduce import hoist_warp_reduce_from_vloop
 
     s.kernel_body = hoist_warp_reduce_from_vloop(
         s.kernel_body,
+        reduce_input_dtypes=s.fn.cute_state.lanes.reduce_input_dtypes,
         running_sum_accumulators=s.fn.cute_state.lanes.matmul_running_sums,
         rename_groups=s.ctx.rename_groups,
         unfoldable_vec_lanes=s.fn.cute_state.lanes.unfoldable_vec_lanes,
+        tensors=KernelTensors(
+            s.ctx.tensor_arg_names, frozenset(s.ctx.proven_disjoint_tensor_pairs)
+        ),
     )
+
+
+def _insert_deferred_barriers(s: _DeviceBodyState) -> None:
+    from ..lane_loops.barriers import insert_deferred_barriers
+
+    s.kernel_body = insert_deferred_barriers(s.kernel_body)
 
 
 def _has_simt_cluster(s: _DeviceBodyState) -> bool:
@@ -719,6 +739,7 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
     from ..peel_vector_tails import tensor_facts
     from ..smem_footprint import persistent_loop
 
+    grid = s.ctx.block_grid_dims
     s.kernel_body = peel_vector_tails(
         s.kernel_body,
         s.ctx.constexpr_values,
@@ -726,22 +747,38 @@ def _peel_vector_tails(s: _DeviceBodyState) -> None:
         tensor_facts=tensor_facts(s.fn),
         new_var=s.ctx.new_var,
         persistent_loop=persistent_loop(s.fn.pid),
+        rename_groups=s.ctx.rename_groups,
+        # The launch's block grid where every extent is proven: a static
+        # flat launch's, or an XYZ launch's, whose extents are static or
+        # input sizes the cache key fixes (``_block_grid_dims``).
+        block_grid_dims=(
+            cast("tuple[int, int, int]", grid)
+            if s.ctx.exact_grid and None not in grid
+            else None
+        ),
     )
 
 
 def _vectorize_affine_tile_lanes(s: _DeviceBodyState) -> None:
     from ..affine_vector_io import vectorize_affine_tile_lanes
 
+    store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     if s.bounded_cache_request is not None:
         s.kernel_body = vectorize_affine_tile_lanes(
             s.kernel_body,
             s.fn,
             s.ctx.constexpr_values,
             private_fragments=s.private_fragments,
+            store_tiers=store_tiers,
+            launch=_launch_extents(s),
         )
     else:
         s.kernel_body = vectorize_affine_tile_lanes(
-            s.kernel_body, s.fn, s.ctx.constexpr_values
+            s.kernel_body,
+            s.fn,
+            s.ctx.constexpr_values,
+            store_tiers=store_tiers,
+            launch=_launch_extents(s),
         )
 
 
@@ -880,7 +917,11 @@ def _fuse_fma(s: _DeviceBodyState) -> None:
     # backend.
     from ..fuse_fma import fuse_fma
 
-    s.kernel_body = fuse_fma(s.kernel_body, rename_groups=s.ctx.rename_groups)
+    s.kernel_body = fuse_fma(
+        s.kernel_body,
+        rename_groups=s.ctx.rename_groups,
+        fp32_extrema=bool(s.ctx.config.get("cute_fmnmx_extrema", False)),
+    )
 
 
 def _ring_mma_dot(s: _DeviceBodyState) -> None:
@@ -889,6 +930,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     # ``mma.sync`` fragments (``cute/ring_mma_dot.py``).  The knob-off code is
     # regenerated when no dot takes the rewrite.
     from ..memory_ops import cute_tensor_base_is_aligned
+    from ..memory_ops import cute_tensor_is_empty
     from ..ring_mma_dot import RING_DEFAULT_SPLIT
     from ..ring_mma_dot import RING_DEFAULT_STAGES
     from ..ring_mma_dot import RING_SPLIT_KEY
@@ -904,6 +946,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
     ring_rows: object = None
     ring_chunk: object = None
     ring_k_var: str | None = None
+    ring_rows_var: str | None = None
     if (
         ring_fact is not None
         and ring_fact.m_block_id is not None
@@ -914,6 +957,7 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
         # A cache read only: ``block_size_var`` would lift a new constexpr
         # argument after the host call was emitted.
         ring_k_var = fn.block_size_var_cache.get((ring_fact.k_block_id,))
+        ring_rows_var = fn.block_size_var_cache.get((ring_fact.m_block_id,))
     s.kernel_body, ring_fired = ring_mma_dot(
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
@@ -933,9 +977,17 @@ def _ring_mma_dot(s: _DeviceBodyState) -> None:
             if isinstance(arg, TensorArg)
             and cute_tensor_base_is_aligned(env, arg.fake_value, 16)
         },
+        nonempty={
+            arg.name
+            for arg in fn.arguments
+            if isinstance(arg, TensorArg)
+            and cute_tensor_is_empty(env, arg.fake_value) is False
+        },
         new_var=s.ctx.new_var,
+        rows_block_var=ring_rows_var,
         rename_groups=s.ctx.rename_groups,
-        smem_budget=ring_mma_smem_budget(env.device),
+        smem_budget=ring_mma_smem_budget(env.device, s.ctx.target_device_capability),
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not ring_fired:
         raise RingMmaNotApplied
@@ -955,6 +1007,7 @@ def _fragment_mma_dot(s: _DeviceBodyState) -> None:
         s.kernel_body,
         thread_block_dims=s.ctx.exact_thread_block_dims,
         new_var=s.ctx.new_var,
+        target_device_capability=s.ctx.target_device_capability,
     )
     if not fragment_fired:
         raise FragmentMmaNotApplied
@@ -1199,6 +1252,7 @@ _cluster_warp_online = _config_flag("cute_cluster_warp_online")
 
 
 def _peel_partial_chunks(s: _DeviceBodyState) -> None:
+    from .._ast_pass_utils import nontrivial_rename_names
     from ..peel_partial_chunks import peel_partial_chunks
     from ..vector_reduction_packets import rolled_sums_split_after
 
@@ -1206,6 +1260,7 @@ def _peel_partial_chunks(s: _DeviceBodyState) -> None:
     s.kernel_body = peel_partial_chunks(
         body,
         s.ctx.constexpr_values,
+        opaque_names=nontrivial_rename_names(s.ctx.rename_groups),
         # The rolled sums ``split_rolled_vector_sums`` splits, which it
         # finds in the body the bounds proofs leave.
         keep_whole=rolled_sums_split_after(
@@ -1224,6 +1279,7 @@ def _proven_loop_bounds(s: _DeviceBodyState, body: list[ast.stmt]) -> list[ast.s
     """``body`` after ``simplify_proven_loop_bounds`` with the kernel's facts."""
     from ...program_id import FlatProgramIDs
     from ...program_id import XYZProgramIDs
+    from .._ast_pass_utils import nontrivial_rename_names
     from ..proven_loop_bounds import exact_static_grid
     from ..proven_loop_bounds import simplify_proven_loop_bounds
 
@@ -1251,6 +1307,7 @@ def _proven_loop_bounds(s: _DeviceBodyState, body: list[ast.stmt]) -> list[ast.s
         thread_block_dims=ctx.exact_thread_block_dims,
         constexpr_values=ctx.constexpr_values,
         block_grid_dims=collective_grid,
+        opaque_names=nontrivial_rename_names(ctx.rename_groups),
     )
 
 
@@ -1258,6 +1315,22 @@ def _merge_unproven_peels(s: _DeviceBodyState) -> None:
     from ..peel_partial_chunks import merge_unproven_peels
 
     s.kernel_body = merge_unproven_peels(s.kernel_body)
+
+
+def _launch_extents(s: _DeviceBodyState | _KernelDefState) -> LaunchExtents:
+    """The launch's thread block and block grid where proven, which bound
+    its coordinates for ``lane_invariant_division``'s sign proofs."""
+    from ..lane_invariant_division import LaunchExtents
+
+    grid = s.ctx.block_grid_dims
+    return LaunchExtents(
+        threads=s.ctx.exact_thread_block_dims,
+        blocks=(
+            cast("tuple[int, int, int]", grid)
+            if s.ctx.exact_grid and None not in grid
+            else None
+        ),
+    )
 
 
 def _divide_vector_bases(s: _DeviceBodyState) -> None:
@@ -1268,6 +1341,7 @@ def _divide_vector_bases(s: _DeviceBodyState) -> None:
         constexpr_values=s.ctx.constexpr_values,
         rename_groups=s.ctx.rename_groups,
         compare_bases=s.ctx.config.config.get("cute_uniform_lane_compares") is True,
+        launch=_launch_extents(s),
     )
 
 
@@ -1418,6 +1492,10 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
 
     fn = s.fn
     constexpr_values = s.ctx.constexpr_values
+    # A packet's stores are packed by this call of the affine vectorizer
+    # (the ``vectorize_affine_tile_lanes`` pass declines a lane loop with a
+    # random call), so it takes ``cute_store_packet_tiers`` as that pass does.
+    store_tiers = bool(s.ctx.config.get("cute_store_packet_tiers", False))
     s.kernel_body = lower_philox_packets(
         s.kernel_body,
         seed_exprs=fn.cute_state.explicit_rng_seed_exprs,
@@ -1429,6 +1507,7 @@ def _lower_philox_packets(s: _DeviceBodyState) -> None:
             constexpr_values,
             register_accesses=frozenset({ast.dump(read, include_attributes=False)}),
             integer_names=known,
+            store_tiers=store_tiers,
         ),
     )
 
@@ -1477,7 +1556,28 @@ def _hoist_exact_invariant_divisions(s: _DeviceBodyState) -> None:
         tensor_dtypes=ctx.tensor_dtypes_str_skip,
         argument_names=set(ctx.signature_names),
         proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        unselected_packets=frozenset(ctx.fn.cute_state.lanes.unselected_packets),
     )
+
+
+def _issue_packets_first(s: _DeviceBodyState) -> None:
+    # Last of the structural passes: it inlines the one-trip tile loops whose
+    # lane loops share packets, so the passes that match tile loops ran.
+    from ..one_trip_packets import issue_packets_first
+
+    ctx = s.ctx
+    s.kernel_body = issue_packets_first(
+        s.kernel_body,
+        constexpr_values=ctx.constexpr_values,
+        tensor_names=ctx.tensor_arg_names,
+        proven_disjoint_tensor_pairs=ctx.proven_disjoint_tensor_pairs,
+        rename_groups=ctx.rename_groups,
+        thread_block_dims=ctx.exact_thread_block_dims,
+    )
+
+
+def _no_grid_lane_jam(s: _DeviceBodyState) -> bool:
+    return not s.ctx.config.get("cute_grid_lane_jam", False)
 
 
 def _jam_grid_lanes(s: _DeviceBodyState) -> None:
@@ -1533,8 +1633,22 @@ def _lower_register_producers(s: _KernelDefState) -> None:
 
 
 def _validate_thread_axis_accesses(s: _KernelDefState) -> None:
+    from ..autotune.config_keys import ORDERED_COLUMN_PAIRS_KEY
     from ..backend import validate_thread_axis_accesses
 
+    if s.ctx.config.get(ORDERED_COLUMN_PAIRS_KEY):
+        from ..ordered_column_sum import validate_column_launch
+
+        validate_column_launch(s.fn, s.ctx.exact_thread_block_dims)
+
+    if s.ctx.config.get("cute_warp_row_reductions"):
+        from ..warp_row_partition import validate_row_launch
+
+        validate_row_launch(s.fn, s.ctx.exact_thread_block_dims)
+    if s.ctx.config.get("cute_single_row_publication"):
+        from ..single_row_publication import validate_publication_launch
+
+        validate_publication_launch(s.fn, s.ctx.exact_thread_block_dims)
     validate_thread_axis_accesses([*s.prefix, s.definition])
 
 
@@ -1544,6 +1658,37 @@ def _lower_scalar_policy_loads(s: _KernelDefState) -> None:
     # Keep ordinary load/effect recognition intact through all memory
     # scheduling, including the late published/register-producer cuts.
     s.definition.body = lower_scalar_policy_loads(s.definition.body)
+
+
+def _hint_element_loads(s: _KernelDefState) -> None:
+    from ..scalar_policy_loads import hint_element_loads
+
+    s.definition.body = hint_element_loads(
+        s.definition,
+        s.fn.cute_state.element_load_hints,
+        predicate_lowered=s.ctx.config.cute_scalar_load_hints,
+    )
+
+
+def _element_load_hints(s: _KernelDefState) -> bool:
+    return s.ctx.config.cute_scalar_load_hints or s.ctx.config.cute_narrow_load_hints
+
+
+def _predicate_element_loads(s: _KernelDefState) -> None:
+    from ..predicated_element_loads import predicate_element_loads
+
+    renamed = s.ctx.rename_groups
+    s.definition.body = predicate_element_loads(
+        s.definition,
+        # Shared and register pointers are no global elements.
+        {
+            renamed.get(argument.name, argument.name): argument.fake_value.dtype
+            for argument in s.param_args
+            if isinstance(argument, TensorArg)
+            and not isinstance(argument, TensorDescriptorArg)
+        },
+        s.fn.cute_state.element_load_hints,
+    )
 
 
 def _pack_half_extremum_folds(s: _KernelDefState) -> None:
@@ -1581,6 +1726,27 @@ def _pair_lane_math(s: _KernelDefState) -> None:
     )
 
 
+def _lower_indexed_rows(s: _KernelDefState) -> None:
+    from ...host_function import HostFunction
+    from ..analysis.indexed_row_phases import indexed_row_phases
+    from ..indexed_row_tiles import lower_indexed_row_tiles
+
+    ir = HostFunction.current().device_ir
+    lower_indexed_row_tiles(
+        s.definition,
+        s.prefix,
+        s.ctx,
+        indexed_row_phases(s.ctx.env, ir),
+        ir,
+    )
+
+
+def _validate_parallel_row_sum(s: _KernelDefState) -> None:
+    from ..parallel_row_sum import validate_parallel_sum
+
+    validate_parallel_sum(s.definition, s.fn.cute_state.lanes.parallel_row_sum_anchors)
+
+
 def _select_native_warp_reductions(s: _KernelDefState) -> None:
     from ..native_warp_reduction import select_native_warp_reductions
 
@@ -1603,6 +1769,115 @@ def _lower_packet_store_policy(s: _KernelDefState) -> None:
         ),
         target_device_capability=s.ctx.target_device_capability,
         cuda_version=torch.version.cuda,
+    )
+
+
+def _guard_lanes(s: _KernelDefState) -> None:
+    from ..guarded_lanes import guard_lanes
+
+    s.definition.body = guard_lanes(
+        s.definition.body, s.fn.cute_state.lanes.zero_filled_packets
+    )
+
+
+def _staged_pass_arguments(s: _KernelDefState) -> dict[str, Any]:
+    """The keyword arguments ``stage_cta_loads`` and ``stage_cta_stores``
+    share: the kernel's tensors and what codegen proved of them."""
+    from ..memory_ops import cute_tensor_base_is_aligned
+    from ..staged_stores import PACKET_BYTES
+    from ..target_facts import static_smem_budget
+
+    ctx = s.ctx
+    renamed = ctx.rename_groups
+    return {
+        "tensors": {
+            renamed.get(argument.name, argument.name): argument.fake_value
+            for argument in s.param_args
+            if isinstance(argument, TensorArg)
+            and not isinstance(argument, TensorDescriptorArg)
+        },
+        "base_aligned": lambda tensor: cute_tensor_base_is_aligned(
+            ctx.env, tensor, PACKET_BYTES
+        ),
+        "proven_disjoint_tensor_pairs": {
+            frozenset(renamed.get(name, name) for name in pair)
+            for pair in ctx.proven_disjoint_tensor_pairs
+        },
+        "proven_tensor_stride_values": {
+            (renamed.get(name, name), dim): value
+            for (name, dim), value in ctx.proven_tensor_stride_values.items()
+        },
+        "constexpr_values": ctx.constexpr_values,
+        "thread_block_dims": ctx.exact_thread_block_dims,
+        # The launch's block grid, when every extent of it is proven.
+        "block_grid_dims": _launch_extents(s).blocks,
+        "index_type": ctx.env.index_type(),
+        "dtype_str": ctx.env.backend.dtype_str,
+        "smem_budget": static_smem_budget(),
+        "new_var": ctx.new_var,
+    }
+
+
+def _stage_cta_loads(s: _KernelDefState) -> None:
+    from ..staged_loads import stage_cta_loads
+
+    renamed = s.ctx.rename_groups
+    stage_cta_loads(
+        s.definition.body,
+        packet_policies={
+            renamed.get(name, name): policy
+            for name, policy in s.fn.cute_state.element_packet_policies.items()
+        },
+        **_staged_pass_arguments(s),
+    )
+
+
+def _stage_cta_stores(s: _KernelDefState) -> None:
+    from ..staged_stores import stage_cta_stores
+
+    stage_cta_stores(s.definition.body, **_staged_pass_arguments(s))
+
+
+def _share_row_invariant_operands(s: _KernelDefState) -> None:
+    # A CTA of several row groups (``num_threads [R, T]``) reads an operand
+    # indexed by the reduction lanes alone (a LayerNorm's weight and bias)
+    # once per group; stage it through shared memory once per CTA.
+    from .. import target_facts
+    from ..share_row_invariant_operands import share_row_invariant_operands
+    from ..share_row_invariant_operands import stores_a_row_before_its_reductions
+    from ..smem_footprint import kernel_smem_footprint
+
+    # Only a kernel that stores a row before its reductions (a residual sum)
+    # stages: without one the staging measured slower.  The knob's gate reads
+    # the same predicate (``staging_declines``).
+    if not stores_a_row_before_its_reductions(HostFunction.current().device_ir):
+        return
+    ctx = s.ctx
+    env = ctx.env
+    arguments = _staged_pass_arguments(s)
+
+    def footprint(definition: ast.FunctionDef) -> tuple[int | None, int]:
+        bounds = kernel_smem_footprint(definition, ctx.constexpr_values, s.fn.pid)
+        return bounds.high, bounds.padding
+
+    share_row_invariant_operands(
+        s.definition,
+        thread_block_dims=ctx.exact_thread_block_dims,
+        constexpr_values=ctx.constexpr_values,
+        uniform_names=frozenset(
+            ctx.rename_groups.get(name, name) for name in ctx.param_uniform_names
+        ),
+        tensor_element_bytes={
+            name: tensor.element_size() for name, tensor in arguments["tensors"].items()
+        },
+        proven_tensor_stride_values=arguments["proven_tensor_stride_values"],
+        proven_disjoint_tensor_pairs=arguments["proven_disjoint_tensor_pairs"],
+        footprint=footprint,
+        # The limit of the backend's final check (``check_smem_budget``): the
+        # target's per-block maximum, static allocations capped below sm_90.
+        smem_budget=lambda: target_facts.max_smem_per_block(
+            env.device, env.config_spec.target_device_capability
+        ),
     )
 
 
@@ -1675,6 +1950,14 @@ DEVICE_BODY_PROLOGUE: tuple[DeviceBodyPass, ...] = (
 )
 
 DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
+    # First: the CTA barriers the barrier pass deferred past a persistent
+    # nest's lane reductions (lane_loops/barriers.py), before any pass moves
+    # the expanded nest's statements.
+    DeviceBodyPass(
+        "insert_deferred_barriers",
+        _always,
+        _insert_deferred_barriers,
+    ),
     DeviceBodyPass(
         "finalize_shared_reduce_groups",
         _has_exact_thread_block_dims,
@@ -1687,6 +1970,12 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _fuse_two_pass_loads,
         requires=(LAUNCH_SHAPE,),
         provides=("two_pass_loads_fused",),
+    ),
+    DeviceBodyPass(
+        "unroll_proved_warp_rows",
+        _config_flag("cute_unroll_warp_row_sweeps"),
+        _unroll_proved_warp_rows,
+        requires=("two_pass_loads_fused",),
     ),
     DeviceBodyPass(
         "drop_scratch_stores",
@@ -1726,7 +2015,7 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         "vectorize_affine_tile_lanes",
         _always,
         _vectorize_affine_tile_lanes,
-        requires=("private_fragments",),
+        requires=("private_fragments", LAUNCH_SHAPE),
     ),
     DeviceBodyPass("merge_literal_offset_loads", _always, _merge_literal_offset_loads),
     DeviceBodyPass("fuse_fp4_pair_dot", _always, _fuse_fp4_pair_dot),
@@ -1834,7 +2123,12 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         # Needs the proved private recurrence and the generic fp32 pairs.
         requires=(LAUNCH_SHAPE, "state_loads_pipelined", "fp32_loops_packed"),
     ),
-    DeviceBodyPass("divide_vector_bases", _always, _divide_vector_bases),
+    DeviceBodyPass(
+        "divide_vector_bases",
+        _always,
+        _divide_vector_bases,
+        requires=(LAUNCH_SHAPE,),
+    ),
     DeviceBodyPass(
         "peel_partial_chunks",
         _config_flag("cute_proven_bounds"),
@@ -1951,6 +2245,13 @@ DEVICE_BODY_PASSES: tuple[DeviceBodyPass, ...] = (
         _jam_grid_lanes,
         requires=("exact_divisions_hoisted", "carried_values_cut"),
     ),
+    DeviceBodyPass(
+        "issue_packets_first",
+        # The lane jam copies each lane's statements; the two do not compose.
+        _no_grid_lane_jam,
+        _issue_packets_first,
+        requires=("exact_divisions_hoisted", "carried_values_cut"),
+    ),
 )
 
 KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
@@ -2020,10 +2321,96 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         requires=(RENAMED,),
     ),
     KernelDefPass(
+        "stage_indexed_row_tiles",
+        _config_flag("cute_staged_indexed_rows"),
+        _lower_indexed_rows,
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
         "select_native_warp_reductions",
         _config_flag("cute_warp_fp32_redux"),
         _select_native_warp_reductions,
-        # Last: every earlier pass recognizes the shuffle reductions by name.
+        # Last of the lowerings: every earlier pass recognizes the shuffle
+        # reductions by name.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "stage_cta_loads",
+        _config_flag("cute_staged_load"),
+        _stage_cta_loads,
+        # Where ``stage_cta_stores`` runs, and before it: its effects proof
+        # takes no barrier or shared memory, so a kernel staged here keeps
+        # its direct stores.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "stage_cta_stores",
+        _config_flag("cute_staged_store"),
+        _stage_cta_stores,
+        # After every pass that rewrites the kernel's stores: its proof runs
+        # the body they left, and the image's stores name no tensor.  Before
+        # ``guard_lanes``: the proof takes a store alone under its mask, and
+        # would leave a kernel whose lanes moved under that mask unstaged.
+        # Before ``hint_element_loads``: the proof takes plain loads, not the
+        # hinted helper calls, and would leave a hinted kernel unstaged.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "guard_lanes",
+        _config_flag("cute_guarded_lanes"),
+        _guard_lanes,
+        # After every pass that matches a packet's hoists directly above its
+        # V-loop and its flushes directly after it, or a store alone under
+        # its mask (``stage_cta_stores``): this one nests them under the
+        # stores' guard.  A staged store is a store under the same mask, so
+        # its lanes move under it too; a store the staged form split by CTA
+        # (a partial last tile) is no group of stores and keeps its lanes.
+        # Before ``hint_element_loads``: the run ahead of a store ends at a
+        # call the relocation proofs do not know, the hinted helpers among
+        # them.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "predicate_element_loads",
+        _config_flag("cute_predicated_element_loads"),
+        _predicate_element_loads,
+        # After ``guard_lanes``: a masked element load's test is then the
+        # mask the program gave it wherever its store's guard implies the
+        # tile masks and bounds, which is the test of the select the load's
+        # fill comes from.  Before ``hint_element_loads``, whose predicated
+        # form has no fill: a load taken here carries the policy that pass
+        # would give it.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "hint_element_loads",
+        _element_load_hints,
+        _hint_element_loads,
+        # Last, after every pass that reads, moves or merges an element load
+        # (the staged store's proof reads them, ``guard_lanes`` moves them,
+        # ``predicate_element_loads`` takes the masked ones it can prove):
+        # the loads still plain here are the ones that take a hint.  A hint
+        # changes no value and no store, and the staged image's loads name
+        # no tensor parameter.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "share_row_invariant_operands",
+        # The pass declines a CTA of one row group itself.
+        _config_flag("cute_share_invariant_operands"),
+        _share_row_invariant_operands,
+        # After every pass that rewrites a load (the policy lowerings, the
+        # staged images, the element-load hints): it reads the final packet
+        # calls and copies them verbatim into the lead group's staging.
+        # Before ``insert_spread_pad`` and ``check_smem_budget`` (the
+        # backend's finalize step), which count its images.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "validate_parallel_row_sum",
+        _config_flag("cute_parallel_row_sum"),
+        _validate_parallel_row_sum,
+        # Validate shared-memory order and CTA convergence on the final AST.
         requires=(RENAMED,),
     ),
 )

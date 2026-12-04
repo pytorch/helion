@@ -7,6 +7,7 @@ import math
 import struct
 import sys
 import threading
+import types
 import typing
 from typing import TYPE_CHECKING
 from typing import NamedTuple
@@ -26,6 +27,7 @@ from .ast_extension import expr_from_string
 from .ast_extension import statement_from_string
 from .compile_environment import CompileEnvironment
 from .output_header import SOURCE_MODULE
+from .output_header import library_import_value
 from .type_printer import print_ast
 from .variable_origin import AttributeOrigin
 from .variable_origin import GlobalOrigin
@@ -33,8 +35,10 @@ from .variable_origin import NameOrigin
 from .variable_origin import Origin
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Collection
+    from collections.abc import Iterator
     import inspect
-    import types
 
     from ..runtime.config import Config
     from .device_ir import DeviceIR
@@ -90,6 +94,74 @@ def _torch_literal(value: object) -> str | None:
     if type(value) is torch.device:
         return f"torch.device({str(value)!r})"
     return None
+
+
+class ReproValues:
+    """Writes the arguments of a repro script as expressions of their values.
+
+    A ``list``, a ``tuple`` and a ``dict`` are written item by item, a dtype
+    and a device as expressions of ``torch`` (``repr`` of a device is no
+    expression), and a ``float`` by its bits. ``repr`` spells an infinity and
+    a NaN as the names ``inf`` and ``nan``, which a script does not define,
+    and ``float("nan")`` has neither the sign nor the payload of the value:
+    one that is not finite is ``struct.unpack`` of its eight bytes, under a
+    name that the caller of the script imports (``import_line``, set once a
+    value needs it) and that none of ``taken`` has, the names that the caller
+    binds or calls.
+
+    A value of any other type is the caller's to write (``leaf``). That
+    includes the subclasses of these types, a named tuple and
+    ``hl.constexpr(...)`` among them: written item by item, the value would
+    reach the kernel as a plain tuple.
+
+    A tensor is written as ``rand_strided`` of its layout, each one with a
+    storage of its own: a script does not reproduce that two tensors of a
+    call share storage."""
+
+    def __init__(self, taken: Collection[str]) -> None:
+        self.unpack = "_float_unpack"
+        while self.unpack in taken:
+            self.unpack += "_"
+        self.import_line: str | None = None
+
+    def render(self, value: object, leaf: Callable[[object], str]) -> str:
+        """``value`` as an expression; ``leaf`` writes a value that is none
+        of the above."""
+        if type(value) is float:
+            if math.isfinite(value):
+                return repr(value)
+            self.import_line = f"from struct import unpack as {self.unpack}"
+            return f"{self.unpack}('!d', {struct.pack('!d', value)!r})[0]"
+        if type(value) is list:
+            return "[" + ", ".join(self.render(item, leaf) for item in value) + "]"
+        if type(value) is tuple:
+            items = ", ".join(self.render(item, leaf) for item in value)
+            return f"({items}{',' if len(value) == 1 else ''})"
+        if type(value) is dict:
+            items = ", ".join(
+                f"{self.render(key, leaf)}: {self.render(item, leaf)}"
+                for key, item in value.items()
+            )
+            return "{" + items + "}"
+        if (literal := _torch_literal(value)) is not None:
+            return literal
+        return leaf(value)
+
+
+def repro_symbol_value(
+    symbol: torch.SymInt | torch.SymFloat | torch.SymBool, env: CompileEnvironment
+) -> object:
+    """What a repro script passes for a symbol of the trace, which stands for
+    an int, a float or a bool of the call: the value that the trace has for
+    it. A float argument traces without its value and gets ``1.1``, a bool
+    without one ``False``."""
+    if isinstance(symbol, torch.SymInt):
+        return env.size_hint(symbol)
+    if isinstance(symbol, torch.SymFloat):
+        if symbol_is_type(symbol.node.expr, SymT.UNBACKED_FLOAT):
+            return 1.1
+        return symbol.node._hint
+    return bool(symbol.node._hint)
 
 
 def _portable_default_expr(value: object, host: HostFunction) -> ast.expr | None:
@@ -175,6 +247,16 @@ class CompilerState:
     # get_remote_tensors views -> (local storage, owner rank), None if unmapped.
     peer_views: dict[torch.UntypedStorage, tuple[torch.UntypedStorage, int] | None] = (
         dataclasses.field(default_factory=dict)
+    )
+    # get_remote_tensors views with a fixed layout: contiguous views of
+    # local.size() whose trailing sizes are specialized.
+    static_peer_layouts: set[torch.UntypedStorage] = dataclasses.field(
+        default_factory=set
+    )
+    # Mapped local storage -> its guarded owner's storage offset: the symmetric
+    # allocation base, where the peer views start.
+    symmetric_bases: dict[torch.UntypedStorage, object] = dataclasses.field(
+        default_factory=dict
     )
 
     def ssa_source(self, tensor: torch.Tensor) -> torch.Tensor | None:
@@ -281,6 +363,19 @@ class HostFunction:
     def device_ir(self, value: DeviceIR) -> None:
         self._device_ir = value
 
+    @contextlib.contextmanager
+    def lent_device_ir(self, device_ir: DeviceIR) -> Iterator[None]:
+        """Read ``device_ir`` as this function's IR inside the block only, and
+        restore the one it had, possibly none, however the block exits: a
+        backend's trial on an IR ``lower_to_device_ir`` hasn't returned yet
+        (``Backend.register_search_surface``)."""
+        previous = self._device_ir
+        self._device_ir = device_ir
+        try:
+            yield
+        finally:
+            self._device_ir = previous
+
     @property
     def expr_to_origin(self) -> dict[sympy.Basic, SymbolOrigin]:
         return self.compiler_state.expr_to_origin
@@ -325,7 +420,18 @@ class HostFunction:
 
     def import_from_module(
         self, module_scope: dict[str, object], name: str
-    ) -> AttributeOrigin:
+    ) -> AttributeOrigin | GlobalOrigin:
+        # A library module referenced from a traced callable (a score/mask mod)
+        # resolves like a kernel-body global, not through the source module,
+        # when it is the module the backend's generated code imports under
+        # that name.
+        imports = CompileEnvironment.current().backend.library_imports
+        if (
+            name in imports
+            and isinstance(value := module_scope.get(name), types.ModuleType)
+            and value is library_import_value(name, imports)
+        ):
+            return GlobalOrigin(name=name, function=self)
         # pyrefly: ignore [missing-attribute]
         if module_scope is self.fn.__globals__:
             return self.global_scope_origin(name)
@@ -550,6 +656,26 @@ class HostFunction:
             result.append(self._device_ir.debug_str())
         return "\n\n".join(result)
 
+    def first_tensor_param(self) -> str | None:
+        """The first tensor parameter, whose device code generation gives a
+        host factory call that names none (``device=x.device``)."""
+        return next(
+            (
+                name
+                for name, value in self.params.arguments.items()
+                if isinstance(value, torch.Tensor)
+            ),
+            None,
+        )
+
+    def first_tensor_origin(self, device: torch.device) -> Origin | None:
+        """The first host tensor on ``device``, whose device host-side helpers
+        read (``get_num_sm(x.device)`` for a persistent kernel)."""
+        return next(
+            (o for t, o in self.tensor_to_origin.items() if t.device == device),
+            None,
+        )
+
     def codegen_function_def(
         self,
         statements: list[ast.AST],
@@ -626,36 +752,33 @@ class HostFunction:
         )
 
     def codegen_call_function(self) -> ast.FunctionDef:
-        def stringify(arg: object) -> str:
+        values = ReproValues({self.name, *self.params.arguments})
+        env = CompileEnvironment.current()
+
+        def leaf(arg: object) -> str:
+            if isinstance(arg, torch.Tensor):
+                size = values.render(tuple(arg.size()), leaf)
+                stride = values.render(tuple(arg.stride()), leaf)
+                return f"rand_strided(size={size}, stride={stride}, dtype={arg.dtype}, device='{arg.device}')"
+            if arg is None or isinstance(arg, (int, bool, str)):
+                return repr(arg)
+            if isinstance(arg, (torch.SymInt, torch.SymFloat, torch.SymBool)):
+                return values.render(repro_symbol_value(arg, env), leaf)
+            # A subclass of float, list or tuple: this module cannot name
+            # its type and passes its value as a float or a tuple, as before.
+            if isinstance(arg, float):
+                return values.render(float(arg), leaf)
             if isinstance(arg, (list, tuple)):
-                if len(arg) == 0:
-                    return "()"
-                parts = [stringify(a) for a in arg]
-                return f"({','.join(parts)},)"
-            if isinstance(arg, (int, bool, float)):
-                return str(arg)
-            if isinstance(arg, str):
-                return f'"{arg}"'
-            if isinstance(arg, torch.SymInt):
-                return str(CompileEnvironment.current().size_hint(arg))
-            if isinstance(arg, torch.SymFloat):
-                if symbol_is_type(arg.node.expr, SymT.UNBACKED_FLOAT):
-                    return "1.1"
-                return str(arg.node._hint)
-            if isinstance(arg, torch.SymBool):
-                if not arg.node._hint:
-                    return "False"
-                return str(arg.node._hint)
+                return values.render(tuple(arg), leaf)
             # TODO(oulgen): Support more types here
             return '"UNSUPPORTED TYPE - REPLACE"'
 
-        inits = []
-        for name, arg in self.params.arguments.items():
-            if isinstance(arg, torch.Tensor):
-                rhs = f"rand_strided(size={stringify(arg.size())}, stride={stringify(arg.stride())}, dtype={arg.dtype}, device='{arg.device}')"
-            else:
-                rhs = stringify(arg)
-            inits.append(statement_from_string(f"{name} = {rhs}"))
+        inits = [
+            statement_from_string(f"{name} = {values.render(arg, leaf)}")
+            for name, arg in self.params.arguments.items()
+        ]
+        if values.import_line is not None:
+            inits.insert(0, statement_from_string(values.import_line))
 
         call_args = self.params.arguments.keys()
         statements = [

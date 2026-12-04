@@ -17,10 +17,18 @@ import pytest
 import torch
 
 import helion
+from helion._compiler.compile_environment import HELION_STATIC_DIMS_ATTR
+from helion._compiler.cute.memory_ops import (
+    _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY,
+)
+from helion._compiler.cute.memory_ops import runtime_tensor_has_specialized_alignment
+from helion._compiler.cute.standalone import _input_specializations
+from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import mock_cuda_unavailable
+from helion.autotuner.aot_structural_export import export_runtime_guards
 import helion.language as hl
 
 concat2d_dim1 = import_example("concatenate").concat2d_dim1
@@ -316,6 +324,701 @@ def test_device_loop_extra_mask_hoists_as_a_packet() -> None:
         assert ", 512)" in ast.unparse(pointer.test), ast.unparse(pointer.test)
 
 
+def _listed_rows(w: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``w[idx]`` for an index list padded with the table's row count: the
+    load masks the padding off itself, so those rows read as zeros.  The row
+    length is specialized, so its packets are proved with dynamic shapes
+    too."""
+    M = w.size(0)
+    K = hl.specialize(w.size(1))
+    N = idx.size(0)
+    out = torch.empty([N, K], dtype=w.dtype, device=w.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        rows = idx[tile_n]
+        out[tile_n, tile_k] = hl.load(w, [rows, tile_k], extra_mask=(rows < M)[:, None])
+    return out
+
+
+def _listed_rows_kernel(static_shapes: bool) -> object:
+    return helion.kernel(
+        _listed_rows,
+        backend="cute",
+        static_shapes=static_shapes,
+        autotune_effort="none",
+    )
+
+
+_LISTED_ROWS_CONFIG: dict[str, object] = {
+    "block_sizes": [1, 2048],
+    "num_threads": [0, 512],
+    "cute_vector_widths": [1, 4],
+}
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize("rows", [300, 320, 0])
+def test_a_tensor_without_elements_takes_no_packet(
+    rows: int, static_shapes: bool
+) -> None:
+    # A packet whose mask fails reads its tensor from the anchor instead (the
+    # first element, under a row mask) and discards the bytes.  A table
+    # without rows has no element, and a valid program loads from it with
+    # every row masked off: its loads stay scalar, behind their predicate.
+    # With dynamic shapes the binding says which table it serves: one
+    # without rows binds apart from the ones of 320 rows, whose size
+    # residues it shares (a guard fact on the table's row count).
+    code = _generate(
+        _listed_rows_kernel(static_shapes),
+        (torch.empty((rows, 2048)), torch.zeros(64, dtype=torch.int32)),
+        **_LISTED_ROWS_CONFIG,
+    )
+    vloop = _vector_loop(code)
+    packets = [
+        ast.unparse(packet.value) for packet in _packet_loads(_lane_body(code, vloop))
+    ]
+    scalar = [ast.unparse(load) for load in _scalar_loads(vloop)]
+    bound = str(rows) if static_shapes else "w_size_0"
+    if rows:
+        assert len(packets) == 1 and not scalar, code
+        pointer, anchor = packets[0].split(" else ")
+        assert pointer.endswith(f"if v_1 and cutlass.Int32(rows) < {bound}"), packets
+        assert anchor.startswith("w.iterator + cutlass.Int32(0) * "), packets
+    else:
+        assert not packets, code
+        assert len(scalar) == 1 and scalar[0].startswith("(w.iterator + "), code
+        assert (
+            f"if v_1 and cutlass.Int32(rows) < {bound} else cutlass.Float32(0)" in code
+        )
+
+
+def _copied_rows(w: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(w)
+    for tile in hl.tile(w.size()):
+        out[tile] = w[tile]
+    return out
+
+
+def test_an_empty_input_binds_apart_where_a_load_is_masked() -> None:
+    # The size residues of the packet specialization do not tell a table
+    # without rows from one of 320.  A kernel with a load under an
+    # ``extra_mask`` keys which extents of that load's tensor are zero, as
+    # guard facts of the binding: with dynamic shapes that is what keeps a
+    # call with an empty table off the code of the tables that hold rows.
+    # A kernel without such a load reads no tensor that a valid program
+    # leaves empty: it keys no such fact and keeps one binding for both.
+    index = torch.zeros(64, dtype=torch.int32)
+    tables = {rows: torch.empty((rows, 2048)) for rows in (320, 640, 0)}
+    with cpu_render_target():
+        masked = _listed_rows_kernel(False)
+        listed = {rows: masked.bind((table, index)) for rows, table in tables.items()}
+        plain = helion.kernel(
+            _copied_rows, backend="cute", static_shapes=False, autotune_effort="none"
+        )
+        copied = {rows: plain.bind((table,)) for rows, table in tables.items()}
+    assert listed[320] is listed[640]
+    assert listed[0] is not listed[320]
+    packets = listed[320].env.runtime_input_specializations[
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    ]
+    classes = [packets.classifier((table, index)) for table in tables.values()]
+    assert classes[0] == classes[1] == classes[2]
+    # The row count alone: the row length is specialized, and the index
+    # list is no tensor of a masked load.
+    for bound in (listed[320], listed[0]):
+        (fact,) = bound._guarded_input_facts()
+        assert {rows: fact((table, index)) for rows, table in tables.items()} == {
+            320: False,
+            640: False,
+            0: True,
+        }
+    assert copied[0] is copied[320] is copied[640]
+    assert not copied[320]._guarded_input_facts()
+    assert not copied[320].env.keyed_size_equalities
+    # The extents of zero are no runtime input specialization: the kernel
+    # with the masked load registers the packet specialization alone.
+    assert set(listed[320].env.runtime_input_specializations) == {
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    }
+
+
+def _kept_or_all_elements(
+    x: torch.Tensor, keep: torch.Tensor, masked: hl.constexpr, index: int
+) -> torch.Tensor:
+    """A copy of ``x`` whose load is under an ``extra_mask`` in one of the
+    kernel's two specializations."""
+    use_mask = masked[hl.specialize(index)]
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        if use_mask:
+            out[tile] = hl.load(x, [tile], extra_mask=keep[tile])
+        else:
+            out[tile] = x[tile]
+    return out
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+@pytest.mark.parametrize("first", [0, 1])
+def test_specializations_that_differ_in_a_masked_load_keep_their_bindings(
+    static_shapes: bool, first: int
+) -> None:
+    # ``hl.specialize`` selects the masked load here, so only one of the
+    # kernel's two specializations keys which of its input's extents are
+    # zero.  They share the descriptors that the kernel has published, and
+    # the runtime binds a specialization whose descriptor differs from the
+    # published one afresh at every call.  The packet specialization is
+    # therefore the same for both, and the extents of zero are guard facts:
+    # the binding of the specialization without the load is keyed on them
+    # where it is when the other one publishes them.  Each specialization
+    # is bound once, whichever comes first.
+    x = torch.empty(320, dtype=torch.float16)
+    keep = torch.ones(320, dtype=torch.bool)
+    other = 1 - first
+    with cpu_render_target():
+        kernel = helion.kernel(
+            _kept_or_all_elements,
+            backend="cute",
+            static_shapes=static_shapes,
+            autotune_effort="none",
+        )
+        bounds = [
+            kernel.bind((x, keep, (False, True), index))
+            for index in (first, other, other, first, first, other)
+        ]
+        empty = kernel.bind((x[:0], keep[:0], (False, True), 0))
+    assert not any(bound.env.requires_fresh_binding for bound in bounds)
+    assert bounds[0] is bounds[3] is bounds[4]
+    assert bounds[1] is bounds[2] is bounds[5]
+    assert bounds[0] is not bounds[1]
+    for index, bound in ((first, bounds[0]), (other, bounds[1])):
+        # Static extents are in the key already.
+        keyed = index == 1 and not static_shapes
+        assert bool(bound.env.keyed_size_equalities) is keyed
+        assert bool(bound._guarded_input_facts()) is keyed
+    assert set(bounds[0].env.runtime_input_specializations) == set(
+        bounds[1].env.runtime_input_specializations
+    )
+    assert (
+        bounds[1]
+        .env.runtime_input_specializations[_PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY]
+        .same_binding_semantics(
+            bounds[0].env.runtime_input_specializations[
+                _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+            ]
+        )
+    )
+    # The published fact keys the specialization without the load as well:
+    # its call with an empty input binds apart from then on.
+    plain = bounds[0] if first == 0 else bounds[1]
+    assert empty is not plain
+    assert not empty.env.requires_fresh_binding
+
+
+def test_a_masked_kernel_keeps_the_alignment_proof_of_a_live_input() -> None:
+    # The direct affine lowering and the rank-1 recurrences compare a live
+    # example input with the packet signature that the binding recorded.
+    # The extents of zero that a masked kernel keys are guard facts and no
+    # part of that signature: the unchanged input proves its alignment, and
+    # one whose data moved off the alignment after binding does not.
+    table = torch.empty((320, 2048))
+    index = torch.zeros(64, dtype=torch.int32)
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_listed_rows_kernel(False), (table, index))
+    env = bound.env
+    assert env.keyed_size_equalities
+    traced = bound.fake_args[0]
+    with env.use_runtime_arg_values({"w": table, "idx": index}):
+        assert runtime_tensor_has_specialized_alignment(env, traced, 16)
+    moved = torch.empty(320 * 2048 + 1)[1:].view(320, 2048)
+    assert moved.data_ptr() % 16 == 4
+    with env.use_runtime_arg_values({"w": moved, "idx": index}):
+        assert not runtime_tensor_has_specialized_alignment(env, traced, 16)
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_a_masked_kernel_exports_what_a_plain_one_does(static_shapes: bool) -> None:
+    # The exports that relocate a binding's runtime input specializations
+    # know the packet specialization and decline any they do not know: the
+    # dependency-free CuTe export stops, and the structural AOT export has
+    # no way to relocate a classifier of its own.  The extents of zero are
+    # guard facts and add no specialization, so a kernel with a masked load
+    # exports the packet specialization alone, as it does on a tree without
+    # them.
+    args = (torch.empty((320, 2048)), torch.zeros(64, dtype=torch.int32))
+    with mock_cuda_unavailable():
+        bound = cpu_bind(_listed_rows_kernel(static_shapes), args)
+    assert bool(bound.env.keyed_size_equalities) is not static_shapes
+    guards, _key = export_runtime_guards(bound, args)
+    assert [guard[0] for guard in guards] == [
+        _PERSISTENT_VEC_ALIGNMENT_SPECIALIZATION_KEY
+    ]
+    _residues, statements = _input_specializations(bound)
+    assert len(statements) == 1
+
+
+def _graph_static(tensor: torch.Tensor) -> torch.Tensor:
+    """``tensor`` as Inductor's lowering binds an input whose every dim its
+    graph keeps static (``lower_helion_kernel``)."""
+    setattr(tensor, HELION_STATIC_DIMS_ATTR, frozenset(range(tensor.dim())))
+    return tensor
+
+
+@pytest.mark.parametrize(
+    ("static_shapes", "graph_static"),
+    [(True, False), (False, False), (False, True)],
+    ids=["static", "dynamic", "graph-static"],
+)
+def test_a_masked_packet_needs_a_table_that_holds_it(
+    static_shapes: bool, graph_static: bool
+) -> None:
+    # Where its mask fails, the packet of ``_listed_rows`` reads the table's
+    # first elements.  The binding's own launches come with a table that has
+    # rows, by its extents or, with dynamic shapes, by its key, and keep the
+    # packet.  Code that runs without the binding's dispatch guards
+    # (Inductor's render of a dynamic-shape graph) serves calls that the
+    # key does not describe: nothing shows there that the table holds the
+    # packet, whatever its traced extents are, and its loads stay scalar.
+    # That includes a table whose dims the graph keeps static, which the
+    # binding traces as literals: the wrapper can have resized it in place.
+    table = torch.empty((320, 2048))
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            _listed_rows_kernel(static_shapes),
+            (
+                _graph_static(table) if graph_static else table,
+                torch.zeros(64, dtype=torch.int32),
+            ),
+        )
+        config = helion.Config.from_dict(_LISTED_ROWS_CONFIG)
+        own = bound.to_code(config)
+        with bound.env.without_dispatch_guards():
+            unguarded = bound.to_code(config)
+
+    def loads(code: str) -> tuple[int, int]:
+        vloop = _vector_loop(code)
+        return len(_packet_loads(_lane_body(code, vloop))), len(_scalar_loads(vloop))
+
+    assert loads(own) == (1, 0), own
+    assert loads(unguarded) == (0, 1), unguarded
+
+
+def _flagged_rows(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """``table`` in each row that ``flags`` names and zeros in the others.
+    The table's length is specialized, which is all that sizes it."""
+    K = hl.specialize(table.size(0))
+    N = flags.size(0)
+    out = torch.empty([N, K], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        keep = flags[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            table, [None, tile_k], extra_mask=(keep > 0)[:, None]
+        )
+    return out
+
+
+def _flagged_rows_of_two(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """``_flagged_rows`` over the table twice in a row, which the wrapper
+    concatenates: the extent of the copy is a literal that comes from the
+    specialized length."""
+    K = hl.specialize(table.size(0))
+    doubled = torch.cat((table, table))
+    N = flags.size(0)
+    out = torch.empty([N, K], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        keep = flags[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            doubled, [None, tile_k], extra_mask=(keep > 0)[:, None]
+        )
+    return out
+
+
+def _sorted_flagged_rows(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """``_flagged_rows`` with each tile of a row sorted: a sort takes the
+    load's packet from its anchor."""
+    K = hl.specialize(table.size(0))
+    N = flags.size(0)
+    out = torch.empty([N, K], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
+_LANES_OF_FOUR: dict[str, object] = {
+    "block_sizes": [1, 64],
+    "num_threads": [0, 4],
+    "cute_vector_widths": [1, 4],
+}
+_LANES_OF_EIGHT: dict[str, object] = {**_LANES_OF_FOUR, "cute_vector_widths": [1, 8]}
+_SORTED_LANES_OF_SIXTEEN: dict[str, object] = {
+    "block_sizes": [4, 64],
+    "num_threads": [4, 4],
+    "cute_vector_widths": [1, 16],
+}
+
+
+@pytest.mark.parametrize(
+    ("fn", "dtype", "config"),
+    [
+        (_flagged_rows, torch.float16, _LANES_OF_FOUR),
+        (_flagged_rows, torch.int8, _LANES_OF_EIGHT),
+        (_flagged_rows_of_two, torch.float16, _LANES_OF_FOUR),
+    ],
+    ids=["half", "packed-bytes", "half-twice"],
+)
+def test_a_specialized_extent_holds_no_packet_without_dispatch_guards(
+    fn: object, dtype: torch.dtype, config: dict[str, object]
+) -> None:
+    # The table holds its packet by its specialized length alone.  The
+    # binding's own launches come with that length: the cache key fixes it.
+    # The graph that Inductor renders the kernel into guards no specialized
+    # size, so that code serves a shorter table too, and a packet at the
+    # anchor would read past its end: the loads stay scalar.  So do those of
+    # a copy that the wrapper makes, whose extent is a literal that comes
+    # from the specialized length.  That holds for the packed integer of
+    # eight bytes as well.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                fn,
+                backend="cute",
+                static_shapes=False,
+                autotune_effort="none",
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            ),
+            (torch.zeros(64, dtype=dtype), torch.zeros(8, dtype=torch.int32)),
+        )
+        own = bound.to_code(helion.Config.from_dict(config))
+        with bound.env.without_dispatch_guards():
+            unguarded = bound.to_code(helion.Config.from_dict(config))
+
+    def anchored(code: str) -> int:
+        return sum(
+            code.count(f" else {name}.iterator + cutlass.Int32(0) * ")
+            for name in ("table", "doubled")
+        )
+
+    assert anchored(own) == 1, own
+    assert anchored(unguarded) == 0, unguarded
+    assert ".load() if v_1 else cutlass." in unguarded, unguarded
+
+
+@pytest.mark.parametrize("static_shapes", [True, False], ids=["static", "dynamic"])
+def test_sixteen_bytes_under_an_extra_mask_load_behind_it(static_shapes: bool) -> None:
+    # A sort takes its load's packet from the anchor: where the mask fails,
+    # the packet is read at the table's first element.  Sixteen bytes loaded
+    # one at a time behind the mask before the packet of four words, and
+    # under an ``extra_mask`` they still do, with static shapes and without:
+    # the word packet adds no read at a first element.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                _sorted_flagged_rows,
+                backend="cute",
+                static_shapes=static_shapes,
+                autotune_effort="none",
+            ),
+            (torch.zeros(64, dtype=torch.int8), torch.zeros(8, dtype=torch.int32)),
+        )
+        config = helion.Config.from_dict(_SORTED_LANES_OF_SIXTEEN)
+        own = bound.to_code(config)
+        with bound.env.without_dispatch_guards():
+            unguarded = bound.to_code(config)
+
+    for code in (own, unguarded):
+        assert " else table.iterator + cutlass.Int32(0) * " not in code, code
+        assert "cutlass.Uint32.mlir_type" not in code, code
+        assert ".load() if v_1 else cutlass." in code, code
+
+
+def _sorted_rows_of_a_table_sized_by_a_number(
+    flags: torch.Tensor, n: int
+) -> torch.Tensor:
+    """``_sorted_flagged_rows`` over a table that the wrapper sizes by a
+    number argument: ``min(n, 64)`` is the literal 64 in the trace of a
+    larger ``n``."""
+    table = torch.zeros([min(n, 64)], dtype=torch.int8, device=flags.device)
+    N = flags.size(0)
+    out = torch.empty([N, 64], dtype=torch.int8, device=flags.device)
+    for tile_n, tile_k in hl.tile([N, 64]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
+def _sorted_rows_of_a_table_sized_by_an_offset(flags: torch.Tensor) -> torch.Tensor:
+    """``_sorted_flagged_rows`` over a table that the wrapper sizes by the
+    storage offset of its input, which the trace has as the constant 0."""
+    table = torch.zeros(
+        [64 - flags.storage_offset()], dtype=torch.int8, device=flags.device
+    )
+    N = flags.size(0)
+    out = torch.empty([N, 64], dtype=torch.int8, device=flags.device)
+    for tile_n, tile_k in hl.tile([N, 64]):
+        keep = flags[tile_n]
+        kept = hl.load(table, [None, tile_k], extra_mask=(keep > 0)[:, None])
+        out[tile_n, tile_k] = torch.sort(kept, dim=-1).values
+    return out
+
+
+@pytest.mark.parametrize("sized_by", ["number", "number-under-profiler", "offset"])
+def test_sixteen_masked_bytes_read_nothing_where_a_literal_extent_is_not_the_tables(
+    sized_by: str,
+) -> None:
+    # What shows that a tensor holds a packet goes by the extents of the
+    # trace, and with static shapes too those are not the tensor's in every
+    # call that the binding serves.  The table has the literal extent 64 in
+    # the trace of a call that sizes it by the number 128 (under a guard on
+    # the number, or under none where a profiler runs: the trace then
+    # suppresses its guards) and in the trace of a view at offset 0 of its
+    # storage.  The key holds a plain number by its type and an offset not
+    # at all, so the call that makes the table empty shares the binding
+    # (KNOWN_GAPS.md, dispatch-does-not-key-guarded-values).  Sixteen bytes
+    # under an ``extra_mask`` load behind the mask whatever the trace
+    # recorded, so that call reads nothing of its table.
+    backing = torch.zeros(128, dtype=torch.int32)
+    args: tuple[object, ...]
+    empty_table: tuple[object, ...]
+    if sized_by == "offset":
+        fn = _sorted_rows_of_a_table_sized_by_an_offset
+        args, empty_table = (backing[:8],), (backing[64:72],)
+    else:
+        fn = _sorted_rows_of_a_table_sized_by_a_number
+        args, empty_table = (backing[:8], 128), (backing[:8], 0)
+    kernel = helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.TensorOperationInWrapper],
+    )
+    with cpu_render_target():
+        if sized_by == "number-under-profiler":
+            activities = [torch.profiler.ProfilerActivity.CPU]
+            with torch.profiler.profile(activities=activities):
+                bound = kernel.bind(args)
+        else:
+            bound = kernel.bind(args)
+        assert kernel.bind(empty_table) is bound
+        own = bound.to_code(helion.Config.from_dict(_SORTED_LANES_OF_SIXTEEN))
+
+    assert " else table.iterator + cutlass.Int32(0) * " not in own, own
+    assert "cutlass.Uint32.mlir_type" not in own, own
+    assert ".load() if v_1 else cutlass." in own, own
+
+
+def _flagged_rows_of_one_row(table: torch.Tensor, flags: torch.Tensor) -> torch.Tensor:
+    """``_flagged_rows`` over the only row of a table, twice in a row: the
+    wrapper's reshape holds for a table of one row, so a guard of the trace
+    fixes the row count at 1, and the extent of the copy is a literal that
+    comes from it."""
+    K = hl.specialize(table.size(1))
+    row = table.view(K)
+    doubled = torch.cat((row, row))
+    N = flags.size(0)
+    out = torch.empty([N, K], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        keep = flags[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            doubled, [None, tile_k], extra_mask=(keep > 0)[:, None]
+        )
+    return out
+
+
+def test_a_guard_fixed_extent_holds_no_packet_without_guard_facts() -> None:
+    # The copy holds its packet by an extent that comes from a size that a
+    # guard of the trace fixed: the table has one row.  The binding keys the
+    # guard, so its own launches come with it.  The dispatcher of an AOT
+    # dynamic-shape export keys no guard fact: the code of a binding that an
+    # AOT cache holds is generated without them, and there nothing shows
+    # that a tensor holds a packet: not a size that a guard fixed, not a
+    # zero extent that the binding keys, and not a literal extent that comes
+    # from a specialized size either.
+    with mock_cuda_unavailable():
+        kernel = helion.kernel(
+            _flagged_rows_of_one_row,
+            backend="cute",
+            static_shapes=False,
+            autotune_effort="none",
+            ignore_warnings=[helion.exc.TensorOperationInWrapper],
+        )
+        bound = cpu_bind(
+            kernel,
+            (
+                torch.zeros(1, 64, dtype=torch.float16),
+                torch.zeros(8, dtype=torch.int32),
+            ),
+        )
+        specialized = cpu_bind(
+            helion.kernel(
+                _flagged_rows_of_two,
+                backend="cute",
+                static_shapes=False,
+                autotune_effort="none",
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            ),
+            (torch.zeros(64, dtype=torch.float16), torch.zeros(8, dtype=torch.int32)),
+        )
+        config = helion.Config.from_dict(_LANES_OF_FOUR)
+        own = bound.to_code(config)
+        own_specialized = specialized.to_code(config)
+        # As an AOT cache holds a dynamic-shape binding.
+        bound.env.guard_facts_enforced = False
+        specialized.env.guard_facts_enforced = False
+        exported = bound.to_code(config)
+        exported_specialized = specialized.to_code(config)
+
+    anchor = " else doubled.iterator + cutlass.Int32(0) * "
+    assert own.count(anchor) == 1, own
+    assert anchor not in exported, exported
+    assert ".load() if v_1 else cutlass." in exported, exported
+    assert own_specialized.count(anchor) == 1, own_specialized
+    assert anchor not in exported_specialized, exported_specialized
+
+
+def _flagged_rows_of_a_bounded_table(
+    table: torch.Tensor, flags: torch.Tensor
+) -> torch.Tensor:
+    """``_flagged_rows`` over the first 32 elements of a table, twice in a
+    row.  No size is specialized: ``narrow`` holds for a table of 32
+    elements or more, so a guard of the trace bounds the table's length,
+    and the extent of the copy is a literal that comes from it."""
+    head = table.narrow(0, 0, 32)
+    doubled = torch.cat((head, head))
+    N = flags.size(0)
+    out = torch.empty([N, 64], dtype=table.dtype, device=table.device)
+    for tile_n, tile_k in hl.tile([N, 64]):
+        keep = flags[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            doubled, [None, tile_k], extra_mask=(keep > 0)[:, None]
+        )
+    return out
+
+
+@pytest.mark.parametrize(
+    ("fn", "dtype", "config"),
+    [
+        (_flagged_rows_of_a_bounded_table, torch.float16, _LANES_OF_FOUR),
+    ],
+    ids=["half"],
+)
+def test_a_guard_bounded_extent_holds_no_packet_without_the_guards(
+    fn: object, dtype: torch.dtype, config: dict[str, object]
+) -> None:
+    # The copy holds its packet by a literal extent that comes from a size
+    # which a guard of the trace bounds without fixing it: no size is
+    # specialized and no symbol is replaced, so nothing in the trace marks
+    # the literal.  The binding's own launches keep the packet (a shorter
+    # table stops in the wrapper's ``narrow``).  Code that is generated
+    # without the dispatch guards, or without the guard facts, has no proof
+    # that any tensor holds a packet, and loads behind the mask.
+    with mock_cuda_unavailable():
+        bound = cpu_bind(
+            helion.kernel(
+                fn,
+                backend="cute",
+                static_shapes=False,
+                autotune_effort="none",
+                ignore_warnings=[helion.exc.TensorOperationInWrapper],
+            ),
+            (torch.zeros(64, dtype=dtype), torch.zeros(8, dtype=torch.int32)),
+        )
+        env = bound.env
+        assert not env.specialized_vars
+        assert not env.shape_env.replacements
+        own = bound.to_code(helion.Config.from_dict(config))
+        with env.without_dispatch_guards():
+            unguarded = bound.to_code(helion.Config.from_dict(config))
+        env.guard_facts_enforced = False
+        exported = bound.to_code(helion.Config.from_dict(config))
+
+    anchor = " else doubled.iterator + cutlass.Int32(0) * "
+    assert own.count(anchor) == 1, own
+    for code in (unguarded, exported):
+        assert anchor not in code, code
+        assert ".load() if v_1 else cutlass." in code, code
+
+
+def _listed_rows_of_two(
+    w: torch.Tensor, w2: torch.Tensor, idx: torch.Tensor
+) -> torch.Tensor:
+    """``_listed_rows`` over two tables that the wrapper concatenates."""
+    K = hl.specialize(w.size(1))
+    table = torch.cat([w, w2])
+    M = table.size(0)
+    N = idx.size(0)
+    out = torch.empty([N, K], dtype=w.dtype, device=w.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        rows = idx[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            table, [rows, tile_k], extra_mask=(rows < M)[:, None]
+        )
+    return out
+
+
+def _listed_rows_of_a_scratch(
+    w: torch.Tensor, idx: torch.Tensor, n: int
+) -> torch.Tensor:
+    """``_listed_rows`` over a table of ``n`` rows that the wrapper makes."""
+    K = hl.specialize(w.size(1))
+    table = torch.zeros([n, K], dtype=w.dtype, device=w.device)
+    N = idx.size(0)
+    out = torch.empty([N, K], dtype=w.dtype, device=w.device)
+    for tile_n, tile_k in hl.tile([N, K]):
+        rows = idx[tile_n]
+        out[tile_n, tile_k] = hl.load(
+            table, [rows, tile_k], extra_mask=(rows < n)[:, None]
+        )
+    return out
+
+
+def _wrapper_table_loads(
+    fn: object, static_shapes: bool, *args: object
+) -> tuple[int, int]:
+    """The packet and the scalar loads of the wrapper's table."""
+    code = _generate(
+        helion.kernel(
+            fn,
+            backend="cute",
+            static_shapes=static_shapes,
+            autotune_effort="none",
+            ignore_warnings=[helion.exc.TensorOperationInWrapper],
+        ),
+        args,
+        **_LISTED_ROWS_CONFIG,
+    )
+    vloop = _vector_loop(code)
+    return len(_packet_loads(_lane_body(code, vloop))), len(_scalar_loads(vloop))
+
+
+@pytest.mark.parametrize(
+    ("rows", "loads"), [((320, 320), (1, 0)), ((0, 320), (1, 0)), ((0, 0), (0, 1))]
+)
+def test_a_concatenation_holds_elements_where_an_input_does(
+    rows: tuple[int, int], loads: tuple[int, int]
+) -> None:
+    # The wrapper's table has the rows of both inputs.  Its extent is the sum
+    # of theirs, which the binding's key settles with dynamic shapes: the
+    # table keeps its packet unless both inputs come without rows.
+    args = (
+        torch.empty((rows[0], 2048)),
+        torch.empty((rows[1], 2048)),
+        torch.zeros(64, dtype=torch.int32),
+    )
+    assert _wrapper_table_loads(_listed_rows_of_two, False, *args) == loads
+
+
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_a_table_sized_by_an_argument_keeps_scalar_loads(static_shapes: bool) -> None:
+    # The table has ``n`` rows, and ``n`` is an argument that the binding's
+    # key does not hold: a call may pass zero, and a packet would then read
+    # the first element of a table without rows.  Its loads stay scalar.
+    args = (torch.empty((320, 2048)), torch.zeros(64, dtype=torch.int32), 320)
+    loads = _wrapper_table_loads(_listed_rows_of_a_scratch, static_shapes, *args)
+    assert loads == (0, 1)
+
+
 def test_dynamic_shapes_keep_scalar_loads() -> None:
     # Without static shapes the mask bounds are symbolic: the uniformity
     # proof needs literal bounds and the site keeps its scalar loads.
@@ -457,3 +1160,31 @@ def test_device_loop_extra_mask_matches_reference() -> None:
     )
     keep = (torch.arange(1024, device=CUDA_DEVICE) < 512)[None, :]
     torch.testing.assert_close(out, torch.where(keep, x, 0.0), rtol=0, atol=0)
+
+
+@pytest.mark.cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("static_shapes", [True, False])
+def test_listed_rows_of_a_table_match_reference(static_shapes: bool) -> None:
+    # Every other listed row is padding; with a table that has no rows all
+    # of them are, and the kernel reads nothing from it (its packet read the
+    # first element of the empty table: an illegal address).  One kernel
+    # serves the three tables: with dynamic shapes the table without rows
+    # comes after one of 320, whose size residues it shares.
+    torch.manual_seed(0)
+    kernel = helion.kernel(
+        _listed_rows,
+        backend="cute",
+        static_shapes=static_shapes,
+        config=helion.Config.from_dict(_LISTED_ROWS_CONFIG),
+    )
+    for rows in (300, 320, 0):
+        w = torch.randn(rows, 2048, device=CUDA_DEVICE)
+        idx = torch.full((64,), rows, device=CUDA_DEVICE, dtype=torch.int32)
+        expected = torch.zeros(64, 2048, device=CUDA_DEVICE)
+        if rows:
+            idx[0::2] = torch.randint(
+                0, rows, (32,), device=CUDA_DEVICE, dtype=torch.int32
+            )
+            expected[0::2] = w[idx[0::2].long()]
+        assert torch.equal(kernel(w, idx), expected), rows

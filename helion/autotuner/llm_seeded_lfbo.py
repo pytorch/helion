@@ -23,8 +23,10 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from .. import exc
+from .._dist_utils import all_gather_object
 from .base_search import BaseSearch
 from .base_search import PopulationBasedSearch
+from .benchmark_provider import _materialize_multi_shape_config
 from .benchmark_provider import _MultiShapeAutotuneArgs
 from .effort_profile import QUICK_LLM_SEARCH_DEFAULTS
 from .llm.transport import DEFAULT_REQUEST_TIMEOUT_S
@@ -52,6 +54,8 @@ _AGGREGATED_METRIC_FIELDS = (
     "num_compile_failures",
     "num_worker_failures",
     "num_isolated_rebenchmark_timeouts",
+    "num_worker_job_exceptions",
+    "num_isolated_rebenchmark_exceptions",
     "num_accuracy_failures",
     "num_successful_candidate_measurements",
     "num_unique_sources",
@@ -277,6 +281,154 @@ class LLMSeededSearch(BaseSearch):
                 "from the LLM stage."
             )
 
+    def _second_stage_left_seed_untimed(
+        self, second_stage_search: BaseSearch, llm_seed_config: Config | None
+    ) -> bool:
+        """Whether stage 2 was handed ``llm_seed_config`` and did not time
+        it: a config can be legal with options the stage has no coordinate
+        for, and its transfer onto the stage's flat fields then raises or
+        yields another config
+        (``PopulationBasedSearch.untimed_best_available_seeds``)."""
+        if (
+            llm_seed_config is None
+            or not self._second_stage_supports_best_available_handoff
+        ):
+            return False
+        seeded_search = cast("PopulationBasedSearch", second_stage_search)
+        return any(
+            config is llm_seed_config
+            for config in seeded_search.untimed_best_available_seeds
+        )
+
+    def _select_between_stages(
+        self,
+        llm_search: LLMGuidedSearch | None,
+        llm_seed_config: Config,
+        second_stage_search: BaseSearch,
+        best_config: Config | None,
+    ) -> tuple[bool, float, str]:
+        """For a seed stage 2 did not time: whether the hybrid returns the
+        LLM stage's config, the reading of the config it returns, and what
+        decided, for the log.
+
+        Where stage 2 found no config that is the LLM stage's, with that
+        stage's reading. Otherwise the two stages' configs are timed here,
+        in one batch on this search's own benchmark provider. The stages'
+        own readings do not compare: stage 2 may have moved to the CUDA
+        activity trace (``PopulationBasedSearch.traces_candidates``), whose
+        readings leave out the launch latency of the LLM stage's event
+        readings. The faster config of the batch is returned with its
+        reading there, and a config the batch does not read loses to one it
+        reads. Where it reads neither, each config keeps the reading of its
+        own stage and stage 2's stays, unless the batch rejected that one:
+        for what it computes or generates, or with an error (see below).
+        Then the LLM stage's config is returned where the batch did not
+        reject it as well. Where it did, each config passed its own stage
+        and neither its latest check, and the search has found no config
+        (``NoConfigFound``).
+
+        Under a process group every rank selects the same config: the
+        readings are the same on every rank, and a config is rejected where
+        any rank's batch rejected it. A config that comes back on its
+        stage's reading keeps what that stage measured for it over several
+        shapes (``_stage_measurement``)."""
+        llm_perf = self._finite_perf(llm_search)
+        llm_stage_reading = math.inf if llm_perf is None else llm_perf
+        if best_config is None:
+            return True, llm_stage_reading, "the stage having found none"
+        llm_measured = self._stage_measurement(llm_seed_config)
+        stage_measured = self._stage_measurement(best_config)
+        llm_result, stage_result = self.benchmark_batch(
+            [llm_seed_config, best_config],
+            desc="Comparing the two stages' configs",
+            raise_if_no_viable_config=False,
+        )
+        if llm_result.perf < stage_result.perf:
+            return True, llm_result.perf, "on a timing of the two"
+        if math.isfinite(stage_result.perf):
+            return False, stage_result.perf, "on a timing of the two"
+        # Neither was read. A config the batch never tried or that did not
+        # finish there ("skipped", "timeout") keeps what its stage found. A
+        # config the batch rejected does not, and "error" is a rejection
+        # with the two statuses that say so: a failed accuracy check comes
+        # back as "error" from a provider that does not settle configs by
+        # their generated source (``LocalBenchmarkProvider`` under a backend
+        # that does not deduplicate sources), and a config that raised when
+        # it ran here is no more to be returned than one that computed
+        # something else. A provider that joins several shapes
+        # (``MultiShapeBenchmarkProvider``) says "error" for a config that
+        # any shape did not read, and "timeout" where a shape timed out,
+        # whatever another shape found: its per-shape statuses tell, and a
+        # config that one shape rejected is rejected.
+        rejected = ("accuracy_error", "source_rejected", "error")
+        # The ranks of a process group have to select alike. They are here
+        # together: the provider gives every rank one reading of a config
+        # (``sync_object``) and none where a rank failed. Their statuses
+        # differ, though: a config whose code one rank could not generate
+        # is an "error" there and a "peer_compilation_fail" on the others.
+        # So a config counts as rejected where any rank's batch rejected it
+        # (one rank's "timeout" is a "peer_compilation_fail" on the others
+        # as well, and no rejection on any).
+        views = all_gather_object(
+            tuple(
+                result.status in rejected
+                or any(status in rejected for status in result.per_shape_statuses)
+                for result in (llm_result, stage_result)
+            ),
+            process_group_name=self.kernel.env.process_group_name,
+        )
+        llm_rejected = any(view[0] for view in views)
+        stage_rejected = any(view[1] for view in views)
+        if not stage_rejected:
+            self._keep_stage_measurement(stage_measured)
+            return (
+                False,
+                second_stage_search.best_perf_so_far,
+                "a timing of the two having read neither",
+            )
+        if not llm_rejected:
+            self._keep_stage_measurement(llm_measured)
+            return (
+                True,
+                llm_stage_reading,
+                "a timing of the two having read neither and rejected the stage's",
+            )
+        self.log(
+            f"{self.second_stage_algorithm} did not time the LLM stage's best "
+            "config as it was given, and a timing of the two stages' configs "
+            f"rejected both (the LLM stage's: {llm_result.status}, the "
+            f"stage's own best: {stage_result.status})"
+        )
+        raise exc.NoConfigFound
+
+    def _stage_measurement(
+        self, config: Config
+    ) -> dict[str, tuple[tuple[float, ...], float, tuple[str, ...]]]:
+        """What a stage measured for ``config`` over several shapes, under
+        its key in the measurements the stages and this search share. Empty
+        for a search of one shape.
+
+        ``MultiShapeBenchmarkProvider`` writes each config it runs into
+        those measurements, one it does not read as well, over what a stage
+        left there, and the search's caller reads the entry of the config
+        that comes back (``has_valid_measurement``). A config the hybrid
+        returns on its stage's reading therefore gets its stage's entry
+        back (``_keep_stage_measurement``)."""
+        if not isinstance(self.args, _MultiShapeAutotuneArgs):
+            return {}
+        key = repr(_materialize_multi_shape_config(self.kernel.config_spec, config))
+        measured = self.args.measurements.get(key)
+        return {} if measured is None else {key: measured}
+
+    def _keep_stage_measurement(
+        self,
+        measured: dict[str, tuple[tuple[float, ...], float, tuple[str, ...]]],
+    ) -> None:
+        """Put a stage's measurement of a config back
+        (``_stage_measurement``)."""
+        if isinstance(self.args, _MultiShapeAutotuneArgs):
+            self.args.measurements.update(measured)
+
     @staticmethod
     def _finite_perf(search: BaseSearch | None) -> float | None:
         """Return a search's best perf when finite, else None for reporting."""
@@ -297,6 +449,10 @@ class LLMSeededSearch(BaseSearch):
             f"with {self.llm_configs_per_round} configs/round"
         )
         llm_search = self._make_llm_search()
+        # Its config seeds stage 2, which times it again and simplifies what
+        # it selects itself. (A config stage 2 does not time comes back from
+        # the hybrid as this stage measured it.)
+        llm_search._simplifies_selected_config = False
         llm_start = time.perf_counter()
         try:
             llm_seed_config = llm_search.autotune(skip_cache=True)
@@ -335,7 +491,14 @@ class LLMSeededSearch(BaseSearch):
         try:
             best_config = second_stage_search.autotune(skip_cache=self._skip_cache)
         except exc.NoConfigFound:
-            if not isinstance(self.args, _MultiShapeAutotuneArgs):
+            # A stage that found no config and did not time the seed says
+            # nothing about the seed, which the hybrid then returns
+            # (``_autotune``).
+            if not isinstance(
+                self.args, _MultiShapeAutotuneArgs
+            ) and not self._second_stage_left_seed_untimed(
+                second_stage_search, llm_seed_config
+            ):
                 raise
             best_config = None
         if isinstance(self.args, _MultiShapeAutotuneArgs) and not math.isfinite(
@@ -352,8 +515,15 @@ class LLMSeededSearch(BaseSearch):
         llm_wall_time: float,
         second_stage_search: BaseSearch,
         second_stage_wall_time: float,
+        *,
+        seed_untimed: bool = False,
     ) -> None:
-        """Merge per-stage timing and autotune metrics into the hybrid summary."""
+        """Merge per-stage timing and autotune metrics into the hybrid summary.
+
+        ``seed_untimed``: stage 2 did not time the LLM stage's config
+        (``_second_stage_left_seed_untimed``); the caller then selects
+        between the stages and sets the reading of the config it returns
+        (``_select_between_stages``)."""
 
         llm_metrics = llm_search._autotune_metrics if llm_search else None
         second_stage_metrics = second_stage_search._autotune_metrics
@@ -361,9 +531,15 @@ class LLMSeededSearch(BaseSearch):
         llm_perf = self._finite_perf(llm_search)
         second_stage_perf = self._finite_perf(second_stage_search)
         performance_unit = self.performance_unit
+        second_stage_traced = (
+            isinstance(second_stage_search, PopulationBasedSearch)
+            and second_stage_search.traces_candidates
+        )
 
         self.hybrid_stage_breakdown = {
-            "used_llm_seed": llm_seed_config is not None,
+            # (False as well for a seed stage 2 did not time as it was
+            # given, option for option)
+            "used_llm_seed": llm_seed_config is not None and not seed_untimed,
             "objective_unit": performance_unit,
             "llm_seed_objective": llm_perf,
             "llm_seed_perf_ms": llm_perf if performance_unit == "ms" else None,
@@ -381,6 +557,9 @@ class LLMSeededSearch(BaseSearch):
             ),
             "second_stage_time_s": second_stage_wall_time,
             "second_stage_configs_tested": second_stage_tested,
+            # the second stage's objective is a kernel duration from the CUDA
+            # activity trace; the LLM stage's is always a CUDA-event reading
+            "second_stage_traced": second_stage_traced,
         }
 
         # Aggregate metrics from both stages
@@ -392,9 +571,20 @@ class LLMSeededSearch(BaseSearch):
                 + getattr(second_stage_metrics, field),
             )
 
+        # A second stage that moved to the trace timer
+        # (``PopulationBasedSearch.traces_candidates``) timed the seed again
+        # and reads every config without the launch latency the LLM stage's
+        # CUDA-event readings carry: the best of the two stages is then the
+        # second stage's, not the lower number. (Where stage 2 did not time
+        # the seed, the caller sets the reading of the config it returns.)
+        stages = (
+            (second_stage_search,)
+            if second_stage_traced
+            else (llm_search, second_stage_search)
+        )
         candidate_best = [
             stage.best_perf_so_far
-            for stage in (llm_search, second_stage_search)
+            for stage in stages
             if stage is not None and math.isfinite(stage.best_perf_so_far)
         ]
         self.best_perf_so_far = min(candidate_best) if candidate_best else math.inf
@@ -416,14 +606,41 @@ class LLMSeededSearch(BaseSearch):
             self._run_second_stage(llm_seed_config, llm_search)
         )
 
+        # A seed stage 2 did not time was timed by the LLM stage alone: the
+        # hybrid then selects between the stages itself.
+        seed_untimed = self._second_stage_left_seed_untimed(
+            second_stage_search, llm_seed_config
+        )
         self._finalize_stage_metrics(
             llm_search,
             llm_seed_config,
             llm_wall_time,
             second_stage_search,
             second_stage_wall_time,
+            seed_untimed=seed_untimed,
         )
+        if seed_untimed:
+            assert llm_seed_config is not None
+            selects_llm_config, self.best_perf_so_far, decided = (
+                self._select_between_stages(
+                    llm_search, llm_seed_config, second_stage_search, best_config
+                )
+            )
+            self.log(
+                f"{self.second_stage_algorithm} did not time the LLM stage's "
+                "best config as it was given; selecting "
+                + ("that config" if selects_llm_config else "the stage's own best")
+                + f", {decided}"
+            )
+            if selects_llm_config:
+                return llm_seed_config
         if best_config is not None:
+            # Stage 2 also says which config its kernel was measured under
+            # (it can return a simpler config of it), so this search's
+            # "selected" trace event joins the stage's trial rows.
+            self._selected_config_measured_as = (
+                second_stage_search._selected_config_measured_as
+            )
             return best_config
         if llm_seed_config is not None:
             return llm_seed_config

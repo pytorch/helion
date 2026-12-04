@@ -12,7 +12,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shlex
 import signal
 import stat
 import subprocess
@@ -88,6 +87,15 @@ def _claim(user: str, gpus: list[int], expires: float, created: float = NOW - 10
 # Files the tests create "as" another account, by (device, inode); everything
 # else belongs to "me".
 FAKE_OWNERS: dict[tuple[int, int], str] = {}
+
+
+@pytest.fixture(autouse=True)
+def isolate_gpu_masks(monkeypatch):
+    # CI may pin an MI350 through HIP and ROCr. These tests have synthetic
+    # inventories; keep real AMD devices hidden from their subprocesses.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("GPU_DEVICE_ORDINAL", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "")
 
 
 @pytest.fixture
@@ -1426,10 +1434,15 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
     # claim lifetime and pytest subprocesses without importing a GPU runtime.
     devices = _gpus()[:4]
     for device in devices:
+        if fail:
+            device.backend = "rocm"
         device.processes.clear()
         device.memory_used_mib = 116
         device.utilization = 0.0
     monkeypatch.setattr(gpu_board, "sample_gpus", lambda *a, **kw: devices)
+    monkeypatch.setattr(
+        gpu_board, "visible_rocm_indices", lambda gpus, **kw: [g.index for g in gpus]
+    )
     monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setenv("PYTEST_ADDOPTS", "-n2")
     monkeypatch.setenv("HELION_TEST_SHARD", "3/4")
@@ -1439,6 +1452,7 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
         "import json, os\nfrom pathlib import Path\nimport pytest\n"
         "def test_visible_devices(request):\n"
         "    assert os.environ['CUDA_VISIBLE_DEVICES'] == '0,1,2,3'\n"
+        f"    if {fail!r}: assert os.environ['ROCR_VISIBLE_DEVICES'] == 'GPU-aaa,GPU-bbb,GPU-ccc,GPU-ddd'\n"
         "    assert 'HELION_TEST_SHARD' not in os.environ\n"
         "    assert not hasattr(request.config, 'workerinput')\n"
         f"    claims = list(Path({str(board / 'claims')!r}).glob('*.json'))\n"
@@ -1486,6 +1500,23 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
     assert len(rows) == 1 + int(fail)
     assert len({row["pid"] for row in rows}) == len(rows)
     assert gpu_board.load_claims(gpu_board.BoardDir(board)) == []
+
+
+def test_python_without_pytest_stops_before_any_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
+    monkeypatch.setattr(
+        run_tests, "PYTEST_MODULES", ("pytest", "helion_no_such_module")
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a Python without a module pytest needs must stop before any job")
+
+    monkeypatch.setattr(run_tests.Runner, "run", unexpected)
+    with pytest.raises(SystemExit) as stop:
+        run_tests.main(["--backend", "triton", "--lane", "cpu"])
+    assert str(stop.value).startswith(
+        f"run_tests: {sys.executable} cannot import helion_no_such_module:"
+    )
 
 
 def test_multi_gpu_refuses_one_busy_device_before_starting_jobs(
@@ -2351,50 +2382,22 @@ def test_main_cleared_pyargs_still_rejects_missing_paths(tmp_path, monkeypatch, 
         )
 
 
-def test_review_cpu_examples_build_only_cpu_jobs(tmp_path, monkeypatch):
-    prompt = _load("autoreview").build_review_prompt(False)
-    examples = [
-        shlex.split(line)[1:]
-        for line in prompt.splitlines()
-        if line.startswith("scripts/run_tests.py ")
-    ]
-    assert len(examples) == 2
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
-    monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
-
-    def unexpected(*args, **kwargs):
-        pytest.fail("review CPU examples must not discover or claim GPUs")
-
-    for name in ("sample_gpus", "claim_gpus", "pick_and_claim", "hold_claim"):
-        monkeypatch.setattr(gpu_board, name, unexpected)
-    observed = []
-
-    def capture_jobs(self, jobs, quiet=False):
-        observed.extend(jobs)
-        return {job.name: run_tests.JobResult(job, 0, 0) for job in jobs}
-
-    monkeypatch.setattr(run_tests.Runner, "run", capture_jobs)
-    monkeypatch.setattr(run_tests, "summarize", lambda *args: ("mocked CPU jobs", 0))
-    for argv in examples:
-        args = run_tests.parse_args(argv)
-        assert not args.gpus and not args.force and not args.no_board
-        assert len(args.paths) == 1 and args.paths[0].startswith("test/")
-        assert args.extra in (["-n", "2"], ["-n", "0"])
-        assert run_tests.main(argv) == 0
-    assert [(job.backend, job.lane) for job in observed] == [
-        ("triton", "cpu"),
-        ("cute", "cpu"),
-        ("pallas-interpret", "serial"),
-    ]
-    assert all(job.gpu is None for job in observed)
-    assert all(job.env["CUDA_VISIBLE_DEVICES"] == "" for job in observed)
-
-
 def test_no_board_needs_explicit_gpus(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     with pytest.raises(SystemExit):
         run_tests.parse_args(["--no-board", "-n", "1"])
     assert run_tests.parse_args(["--no-board", "--gpus", "3"]).gpus == ["3"]
+
+
+def test_no_board_ignores_stray_hip_mask_without_kfd(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_board, "KFD", tmp_path / "absent")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    args = run_tests.parse_args(["--no-board"])
+    assert run_tests.explicit_gpus(args) == ["3"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(SystemExit):
+        run_tests.parse_args(["--no-board"])
 
 
 def test_explicit_gpus_from_the_environment(monkeypatch):
@@ -2647,6 +2650,7 @@ def test_cpu_lane_does_not_discover_or_claim_gpus(tmp_path, monkeypatch):
 
 
 def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
+    monkeypatch.setattr(gpu_board, "sample_rocm", lambda owner_of: None)
     # It answers in a fraction of a second, but took 20 while a thousand
     # test workers started; a call that times out says nothing about the GPUs.
     calls = []
@@ -2708,6 +2712,99 @@ def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
     ):
         monkeypatch.setattr(subprocess, "run", raises(error))
         assert gpu_board.sample_gpus() is None
+
+
+def test_sample_rocm_joins_kfd_gpu_ids_to_drm_and_processes(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu_board, "_nvidia_smi", lambda *args: "")
+    kfd, drm = tmp_path / "kfd", tmp_path / "drm"
+    monkeypatch.setattr(gpu_board, "KFD", kfd)
+    monkeypatch.setattr(gpu_board, "DRM", drm)
+    cpu = kfd / "topology/nodes/0"
+    cpu.mkdir(parents=True)
+    (cpu / "gpu_id").write_text("0")
+    for node, gpu_id, minor in [(10, 28, 130), (2, 19, 129)]:
+        path = kfd / f"topology/nodes/{node}"
+        path.mkdir()
+        (path / "gpu_id").write_text(str(gpu_id))
+        (path / "properties").write_text(
+            f"drm_render_minor {minor}\nunique_id {node}\n"
+        )
+        card = drm / f"renderD{minor}/device"
+        card.mkdir(parents=True)
+        (card / "mem_info_vram_used").write_text(str(8 << 20))
+        (card / "mem_info_vram_total").write_text(str(512 << 20))
+        (card / "gpu_busy_percent").write_text("7")
+    process = kfd / "proc/1234"
+    queue = process / "queues/0"
+    queue.mkdir(parents=True)
+    (queue / "gpuid").write_text("19")
+    (process / "vram_28").write_text("64")
+    gpus = gpu_board.sample_gpus(samples=2, interval=0, owner_of=lambda pid: str(pid))
+    assert [(g.index, g.uuid, g.processes) for g in gpus] == [
+        (0, "GPU-0000000000000002", {"1234": 1}),
+        (1, "GPU-000000000000000a", {"1234": 1}),
+    ]
+    assert (gpus[0].memory_used_mib, gpus[0].memory_total_mib, gpus[0].utilization) == (
+        8,
+        512,
+        7,
+    )
+    (drm / "renderD129/device/gpu_busy_percent").unlink()
+    with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state"):
+        gpu_board.sample_gpus()
+
+
+def test_rocm_hip_ordinals_are_relative_to_the_visible_rocr_inventory(monkeypatch):
+    gpus = [replace(g, backend="rocm") for g in _gpus()]
+    listing = "  Uuid: GPU-ddd\n  Uuid: GPU-bbb\n"
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, listing)
+    )
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == [1]
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=False) == [3, 1]
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == []
+
+
+def test_runner_binds_the_uuid_sampled_when_the_board_claims(board, monkeypatch):
+    for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising=False)
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    snapshots = iter([devices, [replace(devices[0], uuid="GPU-abc"), devices[1]]])
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args: next(snapshots))
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *args, **kw: [0])
+    mapping = {}
+    with contextlib.ExitStack() as stack:
+        selected = run_tests.acquire_gpus(
+            run_tests.parse_args([]), "test", stack, rocr_uuids=mapping
+        )
+        assert selected == ["0"]
+        assert mapping["0"] == "GPU-abc"
+
+
+def test_multi_gpu_checks_the_resolved_hip_mask_before_claiming(monkeypatch):
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda: devices)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    args = run_tests.parse_args(["--backend", "triton", "--multi-gpu", "--lane", "gpu"])
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *a, **kw: [0])
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="at least two GPUs"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
+    monkeypatch.setattr(
+        gpu_board,
+        "visible_rocm_indices",
+        raises(gpu_board.GpuDiscoveryError("rocminfo timed out")),
+    )
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="GPU discovery failed: rocminfo timed out"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
 
 
 def raises(error):
@@ -3111,6 +3208,18 @@ def test_multi_gpu_default_count():
     )
 
 
+def _write_pid_source(path: Path) -> str:
+    """Statements that write the running process's pid to ``path`` for a
+    reader that waits for ``path`` to exist: through a file renamed into
+    place, as ``write_text`` creates ``path`` before it writes the pid, and
+    a process retired in between leaves it empty. Needs ``os`` and ``Path``."""
+    temp = path.with_name(f"{path.name}.tmp")
+    return (
+        f"Path({str(temp)!r}).write_text(str(os.getpid())); "
+        f"os.replace({str(temp)!r}, {str(path)!r})"
+    )
+
+
 @pytest.mark.slow
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux per-job orphan adoption")
 @pytest.mark.parametrize("mode", ["exit", "detached", "cancel", "exception"])
@@ -3129,7 +3238,7 @@ import os, signal, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 parent = os.getppid()
-Path({str(child_file)!r}).write_text(str(os.getpid()))
+{_write_pid_source(child_file)}
 deadline = time.monotonic() + 20
 while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     if not Path(f'/proc/{{parent}}').exists():
@@ -3308,7 +3417,7 @@ while not Path({str(child)!r}).exists():
     second = f"""
 import os, time
 from pathlib import Path
-Path({str(child)!r}).write_text(str(os.getpid()))
+{_write_pid_source(child)}
 deadline = time.monotonic() + 20
 while not Path({str(release)!r}).exists() and time.monotonic() < deadline:
     time.sleep(0.01)
@@ -3365,7 +3474,7 @@ def test_runner_log_close_failure_retires_started_job(
     job_log = tmp_path / "close-error.log"
     source = (
         "import os,time; from pathlib import Path; "
-        f"Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(30)"
+        f"{_write_pid_source(pid_file)}; time.sleep(30)"
     )
     job = run_tests.Job(
         "close-error",

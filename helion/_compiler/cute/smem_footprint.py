@@ -34,8 +34,9 @@ range has a trip for some values of its bounds that the enclosing code allows
 (static bounds, or the kernel's runtime scalar arguments, which the enclosing
 loops may already bound: ``range(r, 0)`` never runs inside ``range(0, r)``),
 the persistent loop over a static, nonempty set of virtual program ids (block
-0 runs its first), the lesser branch of an ``if`` (a read counts when both
-branches make it), and every branch of the root dispatch of a multi-root
+0 runs its first), the body of an unchanged nonempty phase's PID range
+guard (some CTA executes it), the lesser branch of another ``if`` (a read counts
+when both branches make it), and every branch of the root dispatch of a multi-root
 launch whose roots all get blocks (``RootDispatch``); a ``while`` body, a loop
 over other runtime bounds or under a runtime test, the code after a statement
 that may ``return``, and the greater branch count in ``high`` only, as does an
@@ -51,6 +52,16 @@ loads, nor does a read of a view's size or layout (``cute.size``, ``.shape``),
 nor an assignment to names nothing reads, which it drops with its loads.  A
 load the compiler folds counts all the same: one of storage nothing stores to,
 or whose value folds away (``x * 0``); generated code writes neither.
+The stage of a pipelined resident reduction (``resident_reductions``) is
+read in its row loops, whose range is built from the block index: a read the
+walk cannot show, in loops that run for every block with rows.  The
+per-block check counts such a stage in ``low`` all the same
+(``resident_stages``: an allocation bound to a name that a
+``_cute_resident_copy_async`` fills, unless every such copy sits in code
+that the compiler drops with the stage: a loop without a trip, or the branch
+that a test over static integers never takes, which is what a static row
+range without a row leaves of the stage's prologue and its row loop); the
+spread pad's bounds leave it out, as before.
 ``high`` is ``None`` as soon as an allocation it cannot size may be traced (a
 size it cannot evaluate, storage the DSL's ``SmemAllocator`` or the dynamic
 base reserves, an unrolled trip count it cannot read).  The
@@ -80,15 +91,22 @@ from typing import TYPE_CHECKING
 from typing import cast
 
 from ... import exc
+from ..ast_read_writes import binding_field
+from ..ast_read_writes import binding_names
+from ..ast_read_writes import binding_targets
+from ..ast_read_writes import target_leaves
+from ..ast_read_writes import target_names
 from ..compile_environment import CompileEnvironment
 from ..program_id import ForEachProgramID
 from ..program_id import L2GroupingProgramIDs
+from ..program_id import PersistentPhase
 from ..program_id import PersistentProgramIDs
 from . import target_facts
 from ._ast_pass_utils import call_path
 from ._ast_pass_utils import callee_name
 from ._ast_pass_utils import is_staged_loop
 from ._ast_pass_utils import is_trace_time_test
+from ._ast_pass_utils import scalar_warp_combiner
 from .reduce_call import ReduceScope
 from .reduce_call import shared_columns_elements
 from .reduce_routing import use_interleaved_shared_reduce
@@ -138,6 +156,10 @@ _OPAQUE_SMEM_CALLS = frozenset(
     }
 )
 
+# The device helper that fills the stage of a pipelined resident reduction
+# (``resident_reductions``): its second argument is a stage tensor.
+_RESIDENT_STAGE_COPY = "_cute_resident_copy_async"
+
 # The integer casts generated code wraps sizes and loop bounds in.
 _INTEGER_CASTS = frozenset({("cutlass", "Int32"), ("cutlass", "Int64")})
 
@@ -153,10 +175,6 @@ _TRIP_NEUTRAL_KEYWORDS = frozenset(
         "at_least_once",
     }
 )
-
-# List methods that change a list's length (a name bound to a list literal
-# keeps the literal's length only while none of them is called on it).
-_RESIZING_METHODS = frozenset({"append", "extend", "insert", "pop", "remove", "clear"})
 
 # The grouped-reduce dispatchers by the name generated code calls them by.
 _REDUCE_SCOPES: dict[str, ReduceScope] = {scope.value: scope for scope in ReduceScope}
@@ -483,47 +501,163 @@ def _literal_length(node: ast.expr) -> int | None:
     return None
 
 
+def _integer_list_position(expr: ast.expr, inductions: frozenset[str]) -> bool:
+    """A flat position of a register-tile list. Only arithmetic on Python
+    integers and unmodified constexpr induction variables rules out a slice."""
+    pending = [expr]
+    while pending:
+        part = pending.pop()
+        if isinstance(part, ast.Constant) and type(part.value) is int:
+            continue
+        if isinstance(part, ast.Name) and part.id in inductions:
+            continue
+        if isinstance(part, ast.BinOp) and isinstance(part.op, (ast.Add, ast.Mult)):
+            pending.extend((part.left, part.right))
+            continue
+        return False
+    return True
+
+
+# These generated statements have no hidden, string-valued bindings such
+# as a match capture, an import alias, or an exception handler's name.
+_EXPLICIT_BINDINGS = (
+    ast.Assign,
+    ast.Assert,
+    ast.AnnAssign,
+    ast.AugAssign,
+    ast.For,
+    ast.If,
+    ast.While,
+    ast.With,
+    ast.Expr,
+    ast.Return,
+    ast.Delete,
+    ast.Break,
+    ast.Continue,
+    ast.Pass,
+)
+
+
+def _sequence_uses(
+    statements: Iterable[ast.AST],
+) -> Iterator[tuple[ast.AST, frozenset[str], frozenset[str]]]:
+    """Visit expressions with the literal assignments that dominate their
+    statement. A binding inside a conditional or loop cannot escape it."""
+    blocks = [(iter(statements), frozenset[str](), frozenset[str]())]
+    while blocks:
+        stream, before, inductions = blocks[-1]
+        stmt = next(stream, None)
+        if stmt is None:
+            blocks.pop()
+            continue
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and _literal_length(stmt.value) is not None
+        ):
+            blocks[-1] = (stream, before | {stmt.targets[0].id}, inductions)
+        pending = [stmt]
+        while pending:
+            node = pending.pop()
+            yield node, before, inductions
+            if isinstance(node, _REPEATED_NODES):
+                continue
+            for field, value in ast.iter_fields(node):
+                if isinstance(value, list) and value and isinstance(value[0], ast.stmt):
+                    inside = inductions
+                    if (
+                        field == "body"
+                        and isinstance(node, ast.For)
+                        and isinstance(node.target, ast.Name)
+                        and isinstance(node.iter, ast.Call)
+                        and call_path(node.iter.func) == ("cutlass", "range_constexpr")
+                        and all(
+                            node.target.id not in binding_names(child)
+                            for child in node.body
+                        )
+                    ):
+                        inside = inductions | {node.target.id}
+                    blocks.append((iter(value), before, inside))
+                elif isinstance(value, list):
+                    pending.extend(
+                        child for child in value if isinstance(child, ast.AST)
+                    )
+                elif isinstance(value, ast.AST):
+                    pending.append(value)
+
+
 def _sequence_lengths(statements: Iterable[ast.AST]) -> dict[str, int]:
-    """The names bound exactly once, by an assignment of a list or tuple
-    literal, whose length nothing changes afterwards (no resizing method
-    call, slice assignment or ``del`` of an element), by that length: the
-    per-element accumulator lists a register tile hands its shared-memory
-    column reduce."""
+    """An unescaped literal assigned once, consumed only as a sequence.
+
+    Count syntactic bindings independent of their ctx. An arbitrary callee,
+    alias, slice write or deletion can change a list's length, so a name
+    with such a use provides no bound, even in a witnessed phase.
+    """
     bindings: dict[str, int] = {}
     lengths: dict[str, int] = {}
-    resized: set[str] = set()
-    for statement in statements:
-        for node in ast.walk(statement):
-            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                bindings[node.id] = bindings.get(node.id, 0) + 1
-            elif (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
+    unknown: set[str] = set()
+    scalar_combiners: set[int] = set()
+    for node, visible, inductions in _sequence_uses(statements):
+        # These facts are keyed by the rendered name, not a lexical owner.
+        # A nested scope can shadow a sequence, or mutate a captured one.
+        # Leave lengths unknown until escapes and owners can be separated.
+        if isinstance(node, _REPEATED_NODES):
+            if id(node) in scalar_combiners:
+                continue
+            return {}
+        if isinstance(node, ast.stmt) and not isinstance(node, _EXPLICIT_BINDINGS):
+            return {}
+        if (combine := scalar_warp_combiner(node)) is not None:
+            scalar_combiners.add(id(combine))
+        for target in binding_targets(node):
+            if isinstance(target, ast.Name):
+                bindings[target.id] = bindings.get(target.id, 0) + 1
+            elif isinstance(target, ast.Subscript) and isinstance(
+                target.value, ast.Name
             ):
-                length = _literal_length(node.value)
-                if length is not None:
-                    lengths[node.targets[0].id] = length
-            elif isinstance(node, ast.Subscript) and (
-                isinstance(node.ctx, ast.Del)
-                or (
-                    isinstance(node.ctx, ast.Store)
-                    and isinstance(node.slice, ast.Slice)
-                )
+                # Replacing one element does not resize a list. An
+                # arbitrary subscript could evaluate to a Python slice.
+                if isinstance(node, ast.Delete) or not _integer_list_position(
+                    target.slice, inductions
+                ):
+                    unknown.add(target.value.id)
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+        ):
+            length = _literal_length(node.value)
+            if length is not None:
+                lengths[node.targets[0].id] = length
+        for field, value in ast.iter_fields(node):
+            if field == binding_field(node):
+                continue
+            for index, child in enumerate(
+                value if isinstance(value, list) else (value,)
             ):
-                if isinstance(node.value, ast.Name):
-                    resized.add(node.value.id)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in _RESIZING_METHODS
-                and isinstance(node.func.value, ast.Name)
-            ):
-                resized.add(node.func.value.id)
+                if not isinstance(child, ast.Name):
+                    continue
+                if child.id not in visible:
+                    unknown.add(child.id)
+                    continue
+                if (
+                    (isinstance(node, ast.For) and field == "iter")
+                    or (isinstance(node, ast.Subscript) and field == "value")
+                    or (
+                        isinstance(node, ast.Call)
+                        and field == "args"
+                        and index == 0
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id == ReduceScope.SHARED_COLUMNS.value
+                    )
+                ):
+                    continue
+                unknown.add(child.id)
     return {
         name: length
         for name, length in lengths.items()
-        if bindings.get(name) == 1 and name not in resized
+        if bindings.get(name) == 1 and name not in unknown
     }
 
 
@@ -542,6 +676,45 @@ def _shared_two_stage_elements(pre: int, group_span: int, group_count: int) -> i
     return group_count * pre * (warps + 1)
 
 
+def _value_children(node: ast.AST, binds: set[str]) -> Iterator[ast.AST]:
+    """Visit values by position: a generated name can be used as both target
+    and RHS with Load context. Only the target edge binds it. A subscript
+    target still evaluates its base and indices."""
+    field = binding_field(node)
+    if field is None:
+        yield from ast.iter_child_nodes(node)
+        return
+    for name, value in ast.iter_fields(node):
+        for child in value if isinstance(value, list) else (value,):
+            if not isinstance(child, ast.AST):
+                continue
+            if name != field:
+                yield child
+                continue
+            for target in target_leaves(child):
+                if isinstance(target, ast.Name):
+                    binds.add(target.id)
+                else:
+                    yield target
+
+
+# The definitions ``_Walk.interval`` follows from one name to the next.
+_DEFINITION_DEPTH = 8
+
+
+def _stage_copy_targets(node: ast.AST) -> Iterator[str]:
+    """The names that the stage copies of the plain statement ``node``
+    fill (``_cute_resident_copy_async``'s destination)."""
+    for call in ast.walk(node):
+        if (
+            isinstance(call, ast.Call)
+            and callee_name(call.func) == _RESIDENT_STAGE_COPY
+            and len(call.args) > 1
+            and isinstance(call.args[1], ast.Name)
+        ):
+            yield call.args[1].id
+
+
 class _Walk:
     """One ``smem_footprint`` walk over a rendered body."""
 
@@ -552,17 +725,43 @@ class _Walk:
         runtime_scalars: AbstractSet[str],
         dispatch: RootDispatch | None,
         persistent_loop: str | None,
+        resident_stages: bool = False,
+        entry: AbstractSet[str] = frozenset(),
     ) -> None:
         self.constexpr_values = constexpr_values
         self.runtime_scalars = runtime_scalars
         self.dispatch = dispatch
         self.persistent_loop = persistent_loop
+        # A nonempty phase has a CTA taking its range guard. Its other root
+        # dispatch and user conditionals can still drop their dead branches.
+        phases = PersistentPhase.entered(statements)
+        self.phase_loops = frozenset(phases)
+        self.phase_guards = frozenset(phases.values())
         self.statements = statements
         self.facts = _Facts()
         # The names whose current binding the code after the node being
         # walked certainly reads (``nodes`` walks a body last statement
         # first): an allocation bound to one of them survives.
         self.live: set[str] = set()
+        # The stage tensors of a pipelined resident reduction, when the
+        # caller counts them (``smem_footprint``): the names that copies fill
+        # in code the walk does not prove empty, recorded as it visits them.
+        # A stage's copies follow its allocation, so the walk, last statement
+        # first, has seen them when it reaches the allocation, which then
+        # survives without a read the walk can show.
+        self.resident_stages = resident_stages
+        self.staged: set[str] = set()
+        # Whether the code being walked is inside a loop without a trip or
+        # a branch that a static test never takes, which the compiler drops
+        # with what only such code fills.
+        self.dropped = False
+        # What ``interval`` reads a name by, for the names bound once, the
+        # launch's bindings of ``entry`` included: the value of a plain
+        # assignment, or the trip count of the unrolled ``range_constexpr(n)``
+        # loop whose variable it is.
+        self.definitions: dict[str, ast.expr | int] = {}
+        if resident_stages:
+            self._index_definitions(statements, entry)
         # Whether the innermost loop being walked has a ``break`` or
         # ``continue`` (the ``else`` clause of a loop in it still belongs to
         # it).
@@ -615,7 +814,10 @@ class _Walk:
         """The facts inside the dynamic ``loop`` when it certainly has a trip
         for some block (``entry``): the persistent loop over virtual program
         ids always does (block 0 starts at the first of a static, nonempty
-        set); None when the walk cannot show a trip."""
+        set), as does some CTA of a proven nonempty phase. None when the
+        walk cannot show a trip."""
+        if id(loop) in self.phase_loops:
+            return self.facts
         target = loop.target
         if (
             self.persistent_loop is not None
@@ -672,6 +874,13 @@ class _Walk:
             inside = entered or inside
         else:
             head, trips = node.iter, self.trips(node)
+        # No trip: an unrolled loop of no trips, or a dynamic one over a
+        # static empty range, which the compiler proves empty.
+        empty = trips[1] == 0 or (
+            isinstance(node, ast.For)
+            and is_staged_loop(node)
+            and self.range_trips(node.iter) == 0
+        )
         # A single traced copy of the body (a dynamic loop's, or one unrolled
         # trip) reads what the code after the loop reads.  Several unrolled
         # copies each keep their own allocations, and the code after the
@@ -679,8 +888,10 @@ class _Walk:
         # allocations itself.
         self.live = set(after) if trips == (1, 1) else set()
         enclosing_exits, self.exits = self.exits, False
+        enclosing_dropped, self.dropped = self.dropped, self.dropped or empty
         with self.within(inside):
             body = self.nodes(node.body)
+        self.dropped = enclosing_dropped
         exits_early, self.exits = self.exits, enclosing_exits
         certain = trips[0] >= 1 and not exits_early
         loop = body.repeated(*trips) + orelse
@@ -690,7 +901,11 @@ class _Walk:
             # the later ones and the ``else`` may never be traced, so the
             # trips bound the allocations from above only.
             loop = loop.uncertain()
-        targets = self.bound(node.target) if isinstance(node, ast.For) else frozenset()
+        targets = (
+            frozenset(target_names(node.target))
+            if isinstance(node, ast.For)
+            else frozenset()
+        )
         replaced = targets.union(*map(self.bound, node.body))
         self._bound[id(node)] = replaced.union(*map(self.bound, node.orelse))
         if trips[1] == 0:
@@ -710,11 +925,20 @@ class _Walk:
         traced = self.traced(node.test)
         guarded = dataclasses.replace(self.facts, guarded=True)
         after = self.live
+        # The compiler drops the branch that a test over static integers
+        # never takes, as it drops a loop without a trip, and a stage that
+        # only such code fills.
+        taken = self.decided(node.test)
+        enclosing_dropped = self.dropped
         with self.within(guarded if traced == "either" else self.facts):
             self.live = set(after)
+            self.dropped = enclosing_dropped or taken is False
             body = self.nodes(node.body)
             body_live, self.live = self.live, set(after)
+            self.dropped = enclosing_dropped or taken is True
             orelse = self.nodes(node.orelse)
+        self.dropped = enclosing_dropped
+        # In a phase guard, only allocations get a positive witness below.
         # A binding stays certainly read when both branches leave it read,
         # or either does under the root dispatch, which keeps them all.
         if traced == "both":
@@ -726,7 +950,12 @@ class _Walk:
         self._bound[id(node)] = frozenset(binds).union(
             *map(self.bound, node.body), *map(self.bound, node.orelse)
         )
-        return test_footprint + _branches(body, orelse, traced)
+        branches = _branches(body, orelse, traced)
+        if id(node) in self.phase_guards:
+            # Some CTA enters the body. This establishes its allocation
+            # count, not that a skipped branch kept a previous binding live.
+            branches = dataclasses.replace(branches, low=body.low)
+        return test_footprint + branches
 
     def statement(self, node: ast.AST) -> SmemFootprint:
         """A plain statement: its footprint, given the names the code after
@@ -734,6 +963,10 @@ class _Walk:
         from it on certainly reads."""
         footprint, reads, binds = self.expression(node)
         live = self.live
+        if self.resident_stages and not self.dropped:
+            self.staged.update(_stage_copy_targets(node))
+        # What keeps an allocation: a certain read, or being a counted stage.
+        staged = self.staged
         if isinstance(node, (ast.Assign, ast.Expr)):
             source = _view_source(node.value)
             if isinstance(source, ast.Call):
@@ -749,7 +982,7 @@ class _Walk:
                     if isinstance(node, ast.Assign)
                     else []
                 )
-                if live.isdisjoint(names):
+                if live.isdisjoint(names) and staged.isdisjoint(names):
                     footprint = footprint.uncertain()
         elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
             reads.add(node.target.id)
@@ -757,7 +990,9 @@ class _Walk:
             self.exits = True
         assigned = _assigned_names(node)
         unread = isinstance(node, ast.Expr) or (
-            assigned is not None and live.isdisjoint(assigned)
+            assigned is not None
+            and live.isdisjoint(assigned)
+            and staged.isdisjoint(assigned)
         )
         if unread and not _keeps_buffer_unread(node):
             # A call whose result nothing reads may lose its storage with it:
@@ -828,18 +1063,17 @@ class _Walk:
                     binds.add(current.id)
                 elif id(current) not in metadata_roots:
                     reads.add(current.id)
-            pending.extend(ast.iter_child_nodes(current))
+            pending.extend(_value_children(current, binds))
         return footprint, reads, binds
 
     def repeated(self, node: ast.AST) -> SmemFootprint:
         """A definition allocates whenever it is called, a comprehension once
         per element: counts the walk cannot read.  It may never run, so
         nothing in it is certainly read."""
-        enclosing, self.live = self.live, set()
-        try:
-            return self.children(node).repeated(0, None)
-        finally:
-            self.live = enclosing
+        # In particular, a same-spelled formal is not an outer constexpr
+        # or dispatch variable. The nested body can run any number of times.
+        nested = _Walk([], {}, frozenset(), None, None)
+        return nested.children(node).repeated(0, None)
 
     def children(self, node: ast.AST) -> SmemFootprint:
         """The footprint of what ``node`` holds: its statements, expressions
@@ -871,7 +1105,7 @@ class _Walk:
                     if not isinstance(current.ctx, ast.Load):
                         names.add(current.id)
                 elif not isinstance(current, _REPEATED_NODES):
-                    pending.extend(ast.iter_child_nodes(current))
+                    pending.extend(_value_children(current, names))
             cached = self._bound[id(node)] = frozenset(names)
         return cached
 
@@ -883,6 +1117,113 @@ class _Walk:
         if self.dispatches(test):
             return "both"
         return "either"
+
+    def _index_definitions(
+        self, statements: Iterable[ast.AST], entry: AbstractSet[str]
+    ) -> None:
+        """Fill ``definitions`` from the names with one binding (generated
+        names are bound once).  The launch binds the names of ``entry``, the
+        kernel's formals, so a formal that the body binds again has two.  A
+        generated target can carry Load context, so the bindings are counted
+        by the statements' targets (``binding_targets``), and by Store
+        context only where no statement names the target (a comprehension's
+        variable).  A body with a statement whose bindings are not explicit
+        gets no definition."""
+        bindings = dict.fromkeys(entry, 1)
+        found: dict[str, ast.expr | int] = {}
+        targets: set[int] = set()
+        for statement in statements:
+            # A statement comes before its targets in the walk.
+            for node in ast.walk(statement):
+                if isinstance(node, ast.stmt) and not isinstance(
+                    node, _EXPLICIT_BINDINGS
+                ):
+                    return
+                bound = [
+                    leaf for leaf in binding_targets(node) if isinstance(leaf, ast.Name)
+                ]
+                if isinstance(node, ast.Name) and id(node) not in targets:
+                    if isinstance(node.ctx, (ast.Store, ast.Del)):
+                        bound.append(node)
+                for leaf in bound:
+                    targets.add(id(leaf))
+                    bindings[leaf.id] = bindings.get(leaf.id, 0) + 1
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(target := node.targets[0], ast.Name)
+                ):
+                    found[target.id] = node.value
+                elif (
+                    isinstance(node, ast.For)
+                    and isinstance(node.target, ast.Name)
+                    and isinstance(node.iter, ast.Call)
+                    and callee_name(node.iter.func) == "range_constexpr"
+                    and len(node.iter.args) == 1
+                    and (trips := self.range_trips(node.iter)) is not None
+                ):
+                    found[node.target.id] = trips
+        self.definitions = {
+            name: value for name, value in found.items() if bindings[name] == 1
+        }
+
+    def interval(self, node: ast.expr, depth: int = 0) -> tuple[int, int] | None:
+        """The least and the greatest value of an integer expression: what
+        ``integer`` reads, the variable of an unrolled loop of static trips
+        (0 to its last trip), a name bound once to such an expression, and
+        sums, differences and products of them; None otherwise."""
+        value = self.integer(node)
+        if value is not None:
+            return value, value
+        node = _strip_integer_casts(node)
+        if isinstance(node, ast.Name):
+            definition = self.definitions.get(node.id)
+            if isinstance(definition, int):
+                return (0, definition - 1) if definition > 0 else None
+            if definition is None or depth == _DEFINITION_DEPTH:
+                return None
+            return self.interval(definition, depth + 1)
+        if isinstance(node, ast.BinOp) and isinstance(
+            node.op, (ast.Add, ast.Sub, ast.Mult)
+        ):
+            left = self.interval(node.left, depth)
+            right = self.interval(node.right, depth)
+            if left is None or right is None:
+                return None
+            if isinstance(node.op, ast.Add):
+                return left[0] + right[0], left[1] + right[1]
+            if isinstance(node.op, ast.Sub):
+                return left[0] - right[1], left[1] - right[0]
+            products = [a * b for a in left for b in right]
+            return min(products), max(products)
+        return None
+
+    def decided(self, test: ast.expr) -> bool | None:
+        """The value of a test ``a < b`` (or ``<=``, ``>``, ``>=``) that
+        every value of its two sides gives (``interval``): the prologue of a
+        resident stage over a static row range is ``if begin < end``, and
+        ``if begin + trip * rows < end`` in an unrolled loop for a deeper
+        ring.  None when the sides do not decide it, and for any other
+        test."""
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return None
+        left, right = self.interval(test.left), self.interval(test.comparators[0])
+        if left is None or right is None:
+            return None
+        operation = type(test.ops[0])
+        if operation in (ast.Gt, ast.GtE):
+            operation = ast.Lt if operation is ast.Gt else ast.LtE
+            left, right = right, left
+        if operation is ast.Lt:
+            # Every left value is below every right value, or none is.
+            return (
+                True if left[1] < right[0] else False if left[0] >= right[1] else None
+            )
+        if operation is ast.LtE:
+            return (
+                True if left[1] <= right[0] else False if left[0] > right[1] else None
+            )
+        return None
 
     def dispatches(self, test: ast.expr) -> bool:
         """Whether ``test`` is one of the root dispatch's ``pid <
@@ -1141,6 +1482,8 @@ def smem_footprint(
     runtime_scalars: AbstractSet[str] = frozenset(),
     dispatch: RootDispatch | None = None,
     persistent_loop: str | None = None,
+    resident_stages: bool = False,
+    formals: AbstractSet[str] = frozenset(),
 ) -> SmemFootprint:
     """Bounds of the shared memory the rendered ``statements`` allocate
     (the module docstring); ``constexpr_values`` resolves constexpr names in
@@ -1148,10 +1491,38 @@ def smem_footprint(
     the compiler cannot know (a dynamic loop bounded by them may run),
     ``dispatch`` the launch's root dispatch (see ``root_dispatch()``) and
     ``persistent_loop`` the variable of a persistent loop every launch
-    enters (see ``persistent_loop()``)."""
+    enters (see ``persistent_loop()``).  ``resident_stages`` counts the
+    stage of a pipelined resident reduction in ``low`` (the module
+    docstring), as the per-block check does; ``formals`` names the kernel's
+    arguments, which the launch binds ahead of the statements."""
     nodes = list(statements)
+    # The names bound on entry, whatever the statements bind again.
+    entry = frozenset(formals) | frozenset(constexpr_values or ()) | runtime_scalars
+    if constexpr_values or runtime_scalars:
+        # The launch owns the incoming argument value, not a new binding
+        # in the body. This includes generated assignment targets with Load
+        # context, unrolled inductions and walrus targets in comprehensions.
+        stable = set(constexpr_values or {}) | set(runtime_scalars)
+        for statement in nodes:
+            if any(
+                isinstance(n, ast.stmt) and not isinstance(n, _EXPLICIT_BINDINGS)
+                for n in ast.walk(statement)
+            ):
+                stable.clear()
+                break
+            stable.difference_update(binding_names(statement))
+        constexpr_values = {
+            k: v for k, v in (constexpr_values or {}).items() if k in stable
+        }
+        runtime_scalars = frozenset(runtime_scalars & stable)
     walk = _Walk(
-        nodes, constexpr_values or {}, runtime_scalars, dispatch, persistent_loop
+        nodes,
+        constexpr_values or {},
+        runtime_scalars,
+        dispatch,
+        persistent_loop,
+        resident_stages,
+        entry,
     )
     return walk.nodes(nodes)
 
@@ -1187,6 +1558,9 @@ def persistent_loop(pid: ProgramIDs | None) -> str | None:
     static, nonempty set; None for any other launch.  Block 0 starts at the
     first id in both the interleaved and the blocked form, so the compiler
     keeps the loop's body, whatever its runtime bounds."""
+    if isinstance(pid, ForEachProgramID) and pid.uses_phase_loops:
+        # Each phase has its own trip proof (PersistentPhase).
+        return None
     cases = pid.cases if isinstance(pid, ForEachProgramID) else [pid]
     strategies: list[PersistentProgramIDs] = []
     for case in cases:
@@ -1208,37 +1582,31 @@ def persistent_loop(pid: ProgramIDs | None) -> str | None:
     return strategies[0].virtual_pid_var
 
 
-def _runtime_scalars(definition: ast.FunctionDef) -> frozenset[str]:
-    """The arguments of the kernel ``definition`` its launch passes as
-    runtime values that its body never rebinds: the unannotated ones (a
-    generated kernel annotates only its ``Constexpr`` arguments), the sizes
-    of a kernel without static shapes among them."""
-    rebound = {
-        node.id
-        for node in ast.walk(definition)
-        if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load)
-    }
-    return frozenset(
-        argument.arg
-        for argument in definition.args.args
-        if argument.annotation is None and argument.arg not in rebound
-    )
-
-
 def kernel_smem_footprint(
     definition: ast.FunctionDef,
     constexpr_values: Mapping[str, int],
     pid: ProgramIDs | None = None,
+    *,
+    resident_stages: bool = False,
 ) -> SmemFootprint:
     """``smem_footprint`` of the kernel ``definition``'s body, given its
-    runtime scalar arguments (``_runtime_scalars``) and the root dispatch
+    runtime scalar arguments and the root dispatch
     and persistent loop of the launch's program ids ``pid``."""
     return smem_footprint(
         definition.body,
         constexpr_values,
-        runtime_scalars=_runtime_scalars(definition),
+        # Only constexpr launch formals are annotated in the device AST.
+        runtime_scalars=frozenset(
+            arg.arg for arg in definition.args.args if arg.annotation is None
+        ),
         dispatch=root_dispatch(pid),
         persistent_loop=persistent_loop(pid),
+        resident_stages=resident_stages,
+        formals=frozenset(
+            argument.arg
+            for argument in ast.walk(definition.args)
+            if isinstance(argument, ast.arg)
+        ),
     )
 
 
@@ -1248,11 +1616,15 @@ def check_smem_budget(
     pid: ProgramIDs | None = None,
 ) -> None:
     """Reject the kernel ``definition`` when the shared memory it certainly
-    allocates (``kernel_smem_footprint(...).low``) exceeds what one block
-    of the target may hold, which libNVVM would otherwise fail on: an
-    unrolled vector lane loop around a shared-memory reduce allocates one
-    buffer per copy."""
-    allocated = kernel_smem_footprint(definition, constexpr_values, pid).low
+    allocates (``kernel_smem_footprint(...).low``, with the stage of a
+    pipelined resident reduction) exceeds what one block of the target may
+    hold, which libNVVM would otherwise fail on: an unrolled vector lane
+    loop around a shared-memory reduce allocates one buffer per copy, and a
+    staged row group is static memory, of which a target below sm_90
+    compiles 48 KiB whatever a block opts in to."""
+    allocated = kernel_smem_footprint(
+        definition, constexpr_values, pid, resident_stages=True
+    ).low
     env = CompileEnvironment.current()
     capacity = target_facts.max_smem_per_block(
         env.device, env.config_spec.target_device_capability

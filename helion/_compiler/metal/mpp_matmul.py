@@ -4,12 +4,16 @@ A matmul that updates its K loop's own carry, a ``torch.addmm``, a
 ``torch.baddbmm`` or an ``hl.dot``, keeps that carry in MPP's layout, as one
 ``cooperative_tensor``, across the loop.  A matmul over a ``:`` K, with an
 acc or without one (``torch.mm``, ``torch.bmm``, ``hl.dot``), is one op over
-the whole K, its result a cooperative value too.  An ``hl.dot`` over a K
-held as per-thread parts (``factored_dims``) has no other lowering; the
-kernel's other ``hl.dot`` calls reach the planner only when it can lower every
-one of them (:func:`_dot_admissible`), and keep the scalar contraction
-(``matmul_ops``) otherwise.  A batched matmul is one rank-2 op on
-the matrices of its batch tile's one index:
+the whole K, its result a cooperative value too; so is a per-K-tile product,
+a matmul without an acc argument at the top level of the loop over its tiled
+K, one op per K tile.  An ``hl.dot`` over a K held as per-thread parts
+(``factored_dims``) is always planned; the kernel's other ``hl.dot`` calls
+reach the planner only when it can lower every one of them
+(:func:`_dot_admissible`), and keep the scalar contraction (``matmul_ops``)
+otherwise, as a per-K-tile product elsewhere in its K loop does.  Under
+``metal_matmul="scalar"`` nothing is planned and every matmul lowers on the
+scalar contraction.  A batched matmul is one rank-2 op on the matrices of
+its batch tile's one index:
 
 - :func:`plan_mpp_matmuls` (``MetalBackend.pre_codegen``) admits each such
   matmul and raises ``BackendUnsupported`` for every form it can't lower.
@@ -38,13 +42,20 @@ the matrices of its batch tile's one index:
   threads (:class:`_Replicas`);
 - an element-wise update of the K loop's carry before the op
   (``acc * alpha``) runs in place on the cooperative tensor in an element
-  loop (``_mpp_upd``); an operand of it that no element can recompute, or
-  such a row or column vector read by a stored epilogue (``acc / l_i``), is
-  staged into a threadgroup tile (``_mpp_vec``);
+  loop (``_mpp_upd``); so does a carry that each K tile's product updates
+  element-wise (``acc = acc + d * scale``, ``d`` a per-K-tile product), held
+  as a second destination tensor of the product's op and type (a float32
+  carry of an int8 product as its bits), whose loop reads the product at
+  the same index (:func:`_plan_fold`); an operand of
+  it that no element can recompute, or such a row or column vector read by
+  a stored epilogue (``acc / l_i``), is staged into a threadgroup tile
+  (``_mpp_vec``);
 - a staged operand its outermost loop doesn't change is staged once, before
-  that loop (``_mpp_hoist``); a bfloat operand staged inside a loop from
-  values the loop doesn't reload goes into a float32 tile, each float ->
-  bfloat conversion on its way rounded in integer arithmetic
+  that loop (``_mpp_hoist``), unless that tile leaves too little
+  threadgroup memory: then a load before the loop is read as its device
+  view at the op (:func:`_invariant_view`); a bfloat operand staged inside
+  a loop from values the loop doesn't reload goes into a float32 tile, each
+  float -> bfloat conversion on its way rounded in integer arithmetic
   (``_mpp_round``).
 
 MPP chooses which thread holds each element, so the element loop's threads
@@ -65,10 +76,10 @@ import dataclasses
 import math
 import operator
 from typing import TYPE_CHECKING
+from typing import TypeGuard
 from typing import cast
 
 import torch
-from torch._inductor.codegen.mps import DTYPE_TO_METAL
 from torch._inductor.runtime.runtime_utils import next_power_of_2
 from torch.fx.node import Node
 from torch.multiprocessing.reductions import StorageWeakRef
@@ -93,11 +104,13 @@ from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..host_function import HostFunction
 from ..inductor_lowering import APIFuncLowering
+from ..inductor_lowering import CodegenState
 from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from ..variable_origin import TileBeginOrigin
 from ..variable_origin import TileIdOrigin
 from . import positional_rebind
+from ._constants import DTYPE_TO_METAL
 from .factored_dims import FactoredValue
 from .factored_dims import factored_size
 from .factored_dims import widened_iota
@@ -111,14 +124,22 @@ from .lane_fold import LaneJam
 from .lane_fold import const_extent
 from .lane_fold import folded_lanes
 from .lane_fold import is_lane_loop
+from .lane_fold import is_store
 from .lane_fold import load_mask_other
+from .lane_fold import pointer_base
 from .lane_fold import tl_load
+from .lane_fold import tl_store
+from .mask_elision import MppLinesUnavailable
+from .matmul_ops import scalar_contraction
+from .msl_expr import DEVICE_BARRIER
 from .msl_expr import PURE_CALLS
 from .msl_reduction import REDUCTION_NAMESPACE
 from .reduction import alloc_threadgroup_buffer
+from .search_surface import op_dim
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
     from collections.abc import Iterator
     from collections.abc import Mapping
     from collections.abc import Sequence
@@ -130,27 +151,101 @@ if TYPE_CHECKING:
     from ..device_ir import GraphInfo
     from ..device_ir import IfGraphInfo
     from ..generate_ast import GenerateAST
-    from ..inductor_lowering import CodegenState
+    from .backend import MetalBackend
+    from .coop_layout import DestinationOp
+    from .fragment_lines import MppLines
+    from .fragment_mma import FragmentLowering
+    from .mpp_registers import RegisterLowering
+    from .mpp_registers import RegisterRun
 
-ACC = "_helion_mpp_acc"
+#: The prefix every marker's name starts with.
+MARKER_PREFIX = "_helion_mpp_"
+ACC = f"{MARKER_PREFIX}acc"
 #: Position of ``_helion_mpp_acc``'s seed argument: the name of its staged seed tile,
 #: as a string, or None (``_acc_expr``).
 ACC_SEED = 13
-RUN = "_helion_mpp_run"
-ELEMENTS = "_helion_mpp_elements"
-BIND = "_helion_mpp_bind"
-STAGE = "_helion_mpp_stage"
-MAT = "_helion_mpp_materialize"
+#: Position of its constant fill.
+ACC_FILL = 7
+RUN = f"{MARKER_PREFIX}run"
+#: ``_helion_mpp_run``'s arguments per operand (:func:`run_operand`), after
+#: ``acc, gid``: a view's tensor and ``origin, extent, size, stride`` per dim,
+#: or a staged tile's.  Four tile-dim flags and four block sizes follow both.
+RUN_OPERAND_ARGS = 9
+ELEMENTS = f"{MARKER_PREFIX}elements"
+#: A fragment group's op over one K tile (``fragment_mma``): a loop over the
+#: tile's 8-deep MMA steps holding its two operand loops, ``FRAG_A`` over the
+#: elements each lane holds of the MMA's A fragments, ``FRAG_B`` of its B
+#: fragments.  Each of the three, like an element loop, binds and defines
+#: names private to it.
+FRAG_RUN = f"{MARKER_PREFIX}fragments"
+FRAG_A = f"{MARKER_PREFIX}frag_a"
+FRAG_B = f"{MARKER_PREFIX}frag_b"
+#: An MPP op whose computed operands are cooperative tensors each lane fills
+#: in registers (``mpp_registers``): the loop over its K tile's steps, and
+#: in it the loops over the elements each lane holds of its left and right
+#: inputs, and, under an affine split, of the destination.
+REG_RUN = f"{MARKER_PREFIX}registers"
+REG_A = f"{MARKER_PREFIX}reg_a"
+REG_B = f"{MARKER_PREFIX}reg_b"
+REG_EPILOGUE = f"{MARKER_PREFIX}reg_epilogue"
+#: The runs whose element statements fold per element (``operand_elements``).
+ELEMENT_RUNS = (FRAG_RUN, REG_RUN)
+#: A fragment plan's row values (``fragment_lines``): a line's seed and a
+#: row reduction's markers, a loop over a lane's row slots that computes
+#: or stores lines (``LINES``), a line reduction's loop over a lane's
+#: elements of each row (``LINE_RED``), and its fold of an element's value
+#: (``LINE_ACC``).
+LINE_FILL = f"{MARKER_PREFIX}line_fill"
+LINE_REDUCE = f"{MARKER_PREFIX}line_reduce"
+LINES = f"{MARKER_PREFIX}lines"
+LINE_RED = f"{MARKER_PREFIX}line_red"
+LINE_ACC = f"{MARKER_PREFIX}line_acc"
+#: A fragment group's element value read by two element-level consumers,
+#: computed once into registers (``fragment_lines``): its marker, and the
+#: element loop that writes each element a lane holds (``HOLD_LOOP``).
+HOLD = f"{MARKER_PREFIX}hold"
+HOLD_LOOP = f"{MARKER_PREFIX}hold_loop"
+#: The prefix of the module globals that record each register array's
+#: Metal element type (a line's, a held value's), from its FX node's dtype:
+#: ``_METAL_SLOT_TYPE_<name> = 'bool'`` (``fragment_lines.codegen_slot``).
+SLOT_TYPE_GLOBAL_PREFIX = "_METAL_SLOT_TYPE_"
+
+#: The generated module global naming the tensors whose loads before their
+#: loops MPP ops read as device views (``MppPlan.invariant_views``), for
+#: ``metal_jit``'s refusal of a call where one shares its storage with a
+#: tensor the kernel writes.
+INVARIANT_VIEWS_GLOBAL = "_METAL_INVARIANT_VIEWS"
+#: A fragment operand built before its loop (``fragment_mma``'s
+#: ``codegen_fragment_hoist``): its marker and the loop that builds it.
+FRAG_HOIST = f"{MARKER_PREFIX}frag_hoist"
+FRAG_HOIST_LOOP = f"{MARKER_PREFIX}frag_hoist_loop"
+_ELEMENT_LOOPS = (
+    ELEMENTS,
+    FRAG_RUN,
+    FRAG_A,
+    FRAG_B,
+    REG_RUN,
+    REG_A,
+    REG_B,
+    REG_EPILOGUE,
+    LINES,
+    LINE_RED,
+    HOLD_LOOP,
+    FRAG_HOIST_LOOP,
+)
+BIND = f"{MARKER_PREFIX}bind"
+STAGE = f"{MARKER_PREFIX}stage"
+MAT = f"{MARKER_PREFIX}materialize"
 #: A barrier that makes this threadgroup's earlier device writes visible.
-FENCE = "_helion_mpp_fence"
+FENCE = f"{MARKER_PREFIX}fence"
 #: A threadgroup barrier between two tiles that share storage (tile_sharing).
-BARRIER = "_helion_mpp_barrier"
+BARRIER = f"{MARKER_PREFIX}barrier"
 #: Name prefix of a materialization's threadgroup tile.
 MAT_TILE = "_mpp_mat"
 #: An in-place element-wise update of a cooperative accumulator.
-UPDATE = "_helion_mpp_update"
+UPDATE = f"{MARKER_PREFIX}update"
 #: The element loop's write of an updated element.
-PUT = "_helion_mpp_put"
+PUT = f"{MARKER_PREFIX}put"
 #: Name prefix of a staged per-element operand's threadgroup tile.
 VEC_TILE = "_mpp_vec"
 #: A float rounded to the nearest bfloat, ties to even, kept as a float.
@@ -184,6 +279,9 @@ _MATMULS: dict[object, tuple[int | None, int, int]] = {
     torch.ops.aten.bmm.dtype: (None, 0, 1),
     torch.ops.aten.baddbmm.default: (0, 1, 2),
 }
+#: The aten matmuls among them, which lower on MPP, on fragments or on the
+#: scalar contraction as ``hl.dot`` does.
+ATEN_MATMULS = tuple(target for target in _MATMULS if target is not dot)
 _BATCHED = (
     torch.ops.aten.bmm.default,
     torch.ops.aten.bmm.dtype,
@@ -191,8 +289,12 @@ _BATCHED = (
 )
 _IOTA = torch.ops.prims.iota.default
 _DTYPES = (torch.float16, torch.bfloat16, torch.float32)
+#: The operand dtypes of an op: float ones accumulate in float32, int8 in
+#: int32 (``matmul2d``'s ``int8_t x int8_t -> int32_t``).
+_OPERAND_DTYPES = (*_DTYPES, torch.int8)
 _INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
-_WRITES = (
+#: The ops that write a tensor: stores and atomics.
+WRITES = (
     store,
     atomic_ops.atomic_add,
     atomic_ops.atomic_xchg,
@@ -205,7 +307,7 @@ _WRITES = (
 )
 
 #: One ``matmul2d`` op's hardware-validated tile range (M, N, K).
-_MAX_TILE = (128, 128, 256)
+MAX_OP_TILE = (128, 128, 256)
 #: M or N up to this when the op's scope has ``_WIDE_MIN_SIMDGROUPS`` or more.
 #: Measured on an M4 Pro: a wide M or N miscomputes on one SIMD group and a
 #: wide N on two, while device views, staged and transposed operands, loaded
@@ -274,12 +376,33 @@ class _NotAView(Exception):
     """An operand that is not a device view; staging takes it."""
 
 
-def _unsupported(msg: str) -> exc.BackendUnsupported:
+def run_operand(call: ast.Call, side: int) -> list[ast.expr]:
+    """The arguments of operand ``side`` (0 the lhs, 1 the rhs) of a
+    ``_helion_mpp_run`` call, its tensor or staged tile first."""
+    start = 2 + RUN_OPERAND_ARGS * side
+    return call.args[start : start + RUN_OPERAND_ARGS]
+
+
+def run_spaces(call: ast.Call) -> list[int]:
+    """A ``_helion_mpp_run`` call's ``spaces``: per operand, 1 when it is
+    staged in a threadgroup tile, 0 when the op views it in device memory."""
+    (spaces,) = [ast.literal_eval(k.value) for k in call.keywords if k.arg == "spaces"]
+    return spaces
+
+
+def metal_unsupported(msg: str) -> exc.BackendUnsupported:
     return exc.BackendUnsupported("metal", msg)
 
 
+def launch_thread_count(cg: GenerateAST) -> int:
+    """The launch's thread count as far as the kernel has claimed it, over
+    every root lowered so far (``MetalBackend.launch_axis_sizes``)."""
+    backend = cast("MetalBackend", CompileEnvironment.current().backend)
+    return math.prod(backend.launch_axis_sizes(cg).values())
+
+
 @dataclasses.dataclass
-class _Dim:
+class Dim:
     block_id: int
     #: The ``hl.arange`` node of a ``base + hl.arange`` index; None for a tile.
     iota: Node | None = None
@@ -300,9 +423,9 @@ class _Dim:
 
 
 @dataclasses.dataclass
-class _View:
+class View:
     tensor: torch.Tensor
-    dims: tuple[_Dim, _Dim]
+    dims: tuple[Dim, Dim]
     #: The tensor dims the op's two dims read.
     positions: tuple[int, int]
     #: Their strides, compile-time facts: the descriptor's transpose flag
@@ -313,6 +436,22 @@ class _View:
     #: ``(tensor dim, block)`` of a batched matmul's batch tile, whose one
     #: index at codegen is its offset.
     batch: tuple[int, int] | None = None
+    #: A 4-bit view (:func:`_nibble_view`): MPP's ``int4b_format`` (signed)
+    #: or ``uint4b_format`` (unsigned) element type, read from the bytes of
+    #: ``tensor``, two elements to a byte along its unit-stride dim, the low
+    #: nibble first.  ``positions`` name the byte tensor's dims; ``strides``
+    #: count elements (a byte stride of ``s`` across the bytes is ``2 s``).
+    nibbles: str | None = None
+
+
+def view_size(view: View, position: int) -> int | torch.SymInt:
+    """The size, in the view's elements, of the tensor dim at ``position``:
+    a 4-bit view's packed dim, its K (``positions[0]``), holds two to a
+    byte."""
+    size = view.tensor.size(position)
+    if view.nibbles is not None and position == view.positions[0]:
+        return 2 * size
+    return size
 
 
 @dataclasses.dataclass
@@ -322,7 +461,7 @@ class _Operand:
     tile before the op (staging)."""
 
     dtype: torch.dtype
-    view: _View | None = None
+    view: View | None = None
     #: The ``_mpp_hoist`` node that stages it before its loop; None to stage
     #: it at the op.
     hoist: Node | None = None
@@ -333,6 +472,24 @@ class _Operand:
     #: The group from whose element loop the operand is staged
     #: (:func:`_link_element_staging`); None to stage it from the Scalar layout.
     elements: int | None = None
+    #: A few-row activation read as the 16-bit view it widens
+    #: (:func:`_operand`), whose transposed group's runs order their MMAs
+    #: fragment by fragment (``fragment_mma``).
+    few_rows: bool = False
+    #: A computed operand a lane can recompute at any element, which a launch
+    #: of one SIMD group builds in registers instead of staging
+    #: (``mpp_registers``).
+    registers: bool = False
+    #: A computed operand that widens a 16-bit device view (``x.to(float32)``):
+    #: the view, which a register run may read instead (``mpp_registers``)
+    #: and a fragment run may copy, as its 16-bit elements, into a
+    #: threadgroup tile whose fragment loads widen them
+    #: (``fragment_mma.can_stage``).
+    widened: View | None = None
+    #: A load before its loop: the view a pass that reads invariant loads at
+    #: the op takes instead (:func:`_invariant_view`), on a staged operand,
+    #: or, on a view, the view such a pass takes.
+    invariant: View | None = None
 
     @property
     def staged(self) -> bool:
@@ -371,7 +528,7 @@ class MppGroup:
     #: materialization taken right after the value's definition.
     mats: dict[Node, Node] = dataclasses.field(default_factory=dict)
     #: The values an element loop may compute at any element.
-    recomputable: _Recomputable = dataclasses.field(init=False)
+    recomputable: Recomputable = dataclasses.field(init=False)
     #: A batched matmul's batch block (``bmm``, ``baddbmm``): one rank-2 op per
     #: batch index, so the block must hold one index at codegen.  None for a
     #: rank-2 matmul or a batch dim of size 1.
@@ -386,9 +543,51 @@ class MppGroup:
     #: The K loop's carry and its copies, which an element loop may read
     #: before the update or the op writes them (:func:`_before_write`).
     early: set[Node] = dataclasses.field(default_factory=set)
+    #: The carry's aliases and the derived values that read them: only uses
+    #: before the op's write read them (:func:`_classify_uses`).
+    carry_reads: set[Node] = dataclasses.field(default_factory=set)
     #: Values staged as other groups' operands from this group's element
     #: loop, each to those matmuls (:func:`_link_element_staging`).
     stage_uses: dict[Node, set[Node]] = dataclasses.field(default_factory=dict)
+    #: A per-tile product's fold: the group of the K loop carry that each
+    #: tile's product updates element-wise.
+    fold: MppGroup | None = None
+    #: A fold's product group, whose op's layout it takes and whose result
+    #: its update reads at each element.
+    product: MppGroup | None = None
+    #: A fold's carry dtype where the product's op has no destination tensor
+    #: of it: a float32 carry of an int8 product, which a destination tensor
+    #: of the op's own type, int32, holds as its bits (:func:`_plan_fold`).
+    #: None for a carry of the op's destination type.
+    bits_of: torch.dtype | None = None
+    #: The groups of this group's layout class that element-wise ops read
+    #: together with it (:func:`_classify_partner_uses`), whose results the
+    #: first one's element loops read at their own index.
+    partners: list[MppGroup] = dataclasses.field(
+        default_factory=list, repr=False, compare=False
+    )
+    #: Values over the group's M block that its element loops read in place
+    #: (``fragment_lines``: a fragment group's row values, held per lane).
+    lines: set[Node] = dataclasses.field(default_factory=set)
+    #: Reductions over the group's N block of its cooperative values that
+    #: give such row values (``fragment_lines``).
+    line_reds: set[Node] = dataclasses.field(default_factory=set)
+    #: ``(update node, input)`` pairs of a fragment group's update whose
+    #: input :func:`_plan_update` left for ``fragment_lines`` to keep as a
+    #: row value or stage (:func:`stage_update_vecs`).
+    pending_vecs: list[tuple[Node, Node]] = dataclasses.field(default_factory=list)
+
+    @property
+    def acc_dtype(self) -> torch.dtype:
+        """The cooperative tensor's dtype: float32, or int32 for int8 operands
+        (a fold's too: its tensor has its product's type)."""
+        return acc_dtype(self.lhs.dtype)
+
+    @property
+    def value_dtype(self) -> torch.dtype:
+        """The dtype of the values the cooperative tensor holds: its own, or a
+        fold's carry dtype that it holds as bits (``bits_of``)."""
+        return self.bits_of or self.acc_dtype
 
 
 @dataclasses.dataclass
@@ -417,9 +616,105 @@ class MppPlan:
     #: Loads of a staged operand that read a tensor the kernel writes: each
     #: runs after a device-memory barrier.
     fenced: set[Node] = dataclasses.field(default_factory=set)
-    #: Each op's (M, N) when either is over ``_MAX_TILE``'s, checked against
+    #: The storages the kernel writes, keyed by fake storage so views of one
+    #: tensor fall together (as ``free_arange._check_write_once``).
+    written: set[StorageWeakRef] = dataclasses.field(default_factory=set)
+    #: Each op's (M, N) when either is over ``MAX_OP_TILE``'s, checked against
     #: the launch's SIMD groups (``check_mpp_launch``).
     wide: dict[int, tuple[int, int]] = dataclasses.field(default_factory=dict)
+    #: The lowering of every group when the config asks for fragments.
+    fragment: FragmentLowering | None = None
+    #: The lowering of computed operands in registers (``mpp_registers``),
+    #: under an MPP config; codegen takes it for a group where the launch
+    #: is one SIMD group.
+    registers: RegisterLowering | None = None
+    #: The groups whose ops take their operands in registers, each to the
+    #: launch's threads codegen saw, which ``check_mpp_launch`` checks.
+    register_groups: dict[int, int] = dataclasses.field(default_factory=dict)
+    #: Each group's register run, or None for the staged op, decided once at
+    #: its accumulator (:func:`_acc_expr`), which its run then follows:
+    #: inside a loop the launch's thread axes codegen sees differ.
+    register_specs: dict[int, RegisterRun | None] = dataclasses.field(
+        default_factory=dict
+    )
+    #: The SIMD groups that split each group's K loop (``num_warps``): a
+    #: fragment group's (``fragment_mma``) or a register run's
+    #: (``mpp_registers``), each running the tile's 32-thread layout.
+    split: int = 1
+    #: A fragment plan's row values (``fragment_lines``), each to its M block.
+    lines: dict[Node, int] = dataclasses.field(default_factory=dict)
+    #: Each row reduction of a fragment result to its group.
+    line_reds: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
+    #: Each ``_frag_line_seed`` node, which seeds a loop-carried row value,
+    #: to its M block.
+    line_seeds: dict[Node, int] = dataclasses.field(default_factory=dict)
+    #: Stores of row values, which lanes holding column 0 of their row write.
+    line_stores: set[Node] = dataclasses.field(default_factory=set)
+    #: Each ``_frag_hold`` node, an element value computed once into a
+    #: fragment group's registers (``fragment_lines``), to its group.
+    holds: dict[Node, MppGroup] = dataclasses.field(default_factory=dict)
+    #: The SIMD groups that split each fragment group's grid rows
+    #: (``metal_fragment_row_split``, ``fragment_mma.row_split_refusal``):
+    #: each runs the tiles, as with a K split, on its share of the rows.
+    row_split: int = 1
+    #: Whether fragment runs load their device-view operands from
+    #: threadgroup tiles (``metal_fragment_stage``,
+    #: ``fragment_mma.tile_side``).
+    stage: bool = False
+    #: Whether the plan's fragment runs take the M5's 16x16 atom, decided
+    #: at codegen's first fragment group (``fragment_mma.plan_atom``).
+    nax: bool | None = None
+    #: The stores that write exactly a group's tile of a tensor, each to the
+    #: view of the tile it writes (:func:`_plan_tile_stores`): its element
+    #: loop writes the values into a cooperative tensor of the tensor's
+    #: dtype, which one ``cooperative_tensor::store`` writes to the view.
+    tile_stores: dict[Node, View] = dataclasses.field(default_factory=dict)
+    #: The element-loop stores to a tensor a later ``hl.barrier()`` phase
+    #: reads (:func:`_order_memory`): that phase reaches it through a
+    #: ``coherent(device)`` alias, which a cooperative tile store's tensor
+    #: view can't write through, so they keep the element loop.
+    handed_on: set[Node] = dataclasses.field(default_factory=set)
+
+    #: Each group's op at the threadgroup's scope, by gid, as its
+    #: accumulator's codegen declares it (``coop_layout.DestinationOp``);
+    #: None for an op on register operands or fragments.  ``mpp_lines``
+    #: reads the layouts of the ops lines lie over from it.
+    dest_ops: dict[int, DestinationOp | None] = dataclasses.field(default_factory=dict)
+    #: The bytes of threadgroup memory the line reductions' exchanges take,
+    #: set when the kernel's launch is known (``mpp_lines.publish_lines``).
+    line_exchange_bytes: int = 0
+
+    def groups(self) -> list[MppGroup]:
+        """Every group that holds a cooperative tensor: each matmul's, and
+        each per-tile product's fold (:func:`_plan_fold`)."""
+        out: list[MppGroup] = []
+        for group in self.by_matmul.values():
+            out.append(group)
+            if group.fold is not None:
+                out.append(group.fold)
+        return out
+
+    def invariant_views(self) -> list[View]:
+        """The views of loads before their loops that ops read at the op
+        (:func:`_invariant_view`): a pass under ``invariant_views``."""
+        return [
+            operand.view
+            for group in self.groups()
+            for operand in (group.lhs, group.rhs)
+            if operand.view is not None and operand.invariant is not None
+        ]
+
+    def invariant_tiles(self) -> set[str]:
+        """The tiles that operands staged before their loops
+        (:func:`_hoist_invariant`) are staged into, of the operands that are
+        loads there, which their ops could read as device views instead
+        (:func:`_invariant_view`); set by the hoists' codegen."""
+        return {
+            operand.tile
+            for group, side in self.by_hoist.values()
+            for operand in [(group.lhs, group.rhs)[side]]
+            if operand.invariant is not None and operand.tile is not None
+        }
 
 
 def _node(value: object) -> Node:
@@ -432,7 +727,7 @@ def _seq(value: object) -> Sequence[object]:
     return value
 
 
-def _operands(matmul: Node) -> tuple[Node | None, Node, Node]:
+def matmul_operands(matmul: Node) -> tuple[Node | None, Node, Node]:
     """A matmul's acc (None for none), lhs and rhs nodes."""
     acc, lhs, rhs = _MATMULS[matmul.target]
     return (
@@ -442,7 +737,7 @@ def _operands(matmul: Node) -> tuple[Node | None, Node, Node]:
     )
 
 
-class _Graphs:
+class Graphs:
     """Follows values across the control-flow graphs of one kernel."""
 
     def __init__(self, graphs: list[GraphInfo]) -> None:
@@ -543,18 +838,18 @@ def _carry(placeholder: Node, loop: Node) -> Node | None:
     return None
 
 
-def _block(size: object) -> int | None:
+def block_id_of(size: object) -> int | None:
     return CompileEnvironment.current().resolve_block_id(size)
 
 
 def _dim_of(size: object) -> tuple[int, int] | None:
     """A matmul dim as ``(block, factor)``: a block, or a dim of length
     ``factor * block`` held as per-thread parts."""
-    block = _block(size)
+    block = block_id_of(size)
     return (block, 1) if block is not None else factored_size(size)
 
 
-def _uniform_int(value: object, graphs: _Graphs) -> bool:
+def _uniform_int(value: object, graphs: Graphs) -> bool:
     """Every thread holds the same integer: a Python or symbolic int, or a 0-d
     tensor of an integer dtype.  A view's origin and extent are cast to
     ``long``, which would truncate a fractional base or bound."""
@@ -566,7 +861,7 @@ def _uniform_int(value: object, graphs: _Graphs) -> bool:
     return isinstance(val, (int, torch.SymInt)) and not isinstance(val, bool)
 
 
-def _scalar_index(index: object, graphs: _Graphs) -> bool:
+def _scalar_index(index: object, graphs: Graphs) -> bool:
     """Whether a subscript entry selects one element of its tensor dim, the
     same for every thread.  As ``SubscriptIndexing.compute_shape`` decides,
     an int or a SymInt that is not a block size drops its dim; it is uniform
@@ -595,7 +890,7 @@ def _scalar_index(index: object, graphs: _Graphs) -> bool:
     return _uniform_int(index, graphs)
 
 
-def _tile_base(node: Node, graphs: _Graphs) -> tuple[int, Node | int] | None:
+def _tile_base(node: Node, graphs: Graphs) -> tuple[int, Node | int] | None:
     """``(block, base)`` of ``base + tile.index`` (an ``add`` with alpha 1 of
     a tile's index and a uniform integer)."""
     if node.target is not torch.ops.aten.add.Tensor or node.kwargs.get("alpha", 1) != 1:
@@ -607,37 +902,37 @@ def _tile_base(node: Node, graphs: _Graphs) -> tuple[int, Node | int] | None:
             and t.target is tile_index
             and _uniform_int(other, graphs)
         ):
-            block = _block(_node(t.args[0]).meta["val"])
+            block = block_id_of(_node(t.args[0]).meta["val"])
             if block is not None:
                 assert isinstance(other, (Node, int))
                 return block, other
     return None
 
 
-def _view_dim(index: object, size: object, graphs: _Graphs) -> _Dim:
+def _view_dim(index: object, size: object, graphs: Graphs) -> Dim:
     """A view dim from a load index: a tile, ``base + tile.index``, ``base +
     hl.arange(block)``, a widened ``hl.arange``, or a ``:`` slice (``size``
     is the dim's size in the load's value)."""
     if isinstance(index, slice):
-        block = _block(size)
+        block = block_id_of(size)
         if index != slice(None) or block is None:
             raise _NotAView(f"an MPP view index {index!r}")
-        return _Dim(block, full=True)
+        return Dim(block, full=True)
     if not isinstance(index, Node):
         raise _NotAView(f"an MPP view index {index!r}")
     if isinstance(index.meta["val"], torch.SymInt):
-        block = _block(index.meta["val"])
+        block = block_id_of(index.meta["val"])
         if block is None:
             raise _NotAView("an MPP view index that is not a tile")
-        return _Dim(block)
+        return Dim(block)
     node = graphs.origin(index)
     index_node = node
     base: Node | int | None = None
     if widened := widened_iota(node):
         block, factor = widened
-        return _Dim(block, iota=node, index=node, factor=factor)
+        return Dim(block, iota=node, index=node, factor=factor)
     if tb := _tile_base(node, graphs):
-        return _Dim(tb[0], base=tb[1], index=node)
+        return Dim(tb[0], base=tb[1], index=node)
     if node.target is torch.ops.aten.add.Tensor:
         # aten.add.Tensor(x, y, alpha=a) is x + a * y: only alpha 1 adds a
         # unit-step index.
@@ -658,18 +953,34 @@ def _view_dim(index: object, size: object, graphs: _Graphs) -> _Dim:
         raise _NotAView("an MPP view index that is not a tile or base + hl.arange")
     if node.kwargs.get("start", 0) != 0 or node.kwargs.get("step", 1) != 1:
         raise _NotAView("an MPP view hl.arange with a start or a step")
-    block = _block(node.meta["val"].size(0))
+    block = block_id_of(node.meta["val"].size(0))
     if block is None:
         raise _NotAView("an MPP view hl.arange whose length is not a block")
-    return _Dim(block, iota=node, base=base, index=index_node)
+    return Dim(block, iota=node, base=base, index=index_node)
+
+
+def _broadcasts(size: int | torch.SymInt, dim: Dim) -> bool:
+    """Whether a tensor dim of ``size`` that ``dim`` indexes broadcasts:
+    Helion's loads drop a dim of size 1, reading its element 0 at every
+    index, where a view reads it once at the index's origin.  Only a plain
+    tile index of a tile one element wide reads that element as a view
+    does, from the origin 0 that ``view_args`` gives such a dim at any
+    begin of the tile."""
+    env = CompileEnvironment.current()
+    if not env.known_equal(size, 1):
+        return False
+    if dim.base is not None or dim.iota is not None or dim.factor != 1 or dim.full:
+        return True
+    extent = env.block_sizes[env.canonical_block_id(dim.block_id)].size
+    return not (isinstance(extent, (int, torch.SymInt)) and env.known_equal(extent, 1))
 
 
 def _view(
     operand: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
     batch: int | None,
-    graphs: _Graphs,
-) -> _View:
+    graphs: Graphs,
+) -> View:
     """A device view: a load, or its transpose, whose value is 2-D, or 3-D
     for a batched matmul's operand.  Its two matrix dims are indexed by
     tiles, ``base + tile.index``, ``base + hl.arange``, a widened
@@ -693,8 +1004,8 @@ def _view(
     assert isinstance(tensor, torch.Tensor) and isinstance(value, torch.Tensor)
     if len(index) != tensor.ndim:
         raise _NotAView("an MPP view whose subscript does not index every tensor dim")
-    if tensor.dtype not in _DTYPES:
-        raise _unsupported(f"an MPP operand of dtype {tensor.dtype}")
+    if tensor.dtype not in _OPERAND_DTYPES:
+        raise metal_unsupported(f"an MPP operand of dtype {tensor.dtype}")
     positions: list[int] = []
     outer: list[tuple[int, Node | int]] = []
     batch_dim: tuple[int, int] | None = None
@@ -716,6 +1027,10 @@ def _view(
         x = index[b]
         val = x.meta.get("val") if isinstance(x, Node) else None
         if batch is not None and isinstance(val, torch.SymInt):
+            if _broadcasts(tensor.size(b), Dim(batch)):
+                raise _NotAView(
+                    "an MPP view of a batch of 1 that the batch tile broadcasts"
+                )
             batch_dim = (b, batch)
         elif batch is None and x == slice(None):
             outer.append((b, 0))
@@ -724,7 +1039,7 @@ def _view(
     # The matrix dims' strides decide the descriptor's transpose flag and the
     # view's unit-stride dim, so they must be compile-time facts.  A symbolic
     # size, or an outer dim's stride, only moves the handle's base or bounds
-    # its extents, which the view reads at run time (_view_args).
+    # its extents, which the view reads at run time (view_args).
     env = CompileEnvironment.current()
     known = [env.known_stride(tensor, p) for p in positions]
     if None in known:
@@ -737,6 +1052,23 @@ def _view(
         _view_dim(index[p], value.size(first + j), graphs)
         for j, p in enumerate(positions)
     ]
+    if any(
+        _broadcasts(tensor.size(p), d)
+        for p, d in zip(positions, value_dims, strict=True)
+    ):
+        # The load repeats the dim's one element along the tile; a view
+        # would read it once.
+        raise _NotAView("an MPP view of a size-1 dim that a tile broadcasts")
+    # A widened dim's extent is its size (view_args), a literal; a run-time
+    # size is c x the loop's end only through the binding's key
+    # (factored_dims._check_extent), so the operand is staged instead.
+    from .backend import static_extent
+
+    if any(
+        d.factor != 1 and static_extent(tensor.size(p)) is None
+        for d, p in zip(value_dims, positions, strict=True)
+    ):
+        raise _NotAView("an MPP view of a widened dim of run-time size")
     if extra_mask is not None:
         if rank == 3:
             raise _NotAView("a masked batched MPP view")
@@ -747,8 +1079,8 @@ def _view(
         strides.reverse()
     view_dims = (value_dims[0], value_dims[1])
     if tuple((d.block_id, d.factor) for d in view_dims) != dims:
-        raise _unsupported("an MPP view whose dims are not the matmul's blocks")
-    return _View(
+        raise metal_unsupported("an MPP view whose dims are not the matmul's blocks")
+    return View(
         tensor,
         view_dims,
         (positions[0], positions[1]),
@@ -758,7 +1090,7 @@ def _view(
     )
 
 
-def _producers(node: Node, graphs: _Graphs) -> list[Node]:
+def _producers(node: Node, graphs: Graphs) -> list[Node]:
     """The nodes a staged operand is computed from, out to its loads,
     placeholders and constants."""
     out: list[Node] = []
@@ -778,7 +1110,7 @@ def _producers(node: Node, graphs: _Graphs) -> list[Node]:
     return out
 
 
-def _nested_loads(node: Node, graphs: _Graphs) -> list[Node]:
+def _nested_loads(node: Node, graphs: Graphs) -> list[Node]:
     """The loads in the graphs a control-flow node runs, at any depth."""
     if _tracing_ops.is_for_loop_target(node.target):
         ids = [node.args[0]]
@@ -801,28 +1133,390 @@ def _operand(
     node: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
     batch: int | None,
-    graphs: _Graphs,
+    graphs: Graphs,
+    widen: bool = False,
+    invariant_views: bool = False,
+    nibbles: bool = False,
+    left: _Operand | None = None,
 ) -> _Operand:
     """A device view when the operand is one, else staged.  The threads
     compute a staged operand in the Scalar layout, one element per block
     coordinate (``c`` parts on a factored K), and write it into the tile at
     those coordinates, so every node it is computed from must meet its
-    operands' dims by block."""
+    operands' dims by block.  A staged float32 operand that widens a 16-bit
+    view records the view (``widened``), which MPP's register runs may read
+    instead (``mpp_registers``).  Under the fragment lowering, with
+    ``widen`` (:func:`_widen`), an lhs of float32 that widens a 16-bit view
+    (:func:`_widened_view`) of at most :data:`_WIDENED_ROWS` rows, as a
+    decode's activation does, is that view, read and widened at each
+    element (``few_rows``).  A load before the operand's loop is its device
+    view under ``invariant_views``, and records the view otherwise
+    (:func:`_invariant_view`).  With ``nibbles`` (a right operand, on MPP's
+    cooperative ops, beside the left operand ``left``), 4-bit codes
+    unpacked from bytes along K are the 4-bit view of the bytes
+    (:func:`_nibble_view`)."""
     try:
         view = _view(node, dims, batch, graphs)
     except _NotAView:
         val = node.meta["val"]
         assert isinstance(val, torch.Tensor)
-        if val.dtype not in _DTYPES:
-            raise _unsupported(f"an MPP operand of dtype {val.dtype}") from None
+        if nibbles and batch is None and left is not None:
+            nibble_view = _nibble_view(node, dims, graphs, left)
+            if nibble_view is not None:
+                return _Operand(val.dtype, nibble_view)
+        widened = _widened_view(node, dims, batch, graphs)
+        if widened is not None and widen and _few_rows(widened):
+            return _Operand(val.dtype, widened, few_rows=True)
+        if val.dtype not in _OPERAND_DTYPES:
+            raise metal_unsupported(f"an MPP operand of dtype {val.dtype}") from None
+        invariant = _invariant_view(node, dims, batch, graphs)
+        if invariant is not None and invariant_views:
+            return _Operand(invariant.tensor.dtype, invariant, invariant=invariant)
         positional_rebind.check_positional_merges(
             _producers(node, graphs), _STAGE_REBIND
         )
-        return _Operand(val.dtype)
+        return _Operand(val.dtype, widened=widened, invariant=invariant)
     return _Operand(view.tensor.dtype, view)
 
 
-def _view_mask(extra_mask: object, dims: Sequence[_Dim], graphs: _Graphs) -> None:
+def _invariant_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The device view of a value its K loop takes from before the loop, a
+    load there indexed by tiles and ``:`` alone, which reads at the op what
+    the load read: every index is a tile's offset or a literal, the same in
+    every iteration.  A pass reads it so (:func:`_operand`'s
+    ``invariant_views``) when staging it before the loop would leave too
+    little threadgroup memory (``MetalBackend.finalize_kernel_def``); a view
+    of a tensor the kernel writes is staged again (:func:`_order_memory`)."""
+    origin = graphs.origin(node)
+    loop = _enclosing_loop(node.graph, graphs)
+    if loop is None or not graphs.within(loop.graph, origin.graph):
+        return None
+    try:
+        view = _view(origin, dims, batch, graphs)
+    except (_NotAView, exc.BackendUnsupported):
+        return None
+    if any(not isinstance(x, int) for _, x in view.outer) or any(
+        d.iota is not None or d.base is not None or d.bound is not None or d.factor != 1
+        for d in view.dims
+    ):
+        return None
+    return view
+
+
+#: The most rows a fragment group's activation may have to be read as the
+#: view it widens (:func:`_operand`): a few-row matmul's.
+_WIDENED_ROWS = 16
+
+
+def _widen(allowed: bool, weight: Node, graphs: Graphs) -> bool:
+    """Whether a fragment group (``allowed``: its K tiles whole and not
+    loaded a tile ahead) may read its lhs, a few-row activation, as the
+    16-bit view it widens (:func:`_operand`), which transposes the group
+    (``fragment_mma.transposed``): the rhs ``weight`` then is the MMA's A.
+    Only for the weights that form was measured to pay on: codes unpacked
+    from integer words by shifts (as 4- and 8-bit affine weights are), each
+    tensor read once per element and none at an index read from memory.  Codes that straddle two words (5 or 6 bits) ran slower in that
+    form and stay untransposed, as do other computed weights (a dense int8
+    weight, a lookup table's), whose transposed form wasn't measured."""
+    if not allowed:
+        return False
+    producers = _producers(weight, graphs)
+    loads = [n for n in producers if n.target is load]
+    keys = [storage_key(n) for n in loads]
+    codes = any(
+        isinstance(val := n.meta.get("val"), torch.Tensor)
+        and not val.dtype.is_floating_point
+        for n in loads
+    )
+    unpacked = any(
+        isinstance(n.target, torch._ops.OpOverload)
+        and n.target.overloadpacket in _SHIFTS
+        for n in producers
+    )
+    gathered = any(
+        m.target is load
+        for n in loads
+        for index in n.all_input_nodes
+        for m in _producers(index, graphs)
+    )
+    return codes and unpacked and not gathered and len(keys) == len(set(keys))
+
+
+#: The right shifts that unpack codes from words (:func:`_widen`).
+_SHIFTS = (torch.ops.aten.__rshift__, torch.ops.aten.bitwise_right_shift)
+
+
+def _widened_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    batch: int | None,
+    graphs: Graphs,
+) -> View | None:
+    """The 16-bit device view a float32 operand widens (``x.to(float32)``),
+    exactly, or None."""
+    val = node.meta["val"]
+    if node.target not in WIDENING or val.dtype != torch.float32:
+        return None
+    source = node.args[0]
+    if not isinstance(source, Node):
+        return None
+    source_val = source.meta.get("val")
+    if not isinstance(source_val, torch.Tensor) or source_val.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+    ):
+        return None
+    try:
+        return _view(source, dims, batch, graphs)
+    except (_NotAView, exc.BackendUnsupported):
+        return None
+
+
+#: Conversions whose result holds its input's values exactly.
+WIDENING = (
+    torch.ops.prims.convert_element_type.default,
+    torch.ops.aten._to_copy.default,
+)
+
+#: MPP's 4-bit right-operand element types (``MPPTensorOpsMatMul2d.h``), by
+#: whether the codes are signed, with the left operand dtypes each pairs
+#: with: ``int8_t x int4b_format -> int32_t`` and ``half`` or ``bfloat`` x
+#: either format -> float.
+NIBBLE_FORMATS = ("int4b_format", "uint4b_format")
+_NIBBLE_LEFTS = {
+    True: (NIBBLE_FORMATS[0], (torch.int8, torch.float16, torch.bfloat16)),
+    False: (NIBBLE_FORMATS[1], (torch.float16, torch.bfloat16)),
+}
+
+
+def _nibble_view(
+    node: Node,
+    dims: tuple[tuple[int, int], tuple[int, int]],
+    graphs: Graphs,
+    left: _Operand,
+) -> View | None:
+    """The 4-bit view (``View.nibbles``) of a right operand that unpacks
+    4-bit codes from bytes packed two to a byte along K, or None.
+
+    The operand, ``[K, N]`` or the transpose of ``[N, K]``, converts codes
+    to a dtype MPP pairs the codes with, as it does the left operand
+    (``left``): ``c.to(dtype)`` for the unsigned codes ``c
+    = (byte >> ((k % 2) * 4)) & 15`` (``uint4b_format``), or for the signed
+    ``((c ^ 8) - 8)`` (``int4b_format``), where ``byte`` loads element ``k
+    // 2`` of a uint8 or int8 tensor dim of unit stride, ``w[n, k.index //
+    2]`` (optionally through an integer ``.to``), with no mask, ``k`` the K
+    tile's index, and the shift broadcast along K.  MPP pairs an int8 left
+    operand with signed codes only and a 16-bit float with either; it reads
+    the bytes itself, two codes to a byte with the even k in the low nibble,
+    as the expression unpacks them, so the codes need no unpacking or
+    staging.  The K loop must start at an even k, so that each tile's
+    first code is a low nibble, the bytes' extents must be static, and
+    their codes must span fewer than 2**31 elements at the widest op tile,
+    which an MPP handle indexes in int32.
+    Bytes with a dim of size 1 stay a computed operand: Helion's loads
+    drop such a dim, repeating its element wherever a tile indexes it.  A
+    staged bfloat left operand may be staged into a float32 tile
+    (:func:`_stage_in_float`), which MPP doesn't pair with 4-bit codes, so
+    codes beside one stay a computed operand, as do codes in any other
+    expression, including signed codes written another way."""
+    (k_block, k_factor), (n_block, n_factor) = dims
+    if k_factor != 1 or n_factor != 1:
+        return None
+    value = graphs.origin(node)
+    # The K axis of the value the conversion and the unpacking compute.
+    k_axis = 0
+    if value.target is torch.ops.aten.permute.default and list(_seq(value.args[1])) == [
+        1,
+        0,
+    ]:
+        value = graphs.origin(_node(value.args[0]))
+        k_axis = 1
+    if value.target is not _CONVERT or not isinstance(value.args[0], Node):
+        return None
+    out_dtype = value.meta["val"].dtype
+    codes = graphs.origin(value.args[0])
+    signed = False
+    if (
+        codes.target is torch.ops.aten.sub.Tensor
+        and codes.args[1] == 8
+        and codes.kwargs.get("alpha", 1) == 1
+        and isinstance(codes.args[0], Node)
+    ):
+        flipped = graphs.origin(codes.args[0])
+        if not (
+            flipped.target is torch.ops.aten.bitwise_xor.Scalar
+            and flipped.args[1] == 8
+            and isinstance(flipped.args[0], Node)
+        ):
+            return None
+        codes = graphs.origin(flipped.args[0])
+        signed = True
+    fmt, lefts = _NIBBLE_LEFTS[signed]
+    if out_dtype not in lefts or left.dtype not in lefts:
+        return None
+    if left.staged and left.dtype == torch.bfloat16:
+        return None
+    if not (
+        codes.target is torch.ops.aten.bitwise_and.Scalar
+        and codes.args[1] == 15
+        and isinstance(codes.args[0], Node)
+    ):
+        return None
+    shifted = graphs.origin(codes.args[0])
+    if not (
+        isinstance(shifted.target, torch._ops.OpOverload)
+        and shifted.target.overloadpacket in _SHIFTS
+        and all(isinstance(a, Node) for a in shifted.args[:2])
+    ):
+        return None
+    byte = graphs.origin(_node(shifted.args[0]))
+    if byte.target is _CONVERT and byte.meta["val"].dtype in _INT_DTYPES:
+        byte = graphs.origin(_node(byte.args[0]))
+    if byte.target is not load or byte.args[2] is not None:
+        return None
+    host = byte.args[0]
+    assert isinstance(host, Node)
+    tensor = host.meta["val"]
+    index = _seq(byte.args[1])
+    if (
+        not isinstance(tensor, torch.Tensor)
+        or tensor.dtype not in (torch.uint8, torch.int8)
+        or tensor.ndim != 2
+        or len(index) != 2
+        or not _parity_shift(_node(shifted.args[1]), k_block, k_axis, graphs)
+    ):
+        return None
+    k_pos, n_pos = k_axis, 1 - k_axis
+    half = index[k_pos]
+    if not isinstance(half, Node):
+        return None
+    half = graphs.origin(half)
+    if not (
+        half.target is torch.ops.aten.div.Tensor_mode
+        and half.kwargs.get("rounding_mode") == "floor"
+        and half.args[1] == 2
+        and _is_tile_index(half.args[0], k_block, graphs)
+    ):
+        return None
+    try:
+        n_dim = _view_dim(index[n_pos], byte.meta["val"].size(n_pos), graphs)
+    except _NotAView:
+        return None
+    if n_dim.block_id != n_block or n_dim.factor != 1:
+        return None
+    from .backend import static_extent
+
+    env = CompileEnvironment.current()
+    k_stride = env.known_stride(tensor, k_pos)
+    n_stride = env.known_stride(tensor, n_pos)
+    k_size = static_extent(tensor.size(k_pos))
+    n_size = static_extent(tensor.size(n_pos))
+    if (
+        k_stride != 1
+        or n_stride is None
+        or k_size is None
+        or n_size is None
+        # The codes' span at the widest op tile, which can pass the
+        # tensor's extents (``view_span``, which codegen checks): an MPP
+        # handle indexes in int32, while the bytes' loads compute 64-bit
+        # offsets.
+        or max(2 * k_size, MAX_OP_TILE[2])
+        + (max(n_size, _WIDE_TILE) - 1) * 2 * n_stride
+        > 2**31 - 1
+        or env.known_equal(tensor.size(k_pos), 1)
+        or env.known_equal(tensor.size(n_pos), 1)
+        or not _even_begin(byte, k_block, graphs)
+    ):
+        return None
+    return View(
+        tensor,
+        (Dim(k_block), n_dim),
+        (k_pos, n_pos),
+        (1, 2 * n_stride),
+        (),
+        nibbles=fmt,
+    )
+
+
+def _even_begin(node: Node, k_block: int, graphs: Graphs) -> bool:
+    """Whether the loop over ``k_block`` that ``node`` runs in starts at an
+    even index, known at compile time: an even literal, or a product with
+    one; no such loop (a ``:`` K) starts at 0."""
+    graph = node.graph
+    while (loop := _enclosing_loop(graph, graphs)) is not None:
+        if _tracing_ops.is_for_loop_target(loop.target):
+            ids = cast("ForLoopGraphInfo", graphs.info(loop.args[0])).block_ids
+            if k_block in ids:
+                return _even(_seq(loop.args[1])[ids.index(k_block)])
+        graph = loop.graph
+    return True
+
+
+def _even(value: object) -> bool:
+    if isinstance(value, int):
+        return value % 2 == 0
+    if not isinstance(value, Node) or value.target not in (
+        operator.mul,
+        torch.ops.aten.mul.Tensor,
+        torch.ops.aten.mul.Scalar,
+    ):
+        return False
+    return any(isinstance(a, int) and a % 2 == 0 for a in value.args[:2])
+
+
+def _is_tile_index(node: object, block: int, graphs: Graphs) -> bool:
+    if not isinstance(node, Node):
+        return False
+    node = graphs.origin(node)
+    if node.target is not tile_index:
+        return False
+    return block_id_of(_node(node.args[0]).meta["val"]) == block
+
+
+def _parity_shift(node: Node, k_block: int, k_axis: int, graphs: Graphs) -> bool:
+    """Whether ``node`` is ``(k % 2) * 4`` of the K tile's index ``k``,
+    broadcast along the value's K axis ``k_axis`` (``[None, :]`` for 1,
+    ``[:, None]`` for 0; a 1-D value broadcasts along the last axis)."""
+    node = graphs.origin(node)
+    val = node.meta["val"]
+    if node.target is view_ops.subscript:
+        entries = list(_seq(node.args[1]))
+        k_entry = [None, slice(None)] if k_axis == 1 else [slice(None), None]
+        if entries != k_entry or not isinstance(node.args[0], Node):
+            return False
+        node = graphs.origin(node.args[0])
+    elif not (isinstance(val, torch.Tensor) and val.ndim == 1 and k_axis == 1):
+        return False
+    if node.target is not torch.ops.aten.mul.Tensor:
+        return False
+    a, b = node.args[:2]
+    parity = a if b == 4 else b if a == 4 else None
+    if not isinstance(parity, Node):
+        return False
+    parity = graphs.origin(parity)
+    if parity.target is not torch.ops.aten.remainder.Scalar or parity.args[1] != 2:
+        return False
+    return _is_tile_index(parity.args[0], k_block, graphs)
+
+
+def _few_rows(view: View) -> bool:
+    """Whether an lhs ``view``'s rows number at most :data:`_WIDENED_ROWS`. A
+    fragment group that reads such an activation as its view, beside a
+    computed weight, takes the transposed form
+    (``fragment_mma.transposed``): the weight is the MMA's A, each lane's
+    elements one run of K positions of one row."""
+    from .backend import static_extent
+
+    rows = static_extent(view.tensor.size(view.positions[0]))
+    return rows is not None and rows <= _WIDENED_ROWS
+
+
+def _view_mask(extra_mask: object, dims: Sequence[Dim], graphs: Graphs) -> None:
     assert isinstance(extra_mask, Node)
     mask = graphs.origin(extra_mask)
     if mask.target is not view_ops.subscript:
@@ -856,13 +1550,38 @@ def _view_mask(extra_mask: object, dims: Sequence[_Dim], graphs: _Graphs) -> Non
     dim.mask = cmp
 
 
-def plan_mpp_matmuls(graphs: list[GraphInfo], threaded: set[int]) -> MppPlan:
+def plan_mpp_matmuls(
+    graphs: list[GraphInfo],
+    threaded: set[int],
+    fragment: FragmentLowering | None = None,
+    widen_k: Callable[[int], bool] | None = None,
+    registers: RegisterLowering | None = None,
+    invariant_views: bool = False,
+    nibble_k: Callable[[int], bool] | None = None,
+    lines: MppLines | None = None,
+) -> MppPlan:
     """Admit each aten matmul (``addmm``, ``mm``, ``bmm``, ``baddbmm``), each
     ``hl.dot`` over a K held as per-thread parts, and the other ``hl.dot`` calls
     when the planner takes every one of them (:func:`_takes_dots`), of the
     kernel's live graphs as a cooperative group, or raise ``BackendUnsupported``.
     ``threaded`` holds the blocks the config's tile strategies spread over more
-    than one thread.
+    than one thread; ``fragment`` (a ``fragment_mma.FragmentLowering`` under
+    the config's ``metal_matmul="fragment"``) lowers every group on
+    simdgroup-matrix fragments, or raises ``BackendUnsupported`` for one that
+    can't be; ``widen_k`` says of a K block whether the config's tiles of
+    it are whole and loaded in their own iteration, where a few-row
+    activation may be read as the view it widens (:func:`_widen`; None:
+    they are); ``registers`` (``mpp_registers.REGISTER_LOWERING`` under
+    the config's ``metal_matmul="mpp"``) marks the computed operands it can
+    build in registers, which codegen does where the launch is one SIMD
+    group, instead of staging them; ``lines`` (``fragment_lines.MPP_LINES``
+    for a kernel with row reductions) keeps an MPP plan's row values in
+    registers (``mpp_lines``); ``invariant_views`` reads each operand
+    that is a load before its loop as its device view at the op instead of
+    staging it there (:func:`_invariant_view`); ``nibble_k`` says of a K
+    block whether the config's tile of it is one a cooperative op over 4-bit
+    codes runs, where a right operand of codes unpacked along K is their
+    4-bit view (:func:`_nibble_view`; None: no such view).
 
     Each use of a group's cooperative value is decided from the FX graph: an
     element-wise use or a store that an element loop can evaluate at any
@@ -884,23 +1603,59 @@ def plan_mpp_matmuls(graphs: list[GraphInfo], threaded: set[int]) -> MppPlan:
     ]
     # Decided for the whole kernel: a cooperative group changes its staging,
     # thread checks and lane splitting, so one hl.dot the planner can't take
-    # keeps every whole-K one on the scalar contraction (matmul_ops).
+    # keeps every other one on the scalar contraction (matmul_ops).
     dot_ks = scalar_contraction_blocks(graphs)
     take_dots = (
         bool(dots)
         and all(_dot_admissible(m, dot_ks) for m in dots)
-        and _takes_dots(graphs, threaded)
+        and _takes_dots(graphs, threaded, fragment, widen_k, nibble_k)
     )
-    return _plan_matmuls(graphs, take_dots)
+    return _plan_matmuls(
+        graphs,
+        take_dots,
+        fragment,
+        widen_k,
+        registers,
+        invariant_views,
+        nibble_k,
+        lines,
+    )
 
 
-def _plan_matmuls(graphs: list[GraphInfo], take_dots: bool) -> MppPlan:
+def has_matmuls(graphs: list[GraphInfo]) -> bool:
+    """Whether any of the kernel's graphs holds a node
+    :func:`plan_mpp_matmuls` plans, an aten matmul or an ``hl.dot``: a cheap
+    test before planning, which needs the kernel's ``DeviceIR`` to find the
+    live graphs."""
+    return any(
+        n.op == "call_function" and n.target in _MATMULS
+        for g in graphs
+        for n in g.graph.nodes
+    )
+
+
+def _plan_matmuls(
+    graphs: list[GraphInfo],
+    take_dots: bool,
+    fragment: FragmentLowering | None = None,
+    widen_k: Callable[[int], bool] | None = None,
+    registers: RegisterLowering | None = None,
+    invariant_views: bool = False,
+    nibble_k: Callable[[int], bool] | None = None,
+    lines: MppLines | None = None,
+) -> MppPlan:
     from ..device_ir import ForLoopGraphInfo
 
-    plan = MppPlan()
+    plan = MppPlan(fragment=fragment, registers=registers)
+    if fragment is not None:
+        lines = None
     taken: set[Node] = set()
+    products: list[MppGroup] = []
     live = live_graphs(graphs)
-    known = _Graphs(graphs)
+    known = Graphs(graphs)
+    plan.written = {
+        storage_key(n) for gi in live for n in gi.graph.nodes if n.target in WRITES
+    }
     # Collected first: planning inserts conversion nodes into these graphs.
     matmuls = [
         (g, n)
@@ -914,32 +1669,73 @@ def _plan_matmuls(graphs: list[GraphInfo], take_dots: bool) -> MppPlan:
                 continue
         elif matmul.target is dot:
             if matmul.args[2] is None:
-                raise _unsupported(
-                    "an hl.dot over a K held as per-thread parts with no acc"
+                raise metal_unsupported(
+                    "an hl.dot over a K held as per-thread parts without an acc "
+                    "argument"
                 )
-            if matmul.args[3] not in (None, torch.float32):
-                raise _unsupported(
+            if not _exact_out(matmul):
+                raise metal_unsupported(
                     f"an hl.dot over per-thread parts with out_dtype={matmul.args[3]}"
                 )
         k_block = _full_k(matmul)
-        if k_block is None and _MATMULS[matmul.target][0] is None:
-            # Over a tiled K, a matmul with no acc gives each K tile's product
-            # alone; its codegen rejects it, after the loads' own lowerings.
-            continue
-        if k_block is not None:
-            group = _plan_full_k(len(plan.by_matmul), matmul, k_block, known)
-        elif not isinstance(g, ForLoopGraphInfo) or len(g.block_ids) != 1:
-            raise _unsupported(
-                "a matmul over a tiled K outside its K loop; loop over K with "
-                "hl.tile, or take K whole with a ':' slice"
+        tile_product = False
+        if k_block is None and matmul_operands(matmul)[0] is None:
+            # Over a tiled K, a matmul without an acc argument gives each K
+            # tile's product alone: one op over the tile, at the top level of
+            # a loop over its K alone.  Elsewhere (under an if, in an inner
+            # loop, K tiled with another block or by the grid) an aten one
+            # lowers on the scalar contraction; an hl.dot there is refused
+            # here, so that _takes_dots keeps every dot of the kernel there.
+            k_block = _tile_product_k(g, matmul)
+            if k_block is None:
+                if matmul.target is dot:
+                    raise metal_unsupported(
+                        "a per-K-tile hl.dot (without an acc argument) not at the "
+                        "top level of a loop over its K alone"
+                    )
+                continue
+            tile_product = True
+        loop_k = k_block is None
+        if loop_k:
+            if not isinstance(g, ForLoopGraphInfo) or len(g.block_ids) != 1:
+                raise metal_unsupported(
+                    "a matmul over a tiled K outside its K loop; loop over K "
+                    "with hl.tile, or take K whole with a ':' slice"
+                )
+            k_block = g.block_ids[0]
+        assert k_block is not None
+        widen = fragment is not None and (widen_k is None or widen_k(k_block))
+        # 4-bit views are for MPP's cooperative ops at a K tile they run
+        # (``nibble_k``); fragment MMAs read elements of 8 bits or more.
+        nibbles = fragment is None and nibble_k is not None and nibble_k(k_block)
+        if loop_k:
+            group = _plan_group(
+                len(plan.by_matmul),
+                matmul,
+                k_block,
+                known,
+                widen,
+                defer_vecs=fragment is not None or lines is not None,
+                invariant_views=invariant_views,
+                nibbles=nibbles,
+                mixed_floats=fragment is None,
             )
         else:
-            group = _plan_group(len(plan.by_matmul), matmul, g.block_ids[0], known)
+            group = _plan_full_k(
+                len(plan.by_matmul),
+                matmul,
+                k_block,
+                known,
+                widen,
+                invariant_views,
+                nibbles,
+                mixed_floats=fragment is None,
+            )
         # Each group's op updates its storage in place, so one value can hold
         # only one group's cooperative tensor.
         storage = group.old | group.cur
         if storage & taken:
-            raise _unsupported(
+            raise metal_unsupported(
                 "two MPP K loops whose accumulators start from one value, such as "
                 "one hl.zeros seeding both; give each loop its own"
             )
@@ -949,17 +1745,51 @@ def _plan_matmuls(graphs: list[GraphInfo], take_dots: bool) -> MppPlan:
             plan.by_seed[group.seed] = group
         for vec in group.vecs:
             plan.by_vec[vec] = group
+        if tile_product:
+            products.append(group)
+    # Folds are optional, so they are planned once every group has claimed its
+    # storage: a fold takes only storage that no group's op updates, whatever
+    # the order of the loops.
+    for group in products:
+        fold = _plan_fold(group, known, taken, plan.written)
+        if fold is not None:
+            taken |= fold.old | fold.cur
+            assert fold.seed is not None
+            plan.by_seed[fold.seed] = fold
     if plan.by_matmul:
-        _link_element_staging(plan, live)
+        if fragment is None:
+            if lines is not None:
+                # Row values over the ops' rows (``mpp_lines``), before the
+                # partners join element-wise ops of several groups.
+                lines.plan_lines(plan, known)
+            _classify_partner_uses(plan, known)
+        else:
+            fragment.plan_lines(plan, known)
+        _link_element_staging(plan)
         _order_memory(plan, live, known)
+        _prune_partners(plan)
         _unlink_dropped(plan)
-        for group in plan.by_matmul.values():
+        if fragment is None and lines is not None:
+            _check_line_inputs(plan)
+        if fragment is not None:
+            fragment.plan_holds(plan, known)
+        elif lines is not None:
+            # Only over blocks whose rows hold lines, whose layouts
+            # ``mpp_lines.publish_lines`` checks.
+            lines.plan_holds(plan, known)
+        for group in plan.groups():
             _stage_epilogue_vecs(group, plan, known)
             _finalize(group, plan, known)
+            if fragment is not None:
+                fragment.check_group(group, plan, known)
+            else:
+                _plan_tile_stores(group, plan, known)
+            if registers is not None:
+                registers.check_group(group, plan, known)
     return plan
 
 
-def _link_element_staging(plan: MppPlan, live: list[GraphInfo]) -> None:
+def _link_element_staging(plan: MppPlan) -> None:
     """Stage each staged operand that is an element-wise function of another
     group's cooperative value from that group's element loop: each thread
     writes the elements MPP gives it, computed from its own cooperative
@@ -969,12 +1799,10 @@ def _link_element_staging(plan: MppPlan, live: list[GraphInfo]) -> None:
     read before the write.  An element-wise function of the source's value
     lies over the source's M and N, in their order (a permute is not
     element-wise), so the operand's blocks need no check."""
-    written = {
-        _storage_key(n) for gi in live for n in gi.graph.nodes if n.target in _WRITES
-    }
+    written = plan.written
     groups = list(plan.by_matmul.values())
     for g in groups:
-        _, lhs, rhs = _operands(g.matmul)
+        _, lhs, rhs = matmul_operands(g.matmul)
         for operand, node in ((g.lhs, lhs), (g.rhs, rhs)):
             if not operand.staged:
                 continue
@@ -988,7 +1816,7 @@ def _link_element_staging(plan: MppPlan, live: list[GraphInfo]) -> None:
                 # gives each element, which no barrier orders after another
                 # thread's write.
                 if any(
-                    _storage_key(ld) in written
+                    storage_key(ld) in written
                     for c in chain
                     for a in c.all_input_nodes
                     for ld in h.recomputable.nodes(a)
@@ -1001,13 +1829,47 @@ def _link_element_staging(plan: MppPlan, live: list[GraphInfo]) -> None:
                 break
 
 
+def _check_line_inputs(plan: MppPlan) -> None:
+    """Ask for a pass without lines (``MppLinesUnavailable``) when pruning
+    has moved to the Scalar layout a value the lines need in registers:
+    ``_prune_derived`` drops a value with a Scalar consumer after the lines
+    are planned, but a line reduction re-runs its input at each element it
+    holds, and a value that reads a line reads it at its element's row."""
+    groups = list(plan.by_matmul.values())
+
+    def in_registers(n: Node) -> bool:
+        return any(n in g.cur or n in g.derived or n in g.update for g in groups)
+
+    for red, group in plan.line_reds.items():
+        src = red.args[0]
+        if isinstance(src, Node) and src not in group.cur | group.derived:
+            raise MppLinesUnavailable(
+                f"the row reduction {red.name} reads {src.name}, which another "
+                "use keeps in the Scalar layout"
+            )
+    for line in plan.lines:
+        for user in line.users:
+            if (
+                user in plan.lines
+                or user in plan.line_stores
+                or user.op == "output"
+                or user.target is torch.ops.aten.sym_size.int
+                or in_registers(user)
+            ):
+                continue
+            raise MppLinesUnavailable(
+                f"{user.name} reads the row value {line.name}, but another use "
+                "keeps it in the Scalar layout"
+            )
+
+
 def _unlink_dropped(plan: MppPlan) -> None:
     """Stage a linked operand from the Scalar layout again when pruning
     dropped its value from the source group's cooperative values (another
     use of it needs the Scalar layout)."""
     groups = {group.gid: group for group in plan.by_matmul.values()}
     for g in plan.by_matmul.values():
-        _, lhs, rhs = _operands(g.matmul)
+        _, lhs, rhs = matmul_operands(g.matmul)
         for operand, node in ((g.lhs, lhs), (g.rhs, rhs)):
             if operand.elements is not None and not _elementwise_of(
                 node, groups[operand.elements]
@@ -1055,17 +1917,24 @@ def _factored_dot(matmul: Node) -> bool:
     return factored_size(_node(matmul.args[0]).meta["val"].size(-1)) is not None
 
 
-def _takes_dots(graphs: list[GraphInfo], threaded: set[int]) -> bool:
-    """Whether the planner takes the kernel's whole-K ``hl.dot`` calls: it
-    plans a copy of the graphs with them without a rejection, no operand it
-    stages lies over an M or N tile that every config makes 1, which codegen
-    rejects, and each operand computed from a matmul's result is staged from
-    that matmul's element loop.  Such a kernel keeps the scalar contraction at
-    a config whose threads codegen rejects around one of its ops
-    (:func:`_foreign_threads`).  Planning rewrites the graphs it plans, so it
-    runs on copies, as each codegen does (``build_codegen_graphs``)."""
+def _takes_dots(
+    graphs: list[GraphInfo],
+    threaded: set[int],
+    fragment: FragmentLowering | None = None,
+    widen_k: Callable[[int], bool] | None = None,
+    nibble_k: Callable[[int], bool] | None = None,
+) -> bool:
+    """Whether the planner takes the kernel's ``hl.dot`` calls: it
+    plans a copy of the graphs with them, with ``fragment``'s lowering when
+    given, without a rejection, no operand MPP stages lies over an M or N
+    tile that every config makes 1, which codegen rejects, and each operand
+    computed from a matmul's result is staged from that matmul's element
+    loop.  Such a kernel keeps the scalar contraction at a config whose
+    threads codegen rejects around one of its ops (:func:`_foreign_threads`).
+    Planning rewrites the graphs it plans, so it runs on copies, as each
+    codegen does (``build_codegen_graphs``)."""
     copies = [g.copy() for g in graphs]
-    known = _Graphs(copies)
+    known = Graphs(copies)
     derived = {
         (m, side)
         for g in live_graphs(copies)
@@ -1074,11 +1943,17 @@ def _takes_dots(graphs: list[GraphInfo], threaded: set[int]) -> bool:
         if _matmul_derived(_node(m.args[side]), known)
     }
     try:
-        plan = _plan_matmuls(copies, take_dots=True)
+        plan = _plan_matmuls(
+            copies,
+            take_dots=True,
+            fragment=fragment,
+            widen_k=widen_k,
+            nibble_k=nibble_k,
+        )
     except exc.BackendUnsupported:
         return False
     if any(
-        (operand.staged and _static_tile(block) == 1)
+        (operand.staged and fragment is None and _static_tile(block) == 1)
         # A matmul's result reaches another op only from its element loop.
         or (operand.elements is None and (group.matmul, side) in derived)
         for group in plan.by_matmul.values()
@@ -1113,24 +1988,25 @@ def _static_tile(block: int) -> int | None:
 
 
 def _dot_admissible(matmul: Node, dot_ks: set[int]) -> bool:
-    """Whether an ``hl.dot`` over a whole K may go to the planner: no product
-    rounded to another ``out_dtype``, each dim whose tile no config changes
-    within one op, and with no acc only over a ``:`` K.  An operand computed
-    from a matmul's result and the planner's own rejections are
-    :func:`_takes_dots`'s."""
-    lhs, rhs, acc, out_dtype = matmul.args[:4]
+    """Whether an ``hl.dot`` may go to the planner: no product rounded to
+    another ``out_dtype``, and each dim whose tile no config changes within
+    one op.  An operand computed from a matmul's result and the planner's
+    own rejections (a per-K-tile product not at the top level of its K loop)
+    are :func:`_takes_dots`'s.  A config MPP can't run falls back to another
+    lowering when it names none (``search_surface.MatmulFallback``)."""
+    lhs, rhs = matmul.args[:2]
     # The result takes the acc's dtype, so a float32 acc can still carry a
     # product rounded to another out_dtype.
-    if out_dtype not in (None, torch.float32):
+    if not _exact_out(matmul):
         return False
     lval, rval = _node(lhs).meta["val"], _node(rhs).meta["val"]
     env = CompileEnvironment.current()
     for size, low, high, is_k in (
         (lval.size(-2), 8, _WIDE_TILE, False),
         (rval.size(-1), 8, _WIDE_TILE, False),
-        (lval.size(-1), 16, _MAX_TILE[2], True),
+        (lval.size(-1), 16, MAX_OP_TILE[2], True),
     ):
-        block = _block(size)
+        block = block_id_of(size)
         if block is None or (tile := _static_tile(block)) is None:
             continue
         if env.block_sizes[block].reduction:
@@ -1142,15 +2018,15 @@ def _dot_admissible(matmul: Node, dot_ks: set[int]) -> bool:
                 # (backend._lane_floor).
                 high = min(high, MAX_LANE_COPIES)
         elif tile == 1 and not is_k:
-            # _op_dims widens it to 8; a staged operand over it is
+            # op_dims widens it to 8; a staged operand over it is
             # _takes_dots' check.
             continue
         if not low <= tile <= high:
             return False
-    return acc is not None or _full_k(matmul) is not None
+    return True
 
 
-def _matmul_derived(node: Node, graphs: _Graphs) -> bool:
+def _matmul_derived(node: Node, graphs: Graphs) -> bool:
     """Whether a matmul's result reaches ``node``: through its producers,
     each placeholder's value from the enclosing graph, each loop-carried
     placeholder's carried-back value, each for loop's output value in its
@@ -1200,7 +2076,7 @@ def _matmul_derived(node: Node, graphs: _Graphs) -> bool:
     return False
 
 
-def _if_result(if_node: Node, index: int, graphs: _Graphs) -> Node | None:
+def _if_result(if_node: Node, index: int, graphs: Graphs) -> Node | None:
     """The value result ``index`` of ``if_node`` takes: a branch output, or
     for a variable only the other branch writes, the outer value this branch
     passes through (``IfGraphInfo.result_source``); None for a value that is
@@ -1215,8 +2091,25 @@ def _if_result(if_node: Node, index: int, graphs: _Graphs) -> Node | None:
     return value if isinstance(value, Node) else None
 
 
-def _plan_group(gid: int, matmul: Node, k_loop_block: int, graphs: _Graphs) -> MppGroup:
-    acc, lhs, rhs = _operands(matmul)
+def _plan_group(
+    gid: int,
+    matmul: Node,
+    k_loop_block: int,
+    graphs: Graphs,
+    widen: bool = False,
+    defer_vecs: bool = False,
+    invariant_views: bool = False,
+    nibbles: bool = False,
+    mixed_floats: bool = False,
+) -> MppGroup:
+    """The group of ``matmul``, accumulated across its K loop over
+    ``k_loop_block``; ``widen``: whether a fragment group may read a few-row
+    activation as the 16-bit view it widens (:func:`_widen`).  ``defer_vecs``
+    (a fragment plan, or an MPP plan with lines) leaves the update's
+    operands that no element recomputes unstaged, in ``pending_vecs``: they
+    may be row values ``fragment_lines`` keeps in registers.  ``invariant_views``: see
+    :func:`plan_mpp_matmuls`."""
+    acc, lhs, rhs = matmul_operands(matmul)
     assert acc is not None
     placeholder = acc
     while placeholder.target is _tracing_ops._new_var:
@@ -1233,17 +2126,17 @@ def _plan_group(gid: int, matmul: Node, k_loop_block: int, graphs: _Graphs) -> M
             carry = _carry(placeholder, loop)
     if carry is None:
         if _updates_carry(acc, graphs):
-            raise _unsupported(
+            raise metal_unsupported(
                 "a matmul whose acc is computed from a loop carry that its "
                 "result does not replace"
             )
-        raise _unsupported("a matmul whose acc is not its K loop's carry")
+        raise metal_unsupported("a matmul whose acc is not its K loop's carry")
     assert loop is not None
     (output,) = matmul.graph.find_nodes(op="output")
     slot = carry.args[1]
     assert isinstance(slot, int)
     if _seq(output.args[0])[slot] is not matmul:
-        raise _unsupported("a matmul whose result is not its K loop's carry")
+        raise metal_unsupported("a matmul whose result is not its K loop's carry")
     levels = _levels(placeholder, loop, carry, matmul, graphs)
     m, n, kdim, batch = _mnk(matmul, k_loop_block)
     outer = levels[-1]
@@ -1251,6 +2144,9 @@ def _plan_group(gid: int, matmul: Node, k_loop_block: int, graphs: _Graphs) -> M
     fill = seed.args[1] if seed.target is full else None
     if not (isinstance(fill, (int, float)) and math.isfinite(fill)):
         seed = _scalar_seed(outer, m, n, batch, graphs)
+    lhs_operand = _operand(
+        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+    )
     group = MppGroup(
         gid,
         matmul,
@@ -1258,14 +2154,21 @@ def _plan_group(gid: int, matmul: Node, k_loop_block: int, graphs: _Graphs) -> M
         m,
         n,
         kdim[0],
-        _operand(lhs, ((m, 1), kdim), batch, graphs),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs),
+        lhs_operand,
+        _operand(
+            rhs,
+            (kdim, (n, 1)),
+            batch,
+            graphs,
+            invariant_views=invariant_views,
+            nibbles=nibbles,
+            left=lhs_operand,
+        ),
         k_factor=kdim[1],
         levels=levels,
         batch_block=batch,
     )
-    if group.lhs.dtype != group.rhs.dtype:
-        raise _unsupported("MPP operands of two dtypes")
+    _check_dtypes(group, mixed_floats)
     if update:
         upd = _insert(_mpp_upd, acc, args=(placeholder, acc))
         for user in list(acc.users):
@@ -1278,17 +2181,17 @@ def _plan_group(gid: int, matmul: Node, k_loop_block: int, graphs: _Graphs) -> M
         # readers take a snapshot of it (_finalize), as of the seed's.
         group.old.add(upd)
         group.plumbing.add((placeholder, upd))
-        group.recomputable = _Recomputable(group, graphs)
-        _plan_update(group, graphs)
+        group.recomputable = Recomputable(group, graphs)
+        _plan_update(group, graphs, defer_vecs)
     else:
         _storage(group, acc)
-        group.recomputable = _Recomputable(group, graphs)
+        group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)
     return group
 
 
 def _update_chain(
-    matmul: Node, acc: Node, graphs: _Graphs
+    matmul: Node, acc: Node, graphs: Graphs
 ) -> tuple[Node, list[Node]] | None:
     """``(placeholder, nodes)`` when ``acc`` is computed from the carry of the
     matmul's K loop whose exit is the matmul: the carry's placeholder and,
@@ -1309,74 +2212,70 @@ def _update_chain(
         for p in graph.find_nodes(op="placeholder")
         if (c := _carry(p, loop)) is not None and c.args[1] == slots[0]
     ]
-    cone: set[Node] = set()
-    work = [acc]
-    while work:
-        n = work.pop()
-        if n in cone:
-            continue
-        cone.add(n)
-        work += n.all_input_nodes
     carry = set(_aliases(placeholder))
-    reads = set(carry)
-    chain: list[Node] = []
-    for n in graph.nodes:
-        # A shape read (sym_size) carries no value of the carry.
-        if (
-            n in cone
-            and n not in carry
-            and n.target is not torch.ops.aten.sym_size.int
-            and reads & set(n.all_input_nodes)
-        ):
-            reads.add(n)
-            chain.append(n)
+    reads = _reached(graph, _cone(acc), carry)
+    chain = [n for n in graph.nodes if n in reads and n not in carry]
     if acc not in reads:
         # Read only through a shape (``c[tm, tn]`` in the loop reads tm's
         # size from the carry): not a value of the carry.
         return None
     for n in chain:
         if not (n.target is _tracing_ops._new_var or _pointwise(n)):
-            raise _unsupported(
+            raise metal_unsupported(
                 f"a matmul whose acc is computed from its K loop's carry by {n.name}, "
                 "which is not element-wise (only an element-wise update of the "
                 "carry before the op stays cooperative)"
             )
         if n is not acc and any(u not in reads for u in n.users):
-            raise _unsupported(
+            raise metal_unsupported(
                 f"an update of an MPP accumulator whose intermediate value {n.name} "
                 "has another reader; only the updated acc may be read"
             )
     return placeholder, chain
 
 
-def _plan_update(group: MppGroup, graphs: _Graphs) -> None:
+def _plan_update(group: MppGroup, graphs: Graphs, defer_vecs: bool = False) -> None:
     """Admit the update's other operands: each is recomputable at any
     element, or a Scalar value over the group's blocks, which a ``_mpp_vec``
-    node stages for the element loop."""
+    node stages for the element loop (with ``defer_vecs``, later:
+    :func:`stage_update_vecs`)."""
     coop = set(group.update) | set(_aliases(group.levels[0].placeholder))
     recomputable = group.recomputable
-    staged: dict[Node, Node] = {}
     for node in group.update:
         for a in list(node.all_input_nodes):
             if a in coop or recomputable(a):
                 continue
-            vec = staged.get(a)
-            if vec is None:
-                val = a.meta.get("val")
-                if not isinstance(val, torch.Tensor):
-                    raise _unsupported(
-                        f"an update of an MPP accumulator reads {a.name}, a scalar "
-                        "that isn't a tensor, such as a float kernel argument"
-                    )
-                if not _mn_dims(group, val):
-                    raise _unsupported(
-                        f"an update of an MPP accumulator reads {a.name}, which is "
-                        "neither recomputable at any element nor a value over "
-                        "the tile's M or N blocks"
-                    )
-                vec = staged[a] = _stage_vec(a, node, graphs)
-                group.vecs.append(vec)
-            node.replace_input_with(a, vec)
+            val = a.meta.get("val")
+            if not isinstance(val, torch.Tensor):
+                raise metal_unsupported(
+                    f"an update of an MPP accumulator reads {a.name}, a scalar "
+                    "that isn't a tensor and changes between iterations"
+                )
+            if not _mn_dims(group, val):
+                raise metal_unsupported(
+                    f"an update of an MPP accumulator reads {a.name}, which is "
+                    "neither recomputable at any element nor a value over "
+                    "the tile's M or N blocks"
+                )
+            group.pending_vecs.append((node, a))
+    if not defer_vecs:
+        stage_update_vecs(group, graphs)
+
+
+def stage_update_vecs(group: MppGroup, graphs: Graphs) -> None:
+    """Stage each of the update's pending operands that is not a row value
+    the group's element loops read in place (``group.lines``) into a
+    ``_mpp_vec`` tile, inserted before its first reader in the update."""
+    staged: dict[Node, Node] = {}
+    for node, a in group.pending_vecs:
+        if a in group.lines:
+            continue
+        vec = staged.get(a)
+        if vec is None:
+            vec = staged[a] = _stage_vec(a, node, graphs)
+            group.vecs.append(vec)
+        node.replace_input_with(a, vec)
+    group.pending_vecs = []
 
 
 def _mn_dims(group: MppGroup, val: torch.Tensor) -> set[int | None]:
@@ -1385,13 +2284,13 @@ def _mn_dims(group: MppGroup, val: torch.Tensor) -> set[int | None]:
     ``_mpp_vec`` tile can hold a value over one or both."""
     blocks = {group.m_block, group.n_block, group.batch_block}
     blocks.discard(None)
-    dims = {_block(s) for s in val.size() if s != 1}
+    dims = {block_id_of(s) for s in val.size() if s != 1}
     if not dims <= blocks:
         return set()
     return dims & {group.m_block, group.n_block}
 
 
-def _stage_vec(value: Node, before: Node | None, graphs: _Graphs) -> Node:
+def _stage_vec(value: Node, before: Node | None, graphs: Graphs) -> Node:
     positional_rebind.check_positional_merges(_producers(value, graphs), _STAGE_REBIND)
     return _insert(_mpp_vec, value, before=before)
 
@@ -1407,7 +2306,7 @@ def _mnk(matmul: Node, k_block: int) -> tuple[int, int, tuple[int, int], int | N
     value takes the acc's shape, so ``positional_rebind``'s accumulator
     check compares the acc with itself.
     """
-    acc, lhs, rhs = _operands(matmul)
+    acc, lhs, rhs = matmul_operands(matmul)
     lval, rval = lhs.meta["val"], rhs.meta["val"]
     out = matmul.meta["val"]
     batch: int | None = None
@@ -1416,15 +2315,15 @@ def _mnk(matmul: Node, k_block: int) -> tuple[int, int, tuple[int, int], int | N
         if isinstance(b1, int) and isinstance(b2, int) and b1 == b2 == 1:
             batch = None
         else:
-            batch = _block(b1)
-            if batch is None or _block(b2) != batch:
-                raise _unsupported(
+            batch = block_id_of(b1)
+            if batch is None or block_id_of(b2) != batch:
+                raise metal_unsupported(
                     "a batched MPP matmul whose operands' batch dims are not one "
                     "block, or all of size 1"
                 )
         lval, rval = lval[0], rval[0]
         out = out[0]
-    m, n = _block(lval.size(0)), _block(rval.size(1))
+    m, n = block_id_of(lval.size(0)), block_id_of(rval.size(1))
     kdim, kdim2 = _dim_of(lval.size(1)), _dim_of(rval.size(0))
     if (
         m is None
@@ -1434,44 +2333,93 @@ def _mnk(matmul: Node, k_block: int) -> tuple[int, int, tuple[int, int], int | N
         or kdim[0] != k_block
         or len({m, n, kdim[0]}) != 3
     ):
-        raise _unsupported("a matmul whose blocks are not M, N and the loop's K")
+        raise metal_unsupported("a matmul whose blocks are not M, N and the loop's K")
     if acc is not None and matmul.target in _BATCHED:
         aval = acc.meta["val"]
         assert isinstance(aval, torch.Tensor)
         if aval.ndim != 3 or (
-            (aval.size(0) != 1 if batch is None else _block(aval.size(0)) != batch)
-            or [_block(aval.size(1)), _block(aval.size(2))] != [m, n]
+            (aval.size(0) != 1 if batch is None else block_id_of(aval.size(0)) != batch)
+            or [block_id_of(aval.size(1)), block_id_of(aval.size(2))] != [m, n]
         ):
-            raise _unsupported(
+            raise metal_unsupported(
                 "a batched matmul whose acc's dims are not its batch, M and N "
                 "blocks in place"
             )
-    if out.dtype != torch.float32:
-        raise _unsupported("a matmul whose acc is not float32")
+    if out.dtype != acc_dtype(lval.dtype):
+        raise metal_unsupported(
+            f"a matmul of {lval.dtype} operands whose acc is {out.dtype}; MPP "
+            f"accumulates them in {acc_dtype(lval.dtype)}"
+        )
     return m, n, kdim, batch
+
+
+def _check_dtypes(group: MppGroup, mixed_floats: bool) -> None:
+    """Refuse operands of two dtypes, but for two float dtypes on MPP's
+    cooperative ops (``mixed_floats``): ``matmul2d`` multiplies every pair
+    of half, bfloat and float into float (MPPTensorOpsMatMul2d.h), the
+    group's accumulator.  Simdgroup fragments take one element type."""
+    lhs, rhs = group.lhs.dtype, group.rhs.dtype
+    if lhs != rhs and not (mixed_floats and lhs in _DTYPES and rhs in _DTYPES):
+        raise metal_unsupported("MPP operands of two dtypes")
+
+
+def acc_dtype(operand: torch.dtype) -> torch.dtype:
+    """The dtype an op over *operand* elements accumulates in."""
+    return torch.int32 if operand == torch.int8 else torch.float32
+
+
+def _exact_out(matmul: Node) -> bool:
+    """Whether the matmul's ``out_dtype`` is its op's accumulator dtype (or
+    unset): another would round each product."""
+    _, lhs, _ = matmul_operands(matmul)
+    out_dtype = matmul.args[3] if matmul.target is dot else None
+    return out_dtype in (None, acc_dtype(lhs.meta["val"].dtype))
+
+
+def _tile_product_k(graph: GraphInfo, matmul: Node) -> int | None:
+    """The block of a tiled K whose loop body *graph* holds the matmul: the
+    graph of a loop over that block alone.  None elsewhere."""
+    from ..device_ir import ForLoopGraphInfo
+
+    _, lhs, _ = matmul_operands(matmul)
+    block = block_id_of(lhs.meta["val"].size(-1))
+    if isinstance(graph, ForLoopGraphInfo) and graph.block_ids == [block]:
+        return block
+    return None
 
 
 def _full_k(matmul: Node) -> int | None:
     """The block of the matmul's K when K is a ``:`` slice: a reduction
     dimension, which no loop iterates."""
-    _, lhs, _ = _operands(matmul)
-    block = _block(lhs.meta["val"].size(-1))
+    _, lhs, _ = matmul_operands(matmul)
+    block = block_id_of(lhs.meta["val"].size(-1))
     if block is None or not CompileEnvironment.current().block_sizes[block].reduction:
         return None
     return block
 
 
-def _plan_full_k(gid: int, matmul: Node, k_block: int, graphs: _Graphs) -> MppGroup:
+def _plan_full_k(
+    gid: int,
+    matmul: Node,
+    k_block: int,
+    graphs: Graphs,
+    widen: bool = False,
+    invariant_views: bool = False,
+    nibbles: bool = False,
+    mixed_floats: bool = False,
+) -> MppGroup:
     """A matmul over a ``:`` K: one op over the whole K, seeded by a constant
     fill or a Scalar value of the op's own graph, or, with no acc, by zeros
-    the op emits itself."""
-    acc, lhs, rhs = _operands(matmul)
+    the op emits itself.  Also a matmul with no acc in the loop over its
+    tiled K (:func:`_tile_product_k`): one op per K tile, from zeros.
+    ``invariant_views``: see :func:`plan_mpp_matmuls`."""
+    acc, lhs, rhs = matmul_operands(matmul)
     m, n, kdim, batch = _mnk(matmul, k_block)
     seed = acc
     while seed is not None and seed.target is _tracing_ops._new_var:
         seed = _node(seed.args[0])
     if seed is not None and seed.op == "placeholder":
-        raise _unsupported(
+        raise metal_unsupported(
             "a matmul over a ':' K whose acc an enclosing loop or if passes in"
         )
     fill = seed.args[1] if seed is not None and seed.target is full else None
@@ -1486,6 +2434,9 @@ def _plan_full_k(gid: int, matmul: Node, k_block: int, graphs: _Graphs) -> MppGr
         seed = _insert(_mpp_coop, acc, before=matmul)
         matmul.replace_input_with(acc, seed)
         acc = seed
+    lhs_operand = _operand(
+        lhs, ((m, 1), kdim), batch, graphs, _widen(widen, rhs, graphs), invariant_views
+    )
     group = MppGroup(
         gid,
         matmul,
@@ -1493,25 +2444,236 @@ def _plan_full_k(gid: int, matmul: Node, k_block: int, graphs: _Graphs) -> MppGr
         m,
         n,
         kdim[0],
-        _operand(lhs, ((m, 1), kdim), batch, graphs),
-        _operand(rhs, (kdim, (n, 1)), batch, graphs),
+        lhs_operand,
+        _operand(
+            rhs,
+            (kdim, (n, 1)),
+            batch,
+            graphs,
+            invariant_views=invariant_views,
+            nibbles=nibbles,
+            left=lhs_operand,
+        ),
         batch_block=batch,
     )
-    if group.lhs.dtype != group.rhs.dtype:
-        raise _unsupported("MPP operands of two dtypes")
+    _check_dtypes(group, mixed_floats)
     _storage(group, acc)
-    group.recomputable = _Recomputable(group, graphs)
+    group.recomputable = Recomputable(group, graphs)
     _classify_uses(group, graphs)
     return group
 
 
-def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
+def _plan_fold(
+    product: MppGroup,
+    graphs: Graphs,
+    taken: set[Node],
+    written: set[StorageWeakRef],
+) -> MppGroup | None:
+    """Keep the K loop carry that each K tile's product updates element-wise
+    (``acc = acc + d * scale``) in the product op's layout: a second
+    destination tensor of the same op and type, which an element loop over
+    it updates after each op, reading the product at the same index.  Two
+    destination tensors of one op, descriptor, scope and element type hold
+    the same element at each index; MPP's layout is implementation defined
+    and depends on the destination type (``MPPTensorOpsMatMul2d.h``).  A
+    float32 carry of an int8 product (grouped quantization: each K tile's
+    int32 product scaled into a float accumulator) has no such tensor, as
+    MPP has no float32 destination for int8 operands: an int32 tensor of
+    the product's op holds the carry's bits (``bits_of``), which its
+    element loops read and write as float32.  Without a fold the product is
+    read in the Scalar layout, through a materialization per K tile: a
+    round trip through threadgroup memory, which also takes a tile of it.
+
+    Returns the fold's group, or None, with the graph untouched, when:
+
+    - the product is batched;
+    - it updates no carry so, or more than one;
+    - the carry's dtype is neither the op's (float32, or int32 for int8
+      operands) nor float32 over an int8 product where the GPU keeps its
+      bits in an int32 tensor (``coop_layout.int_destination_keeps_bits``),
+      or the carry is not over the product's M and N;
+    - the carry's levels don't resolve (``_levels``: it is not given back
+      by the loop, or has no merge after it), or its seed is not a constant
+      fill;
+    - the update reads a value no element can recompute, a load of a
+      tensor the kernel writes, or a value that is, or is computed from,
+      the carry's storage by another name;
+    - the update's nodes would merge positions (``positional_rebind``);
+    - another group already holds the carry's storage.
+
+    The carry then stays in the Scalar layout.  The caller plans only a
+    per-tile product, in the body of a loop over its K alone
+    (:func:`_tile_product_k`), with no per-thread K parts."""
+    matmul = product.matmul
+    graph = matmul.graph
+    loop = graphs.owner(matmul)
+    assert loop is not None and _tracing_ops.is_for_loop_target(loop.target)
+    assert product.k_factor == 1
+    if product.batch_block is not None:
+        return None
+    (output,) = graph.find_nodes(op="output")
+    outs = _seq(output.args[0])
+    found: list[tuple[Node, Node, Node, list[Node]]] = []
+    for placeholder in graph.find_nodes(op="placeholder"):
+        carry = _carry(placeholder, loop)
+        if carry is None:
+            continue
+        slot = carry.args[1]
+        assert isinstance(slot, int)
+        new = outs[slot]
+        if not isinstance(new, Node):
+            continue
+        chain = _fold_chain(new, set(_aliases(placeholder)), product.cur)
+        if chain is not None:
+            found.append((placeholder, carry, new, chain))
+    if len(found) != 1:
+        return None
+    ((placeholder, carry, new, chain),) = found
+    val = placeholder.meta["val"]
+    if not (
+        isinstance(val, torch.Tensor)
+        and tuple(block_id_of(s) for s in val.size())
+        == (product.m_block, product.n_block)
+    ):
+        return None
+    # coop_layout imports this module (through affine_fold).
+    from .coop_layout import int_destination_keeps_bits
+
+    # Two destination tensors of one op share a layout when their element
+    # types are one; MPP's layout is implementation defined, and depends on
+    # the destination type too.  So the fold's tensor takes the product's
+    # type, which holds a float32 carry of an int8 product as its bits.
+    if val.dtype == product.acc_dtype:
+        bits_of = None
+    elif (
+        val.dtype == torch.float32
+        and product.acc_dtype == torch.int32
+        and int_destination_keeps_bits(
+            CompileEnvironment.current().device.type == "mps"
+        )
+    ):
+        bits_of = torch.float32
+    else:
+        return None
+    try:
+        levels = _levels(placeholder, loop, carry, new, graphs)
+    except exc.BackendUnsupported:
+        return None
+    seed = graphs.origin(levels[-1].arg)
+    fill = seed.args[1] if seed.target is full else None
+    if not (isinstance(fill, (int, float)) and math.isfinite(fill)):
+        return None
+    fold = MppGroup(
+        product.gid,
+        matmul,
+        seed,
+        product.m_block,
+        product.n_block,
+        product.k_block,
+        product.lhs,
+        product.rhs,
+        levels=levels,
+        product=product,
+        bits_of=bits_of,
+    )
+    storage = {
+        *_aliases(placeholder),
+        *_aliases(seed),
+        *(a for level in levels for a in _aliases(level.placeholder)),
+        *(a for level in levels for a in (level.exit, *_aliases(level.phi))),
+    }
+    fold.recomputable = recomputable = Recomputable(fold, graphs)
+    coop = set(chain) | set(_aliases(placeholder)) | product.cur
+    inputs = [a for n in chain for a in n.all_input_nodes if a not in coop]
+    if not all(map(recomputable, inputs)):
+        return None
+    reruns = [n for a in inputs for n in recomputable.nodes(a)]
+    # A value the update reads that is, or is computed from, the carry's
+    # storage by another name (acc = seed, then acc + d * (seed * 2)) reads
+    # the cooperative tensor the update writes in place.
+    if any(n in storage or graphs.origin(n) in storage for n in (*inputs, *reruns)):
+        return None
+    # The element loop re-runs them on the thread MPP gives each element,
+    # which no barrier orders after another thread's write.
+    if any(n.target is load and storage_key(n) in written for n in reruns):
+        return None
+    try:
+        positional_rebind.check_positional_merges(chain + reruns, _REBIND)
+    except exc.BackendUnsupported:
+        return None
+    if storage & taken:
+        return None
+    upd = _insert(_mpp_upd, new, args=(placeholder, new))
+    for user in list(new.users):
+        if user is not upd:
+            user.replace_input_with(new, upd)
+    fold.upd = upd
+    fold.update = chain
+    _storage(fold, None, upd)
+    fold.plumbing.add((placeholder, upd))
+    _classify_uses(fold, graphs)
+    product.derived -= set(chain)
+    product.fold = fold
+    return fold
+
+
+def _cone(node: Node) -> set[Node]:
+    """``node`` and every node it reads, transitively."""
+    cone: set[Node] = set()
+    work = [node]
+    while work:
+        n = work.pop()
+        if n not in cone:
+            cone.add(n)
+            work += n.all_input_nodes
+    return cone
+
+
+def _reached(graph: Graph, cone: set[Node], sources: set[Node]) -> set[Node]:
+    """``sources`` and the nodes of ``cone`` (in ``graph``) on a path from one
+    of them: each reads a source or a node reached so.  A shape read
+    (``sym_size``) carries no value, so it reaches nothing."""
+    reached = set(sources)
+    for n in graph.nodes:
+        if (
+            n in cone
+            and n not in reached
+            and n.target is not torch.ops.aten.sym_size.int
+            and reached & set(n.all_input_nodes)
+        ):
+            reached.add(n)
+    return reached
+
+
+def _fold_chain(new: Node, carry: set[Node], product: set[Node]) -> list[Node] | None:
+    """The nodes, in graph order, on a path from the carry (``carry``, its
+    placeholder and copies) or the product (``product``, the op's result and
+    copies) to ``new``, the carry's next value, when ``new`` reads both and
+    each is element-wise and feeds only the chain; None otherwise."""
+    cone = _cone(new)
+    reach_carry = _reached(new.graph, cone, carry)
+    reach_product = _reached(new.graph, cone, product)
+    if new not in reach_carry or new not in reach_product:
+        return None
+    reached = (reach_carry | reach_product) - carry - product
+    chain = [n for n in new.graph.nodes if n in reached]
+    members = set(chain)
+    for n in chain:
+        if not (n.target is _tracing_ops._new_var or _pointwise(n)):
+            return None
+        if n is not new and any(u not in members for u in n.users):
+            return None
+    return chain
+
+
+def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Stage each staged operand that its loop doesn't change once, before
     the loop: the loop must be outermost (its own graph runs in no loop),
     and the operand computed element-wise, in the loop, from values passed
     in from before it (no carry, no load in the loop, nothing over the
     loop's own block), constants and constant fills.  A view is a load at
-    the op, so it is never hoisted."""
+    the op, so it is never hoisted, nor is a load before the loop that its
+    op reads as a view (:func:`_invariant_view`)."""
     from ..device_ir import ForLoopGraphInfo
 
     loop = _enclosing_loop(group.matmul.graph, graphs)
@@ -1523,8 +2685,11 @@ def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
         return
     info = graphs.info(loop.args[0])
     assert isinstance(info, ForLoopGraphInfo)
-    _, lhs, rhs = _operands(group.matmul)
+    _, lhs, rhs = matmul_operands(group.matmul)
     for side, (node, operand) in enumerate(((lhs, group.lhs), (rhs, group.rhs))):
+        if not operand.staged:
+            # A view of a load before the loop (:func:`_invariant_view`).
+            continue
         cone = _invariant_cone(node, loop, info.graph, set(info.block_ids), graphs)
         if cone is None:
             continue
@@ -1534,7 +2699,7 @@ def _hoist_invariant(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
 
 
 def _clone_before(
-    loop: Node, body: Graph, cone: list[Node], graphs: _Graphs
+    loop: Node, body: Graph, cone: list[Node], graphs: Graphs
 ) -> dict[Node, Node]:
     """Clone ``cone`` right before ``loop``: each body placeholder becomes
     the value the loop passes in, and each if's placeholder its outer
@@ -1551,7 +2716,7 @@ def _clone_before(
 
 
 def _invariant_cone(
-    node: Node, loop: Node, body: Graph, blocks: set[int], graphs: _Graphs
+    node: Node, loop: Node, body: Graph, blocks: set[int], graphs: Graphs
 ) -> list[Node] | None:
     """The tensors ``node`` is computed from inside the loop, in dependency
     order, down to the body's placeholders, when the loop doesn't change
@@ -1581,7 +2746,7 @@ def _invariant_cone(
                     n.target in (full, _tracing_ops._new_var, _tracing_ops._mask_to)
                     or _pointwise(n)
                 )
-                and not any(_block(s) in blocks for s in val.size())
+                and not any(block_id_of(s) in blocks for s in val.size())
                 and all(visit(a) for a in n.all_input_nodes)
             )
         if ok:
@@ -1599,7 +2764,7 @@ _NOT_RELOADED = (
 )
 
 
-def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
+def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Stage in float32 each bfloat operand staged inside a for loop from a
     value the loop doesn't reload every iteration (:func:`_reloaded`).
     Metal miscompiles bfloat threadgroup stores of such a value, and float
@@ -1613,7 +2778,7 @@ def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
     if loop is None:
         return
     in_for = _tracing_ops.is_for_loop_target(loop.target)
-    _, lhs, rhs = _operands(group.matmul)
+    _, lhs, rhs = matmul_operands(group.matmul)
     for node, operand in ((lhs, group.lhs), (rhs, group.rhs)):
         if (
             not operand.staged
@@ -1629,7 +2794,7 @@ def _stage_in_float(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
         ):
             continue
         if not in_for or group.k_factor != 1:
-            raise _unsupported(_NOT_RELOADED)
+            raise metal_unsupported(_NOT_RELOADED)
         _round_conversions(group.matmul, node, plan, graphs)
         operand.float_tile = True
 
@@ -1651,7 +2816,7 @@ def _op_name(node: Node) -> str:
 
 
 def _not_followed(source: str) -> exc.BackendUnsupported:
-    return _unsupported(
+    return metal_unsupported(
         f"a bfloat MPP operand staged inside a loop from {source}, whose bfloat "
         "conversions the planner does not follow (a loop, an if or a node with "
         "several outputs), which Metal miscompiles; compute the value inside the "
@@ -1659,7 +2824,7 @@ def _not_followed(source: str) -> exc.BackendUnsupported:
     )
 
 
-def _carry_update(placeholder: Node, loop: Node, graphs: _Graphs) -> Node:
+def _carry_update(placeholder: Node, loop: Node, graphs: Graphs) -> Node:
     """The value ``loop``'s body gives back for the carried ``placeholder``."""
     slot = _node(_carry(placeholder, loop)).args[1]
     assert isinstance(slot, int)
@@ -1673,9 +2838,7 @@ def _op_value(node: Node) -> bool:
     return node.target in _MATMULS or node.target is _mpp_upd
 
 
-def _round_conversions(
-    matmul: Node, node: Node, plan: MppPlan, graphs: _Graphs
-) -> None:
+def _round_conversions(matmul: Node, node: Node, plan: MppPlan, graphs: Graphs) -> None:
     """Re-point ``matmul`` from its operand ``node`` to a copy of ``node``'s
     chain in which each float -> bfloat conversion is a ``_mpp_round``.
 
@@ -1724,7 +2887,7 @@ def _round_conversions(
         if isinstance(val, torch.Tensor) and val.dtype == torch.bfloat16:
             if n.target is _CONVERT:
                 if via_carry or n.graph is not graph:
-                    raise _unsupported(
+                    raise metal_unsupported(
                         "a bfloat MPP operand staged inside a loop from a bfloat "
                         "conversion before the loop, in another graph of the loop "
                         "or in a carry, which Metal miscompiles; convert it inside "
@@ -1732,7 +2895,7 @@ def _round_conversions(
                     )
                 converts.append(n)
             elif n.target not in _BF16_MOVES:
-                raise _unsupported(
+                raise metal_unsupported(
                     "a bfloat MPP operand staged inside a loop from a bfloat value "
                     f"computed by {_op_name(n)} that the loop does not reload, which "
                     "Metal miscompiles; compute it in float32 and convert it with "
@@ -1769,7 +2932,7 @@ def _round_conversions(
             graph.erase_node(n)
 
 
-def _enclosing_loop(graph: Graph, graphs: _Graphs) -> Node | None:
+def _enclosing_loop(graph: Graph, graphs: Graphs) -> Node | None:
     """The innermost for or while loop *graph* runs in, or None."""
     while True:
         gid = graphs.graph_id[graph]
@@ -1783,7 +2946,7 @@ def _enclosing_loop(graph: Graph, graphs: _Graphs) -> Node | None:
         graph = owner.graph
 
 
-def _reloaded(node: Node, loop: ForLoopGraphInfo, graphs: _Graphs) -> bool:
+def _reloaded(node: Node, loop: ForLoopGraphInfo, graphs: Graphs) -> bool:
     """Whether every value *node* is computed from is a load inside *loop*'s
     body, a constant fill, or the index of a tile *loop* iterates beside such
     a load (the nibble a dequantized weight element takes from its loaded
@@ -1802,7 +2965,7 @@ def _reloaded(node: Node, loop: ForLoopGraphInfo, graphs: _Graphs) -> bool:
             loaded = True
             continue
         if n.target is tile_index:
-            if _block(n.meta["val"].size(0)) not in loop.block_ids:
+            if block_id_of(n.meta["val"].size(0)) not in loop.block_ids:
                 return False
             indexed = True
             continue
@@ -1842,7 +3005,7 @@ def _launch_constant(val: object) -> bool:
     return True
 
 
-def _updates_carry(acc: Node, graphs: _Graphs) -> bool:
+def _updates_carry(acc: Node, graphs: Graphs) -> bool:
     """Whether ``acc`` is computed element-wise, in its own graph, from a
     value its loop carries."""
     work, seen = [acc], {acc}
@@ -1869,7 +3032,7 @@ def _updates_carry(acc: Node, graphs: _Graphs) -> bool:
 
 
 def _levels(
-    placeholder: Node, loop: Node, carry: Node, matmul: Node, graphs: _Graphs
+    placeholder: Node, loop: Node, carry: Node, matmul: Node, graphs: Graphs
 ) -> list[_Level]:
     """The control-flow levels from the K loop out to the seed's graph.
 
@@ -1893,7 +3056,7 @@ def _levels(
         else:
             exit_ = _if_exit(owner, node, inner, graphs)
         if exit_ is None:
-            raise _unsupported(
+            raise metal_unsupported(
                 "an MPP accumulator passed into a loop or an if that doesn't give "
                 "it back as the same variable"
             )
@@ -1901,7 +3064,7 @@ def _levels(
 
 
 def _level(
-    owner: Node, placeholder: Node, exit_: Node, inner: Node, graphs: _Graphs
+    owner: Node, placeholder: Node, exit_: Node, inner: Node, graphs: Graphs
 ) -> _Level:
     arg = _node(graphs.outer(placeholder))
     slot = exit_.args[1]
@@ -1914,7 +3077,7 @@ def _level(
         assert isinstance(out_slot, int)
     (output,) = placeholder.graph.find_nodes(op="output")
     if _seq(output.args[0])[out_slot] is not inner:
-        raise _unsupported(
+        raise metal_unsupported(
             "an MPP accumulator whose loop or if gives back another value than "
             "the updated one"
         )
@@ -1922,12 +3085,12 @@ def _level(
         u for u in exit_.users if u.target is _tracing_ops._phi and u.args[1] is exit_
     ]
     if len(phis) != 1:
-        raise _unsupported("an MPP accumulator read past its loop without a merge")
+        raise metal_unsupported("an MPP accumulator read past its loop without a merge")
     return _Level(owner, arg, placeholder, exit_, phis[0], out_slot)
 
 
 def _if_exit(
-    owner: Node, placeholder: Node, inner: Node, graphs: _Graphs
+    owner: Node, placeholder: Node, inner: Node, graphs: Graphs
 ) -> Node | None:
     """The getitem of ``owner``, an ``_if`` whose if branch holds
     ``placeholder``, for the output that holds ``inner``, when the else
@@ -1950,7 +3113,7 @@ def _if_exit(
 
 
 def _scalar_seed(
-    outer: _Level, m: int, n: int, batch: int | None, graphs: _Graphs
+    outer: _Level, m: int, n: int, batch: int | None, graphs: Graphs
 ) -> Node:
     """Route a seed that is not a constant fill through a ``_mpp_coop`` node
     before the outermost level, which stages it into the cooperative tensor;
@@ -1959,8 +3122,8 @@ def _scalar_seed(
     val = arg.meta["val"]
     assert isinstance(val, torch.Tensor)
     want = (m, n) if val.ndim == 2 else (batch, m, n)
-    if val.ndim not in (2, 3) or tuple(_block(s) for s in val.size()) != want:
-        raise _unsupported("an MPP accumulator seed whose dims are not M and N")
+    if val.ndim not in (2, 3) or tuple(block_id_of(s) for s in val.size()) != want:
+        raise metal_unsupported("an MPP accumulator seed whose dims are not M and N")
     positional_rebind.check_positional_merges(_producers(arg, graphs), _STAGE_REBIND)
     coop = _insert(_mpp_coop, arg, before=outer.owner)
     outer.owner.replace_input_with(arg, coop)
@@ -2002,18 +3165,20 @@ def _aliases(node: Node) -> list[Node]:
     return out
 
 
-def _storage(group: MppGroup, acc: Node | None) -> None:
+def _storage(group: MppGroup, acc: Node | None, result: Node | None = None) -> None:
     """Sort the values that hold the cooperative storage into ``old`` (the
     seed and each level's input, which the op updates in place) and ``cur``
-    (the op's result and each level's exit), and record the uses that only
-    pass the storage along."""
+    (the op's result, or a fold's ``result``, and each level's exit), and
+    record the uses that only pass the storage along."""
     plumbing = group.plumbing
+    if result is None:
+        result = group.matmul
     if acc is not None:
         plumbing.add((acc, group.matmul))
     if group.levels:
-        (output,) = group.matmul.graph.find_nodes(op="output")
-        plumbing.add((group.matmul, output))
-    group.cur |= set(_aliases(group.matmul))
+        (output,) = result.graph.find_nodes(op="output")
+        plumbing.add((result, output))
+    group.cur |= set(_aliases(result))
     for i, level in enumerate(group.levels):
         group.old |= set(_aliases(level.placeholder))
         plumbing |= {(level.arg, level.owner), (level.arg, level.phi)}
@@ -2043,7 +3208,7 @@ def _pointwise(node: Node) -> bool:
     )
 
 
-class _Recomputable:
+class Recomputable:
     """Whether a value can be computed at any (m, n) of a group's tile, by
     any thread, from uniform values, the M and N indices and loads alone.
 
@@ -2056,7 +3221,7 @@ class _Recomputable:
     value.
     """
 
-    def __init__(self, group: MppGroup, graphs: _Graphs) -> None:
+    def __init__(self, group: MppGroup, graphs: Graphs) -> None:
         self.group = group
         self.graphs = graphs
         self.memo: dict[Node, bool] = {}
@@ -2070,7 +3235,9 @@ class _Recomputable:
         val = node.meta.get("val")
         if isinstance(val, torch.Tensor) and val.ndim == 0:
             return True
-        if isinstance(val, (torch.SymInt, int, float)):
+        if isinstance(val, (torch.SymInt, int, float)) or _launch_constant(val):
+            # A SymFloat of host values is a float kernel argument (or math
+            # on them): uniform, as a SymInt is.
             return True
         if node not in self.memo:
             self.memo[node] = False
@@ -2083,18 +3250,23 @@ class _Recomputable:
         element loop may recompute it."""
         return node in self.group.old
 
-    def _compute(self, node: Node, val: object) -> bool:
-        # A batch block holds one index (_check_batch), the same at every
-        # element.
+    def blocks(self) -> set[int]:
+        """The blocks a recomputable value may lie over: the group's M and
+        N, and its batch block, which holds one index (_check_batch), the
+        same at every element."""
         blocks = {self.group.m_block, self.group.n_block, self.group.batch_block}
         blocks.discard(None)
+        return cast("set[int]", blocks)
+
+    def _compute(self, node: Node, val: object) -> bool:
+        blocks = self.blocks()
         if node.target is _IOTA:
             assert isinstance(val, torch.Tensor)
-            ok = _block(val.size(0)) in blocks
+            ok = block_id_of(val.size(0)) in blocks
         elif node.target is tile_index:
             # The element loop binds the thread and lanes that hold the element
             # in the Scalar layout, which give the tile's index.
-            ok = _block(_node(node.args[0]).meta["val"]) in blocks
+            ok = block_id_of(_node(node.args[0]).meta["val"]) in blocks
         elif node.target is full:
             ok = isinstance(node.args[1], (int, float))
         elif node.target is load:
@@ -2104,7 +3276,7 @@ class _Recomputable:
         else:
             ok = False
         if ok and isinstance(val, torch.Tensor):
-            ok = all(s == 1 or _block(s) in blocks for s in val.size())
+            ok = all(s == 1 or block_id_of(s) in blocks for s in val.size())
         return ok
 
     def nodes(self, value: object) -> list[Node]:
@@ -2129,7 +3301,7 @@ class _Recomputable:
         return out
 
 
-def _classify_uses(group: MppGroup, graphs: _Graphs) -> None:
+def _classify_uses(group: MppGroup, graphs: Graphs, masks: bool = False) -> None:
     """Find the uses an element loop evaluates on the cooperative tensor's
     own elements: element-wise ops whose other inputs are recomputable at
     any element (``derived``), and stores of the result or such an op at a
@@ -2140,6 +3312,10 @@ def _classify_uses(group: MppGroup, graphs: _Graphs) -> None:
     run before the op first writes it in place: an element loop there reads
     the value from before the write.  A use after the write that reads the
     carry, through any chain, needs its snapshot.
+
+    With ``masks`` (a fragment plan, whose element loops every lane runs
+    alike) a ``_mask_to`` is element-wise too: a select on the tile masks,
+    which an element loop recomputes at its element.
     """
     recomputable = group.recomputable
     group.early = _carry_aliases(group)
@@ -2159,21 +3335,34 @@ def _classify_uses(group: MppGroup, graphs: _Graphs) -> None:
             if early and user not in before_write:
                 continue
             if user.target is store:
-                if (
-                    user.args[2] is node
-                    and all(map(recomputable, _seq(user.args[1])))
-                    and recomputable(user.args[3])
-                    and user not in group.stores
-                ):
+                if _admits_store(user, node, recomputable, group.stores):
                     group.stores.append(user)
                 continue
-            if _pointwise(user) and _inputs_kept(
+            element_wise = _pointwise(user) or (
+                masks and user.target is _tracing_ops._mask_to
+            )
+            if element_wise and _inputs_kept(
                 user, group.cur | group.derived | group.early, group
             ):
                 group.derived.add(user)
                 work.append(user)
                 if early:
                     reads_carry.add(user)
+    group.carry_reads = reads_carry
+
+
+def _admits_store(
+    st: Node, value: Node, recomputable: Recomputable, taken: Collection[Node]
+) -> bool:
+    """Whether an element loop over ``value`` can take the store ``st``: it
+    stores ``value`` itself at an index and a mask recomputable at any
+    element, and no element loop took it (``taken``)."""
+    return (
+        st.args[2] is value
+        and all(map(recomputable, _seq(st.args[1])))
+        and recomputable(st.args[3])
+        and st not in taken
+    )
 
 
 def _carry_aliases(group: MppGroup) -> set[Node]:
@@ -2202,7 +3391,7 @@ def _inputs_kept(node: Node, coop: set[Node], group: MppGroup) -> bool:
     ``node``: each input is cooperative, recomputable at any element or a
     vector a tile can stage (:func:`_vec_input`)."""
     return all(
-        a in coop or group.recomputable(a) or _vec_input(group, a)
+        a in coop or a in group.lines or group.recomputable(a) or _vec_input(group, a)
         for a in node.all_input_nodes
     )
 
@@ -2233,7 +3422,13 @@ def _prune_derived(group: MppGroup) -> None:
     while True:
         coop = group.cur | group.derived | group.early
         stores = [s for s in group.stores if s.args[2] in coop]
-        keep = set(stores) | group.derived
+        # A partner's derived value may read this group's at its own index
+        # (:func:`_classify_partner_uses`), and this group's its partners'.
+        keep = set(stores) | group.derived | group.line_reds
+        shared: set[Node] = set()
+        for partner in group.partners:
+            keep |= partner.derived
+            shared |= partner.cur | partner.derived
         drop = {
             d
             for d in group.derived
@@ -2243,7 +3438,7 @@ def _prune_derived(group: MppGroup) -> None:
                 and u not in group.stage_uses.get(d, ())
                 for u in d.users
             )
-            or not _inputs_kept(d, coop, group)
+            or not _inputs_kept(d, coop | shared, group)
         }
         if not drop and len(stores) == len(group.stores):
             return
@@ -2251,7 +3446,223 @@ def _prune_derived(group: MppGroup) -> None:
         group.stores = stores
 
 
-def _storage_key(node: Node) -> StorageWeakRef:
+def _layout_key(
+    group: MppGroup, plan: MppPlan, graphs: Graphs
+) -> tuple[object, ...] | None:
+    """What decides a group's op type and where it runs: the op's blocks,
+    each operand's (:func:`_operand_key`) and the loop it runs in.  None for
+    a group whose layout another op's is never matched with: a fold or its
+    product (which share theirs, :func:`_plan_fold`), a batched op, a K held
+    as per-thread parts, or an operand without a key."""
+    from ..device_ir import ForLoopGraphInfo
+
+    if (
+        group.fold is not None
+        or group.product is not None
+        or group.batch_block is not None
+        or group.k_factor != 1
+    ):
+        return None
+    loop = _enclosing_loop(group.matmul.graph, graphs)
+    info = None
+    if loop is not None and _tracing_ops.is_for_loop_target(loop.target):
+        info = graphs.info(loop.args[0])
+        assert isinstance(info, ForLoopGraphInfo)
+    keys = []
+    for side in (0, 1):
+        key = _operand_key(group, side, plan, graphs, info)
+        if key is None:
+            return None
+        keys.append(key)
+    owner = group.levels[0].owner if group.levels else group.matmul.graph
+    return (group.m_block, group.n_block, group.k_block, *keys, owner)
+
+
+def _operand_key(
+    group: MppGroup,
+    side: int,
+    plan: MppPlan,
+    graphs: Graphs,
+    loop: ForLoopGraphInfo | None,
+) -> tuple[object, ...] | None:
+    """What decides how the group's op takes an operand, whichever way
+    codegen takes it: a view's dtype, dims and strides (the descriptor's
+    transposes); a computed operand's dtype and widened view, and under
+    register runs what decides theirs (``RegisterLowering.operand_key``).
+    None where a decision the planner makes later could set two operands of
+    one key apart: an operand reading a tensor the kernel writes, which
+    ``_order_memory`` stages and ``check_register_operands`` keeps from
+    registers, or a computed operand that its for loop doesn't recompute
+    from a load in the loop every iteration (:func:`_reloaded`), which
+    ``_hoist_invariant`` and ``_stage_in_float`` stage apart."""
+    operand = (group.lhs, group.rhs)[side]
+    node = matmul_operands(group.matmul)[1 + side]
+    assert node is not None
+    loads: list[Node] = []
+    work, seen = [node], {node}
+    while work:
+        n = graphs.origin(work.pop())
+        if n.target is load:
+            loads.append(n)
+            continue
+        for i in n.all_input_nodes:
+            if i not in seen:
+                seen.add(i)
+                work.append(i)
+    if any(storage_key(ld) in plan.written for ld in loads):
+        return None
+    if operand.view is not None:
+        view = operand.view
+        return (
+            operand.dtype,
+            view.positions,
+            view.strides,
+            operand.few_rows,
+            view.nibbles,
+        )
+    if (
+        loop is None
+        or not any(graphs.within(ld.graph, loop.graph) for ld in loads)
+        or not _reloaded(node, loop, graphs)
+    ):
+        return None
+    widened = operand.widened
+    key: tuple[object, ...] = (
+        operand.dtype,
+        None
+        if widened is None
+        else (widened.tensor.dtype, widened.positions, widened.strides),
+        operand.few_rows,
+    )
+    if plan.registers is not None:
+        key += plan.registers.operand_key(group, side, graphs)
+    return key
+
+
+def _classify_partner_uses(plan: MppPlan, graphs: Graphs) -> None:
+    """Let an element-wise op read the results of several groups of one layout
+    key (:func:`_layout_key`): ops of one descriptor, scope and element types
+    in one loop, whose destination tensors hold the same element at each
+    index, as a fold's and its product's do (:func:`_plan_fold`).  An element
+    loop over one of them reads the others at its own index (``elementize``,
+    which checks that the ops it emits match).  So the op, and every
+    element-wise op that reads it, joins the derived values of the group of
+    the smallest gid among the groups such ops read together, and their
+    stores its stores: ``silu(gate) * up`` over the gate and up projections
+    of one input needs no materialization of either.  Those groups are
+    partners, which codegen keeps on one run (``_class_spec``); a group of
+    the class that no such op reads keeps its own (:func:`_classify_uses`)."""
+    classes: dict[tuple[object, ...], list[MppGroup]] = {}
+    for group in plan.groups():
+        key = _layout_key(group, plan, graphs)
+        if key is not None:
+            classes.setdefault(key, []).append(group)
+    for members in classes.values():
+        if len(members) < 2:
+            continue
+        first = min(members, key=lambda g: g.gid)
+        recomputable = first.recomputable
+        # A value a member's op updates in place, such as its seed, reaches
+        # the owner's element loop, after every op, only through a snapshot,
+        # as do the values recomputed from it.
+        olds: set[Node] = set().union(*(g.old for g in members))
+        #: Each cooperative value to the groups whose results it is computed
+        #: from.
+        source: dict[Node, frozenset[int]] = {
+            n: frozenset([g.gid])
+            for g in members
+            for n in g.cur | g.derived
+            # The owner's element loop runs after every op's write.
+            if n not in g.carry_reads
+        }
+        stored = {st for g in members for st in g.stores}
+        joined: list[Node] = []
+        #: Each joined store and the value it stores.
+        stores: list[tuple[Node, Node]] = []
+        work = list(source)
+        while work:
+            node = work.pop()
+            for user in node.users:
+                if user in source or user.target is torch.ops.aten.sym_size.int:
+                    continue
+                if user.target is store:
+                    if len(source[node]) > 1 and _admits_store(
+                        user, node, recomputable, stored
+                    ):
+                        stores.append((user, node))
+                        stored.add(user)
+                    continue
+                if not _pointwise(user) or not all(
+                    a in source
+                    or (recomputable(a) and olds.isdisjoint(recomputable.nodes(a)))
+                    or (a not in olds and _vec_input(first, a))
+                    for a in user.all_input_nodes
+                ):
+                    continue
+                gids = frozenset().union(
+                    *(source[a] for a in user.all_input_nodes if a in source)
+                )
+                if len(gids) > 1:
+                    joined.append(user)
+                    source[user] = gids
+                    work.append(user)
+        # Each set of groups that ops read together: its ops join its first
+        # group.
+        for groups in _linked(members, [source[node] for node in joined]):
+            if len(groups) < 2:
+                continue
+            gids = {g.gid for g in groups}
+            owner = min(groups, key=lambda g: g.gid)
+            for group in groups:
+                group.partners = [g for g in groups if g is not group]
+            owner.derived |= {n for n in joined if source[n] <= gids}
+            owner.stores += [st for st, value in stores if source[value] <= gids]
+
+
+def _linked(
+    groups: list[MppGroup], reads: list[frozenset[int]]
+) -> list[list[MppGroup]]:
+    """``groups`` in the sets that ``reads`` link, each read the gids of the
+    groups one op reads together."""
+    link = {g.gid: g.gid for g in groups}
+
+    def root(gid: int) -> int:
+        while link[gid] != gid:
+            gid = link[gid]
+        return gid
+
+    for gids in reads:
+        first, *rest = sorted(gids)
+        for gid in rest:
+            link[root(gid)] = root(first)
+    linked: dict[int, list[MppGroup]] = {}
+    for group in groups:
+        linked.setdefault(root(group.gid), []).append(group)
+    return list(linked.values())
+
+
+def _prune_partners(plan: MppPlan) -> None:
+    """Prune every partner group again until none changes: a value one group
+    drops can be one another group's derived value reads
+    (:func:`_prune_derived`).  Partners whose first group keeps no value
+    read from another's result then part, each keeping its own run."""
+    groups = [g for g in plan.groups() if g.partners]
+    while True:
+        before = [(len(g.derived), len(g.stores)) for g in groups]
+        for group in groups:
+            _prune_derived(group)
+        if before == [(len(g.derived), len(g.stores)) for g in groups]:
+            break
+    for owner in groups:
+        if not owner.partners or owner.gid > min(p.gid for p in owner.partners):
+            continue
+        others = {n for p in owner.partners for n in p.cur | p.derived}
+        if not any(a in others for d in owner.derived for a in d.all_input_nodes):
+            for group in [owner, *owner.partners]:
+                group.partners = []
+
+
+def storage_key(node: Node) -> StorageWeakRef:
     """The fake storage a load or a write accesses."""
     tensor = node.args[0]
     if isinstance(tensor, (list, tuple)):
@@ -2260,7 +3671,7 @@ def _storage_key(node: Node) -> StorageWeakRef:
     return StorageWeakRef(tensor.meta["val"].untyped_storage())
 
 
-def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None:
+def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: Graphs) -> None:
     """MPP gives each element to a thread of its own choosing, and no barrier
     orders device memory around an op.  So an element-loop store must write
     a tensor nothing else accesses and re-run no load of a tensor the kernel
@@ -2268,17 +3679,20 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None
     can't keep that takes the Scalar layout, where the thread that writes an
     element is the one the Scalar program names, and a view is staged by
     the threads that hold it.  Tensors are keyed by fake storage, so views of
-    one tensor fall together (as ``free_arange._check_write_once``)."""
+    one tensor fall together (as ``free_arange._check_write_once``).
+
+    Accesses in another ``hl.barrier()`` phase don't count against a store:
+    the barrier orders device memory between phases, whichever thread wrote
+    an element (``ticketed_phases.py``, ``tile_completion.py``)."""
 
     accesses: dict[StorageWeakRef, list[Node]] = {}
-    written: set[StorageWeakRef] = set()
+    written = plan.written
+    phase_of = _graph_phases(graphs)
     for g in live:
         for n in g.graph.nodes:
-            if n.target is load or n.target in _WRITES:
-                accesses.setdefault(_storage_key(n), []).append(n)
-                if n.target in _WRITES:
-                    written.add(_storage_key(n))
-    for group in plan.by_matmul.values():
+            if n.target is load or n.target in WRITES:
+                accesses.setdefault(storage_key(n), []).append(n)
+    for group in plan.groups():
         _prune_derived(group)
         recomputable = group.recomputable
         derived_loads = [
@@ -2288,6 +3702,17 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None
             for n in recomputable.nodes(a)
             if n.target is load
         ]
+        if group.partners and group.gid < min(p.gid for p in group.partners):
+            # The owner's element loop reruns the partners' derived values
+            # its own read (:func:`_classify_partner_uses`), and their loads.
+            derived_loads += [
+                n
+                for partner in group.partners
+                for d in partner.derived
+                for a in d.all_input_nodes
+                for n in partner.recomputable.nodes(a)
+                if n.target is load
+            ]
         kept: list[Node] = []
         for st in group.stores:
             reloads = derived_loads + [
@@ -2297,10 +3722,13 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None
                 + recomputable.nodes(st.args[3])
                 if n.target is load
             ]
-            if any(n is not st for n in accesses[_storage_key(st)]) or any(
-                _storage_key(ld) in written for ld in reloads
+            others = [n for n in accesses[storage_key(st)] if n is not st]
+            if any(phase_of(n) & phase_of(st) for n in others) or any(
+                storage_key(ld) in written for ld in reloads
             ):
                 continue
+            if others:
+                plan.handed_on.add(st)
             kept.append(st)
         group.stores = kept
         _prune_derived(group)
@@ -2308,13 +3736,17 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None
         # thread MPP gives each element, and unlike a store it can't take the
         # Scalar layout: the op reads its result.
         for ld in _update_reruns(group):
-            if ld.target is load and _storage_key(ld) in written:
-                raise _unsupported(
+            if ld.target is load and storage_key(ld) in written:
+                raise metal_unsupported(
                     f"an update of an MPP accumulator reads {ld.name}, a load of a "
                     "tensor the kernel writes, which its element loop would re-run "
                     "on another thread than the one that wrote it"
                 )
-        _, lhs, rhs = _operands(group.matmul)
+        if group.product is not None:
+            # A fold has no op of its own: its product's operands are checked
+            # with the product.
+            continue
+        _, lhs, rhs = matmul_operands(group.matmul)
         for operand, node in ((group.lhs, lhs), (group.rhs, rhs)):
             view = operand.view
             if view is not None and (
@@ -2323,11 +3755,43 @@ def _order_memory(plan: MppPlan, live: list[GraphInfo], graphs: _Graphs) -> None
                 operand.view = None
             if operand.staged:
                 for ld in _operand_loads(node, group.matmul.graph, graphs):
-                    if _storage_key(ld) in written:
+                    if storage_key(ld) in written:
                         _fence(plan, group, ld)
 
 
-def _operand_loads(node: Node, body: Graph, graphs: _Graphs) -> list[Node]:
+def _graph_phases(graphs: Graphs) -> Callable[[Node], frozenset[int]]:
+    """The ``hl.barrier()`` phase each node runs in: its root graph's,
+    found through the control-flow nodes that own the graphs between them;
+    every phase for a node whose root can't be found."""
+    from ..device_ir import RootGraphInfo
+
+    device_ir = HostFunction.current().device_ir
+    everywhere = frozenset(range(max(len(device_ir.phases), 1)))
+    if len(device_ir.phases) < 2:
+        return lambda node: everywhere
+
+    def phases(graph: Graph) -> frozenset[int]:
+        for _ in range(len(graphs.infos) + 1):
+            gid = graphs.graph_id.get(graph)
+            if gid is None:
+                return everywhere
+            info = graphs.infos[gid]
+            if isinstance(info, RootGraphInfo):
+                return frozenset({info.phase_index})
+            owner = graphs.owners.get(gid)
+            loop = graphs.whiles.get(gid)
+            if owner is not None:
+                graph = owner[0].graph
+            elif loop is not None:
+                graph = loop.graph
+            else:
+                return everywhere
+        return everywhere
+
+    return lambda node: phases(node.graph)
+
+
+def _operand_loads(node: Node, body: Graph, graphs: Graphs) -> list[Node]:
     """Every load in the K loop's ``body``, at any depth, that a staged operand
     reads: the loads it is computed from, those inside control flow it is
     computed from, and the loads their indices and masks are computed from.  A
@@ -2350,26 +3814,38 @@ def _fence(plan: MppPlan, group: MppGroup, ld: Node) -> None:
     after this threadgroup's earlier device writes.  The Scalar threads that
     stage the operand are not the ones that wrote its elements, and Metal
     orders device memory between threads only at a barrier, which every
-    thread reaches in the op's own graph (:func:`_check_uniform`)."""
+    thread reaches in the op's own graph (:func:`check_uniform`)."""
     if ld.graph is not group.matmul.graph:
-        raise _unsupported(
+        raise metal_unsupported(
             f"a staged MPP operand computed from {ld.name}, a load of a tensor the "
             "kernel writes, inside control flow in its K loop's body"
         )
     plan.fenced.add(ld)
 
 
-def _finalize(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
+def _finalize(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Route every remaining use of a cooperative value through a
     materialization, and check that the code each layout runs meets dims by
     block (``positional_rebind``)."""
     # After ``_order_memory``, so an operand it demotes to staged is checked.
-    _hoist_invariant(group, plan, graphs)
-    _stage_in_float(group, plan, graphs)
+    # A fragment group's operands never reach threadgroup memory: each lane
+    # computes its own elements at the op, or, hoisted (the config's
+    # ``metal_fragment_hoist``), builds them into fragments before the loop.
+    if group.product is None and (plan.fragment is None or plan.fragment.hoist):
+        _hoist_invariant(group, plan, graphs)
+    if plan.fragment is None and group.product is None:
+        _stage_in_float(group, plan, graphs)
     coop = group.cur | group.derived
     # The update's nodes read the carry where the update's element loop
-    # runs them, before the op.
-    keep = coop | set(group.stores) | set(group.update)
+    # runs them, before the op; a fold's element loop computes the folded
+    # nodes from this group's result.
+    keep = coop | set(group.stores) | set(group.update) | group.line_reds
+    if group.fold is not None:
+        keep |= set(group.fold.update)
+    # A partner's element loop reads this group's result at its own index
+    # (:func:`_classify_partner_uses`), after the op: a value the op updates
+    # in place, such as its seed, reaches it through a snapshot.
+    joined: set[Node] = set().union(*(p.derived for p in group.partners))
     recomputable = group.recomputable
     readers: list[tuple[Node, Node]] = []
     for node in sorted(group.old | group.cur, key=lambda n: n.name):
@@ -2377,6 +3853,7 @@ def _finalize(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
             if (
                 (node, user) in group.plumbing
                 or user in keep
+                or (node in group.cur and user in joined)
                 or user in group.stage_uses.get(node, ())
                 or user.target is torch.ops.aten.sym_size.int
                 or (user.op == "output" and not _live_exit(node, user, graphs))
@@ -2395,21 +3872,109 @@ def _finalize(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
             if a not in coop:
                 rerun += recomputable.nodes(a)
     rerun += _update_reruns(group)
-    _check_uniform(group.matmul, graphs)
+    check_uniform(group.matmul, graphs, "a cooperative MPP op")
     positional_rebind.check_positional_merges(rerun, _REBIND)
     positional_rebind.check_positional_merges(
         _forward_slice(list(group.mats.values()), graphs), _MAT_REBIND
     )
 
 
-def _stage_epilogue_vecs(group: MppGroup, plan: MppPlan, graphs: _Graphs) -> None:
+#: The 16-bit float dtypes a ``matmul2d`` destination may take when both
+#: inputs have it (MPPTensorOpsMatMul2d.h: ``half x half -> half``, ``bfloat
+#: x bfloat -> bfloat``); any op's destination may take its accumulator's.
+_TILE_STORE_DTYPES = (torch.float16, torch.bfloat16)
+
+
+def _plan_tile_stores(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
+    """Record each of ``group``'s stores that writes exactly its tile
+    (:func:`_tile_store_view`) in ``plan.tile_stores``, but for those a later
+    phase reads (``plan.handed_on``)."""
+    for st in group.stores:
+        if st in plan.handed_on:
+            continue
+        view = _tile_store_view(group, st, graphs)
+        if view is not None:
+            plan.tile_stores[st] = view
+
+
+def _tile_store_view(group: MppGroup, st: Node, graphs: Graphs) -> View | None:
+    """The view of the tile ``st`` writes, when it writes exactly the
+    group's M x N tile: its two non-scalar subscript entries are the M and
+    N tiles' own indices, in that order, over dims with compile-time
+    strides, N's 1; every other entry is a uniform integer; it has no mask
+    of its own; its tensor's dtype is one the op's destination can take
+    (:data:`_TILE_STORE_DTYPES`); and every thread reaches it.  A store
+    under any other condition keeps its element-wise form, as does one
+    whose loop ends turn out at codegen not to be the tensor's sizes
+    (:func:`tile_store_keyword`)."""
+    host, subscript, value, extra_mask = st.args[:4]
+    if extra_mask is not None or group.batch_block is not None:
+        return None
+    assert isinstance(host, Node) and isinstance(value, Node)
+    tensor = host.meta["val"]
+    val = value.meta["val"]
+    assert isinstance(tensor, torch.Tensor) and isinstance(val, torch.Tensor)
+    # The op's input types: a bfloat operand staged in float is a float one
+    # (``_acc_expr``).
+    lhs, rhs = (
+        torch.float32 if o.float_tile else o.dtype for o in (group.lhs, group.rhs)
+    )
+    if not (
+        tensor.dtype == group.acc_dtype
+        or (tensor.dtype == lhs == rhs and tensor.dtype in _TILE_STORE_DTYPES)
+    ):
+        return None
+    index = _seq(subscript)
+    if len(index) != tensor.ndim or val.ndim != 2:
+        return None
+    positions: list[int] = []
+    outer: list[tuple[int, Node | int]] = []
+    for i, x in enumerate(index):
+        if _scalar_index(x, graphs):
+            assert isinstance(x, (Node, int))
+            outer.append((i, x))
+        else:
+            positions.append(i)
+    if len(positions) != 2:
+        return None
+    dims: list[Dim] = []
+    for j, p in enumerate(positions):
+        try:
+            dim = _view_dim(index[p], val.size(j), graphs)
+        except _NotAView:
+            return None
+        if dim.iota is not None or dim.base is not None or dim.full or dim.factor != 1:
+            return None
+        dims.append(dim)
+    if (dims[0].block_id, dims[1].block_id) != (group.m_block, group.n_block):
+        return None
+    env = CompileEnvironment.current()
+    strides = [env.known_stride(tensor, p) for p in positions]
+    # A destination's handle lists N first, with no transpose flag: N is the
+    # unit-stride dim.
+    if None in strides or strides[1] != 1:
+        return None
+    try:
+        check_uniform(st, graphs, "a cooperative store")
+    except exc.BackendUnsupported:
+        return None
+    return View(
+        tensor,
+        (dims[0], dims[1]),
+        (positions[0], positions[1]),
+        (cast("int", strides[0]), cast("int", strides[1])),
+        tuple(outer),
+    )
+
+
+def _stage_epilogue_vecs(group: MppGroup, plan: MppPlan, graphs: Graphs) -> None:
     """Stage each input of a kept derived value that no element can
     recompute (:func:`_vec_input`) into a ``_mpp_vec`` tile, right after the
     input's definition, so ahead of every derived reader."""
     staged: dict[Node, Node] = {}
     for d in sorted(group.derived, key=lambda n: n.name):
         for a in list(d.all_input_nodes):
-            if group.recomputable(a) or not _vec_input(group, a):
+            if a in group.lines or group.recomputable(a) or not _vec_input(group, a):
                 continue
             vec = staged.get(a)
             if vec is None:
@@ -2430,36 +3995,69 @@ def _update_reruns(group: MppGroup) -> list[Node]:
     ]
 
 
-def _check_uniform(node: Node, graphs: _Graphs) -> None:
-    """Every thread of the threadgroup reaches ``node``: no enclosing if or
-    while tests a per-element predicate.  A cooperative op, and the barriers of a
-    staged tile or a materialization, need all of them.  Checking the op covers
-    its group's seed and materializations, which sit in the graphs of its
-    levels, each the op's graph or one enclosing it."""
+def is_tile_product(group: MppGroup) -> bool:
+    """Whether ``group`` is a per-K-tile product: an op over one K tile of
+    its loop, from zeros, as :func:`_tile_product_k` plans it (a whole-K op
+    has a ``:`` K, an accumulator's op levels)."""
+    return not group.levels and _full_k(group.matmul) is None
+
+
+def check_uniform(
+    node: Node,
+    graphs: Graphs,
+    what: str,
+    threaded: Callable[[int], bool] | None = None,
+) -> None:
+    """Every thread of the threadgroup reaches ``node``, ``what``: no
+    enclosing if or while tests a per-element predicate.  A cooperative op,
+    the barriers of a staged tile or a materialization, and a reduction's
+    threadgroup collective need all of them.  Checking an op covers its
+    group's seed and materializations, which sit in the graphs of its
+    levels, each the op's graph or one enclosing it.  Given ``threaded``,
+    whether a block's tile spreads over threads, a predicate over blocks
+    that don't (a block walked in lanes) is the same on every thread, so
+    every thread takes the same branch."""
+
+    def varies(val: object) -> bool:
+        if not isinstance(val, torch.Tensor) or val.ndim == 0:
+            return False
+        if threaded is None:
+            return True
+        return any(
+            (block := block_id_of(size)) is None or threaded(block)
+            for size in val.size()
+            if not (isinstance(size, int) and size == 1)
+        )
+
     while True:
         gid = graphs.graph_id[node.graph]
         if gid in graphs.owners:
             node = graphs.owners[gid][0]
+            test = node.args[0] if node.target is _tracing_ops._if else None
             per_element = (
                 node.target is _tracing_ops._if
                 and graphs.if_branch(node.args[1])[0].predicate_is_tensor
+                and (
+                    threaded is None
+                    or not isinstance(test, Node)
+                    or varies(test.meta.get("val"))
+                )
             )
         elif gid in graphs.whiles:
             node = graphs.whiles[gid]
             (output,) = graphs.info(node.args[0]).graph.find_nodes(op="output")
             (test,) = _seq(output.args[0])
-            val = test.meta.get("val") if isinstance(test, Node) else None
-            per_element = isinstance(val, torch.Tensor) and val.ndim > 0
+            per_element = isinstance(test, Node) and varies(test.meta.get("val"))
         else:
             return
         if per_element:
-            raise _unsupported(
-                "a cooperative MPP op under an if or a while on a per-element "
-                "predicate; every thread of the threadgroup must reach it"
+            raise metal_unsupported(
+                f"{what} under an if or a while on a per-element predicate; "
+                "every thread of the threadgroup must reach it"
             )
 
 
-def _live_exit(node: Node, output: Node, graphs: _Graphs) -> bool:
+def _live_exit(node: Node, output: Node, graphs: Graphs) -> bool:
     """Whether a getitem of the graph's owner reads one of ``output``'s slots
     that hold ``node``.  A branch graph also outputs the variables local to
     it, which the ``_if`` does not give back, so their slots are dead."""
@@ -2479,7 +4077,7 @@ def _live_exit(node: Node, output: Node, graphs: _Graphs) -> bool:
     return any(u.target is operator.getitem and u.args[1] in slots for u in owner.users)
 
 
-def _forward_slice(starts: list[Node], graphs: _Graphs) -> list[Node]:
+def _forward_slice(starts: list[Node], graphs: Graphs) -> list[Node]:
     """Every node that reads one of ``starts``, directly or through other
     nodes, control-flow arguments and outputs included."""
     out: list[Node] = []
@@ -2517,26 +4115,54 @@ def _forward_slice(starts: list[Node], graphs: _Graphs) -> list[Node]:
 
 
 def check_mpp_launch(plan: MppPlan, block_dims: Sequence[int]) -> None:
-    """Every thread joins each MPP op, whose scope is the launch's SIMD groups."""
+    """Every thread joins each MPP op, whose scope is the launch's SIMD
+    groups.  A fragment group's tile takes one SIMD group's 32 threads,
+    ``block_dims``, which each of the ``split`` SIMD groups of the launch
+    runs; so does a register run's when SIMD groups split its K loop
+    (``mpp_registers.register_split``)."""
     if not plan.by_matmul:
         return
     threads = math.prod(block_dims)
+    if plan.fragment is not None:
+        if threads != 32:
+            raise metal_unsupported(
+                f"a fragment matmul (metal_matmul='fragment') whose tile takes "
+                f"{threads} threads; it runs on a 32-thread SIMD group (change "
+                "num_threads or the block sizes)"
+            )
+        if plan.split > 32:
+            raise metal_unsupported(
+                f"a fragment K loop split over {plan.split} SIMD groups (num_warps); "
+                "a threadgroup holds at most 32"
+            )
+        return
     if threads > 1024 or threads % 32:
-        raise _unsupported(
+        raise metal_unsupported(
             f"a cooperative MPP matmul in a threadgroup of {threads} threads; it "
             "needs whole 32-thread SIMD groups and at most 1024 threads (change "
             "num_threads or the block sizes)"
         )
+    # Codegen builds operands in registers only for the launch it sees
+    # (``mpp_registers.register_run_spec``), whose SIMD groups a split
+    # stacks (``register_split`` checked both).
+    assert all(t == threads for t in plan.register_groups.values()), (
+        threads,
+        plan.register_groups,
+    )
+    assert plan.split == 1 or (threads == 32 and plan.split * 32 <= 1024), (
+        threads,
+        plan.split,
+    )
     for m, n in plan.wide.values():
         if threads // 32 < _WIDE_MIN_SIMDGROUPS:
-            raise _unsupported(
+            raise metal_unsupported(
                 f"an MPP matmul tile {m}x{n} on {threads // 32} SIMD groups; over "
-                f"{_MAX_TILE[0]} rows or columns it needs {_WIDE_MIN_SIMDGROUPS} "
+                f"{MAX_OP_TILE[0]} rows or columns it needs {_WIDE_MIN_SIMDGROUPS} "
                 "(raise num_warps)"
             )
 
 
-def _plan() -> MppPlan:
+def current_plan() -> MppPlan:
     from .backend import MetalBackend
 
     backend = CompileEnvironment.current().backend
@@ -2546,11 +4172,27 @@ def _plan() -> MppPlan:
 
 def _transposed(operand: _Operand) -> bool:
     """A staged tile is written row-major."""
-    view = operand.view
-    return view is not None and view.strides[1] != 1
+    return operand.view is not None and transposed_view(operand.view)
 
 
-def _sides(group: MppGroup) -> tuple[tuple[_Operand, tuple[int, int], int], ...]:
+def transposed_view(view: View) -> bool:
+    """Whether a 2-D view's rows aren't contiguous: MPP reads it transposed."""
+    return view.strides[1] != 1
+
+
+def view_span(view: View, tile: Sequence[int]) -> int:
+    """The elements a view's handle over ``tile`` spans from its origin;
+    MPP tensor handles index in int32."""
+    return 1 + sum((b - 1) * s for b, s in zip(tile, view.strides, strict=True))
+
+
+def staged_seed(group: MppGroup) -> bool:
+    """Whether the group's accumulator starts from a tile its threads stage
+    (``_mpp_coop``), not from a constant fill."""
+    return group.seed is not None and group.seed.target is _mpp_coop
+
+
+def group_sides(group: MppGroup) -> tuple[tuple[_Operand, tuple[int, int], int], ...]:
     """The lhs and rhs, each with its blocks and the position of K in them."""
     return (
         (group.lhs, (group.m_block, group.k_block), 1),
@@ -2558,11 +4200,11 @@ def _sides(group: MppGroup) -> tuple[tuple[_Operand, tuple[int, int], int], ...]
     )
 
 
-def _tile(cg: GenerateAST, blocks: Sequence[int]) -> list[int]:
+def static_tile(cg: GenerateAST, blocks: Sequence[int]) -> list[int]:
     sizes = [cg.device_function.resolved_block_size(b) for b in blocks]
     out = [b for b in sizes if isinstance(b, int)]
     if len(out) != len(sizes):
-        raise _unsupported(
+        raise metal_unsupported(
             "an MPP matmul tile with a block size unknown at codegen time"
         )
     return out
@@ -2579,7 +4221,7 @@ def _expr(node: Node | int) -> str:
 def _(state: CodegenState) -> ast.AST:
     node = state.fx_node
     assert node is not None
-    group = _plan().by_seed.get(node)
+    group = current_plan().by_seed.get(node)
     if group is None:
         return full._codegen["common"](state)  # pyrefly: ignore[missing-attribute]
     fill = node.args[1]
@@ -2591,12 +4233,17 @@ def _(state: CodegenState) -> ast.AST:
 def _(state: CodegenState) -> ast.AST:
     node = state.fx_node
     assert node is not None
-    group = _plan().by_seed[node]
+    group = current_plan().by_seed[node]
     cg = state.codegen
     blocks = (group.m_block, group.n_block)
-    rows, cols = _tile(cg, blocks)
-    buf = alloc_threadgroup_buffer("float", rows * cols, prefix="_mpp_seed")
-    _stage_writes(cg, buf, [state.ast_arg(0)], torch.float32, blocks, cols)
+    rows, cols = static_tile(cg, blocks)
+    dtype = group.acc_dtype
+    buf = alloc_threadgroup_buffer(
+        CompileEnvironment.current().backend.dtype_str(dtype),
+        rows * cols,
+        prefix="_mpp_seed",
+    )
+    _stage_writes(cg, buf, [state.ast_arg(0)], dtype, blocks, cols)
     return _acc_expr(cg, group, None, buf)
 
 
@@ -2606,15 +4253,21 @@ def _(state: CodegenState) -> ast.AST:
     read this thread's element of it in the Scalar layout."""
     node = state.fx_node
     assert node is not None
-    group = _plan().by_mat[node]
+    group = current_plan().by_mat[node]
     cg = state.codegen
     blocks = (group.m_block, group.n_block)
-    rows, cols = _tile(cg, blocks)
-    buf = alloc_threadgroup_buffer("float", rows * cols, prefix=MAT_TILE)
+    rows, cols = static_tile(cg, blocks)
+    dtype = group.value_dtype
+    buf = alloc_threadgroup_buffer(
+        CompileEnvironment.current().backend.dtype_str(dtype),
+        rows * cols,
+        prefix=MAT_TILE,
+    )
     coop = state.ast_arg(0)
     assert isinstance(coop, ast.Name)
     cg.add_statement(statement_from_string(f"{MAT}({coop.id}, {buf}, {cols})"))
-    return cg.lift(_tile_read(cg, buf, blocks, "0.0"), prefix="_mpp_v")
+    zero = "0.0" if dtype.is_floating_point else "0"
+    return cg.lift(_tile_read(cg, buf, blocks, zero), prefix="_mpp_v")
 
 
 @_decorators.codegen(_mpp_upd, "metal")
@@ -2630,12 +4283,17 @@ def _(state: CodegenState) -> ast.AST:
 
 @_decorators.codegen(_mpp_hoist, "metal")
 def _(state: CodegenState) -> ast.AST:
-    """Stage a hoisted operand into its tile, before its loop."""
+    """Stage a hoisted operand into its tile, before its loop; a fragment
+    group's builds it into fragments there
+    (``FragmentLowering.codegen_hoist``)."""
     node = state.fx_node
     assert node is not None
-    group, side = _plan().by_hoist[node]
-    operand, blocks, k_pos = _sides(group)[side]
-    tile = _tile(state.codegen, blocks)
+    plan = current_plan()
+    group, side = plan.by_hoist[node]
+    if plan.fragment is not None:
+        return plan.fragment.codegen_hoist(state, group, side)
+    operand, blocks, k_pos = group_sides(group)[side]
+    tile = static_tile(state.codegen, blocks)
     tile[k_pos] *= group.k_factor
     operand.tile = _stage_tile(
         state.codegen, group, operand.dtype, state.ast_arg(0), blocks, tile, k_pos
@@ -2658,14 +4316,14 @@ def _(state: CodegenState) -> ast.AST:
     re-run in an element loop, the read gives the element's value."""
     node = state.fx_node
     assert node is not None
-    group = _plan().by_vec[node]
+    group = current_plan().by_vec[node]
     cg = state.codegen
     backend = CompileEnvironment.current().backend
     val = node.meta["val"]
     assert isinstance(val, torch.Tensor)
-    present = {_block(s) for s in val.size() if s != 1}
+    present = {block_id_of(s) for s in val.size() if s != 1}
     blocks = [b for b in (group.m_block, group.n_block) if b in present]
-    sizes = _tile(cg, blocks)
+    sizes = static_tile(cg, blocks)
     # A float value is staged as float32, exact for 16-bit floats, so no
     # bfloat store reaches threadgroup memory (Metal miscompiles some inside
     # a loop); any other value in its own type.
@@ -2685,45 +4343,125 @@ def _acc_expr(
     cg: GenerateAST, group: MppGroup, fill: str | None, seed: str | None
 ) -> ast.AST:
     """``_helion_mpp_acc(...)``: the group's op and cooperative accumulator, filled
-    with the constant ``fill`` or from the staged tile ``seed``."""
-    tile = _tile(cg, (group.m_block, group.n_block, group.k_block))
+    with the constant ``fill`` or from the staged tile ``seed``; a fragment
+    group's carries its fragment grid as ``fragment=(rows, cols,
+    transposed)`` (``FragmentLowering.acc_keywords``)."""
+    lowering = current_plan().fragment
+    registers = current_plan().registers
+    spec = None if registers is None else _class_spec(cg, group, registers)
+    current_plan().register_specs[group.gid] = spec
+    tile = static_tile(cg, (group.m_block, group.n_block, group.k_block))
     tile[2] *= group.k_factor
-    limits = (_WIDE_TILE, _WIDE_TILE, _MAX_TILE[2])
-    if any(b > limit for b, limit in zip(tile, limits, strict=True)):
-        raise _unsupported(
+    limits = (_WIDE_TILE, _WIDE_TILE, MAX_OP_TILE[2])
+    if (
+        lowering is None
+        and spec is None
+        and any(b > limit for b, limit in zip(tile, limits, strict=True))
+    ):
+        raise metal_unsupported(
             f"an MPP matmul tile {tile[0]}x{tile[1]}x{tile[2]}: one op covers M, "
-            f"N <= {_WIDE_TILE} and K <= {_MAX_TILE[2]}"
+            f"N <= {_WIDE_TILE} and K <= {MAX_OP_TILE[2]}"
         )
     m, n, k = tile
     block_m, block_n = m, n
     for staged, size in ((group.lhs.staged, m), (group.rhs.staged, n)):
-        if size == 1 and staged:
-            raise _unsupported("a staged MPP operand over a size-1 M or N")
-    m, n = _op_dims(group, m, n)
-    if m > _MAX_TILE[0] or n > _MAX_TILE[1]:
-        _plan().wide[group.gid] = (m, n)
-    # MPP's static_asserts for a SIMD-group scope (MPPTensorOpsMatMul2dImpl.h).
-    if m % 8 or n % 8 or (m % 16 and n % 16) or k % 16:
-        raise _unsupported(
-            f"an MPP matmul tile {m}x{n}x{k}: matmul2d needs M and N multiples of "
-            "8, one of them of 16, and K a multiple of 16"
-        )
-    binds = _virtual_thread(cg, group)
+        # A fragment group stages nothing: a block of 1 grows to 8 and the
+        # element loops skip the rows and columns past it.
+        if size == 1 and staged and lowering is None:
+            raise metal_unsupported("a staged MPP operand over a size-1 M or N")
+    m, n = op_dims(group, m, n)
+    keywords = ""
+    if lowering is not None:
+        keywords = lowering.acc_keywords(cg, group, m, n, k)
+    elif spec is not None:
+        # The op on cooperative inputs (``mpp_registers``): its own M, N and K.
+        assert registers is not None
+        keywords = registers.acc_keywords(spec)
+        m, n, k = spec.atom.m, spec.atom.n, spec.atom.k
+        current_plan().register_groups[group.gid] = launch_thread_count(cg)
+    else:
+        if m > MAX_OP_TILE[0] or n > MAX_OP_TILE[1]:
+            current_plan().wide[group.gid] = (m, n)
+        # MPP's static_asserts for a SIMD-group scope (MPPTensorOpsMatMul2dImpl.h).
+        if m % 8 or n % 8 or (m % 16 and n % 16) or k % 16:
+            raise metal_unsupported(
+                f"an MPP matmul tile {m}x{n}x{k}: matmul2d needs M and N multiples "
+                "of 8, one of them of 16, and K a multiple of 16"
+            )
+    binds = virtual_thread(cg, ((group.m_block, "_e_m"), (group.n_block, "_e_n")))
     dtype_str = CompileEnvironment.current().backend.dtype_str
-    dtypes = tuple(
-        dtype_str(torch.float32 if o.float_tile else o.dtype)
+    # MSL's char is not int8_t (signed char), the only 8-bit integer type
+    # matmul2d takes; the walker casts each char pointer to it.
+    lhs_dtype, rhs_dtype = (
+        o.view.nibbles
+        if o.view is not None and o.view.nibbles is not None
+        else "int8_t"
+        if o.dtype == torch.int8
+        else dtype_str(torch.float32 if o.float_tile else o.dtype)
         for o in (group.lhs, group.rhs)
     )
+    dtypes = (lhs_dtype, rhs_dtype, dtype_str(group.acc_dtype))
     staged = [int(o.staged) for o in (group.lhs, group.rhs)]
+    # Imported here: coop_layout builds on affine_fold, which imports this
+    # module.
+    from .coop_layout import DestinationOp
+
+    current_plan().dest_ops[group.gid] = (
+        None
+        if lowering is not None or spec is not None
+        else DestinationOp.of_acc(
+            (m, n, k),
+            dtypes,
+            (_transposed(group.lhs), _transposed(group.rhs)),
+            (group.lhs.staged, group.rhs.staged),
+        )
+    )
+    if group.product is not None:
+        # A fold's tensor: the walker reads its product's at the same index.
+        keywords += ", fold=True"
+    if group.bits_of is not None:
+        # The tensor holds float32 values as their bits (:func:`_plan_fold`).
+        keywords += f", bits={dtype_str(group.bits_of)!r}"
     return expr_from_string(
         f"{ACC}({group.gid}, {m}, {n}, {k}, {dtypes!r}, "
         f"{int(_transposed(group.lhs))}, {int(_transposed(group.rhs))}, "
         f"{fill}, [{', '.join(binds)}], {staged[0]}, {staged[1]}, "
-        f"{block_m}, {block_n}, {seed!r})"
+        f"{block_m}, {block_n}, {seed!r}{keywords})"
     )
 
 
-def _op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
+def _class_spec(
+    cg: GenerateAST, group: MppGroup, registers: RegisterLowering
+) -> RegisterRun | None:
+    """The group's register run (``mpp_registers``), or None for the staged
+    op, decided with its layout class's (:func:`_classify_partner_uses`):
+    their element loops read each other's tensors at one index, so their
+    ops take one destination layout, which the op and the SIMD groups over
+    the tile give (``RegisterLowering.acc_keywords``).  The class's key
+    (:func:`_layout_key`) gives its members one op on one SIMD group but for
+    the affine split, which reads an operand's form, and a launch of several
+    SIMD groups takes grid runs for all of them or none
+    (``mpp_registers._grid_run``).  Where their own runs differ, every member
+    takes the run without the affine split; the staged op where even those
+    differ is a safeguard, on a launch of several SIMD groups, which never
+    splits the K loop."""
+    spec = registers.spec(cg, group)
+    if not group.partners:
+        return spec
+
+    def layouts(specs: list[RegisterRun | None]) -> int:
+        return len({None if s is None else registers.acc_keywords(s) for s in specs})
+
+    if layouts([spec, *(registers.spec(cg, p) for p in group.partners)]) == 1:
+        return spec
+    plain = [registers.spec(cg, g, affine=False) for g in (group, *group.partners)]
+    if layouts(plain) == 1:
+        return plain[0]
+    assert current_plan().split == 1, group.gid
+    return None
+
+
+def op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
     """The op's M and N: each block, cut to its loop's static extent rounded
     up to 8 when one tile covers the loop.
 
@@ -2738,20 +4476,27 @@ def _op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
     cut dim never grows past its block, so a staged tile, sized by the
     block, still holds every row the op reads.  MPP needs one of M and N a
     multiple of 16: a dim this rule changed takes the extra 8, and two
-    unchanged blocks are left to the caller's check.
+    unchanged blocks are left to the caller's check.  A fragment group's op
+    is a grid of 8x8 fragments, which needs no such multiple.  A per-tile
+    product and its fold are one op, whose layout both tensors share
+    (:func:`_plan_fold`), so a materialization of either keeps both blocks;
+    so does one of a partner's (:func:`_classify_partner_uses`).
     """
     env = CompileEnvironment.current()
+    product = group.product or group
+    mats = (
+        product.mats
+        or (product.fold is not None and product.fold.mats)
+        or any(partner.mats for partner in group.partners)
+    )
     dims = []
     for block, size in ((group.m_block, block_m), (group.n_block, block_n)):
         extent = env.block_sizes[block].size
-        if size == 1:
-            size = 8
-        elif isinstance(extent, int) and not group.mats:
-            # A zero-trip loop still gets an op MPP accepts.
-            size = min(size, -(-max(extent, 1) // 8) * 8)
-        dims.append(size)
+        dims.append(
+            op_dim(size, extent if isinstance(extent, int) and not mats else None)
+        )
     m, n = dims
-    if m % 16 and n % 16:
+    if m % 16 and n % 16 and current_plan().fragment is None:
         if m != block_m:
             m += 8
         elif n != block_n:
@@ -2759,13 +4504,14 @@ def _op_dims(group: MppGroup, block_m: int, block_n: int) -> tuple[int, int]:
     return m, n
 
 
-def _virtual_thread(cg: GenerateAST, group: MppGroup) -> list[str]:
-    """``(name, expr)`` bindings that make a thread act, inside the element
-    loop, as the thread that holds element ``(_e_m, _e_n)`` in the Scalar
-    layout: ``tid`` and the M and N lane variables."""
+def virtual_thread(cg: GenerateAST, dims: Sequence[tuple[int, str]]) -> list[str]:
+    """``(name, expr)`` bindings that make a thread act, inside an element
+    loop, as the thread that holds the element at index ``e`` of each block
+    in ``dims`` (``(block, e)`` pairs: ``(_e_m, _e_n)`` of an accumulator) in
+    the Scalar layout: ``tid`` and the blocks' lane variables."""
     comps = ["0", "0", "0"]
     binds: list[str] = []
-    for block, e in ((group.m_block, "_e_m"), (group.n_block, "_e_n")):
+    for block, e in dims:
         layout = _block_layout(cg, block)
         tid_e, lane_binds = layout.binds(e)
         binds += lane_binds
@@ -2793,6 +4539,7 @@ class _BlockLayout:
     axis: int | None
     lane: str | None = None
     lanes: int = 1
+    #: The threads on ``axis`` that hold the block.
     threads: int = 1
     strided: bool = False
 
@@ -2826,10 +4573,12 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
     if planned is not None:
         from .free_arange import lane_name
 
-        axis, _threads, lanes = planned
+        axis, threads, lanes = planned
         if lanes == 1:
-            return _BlockLayout(f"tid[{axis}]", axis)
-        return _BlockLayout(f"tid[{axis}]", axis, lane_name(block), lanes=lanes)
+            return _BlockLayout(f"tid[{axis}]", axis, threads=threads)
+        return _BlockLayout(
+            f"tid[{axis}]", axis, lane_name(block), lanes=lanes, threads=threads
+        )
     if env.block_sizes[block].reduction:
         strategy = cg.device_function.tile_strategy.block_id_to_strategy[(block,)]
         # The planner's block checks reject a padded twin (its fake size is
@@ -2849,7 +4598,7 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
         )
     states = cg.active_device_loops.get(block)
     if not states:
-        raise _unsupported(
+        raise metal_unsupported(
             f"an MPP matmul whose block {block} is neither a tile loop, a ':' slice "
             "nor a free hl.arange"
         )
@@ -2857,7 +4606,7 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
     assert isinstance(state, (DeviceLoopState, DeviceGridState))
     if isinstance(state.strategy, FlattenedTileStrategy):
         # Its offset is each thread's own index, not the tile's start.
-        raise _unsupported(
+        raise metal_unsupported(
             f"an MPP matmul whose block {block} is a single root hl.tile with no "
             "device loop inside (a flattened tile)"
         )
@@ -2871,16 +4620,18 @@ def _block_layout(cg: GenerateAST, block: int) -> _BlockLayout:
     if len(lanes) > 1 or any(
         state.lane_loop_block_ids[var] != {block} for var, _ in lanes
     ):
-        raise _unsupported(
+        raise metal_unsupported(
             f"an MPP matmul whose block {block} spans two lane loops or "
             "shares one with another block"
         )
     lane, extent = lanes[0] if lanes else (None, 1)
+    axis = state.block_thread_axes.get(block)
     return _BlockLayout(
         f"({cg.index_var(block)} - {cg.offset_var(block)})",
-        state.block_thread_axes.get(block),
+        axis,
         lane,
         lanes=extent,
+        threads=1 if axis is None else state.thread_axis_sizes.get(axis, 1),
     )
 
 
@@ -2901,13 +4652,13 @@ def _check_threads(cg: GenerateAST, group: MppGroup) -> None:
         for st in states:
             for block, axis in st.block_thread_axes.items():
                 if block not in allowed and st.thread_axis_sizes.get(axis, 1) > 1:
-                    raise _unsupported(
+                    raise metal_unsupported(
                         f"block {block} is spread over threads around a cooperative "
                         "MPP matmul; only its M, N and K blocks may hold threads"
                     )
     for block, (_axis, threads, _lanes) in backend.free_arange_plan.items():
         if block not in allowed and threads > 1:
-            raise _unsupported(
+            raise metal_unsupported(
                 f"free block {block} is spread over threads around a cooperative "
                 "MPP matmul; only its M, N and K blocks may hold threads"
             )
@@ -2926,7 +4677,7 @@ def _thread_blocks(group: MppGroup) -> set[int]:
     )
 
 
-def _foreign_threads(group: MppGroup, threaded: set[int], graphs: _Graphs) -> bool:
+def _foreign_threads(group: MppGroup, threaded: set[int], graphs: Graphs) -> bool:
     """Whether :func:`_check_threads` rejects the group's op at the config
     whose strategies spread the blocks ``threaded`` over threads: one of them
     is a grid block or a block of a loop the op runs in, and none of
@@ -2952,7 +4703,7 @@ def _group_blocks(group: MppGroup) -> set[int]:
     values, so threads that differ on any other block hold the same element
     of every value the group stages or reads per element.  A loaded host
     tensor's dims are host extents, not blocks; only its load's are."""
-    nodes = {group.matmul, *(n for n in _operands(group.matmul) if n is not None)}
+    nodes = {group.matmul, *(n for n in matmul_operands(group.matmul) if n is not None)}
     blocks: set[int] = set()
     for n in nodes:
         for v in (n, *n.all_input_nodes):
@@ -2962,9 +4713,9 @@ def _group_blocks(group: MppGroup) -> set[int]:
                 continue
             val = v.meta.get("val")
             sizes = val.size() if isinstance(val, torch.Tensor) else (val,)
-            # _block maps only ints and SymInts; a float kernel argument's
+            # block_id_of maps only ints and SymInts; a float kernel argument's
             # SymFloat has no block.
-            blocks |= {b for s in sizes if (b := _block(s)) is not None}
+            blocks |= {b for s in sizes if (b := block_id_of(s)) is not None}
     return blocks
 
 
@@ -2975,8 +4726,8 @@ def _check_batch(cg: GenerateAST, group: MppGroup) -> None:
     block = group.batch_block
     if block is None:
         return
-    if _tile(cg, [block]) != [1]:
-        raise _unsupported(
+    if static_tile(cg, [block]) != [1]:
+        raise metal_unsupported(
             f"a batched MPP matmul whose batch block {block} is over 1 (one op "
             "per batch index)"
         )
@@ -2989,8 +4740,75 @@ def _anchor(node: Node | None) -> str | None:
     return code.id if isinstance(code, ast.Name) else None
 
 
-def _view_args(
-    cg: GenerateAST, view: _View, k_block: int, value: object
+def tile_store_keyword(state: CodegenState, store_ast: ast.AST) -> ast.AST:
+    """``store_ast``, a ``tl.store`` call, with the view of the tile it
+    writes as its ``tile`` keyword when the planner took its store as a tile
+    store (``MppPlan.tile_stores``), the M and N loops end at the tensor's
+    sizes, as the store's tile masks then test, and an MPP handle can index
+    the tile (its strides and span fit int32, and no negative literal outer
+    index counts from the end of a symbolic dim): ``(origin, extent, size,
+    stride)`` per dim (``view_args``, without the tensor, which is the
+    store's pointer's base), its outer dims' ``(index, size, stride)``, the
+    tensor's MSL element type and the M and N blocks.  The walker writes
+    the stored values into a cooperative tensor and stores it to that view
+    (``msl_ast_walker._coop_tile_store``), or, where it can't, emits the
+    store as it stands."""
+    from .backend import MetalBackend
+    from .backend import static_extent
+
+    backend = CompileEnvironment.current().backend
+    assert isinstance(backend, MetalBackend)
+    plan, node = backend.mpp_plan, state.fx_node
+    view = None if plan is None or node is None else plan.tile_stores.get(node)
+    call = tl_store(store_ast)
+    if view is None or call is None:
+        return store_ast
+    cg = state.codegen
+    for dim, i in zip(view.dims, view.positions, strict=True):
+        info = cg.active_device_loops[dim.block_id][-1].block_id_to_info.get(
+            dim.block_id
+        )
+        if info is None or not info.is_end_matching_keyed(view.tensor.size(i)):
+            return store_ast
+    # A negative literal outer index counts from the end of its dim, which a
+    # view names only when the dim's size is static (``view_args``); the
+    # element-wise store reads the size at run time.
+    if any(
+        isinstance(x, int) and x < 0 and static_extent(view.tensor.size(i)) is None
+        for i, x in view.outer
+    ):
+        return store_ast
+    blocks = static_tile(cg, [d.block_id for d in view.dims])
+    # MPP tensor handles hold their strides, and index, in int32
+    # (``view_span``); a block of one row spans less than its stride.
+    if max(view_span(view, blocks), *view.strides) >= 2**31:
+        return store_ast
+    parts, anchors, always_live, outer = view_args(cg, view, -1, None)
+    # Two tiles from their loops' offsets, no base or bound.
+    assert not anchors and all(always_live), (anchors, always_live)
+
+    def exprs(texts: Sequence[str]) -> list[ast.expr]:
+        return [cast("ast.expr", expr_from_string(t)) for t in texts]
+
+    tile = ast.Tuple(
+        [
+            *exprs(parts[1:]),
+            ast.List(
+                [ast.Tuple(exprs(entry[:3]), ast.Load()) for entry in outer],
+                ast.Load(),
+            ),
+            ast.Constant(DTYPE_TO_METAL[view.tensor.dtype]),
+            ast.Constant(blocks[0]),
+            ast.Constant(blocks[1]),
+        ],
+        ast.Load(),
+    )
+    call.keywords.append(ast.keyword("tile", tile))
+    return store_ast
+
+
+def view_args(
+    cg: GenerateAST, view: View, k_block: int, value: object
 ) -> tuple[
     list[str],
     list[tuple[int, str | None]],
@@ -3018,9 +4836,10 @@ def _view_args(
     value_anchor = value.id if isinstance(value, ast.Name) else None
 
     def size_of(i: int) -> tuple[int | None, str]:
-        """Dim *i*'s size as an int (None: symbolic, read at run time) and
-        as text."""
-        size = static_extent(t.size(i))
+        """Dim *i*'s size, in the view's elements, as an int (None:
+        symbolic, read at run time) and as text."""
+        # A 4-bit view's packed dim is static (_nibble_view).
+        size = static_extent(view_size(view, i))
         return size, str(size) if size is not None else fn.literal_expr(t.size(i))
 
     def stride_text(i: int) -> str:
@@ -3040,8 +4859,8 @@ def _view_args(
             always_live.append(True)
             # A widened hl.arange covers [c * begin, c * end) of K, and the
             # load's lowering (factored_dims._check_extent) proved the dim is
-            # c x the loop's end, a literal: the view's extent, the dim's
-            # size, is the live K.
+            # c x the loop's end, a literal (_view stages one of run-time
+            # size): the view's extent, the dim's size, is the live K.
             assert size is not None
             info = cg.active_device_loops[dim.block_id][-1].block_id_to_info[
                 dim.block_id
@@ -3056,6 +4875,11 @@ def _view_args(
             info = cg.active_device_loops[dim.block_id][-1].block_id_to_info.get(
                 dim.block_id
             )
+            if size == 1 and dim.base is None:
+                # A plain tile index over a dim of size 1 (one element wide,
+                # ``_broadcasts``) reads element 0 whatever the tile's begin,
+                # as the load, which drops the dim, does.
+                origin = "0"
             base = None if dim.base is None else _expr(dim.base)
             if base is not None:
                 origin = f"{base} + {origin}"
@@ -3070,7 +4894,7 @@ def _view_args(
             if dim.block_id == k_block and not (
                 base is None
                 and info is not None
-                and info.is_end_matching_keyed(t.size(i))
+                and info.is_end_matching_keyed(view_size(view, i))
             ):
                 assert info is not None and info.end_var_name is not None
                 extent = (
@@ -3110,7 +4934,7 @@ def _view_args(
             size, size_expr = size_of(i)
             if x < 0:
                 if size is None:
-                    raise _unsupported(
+                    raise metal_unsupported(
                         "an MPP view indexed from the end of a symbolic dim"
                     )
                 x += size
@@ -3122,9 +4946,46 @@ def _view_args(
         outer.append((expr, size_of(i)[1], stride_text(i), value_anchor))
     if view.batch is not None:
         i, block = view.batch
-        # The batch block holds one index (_check_batch): its tile's offset.
-        outer.append((cg.offset_var(block), size_of(i)[1], stride_text(i), None))
+        # The batch block holds one index (_check_batch): its tile's offset,
+        # or 0 over a batch of 1, which the load reads at every index.
+        index = "0" if size_of(i)[0] == 1 else cg.offset_var(block)
+        outer.append((index, size_of(i)[1], stride_text(i), None))
     return parts, anchors, always_live, outer
+
+
+def outer_inside(cg: GenerateAST, view: View) -> list[bool]:
+    """Whether each outer index ``view_args`` gives *view* lies inside its
+    dim at every load, known at codegen: a literal inside a static size, or
+    the batch tile's offset (its one index, ``_check_batch``) when its loop
+    starts at 0 or past and its last tile starts before the dim's end."""
+    from .backend import static_extent
+    from .operand_elements import static_loop
+    from .operand_elements import tiles_in_range
+
+    t = view.tensor
+    inside: list[bool] = []
+    for i, x in view.outer:
+        size = static_extent(t.size(i))
+        if isinstance(x, int) and size is not None:
+            inside.append(0 <= (x + size if x < 0 else x) < size)
+        else:
+            inside.append(False)
+    if view.batch is not None:
+        i, block = view.batch
+        loop = static_loop(cg, block)
+        inside.append(
+            loop is not None
+            and loop[1] >= 0
+            and tiles_in_range(cg, block, 1, static_extent(t.size(i)))
+        )
+    return inside
+
+
+def inside_dim(size: ast.expr) -> bool:
+    """Whether an outer index's ``size`` in a fragment run's view is None:
+    the index lies inside its dim (:func:`outer_inside`), so its loads check
+    nothing."""
+    return isinstance(size, ast.Constant) and size.value is None
 
 
 def planned(node: Node | None) -> bool:
@@ -3150,16 +5011,25 @@ def _in_tile(
     cg: GenerateAST, blocks: Sequence[int]
 ) -> tuple[list[_BlockLayout], list[str]]:
     """Each block's layout, and the checks that this thread's index within
-    the tile lies inside it on the blocks where it may not: on every block
-    when a wider sibling can launch surplus threads (``force_tile_mask()``),
-    else only on ``:`` slices.  Under a uniform launch a tile loop's threads
-    times lanes are exactly its block, so its index is always inside."""
-    force = CompileEnvironment.current().backend.force_tile_mask()
+    the tile lies inside it on the blocks where it may not: on ``:`` slices,
+    and on a tile loop's block unless its threads times lanes are exactly
+    the block on a launch that runs no surplus threads on its axis
+    (``MetalBackend.tile_index_inside``): a wider sibling's would index past
+    the tile."""
+    from .backend import MetalBackend
+
+    backend = CompileEnvironment.current().backend
+    assert isinstance(backend, MetalBackend)
     layouts = [_block_layout(cg, b) for b in blocks]
     checks = [
         f"({layout.local}) < {n}"
-        for layout, n in zip(layouts, _tile(cg, blocks), strict=True)
-        if force or layout.strided
+        for block, layout, n in zip(
+            blocks, layouts, static_tile(cg, blocks), strict=True
+        )
+        if layout.strided
+        or not backend.tile_index_inside(
+            block, layout.axis, layout.threads, layout.lanes, n
+        )
     ]
     return layouts, checks
 
@@ -3223,7 +5093,7 @@ def _tile_read(cg: GenerateAST, buf: str, blocks: Sequence[int], zero: str) -> a
     masked off downstream."""
     layouts, inside = _in_tile(cg, blocks)
     locs = [layout.local for layout in layouts]
-    read = f"{buf}[{_flat(locs, _tile(cg, blocks)[-1])}]"
+    read = f"{buf}[{_flat(locs, static_tile(cg, blocks)[-1])}]"
     if not inside:
         return expr_from_string(read)
     return expr_from_string(f"({read} if {' and '.join(inside)} else {zero})")
@@ -3272,7 +5142,7 @@ def _stage_tile(
         # The planner admits a K of c * u by its size; a value of that size
         # that factored_dims doesn't build as parts (hl.full, say) has no
         # thread layout.
-        raise _unsupported(
+        raise metal_unsupported(
             f"a staged MPP operand over a K of {group.k_factor} * a block that "
             "is not held as per-thread parts (only a load at a widened "
             "hl.arange() or a merged torch.stack is)"
@@ -3292,7 +5162,7 @@ def _staged_args(
     # Every handle of the op ends at the K tile's live length.  MPP takes K
     # from the rhs handle alone and reads the lhs up to it (measured on every
     # mix of device and threadgroup handles; MPPTensorOpsMatMul2d.h doesn't
-    # say which handle), and a view's K extent is the live K (_view_args'
+    # say which handle), and a view's K extent is the live K (view_args'
     # end rules).
     info = cg.active_device_loops[group.k_block][-1].block_id_to_info[group.k_block]
     extents = [str(rows), str(cols)]
@@ -3303,9 +5173,13 @@ def _staged_args(
 
 
 def _codegen_matmul(
-    cg: GenerateAST, node: Node, acc: object, values: tuple[object, object]
+    cg: GenerateAST,
+    node: Node,
+    acc: object,
+    values: tuple[object, object],
+    env: Mapping[Node, object],
 ) -> ast.AST:
-    group = _plan().by_matmul[node]
+    group = current_plan().by_matmul[node]
     _check_threads(cg, group)
     _check_batch(cg, group)
     if acc is None:
@@ -3314,6 +5188,15 @@ def _codegen_matmul(
         assert group.seed is None
         acc = cg.lift(_acc_expr(cg, group, "0.0", None), prefix="_mpp_c")
     assert isinstance(acc, ast.Name)
+    lowering = current_plan().fragment
+    if lowering is not None:
+        return lowering.codegen_run(cg, group, acc, values)
+    registers = current_plan().registers
+    # The accumulator decided the op's form (:func:`_acc_expr`).
+    spec = current_plan().register_specs.get(group.gid)
+    if spec is not None:
+        assert registers is not None
+        return registers.codegen_run(cg, group, acc, values, env, spec)
     tiles: list[int] = []
     tile_dims: list[str] = []
     parts: list[list[str]] = []
@@ -3321,9 +5204,9 @@ def _codegen_matmul(
     outers: list[list[tuple[str, str, str, str | None]]] = []
     pos = 2
     for (operand, blocks, k_pos), value, fx_value in zip(
-        _sides(group), values, _operands(node)[1:], strict=True
+        group_sides(group), values, matmul_operands(node)[1:], strict=True
     ):
-        tile = _tile(cg, blocks)
+        tile = static_tile(cg, blocks)
         tile[k_pos] *= group.k_factor
         tiles += tile
         view = operand.view
@@ -3356,13 +5239,13 @@ def _codegen_matmul(
             # Each handle is rebased at its tile in 64 bits, so every offset
             # MPP computes inside it (in int32) is below the tile's span; the
             # outer dims are folded into the base.
-            span = 1 + sum((b - 1) * s for b, s in zip(tile, view.strides, strict=True))
+            span = view_span(view, tile)
             if span >= 2**31:
-                raise _unsupported(
+                raise metal_unsupported(
                     f"an MPP view whose tile spans {span} elements (MPP tensor "
                     "handles index in int32)"
                 )
-            op_parts, op_anchors, flags, outer = _view_args(
+            op_parts, op_anchors, flags, outer = view_args(
                 cg, view, group.k_block, value
             )
             anchors += [(pos + i, a) for i, a in op_anchors]
@@ -3378,10 +5261,15 @@ def _codegen_matmul(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
     )
+    staged = [o for o in (group.lhs, group.rhs) if o.staged]
+    # Every staged tile is staged once, before the op's loop
+    # (:func:`_hoist_invariant`): the walker orders its writes with
+    # barriers around that loop instead of around each run.
+    invariant = ", invariant=True" if staged and all(o.tile for o in staged) else ""
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts[0])}, {', '.join(parts[1])}, "
         f"{', '.join(tile_dims)}, {', '.join(map(str, tiles))}, "
-        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}])"
+        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant})"
     )
 
 
@@ -3394,18 +5282,18 @@ def _check_source(
     k_pos: int,
 ) -> None:
     """Check an operand staged from the source group's element loop.  That
-    loop writes the elements of its op dims, which ``_op_dims`` may cut below
+    loop writes the elements of its op dims, which ``op_dims`` may cut below
     the block; the consumer reads its M or N side over its own op dims, which
     must not exceed the source's."""
-    (h,) = [x for x in _plan().by_matmul.values() if x.gid == source]
+    (h,) = [x for x in current_plan().by_matmul.values() if x.gid == source]
     assert _elementwise_of(value, h), value
-    hm, hn = _op_dims(h, *_tile(cg, (h.m_block, h.n_block)))
-    gm, gn = _op_dims(group, *_tile(cg, (group.m_block, group.n_block)))
+    hm, hn = op_dims(h, *static_tile(cg, (h.m_block, h.n_block)))
+    gm, gn = op_dims(group, *static_tile(cg, (group.m_block, group.n_block)))
     side = blocks[1 - k_pos]
     written = {h.m_block: hm, h.n_block: hn}[side]
     read = gm if k_pos == 1 else gn
     if read > written:
-        raise _unsupported(
+        raise metal_unsupported(
             "an MPP operand staged from another op's elements over a tile that "
             "op cuts to its loop's extent"
         )
@@ -3416,17 +5304,34 @@ def _codegen_aten_matmul(ctx: LoweringContext, node: Node) -> object:
 
     cg = ctx.cg
     assert isinstance(cg, GenerateAST)
-    acc, lhs, rhs = _operands(node)
+    acc, lhs, rhs = matmul_operands(node)
     if not planned(node):
-        # The planner plans every matmul with an acc, or raises.
-        assert acc is None
-        raise _unsupported(
-            "a matmul with no acc over a tiled K, whose result is each K tile's "
-            "product alone; accumulate it with torch.addmm(acc, a, b), or take K "
-            "whole with a ':' slice"
+        # A matmul the planner doesn't take lowers as an hl.dot would.
+        return scalar_contraction(
+            CodegenState(
+                cg,
+                fx_node=node,
+                env=ctx.env,
+                proxy_args=[
+                    lhs.meta["val"],
+                    rhs.meta["val"],
+                    None if acc is None else acc.meta["val"],
+                    None,
+                ],
+                ast_args=[
+                    ctx.env[lhs],
+                    ctx.env[rhs],
+                    None if acc is None else ctx.env[acc],
+                    None,
+                ],
+            )
         )
     return _codegen_matmul(
-        cg, node, None if acc is None else ctx.env[acc], (ctx.env[lhs], ctx.env[rhs])
+        cg,
+        node,
+        None if acc is None else ctx.env[acc],
+        (ctx.env[lhs], ctx.env[rhs]),
+        ctx.env,
     )
 
 
@@ -3443,7 +5348,7 @@ def codegen_dot_metal(state: CodegenState) -> ast.AST:
     cg = state.codegen
     assert isinstance(cg, GenerateAST)
     lhs, rhs, acc = state.ast_args[0], state.ast_args[1], state.ast_args[2]
-    return _codegen_matmul(cg, node, acc, (lhs, rhs))
+    return _codegen_matmul(cg, node, acc, (lhs, rhs), state.env)
 
 
 # MSL assembly: element loops for stores of cooperative values.
@@ -3454,24 +5359,56 @@ def _node_name(node: ast.AST) -> str:
     return node.id
 
 
-def _call_name(node: ast.AST) -> str | None:
+def call_name(node: ast.AST) -> str | None:
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         return node.func.id
     return None
 
 
+def assigned_names(node: ast.AST) -> list[str]:
+    """The names ``node`` itself binds, once per binding: an assignment's
+    targets (``=``, annotated, in place, ``:=``), a loop's or a
+    comprehension's target, a ``with``'s variables, unpacked from tuples, or
+    the name an element binding (``BIND``) binds.  A subscript or attribute
+    target binds no name.  Summed over every node of a body, the count of a
+    name's assignments."""
+    if call_name(node) == BIND:
+        assert isinstance(node, ast.Call)
+        return [str(ast.literal_eval(node.args[0]))]
+    targets: list[ast.expr] = []
+    if isinstance(node, ast.Assign):
+        targets = [*node.targets]
+    elif isinstance(
+        node,
+        (ast.AugAssign, ast.AnnAssign, ast.NamedExpr, ast.For, ast.comprehension),
+    ):
+        targets = [node.target]
+    elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+        targets = [node.optional_vars]
+    names: list[str] = []
+    while targets:
+        target = targets.pop()
+        if isinstance(target, ast.Name):
+            names.append(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            targets.extend(target.elts)
+        elif isinstance(target, ast.Starred):
+            targets.append(target.value)
+    return names
+
+
 def names_read(node: ast.AST) -> set[str]:
     """The names a statement or expression reads; an element loop's own
     definitions are not reads."""
-    if isinstance(node, ast.For) and _call_name(node.iter) == ELEMENTS:
+    if _is_elements(node):
         inner: set[str] = set()
         defs: set[str] = set()
         for s in node.body:
             inner |= names_read(s)
-            if (t := _target(s)) is not None:
+            if (t := assign_target(s)) is not None:
                 defs.add(t)
             elif isinstance(s, ast.Expr) and isinstance(s.value, ast.Call):
-                if _call_name(s.value) == BIND:
+                if call_name(s.value) == BIND:
                     defs.add(ast.literal_eval(s.value.args[0]))
         return (inner - defs) | names_read(node.iter)
     if isinstance(node, (ast.For, ast.If)):
@@ -3486,7 +5423,7 @@ def names_read(node: ast.AST) -> set[str]:
     }
 
 
-def _target(stmt: ast.stmt) -> str | None:
+def assign_target(stmt: ast.stmt) -> str | None:
     assigned = _assigned(stmt)
     return assigned[0] if assigned is not None else None
 
@@ -3503,16 +5440,11 @@ def _assigned(stmt: ast.stmt) -> tuple[str, ast.expr] | None:
 
 
 def _is_store(stmt: ast.stmt) -> bool:
-    return (
-        isinstance(stmt, ast.Expr)
-        and isinstance(stmt.value, ast.Call)
-        and isinstance(stmt.value.func, ast.Attribute)
-        and stmt.value.func.attr == "store"
-    )
+    return isinstance(stmt, ast.Expr) and is_store(stmt.value)
 
 
 def _is_stage(stmt: ast.stmt) -> bool:
-    return isinstance(stmt, ast.Expr) and _call_name(stmt.value) == STAGE
+    return isinstance(stmt, ast.Expr) and call_name(stmt.value) == STAGE
 
 
 def _rename(expr: ast.expr, names: dict[str, str]) -> ast.expr:
@@ -3538,7 +5470,7 @@ def _anchors(call: ast.Call) -> list[tuple[int, str | None]]:
     return out
 
 
-def _outer(call: ast.Call) -> list[list[list[ast.expr]]]:
+def run_outer(call: ast.Call) -> list[list[list[ast.expr]]]:
     """``_helion_mpp_run``'s ``outer=[[(index, size, stride, anchor), ...] per
     operand]``, each entry's elements as a mutable list."""
     (kw,) = [k for k in call.keywords if k.arg == "outer"]
@@ -3593,13 +5525,13 @@ class _Copies:
             for t in a.targets:
                 if isinstance(t, ast.Name):
                     writes[t.id] = writes.get(t.id, 0) + 1
-            if (t := _target(a)) is not None:
+            if (t := assign_target(a)) is not None:
                 self.defs.setdefault(t, []).append(a)
-            if isinstance(a.value, ast.Call) and _call_name(a.value) == RUN:
+            if isinstance(a.value, ast.Call) and call_name(a.value) == RUN:
                 anchors |= {name for _, name in _anchors(a.value) if name is not None}
                 anchors |= {
                     e[3].id
-                    for o in _outer(a.value)
+                    for o in run_outer(a.value)
                     for e in o
                     if isinstance(e[3], ast.Name)
                 }
@@ -3613,7 +5545,7 @@ class _Copies:
         while changed:
             changed = False
             for a in assigns:
-                t = _target(a)
+                t = assign_target(a)
                 if (
                     t is not None
                     and t not in self.recomputed
@@ -3643,7 +5575,7 @@ class _Copies:
 
     def take(self, s: ast.stmt) -> list[ast.stmt]:
         """The copies to emit before ``s``, which is rewritten to read them."""
-        t = _target(s)
+        t = assign_target(s)
         if t is None or t not in self.chain or t in self.reassigned or t in self.leaves:
             return []
         assert isinstance(s, ast.Assign)
@@ -3677,7 +5609,7 @@ class _Copies:
             for r in names_read(expr) & self.reassigned:
                 copies = {self.taken[(t, r)] for t in reach if (t, r) in self.taken}
                 if len(copies) != 1:
-                    raise _unsupported(
+                    raise metal_unsupported(
                         f"an MPP view reads {r}, which the kernel reassigns, away "
                         "from the statement that defines the load's index or mask"
                     )
@@ -3686,7 +5618,7 @@ class _Copies:
 
         for pos, anchor in anchors:
             call.args[pos] = reread(call.args[pos], anchor)
-        for entries in _outer(call):
+        for entries in run_outer(call):
             for entry in entries:
                 name = entry[3].id if isinstance(entry[3], ast.Name) else None
                 entry[0] = reread(entry[0], name)
@@ -3696,9 +5628,10 @@ class _Copies:
 #: MSL Standard Library functions that exchange data between threads or
 #: order them: SIMD-group and quad-group functions, and barriers.
 _CROSS_THREAD_CALLS = ("simd_", "quad_", "threadgroup_barrier", "simdgroup_barrier")
-#: Helion's markers for MPP ops and regions, and for lane folds and lane
-#: reductions, which combine the iterations of a lane loop.
-_CROSS_THREAD_MARKERS = ("_helion_mpp_", "_metal_lane_")
+#: Helion's markers for MPP ops and regions, for lane folds and lane
+#: reductions, which combine the iterations of a lane loop, and its device
+#: barrier (``multi_root.write_updates_once``).
+_CROSS_THREAD_MARKERS = (MARKER_PREFIX, "_metal_lane_", DEVICE_BARRIER)
 
 
 def _cross_thread(node: ast.AST, tg_buffers: frozenset[str]) -> bool:
@@ -3750,7 +5683,7 @@ def _materialized(body: list[ast.stmt], tg_buffers: frozenset[str]) -> set[str]:
     while changed:
         changed = False
         for a in assigns:
-            t = _target(a)
+            t = assign_target(a)
             if t is None or t in out:
                 continue
             reads = names_read(a.value)
@@ -3767,17 +5700,26 @@ def elementize(
     tensor_dtypes: Mapping[str, torch.dtype],
     tg_buffers: frozenset[str],
     tg_size: Sequence[int] | None,
+    fragment: FragmentLowering,
+    registers: RegisterLowering,
 ) -> list[ast.stmt]:
     """Move each store of a cooperative value into a loop over the
     cooperative tensor's elements; ``tensor_dtypes`` are the kernel's tensor
     parameters' dtypes, ``tg_buffers`` its threadgroup buffer names and
-    ``tg_size`` its threadgroup's threads per axis.
+    ``tg_size`` its threadgroup's threads per axis.  ``fragment`` lowers
+    fragment groups' ops, and ``registers`` ops that take operands in
+    registers.
 
     The loop binds the Scalar layout's thread of each element and re-runs the
     recomputed statements the store reads, in body order.  A collective's
     target (a leaf) is read as it stands: the loop's threads diverge, so a
     collective can't run there, and the planner admits such a value only when
     it is 0-d, the same on every thread.
+
+    A fragment group's op becomes its fragment run (``fragment_mma``), and an
+    op with register operands its register run (``mpp_registers``), whose
+    operand loops re-run, by the same rules, the statements that compute each
+    operand element.
     """
     groups: dict[str, ast.Call] = {}  # cooperative root -> its _helion_mpp_acc call
     alias: dict[str, str] = {}  # cooperative name -> root
@@ -3786,10 +5728,10 @@ def elementize(
         for s in stmts:
             if (assigned := _assigned(s)) is not None:
                 t, v = assigned
-                if isinstance(v, ast.Call) and _call_name(v) == ACC:
+                if isinstance(v, ast.Call) and call_name(v) == ACC:
                     groups[t] = v
                     alias[t] = t
-                elif isinstance(v, ast.Call) and _call_name(v) in (RUN, UPDATE):
+                elif isinstance(v, ast.Call) and call_name(v) in (RUN, UPDATE):
                     alias[t] = alias[_node_name(v.args[0])]
                 elif isinstance(v, ast.Name) and v.id in alias:
                     alias[t] = alias[v.id]
@@ -3800,6 +5742,53 @@ def elementize(
     scan(body)
     if not groups:
         return body
+    # Each fold's tensor (``_plan_fold``) to its product's, the other
+    # tensor of its group: the fold's update reads both at each element.
+    folds: dict[str, str] = {}
+    for root, call in groups.items():
+        if any(k.arg == "fold" for k in call.keywords):
+            gid = ast.literal_eval(call.args[0])
+            (folds[root],) = [
+                r
+                for r, c in groups.items()
+                if r != root and ast.literal_eval(c.args[0]) == gid
+            ]
+            # One op: the same descriptor, element types and thread binding,
+            # so the same layout; only the fill and the seed differ.
+            other = groups[folds[root]]
+            assert all(
+                ast.dump(a) == ast.dump(b)
+                for i, (a, b) in enumerate(zip(call.args, other.args, strict=True))
+                if i not in (ACC_FILL, ACC_SEED)
+            ), (ast.unparse(call), ast.unparse(other))
+    # Each group's tensor to those of its layout class, itself included: the
+    # same op type, so the same element at each index
+    # (``_classify_partner_uses``).  Only the gid, the fill and the seed may
+    # differ.
+    classes: dict[str, frozenset[str]] = {}
+    keyed: dict[str, list[str]] = {}
+    for root, call in groups.items():
+        if root in folds or root in folds.values():
+            continue
+        key = ast.dump(
+            ast.Call(
+                call.func,
+                [
+                    a
+                    for i, a in enumerate(call.args)
+                    if i not in (0, ACC_FILL, ACC_SEED)
+                ],
+                call.keywords,
+            )
+        )
+        keyed.setdefault(key, []).append(root)
+    for roots in keyed.values():
+        for root in roots:
+            classes[root] = frozenset(roots)
+
+    def gid_of(root: str) -> int:
+        return ast.literal_eval(groups[root].args[0])
+
     # A staged vector's tile is written before the element loop that reads
     # it (an update's or a store's) and read only inside it, with a barrier
     # on each side, so its reads exchange nothing at the loop and are re-run
@@ -3809,13 +5798,205 @@ def elementize(
     vec_reads = {
         t
         for a in _assigns(body)
-        if (t := _target(a)) and names_read(a.value) & vec_bufs
+        if (t := assign_target(a)) and names_read(a.value) & vec_bufs
     }
     leaves = _collectives(body, tg_buffers) - set(alias)
     per_thread = _materialized(body, tg_buffers)
     bound = {_bind_name(b) for acc in groups.values() for b in _binds(acc)}
-    copies = _Copies(body, bound, set(alias), leaves, vec_reads)
+    # A fragment run binds its operands' K positions too (fragment_run_binds).
+    bound |= {
+        _bind_name(b)
+        for a in _assigns(body)
+        if call_name(a.value) == RUN
+        for lowering in (fragment, registers)
+        for side in lowering.run_binds(cast("ast.Call", a.value))
+        for b in side
+    }
+    # A held value (``fragment_lines``) is written per element once, and
+    # every statement computed from it is re-run per element.
+    held = {
+        t
+        for a in _assigns(body)
+        if call_name(a.value) == HOLD and (t := assign_target(a)) is not None
+    }
+    copies = _Copies(body, bound, set(alias), leaves, vec_reads | held)
     derived: dict[str, str] = {}  # recomputed name -> its cooperative root
+    # A fragment plan's row values (``fragment_lines``): each line's name to
+    # its row slots, its M block and the bindings that make a lane act as
+    # the thread holding a row in the Scalar layout.
+    lines: dict[str, tuple[int, int, list[ast.expr]]] = {}
+
+    def line_loop(
+        stmt: ast.stmt, layout: tuple[int, int, list[ast.expr]], seen: list[ast.stmt]
+    ) -> ast.For:
+        """``stmt``, which assigns or stores a line, in a loop over the row
+        slots that re-runs the recomputed statements it reads."""
+        rows, block_m, row_binds = layout
+        binds: dict[str, ast.expr] = {}
+        for b in row_binds:
+            assert isinstance(b, ast.Tuple)
+            binds[_bind_name(b)] = b.elts[1]
+        head, _ = rerun(binds, names_read(stmt), [stmt], seen)
+        target = assign_target(stmt)
+        targets = [] if target is None else [target]
+        loop = ast.For(
+            target=ast.Name("_it", ast.Store()),
+            iter=ast.Call(
+                ast.Name(LINES, ast.Load()),
+                [
+                    ast.Constant(rows),
+                    ast.Constant(block_m),
+                    ast.List([ast.Constant(t) for t in targets], ast.Load()),
+                    ast.Constant(target is None),
+                ],
+                [],
+            ),
+            body=[*head, copy.deepcopy(stmt)],
+            orelse=[],
+        )
+        ast.fix_missing_locations(loop)
+        return loop
+
+    def line_layout(value: ast.Call) -> tuple[int, int, list[ast.expr]]:
+        """A line marker's row slots, M block and row bindings, its last
+        three arguments."""
+        rows, block_m, row_binds = value.args[-3:]
+        assert isinstance(row_binds, ast.List)
+        return ast.literal_eval(rows), ast.literal_eval(block_m), row_binds.elts
+
+    def frag_hoist(value: ast.Call, seen: list[ast.stmt]) -> ast.For:
+        """The loop that builds a hoisted fragment operand before its loop,
+        each element re-running the hoisted value's statements under the
+        bindings of the thread that holds it, and 0 past a K tail's live
+        length, as a run's computed operand (``fragment_mma.fragment_run``)."""
+        src, *form, k_live, binds_arg = value.args
+        assert isinstance(src, ast.Name) and isinstance(binds_arg, ast.List)
+        binds: dict[str, ast.expr] = {}
+        for b in binds_arg.elts:
+            assert isinstance(b, ast.Tuple)
+            binds[_bind_name(b)] = b.elts[1]
+        element: ast.expr = ast.Name(src.id, ast.Load())
+        if not (isinstance(k_live, ast.Constant) and k_live.value is None):
+            kind = ast.literal_eval(form[-1])
+            zero = (
+                ast.Constant(0.0)
+                if kind == "float"
+                else ast.Call(
+                    ast.Name("static_cast", ast.Load()),
+                    [ast.Name(kind, ast.Load()), ast.Constant(0.0)],
+                    [],
+                )
+            )
+            element = ast.IfExp(
+                ast.Compare(ast.Name("_e_k", ast.Load()), [ast.Lt()], [k_live]),
+                element,
+                zero,
+            )
+        put = ast.Expr(ast.Call(ast.Name(PUT, ast.Load()), [element], []))
+        head, _ = rerun(binds, {src.id}, [src], seen)
+        loop = ast.For(
+            target=ast.Name("_it", ast.Store()),
+            iter=ast.Call(ast.Name(FRAG_HOIST_LOOP, ast.Load()), form, []),
+            body=[*head, put],
+            orelse=[],
+        )
+        ast.fix_missing_locations(loop)
+        return loop
+
+    def fenced(chosen: list[ast.stmt]) -> bool:
+        """Whether an element-level loop re-runs a read of a staged vector's
+        tile, which barriers on each side of the loop order."""
+        return any(names_read(s) & vec_bufs for s in chosen)
+
+    #: Each held value's root (:func:`hold_loop`).
+    held_roots: dict[str, str] = {}
+
+    def partner_keywords(root: str, body: list[ast.stmt]) -> list[ast.keyword]:
+        """``partners=(...)``: the other cooperative tensors an element-level
+        loop over ``root`` reads, at its slot index, directly or through a
+        value held of one (:func:`hold_loop`)."""
+        read = {n for x in body for n in names_read(x)}
+        partners = sorted(
+            (
+                {alias[n] for n in read if n in alias}
+                | {held_roots[n] for n in read if n in held_roots}
+            )
+            - {root}
+            - set(folds.values())
+        )
+        assert set(partners) <= classes.get(root, frozenset()), (root, partners)
+        if not partners:
+            return []
+        return [
+            ast.keyword(
+                "partners", ast.Tuple([ast.Constant(r) for r in partners], ast.Load())
+            )
+        ]
+
+    def line_keywords(
+        root: str, body: list[ast.stmt], chosen: list[ast.stmt]
+    ) -> list[ast.keyword]:
+        """A hold's or a line reduction's partners, and ``fenced=True`` when
+        it re-runs a staged vector's read (``mpp_lines``)."""
+        keywords = partner_keywords(root, body)
+        if fenced(chosen):
+            keywords.append(ast.keyword("fenced", ast.Constant(True)))
+        return keywords
+
+    def hold_loop(t: str, value: ast.Call, seen: list[ast.stmt]) -> ast.For:
+        """The loop that writes a held value at each element a lane holds of
+        its root, re-running what it is computed from; its name then reads
+        that register at a consumer's element."""
+        (src,) = value.args
+        assert isinstance(src, ast.Name)
+        root = derived.get(src.id, alias.get(src.id))
+        assert root is not None, src.id
+        derived[t] = root
+        held_roots[t] = root
+        binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
+        put = ast.Expr(
+            ast.Call(ast.Name(PUT, ast.Load()), [ast.Name(src.id, ast.Load())], [])
+        )
+        head, chosen = rerun(binds, {src.id}, [src], seen)
+        loop = ast.For(
+            target=ast.Name("_it", ast.Store()),
+            iter=ast.Call(
+                ast.Name(HOLD_LOOP, ast.Load()),
+                [ast.Name(root, ast.Load()), ast.Constant(t)],
+                line_keywords(root, head, chosen),
+            ),
+            body=[*head, put],
+            orelse=[],
+        )
+        ast.fix_missing_locations(loop)
+        return loop
+
+    def line_reduce(t: str, value: ast.Call, seen: list[ast.stmt]) -> ast.For:
+        """A row reduction: per row slot, a fold over the lane's elements of
+        its root's row, each re-run at the element, ending in
+        ``_helion_mpp_line_acc(value[, mask])``."""
+        op, src, mask = value.args[:3]
+        assert isinstance(src, ast.Name)
+        root = derived.get(src.id, alias.get(src.id))
+        assert root is not None, src.id
+        binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
+        acc_args: list[ast.expr] = [ast.Name(src.id, ast.Load())]
+        if not (isinstance(mask, ast.Constant) and mask.value is None):
+            acc_args.append(copy.deepcopy(mask))
+        acc = ast.Expr(ast.Call(ast.Name(LINE_ACC, ast.Load()), acc_args, []))
+        head, chosen = rerun(binds, names_read(acc), list(acc_args), seen)
+        loop = ast.For(
+            target=ast.Name("_it", ast.Store()),
+            iter=ast.Call(
+                ast.Name(LINE_RED, ast.Load()),
+                [ast.Name(root, ast.Load()), copy.deepcopy(op), ast.Constant(t)],
+                line_keywords(root, head, chosen),
+            ),
+            body=[*head, acc],
+            orelse=[],
+        )
+        ast.fix_missing_locations(loop)
+        return loop
 
     def roots_of(names: set[str]) -> set[str]:
         return {alias[n] for n in names if n in alias} | {
@@ -3827,9 +6008,32 @@ def elementize(
         seen = list(visible)
         for s in stmts:
             t, value = _assigned(s) or (None, None)
-            if isinstance(value, ast.Call) and _call_name(value) == RUN:
+            if isinstance(value, ast.Call) and call_name(value) == RUN:
                 copies.rewrite_run(value)
-            if isinstance(value, ast.Call) and _call_name(value) == UPDATE:
+                lowering = next(
+                    (x for x in (fragment, registers) if x.run_binds(value)), None
+                )
+                if lowering is not None:
+                    # The op on fragments or register operands: its loop, then
+                    # the result's name as a reference to the accumulator it
+                    # updated.
+                    assert t is not None
+                    src = _node_name(value.args[0])
+                    out.append(
+                        lowering.run(
+                            value,
+                            groups[alias[src]],
+                            lambda b, r, c: rerun(b, r, c, seen)[0],
+                        )
+                    )
+                    alias_stmt = ast.Assign(
+                        [ast.Name(t, ast.Store())], ast.Name(src, ast.Load())
+                    )
+                    ast.fix_missing_locations(alias_stmt)
+                    out.append(alias_stmt)
+                    seen.append(alias_stmt)
+                    continue
+            if isinstance(value, ast.Call) and call_name(value) == UPDATE:
                 assert t is not None
                 carry, new = (_node_name(a) for a in value.args)
                 root = alias[carry]
@@ -3846,28 +6050,79 @@ def elementize(
                 out.append(alias_stmt)
                 continue
             if (
-                (isinstance(value, ast.Call) and _call_name(value) in (ACC, RUN))
+                (isinstance(value, ast.Call) and call_name(value) in (ACC, RUN))
                 or (isinstance(value, ast.Name) and value.id in alias)
                 or _is_materialize(s)
             ):
                 out.append(s)
                 seen.append(s)
                 continue
-            out += copies.take(s)
+            for snap in copies.take(s):
+                read = names_read(snap) & lines.keys()
+                if read:
+                    lines[cast("str", assign_target(snap))] = lines[min(read)]
+                    out.append(line_loop(snap, lines[min(read)], seen))
+                else:
+                    out.append(snap)
+            if t is not None and isinstance(value, ast.Call):
+                if call_name(value) == HOLD:
+                    out.append(hold_loop(t, value, seen))
+                    continue
+                if call_name(value) == FRAG_HOIST:
+                    out.append(frag_hoist(value, seen))
+                    continue
+                if call_name(value) == LINE_FILL:
+                    lines[t] = line_layout(value)
+                    fill = ast.Assign([ast.Name(t, ast.Store())], value.args[0])
+                    ast.fix_missing_locations(fill)
+                    out.append(line_loop(fill, lines[t], seen))
+                    continue
+                if call_name(value) == LINE_REDUCE:
+                    lines[t] = line_layout(value)
+                    out.append(line_reduce(t, value, seen))
+                    continue
             roots = (
                 roots_of(names_read(s))
                 if not isinstance(s, (ast.For, ast.If))
                 else set()
             )
+            line_reads = (
+                names_read(s) & lines.keys()
+                if not isinstance(s, (ast.For, ast.If))
+                else set()
+            )
+            if line_reads and not roots:
+                # A line op (or a line's copy) or a line's store: run per
+                # row slot.  The planner gives a line no other reader.
+                layout = lines[min(line_reads)]
+                if t is not None:
+                    lines[t] = layout
+                elif not _is_store(s):
+                    raise metal_unsupported(
+                        "a fragment row value reaches a use that needs it in the "
+                        "Scalar layout"
+                    )
+                out.append(line_loop(s, layout, seen))
+                continue
+            # A fold's update reads its product's elements at its own.
+            roots -= {folds[r] for r in roots if r in folds}
             if len(roots) > 1:
-                raise _unsupported("an element-wise op on two cooperative MPP results")
+                # Partners' results, whose ops codegen keeps of one type
+                # (``_class_spec``): the element loop runs over the first and
+                # reads the others at its own index.
+                first = min(roots, key=gid_of)
+                assert roots <= classes.get(first, frozenset()), (
+                    "partners' ops of different types",
+                    roots,
+                )
+                roots = {first}
             if t is not None and roots:
                 (derived[t],) = roots
                 seen.append(s)
                 continue
             if roots:
                 if not (_is_store(s) or _is_stage(s)):
-                    raise _unsupported(
+                    raise metal_unsupported(
                         "a cooperative MPP result reaches a use that needs it in "
                         "the Scalar layout without a materialization"
                     )
@@ -3883,27 +6138,42 @@ def elementize(
             seen.append(s)
         return out
 
-    def element_loop(root: str, store_stmt: ast.stmt, seen: list[ast.stmt]) -> ast.stmt:
-        binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
-        defs = {t: s for s in seen if (t := _target(s)) is not None}
+    def rerun(
+        binds: Mapping[str, ast.expr],
+        reads: set[str],
+        checked: list[ast.AST],
+        seen: list[ast.stmt],
+    ) -> tuple[list[ast.stmt], list[ast.stmt]]:
+        """The head of a loop over elements that binds ``binds`` and re-runs,
+        in body order, the recomputed statements of ``seen`` that the names
+        ``reads`` depend on, and those statements.  None of them, nor any
+        node of ``checked``, may exchange data between threads."""
+        defs = {t: s for s in seen if (t := assign_target(s)) is not None}
         chosen: dict[int, ast.stmt] = {}
 
         def need(name: str) -> None:
             if name in per_thread:
-                raise _unsupported(
+                raise metal_unsupported(
                     f"an element loop over a cooperative MPP result reads {name}, "
                     "this thread's own element of a materialized MPP result"
                 )
             # Re-run exactly the recomputed names; any other name holds one
-            # value for every element of this thread and is read as it stands.
-            if name in binds or name in alias or name not in copies.recomputed:
+            # value for every element of this thread and is read as it stands,
+            # and a line is read at the element's row slot.
+            if (
+                name in binds
+                or name in alias
+                or name in lines
+                or name in held
+                or name not in copies.recomputed
+            ):
                 return
             s = defs.get(name)
             if s is None or name in copies.reassigned:
                 # One definition of a reassigned name is not the value the
                 # store read, and a definition outside the store's blocks
                 # can't be re-run here.
-                raise _unsupported(
+                raise metal_unsupported(
                     f"a statement re-run per cooperative MPP element reads {name}, a "
                     "per-thread value the kernel reassigns or defines in another "
                     "block"
@@ -3913,24 +6183,16 @@ def elementize(
                 for r in names_read(s):
                     need(r)
 
-        for r in names_read(store_stmt):
+        for r in reads:
             need(r)
-        last: ast.AST = store_stmt
-        if isinstance(store_stmt, ast.Expr) and _call_name(store_stmt.value) == PUT:
-            assert isinstance(store_stmt.value, ast.Call)
-            last = store_stmt.value.args[0]
-        checked: list[ast.AST] = list(chosen.values())
-        # A staging write's threadgroup tile is what it exists to write.
-        if not _is_stage(store_stmt):
-            checked.append(last)
-        for s in checked:
+        for s in [*chosen.values(), *checked]:
             if _cross_thread(s, tg_buffers):
-                raise _unsupported(
+                raise metal_unsupported(
                     "a statement re-run per cooperative MPP element holds a "
                     f"cross-thread operation: {ast.unparse(s)[:120]}"
                 )
         order = {id(s): i for i, s in enumerate(seen)}
-        loop_body: list[ast.stmt] = [
+        head: list[ast.stmt] = [
             ast.Expr(
                 ast.Call(
                     ast.Name(BIND, ast.Load()), [ast.Constant(n), copy.deepcopy(e)], []
@@ -3938,25 +6200,36 @@ def elementize(
             )
             for n, e in binds.items()
         ]
-        loop_body += [
-            copy.deepcopy(s)
-            for s in sorted(chosen.values(), key=lambda s: order[id(s)])
-        ]
+        ordered = sorted(chosen.values(), key=lambda s: order[id(s)])
+        return head + [copy.deepcopy(s) for s in ordered], ordered
+
+    def element_loop(root: str, store_stmt: ast.stmt, seen: list[ast.stmt]) -> ast.stmt:
+        binds = {_bind_name(b): b.elts[1] for b in _binds(groups[root])}
+        last: ast.AST = store_stmt
+        if isinstance(store_stmt, ast.Expr) and call_name(store_stmt.value) == PUT:
+            assert isinstance(store_stmt.value, ast.Call)
+            last = store_stmt.value.args[0]
+        # A staging write's threadgroup tile is what it exists to write.
+        checked = [] if _is_stage(store_stmt) else [last]
+        loop_body, chosen = rerun(binds, names_read(store_stmt), checked, seen)
         loop_body.append(copy.deepcopy(store_stmt))
         iter_args: list[ast.expr] = [ast.Name(root, ast.Load())]
-        if any(names_read(s) & vec_bufs for s in chosen.values()):
+        if fenced(chosen):
             # Barriers on each side: after the vector's staging writes, and
             # before the next writes to its tile.
             iter_args.append(ast.Constant(True))
+        keywords = partner_keywords(root, loop_body)
         return ast.For(
             target=ast.Name("_it", ast.Store()),
-            iter=ast.Call(ast.Name(ELEMENTS, ast.Load()), iter_args, []),
+            iter=ast.Call(ast.Name(ELEMENTS, ast.Load()), iter_args, keywords),
             body=loop_body,
             orelse=[],
         )
 
-    result = _run_lane_loops_once(
-        process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+    result = _stage_early(
+        _run_lane_loops_once(
+            process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+        )
     )
     # The planner gives a staged vector only update and kept derived nodes
     # as readers, which run in element loops, between their barriers.
@@ -3976,7 +6249,7 @@ def _scalar_reads(stmts: list[ast.stmt]) -> set[str]:
         elif (
             isinstance(s, ast.Expr)
             and isinstance(s.value, ast.Call)
-            and _call_name(s.value) == STAGE
+            and call_name(s.value) == STAGE
         ):
             # A staging write names its tile; it doesn't read it.
             out |= set().union(*map(names_read, s.value.args[1:]))
@@ -3999,17 +6272,15 @@ def _bind_name(bind: ast.Tuple) -> str:
 
 
 def _is_materialize(s: ast.stmt) -> bool:
-    return isinstance(s, ast.Expr) and _call_name(s.value) == MAT
+    return isinstance(s, ast.Expr) and call_name(s.value) == MAT
 
 
 def _is_coop_stmt(s: ast.stmt, coop: set[str]) -> bool:
-    if _is_materialize(s) or (
-        isinstance(s, ast.For) and _call_name(s.iter) == ELEMENTS
-    ):
+    if _is_materialize(s) or _is_elements(s):
         return True
     if (assigned := _assigned(s)) is not None:
         value = assigned[1]
-        return _call_name(value) in (ACC, RUN) or (
+        return call_name(value) in (ACC, RUN) or (
             isinstance(value, ast.Name) and value.id in coop
         )
     if isinstance(s, (ast.For, ast.If)):
@@ -4034,15 +6305,13 @@ def _prune(stmts: list[ast.stmt], live: set[str]) -> list[ast.stmt] | None:
     out: list[ast.stmt] = []
     changed = False
     for s in stmts:
-        t = _target(s)
+        t = assign_target(s)
         if t is not None and t not in live:
             assert isinstance(s, ast.Assign)
-            if _call_name(s.value) not in (ACC, RUN):
+            if call_name(s.value) not in (ACC, RUN):
                 changed = True
                 continue
-        if isinstance(s, (ast.For, ast.While, ast.If)) and not (
-            isinstance(s, ast.For) and _call_name(s.iter) == ELEMENTS
-        ):
+        if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
             for field in ("body", "orelse"):
                 pruned = _prune(getattr(s, field), live)
                 if pruned is not None:
@@ -4054,11 +6323,13 @@ def _prune(stmts: list[ast.stmt], live: set[str]) -> list[ast.stmt] | None:
 
 def _is_run(s: ast.stmt) -> bool:
     assigned = _assigned(s)
-    return assigned is not None and _call_name(assigned[1]) == RUN
+    return assigned is not None and call_name(assigned[1]) == RUN
 
 
-def _is_elements(s: ast.stmt) -> bool:
-    return isinstance(s, ast.For) and _call_name(s.iter) == ELEMENTS
+def _is_elements(s: ast.AST) -> TypeGuard[ast.For]:
+    """Whether ``s`` is an element loop or a loop of a fragment run, whose
+    bindings and definitions are private to it."""
+    return isinstance(s, ast.For) and call_name(s.iter) in _ELEMENT_LOOPS
 
 
 def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
@@ -4072,13 +6343,13 @@ def _jam_lane_loop(loop: ast.For, coop: set[str]) -> LaneJam:
         return names_read(s) if _is_coop_stmt(s, coop) else None
 
     jam = LaneJam(loop, run_once)
-    if carried := jam.carried():
-        raise _unsupported(
-            f"a lane loop around an MPP op carries {min(carried)} across lanes, "
-            "which a copy of it per lane can't hold"
+    if (why := jam.blocked()) is not None:
+        raise metal_unsupported(
+            f"a lane loop around an MPP op {why}, which a copy of it per lane "
+            "can't hold"
         )
     if reading := jam.lane_reading_units():
-        raise _unsupported(
+        raise metal_unsupported(
             "a cooperative MPP statement reads a lane-dependent name: "
             f"{sorted(set().union(*map(names_read, reading)) & jam.dependent)}"
         )
@@ -4098,19 +6369,22 @@ def _split_schedulable(loop: ast.For, coop: set[str]) -> bool:
     for s in loop.body:
         assigned = _assigned(s)
         value = assigned[1] if assigned is not None else None
-        if isinstance(value, ast.Call) and _call_name(value) == LANE_FOLD:
+        if isinstance(value, ast.Call) and call_name(value) == LANE_FOLD:
             return False
-        if isinstance(value, ast.Call) and _call_name(value) == ACC:
+        if isinstance(value, ast.Call) and call_name(value) == ACC:
             seed = value.args[-1]
             if not (isinstance(seed, ast.Constant) and seed.value is None):
                 return False
         is_stage = (
             isinstance(s, ast.Expr)
             and isinstance(s.value, ast.Call)
-            and _call_name(s.value) in (STAGE, FENCE)
+            and call_name(s.value) in (STAGE, FENCE)
         )
         if not (
-            _is_run(s) or is_stage or _target(s) is not None or _is_coop_stmt(s, coop)
+            _is_run(s)
+            or is_stage
+            or assign_target(s) is not None
+            or _is_coop_stmt(s, coop)
         ):
             return False
     return not _vec_staged_after_op(loop)
@@ -4121,7 +6395,7 @@ def _is_vec_stage(s: ast.stmt) -> bool:
     return (
         isinstance(s, ast.Expr)
         and isinstance(s.value, ast.Call)
-        and _call_name(s.value) == STAGE
+        and call_name(s.value) == STAGE
         and _node_name(s.value.args[0]).startswith(VEC_TILE)
     )
 
@@ -4168,9 +6442,9 @@ def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]
     for s in others:
         reads = names_read(s)
         read |= reads
-        if (t := _target(s)) is not None and reads & variant_names:
+        if (t := assign_target(s)) is not None and reads & variant_names:
             if t in read:
-                raise _unsupported(
+                raise metal_unsupported(
                     f"a lane loop around an MPP op carries {t} across lanes, which "
                     "a copy of it per lane can't hold"
                 )
@@ -4198,11 +6472,119 @@ def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]
     return [*before, loop.body[at], *after]
 
 
+def _stage_early(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """Move each element loop that stages an op's operand from a
+    cooperative tensor's elements (P of attention, staged from the QK
+    product's) above the line reductions before it (``mpp_lines``), as far
+    as the statements it reads allow: past row values in registers
+    (``fragment_lines``' line loops and line reductions), element loops that
+    update another cooperative tensor and pure assignments that don't touch
+    what it reads or writes.  Its tile's writes then precede the barrier of
+    a line reduction's exchange, which makes them visible to the op's run
+    (``msl_ast_walker.EmitState.tg_written``): the op needs no barrier of its
+    own.  A loop with no line reduction to pass stays where it is."""
+    out: list[ast.stmt] = []
+    for s in stmts:
+        if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
+            s.body = _stage_early(s.body)
+            s.orelse = _stage_early(s.orelse)
+        if not _is_stage_loop(s):
+            out.append(s)
+            continue
+        reads = names_read(s)
+        (tile,) = _stage_tiles(s)
+        at = len(out)
+        while at and (defined := _passable(out[at - 1])) is not None:
+            if defined & reads or tile in names_read(out[at - 1]):
+                break
+            at -= 1
+        # Up past the nearest line reduction only: no farther move shares
+        # another barrier.
+        reductions = [
+            i
+            for i in range(at, len(out))
+            if isinstance(x := out[i], ast.For) and call_name(x.iter) == LINE_RED
+        ]
+        out.insert(reductions[-1] if reductions else len(out), s)
+    return out
+
+
+def _is_stage_loop(s: ast.stmt) -> TypeGuard[ast.For]:
+    """Whether ``s`` is an element loop whose only effect is staging an
+    operand into one threadgroup tile."""
+    if not (isinstance(s, ast.For) and call_name(s.iter) == ELEMENTS):
+        return False
+    return len(_stage_tiles(s)) == 1 and all(
+        _is_stage(x)
+        or (isinstance(x, ast.Expr) and call_name(x.value) == BIND)
+        or _assigned(x) is not None
+        for x in s.body
+    )
+
+
+def _stage_tiles(loop: ast.For) -> set[str]:
+    """The tiles an element loop's staging writes write."""
+    return {
+        _node_name(x.value.args[0])
+        for x in loop.body
+        if isinstance(x, ast.Expr) and isinstance(x.value, ast.Call) and _is_stage(x)
+    }
+
+
+def _passable(s: ast.stmt) -> set[str] | None:
+    """What a statement that a staging element loop may move above
+    (:func:`_stage_early`) defines, or None when the loop may not move
+    above it: a line loop that stores nothing, a line reduction, a hold, an
+    element loop that updates its cooperative tensor, or an assignment
+    without calls."""
+    if isinstance(s, ast.For) and isinstance(s.iter, ast.Call):
+        name = call_name(s.iter)
+        if name == LINES and not ast.literal_eval(s.iter.args[3]):
+            return _line_targets(s)
+        if name == LINE_RED:
+            return {ast.literal_eval(s.iter.args[2])}
+        if name == HOLD_LOOP:
+            return {ast.literal_eval(s.iter.args[1])}
+        if name == ELEMENTS and all(
+            (isinstance(x, ast.Expr) and call_name(x.value) in (BIND, PUT))
+            or _assigned(x) is not None
+            for x in s.body
+        ):
+            return {_node_name(s.iter.args[0])}
+        return None
+    assigned = _assigned(s)
+    if assigned is None or any(
+        isinstance(x, ast.Call)
+        and not (isinstance(x.func, ast.Name) and x.func.id in PURE_CALLS)
+        for x in ast.walk(assigned[1])
+    ):
+        return None
+    return {assigned[0]}
+
+
+def _is_line_loop(s: ast.stmt) -> TypeGuard[ast.For]:
+    """Whether ``s`` is a line loop (``LINES``), which assigns its targets'
+    row slots for the statements after it."""
+    return isinstance(s, ast.For) and call_name(s.iter) == LINES
+
+
+def _line_store(s: ast.For) -> bool:
+    """Whether a line loop stores its row values rather than filling lines."""
+    assert isinstance(s.iter, ast.Call)
+    return bool(ast.literal_eval(s.iter.args[3]))
+
+
+def _line_targets(s: ast.For) -> set[str]:
+    """The lines a line loop assigns."""
+    assert isinstance(s.iter, ast.Call)
+    return set(ast.literal_eval(s.iter.args[2]))
+
+
 def _defines(s: ast.AST) -> set[str]:
     """The names a statement leaves assigned for the statements after it:
     every name it assigns, nested bodies included, except inside an element
     loop, whose definitions are private to it (as in :func:`names_read`)."""
-    if isinstance(s, ast.For) and _call_name(s.iter) == ELEMENTS:
+    if _is_elements(s):
         return set()
     if isinstance(s, ast.Name):
         return {s.id} if isinstance(s.ctx, ast.Store) else set()
@@ -4223,10 +6605,9 @@ def _stmts(s: ast.stmt) -> list[ast.stmt]:
 def _store_tensor(s: ast.stmt) -> str:
     """The tensor a ``tl.store(tensor + offset, ...)`` writes."""
     assert isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
-    ptr = s.value.args[0]
-    while isinstance(ptr, ast.BinOp):
-        ptr = ptr.left
-    return _node_name(ptr)
+    tensor = pointer_base(s.value.args[0])
+    assert tensor is not None
+    return tensor
 
 
 def _distribute_lane_loop(
@@ -4262,9 +6643,10 @@ def _distribute_lane_loop(
     lane's access would meet another lane's store in an order the jam,
     which runs every lane's copy of a statement before the next, doesn't
     have.  Within a run, a lane-invariant store of a tensor the run doesn't
-    touch moves after the run's loop, and a lane-invariant assignment moves
-    ahead of it when neither the run nor those deferred stores read the
-    name it assigns or store a tensor it reads."""
+    touch moves after the run's loop, and a lane-invariant assignment, or a
+    line loop that fills row values, moves ahead of it when neither the run
+    nor those deferred stores read the name it assigns or store a tensor it
+    reads."""
     variant = {lane}
     changed = True
     while changed:
@@ -4306,7 +6688,7 @@ def _distribute_lane_loop(
 
     def close() -> bool:
         nonlocal run, deferred
-        effects = [s for s in run if _target(s) not in pure]
+        effects = [s for s in run if assign_target(s) not in pure]
         if effects:
             have = set().union(*map(_defines, run))
             prefix: list[ast.stmt] = []
@@ -4349,6 +6731,18 @@ def _distribute_lane_loop(
         ):
             # Ahead of the run's loop and the stores deferred after it: none
             # of them reads what it assigns or stores to a tensor it reads.
+            out.append(s)
+        elif (
+            run
+            and _is_line_loop(s)
+            and not _line_store(s)
+            and not _line_targets(s) & set().union(*map(names_read, [*run, *deferred]))
+            and not names_read(s) & stored([*run, *deferred])
+        ):
+            # A line loop (``fragment_lines``) that fills a thread's row values
+            # and reads no lane moves ahead of the run's loop as an assignment
+            # does.  A line store keeps its place among the run's loads and
+            # stores.
             out.append(s)
         elif (
             run
@@ -4444,7 +6838,7 @@ def _loads_first(
     budget = LaneArrayBudget(lanes)
     defs: dict[str, int] = {}
     for i, s in enumerate(body):
-        if (t := _target(s)) is not None:
+        if (t := assign_target(s)) is not None:
             assert t not in defs, t
             defs[t] = i
     moved: dict[int, str] = {}
@@ -4544,7 +6938,7 @@ class _Replicas:
         #: The thread axes each name's value may vary on, over every binding
         #: of the name.  A name the body reads but never binds is a kernel
         #: parameter, a launch constant, ``tgid``, a threadgroup buffer or a
-        #: helper (``metal_jit._generate_msl`` declares nothing else), each
+        #: helper (``metal_jit._generate_msl_kernel`` declares nothing else), each
         #: the same on every thread of the threadgroup.  A name not in the
         #: body at all was made after it, by splicing (a lane jam's
         #: ``t_1__lane0``), and :meth:`reads_axes` lets it vary on every axis.
@@ -4562,7 +6956,7 @@ class _Replicas:
 
     def _collect(self, stmts: list[ast.stmt], control: tuple[ast.expr, ...]) -> None:
         for s in stmts:
-            if isinstance(s, ast.For) and _call_name(s.iter) == ELEMENTS:
+            if _is_elements(s):
                 # The walker emits an element loop as an isolated scope
                 # (``MslWalkerState.isolated_scope``): each of its bindings
                 # declares a new variable that nothing after the loop sees.
@@ -4694,7 +7088,7 @@ class _Replicas:
                     per_lane.add(assigned[0])
                 else:
                     per_lane.discard(assigned[0])
-            elif isinstance(s, ast.Expr) and _call_name(s.value) == STAGE:
+            elif isinstance(s, ast.Expr) and call_name(s.value) == STAGE:
                 call = cast("ast.Call", s.value)
                 axes = ast.literal_eval(call.args[4])
                 owner = _conjuncts(call.args[3])[-1]
@@ -4719,7 +7113,7 @@ class _Replicas:
         body: list[ast.stmt] = []
         for s in loop.body:
             s = copy.deepcopy(s)
-            if isinstance(s, ast.Expr) and _call_name(s.value) == STAGE:
+            if isinstance(s, ast.Expr) and call_name(s.value) == STAGE:
                 call = cast("ast.Call", s.value)
                 *terms, _owner = _conjuncts(call.args[3])
                 call.args[3] = (
@@ -4766,10 +7160,14 @@ def _run_lane_loops_once(
     per iteration of the enclosing loop, as in Helion's semantics.  A lane
     loop holding the op directly beside lane-variant register and staging
     work only (the op's own K tile, whose lanes compute a staged operand) is
-    split at the op.  A loop distributed around the op
-    (``_distribute_lane_loop``) has each staging run's lanes dealt out over
-    the threads that hold the same elements (``_Replicas.spread``) where
-    every thread reaches it.  Any other loop that reads its lane is jammed
+    split at the op.  The staging lane loops of a split, and of a loop
+    distributed around the op (``_distribute_lane_loop``), have their lanes
+    dealt out over the threads that hold the same elements
+    (``_Replicas.spread``) where every thread reaches them: a staged operand
+    that doesn't vary on a thread axis (a weight tile on the M threads) is
+    otherwise computed by that axis's thread 0 alone, the others idle at the
+    op's barrier.  A split loop left whole issues its loads first
+    (``_loads_first_all``).  Any other loop that reads its lane is jammed
     across its lanes (``_jam_lane_loop``), at most ``MAX_LANE_COPIES``
     copies of a statement deep."""
 
@@ -4792,16 +7190,20 @@ def _run_lane_loops_once(
         """*uniform*: every thread of the threadgroup runs ``ss``."""
         out: list[ast.stmt] = []
         for s in ss:
-            if isinstance(s, ast.For) and _call_name(s.iter) != ELEMENTS:
+            if isinstance(s, ast.For) and not _is_elements(s):
                 s.body = splice(s.body, uniform and replicas.uniform(s.iter))
                 if is_lane_loop(s) and any(_is_coop_stmt(x, coop) for x in s.body):
                     lane = cast("ast.Name", s.target).id
                     if not any(lane in names_read(x) for x in s.body):
                         out.extend(s.body)
                     elif _split_schedulable(s, coop):
-                        parts = _split_lane_loop(s, lane, coop)
-                        split.extend(p for p in parts if is_lane_loop(p))
-                        out += parts
+                        for part in _split_lane_loop(s, lane, coop):
+                            if is_lane_loop(part):
+                                dealt = replicas.spread(part) if uniform else part
+                                if dealt is part:
+                                    split.append(part)
+                                part = dealt
+                            out.append(part)
                     elif (
                         distributed := _distribute_lane_loop(s, lane, coop)
                     ) is not None:
@@ -4811,13 +7213,13 @@ def _run_lane_loops_once(
                         ]
                     else:
                         if folded_lanes(s.body) - {lane}:
-                            raise _unsupported(
+                            raise metal_unsupported(
                                 "a lane loop around an MPP op holds a reduction "
                                 "over another lane loop"
                             )
                         n = const_extent(s) * copies(s.body)
                         if n > MAX_LANE_COPIES:
-                            raise _unsupported(
+                            raise metal_unsupported(
                                 f"a lane loop around an MPP op would run {n} copies "
                                 f"of its Scalar work per thread (max {MAX_LANE_COPIES})"
                             )

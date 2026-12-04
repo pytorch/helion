@@ -20,7 +20,10 @@ unit stride, every other stride term is a proven multiple of the vector's
 bytes, the tensor's base alignment covers the vector, and no statement between
 the first and the last load of the run can write memory (the loads then move
 earlier past pure arithmetic only).  Masked loads (``x if guard else 0``) and
-loads inside loop headers keep their scalar form.
+loads inside loop headers keep their scalar form.  A vector of a bf16, fp16
+or int16 tensor takes the cache hint every load of the tensor names
+(``cache_policy_loads.element_packet_policy``), which its plain element
+loads could not carry.
 """
 
 from __future__ import annotations
@@ -33,8 +36,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from ..compile_environment import CompileEnvironment
+from .cache_policy_loads import CachePolicy
+from .cache_policy_loads import element_packet_policy
 from .memory_ops import tensor_proven_base_alignment
 from .packet_access import match_packet_access
+from .packet_access import render_packet_load
 from .scalar_recipe import PURE_HELPERS
 
 if TYPE_CHECKING:
@@ -75,6 +81,7 @@ _PURE_CALLS = (
             "Uint32",
             "Uint64",
             "Float32",
+            "Float64",
             "Float16",
             "BFloat16",
             "Boolean",
@@ -86,6 +93,7 @@ _PURE_CALLS = (
             "abs",
             "exp",
             "exp2",
+            "fma",
             "log",
             "log2",
             "max",
@@ -110,6 +118,8 @@ class _TensorFacts:
     dtype: str | None
     strides: dict[int, int]
     alignment: int
+    # The hint of the tensor's vectors (``element_packet_policy``).
+    policy: CachePolicy = CachePolicy.NONE
 
 
 @dataclass
@@ -134,6 +144,7 @@ def _tensor_facts(device_function: DeviceFunction) -> dict[str, _TensorFacts]:
 
     env = CompileEnvironment.current()
     proven = device_function.proven_tensor_stride_values()
+    policies = device_function.cute_state.element_packet_policies
     facts: dict[str, _TensorFacts] = {}
     for arg in device_function.arguments:
         if not isinstance(arg, TensorArg):
@@ -154,7 +165,9 @@ def _tensor_facts(device_function: DeviceFunction) -> dict[str, _TensorFacts]:
             dtype = None
         if tensor.dtype in (torch.float4_e2m1fn_x2, torch.uint8):
             dtype = "cutlass.Uint8"
-        facts[arg.name] = _TensorFacts(dtype, strides, alignment)
+        facts[arg.name] = _TensorFacts(
+            dtype, strides, alignment, element_packet_policy(policies, arg.name)
+        )
     return facts
 
 
@@ -466,7 +479,9 @@ class _Merger:
         while start + width <= len(run):
             piece = run[start : start + width]
             if width > 1 and self.admits(piece, width, itemsize, facts, pure, writes):
-                self.widen(piece, width, carrier, itemsize, inserts, replacements)
+                self.widen(
+                    piece, width, carrier, itemsize, facts, inserts, replacements
+                )
             start += width
 
     def admits(
@@ -507,6 +522,7 @@ class _Merger:
         width: int,
         carrier: str,
         itemsize: int,
+        facts: _TensorFacts,
         inserts: dict[int, list[ast.stmt]],
         replacements: dict[int, ast.expr],
     ) -> None:
@@ -541,12 +557,14 @@ class _Merger:
         base = Retarget().visit(base)
         assert retargeted
         vector = self.fresh()
-        inserts[first.statement].append(
-            ast.parse(
-                f"{vector} = cute.arch.load({ast.unparse(base)}, "
-                f"ir.VectorType.get([{width}], {carrier}.mlir_type))"
-            ).body[0]
+        load = render_packet_load(
+            ast.unparse(base),
+            width,
+            carrier,
+            helper=facts.policy.vector_helper(width * itemsize),
+            kwargs=facts.policy.load_kwargs,
         )
+        inserts[first.statement].append(ast.parse(f"{vector} = {load}").body[0])
         for site in piece:
             lane = site.literal - target
             extract = f"{carrier}({vector}[{lane}])"

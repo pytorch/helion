@@ -18,11 +18,11 @@ from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
 from helion._testing import onlyBackends
+from helion._testing import onlyOn
 from helion._testing import output_only
 from helion._testing import padded_range_kernels
 from helion._testing import skipIfCute
 from helion._testing import skipIfMetal
-from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
 from helion._testing import skipIfRocm
@@ -3395,7 +3395,7 @@ class TestReductions(RefEagerTestBase, TestCase):
             }
         self.assertEqual(chunks, {64: 64, 128: 32})
 
-    @skipIfNotCUDA()
+    @onlyOn(["cuda", "xpu"])
     @skipIfRefEager(
         "promoted-seed reduction_loops is only materialized in compiled mode"
     )
@@ -3652,10 +3652,19 @@ def _integer_loop_model(source, x, *, return_scratch=False):
         events.append(op)
         return np.full(threads, v, dtype=a.dtype)
 
+    def wrapping(dtype):
+        # The DSL's integer constructors wrap; numpy's refuse a Python int
+        # outside the dtype, such as the sign bit a keyed extremum flips.
+        return lambda value: np.asarray(value).astype(dtype)[()]
+
     ns = {
         "np": np,
         "operator": operator,
-        "cutlass": SimpleNamespace(Int32=np.int32, Int64=np.int64),
+        # Uint32 is the key dtype of an Int32 extremum that the loop carries
+        # (``math_templates.nan_extremum_expr``).
+        "cutlass": SimpleNamespace(
+            Int32=wrapping(np.int32), Int64=np.int64, Uint32=wrapping(np.uint32)
+        ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
                 thread_idx=lambda: (np.arange(threads, dtype=np.int32), 0, 0),
