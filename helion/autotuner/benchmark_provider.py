@@ -7,6 +7,7 @@ import copy
 import dataclasses
 import datetime
 import functools
+import gc
 import hashlib
 from itertools import count
 from itertools import starmap
@@ -45,6 +46,7 @@ from ..runtime.precompile_shim import already_compiled_fail
 from ..runtime.precompile_shim import cached_compile_failure_error
 from ..runtime.precompile_shim import make_precompiler
 from ..runtime.settings import _env_get_bool
+from ..runtime.triton.launcher import HIP_DISPATCH_REFUSED
 from .accuracy import assert_close as _assert_close
 from .accuracy import effective_fp8_accuracy
 from .accuracy import entirely_nan
@@ -247,6 +249,40 @@ def _baseline_failure_is_unrecoverable(error: BaseException) -> bool:
         return True
     cause = error.__cause__
     return isinstance(cause, BaseException) and match_unrecoverable_runtime_error(cause)
+
+
+def _drop_tracebacks(error: BaseException) -> None:
+    """Drop the traceback of ``error`` and of every exception it was raised
+    *from*.  Their frames hold a failed baseline attempt's cloned arguments
+    and outputs, and a launcher's refusal arrives as an ``exc.InvalidConfig``
+    raised from the launcher's own error (``helion.runtime.default_launcher``),
+    whose traceback holds them too.  An exception's ``__context__`` is left
+    alone: it may be one the caller of the autotune is handling."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__
+
+
+def _free_failed_attempt(error: BaseException) -> None:
+    """Free the clones a failed baseline attempt ran on, once the handler of
+    its error has ended (until Python 3.11 a handler keeps the traceback of
+    the exception it handles): drop the tracebacks that hold them
+    (``_drop_tracebacks``) and collect, since arguments with a cycle of
+    their own (a record and a callback that returns it) leave a clone that
+    only the collector frees."""
+    _drop_tracebacks(error)
+    gc.collect()
+
+
+def _launch_has_too_many_programs(error: BaseException) -> bool:
+    """Whether a baseline attempt was refused for the size of its grid (the
+    launcher's ``HIP_DISPATCH_REFUSED``).  A smaller block size only adds
+    programs, so the reference config does not shrink for it; the sampled
+    configs, larger blocks among them, are tried instead."""
+    return HIP_DISPATCH_REFUSED in runtime_error_message(error)
 
 
 class _BaselineAttemptError(Exception):
@@ -1857,6 +1893,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         execution = self.config_spec.default_config()
         if _config_key(execution) == _config_key(reference):
             return self._run_reference_or_sampled_baseline(reference)
+        promoted: tuple[object, Sequence[object]] | None = None
+        failed: Exception | None = None
         try:
             promoted = self._run_baseline_config(
                 execution, "Execution default", shrink=False
@@ -1865,15 +1903,19 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             if _baseline_failure_is_unrecoverable(e):
                 # The device may be in a bad state.
                 raise
+            failed = e
+        if promoted is None:
+            assert failed is not None
             # The execution default failed -- a config the compiler refused
             # (``exc.InvalidConfig``) or one the device rejected: the
             # reference config exists for exactly this.  The traceback holds
             # this attempt's cloned args and outputs; drop it so they are
-            # freed before the next attempt.
-            e.__traceback__ = None
+            # freed before the next attempt, which starts here, after the
+            # handler.
+            _free_failed_attempt(failed)
             self.log.warning(
                 f"The execution default {execution} failed to compute the "
-                f"accuracy baseline ({e}); retrying with the autotuning "
+                f"accuracy baseline ({failed}); retrying with the autotuning "
                 "reference config"
             )
             return self._run_reference_or_sampled_baseline(reference, (execution,))
@@ -1975,14 +2017,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 for failure in failures
             ):
                 raise
-            error.__traceback__ = None
             reference_error = error
+        # After the handler, as after each sampled config's below: the next
+        # attempt clones the arguments once the failed one's are freed.
+        _free_failed_attempt(reference_error)
         attempts = 0
         for config in self._sampled_baseline_configs(
             _MAX_SAMPLED_BASELINE_DRAWS, (*attempted, *tried)
         ):
             refused: list[Exception] = []
             result: tuple[object, Sequence[object]] | None = None
+            failed: Exception | None = None
             try:
                 result = self._run_baseline_config(
                     config, "Sampled baseline config", shrink=False, refused=refused
@@ -1990,8 +2035,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             except Exception as e:
                 if _baseline_failure_is_unrecoverable(e):
                     raise
-                e.__traceback__ = None
-                self.log.warning(f"Sampled baseline config {config} failed ({e})")
+                failed = e
+            if failed is not None:
+                if refused:
+                    # Code generation refused the config, so the attempt
+                    # cloned no arguments (``_run_baseline_config``): only
+                    # the traceback goes.  Such refusals can be most of the
+                    # draws, and a collection takes longer than one of them.
+                    _drop_tracebacks(failed)
+                else:
+                    _free_failed_attempt(failed)
+                self.log.warning(f"Sampled baseline config {config} failed ({failed})")
             # The ranks decide each sample alike, in one collective: a rank that
             # decided alone could stop drawing where its peers go on, and each
             # draw syncs a seed between them (``random_config``).  A rank whose
@@ -2013,6 +2067,10 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 self.log.warning(
                     f"Sampled baseline config {config} failed on a peer rank"
                 )
+                # This rank's run of it goes as a failed attempt does: its
+                # output and clones are freed before the next sample's.
+                result = None
+                gc.collect()
             if not all(was_refused for _, was_refused in outcomes):
                 attempts += 1
                 if attempts == _MAX_SAMPLED_BASELINE_ATTEMPTS:
@@ -2199,13 +2257,20 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     # its traceback.
                     failure = (e, config, role)
                     break
-                # The traceback holds this attempt's cloned args and outputs;
-                # drop it so they are freed before the next attempt.
-                e.__traceback__ = None
+                # The traceback holds this attempt's cloned args and outputs,
+                # as does this frame (a run whose synchronization failed
+                # returned its output): drop them so they are freed before
+                # the next attempt.
+                _drop_tracebacks(e)
+                new_args = ()
+                baseline_output = None
                 if failure is None:
                     failure = (e, config, role)
                 shrinks += 1
-                if shrinks >= _MAX_REFERENCE_BASELINE_ATTEMPTS:
+                if (
+                    shrinks >= _MAX_REFERENCE_BASELINE_ATTEMPTS
+                    or _launch_has_too_many_programs(e)
+                ):
                     break
                 smaller = self.config_spec.shrink_block_sizes_once(config)
                 if smaller is None:

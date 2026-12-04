@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import errno
 import functools
+import gc
 import logging
 import math
 import multiprocessing as mp
@@ -24,6 +25,7 @@ from typing import Callable
 import unittest
 from unittest.mock import Mock
 from unittest.mock import patch
+import weakref
 
 import pytest
 import torch
@@ -60,6 +62,7 @@ from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
 import helion.language as hl
 from helion.runtime.settings import Settings
 from helion.runtime.settings import _get_backend
+from helion.runtime.triton.launcher import HIP_DISPATCH_REFUSED
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -362,6 +365,197 @@ def test_a_refused_reference_falls_back_to_a_sampled_config() -> None:
     assert torch.equal(output, torch.ones(4))
     assert warnings[-1].startswith("Using the sampled config")
     assert "is refused at compile time" in warnings[-1]
+
+
+def test_a_reference_of_too_many_programs_samples_without_shrinking() -> None:
+    # ROCm refuses a launch whose grid holds 2**32 threads along x, and a
+    # smaller block size only adds programs: the reference config does not
+    # shrink, and a sampled config with larger blocks becomes the baseline.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+
+    def runs(config: helion.Config) -> bool:
+        if config.config["block_sizes"][0] < 64:
+            raise helion.exc.InvalidConfig(
+                f"{HIP_DISPATCH_REFUSED}16777216 programs along x of 256 threads"
+            )
+        return True
+
+    provider, compiled, warnings = _provider(spec, runs)
+    sampled = [helion.Config(block_sizes=[64], mode="simt")]
+    provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
+    output, _args = provider._compute_reference_baseline()
+    assert [c.config["block_sizes"][0] for c in compiled] == [8, 64]
+    assert torch.equal(output, torch.ones(4))
+    assert warnings[-1].startswith("Using the sampled config")
+
+
+@dataclasses.dataclass
+class _Record:
+    tensor: torch.Tensor
+    callback: object = None
+
+
+# The attempts of a baseline whose launch the launcher refuses at the named
+# config: it and the one that follows it (two sampled configs after a refused
+# reference config, for the last).
+_REFUSED_ATTEMPTS = {
+    "the reference config": 2,
+    "the execution default": 2,
+    "a sampled config": 3,
+}
+
+
+# Each transition for arguments without and with a cycle of their own, which
+# only a collection frees.
+@pytest.mark.parametrize("cyclic", [False, True])
+@pytest.mark.parametrize("refused", _REFUSED_ATTEMPTS)
+def test_a_refused_launch_frees_its_arguments_before_the_next_attempt_clones(
+    monkeypatch: pytest.MonkeyPatch, refused: str, cyclic: bool
+) -> None:
+    # The launcher refuses the launch of the reference config, of a promoted
+    # execution default or of a sampled config, as
+    # helion.runtime.default_launcher raises it.  With automatic collection
+    # off, the clone that attempt ran on is dead when the next attempt makes
+    # its own: the tracebacks that held it are dropped, _clone_args left it
+    # in no cycle, and a cycle of the arguments' own (a record and a callback
+    # that returns it) is collected.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"},
+        {
+            "block_sizes": [8],
+            "mode": "mma" if refused == "the execution default" else "simt",
+        },
+    )
+    provider, compiled, _warnings = _provider(spec, lambda config: True)
+
+    def refuses(config: helion.Config) -> bool:
+        if refused == "the execution default":
+            return config.config["mode"] == "mma"
+        if refused == "the reference config":
+            return "sampled" not in config.config
+        return config.config.get("sampled") != 2
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> Any:
+        compiled.append(config)
+
+        def run(x: torch.Tensor, *callbacks: Callable[[], _Record]) -> torch.Tensor:
+            assert all(callback().tensor is x for callback in callbacks)
+            if not refuses(config):
+                return x + 1
+            try:
+                raise RuntimeError(f"{HIP_DISPATCH_REFUSED}16777216 programs along x")
+            except RuntimeError as error:
+                raise helion.exc.InvalidConfig(str(error)) from error
+
+        return run
+
+    provider.kernel.compile_config = compile_config
+    if cyclic:
+        record = _Record(torch.zeros(4))
+        record.callback = lambda: record
+        provider.args = (record.tensor, record.callback)
+    sampled = [
+        helion.Config(block_sizes=[64], mode="simt", sampled=number)
+        for number in (1, 2)
+    ]
+    provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
+    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    assert alive == [0] * _REFUSED_ATTEMPTS[refused]
+    assert len(compiled) == _REFUSED_ATTEMPTS[refused]
+
+
+def _clones_alive_at_each_clone(
+    monkeypatch: pytest.MonkeyPatch, provider: LocalBenchmarkProvider
+) -> list[int]:
+    """Compute ``provider``'s reference baseline with automatic collection
+    off: for each ``_clone_args`` of an attempt, how many tensors that the
+    earlier attempts cloned are still alive."""
+    clones: list[weakref.ref[torch.Tensor]] = []
+    alive: list[int] = []
+    clone_args = benchmark_provider_module._clone_args
+
+    def counting_clone(*args: Any, **kwargs: Any) -> Any:
+        alive.append(sum(clone() is not None for clone in clones))
+        cloned = clone_args(*args, **kwargs)
+        clones.extend(
+            weakref.ref(leaf) for leaf in cloned if isinstance(leaf, torch.Tensor)
+        )
+        return cloned
+
+    monkeypatch.setattr(benchmark_provider_module, "_clone_args", counting_clone)
+    collecting = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    try:
+        provider._compute_reference_baseline()
+    finally:
+        if collecting:
+            gc.enable()
+    return alive
+
+
+@pytest.mark.parametrize("failing", ["run", "synchronization"])
+def test_a_shrink_retry_frees_the_failed_attempts_arguments_before_it_clones(
+    monkeypatch: pytest.MonkeyPatch, failing: str
+) -> None:
+    # The retry's own frame holds the attempt's clone too, and the output of
+    # a run whose synchronization failed, which is that clone for an
+    # in-place kernel: neither is alive when the next attempt clones.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec, lambda c: failing != "run" or c.config["block_sizes"][0] == 1
+    )
+    if failing == "synchronization":
+
+        def compile_in_place(config: helion.Config, allow_print: bool = False) -> Any:
+            compiled.append(config)
+            return lambda x: x
+
+        def synchronize() -> None:
+            if len(compiled) == 1:
+                raise RuntimeError("the device reports the launch's error")
+
+        provider.kernel.compile_config = compile_in_place
+        monkeypatch.setattr(
+            benchmark_provider_module, "synchronize_device", synchronize
+        )
+    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    assert alive == [0] * (4 if failing == "run" else 2)
+
+
+def test_a_failed_attempt_drops_the_tracebacks_it_was_raised_from() -> None:
+    # A launcher's refusal is an InvalidConfig raised from the launcher's own
+    # error, and that error's frames hold the attempt's arguments and outputs
+    # as well: each attempt that backs off drops both tracebacks.  An error
+    # the caller of the autotune is handling, each one's context, keeps its.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    raised: list[BaseException] = []
+
+    def runs(config: helion.Config) -> bool:
+        if config.config["block_sizes"][0] == 1:
+            return True
+        try:
+            raise RuntimeError("the launcher's error")
+        except RuntimeError as error:
+            refusal = helion.exc.InvalidConfig("a launch that cannot run")
+            raised.extend((error, refusal))
+            raise refusal from error
+
+    provider, _compiled, _warnings = _provider(spec, runs)
+    try:
+        raise LookupError("the caller's error")
+    except LookupError as handled:
+        provider._compute_reference_baseline()
+        assert raised[0].__context__ is handled
+        assert handled.__traceback__ is not None
+    assert len(raised) == 6
+    assert all(error.__traceback__ is None for error in raised)
 
 
 def test_the_sampled_baseline_configs_try_the_compiler_seeds_first() -> None:
@@ -1012,6 +1206,83 @@ def test_a_sample_that_ran_on_one_rank_only_is_not_the_baseline() -> None:
     assert torch.equal(output, torch.ones(4))
     assert warnings[-2] == f"Sampled baseline config {sampled[0]} failed on a peer rank"
     assert warnings[-1].startswith(f"Using the sampled config {sampled[1]}")
+
+
+@pytest.mark.parametrize("cyclic", [False, True])
+def test_a_sample_a_peer_rank_failed_frees_its_arguments_before_the_next_clones(
+    monkeypatch: pytest.MonkeyPatch, cyclic: bool
+) -> None:
+    # The first sample runs here and fails on the peer.  With automatic
+    # collection off, the clone it ran on is dead when the second sample
+    # makes its own, with a cycle of the arguments' own too (a record and a
+    # callback that returns it).
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, _warnings = _provider(spec, lambda config: True)
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> Any:
+        compiled.append(config)
+        if "sampled" not in config.config:
+            raise helion.exc.InvalidConfig(f"{config.config} is refused")
+        return lambda x, *callbacks: x + 1
+
+    provider.kernel.compile_config = compile_config
+    if cyclic:
+        record = _Record(torch.zeros(4))
+        record.callback = lambda: record
+        provider.args = (record.tensor, record.callback)
+    sampled = [
+        helion.Config(block_sizes=[64], mode="simt", sampled=number)
+        for number in (1, 2)
+    ]
+    provider._sampled_baseline_configs = lambda count, tried: sampled  # pyrefly: ignore[bad-assignment]
+    peer = iter([(False, False), (True, False)])
+
+    def all_gather_object(
+        obj: object, process_group_name: str | None = None
+    ) -> list[object]:
+        return [obj, next(peer)]
+
+    monkeypatch.setattr(
+        benchmark_provider_module, "all_gather_object", all_gather_object
+    )
+    alive = _clones_alive_at_each_clone(monkeypatch, provider)
+    assert alive == [0, 0]
+    assert len(compiled) == _MAX_REFERENCE_BASELINE_ATTEMPTS + 2
+
+
+@pytest.mark.parametrize("refused_samples", [0, 12])
+def test_a_sample_refused_in_code_generation_is_not_collected(
+    monkeypatch: pytest.MonkeyPatch, refused_samples: int
+) -> None:
+    # A sample that code generation refuses cloned no arguments, and most of
+    # the _MAX_SAMPLED_BASELINE_DRAWS draws can be such refusals, each
+    # cheaper than a collection of the process.  So the baseline collects
+    # once, after the reference config, however many refused samples come
+    # before the one that runs.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "simt"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: True, compiles=lambda c: c.config.get("accepted") is True
+    )
+    provider._sampled_baseline_configs = lambda count, tried: (  # pyrefly: ignore[bad-assignment]
+        helion.Config(
+            block_sizes=[16 + index], mode="simt", accepted=index == refused_samples
+        )
+        for index in range(count)
+    )
+    collections: list[None] = []
+
+    def collect() -> int:
+        collections.append(None)
+        return 0
+
+    monkeypatch.setattr(gc, "collect", collect)
+    provider._compute_reference_baseline()
+    assert len(compiled) == _MAX_REFERENCE_BASELINE_ATTEMPTS + refused_samples + 1
+    assert len(collections) == 1
 
 
 def test_a_baseline_holding_only_nans_is_warned_about() -> None:
