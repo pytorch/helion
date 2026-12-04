@@ -176,6 +176,79 @@ def _nibble_k(config: Config, block: int) -> bool:
     )
 
 
+def _concurrent_threads(
+    strategies: Sequence[TileStrategy], threads_of: Callable[[TileStrategy], int]
+) -> int:
+    """The threads ``strategies`` take in the launch, which holds the widest
+    of the device loops on each thread axis, not every loop at once.
+
+    A device loop's axes follow those of the loops it nests in
+    (``_compute_thread_axis_offset``), so sibling loops, which run one after
+    another, share their nesting level's axes.  Each chain of nested loops
+    from a root down gives its axes' sizes in order, and the launch takes the
+    widest on each axis across the chains.  A strategy over no device loop
+    (a root's grid, a reduction dimension, a rolled reduction's loop) has
+    axes of its own beside every chain's.  Where a loop's thread counts aren't
+    all static, a loop of the kernel has no strategy here, or the kernel has
+    several roots, the threads of every distinct strategy count at once, an
+    upper bound.
+    """
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import ReductionLoopGraphInfo
+    from ..device_ir import control_flow_parent_ids
+    from ..host_function import HostFunction
+
+    unique = list(dict.fromkeys(strategies))
+    every = math.prod(threads_of(strategy) for strategy in unique)
+    device_ir = HostFunction.current().device_ir
+    if len(device_ir.grid_block_ids) > 1:
+        # Roots lay their loops out after grids of their own.
+        return every
+    graphs = device_ir.graphs
+    parent = control_flow_parent_ids(graphs)
+    # The loop graphs of each tiled block tuple; the roller's analysis copies
+    # of a reduction's loop run no tile.
+    loops: dict[tuple[int, ...], list[int]] = {}
+    for info in graphs:
+        if isinstance(info, ForLoopGraphInfo) and not isinstance(
+            info, ReductionLoopGraphInfo
+        ):
+            loops.setdefault(tuple(info.block_ids), []).append(info.graph_id)
+    held = 1
+    axes: dict[int, list[int]] = {}
+    for strategy in unique:
+        graph_ids = loops.get(tuple(strategy.block_ids))
+        if graph_ids is None:
+            held *= threads_of(strategy)
+            continue
+        sizes = strategy.thread_block_sizes()
+        if len(sizes) != strategy.thread_axes_used():
+            return every
+        for graph_id in graph_ids:
+            axes[graph_id] = sizes
+    if any(g not in axes for ids in loops.values() for g in ids):
+        return every
+
+    def chain(graph_id: int) -> list[int]:
+        """The loop graphs from the outermost down to ``graph_id``."""
+        out = [graph_id]
+        while (graph_id := parent.get(graph_id, -1)) != -1:
+            if graph_id in axes:
+                out.append(graph_id)
+        return out[::-1]
+
+    widest: list[int] = []
+    nested = {g for loop in axes for g in chain(loop)[:-1]}
+    for leaf in axes.keys() - nested:
+        sizes = [size for g in chain(leaf) for size in axes[g]]
+        for position, size in enumerate(sizes):
+            if position < len(widest):
+                widest[position] = max(widest[position], size)
+            else:
+                widest.append(size)
+    return held * math.prod(widest)
+
+
 def threadgroup_budget(config: Config, device_ir: DeviceIR | None = None) -> int:
     """The threads a launch may use: ``num_warps`` SIMD groups, at most
     Metal's 1024, and at least what the reduction dims' lane forms need
@@ -1755,16 +1828,14 @@ class MetalBackend(Backend):
 
         if requested <= 1:
             return requested
-        other_threads = 1
-        for strategy in existing_strategies:
+
+        def threads_of(strategy: TileStrategy) -> int:
             if isinstance(strategy, ReductionStrategy):
                 count = strategy._reduction_thread_count()
-                if count > 0:
-                    other_threads *= count
-            else:
-                for size in strategy.thread_block_sizes():
-                    if size > 1:
-                        other_threads *= size
+                return count if count > 0 else 1
+            return math.prod(size for size in strategy.thread_block_sizes() if size > 1)
+
+        other_threads = _concurrent_threads(existing_strategies, threads_of)
         while other_threads * requested > budget and requested > 1:
             requested //= 2
         return requested
