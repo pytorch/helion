@@ -56,9 +56,9 @@ as before.  The values are the same either way.
 What qualifies:
 
 - a masked load ``n = tl.load(buf + offset, mask, other)`` at the top level
-  of the loop's body, assigned once there, of a ``half`` or ``float``
-  buffer, whose value has the buffer's type: an integer fill, or a
-  ``float`` buffer's fill;
+  of the loop's body, assigned once there, of a ``half``, ``float``,
+  ``int`` or ``uint`` buffer, whose value has the buffer's type: an integer
+  fill, or a ``float`` buffer's fill;
 - a masked store ``tl.store(buf + offset, value, mask)`` at the top level
   of the body, of a buffer of floats or of integers up to 32 bits;
 - each with an offset and a mask computed from the lane, from names the
@@ -101,13 +101,12 @@ VECTOR_LOADS = frozenset({VECTOR_LOAD, VECTOR_LOAD_SELECTED})
 VECTOR_STORE = "_helion_vstore4"
 VECTOR_ALIGNED = "_helion_valigned4"
 #: The element types whose runs load as one vector: those a masked load's
-#: fill keeps (``m ? v : 0`` of a narrower integer is an ``int``).
-_VECTOR_TYPES = frozenset({"half", "float"})
+#: fill keeps (``m ? v : 0`` of a narrower integer is an ``int``; of an
+#: ``int`` or ``uint`` it keeps the element's type).
+_VECTOR_TYPES = frozenset({"half", "float", "int", "uint"})
 #: The element types whose runs store as one vector: a store converts its
 #: value to the element type, as a run's array does.
-_STORE_TYPES = _VECTOR_TYPES | frozenset(
-    {"char", "uchar", "short", "ushort", "int", "uint"}
-)
+_STORE_TYPES = _VECTOR_TYPES | frozenset({"char", "uchar", "short", "ushort"})
 #: The lane-array accesses a run's body may make besides per-lane calls
 #: (``lane_reduction``'s register stash, ``mpp_matmul``'s staged loads).
 _LANE_ARRAY_CALLS = frozenset({LANE_PUT, "_metal_lane_get"})

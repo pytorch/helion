@@ -214,13 +214,27 @@ class TestLaneSink(unittest.TestCase):
         kw, vw = _words(100, 16, seed=7), _words(100, 16, seed=8)
         s = (q.to(F64) @ codes_of(kw).to(F64).T).to(torch.float16)
         ref = s.to(F64) @ codes_of(vw).to(F64)
-        for config in (
-            _mpp(block_sizes=[16, 32], num_warps=4),
-            _mpp(block_sizes=[16, 64], num_warps=4),
-            _mpp(block_sizes=[16, 32], num_warps=2),
+        # The last two stage the words in blocks of 4 per thread, their
+        # loads issued first and four words a load (``TestLaneSink`` of
+        # ``test_metal_words.py``), the words' rows one element off a vector
+        # in the last (each run then loads its lanes).
+        blocked = _mpp(block_sizes=[16, 64], num_warps=8, num_threads=[16, 16])
+        for config, offset in (
+            (_mpp(block_sizes=[16, 32], num_warps=4), 0),
+            (_mpp(block_sizes=[16, 64], num_warps=4), 0),
+            (_mpp(block_sizes=[16, 32], num_warps=2), 0),
+            (blocked, 0),
+            (blocked, 1),
         ):
-            with self.subTest(config=config):
-                _exact(_run_mpp(words_two_matmuls, (q, kw, vw), config), ref)
+            words = [kw, vw]
+            if offset:
+                for i, w in enumerate(words):
+                    # On the device, so that the view reaches the kernel.
+                    base = torch.zeros(100, 20, dtype=torch.int32, device=DEVICE)
+                    base[:, offset : offset + 16] = w.to(DEVICE)
+                    words[i] = base[:, offset : offset + 16]
+            with self.subTest(config=config, offset=offset):
+                _exact(_run_mpp(words_two_matmuls, (q, *words), config), ref)
 
     def test_attention(self) -> None:
         """Flash decoding over a 4-bit cache of 300 live keys in 4 ranges
@@ -234,11 +248,17 @@ class TestLaneSink(unittest.TestCase):
         words = [_words(slots, g, 16, seed=10 + i) for i in range(2)]
         pos = torch.tensor([live - 1])
         scale = d**-0.5
-        for qat, stack_v, config in (
-            (False, False, _mpp(block_sizes=[16, 32], num_warps=2)),
-            (False, True, _mpp(block_sizes=[16, 64], num_warps=4)),
-            (True, True, _mpp(block_sizes=[16, 32], num_warps=2)),
-            (True, False, _mpp(block_sizes=[16, 64], num_warps=4)),
+        # The last two at 2 x 8 x 8 threads (8 words a thread, round robin:
+        # ``TestLaneSink`` of ``test_metal_words.py``), the words' rows one
+        # element off a vector in the last.
+        blocked = _mpp(block_sizes=[16, 64], num_warps=4, num_threads=[16, 8])
+        for qat, stack_v, config, offset in (
+            (False, False, _mpp(block_sizes=[16, 32], num_warps=2), 0),
+            (False, True, _mpp(block_sizes=[16, 64], num_warps=4), 0),
+            (True, True, _mpp(block_sizes=[16, 32], num_warps=2), 0),
+            (True, False, _mpp(block_sizes=[16, 64], num_warps=4), 0),
+            (False, False, blocked, 0),
+            (True, False, blocked, 1),
         ):
             a = torch.rand(slots, g, 4, 1, generator=gen) * 0.04 + 0.01
             b = (
@@ -259,12 +279,19 @@ class TestLaneSink(unittest.TestCase):
             p = torch.exp2(scores - m)
             ref = torch.einsum("grs,sgd->grd", p, v[:live]) / p.sum(-1, keepdim=True)
             ref_lse = (m + torch.log2(p.sum(-1, keepdim=True))).squeeze(-1)
-            args = (q, words[0], pairs[0], words[1], pairs[1], pos)
-            with self.subTest(qat=qat, stack_v=stack_v, config=config):
+            args = [
+                t.to(DEVICE) for t in (q, words[0], pairs[0], words[1], pairs[1], pos)
+            ]
+            if offset:
+                # Rows of 20 words, each cache row's 16 starting ``offset``
+                # words in.
+                for i in (1, 3):
+                    base = torch.zeros(slots, g, 20, dtype=torch.int32, device=DEVICE)
+                    base[..., offset : offset + 16] = args[i]
+                    args[i] = base[..., offset : offset + 16]
+            with self.subTest(qat=qat, stack_v=stack_v, config=config, offset=offset):
                 out, _, msl = run_with_msl(
-                    words_attention,
-                    (*(t.to(DEVICE) for t in args), scale, 4, qat, stack_v),
-                    config,
+                    words_attention, (*args, scale, 4, qat, stack_v), config
                 )
                 assert msl.count("matmul2d<") == 2, msl
                 assert isinstance(out, tuple)
