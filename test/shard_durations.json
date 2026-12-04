@@ -189,6 +189,7 @@
  "test/test_cute_grouped_paired_clc.py": 5.8,
  "test/test_cute_grouped_prefix_adaptive_n_codegen.py": 18.5,
  "test/test_cute_grouped_prefix_m256_codegen.py": 12.0,
+ "test/test_cute_grouped_short_group_maps.py": 2.0,
  "test/test_cute_grouped_source128.py": 28.9,
  "test/test_cute_grouped_tail_epilogue.py": 7.1,
  "test/test_cute_grouped_worklist_runtime.py": 4.0,

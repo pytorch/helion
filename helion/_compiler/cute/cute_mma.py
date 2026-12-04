@@ -270,6 +270,8 @@ from .tcgen05_prologue import floordiv_nonneg_expr
 from .tcgen05_prologue import mod_nonneg_expr
 from .tcgen05_prologue import prologue_runtime
 from .tcgen05_prologue import split_barrier_init_supported
+from .tensormap_fetch_window import fetch_window_rows
+from .tensormap_fetch_window import row_shift_expr
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -17662,6 +17664,101 @@ def _emit_mma_pipeline(
     grouped_tensormap_real_a = df.new_var("tcgen05_grouped_tensormap_real_a")
     grouped_tensormap_real_b = df.new_var("tcgen05_grouped_tensormap_real_b")
     grouped_tensormap_index_dtype = env.index_type()
+    # A grouped kernel reads a group's rows, and its weights, through
+    # TensorMaps that it rewrites for every group unless the operand keeps
+    # one immutable map. A rewritten map inherits the allocation class of
+    # the template it is cut from, and a large-class map is valid only while
+    # the fetch window behind its base is accessible
+    # (``tensormap_alloc_class``, ``tensormap_fetch_window``). So a rewritten
+    # template takes the small class, which asks for no memory behind a
+    # map, one statement behind its initialization. One template keeps the
+    # class it was encoded with, the rows' template whose maps are made to
+    # hold the window: a small-class box that sticks out of its map costs
+    # time, and a group that does not fill its row tile has such a box in
+    # every tile.
+    #
+    # The rows of a worklist under a rank-2 map hold the window: the map of
+    # a group shorter than the window starts ``row_shift`` rows in front of
+    # the group, far enough to hold the window but never in front of the
+    # operand, and the tile's coordinate starts at ``row_shift``. The map
+    # still ends at the group's last row, so the box rows behind the group
+    # are filled with zeros as before. Rows under a rank-2 map are
+    # contiguous (the planner asks that of both operands), so the window
+    # counted in rows of K elements is exact and the operand's elements are
+    # its memory. What decides is the worklist proof, not the grouped mode:
+    # a worklist the caller builds runs under ``dynamic`` as well.
+    #
+    # Every other rewritten template takes the small class:
+    #
+    # * the weights' template under either rank: no shift is rendered for
+    #   its maps;
+    # * both templates under a rank-3 map (every map under ``direct``, and
+    #   under ``dynamic`` where the rows or the weights are not contiguous).
+    #   The kernel learns the strides of such a map at launch: rows may lie
+    #   apart or overlap, so no row count holds the window, and the weights'
+    #   map is built for the whole (N, K, groups) tensor and rewritten to one
+    #   group, behind whose base the window can leave the tensor. Pointer
+    #   tables the caller builds are of this kind and may name any
+    #   allocation;
+    # * the rows under a rank-2 map that take no shift: the rows of a kernel
+    #   without a worklist proof, whose groups are slots of whole tiles
+    #   (``static_full_tiles``) but whose map is still rewritten to a slot's
+    #   live rows, behind whose base the window can leave the operand; and
+    #   the rows of an operand smaller than the window, which no shift can
+    #   make hold it.
+    grouped_tensormap_row_shift = df.new_var("tcgen05_grouped_tensormap_row_shift")
+    # The window in rows of K elements, or None where the rows take no shift.
+    # It is counted for the operand the kernel is compiled for. A launch of
+    # the compiled kernel on fewer rows than these has an operand smaller
+    # than the window, whose template the host's encoder gives the small
+    # class: the kernel leaves that template's class as it was encoded
+    # (``tensormap_fetch_window``).
+    grouped_row_window_rows = (
+        fetch_window_rows(
+            plan.input_dtype.itemsize,
+            plan.k_total_size,
+            plan.m_size * plan.k_total_size,
+        )
+        if plan.tcgen05_grouped_worklist_persistent
+        and plan.tcgen05_grouped_dynamic_ab_tensormaps
+        and plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2
+        and not plan.tcgen05_grouped_d_shift
+        and not (
+            plan.tcgen05_grouped_full_allocation_b
+            if plan.tcgen05_nm_orientation
+            else plan.tcgen05_shared_rhs or plan.tcgen05_grouped_full_allocation_a
+        )
+        else None
+    )
+    grouped_row_maps_windowed = grouped_row_window_rows is not None
+    # The templates that take the small class, by their pointers in shared
+    # memory: both, less the rows' template where its maps hold the window
+    # (the rows are physical B under N,M and physical A otherwise).
+    grouped_windowless_templates = {
+        grouped_tensormap_a_smem_ptr,
+        grouped_tensormap_b_smem_ptr,
+    }
+    if grouped_row_maps_windowed:
+        grouped_windowless_templates.discard(
+            grouped_tensormap_b_smem_ptr
+            if plan.tcgen05_nm_orientation
+            else grouped_tensormap_a_smem_ptr
+        )
+
+    # The first row of a group's map. The shift is at most the group's first
+    # row, so the map starts inside the operand, and a row stride is whole
+    # 16-byte units, as every TensorMap requires, so the moved base is as
+    # aligned as the group's own.
+    grouped_row_map_start = (
+        f"{plan.tcgen05_grouped_global_m_start} - {grouped_tensormap_row_shift}"
+        if grouped_row_maps_windowed
+        else f"{plan.tcgen05_grouped_global_m_start}"
+    )
+
+    def _grouped_row_extent_expr(group_rows: str) -> str:
+        if not grouped_row_maps_windowed:
+            return group_rows
+        return f"{group_rows} + {grouped_tensormap_row_shift}"
 
     def _grouped_dynamic_ab_shape_expr(outer_dim: str, k_dim: str) -> str:
         if plan.tcgen05_grouped_dynamic_ab_tensormap_rank == 2:
@@ -17696,7 +17793,7 @@ def _emit_mma_pipeline(
             f"{grouped_tensormap_index_dtype}({plan.rhs_arg_name}.layout.stride[0])"
             if plan.tcgen05_nm_orientation
             else f"{plan.lhs_arg_name}.iterator + "
-            f"{grouped_tensormap_index_dtype}({plan.tcgen05_grouped_global_m_start}) * "
+            f"{grouped_tensormap_index_dtype}({grouped_row_map_start}) * "
             f"{grouped_tensormap_index_dtype}({plan.lhs_arg_name}.layout.stride[0])"
         )
     )
@@ -17708,7 +17805,7 @@ def _emit_mma_pipeline(
         if plan.tcgen05_grouped_direct_pointer_metadata
         else (
             f"{plan.lhs_arg_name}.iterator + "
-            f"{grouped_tensormap_index_dtype}({plan.tcgen05_grouped_global_m_start}) * "
+            f"{grouped_tensormap_index_dtype}({grouped_row_map_start}) * "
             f"{grouped_tensormap_index_dtype}({plan.lhs_arg_name}.layout.stride[0])"
             if plan.tcgen05_nm_orientation
             else f"{plan.rhs_arg_name}.iterator + "
@@ -17720,11 +17817,11 @@ def _emit_mma_pipeline(
         grouped_tensormap_real_a_shape_expr = _grouped_dynamic_ab_shape_expr(
             grouped_plan.problem_n
             if plan.tcgen05_nm_orientation
-            else grouped_plan.problem_m,
+            else _grouped_row_extent_expr(grouped_plan.problem_m),
             grouped_plan.problem_k,
         )
         grouped_tensormap_real_b_shape_expr = _grouped_dynamic_ab_shape_expr(
-            grouped_plan.problem_m
+            _grouped_row_extent_expr(grouped_plan.problem_m)
             if plan.tcgen05_nm_orientation
             else grouped_plan.problem_n,
             grouped_plan.problem_k,
@@ -18272,12 +18369,18 @@ def _emit_mma_pipeline(
                 # A template is encoded for the whole operand and rewritten
                 # per group: it takes the small allocation class, so that no
                 # group inherits the operand's large one
-                # (``tensormap_alloc_class``).
+                # (``tensormap_alloc_class``), unless its rewritten maps are
+                # known to hold the large class's fetch window
+                # (``grouped_windowless_templates``).
                 dynamic_init = "".join(
                     f"        {grouped_tensormap_manager}.init_tensormap_from_atom("
                     f"{atom}, {smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
-                    f"        _cute_select_small_alloc_class("
-                    f"{smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
+                    + (
+                        f"        _cute_select_small_alloc_class("
+                        f"{smem_ptr}, {tcgen05_matmul_plan.tma_warp_id})\n"
+                        if smem_ptr in grouped_windowless_templates
+                        else ""
+                    )
                     for atom, smem_ptr, pointer, real, base, base_expr, shape, stride in dynamic_operands
                 )
                 dynamic_views = "".join(
@@ -18293,6 +18396,21 @@ def _emit_mma_pipeline(
                 grouped_tensormap_update_idx = (
                     plan.tcgen05_grouped_metadata_idx or plan.tcgen05_grouped_group_idx
                 )
+                if grouped_row_maps_windowed:
+                    assert grouped_plan is not None
+                    assert plan.tcgen05_grouped_global_m_start is not None
+                    assert grouped_row_window_rows is not None
+                    # Rows of the fetch window, less the group's own, but at
+                    # most the rows in front of the group.
+                    row_shift = row_shift_expr(
+                        grouped_row_window_rows,
+                        grouped_plan.problem_m,
+                        plan.tcgen05_grouped_global_m_start,
+                    )
+                    emitted.per_tile_stmt(
+                        f"{grouped_tensormap_row_shift} = {row_shift}",
+                        tma_load=plan.tcgen05_use_role_local_tma_producer,
+                    )
                 emitted.per_tile_stmt(
                     (
                         f"{grouped_tensormap_group_changed} = "
@@ -18428,6 +18546,11 @@ def _emit_mma_pipeline(
                 gmem_b_tma_tiler = f"({plan.bn}, {plan.bk}, 1)"
                 b_tile_index_expr = None
                 b_tile_coord = f"({floordiv_nonneg_expr(df, plan.n_offset_var, plan.bn)}, None, {plan.leading_global})"
+            # A windowed row map starts ``row_shift`` rows ahead of its group
+            # (see ``grouped_row_maps_windowed``).
+            grouped_row_shift_origin = (
+                f"({grouped_tensormap_row_shift}, 0{dynamic_ab_tile_trailing_coord})"
+            )
             gmem_a_tma_tensor = tma_tensor_a
             if (
                 plan.tcgen05_grouped_full_allocation_a
@@ -18435,13 +18558,23 @@ def _emit_mma_pipeline(
             ):
                 assert plan.tcgen05_grouped_global_m_start is not None
                 gmem_a_tma_tensor = f"cute.domain_offset(({plan.tcgen05_grouped_global_m_start}, cutlass.Int32(0)), {tma_tensor_a})"
+            elif grouped_row_maps_windowed and not plan.tcgen05_nm_orientation:
+                gmem_a_tma_tensor = (
+                    f"cute.domain_offset({grouped_row_shift_origin}, {tma_tensor_a})"
+                )
             gmem_b_tma_tensor = tma_tensor_b
+            tma_tensor_b_row_shift = ""
             if plan.tcgen05_grouped_full_allocation_b and plan.tcgen05_nm_orientation:
                 assert plan.tcgen05_grouped_global_m_start is not None
                 gmem_b_tma_tensor = (
                     f"cute.domain_offset(({plan.tcgen05_grouped_global_m_start}, "
                     f"cutlass.Int32(0)), {tma_tensor_b})"
                 )
+            elif grouped_row_maps_windowed and plan.tcgen05_nm_orientation:
+                gmem_b_tma_tensor = (
+                    f"cute.domain_offset({grouped_row_shift_origin}, {tma_tensor_b})"
+                )
+                tma_tensor_b_row_shift = f" + {grouped_tensormap_row_shift}"
             if plan.tcgen05_runtime_n_specialization and plan.tcgen05_is_two_cta:
                 assert plan.tcgen05_grouped_valid_m is not None
                 assert tma_runtime_mma_n is not None
@@ -18465,7 +18598,8 @@ def _emit_mma_pipeline(
                 )
                 emitted.per_tile_stmt(
                     f"{tma_tensor_b_tail} = cute.domain_offset("
-                    f"({tma_b_peer_delta}, 0), {tma_tensor_b})",
+                    f"({tma_b_peer_delta}{tma_tensor_b_row_shift}, 0), "
+                    f"{tma_tensor_b})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
                 emitted.per_tile_stmt(
@@ -18478,7 +18612,8 @@ def _emit_mma_pipeline(
                     f"({tma_runtime_mma_n} // cutlass.Int32(2) - "
                     f"cutlass.Int32({plan.tcgen05_mma_bn // 2}))\n"
                     f"    {tma_tensor_b_tail} = cute.domain_offset("
-                    f"({tma_b_peer_delta}, 0), {tma_tensor_b})",
+                    f"({tma_b_peer_delta}{tma_tensor_b_row_shift}, 0), "
+                    f"{tma_tensor_b})",
                     tma_load=plan.tcgen05_use_role_local_tma_producer,
                 )
                 gmem_b_tma_tensor = tma_tensor_b_tail
