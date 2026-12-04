@@ -173,7 +173,7 @@ class TestMetalTopk(unittest.TestCase):
         """The results' lane loop enclosing the selection's (a ':' slice of
         extent k read before the top-k): the selection still runs once."""
         x = _rows(16, 64, torch.float16)
-        bias = torch.arange(16, dtype=torch.float16).to(x.device)
+        bias = torch.arange(16, dtype=torch.float16, device=x.device)
         for config in (
             None,
             _config(block_sizes=[4], num_warps=4),
@@ -210,10 +210,15 @@ class TestMetalTopk(unittest.TestCase):
     def test_gated_rows(self) -> None:
         """Rows a thread walks in lanes around a loop that shares a load
         between them: the selection is not jammed across the rows."""
-        gen = torch.Generator().manual_seed(1)
-        x = torch.randn(128, 8, generator=gen).to(torch.float16).to("mps")
-        w = (torch.randn(128, 256, generator=gen) * 0.1).to(torch.float16).to("mps")
-        g = torch.randn(256, generator=gen).to(torch.float16).to("mps")
+        device = torch.device("mps")
+        gen = torch.Generator(device=device).manual_seed(1)
+        x = torch.randn(128, 8, generator=gen, device=device).to(torch.float16)
+        w = (torch.randn(128, 256, generator=gen, device=device) * 0.1).to(
+            torch.float16
+        )
+        g = torch.randn(256, generator=gen, device=device).to(torch.float16)
+        # The two zeros straddle the top-4 cutoff regardless of the gate's sign.
+        x[0] = torch.tensor([-3, -2, -1, 0, 0, 1, 2, 3], dtype=x.dtype, device=device)
         args = (x, w, g, 4)
         for config in (
             _config(block_sizes=[64, 16], num_warps=1),
@@ -226,18 +231,16 @@ class TestMetalTopk(unittest.TestCase):
                 # The gate's adds run in another order than torch's.
                 gate = (w.float() * g.float()[None, :]).sum(-1)
                 scaled = (x.float() * gate[:, None]).cpu()
-                expected = torch.topk(scaled, 4)
+                # Match Metal's lower-index tie break, including at the cutoff.
+                expected = torch.sort(scaled, dim=-1, descending=True, stable=True)
                 values, indices = values.cpu(), indices.cpu()
                 torch.testing.assert_close(
-                    values, expected.values, rtol=1e-5, atol=1e-5
+                    values, expected.values[:, :4], rtol=1e-5, atol=1e-5
                 )
                 torch.testing.assert_close(
                     scaled.gather(1, indices), values, rtol=1e-5, atol=1e-5
                 )
-                self.assertEqual(
-                    indices.sort(-1).values.tolist(),
-                    expected.indices.sort(-1).values.tolist(),
-                )
+                self.assertTrue(torch.equal(indices, expected.indices[:, :4]))
 
     def test_tiles(self) -> None:
         """A top-k of each tile of a row: one element per thread, and lanes
