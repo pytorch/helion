@@ -156,6 +156,11 @@ def _key(kernel: SimpleNamespace) -> str | None:
             "_compiler/cute/device/ptx.py",
             "helion_flash",
         ),
+        (
+            "block_scaled_warp_mma_sm120",
+            "_compiler/cute/sm120_block_scaled_runtime.py",
+            "block_scaled_mma",
+        ),
     ],
 )
 def test_transitive_helper_changes_only_its_family(
@@ -502,7 +507,13 @@ def test_source_checkout_path_does_not_enter_key(
 _TYPING_SHIMS = frozenset({"_compiler/cute/_mlir_compat.py"})
 # Explicitly fingerprinted host analysis, not a compiled device entry. Its
 # analysis imports are outside the device-declaration closure checked below.
-_HOST_PLANNERS = frozenset({"_compiler/cute/mxfp8_mma.py"})
+_HOST_PLANNERS = frozenset(
+    {
+        "_compiler/cute/mxfp8_mma.py",
+        "_compiler/cute/mxfp8_sm120.py",
+        "_compiler/cute/sm120_block_scaled_plan.py",
+    }
+)
 
 
 @pytest.mark.parametrize(

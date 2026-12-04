@@ -23,8 +23,24 @@ def _plan_int(plan: Mapping[str, object], key: str, default: int) -> int:
     return value
 
 
-def preparation_source(plan: Mapping[str, object]) -> str:
-    m, n, k, bn, bk = [cast("int", plan[key]) for key in ("m", "n", "k", "bn", "bk")]
+def scale_preparation_source(
+    m: int,
+    n: int,
+    k: int,
+    bn: int,
+    bk: int,
+    lhs_scale_address: str,
+    rhs_scale_address: str,
+    *,
+    pdl: bool = False,
+) -> tuple[str, int]:
+    """The ``_prepare(sa, sb, workspace)`` kernel and its thread count.
+
+    One thread per workspace byte copies a per-32 E8M0 scale byte (``row``, ``group``; the addresses are byte
+    offsets into the scale tensors in those names) unchanged into the 32x4x4 blocked scale-factor layout (the MMA
+    reads UE8M0: byte 255 is NaN), zero padded to the ``block_scaled_workspace_shape`` extents: lhs scales first, rhs
+    scales after them.  Launch it with ``(threads + 255) // 256`` CTAs of 256 threads.
+    """
     mp, np, kp = block_scaled_workspace_shape(m, n, k, bn, bk)
     groups, padded_groups = k // 32, kp // 32
     lhs_count = mp * padded_groups
@@ -32,16 +48,12 @@ def preparation_source(plan: Mapping[str, object]) -> str:
     lines = [
         "@cute.kernel",
         "def _prepare(sa: cute.Tensor, sb: cute.Tensor, workspace: cute.Tensor):",
-        *(
-            ("    cute.arch.griddepcontrol_launch_dependents()",)
-            if plan.get("pdl")
-            else ()
-        ),
+        *(("    cute.arch.griddepcontrol_launch_dependents()",) if pdl else ()),
         "    linear = cutlass.Int64(cute.arch.block_idx()[0]) * 256 + cutlass.Int64(cute.arch.thread_idx()[0])",
     ]
-    for side, source, rows, offset, slot in (
-        ("lhs", "sa", m, 0, "linear"),
-        ("rhs", "sb", n, lhs_count, f"linear - {lhs_count}"),
+    for side, source, rows, offset, slot, address in (
+        ("lhs", "sa", m, 0, "linear", lhs_scale_address),
+        ("rhs", "sb", n, lhs_count, f"linear - {lhs_count}", rhs_scale_address),
     ):
         lines += [
             f"    {'if' if side == 'lhs' else 'elif'} linear < {lhs_count if side == 'lhs' else total}:",
@@ -50,10 +62,57 @@ def preparation_source(plan: Mapping[str, object]) -> str:
             f"        group = slot % {padded_groups}",
             "        sf = cutlass.Uint8(0)",
             f"        if row < {rows} and group < {groups}:",
-            f"            sf = cutlass.Uint8(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint8)[{plan[side + '_scale_address']}])",
+            f"            sf = cutlass.Uint8(cute.recast_ptr({source}.iterator, dtype=cutlass.Uint8)[{address}])",
             f"        position = {offset} + (row // 128 * {padded_groups // 4} + group // 4) * 512 + (row % 32) * 16 + ((row % 128) // 32) * 4 + group % 4",
             "        workspace[position] = sf",
         ]
+    return "\n".join(lines) + "\n", total
+
+
+def scale_byte_offset(row_stride: int, group_stride: int, *, packed_words: bool) -> str:
+    """The byte offset of the scale of (``row``, ``group``) the scale preparations read, in a scale tensor of
+    element strides (``row_stride``, ``group_stride``): one byte per group ([rows, groups]: E8M0 ``uint8`` /
+    ``float8_e8m0fnu``, or NVFP4's E4M3 bytes), or ``packed_words``: int32 words of four groups ([rows,
+    ceil(groups / 4)], low byte first).  The SM100 MXFP8 plan and the SM120 plans address their scales with it."""
+    if packed_words:
+        return f"row * {row_stride * 4} + (group // 4) * {group_stride * 4} + group % 4"
+    return f"row * {row_stride} + group * {group_stride}"
+
+
+def exec_entry(source: str, tag: str, namespace: dict[str, Any]) -> object:
+    """Execute a rendered host-entry module and return its ``_entry``.
+
+    The file name carries the source hash and the source is registered in ``linecache`` (the CuTe DSL reads a
+    ``@cute.jit`` function's source back through it), and dropped again when the module fails to execute.
+    """
+    filename = f"<{tag}:{hashlib.sha256(source.encode()).hexdigest()}>"
+    linecache.cache[filename] = (
+        len(source),
+        None,
+        source.splitlines(keepends=True),
+        filename,
+    )
+    try:
+        exec(compile(source, filename, "exec"), namespace)
+    except BaseException:
+        linecache.cache.pop(filename, None)
+        raise
+    return namespace["_entry"]
+
+
+def preparation_source(plan: Mapping[str, object]) -> str:
+    m, n, k, bn, bk = [cast("int", plan[key]) for key in ("m", "n", "k", "bn", "bk")]
+    prepare, total = scale_preparation_source(
+        m,
+        n,
+        k,
+        bn,
+        bk,
+        str(plan["lhs_scale_address"]),
+        str(plan["rhs_scale_address"]),
+        pdl=bool(plan.get("pdl")),
+    )
+    lines = [prepare.rstrip("\n")]
     rhs = (
         f"cute.make_tensor(b.iterator, cute.make_layout(({n}, {k}), stride=(b.stride[1], b.stride[0])))"
         if plan["rhs_transposed"]
@@ -96,7 +155,6 @@ def make_mxfp8_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
-    filename = f"<helion_mxfp8:{hashlib.sha256(source.encode()).hexdigest()}>"
     namespace: dict[str, Any] = {
         "cutlass": cutlass,
         "cute": cute,
@@ -161,15 +219,4 @@ def make_mxfp8_entry(plan: Mapping[str, object]) -> object:
             pdl=bool(plan.get("pdl", False)),
         ),
     }
-    linecache.cache[filename] = (
-        len(source),
-        None,
-        source.splitlines(keepends=True),
-        filename,
-    )
-    try:
-        exec(compile(source, filename, "exec"), namespace)
-    except BaseException:
-        linecache.cache.pop(filename, None)
-        raise
-    return namespace["_entry"]
+    return exec_entry(source, "helion_mxfp8", namespace)

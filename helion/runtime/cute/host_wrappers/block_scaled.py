@@ -33,36 +33,49 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         raise exc.BackendUnsupported("cute", "invalid block-scaled wrapper geometry")
 
 
-def block_scaled_namespace(plan: dict[str, object]) -> dict[str, object]:
-    from ...._compiler.cute.block_scaled_prepare import make_block_scaled_entry
-
-    namespace: dict[str, object] = {
-        "_helion_block_scaled_entry": make_block_scaled_entry(plan)
-    }
+def entry_namespace(
+    prefix: str, entry: object, plan: dict[str, object]
+) -> dict[str, object]:
+    """Bind a whole-root host entry (and a literal alpha) as ``{prefix}_entry`` / ``{prefix}_alpha``."""
+    namespace: dict[str, object] = {f"{prefix}_entry": entry}
     if "scale_value" in plan:
-        namespace["_helion_block_scaled_alpha"] = plan["scale_value"]
+        namespace[f"{prefix}_alpha"] = plan["scale_value"]
     return namespace
 
 
+def entry_host_call(
+    body: list[str],
+    plan: dict[str, object],
+    prefix: str,
+    operand_keys: tuple[str, ...],
+) -> None:
+    """Call ``{prefix}_entry`` with the ``operand_keys`` tensors, the fp32 alpha and the stream."""
+    arguments = [f"arg{plan[key]}" for key in operand_keys]
+    alpha = f"arg{plan['scale_idx']}" if "scale_idx" in plan else f"{prefix}_alpha"
+    arguments.extend((f"cutlass.Float32({alpha})", "stream"))
+    body.append(f"    {prefix}_entry(" + ", ".join(arguments) + ")")
+
+
+def block_scaled_namespace(plan: dict[str, object]) -> dict[str, object]:
+    from ...._compiler.cute.block_scaled_prepare import make_block_scaled_entry
+
+    return entry_namespace("_helion_block_scaled", make_block_scaled_entry(plan), plan)
+
+
 def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
-    arguments = [
-        f"arg{plan[key]}"
-        for key in (
+    entry_host_call(
+        body,
+        plan,
+        "_helion_block_scaled",
+        (
             "lhs_idx",
             "rhs_idx",
             "lhs_scale_idx",
             "rhs_scale_idx",
             "workspace_idx",
             "out_idx",
-        )
-    ]
-    alpha = (
-        f"arg{plan['scale_idx']}"
-        if "scale_idx" in plan
-        else "_helion_block_scaled_alpha"
+        ),
     )
-    arguments.extend((f"cutlass.Float32({alpha})", "stream"))
-    body.append("    _helion_block_scaled_entry(" + ", ".join(arguments) + ")")
 
 
 EMITTERS = (

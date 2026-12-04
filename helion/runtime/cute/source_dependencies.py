@@ -29,6 +29,7 @@ _COMMON_DEPENDENCIES = (
     "runtime/cute/launcher.py",
     "runtime/cute/host_wrappers/__init__.py",
     "runtime/cute/host_wrappers/block_scaled.py",
+    "runtime/cute/host_wrappers/block_scaled_sm120.py",
     "runtime/cute/host_wrappers/context.py",
     "runtime/cute/host_wrappers/flash.py",
     "runtime/cute/host_wrappers/gathered.py",

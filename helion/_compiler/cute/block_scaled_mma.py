@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 import operator
 from typing import TYPE_CHECKING
+from typing import Protocol
 from typing import cast
 
 import sympy
@@ -26,6 +27,7 @@ from ..host_function import HostFunction
 from ..indexing_strategy import subscript_tile_info
 from ..variable_origin import NameOrigin
 from .block_scaled_config import block_scaled_workspace_shape
+from .block_scaled_config import default_scaled_mma
 from .block_scaled_provenance import BLOCK_SCALED_PROVENANCE
 from .block_scaled_provenance import BlockScaledProvenance
 from .block_scaled_provenance import IntegerRecipe
@@ -200,6 +202,47 @@ class BlockScaledMmaPlan:
         if self.format == "mxfp8":
             return padded_rows * padded_k // 32
         return padded_rows * padded_k // 2 + padded_rows * padded_k // 16
+
+    def argument_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The lhs, rhs, lhs scale, rhs scale and output tensors (``NativeBlockScaledPlan``)."""
+        return (
+            self.lhs.source.tensor,
+            self.rhs.source.tensor,
+            self.lhs.source.scale,
+            self.rhs.source.scale,
+            self.output,
+        )
+
+
+class NativeBlockScaledPlan(Protocol):
+    """What ``codegen_block_scaled`` reads from a whole-root native block-scaled plan: the SM100 tcgen05
+    ``BlockScaledMmaPlan`` and the SM120 warp-MMA plans (``sm120_block_scaled_plan.Sm120BlockScaledPlan``)."""
+
+    @property
+    def root_graph_id(self) -> int: ...
+
+    @property
+    def output(self) -> torch.Tensor: ...
+
+    @property
+    def alpha(self) -> float | torch.SymFloat: ...
+
+    @property
+    def workspace_bytes(self) -> int: ...
+
+    def argument_tensors(self) -> tuple[torch.Tensor, ...]:
+        """The lhs, rhs, lhs scale, rhs scale and output tensors, in the order of ``to_wrapper_dict``'s
+        ``names``."""
+        ...
+
+    def to_wrapper_dict(
+        self,
+        *,
+        names: tuple[str, ...],
+        workspace_name: str,
+        alpha: str,
+        keyed_hint: Callable[[int | torch.SymInt], int | None],
+    ) -> dict[str, object]: ...
 
 
 def _metadata_resolver(env: CompileEnvironment) -> Callable[[object], int | None]:
@@ -779,11 +822,21 @@ def _plan_block_scaled(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None
 
 def plan_block_scaled(graphs: Sequence[GraphInfo]) -> None:
     df = DeviceFunction.current()
-    if df.config.get("cute_scaled_mma", False) is not True:
+    spec = CompileEnvironment.current().config_spec
+    # An omitted key takes the normalized default (``default_scaled_mma``).
+    default = default_scaled_mma(
+        spec.target_device_capability,
+        spec.cute_sm120_block_scaled_available,
+        df.config.pid_type,
+    )
+    if df.config.get("cute_scaled_mma", default) is not True:
         return
     from .mxfp8_mma import plan_mxfp8
+    from .mxfp8_sm120 import plan_mxfp8_sm120
 
-    plan = plan_mxfp8(graphs) or _plan_block_scaled(graphs)
+    plan: NativeBlockScaledPlan | None = (
+        plan_mxfp8(graphs) or plan_mxfp8_sm120(graphs) or _plan_block_scaled(graphs)
+    )
     if plan is None:
         if not CompileEnvironment.current().dispatch_guards_enforced:
             # The calls this code serves skip the binding's dispatch guards
@@ -807,13 +860,7 @@ def codegen_block_scaled(cg: GenerateAST) -> bool:
     ):
         return False
     host = HostFunction.current()
-    tensors = (
-        plan.lhs.source.tensor,
-        plan.rhs.source.tensor,
-        plan.lhs.source.scale,
-        plan.rhs.source.scale,
-        plan.output,
-    )
+    tensors = plan.argument_tensors()
     names = tuple(df.tensor_arg(tensor).name for tensor in tensors)
     workspace_name = df.new_var("block_scaled_workspace")
     workspace = torch.empty(

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
     from ..compile_environment import CompileEnvironment
     from ..generate_ast import GenerateAST
     from .attention_plan import AttentionScorePlan
-    from .block_scaled_mma import BlockScaledMmaPlan
+    from .block_scaled_mma import NativeBlockScaledPlan
     from .chunk_prepare import CuteChunkPreparePlan
     from .chunk_recurrence import CuteChunkRecurrencePlan
     from .collective_matmul import CollectiveMmaSite
@@ -814,7 +814,7 @@ class CuteRootPlans:
     # Whole-root BT16 five-factor prepare schedule.  This is installed only
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None
-    block_scaled_plan: BlockScaledMmaPlan | None = None
+    block_scaled_plan: NativeBlockScaledPlan | None = None
     # Whole-root BT16 KDA recurrence/output schedule. Like the
     # prepare plan, this exists only after the complete semantic graph and
     # packed workspace ABI have matched.

@@ -1427,6 +1427,15 @@ class ConfigSpec:
         self.cute_mxfp8_output_element_size = 0
         self.cute_mxfp8_tma_output_available = False
         self.cute_mxfp8_mma_available = False
+        # Set by DeviceIR analysis (``mxfp8_mma.expose_mxfp8``, ...): an SM120 native block-scaled plan
+        # (``sm120_block_scaled_plan``) proves the contraction short of its launch config, so ``cute_scaled_mma``
+        # defaults to it on SM120.  The plan must then accept every flat-pid config that selects it: the search
+        # surface collapses the replaced root's source-only knobs.
+        self.cute_sm120_block_scaled_available = False
+        # Set with it when the proved kernel has no generic CuTe lowering on SM120 (``mxfp8_sm120``'s
+        # ``generic_lowering_refuses``): ``cute_scaled_mma`` then offers True alone, since a config that turns
+        # the native plan off could not compile (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_native_only = False
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False

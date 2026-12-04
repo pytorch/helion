@@ -7,14 +7,13 @@ This is required for negative scales, NaNs, graph replay and pointer replacement
 
 from __future__ import annotations
 
-import hashlib
 import importlib
-import linecache
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
 
 from .block_scaled_config import block_scaled_workspace_shape
+from .mxfp8_prepare import exec_entry
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -326,7 +325,6 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
     from .block_scaled_runtime import Sm100BlockScaledGemm
 
     source = preparation_source(plan)
-    filename = f"<helion_block_scaled:{hashlib.sha256(source.encode()).hexdigest()}>"
     namespace: dict[str, Any] = {
         "cutlass": cutlass,
         "cute": cute,
@@ -354,15 +352,4 @@ def make_block_scaled_entry(plan: Mapping[str, object]) -> object:
             epilogue_n=int(cast("int", plan.get("epilogue_n", 64))),
         ),
     }
-    linecache.cache[filename] = (
-        len(source),
-        None,
-        source.splitlines(keepends=True),
-        filename,
-    )
-    try:
-        exec(compile(source, filename, "exec"), namespace)
-    except BaseException:
-        linecache.cache.pop(filename, None)
-        raise
-    return namespace["_entry"]
+    return exec_entry(source, "helion_block_scaled", namespace)

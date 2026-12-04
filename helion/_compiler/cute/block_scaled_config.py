@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 from math import gcd
+from typing import TYPE_CHECKING
 
 from ...exc import InvalidConfig
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from collections.abc import Sequence
 
 BLOCK_SCALED_CHOICES: dict[str, tuple[object, ...]] = {
     "cute_scaled_mma": (False, True),
@@ -50,6 +55,109 @@ MXFP8_EPILOGUE_MODES = {
     "tma_prefetch_1": (1, True, True),
     "tma_prefetch_2": (2, True, True),
 }
+# The SM120 native plans (``sm120_block_scaled_plan``): the CTA tile of the warp-MMA GEMM and its
+# epilogue subtile, the best of a sweep on an RTX 5090.
+SM120_TILE = (128, 128, 128)
+SM120_EPI_TILE = (64, 32)
+
+
+def sm120_block_scaled_choices(
+    *, native_only: bool = False
+) -> dict[str, tuple[object, ...]]:
+    """The block-scaled knobs of the SM120 native plans, first choice the default.
+
+    ``cute_scaled_mma`` turns the native plan on by default: the generic CuTe ``dot_scaled`` lowering refuses
+    the full-K contraction the native proofs accept.  ``native_only`` (``ConfigSpec.cute_sm120_block_scaled_native_only``:
+    the proved kernel has no generic lowering on SM120 at all) leaves it True alone, so the search never spends a
+    config on a lowering that cannot compile.  The SM100 geometry keys do not apply on SM120.  A format-specific
+    SM120 knob joins this table (normalization and the search surface both read it).
+    """
+    return {"cute_scaled_mma": (True,) if native_only else (True, False)}
+
+
+def default_scaled_mma(
+    capability: tuple[int, int] | None, sm120_available: bool, pid_type: str
+) -> bool:
+    """``cute_scaled_mma`` of a config that omits it, and on SM120 the only condition under which it may be True.
+
+    Normalization fills this default and drops the key again (an implicit-default key), so every reader falls
+    back to it.  True only on SM120 where a native plan is proved (``sm120_available``) for a flat launch (the
+    SM120 planners decline persistent pids, which keep the generic lowering); False on SM100, where the native
+    plan is opt-in."""
+    return (
+        capability is not None
+        and capability[0] == 12
+        and sm120_available
+        and pid_type == "flat"
+    )
+
+
+def sm120_native_only_pid_type(
+    config: dict[str, object],
+    pid_type: str,
+    *,
+    capability: tuple[int, int] | None,
+    sm120_available: bool,
+    sm120_native_only: bool,
+    fix_invalid: bool,
+) -> str:
+    """The pid_type ``config`` launches with, checked for a native-only SM120 kernel.
+
+    Such a kernel (``ConfigSpec.cute_sm120_block_scaled_native_only``) has no generic CuTe lowering on SM120, and
+    its native plan needs a flat launch (``default_scaled_mma``): under another pid_type no lowering would compile.
+    ``fix_invalid`` repairs the config's pid_type to flat; otherwise another pid_type raises ``InvalidConfig``.
+    Normalization runs this before it collapses the replaced root's knobs (``search_surface``), which read it.
+    """
+    if (
+        not sm120_native_only
+        or not sm120_available
+        or capability is None
+        or capability[0] != 12
+        or pid_type == "flat"
+    ):
+        return pid_type
+    if not fix_invalid:
+        raise InvalidConfig(
+            f"pid_type={pid_type!r}: this kernel has no generic CuTe lowering on SM120, "
+            "and its native block-scaled plan needs pid_type='flat'"
+        )
+    config["pid_type"] = "flat"
+    return "flat"
+
+
+_NATIVE_ONLY_SUFFIX = " (this kernel has no generic CuTe lowering on SM120)"
+
+
+def check_sm120_scaled_mma(
+    config: dict[str, object],
+    pid_type: str,
+    *,
+    capability: tuple[int, int] | None,
+    sm120_available: bool,
+    sm120_native_only: bool,
+    fix_invalid: bool,
+) -> None:
+    """Check an explicit ``cute_scaled_mma`` of a config that can take an SM120 native plan (``default_scaled_mma``).
+
+    A value outside ``sm120_block_scaled_choices``' (False for a native-only kernel, or not a bool) raises
+    ``InvalidConfig``, or under ``fix_invalid`` becomes the default, True.  Normalization runs this, after
+    ``sm120_native_only_pid_type``, before it collapses the replaced root's knobs (``search_surface``), which read the
+    value; ``normalize_block_scaled_config`` checks it again with the other knobs.
+    """
+    if "cute_scaled_mma" not in config or not default_scaled_mma(
+        capability, sm120_available, pid_type
+    ):
+        return
+    _validate_choices(
+        config,
+        {
+            "cute_scaled_mma": sm120_block_scaled_choices(
+                native_only=sm120_native_only
+            )["cute_scaled_mma"]
+        },
+        fix_invalid=fix_invalid,
+        suffix=_NATIVE_ONLY_SUFFIX if sm120_native_only else "",
+    )
 
 
 def block_scaled_choices(*, mxfp8: bool = False) -> dict[str, tuple[object, ...]]:
@@ -157,6 +265,28 @@ def mxfp8_shared_memory_bytes(
     )
 
 
+def _is_choice(value: object, choices: Sequence[object]) -> bool:
+    """``value`` is one of ``choices``, of the same type (``True`` is not ``1``)."""
+    return any(type(value) is type(choice) and value == choice for choice in choices)
+
+
+def _validate_choices(
+    config: dict[str, object],
+    choices_by_key: Mapping[str, Sequence[object]],
+    *,
+    fix_invalid: bool,
+    suffix: str = "",
+) -> None:
+    """Fill each key's default (its first choice) and check its value: one outside its choices is repaired to the
+    default under ``fix_invalid`` and raises ``InvalidConfig`` (``suffix`` appended to the message) otherwise."""
+    for key, choices in choices_by_key.items():
+        value = config.setdefault(key, choices[0])
+        if not _is_choice(value, choices):
+            if not fix_invalid:
+                raise InvalidConfig(f"{key} must be one of {choices}{suffix}")
+            config[key] = choices[0]
+
+
 def normalize_block_scaled_config(
     config: dict[str, object],
     *,
@@ -167,6 +297,9 @@ def normalize_block_scaled_config(
     fused_scales_available: bool = False,
     sf_tma_available: bool = False,
     tma_output_available: bool = False,
+    sm120_available: bool = False,
+    sm120_native_only: bool = False,
+    pid_type: str = "flat",
 ) -> None:
     selected = BLOCK_SCALED_CONFIG_KEYS.intersection(config)
     if not available:
@@ -177,15 +310,29 @@ def normalize_block_scaled_config(
         for key in selected:
             config.pop(key)
         return
-    for key, choices in block_scaled_choices(mxfp8=mxfp8).items():
-        value = config.setdefault(key, choices[0])
-        if not any(
-            type(value) is type(choice) and value == choice for choice in choices
-        ):
-            if fix_invalid:
-                config[key] = choices[0]
-            else:
-                raise InvalidConfig(f"{key} must be one of {choices}")
+    if capability is not None and capability[0] == 12:
+        # SM120: only the native warp block-scaled plans' knobs apply, and only where one runs.
+        native = default_scaled_mma(capability, sm120_available, pid_type)
+        choices_by_key = (
+            sm120_block_scaled_choices(native_only=sm120_native_only)
+            if native
+            else {"cute_scaled_mma": (False,)}
+        )
+        if not native:
+            unproved = " without a proved SM120 contraction under a flat pid_type"
+        elif sm120_native_only:
+            unproved = _NATIVE_ONLY_SUFFIX
+        else:
+            unproved = ""
+        _validate_choices(
+            config, choices_by_key, fix_invalid=fix_invalid, suffix=unproved
+        )
+        for key in BLOCK_SCALED_CONFIG_KEYS.difference(choices_by_key):
+            config.pop(key, None)
+        return
+    _validate_choices(
+        config, block_scaled_choices(mxfp8=mxfp8), fix_invalid=fix_invalid
+    )
     if not mxfp8 and MXFP8_CONFIG_KEYS.intersection(config):
         if (
             any(
@@ -203,7 +350,9 @@ def normalize_block_scaled_config(
         if fix_invalid:
             config["cute_scaled_mma"] = False
         else:
-            raise InvalidConfig("native block scaling requires SM100-family hardware")
+            raise InvalidConfig(
+                "native block scaling requires SM100-family or SM120 hardware"
+            )
     if mxfp8 and config["cute_scaled_prepare"] == "fused":
         if fix_invalid:
             config["cute_scaled_prepare"] = "tiled"
