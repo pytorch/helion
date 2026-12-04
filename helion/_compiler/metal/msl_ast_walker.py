@@ -61,6 +61,7 @@ from .lane_fold import BF16_CAST
 from .lane_fold import INSIDE_LOAD
 from .lane_fold import LANE_PUT
 from .lane_fold import MASKED_LOAD
+from .lane_fold import is_lane_loop
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .lane_fold import tl_store
@@ -2093,6 +2094,73 @@ def read_only_buffers(
     return frozenset(name for name in candidates if loaded[name] == named[name])
 
 
+def standalone_loads(stmts: list[ast.stmt]) -> set[int]:
+    """The ids of the ``tl.load`` calls in *stmts* that stand alone, hoisted
+    ahead of a loop: each the only load of its run of simple statements (the
+    statements between two compound ones in a block; a vector load of
+    ``lane_vectors`` counts as a load), in no loop but lane loops, whose
+    value, through the run's statements after it, a loop later in its block
+    reads.  A load in a device loop's body issues with its other iterations'
+    loads, and a run of several loads issues them together, so those stay
+    unconditional; so does a load read only beside it or by a branch, where
+    the MSL compiler sinks it into the masked region itself
+    (:func:`select_masked_loads`)."""
+    alone: set[int] = set()
+
+    def names(tree: ast.AST, ctx: type[ast.expr_context]) -> set[str]:
+        return {
+            n.id
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ctx)
+        }
+
+    def walk(block: list[ast.stmt], in_loop: bool) -> None:
+        start = 0
+        while start <= len(block):
+            end = start
+            while end < len(block) and not isinstance(
+                block[end], (ast.For, ast.While, ast.If)
+            ):
+                end += 1
+            run = block[start:end]
+            loads = [
+                (k, load)
+                for k, stmt in enumerate(run)
+                for node in ast.walk(stmt)
+                if (load := tl_load(node)) is not None
+            ]
+            vectors = any(
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in VECTOR_LOADS
+                for stmt in run
+                for node in ast.walk(stmt)
+            )
+            if len(loads) == 1 and not vectors and not in_loop:
+                k, load = loads[0]
+                value = names(run[k], ast.Store)
+                for stmt in run[k + 1 :]:
+                    if names(stmt, ast.Load) & value:
+                        value |= names(stmt, ast.Store)
+                if any(
+                    isinstance(later, (ast.For, ast.While))
+                    and names(later, ast.Load) & value
+                    for later in block[end:]
+                ):
+                    alone.add(id(load))
+            if end < len(block):
+                stmt = block[end]
+                inner = in_loop or (
+                    isinstance(stmt, (ast.For, ast.While)) and not is_lane_loop(stmt)
+                )
+                walk(stmt.body, inner)
+                walk(stmt.orelse, inner)
+            start = end + 1
+
+    walk(stmts, False)
+    return alone
+
+
 def select_masked_loads(
     stmts: list[ast.stmt], candidates: frozenset[str]
 ) -> list[ast.stmt]:
@@ -2109,8 +2177,18 @@ def select_masked_loads(
     shares storage with.  A candidate's loads still stay conditional where
     the kernel uses it other than through ``tl.load`` (a store, an atomic, an
     MPP operand), since another thread may write element 0 while a
-    masked-off lane reads it."""
+    masked-off lane reads it.
+
+    A load that stands alone ahead of a loop stays conditional too
+    (:func:`standalone_loads`): the only load of its run of statements,
+    outside every device loop, whose value a later loop reads (a row scale
+    loaded beside a lane loop over columns that reads it under the mask).
+    It has no other load to issue with, and the branch runs once per lane,
+    while the unconditional load would cost every masked-off thread a load
+    the MSL compiler can't sink into the masked region past the loop, as it
+    does a load beside its masked use."""
     read_only = read_only_buffers(stmts, candidates)
+    alone = standalone_loads(stmts)
 
     class Select(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
@@ -2118,6 +2196,8 @@ def select_masked_loads(
             if (load := tl_load(node)) is None or (
                 masked := load_mask_other(load)
             ) is None:
+                return node
+            if id(node) in alone:
                 return node
             mask, other = masked
             ptr = load.args[0]
