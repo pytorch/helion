@@ -615,6 +615,19 @@ class MetalBackend(Backend):
             ),
         }
 
+    def flat_pid_count_expr(self, count: str) -> str:
+        # A run-time size is a 64-bit scalar, so its tile count would be too,
+        # and every thread would split its program id by it in emulated
+        # 64-bit division. Under 32-bit indexing the split takes the uint
+        # program ids of static and 1-D launches: a launchable grid's
+        # threadgroups (metal_launcher.MAX_GRID_X) fit. A 64-bit kernel keeps
+        # its long program ids, whose tile origins and addresses can pass 2**32.
+        from ..compile_environment import CompileEnvironment
+
+        if torch.iinfo(CompileEnvironment.current().index_dtype).bits > 32:
+            return count
+        return self.cast_expr(count, "uint")
+
     def index_type_str(self, index_dtype: torch.dtype) -> str:
         return "uint"
 
