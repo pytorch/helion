@@ -156,8 +156,12 @@ def scores_softmax(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
 
 
 #: An MPP op's lhs read at the op from ``q``: the device view of a q tile
-#: loaded before the op's loop (``attention_q_before_loop``).
-Q_VIEW = r"_mpp_a = tensor<device half, dextents<int32_t, 2>, tensor_inline>\(q \+"
+#: loaded before the op's loop (``attention_q_before_loop``), its extents
+#: static where every tile is whole.
+Q_VIEW = (
+    r"_mpp_a = tensor<device half, (?:dextents<int32_t, 2>|"
+    r"extents<int32_t, \d+, \d+>), tensor_inline>\(q \+"
+)
 
 
 @helion.kernel(backend="metal", static_shapes=True)
