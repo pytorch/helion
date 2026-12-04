@@ -7707,10 +7707,13 @@ LANES = helion.Config(block_sizes=[32, 32, 32], num_threads=[8, 8, 0])
 
 
 def _device_views(msl: str) -> int:
-    """How many device views the ops read: every device tensor handle but
-    the views tile stores write (``_mpp_store<n>_view``)."""
+    """How many device views the ops read: every device tensor handle, of
+    run-time or static extents, but the views tile stores write
+    (``_mpp_store<n>_view``)."""
     return len(
-        re.findall(r"auto (?!_mpp_store\d+_view)\w+ = tensor<device \w+, dextents", msl)
+        re.findall(
+            r"auto (?!_mpp_store\d+_view)\w+ = tensor<device \w+, d?extents<", msl
+        )
     )
 
 
@@ -11559,7 +11562,7 @@ class TestMppNibbles(_MppCase):
     float), with nothing unpacked or staged."""
 
     def _viewed(self, msl: str, fmt: str) -> None:
-        self.assertIn(f"tensor<device {fmt}, dextents<int32_t, 2>", msl)
+        self.assertRegex(msl, rf"tensor<device {fmt}, d?extents<int32_t, \d+")
         self.assertNotIn("_mpp_tile", msl)
         self.assertNotIn("threadgroup_barrier", msl)
 

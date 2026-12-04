@@ -5145,6 +5145,43 @@ def view_args(
     return parts, anchors, always_live, outer
 
 
+def whole_dims(
+    cg: GenerateAST, view: View, tile: list[int], live: list[bool]
+) -> list[bool]:
+    """Whether each dim of a device view spans its whole block at every tile
+    the kernel runs, so the walker gives its handle that extent statically:
+    a dim live by construction (``view_args``) whose size is static, and
+    either a ``:`` at least the block wide or a plain tile index (no base,
+    no widening) of a block above 1 (``op_dim`` grows a block of 1 to 8
+    rows), whose loop starts at 0 or past and whose every tile ends inside
+    the dim (``tiles_in_range``)."""
+    from .backend import static_extent
+    from .operand_elements import static_loop
+    from .operand_elements import tiles_in_range
+
+    out: list[bool] = []
+    for dim, i, block, by_construction in zip(
+        view.dims, view.positions, tile, live, strict=True
+    ):
+        size = static_extent(view_size(view, i))
+        if not by_construction or size is None:
+            out.append(False)
+        elif dim.full:
+            out.append(size >= block)
+        else:
+            loop = static_loop(cg, dim.block_id)
+            out.append(
+                dim.factor == 1
+                and dim.iota is None
+                and dim.base is None
+                and block > 1
+                and loop is not None
+                and loop[1] >= 0
+                and tiles_in_range(cg, dim.block_id, block, size)
+            )
+    return out
+
+
 def outer_inside(cg: GenerateAST, view: View) -> list[bool]:
     """Whether each outer index ``view_args`` gives *view* lies inside its
     dim at every load, known at codegen: a literal inside a static size, or
@@ -5470,6 +5507,7 @@ def _codegen_matmul(
         return registers.codegen_run(cg, group, acc, values, env, spec)
     tiles: list[int] = []
     tile_dims: list[str] = []
+    wholes: list[int] = []
     parts: list[list[str]] = []
     anchors: list[tuple[int, str | None]] = []
     outers: list[list[tuple[str, str, str, str | None]]] = []
@@ -5521,7 +5559,10 @@ def _codegen_matmul(
             )
             anchors += [(pos + i, a) for i, a in op_anchors]
             tile_dims += [str(int(f)) for f in flags]
+            wholes += [int(w) for w in whole_dims(cg, view, tile, flags)]
             outers.append(outer)
+        if len(wholes) < len(tile_dims):
+            wholes += [0, 0]
         parts.append(op_parts)
         pos += len(op_parts)
     # Anchors are names, not strings, so Helion's phi renames (applied to
@@ -5537,10 +5578,12 @@ def _codegen_matmul(
     # (:func:`_hoist_invariant`): the walker orders its writes with
     # barriers around that loop instead of around each run.
     invariant = ", invariant=True" if staged and all(o.tile for o in staged) else ""
+    # Dims whose tiles are all whole take static extents (:func:`whole_dims`).
+    whole = f", whole={wholes}" if any(wholes) else ""
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts[0])}, {', '.join(parts[1])}, "
         f"{', '.join(tile_dims)}, {', '.join(map(str, tiles))}, "
-        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant})"
+        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant}{whole})"
     )
 
 
