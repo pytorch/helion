@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import cast
+from unittest.mock import patch
 
 import cutlass.cute as cute
 import torch
@@ -14,9 +16,14 @@ from .._compiler.cute.gdn_recurrence_geometry import gdn_smem_bytes
 from .._compiler.cute.gdn_recurrence_geometry import gdn_tmem_layout
 from ..runtime.cute.launcher import _create_cute_wrapper
 from . import DEVICE
+from . import EXAMPLES_DIR
+from . import import_path
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterator
+
+    from ..runtime.config import Config
 
 BT, DK, DV = 16, 128, 128
 
@@ -202,3 +209,124 @@ def compile_host_offline(function: object, *args: object) -> Any:  # noqa: ANN40
     return cute.compile(
         function, *args, options="--enable-tvm-ffi", no_jit_engine=True, no_cache=True
     )
+
+
+# The SM100 GDN recurrence (``examples/gdn_fwd_h.py``) as its codegen tests bind and render it on CPU.
+GDN_CAPABILITY = (10, 0)
+GDN_PLAN_KIND = "'kind': 'gdn_recurrence_sm100'"
+
+
+def gdn_example_module() -> object:
+    """``examples/gdn_fwd_h.py``, imported from the repository."""
+    return import_path(EXAMPLES_DIR / "gdn_fwd_h.py")
+
+
+def gdn_fake_inputs(
+    *,
+    batch: int = 2,
+    heads: int = 8,
+    seqlen: int = 1024,
+    dhead: int = 64,
+    dstate: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+    gate_dtype: torch.dtype = torch.float32,
+) -> tuple[torch.Tensor, ...]:
+    """Fake ``k, w, u, g`` inputs of ``examples/gdn_fwd_h.py`` on ``DEVICE``."""
+    with FakeTensorMode():
+        k = torch.empty(batch, seqlen, heads, dhead, dtype=dtype, device=DEVICE)
+        w = torch.empty(batch, seqlen, heads, dhead, dtype=dtype, device=DEVICE)
+        u = torch.empty(batch, seqlen, heads, dstate, dtype=dtype, device=DEVICE)
+        g = torch.empty(batch, seqlen, heads, dtype=gate_dtype, device=DEVICE)
+    return k, w, u, g
+
+
+@contextlib.contextmanager
+def gdn_sm100_environment(
+    capability: tuple[int, int] = GDN_CAPABILITY, num_sm: int = 148
+) -> Iterator[None]:
+    """A modelled target of ``capability`` (SM100 by default) for CPU binds and renders."""
+    with (
+        patch(
+            "helion.runtime.kernel.target_device_capability",
+            return_value=capability,
+        ),
+        patch(
+            "helion._compiler.compile_environment.target_device_capability",
+            return_value=capability,
+        ),
+        patch("helion.language.loops.use_tileir_tunables", return_value=False),
+        patch(
+            "helion.language.loops._supports_warp_specialize",
+            return_value=capability >= (10, 0),
+        ),
+        patch(
+            "helion._compat._supports_tensor_descriptor",
+            return_value=capability >= (9, 0),
+        ),
+        patch("helion._compat._min_dot_size", return_value=(16, 16, 16)),
+        patch("helion._compat._is_hip", return_value=False),
+        patch("helion.runtime.get_num_sm", return_value=num_sm),
+    ):
+        yield
+
+
+def gdn_bind(
+    *,
+    chunk: int = 128,
+    shape: dict[str, int] | None = None,
+    capability: tuple[int, int] = GDN_CAPABILITY,
+    mutate: Callable[[object], None] | None = None,
+    kernel: object | None = None,
+    inputs: tuple[torch.Tensor, ...] | None = None,
+) -> object:
+    """The example (or ``kernel``) bound to fake inputs for ``capability``; ``mutate`` edits its device IR."""
+    if kernel is None:
+        kernel = cast("object", gdn_example_module()).helion_gdn_fwd_h  # type: ignore[attr-defined]
+    if inputs is None:
+        inputs = gdn_fake_inputs(**cast("dict[str, Any]", shape or {}))
+    bound = kernel._bind_isolated((*inputs, chunk))  # type: ignore[attr-defined]
+    if mutate is not None:
+        mutate(bound.host_function.device_ir)
+    bound.config_spec.target_device_capability = capability
+    return bound
+
+
+def gdn_config(bound: object, block_v: int, **overrides: object) -> Config:
+    """``bound``'s default config with ``block_sizes`` [``block_v``] and ``overrides``."""
+    config = bound.config_spec.default_config()  # type: ignore[attr-defined]
+    config.config["block_sizes"] = [block_v]
+    # These renders are the schedule's and the ordinary lowering's unless a
+    # test selects the register-MMA dataflow owner itself: on an SM100 the
+    # dag heuristic promotes its seed to the default where the schedule
+    # declines, and that seed's knobs are sized for its own tile, not for
+    # the ``block_v`` pinned here.
+    if "cute_mma_dag" in config.config and "cute_mma_dag" not in overrides:
+        config.config["cute_mma_dag"] = "off"
+    config.config.update(overrides)
+    return config
+
+
+def gdn_code(
+    *,
+    chunk: int = 128,
+    block_v: int = 128,
+    shape: dict[str, int] | None = None,
+    capability: tuple[int, int] = GDN_CAPABILITY,
+    mutate: Callable[[object], None] | None = None,
+    overrides: dict[str, object] | None = None,
+    kernel: object | None = None,
+    inputs: tuple[torch.Tensor, ...] | None = None,
+) -> str:
+    """The code ``gdn_bind(...)`` generates under ``gdn_config(...)`` on a modelled target."""
+    with gdn_sm100_environment(capability):
+        bound = gdn_bind(
+            chunk=chunk,
+            shape=shape,
+            capability=capability,
+            mutate=mutate,
+            kernel=kernel,
+            inputs=inputs,
+        )
+        return bound.to_code(  # type: ignore[attr-defined]
+            gdn_config(bound, block_v, **(overrides or {}))
+        )

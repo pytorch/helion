@@ -563,6 +563,19 @@ ldcg_v4_f32 = ptx_op(
     ),
 )
 
+ldg_nc_b32 = ptx_op(
+    "ldg_nc_b32",
+    "ld.global.nc.b32 $0, [$1];",
+    (cutlass.Int64,),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "``ld.global.nc.b32``: one word of a tensor the kernel never writes, "
+        "through the read-only data cache (pure)."
+    ),
+)
+
 # The predicated loads of a ragged root tile: a false ``pred`` (an Int32, 0
 # out of bounds) reads nothing and yields zero (the frontend's masked-value
 # model: a padded element loads as 0).
@@ -883,6 +896,40 @@ unpack_f16x2 = ptx_op(
     side_effects=False,
     memory=False,
     doc="The two f16 halves of a word (low half first) widened to fp32 (exact).",
+)
+
+splat_f16x2 = ptx_op(
+    "splat_f16x2",
+    "{.reg .b16 h; cvt.rn.f16.f32 h, $1; mov.b32 $0, {h, h};}",
+    (cutlass.Float32,),
+    (cutlass.Uint32,),
+    side_effects=False,
+    memory=False,
+    doc="The fp32 value rounded to f16 (round to nearest even) in both halves of a word.",
+)
+
+# The W4A8 weight decode (``sm120_block_scaled_entry``, "vec" pre-pass).
+scale_e2m1x8_to_e4m3x8 = ptx_op(
+    "scale_e2m1x8_to_e4m3x8",
+    "{.reg .b8 b0, b1, b2, b3; .reg .b32 h0, h1, h2, h3; .reg .b16 e0, e1, e2, e3;"
+    " mov.b32 {b0, b1, b2, b3}, $2;"
+    " cvt.rn.f16x2.e2m1x2 h0, b0; cvt.rn.f16x2.e2m1x2 h1, b1;"
+    " cvt.rn.f16x2.e2m1x2 h2, b2; cvt.rn.f16x2.e2m1x2 h3, b3;"
+    " mul.rn.f16x2 h0, h0, $3; mul.rn.f16x2 h1, h1, $3;"
+    " mul.rn.f16x2 h2, h2, $3; mul.rn.f16x2 h3, h3, $3;"
+    " cvt.rn.satfinite.e4m3x2.f16x2 e0, h0; cvt.rn.satfinite.e4m3x2.f16x2 e1, h1;"
+    " cvt.rn.satfinite.e4m3x2.f16x2 e2, h2; cvt.rn.satfinite.e4m3x2.f16x2 e3, h3;"
+    " mov.b32 $0, {e0, e1}; mov.b32 $1, {e2, e3};}",
+    (cutlass.Uint32, cutlass.Uint32),
+    (cutlass.Uint32, cutlass.Uint32),
+    side_effects=False,
+    memory=False,
+    doc=(
+        "Eight E2M1 codes (one word, low nibble first) times an f16x2 "
+        "multiplier: widened to f16 (exact), multiplied (``mul.rn.f16x2``) and "
+        "rounded to E4M3 (``cvt.rn.satfinite``), the eight bytes in order in "
+        "two words."
+    ),
 )
 
 f32_bits = ptx_op(

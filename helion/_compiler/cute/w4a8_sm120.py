@@ -22,7 +22,9 @@ The plan runs on the SM120 warp-level block-scaled GEMM (``sm120_block_scaled_pl
 ``cute.nvgpu.warp.MmaMXF8Op``: the host entry (``sm120_block_scaled_entry``) launches one preparation kernel that
 writes the activation scales into the blocked layout of the plan workspace and decodes the weight, with the same
 arithmetic, into an E4M3 [N, K] workspace operand and its blocked UE8M0 scales; then the GEMM with the column-scale
-epilogue mode (``Sm120ColumnScaleEpilogue``).
+epilogue mode (``Sm120ColumnScaleEpilogue``).  Its knobs: ``cute_w4a8_decode`` chooses the preparation's decode,
+``cute_sm120_swizzle`` / ``cute_sm120_raster_m`` the GEMM's tile schedule (``block_scaled_config.SM120_W4A8_CHOICES``)
+and the generic ``cute_pdl`` its programmatic launch; the plan carries their canonical values.
 
 ``sm120_w4a8_operands`` is the whole proof short of the launch config; ``expose_w4a8_sm120`` records it as
 ``ConfigSpec.cute_sm120_block_scaled_available``, which makes ``cute_scaled_mma`` default to this plan on SM120.
@@ -51,7 +53,10 @@ from ..mxfp8 import tile_load as _tile_load
 from ..mxfp8 import unmask_zero_operand
 from .analysis.match_common import MatchFailure
 from .analysis.match_common import match_args
+from .block_scaled_config import SM120_W4A8_CHOICES
 from .block_scaled_config import W4A8_GROUP_RATIO
+from .block_scaled_config import canonicalize_sm120_w4a8_config
+from .block_scaled_config import w4a8_workspace_layout
 from .block_scaled_match import both_orders
 from .block_scaled_match import broadcast_vector
 from .block_scaled_match import covers_output
@@ -65,7 +70,6 @@ from .block_scaled_match import strip_round
 from .block_scaled_mma import _metadata_resolver
 from .block_scaled_mma import _nonoverlapping_output
 from .fx_matcher import call_node
-from .sm120_block_scaled_entry import w4a8_workspace_layout
 from .sm120_block_scaled_plan import Sm120BlockScaledPlan
 from .sm120_block_scaled_plan import Sm120Operand
 from .sm120_block_scaled_plan import bindable_tensors
@@ -83,9 +87,10 @@ log = logging.getLogger(__name__)
 _aten = torch.ops.aten
 _convert = torch.ops.prims.convert_element_type.default
 # What ``decode_nvfp4_weight`` must compute, pinned on the plan's side rather than read from the decode's module: the
-# preparation's CuTe decode (``sm120_block_scaled_entry._W4A8_DECODE``) computes with ``W4A8_GROUP_RATIO`` and decodes
-# E2M1 as this conversion does, so a change of the source decode fails the match
-# (``test_canonical_kernel_takes_the_native_plan``) until the CuTe decode is changed with it.
+# preparation's CuTe decode forms (``sm120_block_scaled_entry._W4A8_GROUP_SCALE``, ``_w4a8_group_decode`` and
+# ``_w4a8_half_group_decode`` with its PTX row ``ptx.scale_e2m1x8_to_e4m3x8``) compute with ``W4A8_GROUP_RATIO`` and
+# decode E2M1 as this conversion does, so a change of the source decode fails the match
+# (``test_canonical_kernel_takes_the_native_plan``) until the CuTe decode forms are changed with it.
 _E2M1X2_TO_F16X2 = "{ .reg .b8 tmp,z1,z2,z3; mov.b32 {tmp,z1,z2,z3}, $1; cvt.rn.f16x2.e2m1x2 $0, tmp; }"
 
 
@@ -248,8 +253,8 @@ def _decode_operands(
     what changes no value: aliases and masking (``_through``) and the operand order of a product or a sum.
 
     The plan replaces the decode by the preparation's CuTe decode, which must agree with it bit for bit, so every
-    rounding and constant is checked; a change of ``decode_nvfp4_weight``'s arithmetic needs the CuTe decode changed
-    with it, and ``block_scaled_config.W4A8_GROUP_RATIO`` / ``_E2M1X2_TO_F16X2``.
+    rounding and constant is checked; a change of ``decode_nvfp4_weight``'s arithmetic needs the CuTe decode forms
+    changed with it, and ``block_scaled_config.W4A8_GROUP_RATIO`` / ``_E2M1X2_TO_F16X2``.
     """
     # (e + 127).to(torch.uint8): the UE8M0 group scales, from e = ceil_log2(amax(s16, dim=-1) * ratio)
     e = _unary(
@@ -558,6 +563,8 @@ def expose_w4a8_sm120(device_ir: DeviceIR) -> bool:
     # The generic CuTe lowering refuses the decode's tile reshapes on every config: a proved kernel searches the
     # native plan alone.
     spec.cute_sm120_block_scaled_native_only = proved
+    if proved:
+        spec.cute_sm120_w4a8_shape = (match.m, match.n, match.k)
     return True
 
 
@@ -567,6 +574,12 @@ class Sm120W4a8Plan(Sm120BlockScaledPlan):
 
     # ``cs``: the FP32 [N] column scale of the epilogue
     col_scale: torch.Tensor
+    # The canonical ``SM120_W4A8_CHOICES`` knobs (``block_scaled_config.canonicalize_sm120_w4a8_config``):
+    # ``cute_w4a8_decode``, ``cute_sm120_raster_m`` and, as the base plan's ``swizzle``, ``cute_sm120_swizzle``; and
+    # ``cute_pdl``, which drives the pre-pass trigger and the GEMM's wait and launch.
+    decode: str
+    pdl: bool
+    raster_m: bool
 
     @property
     def workspace_bytes(self) -> int:
@@ -576,10 +589,14 @@ class Sm120W4a8Plan(Sm120BlockScaledPlan):
     def extra_tensors(self) -> dict[str, torch.Tensor]:
         return {"col_scale": self.col_scale}
 
+    def wrapper_options(self) -> dict[str, object]:
+        return {"decode": self.decode, "pdl": self.pdl, "raster_m": self.raster_m}
+
 
 def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
     """The ``w4a8`` SM120 plan of a proved W4A8 contraction under a flat-pid config."""
-    if DeviceFunction.current().config.pid_type != "flat":
+    config = DeviceFunction.current().config
+    if config.pid_type != "flat":
         return None
     match = match_w4a8_sm120(graphs, HostFunction.current().device_ir)
     if match is None:
@@ -587,6 +604,12 @@ def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
     operands = sm120_w4a8_operands(match)
     if operands is None:
         return None
+    num_sm = CompileEnvironment.current().config_spec.num_sm or 1
+    # An omitted knob is an implicit default (normalization drops it again).
+    knobs = {
+        key: config.get(key, choices[0]) for key, choices in SM120_W4A8_CHOICES.items()
+    }
+    canonicalize_sm120_w4a8_config(knobs, (match.m, match.n, match.k), num_sm)
     return Sm120W4a8Plan(
         root_graph_id=match.graph_id,
         lhs=operands[0],
@@ -595,6 +618,11 @@ def plan_w4a8_sm120(graphs: Sequence[GraphInfo]) -> Sm120W4a8Plan | None:
         m=match.m,
         n=match.n,
         k=match.k,
-        num_sm=CompileEnvironment.current().config_spec.num_sm or 1,
+        num_sm=num_sm,
+        swizzle=cast("int", knobs["cute_sm120_swizzle"]),
         col_scale=match.col_scale,
+        decode=cast("str", knobs["cute_w4a8_decode"]),
+        # The generic dependent-launch knob, as the SM100 block-scaled plans read it.
+        pdl=config.get("cute_pdl", False) is True,
+        raster_m=knobs["cute_sm120_raster_m"] is True,
     )

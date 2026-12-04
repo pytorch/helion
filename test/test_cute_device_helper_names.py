@@ -766,8 +766,16 @@ PTX_ROW_EXPORTS: dict[str, tuple[str, ...]] = {
     ),
     "partial_sum_runtime": ("ldcg_f32", "ldcg_v4_f32"),
     # Rows generated kernels import from ``device.ptx`` itself
-    # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them).
-    "device.ptx": ("exact_div_fast_f32x2", "exp_f32x2_parts"),
+    # (``CuteBackend.library_imports``; ``pair_lane_math`` renders them), and
+    # the rows the SM120 W4A8 host entry calls as ``ptx.<row>``
+    # (``sm120_block_scaled_entry``).
+    "device.ptx": (
+        "exact_div_fast_f32x2",
+        "exp_f32x2_parts",
+        "ldg_nc_b32",
+        "scale_e2m1x8_to_e4m3x8",
+        "splat_f16x2",
+    ),
     "device.half_extrema": (
         "max_nan_bf16x2",
         "max_nan_f16x2",
@@ -1048,6 +1056,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "f32",
         "Float32",
     ),
+    "ldg_nc_b32": (
+        "ld.global.nc.b32 $0, [$1];",
+        "=r,l",
+        False,
+        ("i64",),
+        "i32",
+        "Uint32",
+    ),
     "ldg_s32_pred": (
         "{ .reg .pred p; setp.ne.s32 p, $2, 0; mov.s32 $0, 0; @p ld.global.s32 $0, [$1]; }",
         "=r,l,r,~{memory}",
@@ -1280,6 +1296,24 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         "f32",
         "Float32",
     ),
+    "scale_e2m1x8_to_e4m3x8": (
+        (
+            "{.reg .b8 b0, b1, b2, b3; .reg .b32 h0, h1, h2, h3; .reg .b16 e0, e1, e2, e3;"
+            " mov.b32 {b0, b1, b2, b3}, $2;"
+            " cvt.rn.f16x2.e2m1x2 h0, b0; cvt.rn.f16x2.e2m1x2 h1, b1;"
+            " cvt.rn.f16x2.e2m1x2 h2, b2; cvt.rn.f16x2.e2m1x2 h3, b3;"
+            " mul.rn.f16x2 h0, h0, $3; mul.rn.f16x2 h1, h1, $3;"
+            " mul.rn.f16x2 h2, h2, $3; mul.rn.f16x2 h3, h3, $3;"
+            " cvt.rn.satfinite.e4m3x2.f16x2 e0, h0; cvt.rn.satfinite.e4m3x2.f16x2 e1, h1;"
+            " cvt.rn.satfinite.e4m3x2.f16x2 e2, h2; cvt.rn.satfinite.e4m3x2.f16x2 e3, h3;"
+            " mov.b32 $0, {e0, e1}; mov.b32 $1, {e2, e3};}"
+        ),
+        "=r,=r,r,r",
+        False,
+        ("i32", "i32"),
+        _I32_PAIR,
+        ("Uint32", "Uint32"),
+    ),
     "sel_eq_f32": (
         "{ .reg .pred p; setp.eq.s32 p, $1, $2; selp.f32 $0, $3, $4, p; }",
         "=f,r,r,f,f",
@@ -1343,6 +1377,14 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("f32", "i32"),
         "f32",
         "Float32",
+    ),
+    "splat_f16x2": (
+        "{.reg .b16 h; cvt.rn.f16.f32 h, $1; mov.b32 $0, {h, h};}",
+        "=r,f",
+        False,
+        ("f32",),
+        "i32",
+        "Uint32",
     ),
     "stg_b32": (
         "st.global.b32 [$0], $1;",

@@ -6,7 +6,6 @@ import ast
 from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING
-from typing import cast
 
 from ... import exc
 from ...language import _decorators
@@ -16,7 +15,6 @@ from ..ast_extension import expr_from_string
 from ..compile_environment import CompileEnvironment
 from .autotune.config_keys import COMPACT_ROWS_KEY
 from .grouped_row_union import physical_schedule
-from .state import cute_codegen_state
 
 if TYPE_CHECKING:
     from ...autotuner.config_spec import ConfigSpec
@@ -130,18 +128,17 @@ def validate_explicit_launch(
     explicit_pdl = has_explicit_pdl()
     if not explicit_pdl and not scalar_assertion:
         return
-    from ...runtime.cute.host_wrappers import HOST_WRAPPER_EMITTERS
+    from .passes.pdl import whole_root_host_call
 
-    for plan in cute_codegen_state(fn.codegen).wrapper_plans:
-        kind = cast("str", plan["kind"])
-        if HOST_WRAPPER_EMITTERS[kind].host_call is not None:
-            if scalar_assertion:
-                raise exc.InvalidConfig(
-                    f"torch._assert_async cannot use native host wrapper {kind}"
-                )
+    kind = whole_root_host_call(fn)
+    if kind is not None:
+        if scalar_assertion:
             raise exc.InvalidConfig(
-                f"explicit PDL markers are not supported by native host wrapper {kind}"
+                f"torch._assert_async cannot use native host wrapper {kind}"
             )
+        raise exc.InvalidConfig(
+            f"explicit PDL markers are not supported by native host wrapper {kind}"
+        )
     if not explicit_pdl:
         return
     # Intrinsic dependency protocols (for example a materialized producer)
