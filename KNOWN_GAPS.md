@@ -2121,6 +2121,37 @@ these labelled lines.
     failing), would still be generated in the parent.
 - Pinned by: none.
 
+## fused-nvfp4-layout-compared-on-samples
+
+- Area: CuTe native NVFP4 contraction with `cute_scaled_prepare="fused"`
+  (`helion/_compiler/cute/block_scaled_fused.py`), which reads the packed
+  operands and their swizzled scales in place.
+- What is wrong: `fused_geometry` takes the kernel's byte and scale
+  addresses for the layouts its consumer reads when the two agree on
+  sample points (`_sample`: rows 0 to 383, `rows - 129` and `rows - 1`; K
+  groups 0 to 11, `groups - 5` and `groups - 1`). An address that differs
+  elsewhere is accepted, and the consumer then reads the plain layout. In
+  the kernel of `examples/nvfp4_gemm.py`, add
+  `(tile_k.index[:, None] // 12) % 2` to `w_scale_offsets`: with K = 512
+  (32 groups) the kernel reads the next scale byte for groups 12 to 23.
+  Bound on a CPU target at 256 x 256, with a weight scale tensor one byte
+  longer, and rendered with `helion.Config(block_sizes=[64, 32, 2],
+  cute_scaled_mma=True, cute_scaled_prepare="fused",
+  cute_scaled_cluster_m=1, cute_scaled_tile_n=128, cute_scaled_tile_k=128,
+  cute_scaled_stages=2)`, the plan in the generated code is
+  `prepare="fused"` for a row-contiguous and for a K-contiguous weight:
+  products of groups 12 to 23 use the wrong scale byte wherever
+  neighbouring bytes differ. (Without `cute_scaled_cluster_m=1`, and for
+  the row-contiguous weight on 256-column tiles, the plan is the tiled
+  preparation.) `_side_mode` compares the operands' byte addresses on the
+  same samples.
+- Since: on `main` when the entry was added (`6972d8c3b`).
+- Why deferred: a comparison at every row and group is too slow at real
+  shapes, so a sound proof compares the address recipes themselves. The
+  planner hands this module rendered expressions, not recipes: the fix
+  replaces the eligibility check and the form its inputs take.
+- Pinned by: none.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

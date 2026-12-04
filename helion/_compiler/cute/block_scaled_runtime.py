@@ -455,12 +455,14 @@ def _direct_scale_load(
     stage: cutlass.Int32,
     sf_words: cute.Tensor,
     sf_stage_words: int,
+    words_per_chunk: int,
     tail: tuple[cutlass.Int32 | int, int, int],
 ) -> tuple[cutlass.Uint64, cutlass.Uint64]:
     """Scale words ``2 index`` and ``2 index + 1`` of a direct side's stage as
     one 64-bit value (0 past the end), as stored and with the padding groups
     masked; ``tail`` as in ``_ldsm_loads`` (both words of a pair belong to
-    one quad)."""
+    one quad).  A stage holds ``words_per_chunk`` words for each 128-row
+    chunk of the side, and every chunk has the same K quads."""
     ki, last_step, keep = tail
     stored = cutlass.Uint64(0)
     masked = cutlass.Uint64(0)
@@ -471,12 +473,16 @@ def _direct_scale_load(
         stored = cutlass.Uint64(low | (high << 32))
         masked = stored
         if cutlass.const_expr(keep != 0):
+            pair_word = 2 * index
+            if cutlass.const_expr(sf_stage_words > words_per_chunk):
+                # The K quads repeat in each 128-row chunk of a wide side.
+                pair_word = pair_word % words_per_chunk
             masked = _mask_tail_scale_pair(
                 stored,
-                (2 * index) // 128,
+                pair_word // 128,
                 ki,
                 last_step,
-                sf_stage_words // 128 - 1,
+                words_per_chunk // 128 - 1,
                 keep,
             )
     return stored, masked
@@ -500,8 +506,9 @@ def _direct_scale_fold(
     """Write a direct side's scale word pair back as the masked value without
     its sign bits when that differs from the stored pair, and fold the signs
     into the side's K-major qwords (rows ``half`` .. ``half + rows`` of the
-    128-row scale chunk are this tile's).  Word w of a 512-byte scale block
-    holds groups 4q .. 4q+3 of row (w // 4) + 32 (w % 4) of a 128-row chunk."""
+    128-row scale chunk are this tile's; a side of more than 128 rows spans
+    successive chunks).  Word w of a 512-byte scale block holds groups
+    4q .. 4q+3 of row (w // 4) + 32 (w % 4) of a 128-row chunk."""
     cleaned = cutlass.Uint64(pair & cutlass.Uint64(0x7F7F7F7F7F7F7F7F))
     if stored != cleaned:
         sf_pairs[stage * (sf_stage_words // 2) + index] = cleaned
@@ -512,6 +519,12 @@ def _direct_scale_fold(
             quad = word // 128
             position = word % 128
             col = (position // 4) + 32 * (position % 4) - half
+            if cutlass.const_expr(sf_stage_words > 128 * (row_bytes // 32)):
+                # All the K quads of the first 128-row chunk precede those
+                # of the second: the block index holds the chunk as well.
+                quads_per_chunk = row_bytes // 32
+                col += (quad // quads_per_chunk) * 128
+                quad = quad % quads_per_chunk
             if col >= 0 and col < rows:
                 for sub in cutlass.range_constexpr(4):
                     if (signs >> (32 * w + 8 * sub + 7)) & cutlass.Uint64(1):
@@ -578,6 +591,7 @@ def _transform_stage(
                         stage,
                         side.sf_words,
                         side.sf_stage_words,
+                        128 * (side.bk // 64),
                         tail,
                     )
                     for item in range((pairs + threads - 1) // threads)
