@@ -229,6 +229,33 @@ def test_nibble_linear(block_sizes: list[int], warps: int, stages: int) -> None:
 
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((9, 0))
+def test_int8_default_is_four_warps_at_one_stage() -> None:
+    """The promoted default of an int8 program: four warps at one stage on
+    the largest root tile whose fragments fit four warps, the wider last
+    axis first among equal areas -- [64, 128] here (128x128 needs eight
+    warps; 128x64 has the same area)."""
+    if torch.cuda.get_device_capability() not in {(9, 0), (10, 0), (10, 3), (12, 0)}:
+        pytest.skip("int8 programs are promoted on sm90, sm100, sm103 and sm120")
+    args = _nibble_operands(256, 384, 1024)
+    bound = helion.kernel(
+        nibble_linear,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    ).bind(args)
+    config = dict(bound.config_spec.default_config())
+    assert config["cute_mma_dag"] == "warp", config
+    assert config["block_sizes"] == [64, 128], config
+    assert config["cute_mma_dag_warps"] == 4, config
+    assert config["cute_mma_dag_stages"] == 1, config
+    torch.testing.assert_close(
+        bound(*args).cpu(), nibble_reference(*args), rtol=0, atol=0
+    )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
 def test_nibble_linear_one_row() -> None:
     """M = 1: the activation tile's rows dim has unit extent, which the
     tensor map drops (``_tma_dims``), so that tile keeps its packets while

@@ -52,6 +52,16 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
     priority = 5
     promote_seed_to_default = True
     PROMOTE_TARGETS = (("cuda", "sm100"), ("cuda", "sm103"))
+    # A program of int8 dots otherwise runs the generic lowering (the warp
+    # INT8 atom one 16x8x32 instruction per tile step, or the scalar int32
+    # sum): its register-MMA seed is the default on the targets with TMA
+    # (the seeds' loads) that the lowering was validated on.
+    INT8_PROMOTE_TARGETS = (
+        ("cuda", "sm90"),
+        ("cuda", "sm100"),
+        ("cuda", "sm103"),
+        ("cuda", "sm120"),
+    )
     CACHE_SPECIALIZATION_FACTS = frozenset({"input_tensor_metadata"})
     # A paged-attention kernel's facts also read the SM count
     # (``ConfigSpec.num_sm``): the partitions a persistent launch can run and
@@ -198,7 +208,50 @@ class CuteMmaDagHeuristic(AutotunerHeuristic):
             or env.config_spec.cute_flash_search_enabled
         ):
             return False
+        facts = env.config_spec.cute_mma_dag_facts
+        if facts is not None and facts.int8_dots:
+            from ....autotuner_heuristics.common import matches_hardware
+
+            return matches_hardware(
+                env, cls.INT8_PROMOTE_TARGETS
+            ) and cls._first_seed_runs(env, facts)
         return super().should_promote(env)
+
+    @classmethod
+    def _first_seed_runs(cls, env: CompileEnvironment, facts: CuteMmaDagFacts) -> bool:
+        """Whether the seed that would become the default passes
+        ``mma_dag_config_reason``: an int8 program whose seeds the mode cannot
+        run (a partial K trip no operand pass masks) keeps the generic
+        lowering as its default."""
+        from ...cute_mma_dag import mma_dag_config_reason
+
+        planner = MmaDagSeedPlanner(
+            facts, env.config_spec, occupancy_key=MIN_BLOCKS_KEY
+        )
+        ranked = planner.ranked()
+        if not ranked:
+            return False
+        seed = ranked[0]
+        knobs: dict[str, str] = {}
+        if seed.epilogue is not None:
+            knobs["epilogue"] = seed.epilogue
+        if seed.lookahead is not None:
+            knobs["lookahead"] = seed.lookahead
+        return (
+            mma_dag_config_reason(
+                facts,
+                seed.sizes,
+                seed.warps,
+                seed.stages,
+                seed.mode,
+                derived=seed.derived,
+                aux=seed.aux,
+                persistent=bool(seed.persistent),
+                pass_warps=seed.pass_warps,
+                **knobs,
+            )
+            is None
+        )
 
     @classmethod
     def get_seed_configs(

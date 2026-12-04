@@ -2530,6 +2530,9 @@ class CuteMmaDagFacts:
     # Loop axes whose last trip may be partial (a block that does not divide
     # a static extent): ``ragged_loop_axes``.
     ragged_loop_axes: frozenset[int] = frozenset()
+    # Some dot multiplies int8 operands (the warp INT8 MMA): the lowering is
+    # the autotune-off default on more targets than the floating dots'.
+    int8_dots: bool = False
     # The loop nest (``TileFacts.frame`` indexes it); one innermost loop
     # with no nesting is the single-loop shape.
     loops: tuple[LoopFacts, ...] = (LoopFacts(-1, True),)
@@ -9638,6 +9641,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
             for operand in (dot.a, dot.b)
         ),
         ragged_loop_axes=ragged_loop_axes(program),
+        int8_dots=any(dot.a.dtype == torch.int8 for dot in program.dots),
         tcgen05=tcgen05_facts(program),
         live=mma_dag_live_slots(program),
         edges=mma_dag_frag_edges(program),
