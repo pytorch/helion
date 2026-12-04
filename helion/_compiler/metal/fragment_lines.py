@@ -18,9 +18,10 @@ layout would need the result materialized:
 - an element-wise op of lines, values an element recomputes over the rows
   and 0-d values is a line, computed per slot;
 - a loop carry whose value in the loop is a line is one: it starts from a
-  seed (a constant fill, or a value recomputed over the rows), written into
-  its slots before the loop (``_frag_line_seed``), and is a line only
-  whole, its values in and after the loop all lines;
+  seed (a constant fill, a value recomputed over the rows, or an earlier
+  loop's line), written into its slots before the loop
+  (``_frag_line_seed``), and is a line only whole, its values in and after
+  the loop all lines;
 - an element loop reads a line in place, at its element's slot: an
   accumulator's update (``acc * alpha[:, None]``), an epilogue (``acc /
   l_i[:, None]``), a reduction's input (``exp(s - m[:, None])``);
@@ -164,9 +165,9 @@ def _frag_hold(value: torch.Tensor) -> torch.Tensor:
 
 @_decorators.api()
 def _frag_line_seed(value: torch.Tensor) -> torch.Tensor:
-    """The seed of a loop-carried line: ``value``, a constant fill or a
-    value recomputed over the rows, written into the line's slots before
-    the loop."""
+    """The seed of a loop-carried line: ``value``, a constant fill, a value
+    recomputed over the rows or an earlier loop's line, written into the
+    line's slots before the loop."""
     raise AssertionError("this should never be called")
 
 
@@ -244,14 +245,34 @@ def _line_reduction(node: Node, group: MppGroup, rows: _Rows) -> bool:
 
 def _seed_ok(arg: object, rows: _Rows) -> bool:
     """Whether a loop-carried line can start from ``arg``: a fill (an
-    infinity too: a running max starts from -inf), or a value an element
-    recomputes over the rows."""
+    infinity too: a running max starts from -inf), a value an element
+    recomputes over the rows, or another loop's line after it
+    (:func:`_line_seed`)."""
     if not isinstance(arg, torch.fx.Node):
         return False
     if arg.target in (full, torch.ops.aten.full.default):
         fill = arg.args[1]
         return isinstance(fill, (int, float)) and not math.isnan(fill)
-    return rows.over_rows(arg.meta.get("val")) and rows.recomputed(arg)
+    if not rows.over_rows(arg.meta.get("val")):
+        return False
+    return rows.recomputed(arg) or _line_seed(arg)
+
+
+def _line_seed(arg: Node) -> bool:
+    """Whether ``arg``, a carry's seed, is the value an earlier loop gives
+    back (the merge after it): attention's running max and sum over two
+    key ranges in turn.  It seeds a line only while that loop's carry is
+    one (:meth:`_LinePlanner._prune`), read at each slot
+    (``_frag_line_seed``)."""
+    if arg.target is not _tracing_ops._phi:
+        return False
+    out = arg.args[1]
+    return (
+        isinstance(out, Node)
+        and out.target is operator.getitem
+        and isinstance(loop := out.args[0], Node)
+        and _tracing_ops.is_for_loop_target(loop.target)
+    )
 
 
 class _Carried:
@@ -453,6 +474,9 @@ class _LinePlanner:
                 continue
             if u.op == "output" and c.exit() is n and n.graph is c.placeholder.graph:
                 return True
+            if u is c.loop and c.arg is n:
+                # A later loop's carry starts from this line.
+                return True
         return False
 
     def _prune(self) -> None:
@@ -469,6 +493,9 @@ class _LinePlanner:
             for c in self.carried:
                 carry = {*_aliases(c.placeholder), c.out, *_aliases(c.phi)}
                 whole = carry <= self.lines and c.exit() in self.lines
+                if _line_seed(c.arg) and c.arg not in self.lines:
+                    # An earlier loop's value that is no line seeds none.
+                    whole = False
                 if not whole and carry & self.lines:
                     self.lines -= carry
                     changed = True
