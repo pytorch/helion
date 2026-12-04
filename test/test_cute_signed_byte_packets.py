@@ -200,7 +200,9 @@ class _BindingFacts:
     def tensor_input_source(self, tensor: torch.Tensor) -> object:
         return self.source if tensor is self.tensor else None
 
-    def tensor_alignment_owner(self, tensor: torch.Tensor) -> tuple[object, int] | None:
+    def tensor_alignment_owner(
+        self, tensor: torch.Tensor, *, symbolic_sizes: bool = False
+    ) -> tuple[object, int] | None:
         source = self.tensor_input_source(tensor)
         return None if source is None else (source, 0)
 

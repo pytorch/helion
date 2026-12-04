@@ -4226,6 +4226,7 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
                         compiler_seed_specialization_facts(
                             self.env.backend_name,
                             self.config_spec.autotuner_heuristics,
+                            self.env,
                         )
                         | self.env.compiler_fact_specialization_facts,
                         self.settings.persistent_reserved_sms,

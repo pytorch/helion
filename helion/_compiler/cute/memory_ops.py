@@ -733,7 +733,11 @@ def tensor_has_specialized_stride_multiple(
 
 
 def cute_tensor_base_is_aligned(
-    env: CompileEnvironment, tensor: torch.Tensor, alignment: int
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    alignment: int,
+    *,
+    symbolic_sizes: bool = False,
 ) -> bool:
     """Whether ``tensor``'s base pointer is a multiple of ``alignment`` bytes.
 
@@ -746,7 +750,8 @@ def cute_tensor_base_is_aligned(
     strides are a dynamic graph's placeholders
     (``CompileEnvironment.traced_strides_hold``): every packet admitted on
     this proof also reads them (the unit lane stride, the other strides'
-    residues).
+    residues).  ``symbolic_sizes`` also admits a view with symbolic sizes
+    (``CompileEnvironment.tensor_alignment_owner``).
     """
     if (
         alignment <= 0
@@ -754,7 +759,7 @@ def cute_tensor_base_is_aligned(
         or not env.traced_strides_hold(tensor)
     ):
         return False
-    owner = env.tensor_alignment_owner(tensor)
+    owner = env.tensor_alignment_owner(tensor, symbolic_sizes=symbolic_sizes)
     if owner is not None:
         if not env.input_residues_hold_modulo(alignment):
             return False

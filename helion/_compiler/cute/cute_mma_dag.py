@@ -1524,6 +1524,17 @@ class Axis:
     # is not a row the owner takes (``mma_dag_takes_row``) is computed over
     # its padded row (``mma_dag_padded_row``): a K of 49 has size 64.
     size: int | None = None
+    # A root axis whose extent is a runtime size (a dynamic-shape kernel's
+    # ``M``): ``extent`` is then the binding's size hint, which only the
+    # heuristics read; every tile may be the partial last one, so the warp
+    # path predicates the axis against the runtime extent
+    # (``MmaDagEmitter.axis_extent``) and no block divides it.
+    dynamic: bool = False
+
+    def divides(self, block: int) -> bool:
+        """Whether ``block`` divides the extent in every call (never for a
+        dynamic extent)."""
+        return not self.dynamic and self.extent % block == 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2403,6 +2414,13 @@ class AxisFacts:
     # divide the extent (``tail_root_axes``): the smallest such block (0:
     # whole tiles only, unless ``ragged``).
     tail: int = 0
+    # A runtime extent (``Axis.dynamic``): ``extent`` is a size hint.
+    dynamic: bool = False
+
+    def divides(self, block: int) -> bool:
+        """Whether ``block`` divides the extent in every call (never for a
+        dynamic extent)."""
+        return not self.dynamic and self.extent % block == 0
 
     @property
     def tunable(self) -> bool:
@@ -2936,7 +2954,7 @@ class MmaDagPlan:
             return axis.size is not None and axis.size != axis.extent
         return (
             axis.kind == AXIS_ROOT
-            and (block != self.size(axis) or axis.extent % block != 0)
+            and (block != self.size(axis) or not axis.divides(block))
         ) or (axis.kind == AXIS_LOOP and axis.extent % block != 0)
 
     def slot_shape(self, slot: int) -> tuple[int, int]:
@@ -4112,6 +4130,12 @@ def mma_dag_config_reason(
     ``cute_mma_dag_pass_warps`` schedule (``mma`` adds the streamed loops'
     ``ready`` barriers and needs their accumulators in tensor memory).
     """
+    if any(axis.dynamic for axis in facts.axes) and (
+        mode != MMA_DAG_WARP or persistent or pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
+    ):
+        # The persistent and tensor-memory schedules count their work items
+        # from the extents; a runtime extent is predicated per CTA tile.
+        return Reason("a runtime extent runs only on the warp path's flat grid")
     if facts.native_s2f6_operands and pass_warps not in MMA_DAG_ATTENTION_PASS_WARPS:
         return Reason(
             "native S2F6 operands require the proved attention transport",
@@ -4166,7 +4190,7 @@ def mma_dag_config_reason(
                 f"{axis.min_block}: each CTA must start at a whole move along "
                 "this contiguous dim"
             )
-        if axis.kind in (AXIS_ROOT, AXIS_LOOP) and axis.extent % size:
+        if axis.kind in (AXIS_ROOT, AXIS_LOOP) and not axis.divides(size):
             # A root tile past its extent (a 16-row MMA atom over M = 8)
             # runs on the warp path where the emitter predicates the ragged
             # rows; the tensor-memory renderers keep whole tiles.
@@ -4174,6 +4198,7 @@ def mma_dag_config_reason(
             attention_padding = (
                 pass_warps in MMA_DAG_ATTENTION_PASS_WARPS
                 and attention is not None
+                and not axis.dynamic
                 and index == attention.query_axis
                 and axis.extent == attention.query_rows
                 and size == attention.query_block
@@ -4222,6 +4247,11 @@ def mma_dag_config_reason(
                 and not ((axis.ragged or tail) and mode == MMA_DAG_WARP)
                 and not (bounded and mode == MMA_DAG_WARP)
             ):
+                if axis.dynamic:
+                    return Reason(
+                        f"the runtime extent of tile axis {axis.block_id} needs "
+                        "the warp path's predication of a partial last tile"
+                    )
                 return Reason(
                     f"block size {size} must divide the extent {axis.extent} of tile axis {axis.block_id}"
                 )
@@ -4833,7 +4863,16 @@ def mma_dag_seed_ladder(axis: AxisFacts) -> list[int]:
     """The seed tiles of a tunable axis: the ladder's divisors of the
     extent and, for an axis that may run ragged, the smallest ladder tile
     covering the extent (a 16-row atom over M = 8, 32 over 24: the padded
-    rows cost MMA work the tensor core does not notice at these sizes)."""
+    rows cost MMA work the tensor core does not notice at these sizes).  A
+    runtime extent (``AxisFacts.dynamic``) takes the ladder's tiles up to the
+    one covering its size hint: every tile is predicated there, and no
+    divisor of the hint holds for the other sizes."""
+    if axis.dynamic:
+        return [
+            tile
+            for tile in MMA_DAG_TILE_LADDER
+            if tile < 2 * axis.extent or tile == MMA_DAG_TILE_LADDER[0]
+        ]
     ladder = [tile for tile in MMA_DAG_TILE_LADDER if axis.extent % tile == 0]
     if axis.ragged:
         padded = next(
@@ -5721,6 +5760,9 @@ class _Matcher:
     ) -> None:
         self.resolve_block_size = resolve_block_size
         self.graphs = graphs
+        # Some access stride is a trace literal no binding fact keys without
+        # exact input metadata (``_ordinary_access``).
+        self.unkeyed_strides = False
         self.axes: dict[int, Axis] = {}
         self.axis_list: list[Axis] = []
         self.mapped_accesses: dict[Node, Access] = {}
@@ -5814,10 +5856,14 @@ class _Matcher:
                     loop = self.loop_blocks[block_id]
                 else:
                     raise _NotMine
+            dynamic = False
             if kind == AXIS_LOOP:
                 extent = self.loop_axis_extent(block_id, info.size)
             else:
                 extent = self.static_int(info.size)
+                if extent is None and kind == AXIS_ROOT:
+                    extent = self.dynamic_root_extent(block_id, info.size)
+                    dynamic = extent is not None
             if extent is None or extent <= 0:
                 raise _NotMine
             size = (
@@ -5832,10 +5878,50 @@ class _Matcher:
             # A ragged static loop (``size`` does not divide ``extent``) runs
             # a partial last trip under a constant bound (``_loop``); a dot
             # over it masks the positions past the extent.
-            axis = Axis(len(self.axis_list), block_id, kind, extent, loop, size)
+            axis = Axis(
+                len(self.axis_list), block_id, kind, extent, loop, size, dynamic
+            )
             self.axes[block_id] = axis
             self.axis_list.append(axis)
         return axis
+
+    def dynamic_root_extent(self, block_id: int, size: object) -> int | None:
+        """The size hint of a root axis whose extent is a runtime size: a
+        dynamic-shape kernel's tensor dim (``codes.size(0)`` under
+        ``static_shapes=False``), an expression in input sizes alone.  The
+        axis is then ``Axis.dynamic``.  None for anything else (a fixed root
+        tile, an extent reading a block size or a tile coordinate)."""
+        from ..host_function import HostFunction
+
+        if not isinstance(size, torch.SymInt) or isinstance(
+            self.env.block_sizes[block_id].block_size_source, FixedBlockSizeSource
+        ):
+            return None
+        expr = self.env.specialize_expr(self.env.shape_env.replace(size._sympy_()))
+        if not expr.free_symbols:
+            return None
+        expr_to_origin = HostFunction.current().expr_to_origin
+        for symbol in expr.free_symbols:
+            info = expr_to_origin.get(cast("sympy.Symbol", symbol))
+            # Host values only (input sizes, scalar arguments): never a block
+            # size, a tile coordinate or a device value.
+            if info is None or not info.origin.is_host():
+                return None
+        hint = self.env.size_hint(size)
+        return hint if hint > 0 else None
+
+    def spans_axis(self, axis: Axis, size: object, extent: int | None) -> bool:
+        """Whether a tensor dim of ``size`` (``extent`` when static) spans the
+        extent of ``axis``: the same literal, or for a dynamic root axis a
+        runtime size.  A tile of a dynamic axis is read and written only
+        below the axis' runtime extent, as Helion's ``x[tile]`` is masked by
+        the tile's range, not by ``x``'s size: under ``static_shapes=False``
+        each input dim has its own size symbol (the activation's codes and
+        scales each their own ``M``), and the tensor must hold the tile's
+        range as it must for any Helion kernel."""
+        if axis.dynamic:
+            return extent is None and isinstance(size, torch.SymInt)
+        return extent is not None and extent == axis.extent
 
     def loop_axis_extent(self, block_id: int, size: object) -> int | None:
         """The static extent a tile loop's axis walks: its ``hl.tile`` bound
@@ -5884,7 +5970,9 @@ class _Matcher:
             if axis.kind == AXIS_LEAD:
                 largest[symbol] = sympy.Integer(axis.extent - 1)
                 placeholders[symbol] = bound_symbol(BOUND_ID, axis.index)
-            elif axis.kind == AXIS_ROOT:
+            elif axis.kind == AXIS_ROOT and not axis.dynamic:
+                # (A loop bound that reads the tiles of a runtime extent has
+                # no static largest value.)
                 block = self.env.block_sizes[axis.block_id].symbol()
                 ones[block] = sympy.Integer(1)
                 if isinstance(origin, TileIdOrigin):
@@ -6198,7 +6286,8 @@ class _Matcher:
         elif isinstance(offset, int) and not isinstance(offset, bool):
             offset = sympy.Integer(offset)
         expr, loops = self.uniform_sym(offset)
-        if loops or extent is None:
+        if loops or extent is None or axis.dynamic:
+            # (A runtime extent has no static bound to keep the tiles in.)
             raise _NotMine
         expr_to_origin = HostFunction.current().expr_to_origin
         symbols = sorted(expr.free_symbols, key=str)
@@ -6581,10 +6670,19 @@ class _Matcher:
         if fake.ndim != len(indices):
             raise _NotMine
         strides: list[int] = []
-        for stride in fake.stride():
+        for dim, stride in enumerate(fake.stride()):
+            known = self.env.known_stride(fake, dim)
             static = self.static_int(stride)
             if static is None:
+                # A dynamic-shape kernel's stride the kernel specializes
+                # (``hl.specialize(x.stride(d))``), or one its wrapper fixes.
+                static = known
+            if static is None:
                 raise _NotMine
+            if known != static:
+                # A trace literal (a contiguous dynamic input's size-derived
+                # stride) that only exact input metadata keys (``match``).
+                self.unkeyed_strides = True
             strides.append(static)
         value = node.meta.get("val") if is_load else node.args[2]
         value_fake = (
@@ -6670,7 +6768,7 @@ class _Matcher:
                     offset = self.tile_offset(
                         tile.offset, axis, extent, strides[dim], fake.dtype.itemsize
                     )
-                elif extent is None or extent != axis.extent:
+                elif not self.spans_axis(axis, fake.shape[dim], extent):
                     raise _NotMine
                 subscripts.append(Subscript("axis", axis, offset=offset))
                 dims.append(axis)
@@ -7599,9 +7697,15 @@ class _Matcher:
 
     def match(self) -> MmaDagProgram | None:
         try:
-            return self._match()
+            program = self._match()
         except _NotMine:
             return None
+        if self.unkeyed_strides and any(axis.dynamic for axis in self.axis_list):
+            # A runtime extent keys no exact input metadata (the DAG
+            # heuristic's ``seed_specialization_facts``): a stride the program
+            # bakes in must be one every call has (``known_stride``).
+            return None
+        return program
 
     def _number(self, graph: GraphInfo, counter: itertools.count[int]) -> None:
         """Program order of every node: a loop body is numbered at its
@@ -9456,7 +9560,12 @@ def ragged_root_axes(
                 )
                 if stride == 1
                 and (
-                    (not include_dividing and axis.extent % MMA_DAG_TILE_LADDER[0] == 0)
+                    # A runtime extent: no whole-move proof of its last tile.
+                    axis.dynamic
+                    or (
+                        not include_dividing
+                        and axis.extent % MMA_DAG_TILE_LADDER[0] == 0
+                    )
                     or (axis.extent * access.dtype.itemsize) % granule
                 )
             )
@@ -9719,6 +9828,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 a.size,
                 min_blocks.get(a.index, 1),
                 tails.get(a.index, 0),
+                a.dynamic,
             )
             for a in program.axes
         ),
@@ -9958,7 +10068,7 @@ def async_tile_reason(
     es = load.dtype.itemsize
     if load.tile_dim_strides[cols_pos] != 1:
         return "the tile columns are not contiguous"
-    if not cute_tensor_base_is_aligned(env, load.fake, 16):
+    if not cute_tensor_base_is_aligned(env, load.fake, 16, symbolic_sizes=True):
         return "the tensor base is not provably 16-byte aligned"
     for stride in load.strides:
         if stride != 1 and (stride * es) % 16:
@@ -9977,7 +10087,7 @@ def staged_store_reason(env: CompileEnvironment, store: Store, bn: int) -> str |
     es = access.dtype.itemsize
     if access.tile_dim_strides[1] != 1 or (bn * es) % 16:
         return "the stored rows must be contiguous whole packets"
-    if not cute_tensor_base_is_aligned(env, access.fake, 16):
+    if not cute_tensor_base_is_aligned(env, access.fake, 16, symbolic_sizes=True):
         return "the tensor base is not provably 16-byte aligned"
     for stride in access.strides:
         if stride != 1 and (stride * es) % 16:
@@ -10801,7 +10911,7 @@ def aux_run_reason(env: CompileEnvironment, access: Access) -> str | None:
     es = access.dtype.itemsize
     if access.tile_dim_strides[0] != 1:
         return "the vector is not contiguous"
-    if not cute_tensor_base_is_aligned(env, access.fake, 16):
+    if not cute_tensor_base_is_aligned(env, access.fake, 16, symbolic_sizes=True):
         return "the tensor base is not provably 16-byte aligned"
     for stride in access.strides:
         if stride != 1 and (stride * es) % 16:
