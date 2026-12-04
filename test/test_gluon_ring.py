@@ -18,6 +18,7 @@ if _get_backend() != "triton":
 
 import triton
 import triton.language as tl
+from triton.runtime.jit import JITFunction
 
 import helion
 from helion._compat import gluon_api_available
@@ -505,6 +506,50 @@ def viewprefetch_copy(w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def rowprefetch_copy(w: torch.Tensor) -> torch.Tensor:
+    """Prefetch ``w`` a row tile at a time (one bulk prefetch per row of the
+    tile: its operand has the tile's rows as elements), then copy ``w``."""
+    out = torch.empty_like(w)
+    for tile_r in hl.tile(w.size(0)):
+        hl.prefetch(w, [tile_r, slice(None)])
+    for tile_m, tile_n in hl.tile(w.size()):
+        out[tile_m, tile_n] = w[tile_m, tile_n]
+    return out
+
+
+def _prefetch_layouts(ttgir: str) -> list[tuple[str, list[int]]]:
+    """Each bulk prefetch's pointer operand in ``ttgir``: its layout and warp
+    bases, the element each warp-id bit moves to (0: that bit's warps hold
+    copies)."""
+    layouts = dict(re.findall(r"^(#\w+) = (#ttg\.\w+<.*>)$", ttgir, re.MULTILINE))
+    bases = []
+    for line in ttgir.splitlines():
+        if "cp.async.bulk.prefetch.L2" not in line:
+            continue
+        rows, name = re.search(r"tensor<(\d+)x!tt\.ptr<\w+>, (#\w+)>", line).groups()
+        layout = layouts[name]
+        if layout.startswith("#ttg.linear"):
+            warp = re.search(r"warp = \[(.*?)\], block", layout).group(1)
+            bases.append((layout, [int(b) for b in re.findall(r"\[(\d+)\]", warp)]))
+        else:  # a 1-D blocked layout: warp bit i moves spt * lanes * 2**i elements
+            spt, lanes, warps = (
+                int(re.search(rf"{key} = \[(\d+)\]", layout).group(1))
+                for key in ("sizePerThread", "threadsPerWarp", "warpsPerCTA")
+            )
+            step = spt * lanes
+            bases.append(
+                (
+                    layout,
+                    [
+                        step << i if step << i < int(rows) else 0
+                        for i in range(warps.bit_length() - 1)
+                    ],
+                )
+            )
+    return bases
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def boxprefetch_copy(w: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
     """Prefetch ``wp`` (a view of ``w``) one leading index at a time, then copy
     ``w``: how a prefetch lowers, without a ring or a dot."""
@@ -772,6 +817,31 @@ if gluon_api_available():
 
 
 class TestGluonRing(TestCase):
+    @skipIfRefEager("checks the compiled layouts")
+    @skipUnlessGluon()
+    def test_prefetch_operand_repeats_no_row_across_warps(self) -> None:
+        """A bulk prefetch issues once per element of its operand, from every
+        thread holding it; a warp merges its lanes' equal elements, warps do not.
+        A row tile smaller than the warps' threads therefore keeps its copies in
+        lanes of one warp (no warp-id bit is a copy), and a tile of 128 rows (one
+        a thread) keeps Triton's default layout."""
+        w = torch.randn([256, 512], device=DEVICE, dtype=torch.bfloat16)
+        for rows in (16, 64, 128):
+            with self.subTest(rows=rows):
+                fn = rowprefetch_copy.bind((w,)).compile_config(
+                    helion.Config(block_sizes=[rows, 32, 128], num_warps=4)
+                )
+                torch.testing.assert_close(fn(w), w, rtol=0, atol=0)
+                jit = next(
+                    v for v in fn.__globals__.values() if isinstance(v, JITFunction)
+                )
+                (compiled,) = jit.device_caches[w.device.index][0].values()
+                ((layout, bases),) = _prefetch_layouts(compiled.asm["ttgir"])
+                self.assertEqual(len(bases), 2)
+                self.assertNotIn(0, bases)
+                if rows == 128:
+                    self.assertTrue(layout.startswith("#ttg.blocked"), layout)
+
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
     def test_trigger_between_roots_in_a_ring(self) -> None:
