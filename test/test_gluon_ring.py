@@ -2666,7 +2666,8 @@ class TestGluonRing(TestCase):
             for node in ast.walk(body)
             if isinstance(node, ast.If)
             and any(
-                isinstance(s, ast.For) and "w_desc" in ast.unparse(s) for s in node.body
+                isinstance(s, ast.For) and "out_desc" in ast.unparse(s)
+                for s in node.body
             )
         )
         steps = {
@@ -2692,6 +2693,27 @@ class TestGluonRing(TestCase):
         ]
         self.assertEqual(len(first), 1)
         self.assertIn("root_barrier_wait", ast.unparse(first[0]))
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_guarded_branch_load_streams_through_the_ring(self) -> None:
+        """A load into a name only the guarded branch binds is not an output
+        of the branch: it stays the dot's operand, streamed by the ring."""
+        x = torch.randn([64, 64], device=DEVICE, dtype=torch.float32)
+        w = torch.randn([64, 64], device=DEVICE, dtype=torch.bfloat16)
+        rows = torch.tensor([16], device=DEVICE, dtype=torch.int32)
+        code, (_, out, _) = code_and_output(
+            live_barrier_chain,
+            (x, w, rows),
+            **RING,
+            block_sizes=[32, 32, 32, 32],
+            cross_loop_pipeline="static",
+        )
+        expected = w.float() @ (x + 1).to(torch.bfloat16).float()
+        expected[16:] = 0
+        torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-3)
+        self.assertIn("ring_descriptor(w,", code)
+        self.assertNotIn("load_tensor_descriptor(w_desc", code)
 
 
 if __name__ == "__main__":
