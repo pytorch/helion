@@ -2547,7 +2547,6 @@ class CuteBackend(Backend):
             return ScalarFragmentAssertionLowering(node)
         if node.target is torch.ops.aten.sort.stable:
             # CuTe's rank/fragment sorting already breaks ties by input index.
-            # Keep other backends' existing Inductor stable-sort lowering.
             return sort_lowering
         if (lowering := super().pre_inductor_lowering(node)) is not None:
             return lowering

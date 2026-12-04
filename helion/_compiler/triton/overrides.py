@@ -19,6 +19,7 @@ from ..device_function import DeviceFunction
 from ..device_function import find_block_size_symbols
 from ..host_function import HostFunction
 from ..inductor_lowering_extra import keeps_negative_nan_literal
+from .backend import _FP8
 
 # Tile coordinates and metadata of a canonical, zero-origin traversal.
 _NON_NEGATIVE_TILE_FUNCS = frozenset(
@@ -164,6 +165,60 @@ _NEGATIVE_NAN_BITS = {
 }
 
 
+_COMPARES_WITH_A_NUMBER = frozenset(
+    getattr(torch.ops.aten, name).Scalar
+    for name in ("eq", "ne", "lt", "le", "gt", "ge")
+)
+
+
+def _is_the_operation(written: object, operation: object) -> bool:
+    """Whether ``written``, the operation that the tracer recorded for a node
+    (its ``original_aten``), is ``operation``.  By their schemas: the tracer
+    records a copy of the operation, and under some PyTorch builds a copy of
+    an operation is another object."""
+    return (
+        isinstance(written, torch._ops.OpOverload)
+        and isinstance(operation, torch._ops.OpOverload)
+        and written._schema == operation._schema
+    )
+
+
+def compared_fp8_number(value: bool | float, dtype: torch.dtype) -> float | None:
+    """The value to write, as an fp32 constant, for the number ``value`` that
+    the node being lowered compares a tensor of the fp8 ``dtype`` with, or
+    None when the constant is another one.
+
+    Eager converts the number to the tensor's dtype and compares that value:
+    0.3 is 0.3125, and the conversion saturates (1e9, and for
+    ``float8_e4m3fn``, which has no infinity, an infinity too, are 448.0).
+    The value is that conversion's, made by torch; fp32 holds it exactly.
+    Triton compiles a constant of an fp8 dtype only for a value that the
+    dtype holds, so the number itself could not be written.
+
+    Only for a compare that the kernel's author wrote.  A compare that a
+    decomposition wrote for another operation means the number as it is
+    (``torch.isposinf`` is ``x == inf``, and no ``float8_e4m3fn`` value is
+    an infinity): its node's ``original_aten`` is that operation, and it
+    keeps Inductor's constant.
+    """
+    node = V.current_node
+    if (
+        dtype not in _FP8
+        or not isinstance(node, torch.fx.Node)
+        or node.target not in _COMPARES_WITH_A_NUMBER
+        or not _is_the_operation(node.meta.get("original_aten"), node.target)
+    ):
+        return None
+    tensor = node.args[0]
+    compared = tensor.meta.get("val") if isinstance(tensor, torch.fx.Node) else None
+    if not isinstance(compared, torch.Tensor) or compared.dtype is not dtype:
+        return None
+    # On the CPU, whatever the default device is: the conversion is the
+    # host's, and a device that holds no values could not make it.
+    number = torch.tensor(value, dtype=torch.float64, device="cpu")
+    return number.to(dtype).to(torch.float32).item()
+
+
 class HelionTritonOverrides(TritonOverrides):
     """Helion Triton op overrides.
 
@@ -174,6 +229,9 @@ class HelionTritonOverrides(TritonOverrides):
     def _shaped_constant(
         value: bool | float, dtype: torch.dtype, shape: list[int]
     ) -> str:
+        number = compared_fp8_number(value, dtype)
+        if number is not None:
+            return TritonOverrides._shaped_constant(number, torch.float32, shape)
         # Like -0.0 (handled by Inductor), a negative NaN reaches Triton
         # unsigned, and copysign(x, -nan) reads the sign.
         triton_type = triton_compute_type(dtype)

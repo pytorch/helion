@@ -209,6 +209,36 @@ class HandlerOpOverrides:
     def abs(self, handler: GenerateASTFromInductor, x: object) -> str | None:
         return None
 
+    def float_test(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        x: object,
+        dtype: torch.dtype | None,
+    ) -> str | None:
+        """The test ``name`` (``isnan``, ``isinf`` or ``signbit``) of the
+        value ``x``.  ``dtype`` is the dtype of the tensor that the node
+        being lowered tests when that node is ``torch.<name>`` itself, and
+        None when another node's lowering asks for the test of a value of
+        its own (``GenerateASTFromInductor.tested_dtype``)."""
+        return None
+
+    def compare(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        a: object,
+        b: object,
+        dtypes: frozenset[torch.dtype],
+    ) -> str | None:
+        """The compare ``name`` (``eq``, ``ne``, ``lt``, ``le``, ``gt``,
+        ``ge``) of the values ``a`` and ``b``.  ``dtypes`` holds the dtypes
+        of the tensors that the node being lowered compares when that node
+        is the compare itself, and is empty when another node's lowering
+        compares values of its own
+        (``GenerateASTFromInductor.compared_dtypes``)."""
+        return None
+
     def maximum(
         self, handler: GenerateASTFromInductor, a: object, b: object
     ) -> str | None:
