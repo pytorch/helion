@@ -12,6 +12,11 @@ shapes -- and :func:`cute_launch_descriptor` caches it on the kernel keyed
 on the identity of the plan list object (tests reassign the attribute on a
 live kernel).  The launch attributes read live: tests set them after the
 first use and ``_helion_cute_source_hash`` is assigned after module load.
+The descriptor also holds the element types that the kernel names for its
+tensors, which the launcher compares a launch's tensors with: the types of
+the plans, and those that a native module without a plan for its tensors
+states itself (``_helion_cute_compiled_dtypes``, read where the descriptor
+is built: the generated module assigns it where it defines the kernel).
 Leaf module: imports ``helion.exc`` and ``plan_facts`` only.
 """
 
@@ -299,6 +304,113 @@ def _staged_operands(
     return tuple(operands.items())
 
 
+# The wrapper plans whose MMA is built for an element type, with the two
+# operands it reads: a dense or grouped kernel's A/B plan and the two kinds of
+# the flat grouped template, which share its emitter.
+TCGEN05_OPERAND_PLAN_KINDS = frozenset(
+    {"tcgen05_ab_tma", "tcgen05_grouped_rna", "tcgen05_grouped_tma_rn"}
+)
+
+# The forward attention plans that name tensors and one element type
+# (``dtype``): the fused forward body, the row program, the small biased body,
+# the gated body and the gated row program. Each names its query, keys, values
+# and output, which are of that type. A plan names more tensors where its
+# kernel has them, and these are read as well: a tensor bias, which is of that
+# type; the log-sum-exp output, the row maxima and the ALiBi slopes, which are
+# FP32 for every kernel of these kinds; and the inputs of a row epilogue, each
+# with the type that the plan names for it (``epi_aux{i}_dtype``).
+ATTENTION_PLAN_KINDS = frozenset(
+    {
+        "helion_flash",
+        "helion_flash_row_mma",
+        "helion_small_biased_attention",
+        "helion_flash_gated",
+        "helion_flash_gated_row_mma",
+    }
+)
+
+# The backward attention plans, the fused kernels' and the row program's. Each
+# names nine tensors and one element type: the type of the query, the keys,
+# the values and the gradients of the output, of the keys and of the values.
+# The log-sum-exp, delta and the gradient of the query are FP32 for every
+# kernel of these kinds: a plan is written for no other types.
+ATTENTION_BACKWARD_PLAN_KINDS = frozenset(
+    {"helion_flash_bwd", "helion_flash_bwd_row_mma"}
+)
+
+
+def _compiled_dtypes(
+    plans: Sequence[dict[str, object]], stated: Mapping[int, str] | None
+) -> tuple[tuple[int, tuple[str, ...]], ...]:
+    """An argument's position with the element types that the kernel names
+    for it, as generated code names a tensor of each.
+
+    A plan that names a tensor argument and the element type its kernel was
+    compiled for is read here. Of the tcgen05 matmul family: an operand plan
+    names its two operands and the type the MMA reads them in (the MMA's own
+    name for FP32 operands, TFloat32, is the tensors' Float32), an output
+    descriptor its output and the type it is stored in (a static layout with
+    a tail in one direction has two descriptors of its output), the TensorMap
+    of an auxiliary input that input and the type it is loaded in. Of
+    attention: a plan of ``ATTENTION_PLAN_KINDS`` names its query, keys,
+    values and output and the type of the four (``dtype``), and where the
+    kernel has them a bias of that type, an FP32 log-sum-exp, row maxima and
+    slopes, and the inputs of a row epilogue, each with its own type; a plan
+    of ``ATTENTION_BACKWARD_PLAN_KINDS`` names six tensors of its type and
+    three that its kind takes in FP32. A plan of another kind names nothing
+    here.
+
+    ``stated`` is what a native module without a plan for its tensors states
+    of them itself (``_helion_cute_compiled_dtypes``: position to type), or
+    ``None``. Where two sources name one argument in two types, both are
+    kept: a launch may hold a tensor of either."""
+    compiled: dict[int, set[str]] = {}
+    for plan in plans:
+        kind = plan.get("kind")
+        if kind in TCGEN05_OPERAND_PLAN_KINDS:
+            operands = plan.get("input_dtype")
+            if operands == "cutlass.TFloat32":
+                operands = "cutlass.Float32"
+            named = [(plan.get("lhs_idx"), operands), (plan.get("rhs_idx"), operands)]
+        elif kind == "tcgen05_d_tma":
+            named = [(plan.get("d_idx"), plan.get("output_dtype"))]
+        elif kind == "tcgen05_aux_tma":
+            named = [(plan.get("c_idx"), plan.get("input_dtype"))]
+        elif kind in ATTENTION_PLAN_KINDS:
+            attention = plan.get("dtype")
+            named = [
+                (plan.get(key), attention)
+                for key in ("q_idx", "k_idx", "v_idx", "o_idx", "bias_idx")
+            ]
+            named += [
+                (plan.get(key), "cutlass.Float32")
+                for key in ("lse_idx", "row_max_idx", "alibi_idx")
+            ]
+            inputs = plan.get("epi_aux_count")
+            named += [
+                (plan.get(f"epi_aux{at}_idx"), plan.get(f"epi_aux{at}_dtype"))
+                for at in range(inputs if isinstance(inputs, int) else 0)
+            ]
+        elif kind in ATTENTION_BACKWARD_PLAN_KINDS:
+            attention = plan.get("dtype")
+            named = [
+                (plan.get(key), attention)
+                for key in ("q_idx", "k_idx", "v_idx", "do_idx", "dk_idx", "dv_idx")
+            ]
+            named += [
+                (plan.get(key), "cutlass.Float32")
+                for key in ("lse_idx", "delta_idx", "dq_idx")
+            ]
+        else:
+            continue
+        for index, dtype in named:
+            if isinstance(index, int) and isinstance(dtype, str):
+                compiled.setdefault(index, set()).add(dtype)
+    for index, dtype in (stated or {}).items():
+        compiled.setdefault(index, set()).add(dtype)
+    return tuple((index, tuple(sorted(dtypes))) for index, dtypes in compiled.items())
+
+
 def _singleton(
     plans: Sequence[dict[str, object]], kind: str, message: str
 ) -> dict[str, object] | None:
@@ -323,11 +435,16 @@ class CuteLaunchDescriptor:
     gdn_recurrence_plan: dict[str, object] | None
     alias_plan: dict[str, object] | None
     plans_bake_tensor_shapes: bool
+    # An argument's position with the element types that the kernel names for
+    # it: the launcher compares the tensors of a launch with them.
+    compiled_dtypes: tuple[tuple[int, tuple[str, ...]], ...]
     staged_operands: tuple[tuple[int, bool], ...]
     fastpath_excluded: bool
 
     @staticmethod
-    def of(plans_source: object) -> CuteLaunchDescriptor:
+    def of(
+        plans_source: object, stated_dtypes: Mapping[int, str] | None = None
+    ) -> CuteLaunchDescriptor:
         plans = tuple(
             cast("dict[str, object]", plan)
             for plan in (
@@ -373,6 +490,7 @@ class CuteLaunchDescriptor:
                 bool(plans)
                 and any(not wrapper_plan_bakes_tensor_shapes(plan) for plan in plans)
             ),
+            compiled_dtypes=_compiled_dtypes(plans, stated_dtypes),
             staged_operands=_staged_operands(plans),
             fastpath_excluded=any(
                 plan.get("kind") in FASTPATH_EXCLUDED_KINDS for plan in plans
@@ -387,7 +505,9 @@ def cute_launch_descriptor(cute_kernel: object) -> CuteLaunchDescriptor:
     cached = getattr(any_kernel, "_helion_cute_launch_descriptor", None)
     if isinstance(cached, CuteLaunchDescriptor) and cached.plans_source is plans_source:
         return cached
-    descriptor = CuteLaunchDescriptor.of(plans_source)
+    descriptor = CuteLaunchDescriptor.of(
+        plans_source, getattr(any_kernel, "_helion_cute_compiled_dtypes", None)
+    )
     with suppress(AttributeError, TypeError):
         any_kernel._helion_cute_launch_descriptor = descriptor
     return descriptor
