@@ -1483,9 +1483,10 @@ class HelionChoices(InductorChoices):
     def mix_order_reductions(
         node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        """Whether, with cuda_backend "helion", node1 and node2 reduce one
-        [x, r] array along both dims, over r at each x and over x at each r,
-        which HelionScheduling fuses into one kernel that reads the array once
+        """Whether, with cuda_backend "helion" before PyTorch 2.17,
+        helion.inductor fuses node1 and node2 itself: they reduce one [x, r]
+        array along both dims, over r at each x and over x at each r, which
+        HelionScheduling fuses into one kernel that reads the array once
         (codegen_mix_order_reduction()). RMSNorm's backward reads grad and x
         in its reduction over r, sum(grad * w * x, -1), and in its weight's
         gradient, sum(grad * x * rstd, 0), over x: unfused, the second reads
@@ -1501,21 +1502,17 @@ class HelionChoices(InductorChoices):
         (mix_order_split()). Neither node may already be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
-        (holds_reduction_prologue())."""
+        (holds_reduction_prologue()). helion.inductor takes such a pair in
+        can_fuse(), can_fuse_horizontal(), score_fusion() and HelionScheduling's
+        can_fuse_horizontal() and fuse(). From PyTorch 2.17 on, Inductor's
+        own fusion hooks take it, as they take Triton's (SIMDScheduling's
+        can_fuse(), InductorChoices' can_fuse_horizontal() and score_fusion(),
+        Scheduler.score_fusion_memory(), BaseScheduling.fuse()): its check
+        reads a feature that HelionScheduling declares and ends by asking the
+        scheduling for Helion's conditions (can_fuse_mix_order()), and this is
+        False."""
         if MIX_ORDER_REDUCTION is not None:
-            # Inductor's check, from PyTorch 2.17 on: it reads a feature that
-            # HelionScheduling declares and ends by asking the scheduling for
-            # Helion's conditions (can_fuse_mix_order()), which begin with
-            # mix_order_candidates(). The device and the backend are asked
-            # here so that a pair of Inductor's Triton kernels, on CUDA or
-            # on XPU, is never Helion's.
-            device = node1.get_device()
-            return (
-                device is not None
-                and device.type == "cuda"
-                and inductor_config.cuda_backend == "helion"
-                and MixOrderReduction.can_fuse(node1, node2)
-            )
+            return False
         if not HelionChoices.mix_order_candidates(node1, node2):
             return False
         # Inductor's check before that, whose gate on the Triton backend
@@ -1576,9 +1573,10 @@ class HelionChoices(InductorChoices):
         shared_data_score: int,
     ) -> bool:
         """InductorChoices.can_fuse(), which declines nodes that share no data
-        by its count: a mix-order pair (mix_order_reductions()) reads a common
-        buffer along different dims, which the count misses. It counts for the
-        pair the elements of its array, as Inductor counts its Triton pairs. A
+        by its count: a mix-order pair that helion.inductor fuses itself
+        (mix_order_reductions(), before PyTorch 2.17) reads a common buffer
+        along different dims, which the count misses. It counts for the pair
+        the elements of its array, as Inductor counts the pairs it fuses. A
         pointwise node and a reduction that access a buffer in different
         orders share no data either until the pointwise node is reindexed onto
         the reduction's loops (reindex_onto_reduction()). A pointwise node
@@ -1601,8 +1599,10 @@ class HelionChoices(InductorChoices):
         node2: BaseSchedulerNode,
         shared_data_score: int,
     ) -> bool:
-        """InductorChoices.can_fuse_horizontal(), and a mix-order pair
-        (mix_order_reductions()) whatever the data it shares."""
+        """InductorChoices.can_fuse_horizontal(), and a mix-order pair that
+        helion.inductor fuses itself (mix_order_reductions(), before PyTorch
+        2.17) whatever the data it shares, as Inductor takes the pairs it
+        fuses."""
         return HelionChoices.mix_order_reductions(
             node1, node2
         ) or InductorChoices.can_fuse_horizontal(
@@ -1613,15 +1613,14 @@ class HelionChoices(InductorChoices):
     def score_fusion(
         scheduler: Scheduler, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> Sortable:
-        """InductorChoices.score_fusion(), which ranks a mix-order pair
-        (mix_order_reductions()) by the elements of its array, as Inductor
-        ranks its Triton pairs (MixOrderReduction.get_fusion_score()), with
-        the template and node-type scores Inductor gives them. Before
-        PyTorch 2.17, where InductorChoices does not know the pair, its
-        buffer-overlap score stays the one InductorChoices computed, where
-        Inductor's score_fusion_memory() gives such a pair 0: it only breaks
-        ties of the memory score. From 2.17 on InductorChoices scores the
-        pair itself, with that 0, and the replacement changes nothing."""
+        """InductorChoices.score_fusion(), which ranks a mix-order pair that
+        helion.inductor fuses itself (mix_order_reductions(), before PyTorch
+        2.17) by the elements of its array, as Inductor ranks the pairs it
+        fuses (MixOrderReduction.get_fusion_score()), with the template and
+        node-type scores Inductor gives them. Its buffer-overlap score stays
+        the one InductorChoices computed, where Inductor's
+        score_fusion_memory() gives such a pair 0: it only breaks ties of the
+        memory score."""
         # InductorChoices.score_fusion() returns a FusionScore, typed Sortable.
         score = cast(
             "FusionScore", InductorChoices.score_fusion(scheduler, node1, node2)

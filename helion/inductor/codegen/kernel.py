@@ -47,6 +47,7 @@ from torch.utils._sympy.value_ranges import ValueRanges
 from torch.utils._sympy.value_ranges import bound_sympy
 
 from .. import config as helion_config
+from ..support import DTYPE_SHAPE_PROPAGATION
 from ..support import dot_rows_on_x
 from ..support import names_rdim
 from ..support import split_k_reduction
@@ -241,18 +242,25 @@ class HelionCSEProxy(CSEProxy):
             and number_constant(*args)
         ):
             kernel.numbers.add(result.name)
-        # CSEProxy propagates dtypes and shapes only for Inductor's own backends,
-        # not for cuda_backend "helion". Without shapes, softmax's sum
-        # broadcasts exp(x - max), a [tile_x, tile_r] value, as one without
-        # tile_r, and Helion fails on
+        if isinstance(result, CSEVariable):
+            cast("HelionKernel", self.kernel).note_predicate(name, args, result)
+        # CSEProxy propagates dtypes and shapes for a backend with the feature
+        # DTYPE_SHAPE_PROPAGATION, which HelionScheduling declares from PyTorch
+        # 2.17 on, for every op but masked and dot (HelionKernel types those).
+        # Before 2.17 it propagates them only for Inductor's own backends, not
+        # for cuda_backend "helion": they are filled in here.
+        # Without shapes, softmax's sum broadcasts exp(x - max), a
+        # [tile_x, tile_r] value, as one without tile_r, and Helion fails on
         #     tmp5 = tmp4.expand(tile_r)
         # with "expand: the requested shape has too few dimensions!". Without
         # dtypes, (x * 2 - 1).to(torch.uint8) skips the int16 step that wraps a
         # negative value as eager does (HelionOverrides.to_dtype), and every
         # store casts: out0[tile_x] = tmp4.to(torch.float32).
-        if isinstance(result, CSEVariable):
-            cast("HelionKernel", self.kernel).note_predicate(name, args, result)
-        if isinstance(result, CSEVariable) and name != "masked":
+        if (
+            DTYPE_SHAPE_PROPAGATION is None
+            and isinstance(result, CSEVariable)
+            and name != "masked"
+        ):
             if result.dtype is None:
                 dtype = getattr(DtypePropagationOpsHandler(), name)(*args, **kwargs)
                 # Its rules upcast as Inductor's upcast_compute_type() does, only
