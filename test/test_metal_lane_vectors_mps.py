@@ -14,6 +14,7 @@ import torch
 
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
@@ -61,6 +62,18 @@ class TestLaneVectorsMPS(unittest.TestCase):
                     self.assertIn("_helion_vload4_selected(load_run, x", msl)
                     self.assertIn("_helion_vstore4(out", msl)
                     torch.testing.assert_close(out, x * w, rtol=0, atol=0)
+
+    def test_integer_loads(self) -> None:
+        """int32 rows loaded four at a time: aligned to a vector, with a
+        ragged last run, and one element off a vector."""
+        for h, offset in ((1000, 0), (1001, 0), (1000, 1)):
+            with self.subTest(h=h, offset=offset):
+                x = _view(8, h, offset, torch.int32)
+                x.copy_(torch.randint(-99, 99, (8, h), device=DEVICE))
+                w = torch.randint(-99, 99, (h,), device=DEVICE, dtype=torch.int32)
+                out, _, msl = run_with_msl(lane_add_int_rows, (x, w), LANES_4)
+                self.assertIn("_helion_vload4_selected(load_run, x", msl)
+                torch.testing.assert_close(out, x + w, rtol=0, atol=0)
 
     def test_integer_rows(self) -> None:
         """Products truncated to int32 and int8, stored four at a time, into

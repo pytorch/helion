@@ -18438,19 +18438,43 @@ def scaled_k_rhs(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 def _spread_loops(msl: str) -> list[tuple[int, int, int, str]]:
-    """Each lane loop that starts at a thread index: its thread axis, extent,
-    step and body."""
+    """Each staging lane loop dealt over a thread axis
+    (``mpp_matmul._Replicas._deal``), with its thread axis, extent, thread
+    count and body: round robin, from the thread's index by the threads, or
+    in blocks of adjacent lanes, ``b`` per thread (``lane = tid * b +
+    lane_blk``), whose loads-first loop of loads alone, without a staging
+    write, is left out."""
+
+    def body(start: int) -> str:
+        end, depth = start, 1
+        while depth:
+            depth += {"{": 1, "}": -1}.get(msl[end], 0)
+            end += 1
+        return msl[start:end]
+
     loops = []
     for match in re.finditer(
         r"for \(int (\w*lane_\d+) = tid\[(\d)\]; \1 < (\d+); \1 \+= (\d+)\) \{", msl
     ):
-        end, depth = match.end(), 1
-        while depth:
-            depth += {"{": 1, "}": -1}.get(msl[end], 0)
-            end += 1
         axis, extent, step = (int(g) for g in match.groups()[1:])
-        loops.append((axis, extent, step, msl[match.end() : end]))
+        loops.append((axis, extent, step, body(match.end())))
+    for match in re.finditer(
+        r"for \(int (\w*lane_\d+)_blk = 0; \1_blk < (\d+); \1_blk \+= 1\) \{\s*"
+        r"auto \1 = \(\(static_cast<int>\(tid\[(\d)\]\) \* \2\) \+ \1_blk\);",
+        msl,
+    ):
+        b, axis = int(match.group(2)), int(match.group(3))
+        threads = re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)
+        assert threads is not None, msl
+        n = int(threads.group(1))
+        text = body(match.end())
+        if re.search(_STAGE_WRITE, text):
+            loops.append((axis, b * n, n, text))
     return loops
+
+
+#: A staging write's store, of one element or of four (a vector).
+_STAGE_WRITE = r"\{ (\*\(\(threadgroup vec<\w+, 4>\*\)&)?_mpp_(tile|seed)\w*\["
 
 
 def _assert_one_writer(case: unittest.TestCase, code: str, msl: str) -> None:
@@ -18471,7 +18495,7 @@ def _assert_one_writer(case: unittest.TestCase, code: str, msl: str) -> None:
             case.assertNotIn("_mpp_owner", body)
     else:
         case.assertFalse(loops)
-        case.assertRegex(msl, r"_mpp_owner\w*\)+ \{ _mpp_tile")
+        case.assertRegex(msl, r"_mpp_owner\w*\)+ " + _STAGE_WRITE)
 
 
 #: A staging write that an owner test pins, in a lane loop from 0.
@@ -18484,8 +18508,10 @@ _OWNED_LANES = (
 class TestMppStagingSpread(_MppCase):
     """A lane loop staging an operand that the threads of another block's
     axis all hold, whose writes an owner test gives the thread at 0 of that
-    axis, deals its lanes out over the axis instead: thread ``t`` runs lanes
-    ``t``, ``t + n``, ... and writes them without the owner test."""
+    axis, deals its lanes out over the axis instead: thread ``t`` runs its
+    share of the lanes (a block of adjacent lanes where their loads then go
+    first, else ``t``, ``t + n``, ...) and writes them without the owner
+    test."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -18496,7 +18522,7 @@ class TestMppStagingSpread(_MppCase):
         without an owner test; return its MSL position."""
         (loop,) = _spread_loops(msl)
         self.assertEqual(loop[:3], (axis, extent, _launch(code)[axis]))
-        self.assertRegex(loop[3], r"\{ _mpp_(tile|seed)\w*\[")
+        self.assertRegex(loop[3], _STAGE_WRITE)
         self.assertNotIn("_mpp_owner", loop[3])
         return msl.index(loop[3])
 
@@ -18678,12 +18704,15 @@ class TestMppStagingSpreadRule(unittest.TestCase):
     ``tid[2]``: which lane loops are dealt out over ``tid[0]``."""
 
     def _rewrite(
-        self, source: str, tg_size: tuple[int, int, int] = (8, 32, 1)
+        self,
+        source: str,
+        tg_size: tuple[int, int, int] = (8, 32, 1),
+        tensor_dtypes: dict[str, torch.dtype] | None = None,
     ) -> list[ast.stmt]:
         return mpp_matmul._run_lane_loops_once(
             ast.parse(source).body,
             set(),
-            {},
+            tensor_dtypes or {},
             frozenset({"_mpp_tile", "_mpp_tile_1"}),
             tg_size,
         )
@@ -18711,6 +18740,52 @@ class TestMppStagingSpreadRule(unittest.TestCase):
         self.assertEqual(
             self._lanes(_spread_body(), (2, 32, 1)),
             "for slice_lane_0 in range(tid[0], 16, 2):",
+        )
+
+    def test_blocks_where_loads_go_first(self) -> None:
+        """Lanes whose loads fit the wide lane arrays
+        (``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``) are dealt in blocks, their
+        loads issued first; lanes whose loads don't fit, or that bind a name
+        twice, stay round robin, as do the lanes of
+        :meth:`test_deals_lanes`, which load nothing."""
+        word = (
+            "w_0 = tl.load(x + (tid[1] * 64 + slice_lane_0), slice_lane_0 < 64,"
+            " other=0)"
+        )
+        stage = _SPREAD_STAGE.replace("16", "64")
+        dtypes = {"x": torch.int32, "y": torch.int32}
+
+        def text(*run: str) -> str:
+            out = self._rewrite(
+                _spread_body(run=run, extent="64"), tensor_dtypes=dtypes
+            )
+            return ast.unparse(ast.fix_missing_locations(ast.Module(out, [])))
+
+        # 8 lanes a thread, one int32 load: 32 bytes of lane arrays.
+        blocked = text(word, "v_1 = float(w_0) * 2.0", stage)
+        self.assertIn("for slice_lane_0_blk in range(8):", blocked)
+        self.assertIn(
+            "slice_lane_0 = static_cast(int, tid[0]) * 8 + slice_lane_0_blk", blocked
+        )
+        self.assertIn("_metal_lane_array('int', 8)", blocked)
+        # Two int32 loads: 64 bytes.
+        second = word.replace("w_0", "w_1").replace("x +", "y +")
+        self.assertIn(
+            "for slice_lane_0 in range(tid[0], 64, 8):",
+            text(word, second, "v_1 = float(w_0 + w_1) * 2.0", stage),
+        )
+        # A name bound twice before it is read, which ``_Replicas.spread``
+        # accepts.
+        index = "i_1 = tid[1] * 64 + slice_lane_0"
+        self.assertIn(
+            "for slice_lane_0 in range(tid[0], 64, 8):",
+            text(
+                index,
+                index,
+                word,
+                "v_1 = float(w_0)",
+                stage.replace("tid[1] * 64 + slice_lane_0,", "i_1,"),
+            ),
         )
 
     def test_uniform_inputs_deal_lanes(self) -> None:
@@ -19716,7 +19791,11 @@ class TestStagedMatmulSeedsRun(unittest.TestCase):
                     out.cpu().double(), ref, rtol=2e-2, atol=2e-1
                 )
                 self.assertIn("matmul2d_descriptor(256,", msl)
-                self.assertRegex(msl, r"for \(int lane_\d+ = tid\[0\];")
+                self.assertRegex(
+                    msl,
+                    r"for \(int lane_\d+ = tid\[0\];|"
+                    r"auto lane_\d+ = \(\(static_cast<int>\(tid\[0\]\) \* \d+\) \+ lane_\d+_blk\);",
+                )
 
 
 if __name__ == "__main__":

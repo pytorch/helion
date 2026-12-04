@@ -31,6 +31,7 @@ import functools
 import re
 from typing import TYPE_CHECKING
 from typing import Iterator
+from typing import cast
 
 from ... import exc
 from . import mpp_lines
@@ -259,6 +260,9 @@ class EmitState:
     #: (:func:`_emit_coop_run`): the last barrier made every write of them
     #: visible.
     tg_written: set[str] | None = dataclasses.field(default_factory=set)
+    #: The threadgroup tiles staging writes store four elements at a time
+    #: (:func:`_stage_runs`), which their declarations align to 16 bytes.
+    vector_tiles: set[str] = dataclasses.field(default_factory=set)
 
     #: Each register array's (a line's, a held value's) Metal element type,
     #: from its FX node's dtype (``fragment_lines.codegen_slot``); a line's
@@ -371,6 +375,119 @@ def _emit_tl_store(
         parts.append(f"{pad}{access} = {val_expr};")
 
 
+#: A staging write's call (``mpp_matmul.STAGE``).
+_STAGE_CALL = "_helion_mpp_stage"
+#: The tile element types a run of staging writes stores as one vector.
+_STAGE_VECTOR_TYPES = frozenset({"half", "float"})
+
+
+def _stage_runs(stmts: list[ast.stmt]) -> dict[int, list[ast.Call]]:
+    """Runs of four staging writes that store four consecutive elements of
+    one tile as one ``vec<T, 4>``, by their first statement's index: four
+    consecutive statements, each ``_helion_mpp_stage(tile, index, value,
+    pred, pinned)`` with one tile, predicate and pinned axes, a value cast to
+    the tile's ``half`` or ``float`` (``mpp_matmul._stage_writes``), and
+    indices ``base + c + r`` for ``r = 0 .. 3``, where ``c`` is a multiple of
+    four and every other term of ``base`` a product with a multiple of four
+    (the parts of a word, ``factor * k + r``, at a row of a tile of a
+    multiple of four columns): the first element is then 4-aligned in the
+    tile, which its declaration aligns to 16 bytes.  A thread's staging
+    writes of the parts of one value are such runs (an attention K or V tile
+    staged from packed 4-bit words, eight parts a word)."""
+    runs: dict[int, list[ast.Call]] = {}
+    i = 0
+    while i + 4 <= len(stmts):
+        calls = [_stage_call(stmts[i + r]) for r in range(4)]
+        if all(c is not None for c in calls) and _stage_run(
+            cast("list[ast.Call]", calls)
+        ):
+            runs[i] = cast("list[ast.Call]", calls)
+            i += 4
+        else:
+            i += 1
+    return runs
+
+
+def _stage_call(stmt: ast.stmt) -> ast.Call | None:
+    if (
+        isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and _is_call_to(stmt.value, _STAGE_CALL)
+        and len(stmt.value.args) == 5
+    ):
+        return stmt.value
+    return None
+
+
+def _stage_run(calls: list[ast.Call]) -> bool:
+    """Whether four staging writes form a run (:func:`_stage_runs`)."""
+    first = calls[0]
+    tile = first.args[0]
+    if not isinstance(tile, ast.Name):
+        return False
+    shared = [ast.dump(a) for a in (tile, first.args[3], first.args[4])]
+    types = {_cast_type(c.args[2]) for c in calls}
+    if len(types) != 1 or not types <= _STAGE_VECTOR_TYPES:
+        return False
+    offsets: list[int] = []
+    bases: set[tuple[str, ...]] = set()
+    for c in calls:
+        if [ast.dump(a) for a in (c.args[0], c.args[3], c.args[4])] != shared:
+            return False
+        terms = _sum_terms(c.args[1])
+        if terms is None:
+            return False
+        const = sum(cast("int", t.value) for t in terms if isinstance(t, ast.Constant))
+        rest = [t for t in terms if not isinstance(t, ast.Constant)]
+        if not all(_multiple_of(t, 4) for t in rest):
+            return False
+        offsets.append(const)
+        bases.add(tuple(sorted(ast.dump(t) for t in rest)))
+    return (
+        len(bases) == 1
+        and offsets[0] % 4 == 0
+        and offsets == [offsets[0] + r for r in range(4)]
+    )
+
+
+def _cast_type(value: ast.expr) -> str | None:
+    """``T`` of a value ``static_cast<T>(...)``."""
+    if (
+        isinstance(value, ast.Call)
+        and _is_call_to(value, "static_cast")
+        and len(value.args) == 2
+        and isinstance(value.args[0], ast.Name)
+    ):
+        return value.args[0].id
+    return None
+
+
+def _sum_terms(expr: ast.expr) -> list[ast.expr] | None:
+    """The terms of a sum (through ``+`` only), integer literals among them;
+    None for a sum with a non-integer literal."""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left, right = _sum_terms(expr.left), _sum_terms(expr.right)
+        return None if left is None or right is None else left + right
+    if isinstance(expr, ast.Constant) and type(expr.value) is not int:
+        return None
+    return [expr]
+
+
+def _multiple_of(term: ast.expr, n: int) -> bool:
+    """Whether *term* is evidently a multiple of *n*: a product with a
+    literal multiple of *n*, or such a literal."""
+    if isinstance(term, ast.Constant):
+        return type(term.value) is int and term.value % n == 0
+    return (
+        isinstance(term, ast.BinOp)
+        and isinstance(term.op, ast.Mult)
+        and any(
+            isinstance(x, ast.Constant) and type(x.value) is int and x.value % n == 0
+            for x in (term.left, term.right)
+        )
+    )
+
+
 def _emit_stmts(
     stmts: list[ast.stmt],
     parts: list[str],
@@ -390,7 +507,25 @@ def _emit_stmts(
     pad = " " * indent
     # The fragment runs' tile copies, each group's at its first run.
     copies = tile_copy_groups(stmts) if state.fragments else {}
+    runs = _stage_runs(stmts)
+    in_run: set[int] = {i + r for i in runs for r in range(1, 4)}
     for index, stmt in enumerate(stmts):
+        if index in in_run:
+            continue
+        if index in runs:
+            calls = runs[index]
+            tile, idx, _, pred = (
+                _ast_expr_to_msl(a, subs=subs) for a in calls[0].args[:4]
+            )
+            kind = _cast_type(calls[0].args[2])
+            values = ", ".join(_ast_expr_to_msl(c.args[2], subs=subs) for c in calls)
+            parts.append(
+                f"{pad}if ({pred}) {{ *((threadgroup vec<{kind}, 4>*)&{tile}[{idx}]) "
+                f"= vec<{kind}, 4>({values}); }}"
+            )
+            state.wrote(tile)
+            state.vector_tiles.add(tile)
+            continue
         if index in copies:
             parts.extend(
                 emit_tile_copies(

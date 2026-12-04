@@ -99,10 +99,19 @@ MAX_LANE_COPIES = 64
 #: Most bytes of lane arrays one split keeps per thread.  Measured on Apple
 #: GPUs: arrays of 16-bit loads up to 64 bytes were neutral or faster than
 #: reloading, 128 bytes mixed and 256 bytes up to 2.3x slower; 32-bit arrays
-#: were neutral to 5% slower at any size, so only narrower loads are kept.
+#: were neutral to 5% slower at any size, so only narrower loads are kept,
+#: but in a staging loop dealt in blocks (``LaneArrayBudget(wide=True)``),
+#: whose lanes load adjacent words, within :data:`MAX_WIDE_LANE_ARRAY_BYTES`.
 #: A bfloat array counts the bytes of its loads, though it holds them in
 #: float (:func:`widen_bfloat_lane_arrays`).
 MAX_LANE_ARRAY_BYTES = 64
+
+#: Most bytes of lane arrays a staging loop dealt in blocks keeps per thread,
+#: 32-bit loads included.  Measured on 4-bit KV attention (M5 Max): a block
+#: of 4 words and their 8 scales (32 bytes) ran 1.07x; a block of 8 (64
+#: bytes) spilled 432 bytes per thread where the kernel had spilled 192, and
+#: ran 0.70x.
+MAX_WIDE_LANE_ARRAY_BYTES = 32
 
 
 #: The bytes of each MSL scalar type.
@@ -123,16 +132,19 @@ MSL_SCALAR_BYTES = {
 
 
 class LaneArrayBudget:
-    """The per-thread lane arrays of one split, ``lanes`` elements each."""
+    """The per-thread lane arrays of one split, ``lanes`` elements each;
+    ``wide``: 32-bit and wider loads get arrays too, within
+    :data:`MAX_WIDE_LANE_ARRAY_BYTES` (a staging loop dealt in blocks)."""
 
-    def __init__(self, lanes: int) -> None:
+    def __init__(self, lanes: int, wide: bool = False) -> None:
         self.lanes = lanes
-        self.left = MAX_LANE_ARRAY_BYTES
+        self.wide = wide
+        self.left = MAX_WIDE_LANE_ARRAY_BYTES if wide else MAX_LANE_ARRAY_BYTES
 
     def take(self, dtype: torch.dtype) -> bool:
         """Whether a load of ``dtype`` gets an array, charging it if so."""
         size = self.lanes * dtype.itemsize
-        if dtype.itemsize >= 4 or size > self.left:
+        if (dtype.itemsize >= 4 and not self.wide) or size > self.left:
             return False
         self.left -= size
         return True
