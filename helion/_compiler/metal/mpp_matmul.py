@@ -5261,10 +5261,15 @@ def _codegen_matmul(
         "[" + "".join(f"({e}, {s}, {st}, {a}), " for e, s, st, a in o) + "]"
         for o in outers
     )
+    staged = [o for o in (group.lhs, group.rhs) if o.staged]
+    # Every staged tile is staged once, before the op's loop
+    # (:func:`_hoist_invariant`): the walker orders its writes with
+    # barriers around that loop instead of around each run.
+    invariant = ", invariant=True" if staged and all(o.tile for o in staged) else ""
     return expr_from_string(
         f"{RUN}({acc.id}, {group.gid}, {', '.join(parts[0])}, {', '.join(parts[1])}, "
         f"{', '.join(tile_dims)}, {', '.join(map(str, tiles))}, "
-        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}])"
+        f"anchors=[{anchor_list}], spaces={spaces}, outer=[{outer_list}]{invariant})"
     )
 
 
@@ -6221,8 +6226,10 @@ def elementize(
             orelse=[],
         )
 
-    result = _run_lane_loops_once(
-        process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+    result = _stage_early(
+        _run_lane_loops_once(
+            process(body, []), set(alias), tensor_dtypes, tg_buffers, tg_size
+        )
     )
     # The planner gives a staged vector only update and kept derived nodes
     # as readers, which run in element loops, between their barriers.
@@ -6463,6 +6470,96 @@ def _split_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt]
     if lanes:
         before.append(ast.For(loop.target, loop.iter, lanes, [], None))
     return [*before, loop.body[at], *after]
+
+
+def _stage_early(stmts: list[ast.stmt]) -> list[ast.stmt]:
+    """Move each element loop that stages an op's operand from a
+    cooperative tensor's elements (P of attention, staged from the QK
+    product's) above the line reductions before it (``mpp_lines``), as far
+    as the statements it reads allow: past row values in registers
+    (``fragment_lines``' line loops and line reductions), element loops that
+    update another cooperative tensor and pure assignments that don't touch
+    what it reads or writes.  Its tile's writes then precede the barrier of
+    a line reduction's exchange, which makes them visible to the op's run
+    (``msl_ast_walker.EmitState.tg_written``): the op needs no barrier of its
+    own.  A loop with no line reduction to pass stays where it is."""
+    out: list[ast.stmt] = []
+    for s in stmts:
+        if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
+            s.body = _stage_early(s.body)
+            s.orelse = _stage_early(s.orelse)
+        if not _is_stage_loop(s):
+            out.append(s)
+            continue
+        reads = names_read(s)
+        (tile,) = _stage_tiles(s)
+        at = len(out)
+        while at and (defined := _passable(out[at - 1])) is not None:
+            if defined & reads or tile in names_read(out[at - 1]):
+                break
+            at -= 1
+        # Up past the nearest line reduction only: no farther move shares
+        # another barrier.
+        reductions = [
+            i
+            for i in range(at, len(out))
+            if isinstance(x := out[i], ast.For) and call_name(x.iter) == LINE_RED
+        ]
+        out.insert(reductions[-1] if reductions else len(out), s)
+    return out
+
+
+def _is_stage_loop(s: ast.stmt) -> TypeGuard[ast.For]:
+    """Whether ``s`` is an element loop whose only effect is staging an
+    operand into one threadgroup tile."""
+    if not (isinstance(s, ast.For) and call_name(s.iter) == ELEMENTS):
+        return False
+    return len(_stage_tiles(s)) == 1 and all(
+        _is_stage(x)
+        or (isinstance(x, ast.Expr) and call_name(x.value) == BIND)
+        or _assigned(x) is not None
+        for x in s.body
+    )
+
+
+def _stage_tiles(loop: ast.For) -> set[str]:
+    """The tiles an element loop's staging writes write."""
+    return {
+        _node_name(x.value.args[0])
+        for x in loop.body
+        if isinstance(x, ast.Expr) and isinstance(x.value, ast.Call) and _is_stage(x)
+    }
+
+
+def _passable(s: ast.stmt) -> set[str] | None:
+    """What a statement that a staging element loop may move above
+    (:func:`_stage_early`) defines, or None when the loop may not move
+    above it: a line loop that stores nothing, a line reduction, a hold, an
+    element loop that updates its cooperative tensor, or an assignment
+    without calls."""
+    if isinstance(s, ast.For) and isinstance(s.iter, ast.Call):
+        name = call_name(s.iter)
+        if name == LINES and not ast.literal_eval(s.iter.args[3]):
+            return _line_targets(s)
+        if name == LINE_RED:
+            return {ast.literal_eval(s.iter.args[2])}
+        if name == HOLD_LOOP:
+            return {ast.literal_eval(s.iter.args[1])}
+        if name == ELEMENTS and all(
+            (isinstance(x, ast.Expr) and call_name(x.value) in (BIND, PUT))
+            or _assigned(x) is not None
+            for x in s.body
+        ):
+            return {_node_name(s.iter.args[0])}
+        return None
+    assigned = _assigned(s)
+    if assigned is None or any(
+        isinstance(x, ast.Call)
+        and not (isinstance(x.func, ast.Name) and x.func.id in PURE_CALLS)
+        for x in ast.walk(assigned[1])
+    ):
+        return None
+    return {assigned[0]}
 
 
 def _is_line_loop(s: ast.stmt) -> TypeGuard[ast.For]:
