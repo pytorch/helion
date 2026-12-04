@@ -43,6 +43,7 @@ from ...language.matmul_ops import dot as hl_dot
 from ...language.matmul_ops import dot_scaled as hl_dot_scaled
 from ...language.memory_ops import load
 from ...language.memory_ops import store
+from ...runtime.cute.arg_signature import tensor_map_describes
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..ast_read_writes import HELION_RAW_BARRIER_TENSORS_ATTR
@@ -459,13 +460,8 @@ def tensor_has_specialized_tma_alignment(
     base_residue, _size_residues, stride_facts = signature
     # The shared signature retains wider packet-alignment residues, while
     # TensorMap bases and non-contiguous strides require 16-byte alignment.
-    return (
-        base_residue % 16 == 0
-        and env.input_residues_hold_modulo(16)
-        and sum(unit_stride for unit_stride, _residue in stride_facts) == 1
-        and all(
-            unit_stride or residue % 16 == 0 for unit_stride, residue in stride_facts
-        )
+    return env.input_residues_hold_modulo(16) and tensor_map_describes(
+        base_residue, stride_facts
     )
 
 

@@ -75,11 +75,13 @@ from ..triton.launcher import get_num_sm
 from .arg_signature import ArgSignature
 from .arg_signature import FastpathTensorGuard
 from .arg_signature import ScalarArgFact
+from .arg_signature import TensorArgFact
 from .arg_signature import _CuteLastScalarArgGuard
 from .arg_signature import _CuteLastTensorArgGuard
 from .arg_signature import kernel_param_is_constexpr as _cute_kernel_param_is_constexpr
 from .arg_signature import pointer_alignment as _cute_pointer_alignment
 from .arg_signature import scalar_annotation as _cute_scalar_annotation
+from .arg_signature import schema_bakes_layout as _cute_schema_bakes_layout
 from .arg_signature import schema_pointer_alignment as _cute_schema_pointer_alignment
 from .arg_signature import (
     schema_with_pointer_alignment as _cute_schema_with_pointer_alignment,
@@ -179,11 +181,13 @@ def _append_cute_wrapper_plan(
     num_sm: int | None = None,
     schema_key: Sequence[tuple[object, ...]] | None = None,
     device: torch.device | None = None,
+    kernel_plans: Sequence[dict[str, object]] = (),
 ) -> None:
     """Append one wrapper plan's host setup to the ``@cute.jit`` wrapper body.
 
     Dispatches to the :class:`HostWrapperEmitter` registered for the plan's
-    kind (``helion.runtime.cute.host_wrappers``).
+    kind (``helion.runtime.cute.host_wrappers``).  ``kernel_plans`` are all
+    the wrapper plans of the kernel, ``plan`` among them.
     """
     context = HostWrapperContext(
         body=body,
@@ -193,6 +197,7 @@ def _append_cute_wrapper_plan(
         schema_key=schema_key,
         device=device,
         descriptors=wrapped_grouped_descriptors(plan),
+        kernel_plans=kernel_plans,
     )
     kind = plan["kind"]
     emitter = HOST_WRAPPER_EMITTERS.get(cast("str", kind))
@@ -407,6 +412,7 @@ def _create_cute_wrapper(
             num_sm=num_sm,
             schema_key=schema_key,
             device=device,
+            kernel_plans=wrapper_plans,
         )
     gathered_plans = [
         plan for plan in wrapper_plans if plan.get("kind") == "gathered_mma_tma"
@@ -3710,6 +3716,22 @@ def _build_cute_schema_and_args(
             _ndim, sizes_t, strides_t = fact.layout()
             launch_args.extend(sizes_t)
             launch_args.extend(strides_t)
+
+    # The static TensorMaps of the dense tcgen05 plans.  A key that bakes a
+    # tensor's layout is asked by the wrapper's emitter, once for the launches
+    # it serves; a wrapper whose key keeps the layout a runtime value serves
+    # every layout, so the live tensors are asked here: once for each set of
+    # tensors, since the launch-argument cache and the relaunch tiers reuse
+    # only what passed, under guards that hold every fact the rule reads.
+    # Here each stride reaches the wrapper as given, a dimension of one
+    # element's too, so every stride is asked, as the bind's proof asks it.
+    for tensor_map in descriptor.static_tensor_maps:
+        if not _cute_schema_bakes_layout(schema[tensor_map.index]):
+            fact = signature.entries[tensor_map.index]
+            assert isinstance(fact, TensorArgFact)
+            tensor_map.refuse_unless_described(
+                fact.alignment, fact.layout_facts(), baked=False
+            )
 
     owned_tensors: list[torch.Tensor] = []
     grouped_static_metadata: list[_Tcgen05GroupedStaticMetadataCacheEntry] = []

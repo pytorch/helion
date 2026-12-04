@@ -3516,6 +3516,20 @@ def _codegen_cute_store_tcgen05_tile(
             d_tma_plan["d_column_major"] = True
         if radix_layout is not None:
             d_tma_plan["d_hier_layout"] = list(radix_layout.cute_layout_args())
+            # The wrapper's TensorMap is this layout whatever tensor a launch
+            # brings, so the plan records what a tensor must have to hold
+            # the store: along each dimension at least as many elements as
+            # the store reaches, and, in bytes, the stride of each dimension
+            # along which the store moves.  The layout depends on no other
+            # stride: none is recorded for a dimension that it never moves
+            # along.
+            d_tma_plan["d_hier_reach"] = list(radix_layout.reach)
+            d_tma_plan["d_hier_stride_bytes"] = [
+                None if reach == 1 else int(stride) * tensor.element_size()
+                for reach, stride in zip(
+                    radix_layout.reach, tensor.stride(), strict=True
+                )
+            ]
         wrapper_plans = cute_codegen_state(state.codegen).wrapper_plans
         wrapper_plans.append(d_tma_plan)
         if d_tma_uses_tail_rank3_mnl_tensor:
