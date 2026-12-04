@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Mapping
     from collections.abc import Set as AbstractSet
 
     from ..cross_loop_timeline import Timeline
@@ -1064,6 +1065,10 @@ class RingLowering:
         # then a ring another dot may still share counts at _ACC_DEPTH
         # (``_acc_depth``), so sharing never grows one past the ledger.
         self.acc_keyed = False
+        # The sites of tails taking every step of their loop, each to its fill's
+        # site (``_emit_tails``): their steps load nothing, so they may take no
+        # slot bytes (``_lanes``).
+        self.tailed_sites: dict[str, str] = {}
 
     # -- the body: ring sites and their consumers
 
@@ -2026,6 +2031,7 @@ class RingLowering:
             ):
                 _turn_away(block_id, "its dot reads no ring slot")
         left = self._tmem_left()
+        self.tailed_sites = {}
         shapes: dict[tuple[object, ...], list[_Tail]] = {}
         for tail in self.tails:
             shapes.setdefault(self.sites[tail.load].tile, []).append(tail)
@@ -2045,12 +2051,17 @@ class RingLowering:
                             tail.block_id,
                             f"{left} tensor-memory columns left, a tile takes {tile}",
                         )
-            emitted = [
-                t.tiles for t in tails if t.tiles and self._emit_tail(body, t, buffer)
-            ]
+            emitted = [t for t in tails if t.tiles and self._emit_tail(body, t, buffer)]
             if not emitted:
                 continue
-            tiles = max(emitted)
+            # A tail over its loop's every step: the site's A box may take no slot
+            # bytes, its puts naming its fill's slot (``_lanes``).
+            self.tailed_sites.update(
+                (self.sites[t.load].name, self.sites[t].name)
+                for t in emitted
+                if t.tiles >= t.trip
+            )
+            tiles = max(t.tiles for t in emitted)
             if tiles * tile > left:
                 raise exc.InvalidConfig(
                     f"{_TAIL_KEY}: {tiles} tiles of {site.descriptor.name} take "
@@ -2387,7 +2398,9 @@ class RingLowering:
         # Every channel streams at num_stages: a ring the CTA's shared memory
         # cannot hold is the config's to fix (Triton rejects it as out of
         # resources).
-        buffers, views, box = self._lanes(channels.values(), steps, rename)
+        buffers, views, box = self._lanes(
+            channels.values(), steps, rename, self.tailed_sites
+        )
         ast_rename(body, rename)
         # The completing put reads each tagged operand's slot (after renames).
         for boxes in group_boxes.values():
@@ -2748,6 +2761,7 @@ class RingLowering:
         channels: Iterable[int],
         steps: dict[tuple[int, int], list[_Site]],
         rename: dict[str, str],
+        tailed: Mapping[str, str],
     ) -> tuple[
         list[tuple[str, tuple[str, str], int, int, int]],
         list[tuple[str, str, tuple[str, str], int, int]],
@@ -2756,9 +2770,15 @@ class RingLowering:
         """A slot is lanes: each step's operands, widest first, fill a lane as wide
         as the widest operand left, at whole-box offsets; the widest allocates it,
         the others view it.  A TMA copy lands 128-byte aligned: an operand takes a
-        whole number of 128 bytes (its boxes).  Returns the lanes (with their boxes
-        per slot, channel and bytes per slot), views (with their channel) and
-        boxes; renames sites."""
+        whole number of 128 bytes (its boxes).  A ``tailed`` site (its loop's A
+        read from tensor memory at every step; the value: its fill's site, same
+        descriptor and box, same channel) loads nothing into a slot: where leaving
+        such sites out shrinks a channel's slot, they take no bytes and name
+        their fills' slots, which they never read; else the channel keeps its
+        packing.  That relies on the site's one put, in the loop ``_emit_tail``
+        rewrote (``HEAD`` false at every step): no other put may name it.
+        Returns the lanes (with their boxes per slot, channel and bytes per
+        slot), views (with their channel) and boxes; renames sites."""
         buffers: list[tuple[str, tuple[str, str], int, int, int]] = []
         views: list[tuple[str, str, tuple[str, str], int, int]] = []
         box: dict[str, int] = {}
@@ -2766,9 +2786,17 @@ class RingLowering:
         def size(site: _Site) -> int:
             return math.lcm(site.nbytes, 128)
 
-        for channel in channels:
+        def pack(
+            channel: int, skip: Mapping[str, str]
+        ) -> tuple[list, list, dict[str, int], dict[str, str]]:
+            """One channel's lanes (named after the kernel's so far), without
+            the ``skip`` sites, which take their fills' slots."""
+            lanes: list[tuple[str, tuple[str, str], int, int, int]] = []
+            aliases: list[tuple[str, str, tuple[str, str], int, int]] = []
+            boxes: dict[str, int] = {}
+            names: dict[str, str] = {}
             left = [
-                sorted(sites, key=lambda s: -size(s))
+                sorted((s for s in sites if s.name not in skip), key=lambda s: -size(s))
                 for (c, _), sites in steps.items()
                 if c == channel
             ]
@@ -2777,8 +2805,8 @@ class RingLowering:
                     (sites[0] for sites in left if sites),
                     key=lambda s: (size(s), s.slot_type[2]),
                 )
-                buffer = f"_helion_ring_buf{len(buffers)}"
-                buffers.append(
+                buffer = f"_helion_ring_buf{len(buffers) + len(lanes)}"
+                lanes.append(
                     (
                         buffer,
                         widest.lane_type,
@@ -2795,21 +2823,40 @@ class RingLowering:
                         and size(widest) % size(sites[0]) == used % size(sites[0]) == 0
                     ):
                         site = sites.pop(0)
-                        box[f"{site.name}_box"] = used // site.nbytes
+                        boxes[f"{site.name}_box"] = used // site.nbytes
                         used += size(site)
-                        rename[site.name] = buffer
+                        names[site.name] = buffer
                         if site.slot_type != widest.slot_type:
-                            rename[site.name] = f"_helion_ring_view{len(views)}"
-                            boxes = size(widest) // site.nbytes
-                            views.append(
+                            names[site.name] = (
+                                f"_helion_ring_view{len(views) + len(aliases)}"
+                            )
+                            aliases.append(
                                 (
-                                    rename[site.name],
+                                    names[site.name],
                                     buffer,
                                     site.lane_type,
-                                    boxes,
+                                    size(widest) // site.nbytes,
                                     channel,
                                 )
                             )
+            for site, fill in skip.items():
+                names[site] = names[fill]
+                boxes[f"{site}_box"] = boxes[f"{fill}_box"]
+            return lanes, aliases, boxes, names
+
+        for channel in channels:
+            mine = {s.name for (c, _), ss in steps.items() if c == channel for s in ss}
+            skip = {a: f for a, f in tailed.items() if a in mine and f in mine}
+            packed = pack(channel, {})
+            if skip:
+                slim = pack(channel, skip)
+                if sum(b[4] for b in slim[0]) < sum(b[4] for b in packed[0]):
+                    packed = slim
+            lanes, aliases, boxes, names = packed
+            buffers += lanes
+            views += aliases
+            box.update(boxes)
+            rename.update(names)
         return buffers, views, box
 
 

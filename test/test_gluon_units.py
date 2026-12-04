@@ -1361,8 +1361,8 @@ class TestTmemPrefetch(TestCase):
         """A tile count takes exactly that many steps (0: none, dropped as an
         all-off entry); the count True resolves to (15 of 16 steps here: one
         accumulator, a single-task root) emits True's code. A count past what
-        fits (16) or the loop's steps (17), a
-        negative one or a non-integer is an invalid config."""
+        fits (16) or the loop's steps (17), a negative one or a non-integer is an
+        invalid config."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -1393,6 +1393,65 @@ class TestTmemPrefetch(TestCase):
                     )
         self.assertIn("tail_buffers(w_ring_desc, 5, 128, 64)", five)
         self.assertEqual(five.count("tail_fill("), 1)
+
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_a_fully_tailed_operand_takes_no_slot_bytes(self) -> None:
+        """A K loop reading A from tensor memory at every step (a chunk's 8)
+        loads no A into a slot: A takes no bytes and names its fill's slot (the
+        16 KB weight lane), which the activation box (4 KB) views: a 16 KB slot,
+        not 20.  With a step left to stream (15 of 16 tailed), A keeps its lane
+        beside the activation's.  Where leaving A out saves no bytes (a fully
+        tailed bf16 loop beside a partly tailed fp16 one, whose activation needs
+        a lane of its own anyway), the channel keeps its packing."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        bf16, fp16 = torch.bfloat16, torch.float16
+        with gluon_cpu_codegen():
+            chunked = scale_then_chunked_wx.bind(
+                (x, torch.empty([256, 2, 512], dtype=bf16))
+            )
+            full = chunked.to_triton_code(
+                self._ring(chunked, cross_loop_tmem_prefetch=[8])
+            )
+            wx = scale_then_wx.bind((x, torch.empty([256, 1024], dtype=bf16)))
+            part = wx.to_triton_code(self._ring(wx, cross_loop_tmem_prefetch=[15]))
+            mixed = scale_then_wx_and_f16_vx.bind(
+                (
+                    x[:, :256],
+                    torch.empty([256, 256], dtype=bf16),
+                    torch.empty([32, 1024], dtype=fp16),
+                    torch.empty([256, 1024], dtype=fp16),
+                )
+            )
+            tie = mixed.to_triton_code(
+                self._ring(
+                    mixed,
+                    task_loop=2,
+                    block_sizes=[32, 64, 32, 64, 128, 32, 64, 64],
+                    cross_loop_tmem_prefetch=[4, 10],
+                )
+            )
+        lanes = r"(\w+) = _helion_ring\.ring_buffer\((\w+), _helion_ring_S1 \* 1\)"
+        self.assertEqual(
+            re.findall(lanes, full), [("_helion_ring_buf1", "w_ring_desc")]
+        )
+        self.assertIn(
+            "ring_view(_helion_ring_buf1, y_chunks_ring_desc, _helion_ring_S1 * 4)",
+            full,
+        )
+        tailed = [
+            line
+            for line in full.splitlines()
+            if "ring_put(" in line and "HEAD=" in line
+        ]
+        self.assertTrue(tailed)
+        self.assertTrue(all("ring_put(_helion_ring_buf1," in line for line in tailed))
+        two_lanes = [
+            ("_helion_ring_buf1", "w_ring_desc"),
+            ("_helion_ring_buf2", "y_ring_desc"),
+        ]
+        self.assertEqual(re.findall(lanes, part), two_lanes)
+        self.assertEqual(re.findall(lanes, tie), two_lanes)
+        self.assertIn("tail_buffers(w_ring_desc, 4, 128, 64)", tie)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_loops_that_take_no_tail(self) -> None:
