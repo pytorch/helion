@@ -7,7 +7,7 @@ who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
 autotuning.  Each entry lists the NVIDIA architecture it supports (currently
-H100, B200, or both), and Helion picks the matching file at runtime.  Treat the
+H100, B200, RTX 50-series, or several), and Helion picks the matching file at runtime.  Treat the
 files as kernel recipes: copy the kernel and its local `_helion_aot_*` heuristic
 into your code, then retune when your target shapes or hardware differ
 materially from the included sweep.
@@ -46,6 +46,9 @@ pretuned_kernels/
 ├── nvfp4_gemv_cute/                  # B200 Helion CuTe NVFP4 decode GEMV
 ├── mxfp8_gemm/                       # B200 Triton packed MXFP8 dense GEMM
 ├── mxfp8_gemm_cute/                  # B200 Helion CuTe packed MXFP8 dense GEMM
+├── int4_int8_gemm_cute/              # RTX 50-series (sm120) CuTe int4 x int8 linear
+├── int4_int8_gate_up_cute/           # RTX 50-series (sm120) CuTe int4 x int8 gate/up + SiLU-and-mul
+├── bf16_kv_prefill_attention_cute/   # RTX 50-series (sm120) CuTe prefill attention over a BF16 KV pool
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
@@ -108,6 +111,9 @@ there rather than replacing the discovery file.
 | `nvfp4_gemv_cute` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes, W4A4 + W4A16, using Helion kernels compiled with the CuTe backend on B200 | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `mxfp8_gemm` | Six decode-to-prefill MXFP8 dense GEMM `(M, N, K)` shapes, M from 1 to 1024, E8M0 scales packed four per int32 word in DeepGEMM's MN-major layout (B200 Triton backend) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
 | `mxfp8_gemm_cute` | The same shapes and packed scales, using the same kernel compiled with the CuTe backend on B200 | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
+| `int4_int8_gemm_cute` | Prefill linears `(M, N, K)` at M 4096 / 1024, 4-bit weights with a scale and an FP16 offset per 256 K values, per-token INT8 activations (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` of the dequantized operands |
+| `int4_int8_gate_up_cute` | The fused gate/up projection `(M, F, K)` of the same formats, with the SiLU-and-mul epilogue (RTX 50-series CuTe only) | the same kernel on Helion's Triton backend (fixed config) + BF16 cuBLAS `F.linear` then `F.silu(gate) * up` |
+| `bf16_kv_prefill_attention_cute` | Prefill chunks of 4096 rows of one sequence over a BF16 KV pool in the batched-sequence layout (32 q / 2 kv heads, D 128): a sliding layer (window 2048 over a 6143-row ring) at kv_end 4096 and 8192, a global layer (a 16384-row history) at kv_end 4096, 8192 and 16384 (RTX 50-series CuTe only) | PyTorch SDPA (cuDNN, or memory-efficient with a boolean mask where the window cuts keys) + compiled flex attention, over the visible keys gathered once outside the timed region |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |
@@ -177,6 +183,31 @@ implementations, and the same example on Helion's Triton backend with the
 configs of its own cold searches, which is faster than that at the three larger
 inputs. The eager expression is not timed: it copies the gathered matrices and
 converts the copy.
+
+`int4_int8_gemm_cute` and `int4_int8_gate_up_cute` are int4 x int8 prefill
+linears for RTX 50-series GPUs (sm120): the CuTe backend lowers their group-size
+256 branch to its register-MMA program (INT8 `mma.sync` on TMA-fed tiles, the
+nibbles unpacked four at a time in registers, ring slots released through
+per-slot mbarriers). The checked-in configs are the fastest of a sweep on an RTX
+5090 at M = 4096 and Helion's default at M = 1024. Each smaller group size has
+one entry, Helion's default config at one shape: at group size 128, whose
+sub-group loop is one trip, that is the register-MMA program; at 32 and 64 it is
+Helion's default lowering, which that program does not match and which runs
+slowly. Correctness is checked against the exact result, at sampled rows, within
+the BF16 bound.
+
+`bf16_kv_prefill_attention_cute` is the prefill attention of a BF16 KV cache
+in the batched-sequence layout (ExecuTorch's off-graph KV cache) for RTX
+50-series GPUs (sm120): a chunk of one sequence attends the keys of its
+column of a `[rows, columns, H_kv, D]` pool, a ring on a sliding-window layer
+and a flat history on a global one, with the segment read from a device
+`seq_info` table, so one compiled kernel serves every chunk. The CuTe backend
+lowers it to its whole-root BF16-KV attention plan (bf16 `mma.sync`, K/V
+blocks staged through shared memory, the last position groups' keys split
+across a CTA's warps). The checked-in configs are the fastest tail split of a
+sweep on an RTX 5090, per layer kind, with the plan's other knobs at their
+defaults. Correctness is checked against the fp32 reference within 5e-3
+relative error.
 
 `grouped_gemm` compares Helion with the same pinned CUTLASS kernel. Required
 device pointer tables are initialized before graph capture, and both
