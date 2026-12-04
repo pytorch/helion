@@ -730,6 +730,12 @@ def _glm5_3_args(
             empty(tokens, dtype=torch.int64),
             empty(tokens, dtype=torch.int64),
             empty(4096, a.kv_lora + a.rope, dtype=e4m3),
+            # the indexer key's LayerNorm, RoPE cache and index-K cache (a layer
+            # with its own indexer; unused without wk's rows in kv_a)
+            empty(i.head_dim),
+            empty(i.head_dim),
+            empty(32768, i.rope),
+            *_setup.cache_views(empty(4096, 132 * i.page, dtype=torch.uint8)),
             partial(q_a_rows),
             group_name,
         )
@@ -756,10 +762,8 @@ def _glm5_3_args(
         return (
             empty(tokens, H, dtype=bf16),
             empty(tokens, i.q_lora, dtype=bf16),
-            empty(192, H, dtype=bf16),
+            empty(i.heads, H, dtype=bf16),
             empty(i.heads * i.head_dim, i.q_lora, dtype=bf16),
-            empty(i.head_dim),
-            empty(i.head_dim),
             empty(32768, i.rope),
             empty(tokens, dtype=torch.int64),
             *_setup.cache_views(empty(4096, 132 * i.page, dtype=torch.uint8)),
