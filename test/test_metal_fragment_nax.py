@@ -359,6 +359,35 @@ class TestFragmentNax(TestCase):
                 for absent in ("floor_divide", "remainder", "w["):
                     self.assertNotIn(absent, loop)
 
+    def test_run_stores(self) -> None:
+        """An untransposed run's accumulator, whose lane holds four adjacent
+        columns of one row at each four elements, stores them as one vector
+        where all four store, consecutive and aligned, else one at a time
+        (``msl_ast_walker._fragment_run_store``); a transposed run, whose
+        fours lie down a column, and the 8x8 atom store one element each."""
+        store = "*(device vec<_rs_t, 4>*)(out + _rs_o[0])"
+        args = affine_args(4, 32, 100, 256, 512)
+        knobs = {"metal_fragment_row_split": 4}
+        shared = fragment_config([64, 64, 32], metal_fragment_share=True, **knobs)
+        msl = _render(affine_mm_f16, args, shared)
+        self.assertFalse(fragment_transposed(msl))
+        # A lane's 32 elements of its SIMD group's 16 x 64 tile.
+        self.assertEqual(msl.count(store), 8)
+        self.assertEqual(msl.count("out[_rs_o[_er]] = _rs_v[_er];"), 8)
+        self.assertEqual(msl.count("constexpr ushort _er = 3;"), 8)
+        plain = _render(affine_mm_f16, args, fragment_config([64, 64, 32], **knobs))
+        self.assertTrue(fragment_transposed(plain))
+        self.assertNotIn("_rs_o", plain)
+        # An untransposed 8x8 run whose epilogue stores each element.
+        x, y = _views()[:2]
+        with fragment_atom(False):
+            small = render_msl(
+                views_epilogue, (x, y, torch.randn(32)), fragment_config([16, 16, 16])
+            )
+        self.assertFalse(fragment_transposed(small))
+        self.assertIn("out[((indices_0 * 32) + indices_1)] = v_2;", small)
+        self.assertNotIn("_rs_o", small)
+
     def test_vector_reads(self) -> None:
         """A half view whose fragment elements lie four at a time along a
         unit-stride dim it doesn't mask (x's K, its rows clamped past an M
