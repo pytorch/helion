@@ -170,7 +170,9 @@ def moe_weights(shape: MoeShape = MOE_SHAPE, seed: int = 0, device="cuda") -> di
 
 
 def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
-    """The MoE kernel's weight arguments (``router_weight`` .. ``routed_scale``)."""
+    """The MoE weights in kernel order, ``router_weight`` .. ``routed_scale`` (the
+    kernel takes the router logits in the router weight's place:
+    ``moe_kernel_weight_args``)."""
     E, H, N = shape.num_experts, shape.hidden, shape.intermediate
     return (
         w["router"],
@@ -188,6 +190,13 @@ def moe_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
         shape.top_k,
         shape.routed_scale,
     )
+
+
+def moe_kernel_weight_args(w: dict, shape: MoeShape = MOE_SHAPE) -> tuple:
+    """The MoE kernel's weight arguments after ``router_logits``
+    (``correction_bias`` .. ``routed_scale``): the attention side folds the router
+    weight into the logits."""
+    return moe_weight_args(w, shape)[1:]
 
 
 def moe_benchmark_weights(

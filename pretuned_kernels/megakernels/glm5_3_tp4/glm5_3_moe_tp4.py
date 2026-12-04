@@ -10,22 +10,21 @@ The structure is ``qwen3_5_moe_tp4``'s; what differs is the model:
   FlashInfer's trtllm-gen layout, read in place (``qwen3_5_moe_tp4``'s
   docstring has the row maps): W13 [E, 1024, 3072], W2 [E, 6144, 256].
 - Routing: DeepSeek-V3's noaux_tc with one group (``_route``, in
-  ``stable_key``'s full-FP32 order): FP32 logits of the BF16 router (SGLang's
-  ``MoEGate``), sigmoid scores, the top 8 of score + correction bias, their
-  scores renormalized times the routed scale (2.5).
+  ``stable_key``'s full-FP32 order) on the FP32 router logits, which the
+  attention side computes through o_proj (``glm5_3_attn_out_tp4``'s router
+  fold, as the reference megakernel does): sigmoid scores, the top 8 of score +
+  correction bias, their scores renormalized times the routed scale (2.5).
 - The shared expert is BF16 (gate rows [0, 512), up rows [512, 1024) of
   ``shared_w13``) with no gate: K-split gate / up, SiLU in BF16, BF16 down.
 - W2's K (512) is one MMA step: 128-row tiles (``scale_tile``), eight per task.
 
-The roots: router partials (64 experts x one of 16 K chunks of 384), input
-quant (NVFP4, 128 groups a task), routing (one token a task; the picks also as
-a bitmap of the 256 experts, 8 words), shared gate / up, shared activation,
+The roots: input quant (NVFP4, 128 groups a task), routing (one token a task;
+the picks also as a bitmap of the 256 experts, 8 words), shared gate / up, shared activation,
 shared down (its weights stream while the routing runs), routed W13 (128-row
 tile x distinct-expert slot, full K, SwiGLU, NVFP4 activation), routed W2
 (sixth x slot), combine into this rank's symmetric partial, the all-reduce with
-the residual and the norm. The routing chain (router -> routing -> W13) heads
-the kernel: W13's weights wait for it, so the shared expert fills the HBM
-meanwhile.
+the residual and the norm. The routing heads the kernel: W13's weights wait
+for it, so the shared expert fills the HBM meanwhile.
 
 Split-K partials and the all-reduce are summed in a fixed order and the only
 atomics are the compiler's int32 counters: the outputs are run-to-run
@@ -75,11 +74,9 @@ import helion.language as hl
 # world size (the all-reduce loads a partial per rank) and window.
 POINTER_ACCESSES = frozenset(
     {
-        "store router_partials",  # router
-        # routing: bias, router partials, logits, top-k ids and weights, bitmap
+        # routing: bias, logits, top-k ids and weights, bitmap
         "load correction_bias",
-        "load router_partials",
-        "store router_logits",
+        "load router_logits",
         "store topk_ids",
         "store topk_weights",
         "store token_experts",
@@ -138,7 +135,7 @@ def _route(logits, bias, live, experts, routed_scale):
 
 CONFIG = {
     # W13 and W2 take the window's rows (T <= 8) as the MMA's 8 columns.
-    "block_sizes": [16, 128, 128, 16, 128, 256, 16, 128, 8, 8, 512],
+    "block_sizes": [128, 16, 128, 256, 16, 128, 8, 8, 512],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -182,7 +179,7 @@ def mk_config(bound) -> helion.Config:
 )
 def glm5_3_moe_tp4(
     hidden_input,  # [T, 6144] bf16, the post-attention RMSNorm output
-    router_weight,  # [256, 6144] bf16
+    router_logits,  # [T, 256] f32: the attention side's (router fold)
     correction_bias,  # [256] f32
     w13,  # [256, 1024, 3072] uint8 (trtllm-gen layout)
     w13_scale,  # [256, 8 * 12, 16, 256] e4m3 (swizzled)
@@ -203,8 +200,8 @@ def glm5_3_moe_tp4(
 ):
     hl.specialize(hidden_input.size())
     hl.specialize(hidden_input.stride())
-    hl.specialize(router_weight.size())
-    hl.specialize(router_weight.stride())
+    hl.specialize(router_logits.size())
+    hl.specialize(router_logits.stride())
     hl.specialize(correction_bias.size())
     hl.specialize(correction_bias.stride())
     hl.specialize(w13.size())
@@ -236,7 +233,7 @@ def glm5_3_moe_tp4(
     top_k = hl.specialize(top_k)
 
     rows, hidden = hidden_input.shape
-    experts = router_weight.size(0)
+    experts = router_logits.size(1)
     twice_intermediate, packed_hidden = w13.shape[1:]
     intermediate = twice_intermediate // 2
     packed_intermediate = intermediate // 2
@@ -262,23 +259,6 @@ def glm5_3_moe_tp4(
     w2_rows = w2.view(experts, w2_tiles, 128, packed_intermediate)
     w2_scale_groups = intermediate // 64  # of four E4M3 scales (16 FP4 values each)
 
-    # 16 K chunks: the router's 64-task stream ends first (it heads the routing
-    # chain), the routing sums 16 partials.
-    router_chunks = 16
-    router_chunk_k = hidden // router_chunks
-    router_weight_chunked = router_weight.view(experts, router_chunks, router_chunk_k)
-    router_x = hidden_input.view(rows, router_chunks, router_chunk_k)
-    # padded_rows rows: the routing root's tasks (one token each) cover all 8
-    # rows and read the rows past ``rows``, which no task writes (their results
-    # are guarded off).
-    router_partials = torch.empty(
-        (padded_rows, router_chunks, experts),
-        dtype=torch.float32,
-        device=hidden_input.device,
-    )
-    router_logits = torch.empty(
-        (rows, experts), dtype=torch.float32, device=hidden_input.device
-    )
     input_q = torch.empty(
         (rows, packed_hidden), dtype=torch.uint8, device=hidden_input.device
     )
@@ -347,23 +327,6 @@ def glm5_3_moe_tp4(
     # The code toward L2 first: the previous launch's weight stream evicted it.
     hl.prefetch_code()
 
-    # Router projection: K chunks of the 256 x 6144 BF16 weight.
-    for router_tile_e, router_tile_c, router_tile_t in hl.tile(
-        [experts, router_chunks, rows], block_size=[64, 1, None]
-    ):
-        router_acc = hl.zeros([router_tile_e, router_tile_t], dtype=torch.float32)
-        for router_tile_k in hl.tile(router_chunk_k):
-            router_acc = hl.dot(
-                router_weight_chunked[
-                    router_tile_e, router_tile_c.begin, router_tile_k
-                ],
-                router_x[router_tile_t, router_tile_c.begin, router_tile_k].T,
-                acc=router_acc,
-            )
-        router_partials[router_tile_t, router_tile_c, router_tile_e] = router_acc.T[
-            :, None, :
-        ]
-
     # The input's NVFP4 copy (routed experts).
     for quant_tile_row, quant_tile_group in hl.tile(
         [rows, hidden_groups], block_size=[1, None]
@@ -398,11 +361,12 @@ def glm5_3_moe_tp4(
     # Routing, one token a task (padded rows pick no experts).
     for topk_tile_t in hl.tile(padded_rows, block_size=1):
         topk_token = topk_tile_t.begin
-        # The bias loads under the partials' sum.
         topk_bias = correction_bias[:]
-        topk_logits = torch.sum(router_partials[topk_token, :, :], dim=0)
-        if topk_token < rows:
-            router_logits[topk_token, :] = topk_logits
+        topk_logits = hl.load(
+            router_logits,
+            [topk_token, hl.arange(experts)],
+            extra_mask=topk_token < rows,
+        )
         topk_id, topk_weight, topk_union = _route(
             topk_logits,
             topk_bias,
@@ -602,7 +566,6 @@ def glm5_3_moe_tp4(
     return (
         output,
         residual_output,
-        router_logits,
         topk_weights,
         topk_ids,
         routed_output,
@@ -636,7 +599,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.MoeShape()
     weights = _setup.moe_weights(shape, seed=100 + rank, device=device)
-    weight_args = _setup.moe_weight_args(weights, shape)
+    weight_args = _setup.moe_kernel_weight_args(weights, shape)
     ok = True
     for window in TOKENS:
         g = torch.Generator(device=device)
@@ -666,8 +629,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
         for name, xf in cases.items():
             tokens = xf.size(0)
             x, res = xf.to(torch.bfloat16), residual[:tokens]
+            logits = x.float() @ weights["router"].float().T
             args = (
                 x,
+                logits,
                 *weight_args,
                 res,
                 norm_weight,
@@ -676,12 +641,12 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             )
             out = compile_kernel(args)(*args)
             torch.cuda.synchronize()
-            ids = out[4][:tokens, : shape.top_k]
+            ids = out[3][:tokens, : shape.top_k]
             distinct = len(set(ids.flatten().tolist()))
             partial, ref_ids, quant = _setup.moe_reference(
                 x,
                 weights,
-                (out[7], out[8], out[9][:distinct], out[10][:distinct]),
+                (out[6], out[7], out[8][:distinct], out[9][:distinct]),
                 shape,
             )
             rows = []
@@ -699,6 +664,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             ok &= report(rows, "output", out[0], output, 2e-2)
             args = (
                 x,
+                logits,
                 *weight_args,
                 res,
                 norm_weight,
@@ -748,8 +714,9 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         )
         args = []
         for i, w in enumerate(weights):
-            w["router"] = _setup.window_router(x, distinct, shape, seed=i)
-            args.append(_setup.moe_weight_args(w, shape))
+            router = _setup.window_router(x, distinct, shape, seed=i)
+            logits = x.float() @ router.float().T
+            args.append((logits, *_setup.moe_kernel_weight_args(w, shape)))
         residual = torch.randn(tokens, shape.hidden, generator=g, device=device).to(
             torch.bfloat16
         )
@@ -774,15 +741,15 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         median, minimum = graph_time(step, layers, reps)
         routed = [
-            len(set(launch(i)[4][:tokens, : shape.top_k].flatten().tolist()))
+            len(set(launch(i)[3][:tokens, : shape.top_k].flatten().tolist()))
             for i in range(layers)
         ]
-        # Bytes a launch streams: the router, the shared expert, and W13, W2 and
-        # their scales for each distinct expert.
-        E, H, N = shape.num_experts, shape.hidden, shape.intermediate
+        # Bytes a launch streams: the shared expert, and W13, W2 and their scales
+        # for each distinct expert.
+        H, N = shape.hidden, shape.intermediate
         expert_bytes = N * H + 2 * N * H // 16 + H * N // 2 + H * N // 16
         shared_bytes = 2 * 3 * shape.shared_intermediate * H
-        megabytes = (distinct * expert_bytes + 2 * E * H + shared_bytes) / 1e6
+        megabytes = (distinct * expert_bytes + shared_bytes) / 1e6
         if verbose:
             say(
                 f"rank{rank} T={tokens} distinct={'/'.join(map(str, routed))} "
