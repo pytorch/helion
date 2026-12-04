@@ -7252,7 +7252,9 @@ def _stage_early(stmts: list[ast.stmt]) -> list[ast.stmt]:
     what it reads or writes.  Its tile's writes then precede the barrier of
     a line reduction's exchange, which makes them visible to the op's run
     (``msl_ast_walker.EmitState.tg_written``): the op needs no barrier of its
-    own.  A loop with no line reduction to pass stays where it is."""
+    own, unless that reduction is a sum whose exchange moves past its loop
+    (``mpp_lines.defer_line_sums``).  A loop with no line reduction to pass
+    stays where it is."""
     out: list[ast.stmt] = []
     for s in stmts:
         if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):

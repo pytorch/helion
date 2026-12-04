@@ -2,11 +2,11 @@
 layout check that finds each thread's rows of an op's destination
 (``coop_layout.row_layout``), and the MSL of a row reduction folded in
 registers, across a row's lanes by ``simd_shuffle_xor`` and across its SIMD
-groups through a threadgroup exchange, with attention's P staged before the
-sum's exchange and three barriers per key step.  Renders on CPU tensors
-(``helion._testing.metal.render_msl``), whose layout is the M5 Max's for the
-tiles ``coop_layout._shared_rows_layout`` covers; the GPU runs them in
-``test_metal_mpp_lines_mps.py``."""
+groups through a threadgroup exchange, with attention's row sum folding its
+SIMD groups once, after the key loop, and three barriers per key step.
+Renders on CPU tensors (``helion._testing.metal.render_msl``), whose layout
+is the M5 Max's for the tiles ``coop_layout._shared_rows_layout`` covers; the
+GPU runs them in ``test_metal_mpp_lines_mps.py``."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ import torch
 
 import helion
 from helion._compiler.metal import coop_layout
+from helion._compiler.metal import mpp_lines
 from helion._compiler.metal.coop_layout import INVALID
 from helion._compiler.metal.coop_layout import RowLayout
 from helion._compiler.metal.coop_layout import row_layout
@@ -167,6 +168,101 @@ def _key_loop(msl: str) -> str:
     return msl[start:end]
 
 
+_DEFERRABLE = """
+l_i = float(0.0)
+for _it in _helion_mpp_lines(('mpp', 2), 64, ['_line_1'], False):
+    _line_1 = l_i
+for offset_3 in tl.range(0, 64, 16):
+    for _it in _helion_mpp_lines(('mpp', 2), 64, ['_line_1_copy'], False):
+        _line_1_copy = _line_1
+    for _it in _helion_mpp_lines(('mpp', 2), 64, ['alpha'], False):
+        alpha = metal.fast.exp2(m_old)
+    for _it in _helion_mpp_lines(('mpp', 2), 64, ['v_88'], False):
+        v_88 = _line_1_copy * alpha
+    for _it in _helion_mpp_line_red(_mpp_c_0, 'sum', '_line_3'):
+        _helion_mpp_line_acc(p, True)
+    for _it in _helion_mpp_lines(('mpp', 2), 64, ['_line_1'], False):
+        _line_1 = v_88 + _line_3
+for _it in _helion_mpp_lines(('mpp', 2), 64, ['out'], False):
+    out = _line_1
+"""
+
+
+class TestDeferLineSums(unittest.TestCase):
+    """``mpp_lines.defer_line_sums`` on hand-written line code: online
+    softmax's row sum, and the forms whose SIMD groups' fold must stay in
+    the loop."""
+
+    @staticmethod
+    def _defer(source: str) -> str:
+        stmts = mpp_lines.defer_line_sums(ast.parse(source).body)
+        return ast.unparse(ast.fix_missing_locations(ast.Module(stmts, [])))
+
+    def test_row_sum(self) -> None:
+        stmts = mpp_lines.defer_line_sums(ast.parse(_DEFERRABLE).body)
+        out = ast.unparse(ast.fix_missing_locations(ast.Module(stmts, [])))
+        self.assertIn(
+            "_helion_mpp_line_red(_mpp_c_0, 'sum', '_line_3', deferred=True)", out
+        )
+        # The exchange is the statement right after the loop.
+        (at,) = [
+            i
+            for i, s in enumerate(stmts)
+            if isinstance(s, ast.For) and "offset_3" in ast.unparse(s.target)
+        ]
+        self.assertEqual(
+            ast.unparse(stmts[at + 1]),
+            "_helion_mpp_line_exchange(_mpp_c_0, '_line_1')",
+        )
+
+    def test_kept(self) -> None:
+        for name, source in {
+            # Each SIMD group's partial would start at 1.
+            "nonzero start": _DEFERRABLE.replace("float(0.0)", "float(1.0)"),
+            # A row max doesn't distribute over the factor.
+            "max": _DEFERRABLE.replace("'sum', '_line_3'", "'max', '_line_3'"),
+            # The factor reads the sum.
+            "factor reads the sum": _DEFERRABLE.replace(
+                "metal.fast.exp2(m_old)", "metal.fast.exp2(_line_1_copy)"
+            ),
+            # The loop reads the running sum other than to carry it.
+            "sum read in the loop": _DEFERRABLE.replace(
+                "    for _it in _helion_mpp_line_red(",
+                "    for _it in _helion_mpp_lines(('mpp', 2), 64, ['w'], False):\n"
+                "        w = _line_1_copy + 1.0\n"
+                "    for _it in _helion_mpp_line_red(",
+            ),
+            # The step's sum read twice.
+            "sum read twice": _DEFERRABLE.replace(
+                "        _line_1 = v_88 + _line_3\n",
+                "        _line_1 = v_88 + _line_3\n"
+                "    for _it in _helion_mpp_lines(('mpp', 2), 64, ['z'], False):\n"
+                "        z = _line_3 * 2.0\n",
+            ),
+            # Not linear in the sum.
+            "not linear": _DEFERRABLE.replace(
+                "_line_1 = v_88 + _line_3", "_line_1 = v_88 + _line_3 / _line_3"
+            ),
+            # The factor reads the carried sum through itself.
+            "factor reads the carried sum": _DEFERRABLE.replace(
+                "v_88 = _line_1_copy * alpha",
+                "v_88 = _line_1_copy * (alpha + _line_1_copy)",
+            ),
+            # The step's sum read after the loop.
+            "sum read after the loop": _DEFERRABLE.replace(
+                "    out = _line_1\n", "    out = _line_1 + _line_3\n"
+            ),
+            # A copy of the carried sum read after the loop.
+            "copy read after the loop": _DEFERRABLE.replace(
+                "    out = _line_1\n", "    out = _line_1 + _line_1_copy\n"
+            ),
+        }.items():
+            with self.subTest(name=name):
+                out = self._defer(source)
+                self.assertNotIn("deferred", out)
+                self.assertNotIn("_helion_mpp_line_exchange", out)
+
+
 class TestMppLinesCodegen(unittest.TestCase):
     """Attention's row max and row sum of its scores in registers, and the
     barriers of its key loop."""
@@ -174,11 +270,13 @@ class TestMppLinesCodegen(unittest.TestCase):
     def test_attention(self) -> None:
         """32 x 128 on 4 SIMD groups: S's row max and row sum fold in
         registers, over each row's lanes (``simd_shuffle_xor`` by 1 and 8)
-        and its 4 SIMD groups (two exchanges of 2 x 32 rows x 4 partials);
-        S isn't materialized, and P is staged once, before the sum's
-        exchange, whose barrier also makes P visible to the PV op: the key
-        loop takes three barriers, the exchanges' and the PV op's, and the
-        QK op, on q staged before the loop, none."""
+        and its 4 SIMD groups (two exchanges of 2 x 32 rows x 4 partials).
+        The row sum ``l = l * alpha + sum(p)``, read only after the key loop,
+        folds its SIMD groups once, after the loop
+        (``mpp_lines.defer_line_sums``); S isn't materialized, and P is
+        staged once, before the PV op's barrier: the key loop takes three
+        barriers, the max's exchange's and the PV op's two, and the QK op,
+        on q staged before the loop, none."""
         msl = _attention((32, 128))
         self.assertNotIn("_mpp_mat", msl)
         self.assertIn("threadgroup float _mpp_lx[512];", msl)
@@ -186,6 +284,9 @@ class TestMppLinesCodegen(unittest.TestCase):
         self.assertIn("simd_shuffle_xor(_lr, 8)", msl)
         self.assertIn("isunordered(", msl)
         loop = _key_loop(msl)
+        exchange = "threadgroup float* _lxb"
+        self.assertEqual(loop.count(exchange), 1)
+        self.assertEqual(msl[msl.index(loop) + len(loop) :].count(exchange), 1)
         self.assertEqual(loop.count(BARRIER), 3)
         self.assertNotIn(BARRIER, loop[: loop.index("_mpp_op_0.run(")])
         barriers = [m.start() for m in re.finditer(re.escape(BARRIER), loop)]
