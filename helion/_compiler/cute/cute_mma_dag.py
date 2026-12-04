@@ -1036,6 +1036,18 @@ MMA_DAG_SLOT_RELEASE_CHOICES: tuple[str, ...] = (
     MMA_DAG_SLOT_RELEASE_BARRIER,
     MMA_DAG_SLOT_RELEASE_MBARRIER,
 )
+# The unroll hint (``cutlass.range(..., unroll=N)``) of the warp mode's loops
+# that walk a ring's slots: an innermost ring loop of more than one trip,
+# and the outer loop whose iterations a one-trip ring spans (its epilogue
+# issues the next iteration's tiles).  ptxas then schedules one iteration's
+# epilogue and refill with the next one's fragment loads and MMAs, which a
+# loop back-edge keeps apart.  1 (the default) leaves the loops rolled;
+# elsewhere the knob is inert.  RTX 5080, int8 W4A8 linears at M = 4096 (gs
+# 256), 128x128, 8 warps, 2 stages, released ring, the group loop at 2:
+# 6656 x 4096 658-686 -> 651 us, 8704 x 6656 1401-1418 -> 1331, 6656 x
+# 19968 3424 -> 3140 (at 4 the 8704 x 6656 kernel spills).
+MMA_DAG_UNROLL_KEY = "cute_mma_dag_unroll"
+MMA_DAG_UNROLL_CHOICES: tuple[int, ...] = (1, 2, 4)
 # How the warp mode's loop-variant per-thread side loads (a decay row of the
 # operand pass, a scalar of the carry rescale) reach the iteration:
 # ``register`` loads them one iteration ahead into registers; ``ring``
@@ -1193,6 +1205,7 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_PARTITION_LOOK_KEY,
     MMA_DAG_LOADS_KEY,
     MMA_DAG_SLOT_RELEASE_KEY,
+    MMA_DAG_UNROLL_KEY,
     MMA_DAG_AUX_KEY,
     MMA_DAG_PERSISTENT_KEY,
     MMA_DAG_CLUSTER_KEY,
@@ -2798,6 +2811,8 @@ class MmaDagPlan:
     # ``MMA_DAG_SLOT_RELEASE_KEY``: how the warp mode's TMA rings hand their
     # slots back (the emitter decides per ring).
     slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
+    # ``MMA_DAG_UNROLL_KEY``: the unroll hint of the loops walking a ring.
+    unroll: int = 1
     # ``MMA_DAG_STORE_TMA`` in the warp mode with staged snapshots: the
     # emitter stores the snapshots it admits by bulk tensor copies.
     tma_stores: bool = False
@@ -10355,6 +10370,13 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
             f"{MMA_DAG_SLOT_RELEASE_KEY}={slot_release!r} needs the warp mode's "
             "TMA ring at two stages or more"
         )
+    unroll = get(MMA_DAG_UNROLL_KEY, 1)
+    if unroll not in MMA_DAG_UNROLL_CHOICES or type(unroll) is not int:
+        raise _decline(
+            f"{MMA_DAG_UNROLL_KEY} {unroll!r} must be one of {MMA_DAG_UNROLL_CHOICES}"
+        )
+    if unroll != 1 and mode != MMA_DAG_WARP:
+        raise _decline(f"{MMA_DAG_UNROLL_KEY}={unroll!r} needs the warp mode")
     if aux_mode not in MMA_DAG_AUX_CHOICES:
         raise _decline(
             f"{MMA_DAG_AUX_KEY} {aux_mode!r} must be one of {MMA_DAG_AUX_CHOICES}"
@@ -10595,6 +10617,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         bound_masks=bound_masks,
         loads=cast("str", loads_mode),
         slot_release=cast("str", slot_release),
+        unroll=unroll,
         blocks=blocks,
         derived_mode=cast("str", derived_mode),
         load_hints=mma_dag_load_hints(program, get("load_eviction_policies", [])),
@@ -10940,6 +10963,8 @@ __all__ = [
     "MMA_DAG_STORE_TMA",
     "MMA_DAG_TCGEN05",
     "MMA_DAG_TMEM_COLUMNS",
+    "MMA_DAG_UNROLL_CHOICES",
+    "MMA_DAG_UNROLL_KEY",
     "MMA_DAG_WARP",
     "MMA_DAG_WARPS_KEY",
     "MMA_DAG_WARP_CHOICES",

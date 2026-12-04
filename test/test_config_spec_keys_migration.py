@@ -128,7 +128,8 @@ _BASE_VALID_KEYS = """
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
     cute_mma_dag_probability_schedule
-    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_value_ring
+    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_unroll
+    cute_mma_dag_value_ring
     cute_mma_dag_page_order
     cute_mma_dag_value_ring_tiles
     cute_mma_dag_clipped_page_lead cute_mma_dag_partition_look
@@ -325,7 +326,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
     cute_mma_dag_probability_schedule
-    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_value_ring
+    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_unroll
+    cute_mma_dag_value_ring
     cute_mma_dag_page_order
     cute_mma_dag_value_ring_tiles
     cute_mma_dag_clipped_page_lead cute_mma_dag_partition_look
@@ -589,7 +591,8 @@ _BASE_CUTE_ACCEPTED = """
     cute_mma_dag_boundary_prefetch cute_mma_dag_boundary_prefetch_cold
     cute_mma_dag_boundary_prefetch_ahead
     cute_mma_dag_probability_schedule
-    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_value_ring
+    cute_mma_dag_release_lead cute_mma_dag_slot_release cute_mma_dag_unroll
+    cute_mma_dag_value_ring
     cute_mma_dag_page_order
     cute_mma_dag_value_ring_tiles
     cute_mma_dag_clipped_page_lead cute_mma_dag_partition_look

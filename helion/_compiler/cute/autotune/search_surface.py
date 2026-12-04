@@ -85,6 +85,7 @@ from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_KEY
 from ..cute_mma_dag import MMA_DAG_STAGES_KEY
 from ..cute_mma_dag import MMA_DAG_STORE_KEY
+from ..cute_mma_dag import MMA_DAG_UNROLL_KEY
 from ..cute_mma_dag import MMA_DAG_V_LAG_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_READ_OVERLAP_KEY
 from ..cute_mma_dag import MMA_DAG_VALUE_METADATA_SKIP_KEY
@@ -7615,6 +7616,9 @@ def cute_flat_fields(
         slot_release_fragment = config_spec.cute_mma_dag_slot_release
         if slot_release_fragment is not None:
             fields[MMA_DAG_SLOT_RELEASE_KEY] = slot_release_fragment
+        unroll_fragment = config_spec.cute_mma_dag_unroll
+        if unroll_fragment is not None:
+            fields[MMA_DAG_UNROLL_KEY] = unroll_fragment
         # (Locals: the type checker's attribute narrowing does not
         # reach this far into the function.)
         aux_fragment = config_spec.cute_mma_dag_aux

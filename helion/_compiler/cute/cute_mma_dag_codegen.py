@@ -1110,6 +1110,20 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
         self.slot_release_memo[index] = result
         return result
 
+    def unroll_hint(self, walks_ring: bool, trip_static: int | None) -> str:
+        """The ``cutlass.range`` unroll argument of a loop (``MMA_DAG_UNROLL_KEY``):
+        for a loop walking a ring's slots -- an innermost ring loop of more
+        than one trip, or the outer loop a one-trip ring spans -- of more than
+        one trip; empty otherwise."""
+        unroll = self.plan.unroll
+        if (
+            unroll == 1
+            or not walks_ring
+            or (trip_static is not None and trip_static < 2)
+        ):
+            return ""
+        return f", unroll={unroll}"
+
     def release_issuer(self, count: str) -> str:
         """The thread that refills a released slot when the ring's running
         count is ``count``: lane 0 of a different warp each iteration (the
@@ -3303,7 +3317,8 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
             # renders, so ``insert_line`` keeps the entry current.
             entry = _Hoist(len(self.lines), self.indent, len(self.values), loop.index)
             self.loop_entries.append(entry)
-            with self.nest(f"for {var} in cutlass.range({begin}, {end}):"):
+            unroll = self.unroll_hint(bool(ring), trip_static)
+            with self.nest(f"for {var} in cutlass.range({begin}, {end}{unroll}):"):
                 self.values[loop.index] = var
                 self.emit_iteration(loop, begin, end, ring, body_written)
                 if ordinal is not None:
@@ -3371,7 +3386,14 @@ class WarpMmaDagEmitter(MmaDagEmitterBase):
                             self.emit_ring_prologue(inner, values, slot_offset=ahead)
                     else:
                         self.emit_ring_prologue(inner, values, slot_offset=ahead)
-            with self.nest(f"for {var} in cutlass.range({begin}, {end}):"):
+            # (A nested ring the outer iterations span: one trip, issued a
+            # ring depth ahead by the epilogue -- ``outer_lookahead`` > 1.)
+            unroll = self.unroll_hint(
+                nested is not None
+                and self.outer_lookahead(self.program.loops[nested]) > 1,
+                trip_static,
+            )
+            with self.nest(f"for {var} in cutlass.range({begin}, {end}{unroll}):"):
                 self.values[loop.index] = var
                 self.emit_outer_iteration(loop, body_written)
                 del self.values[loop.index]

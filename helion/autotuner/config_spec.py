@@ -1709,6 +1709,8 @@ class ConfigSpec:
         # How the warp mode's TMA ring hands slots back
         # (``cute_mma_dag_slot_release``: barrier / mbarrier).
         self.cute_mma_dag_slot_release: EnumFragment | None = None
+        # The unroll hint of the loops walking a ring (``cute_mma_dag_unroll``).
+        self.cute_mma_dag_unroll: EnumFragment | None = None
         self.cute_mma_dag_aux: EnumFragment | None = None
         # How a dot operand that is a pointwise chain over loaded tiles
         # reaches its tile (``cute_mma_dag_derived``: the exchange of a
