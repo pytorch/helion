@@ -21,9 +21,13 @@ from helion._testing import TestCase
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import affine_args
+from helion._testing.metal_fragment import affine_mm_f16
+from helion._testing.metal_fragment import chained_half
 from helion._testing.metal_fragment import fragment_atom
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import fragment_transposed
+from helion._testing.metal_fragment import matmul_softmax
 from helion._testing.metal_fragment import seeded_rhs
 from helion._testing.metal_fragment import views_epilogue
 
@@ -223,11 +227,52 @@ class TestFragmentNax(TestCase):
                     if atom16:
                         self.assertEqual(c["loop_orders"], [[1, 0]])
 
+    def test_padded(self) -> None:
+        """An op dim its loop's extent cuts below a multiple of 16 rounds up
+        to the atom's 16 (``fragment_mma.nax_refusal``): 24 rows of a
+        32-row block take two 16-row blocks, the rows past 24 loaded clamped
+        and stored nowhere; a decode step's 8 rows under a 16-row block,
+        beside a weight dequantized at each element (the accumulator
+        transposed), take the B side's one 16-column block."""
+        x, y, bias = _views()
+        msl = _render(
+            views_epilogue, (x[:24].clone(), y, bias), fragment_config([32, 32, 64])
+        )
+        self.assertEqual(msl.count("_nax_op.run(_nax_a, _nax_b, _nax_c);"), 8)
+        self.assertIn("(((offset_0 + _e_m) < 24) ? (offset_0 + _e_m) : offset_0)", msl)
+        self.assertIn("(indices_0 < 24)", msl)
+        args = affine_args(4, 32, 8, 64, 256)
+        msl = _render(affine_mm_f16, args, fragment_config([16, 32, 128]))
+        self.assertTrue(fragment_transposed(msl))
+        # Four 32-deep steps, two 16-row blocks of the weight each.
+        self.assertEqual(msl.count("_nax_op.run(_nax_a, _nax_b, _nax_c);"), 8)
+        self.assertIn("float acc[16];", msl)
+
+    def test_padded_eight_by_eight(self) -> None:
+        """A plan with row values or a chained operand keeps the 8x8 atom
+        over a padded dim (``fragment_mma._padding_refusal``, conservative):
+        row values over 24 rows (``matmul_softmax``), and an operand built
+        from another op's result over 24 columns (``chained_half``)."""
+        x, y, _ = _views()
+        chain = (
+            x[:, :32].clone(),
+            y[:32, :24].clone(),
+            torch.randn(32, 32, dtype=BF16),
+        )
+        cases = [
+            (matmul_softmax, (x[:24].clone(), y), fragment_config([32, 32])),
+            (chained_half, chain, fragment_config([32, 32])),
+        ]
+        for kernel, args, config in cases:
+            with self.subTest(kernel=kernel.name):
+                msl = _render(kernel, args, config)
+                self.assertIn("simdgroup_multiply_accumulate(", msl)
+                self.assertNotIn("matmul2d", msl)
+
     def test_eight_by_eight(self) -> None:
         """Plans the 16x16 atom doesn't take keep the 8x8 one: float
-        operands (no faster there), a tile cut to 24 rows by its loop's
-        extent, a 16-deep K tile, and 8 rows a SIMD group under a row
-        split."""
+        operands (no faster there), a 16-deep K tile, and 8 rows a SIMD
+        group under a row split."""
         x, y, bias = _views()
         cases = [
             (
@@ -235,7 +280,6 @@ class TestFragmentNax(TestCase):
                 (x.float(), y.float(), bias),
                 fragment_config([32, 32, 64]),
             ),
-            (views_epilogue, (x[:24].clone(), y, bias), fragment_config([32, 32, 64])),
             (views_epilogue, (x, y, bias), fragment_config([32, 32, 16])),
             (
                 attention,
