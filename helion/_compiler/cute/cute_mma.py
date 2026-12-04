@@ -131,6 +131,8 @@ from .mma_support import cute_fp32_dot_uses_tf32
 from .mma_support import get_cute_mma_support
 from .mma_support import tcgen05_supports_input_dtype
 from .pipeline_smem import TCGEN05_CTA_GROUP_CONFIG_KEY
+from .pipeline_smem import tcgen05_epi_tma_ring_split
+from .pipeline_smem import tcgen05_priced_epilogue_tile
 from .radix_store import RadixStoreLayout
 from .radix_store import accept_radix_store_layout
 from .radix_store import proven_radix_store_layout
@@ -17145,6 +17147,27 @@ def _emit_mma_pipeline(
                 env.backend.dtype_str(desc.host_tensor_val.dtype)
                 for desc in epi_tma_descriptors
             )
+            # The ring keeps the bytes the SMEM model prices
+            # (``tcgen05_epi_tma_ring_split``): a narrower explicit subtile
+            # (the two-operand ``tcgen05_multi_aux_subtile``) splits each
+            # priced stage into stages of its own width.
+            epi_tma_stage_split = (
+                tcgen05_epi_tma_ring_split(
+                    tcgen05_priced_epilogue_tile(
+                        bm=plan.tcgen05_mma_bm,
+                        bn=plan.tcgen05_mma_bn,
+                        output_dtype_bytes=2,
+                        output_column_major=plan.output_column_major,
+                    ),
+                    (tcgen05_explicit_epi_tile_m, tcgen05_explicit_epi_tile_n),
+                )
+                if plan.tcgen05_is_two_cta
+                and plan.tcgen05_mma_bm == TCGEN05_TWO_CTA_BLOCK_M
+                and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+                and tcgen05_explicit_epi_tile_m is not None
+                and tcgen05_explicit_epi_tile_n is not None
+                else 1
+            )
             epi_tma_stage_count = _tcgen05_aux_pipeline_stage_count_from_config(
                 df.config
             )
@@ -17154,6 +17177,7 @@ def _emit_mma_pipeline(
                 epi_tile_var=plan.tcgen05_plan.epi_tile,
                 use_tma_load=True,
                 stage_count=epi_tma_stage_count,
+                stage_split=epi_tma_stage_split,
                 epilogue_issued=True,
             )
             for desc, ring, aux_dtype_str in zip(
@@ -17188,7 +17212,7 @@ def _emit_mma_pipeline(
                             and tcgen05_explicit_epi_tile_n is not None
                             else {}
                         ),
-                        "stage_count": epi_tma_stage_count,
+                        "stage_count": epi_tma_plan.stage_count,
                         "input_dtype": aux_dtype_str,
                         "epi_dtype": plan.epi_elem_dtype_str,
                         "kernel_args": [tma_atom, tma_tensor],
@@ -20399,6 +20423,44 @@ def _emit_mma_pipeline(
                 slots=TCGEN05_ROW_LOOKAHEAD_SLOTS,
             )
         )
+        # The epilogue-issued aux ring (``epi_tma``) runs one ring across
+        # the role's tiles on the plain static role-local walk: the refills
+        # of a tile's last subtiles load the next tile's first ones, whose
+        # coordinates a second scheduler one step ahead names (``scheduler_pids``'
+        # aux lookahead), and that tile skips its own prefetch. Elsewhere
+        # (CLC, a scheduler or C-input warp, grouped or row-union walks, the
+        # partial-output store, one tile per CTA) each tile fills the ring
+        # itself. bf16 16384x768x768 + bias + residual on the 256x256 pair,
+        # four (128, 32) stages, gfb capture+measure on a GB300: 22.19 ->
+        # 20.67 us burst, 21.68 -> 20.61 sustained (the residual alone on
+        # two (128, 64) stages: 18.96 -> 18.90). Only over static full output
+        # tiles: a grid with partial tiles either takes the partial-output
+        # store (each tile fills its own ring there) or splits its store into
+        # a full-tile body, which reads the ring, and a predicated body for
+        # the partial tiles, which does not; a full tile's last refills would
+        # then load the first stages of a partial tile that never reads them,
+        # and the full tile after it would read those as its own.
+        tcgen05_epi_tma_cross_tile = (
+            plan.knobs.aux_load_mode == TCGEN05_AUX_LOAD_MODE_EPI_TMA
+            and plan.tcgen05_static_output_tiles
+            and not tcgen05_partial_output_tma_store
+            and not tcgen05_last_tile_staging
+            and plan.tcgen05_use_role_local_epi
+            and plan.tcgen05_pid_is_persistent
+            and not tcgen05_matmul_plan.one_shot_role_scheduler
+            and not tcgen05_matmul_plan.is_clc_persistent
+            and tcgen05_matmul_plan.grouped is None
+            and tcgen05_matmul_plan.row_union is None
+            and tcgen05_matmul_plan.scheduler_warp_count == 0
+            and tcgen05_matmul_plan.c_input_warp_count == 0
+            and tcgen05_matmul_plan.store_warp_count == 0
+            and tcgen05_epi_warp_groups_value == 1
+            and segment_store_node is None
+            and df.config.get(
+                TCGEN05_C_STORE_MODE_CONFIG_KEY, TCGEN05_C_STORE_MODE_NORMAL
+            )
+            == TCGEN05_C_STORE_MODE_NORMAL
+        )
         df.cute_state.register_tcgen05_store_value(
             result_var,
             CuteTcgen05StoreValue(
@@ -20445,6 +20507,7 @@ def _emit_mma_pipeline(
                 tma_store_full_tiles_only=tcgen05_tma_store_full_tiles_only,
                 partial_output_tma_store=tcgen05_partial_output_tma_store,
                 partial_output_row_lookahead=tcgen05_partial_output_row_lookahead,
+                epi_tma_cross_tile=tcgen05_epi_tma_cross_tile,
                 # Mirror the value passed to `_make_tcgen05_layout_plan_setup`
                 # above; every store sizes its `compute_epilogue_tile_shape`
                 # by this dtype rather than its own, so the kernel and store
@@ -21510,6 +21573,7 @@ def _new_tcgen05_aux_pipeline_plan(
     epi_tile_var: str,
     use_tma_load: bool,
     stage_count: int = TCGEN05_AUX_STAGE_COUNT_DEFAULT,
+    stage_split: int = 1,
     epilogue_issued: bool = False,
 ) -> _Tcgen05AuxPipelinePlan:
     """Allocate variable names for the C-input warp's aux-tensor
@@ -21532,6 +21596,11 @@ def _new_tcgen05_aux_pipeline_plan(
     makes this config-driven so the T8 wide-N CLC + aux-TMA seed
     family can sample ``{2, 3}`` while every other path keeps the
     pre-cycle-10 default of 2 (preserving T1-T7 byte-identity).
+
+    ``stage_split`` splits each configured stage into that many stages of
+    a narrower subtile than the one the SMEM model prices
+    (``tcgen05_epi_tma_ring_split``): the ring keeps the configured count's
+    bytes.
     """
     assert num_rings >= 1, (
         "aux pipeline plan requires at least one descriptor; the gate "
@@ -21542,6 +21611,9 @@ def _new_tcgen05_aux_pipeline_plan(
         f"aux pipeline stage_count={stage_count!r} not in "
         "TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES="
         f"{TCGEN05_AUX_STAGE_COUNT_VALIDATION_CHOICES!r}"
+    )
+    assert stage_split >= 1 and (stage_split == 1 or epilogue_issued), (
+        "only the epilogue-issued ring splits its stages"
     )
     rings = tuple(
         _Tcgen05AuxPerDescriptorRingNames(
@@ -21566,7 +21638,7 @@ def _new_tcgen05_aux_pipeline_plan(
         consumer_state=df.new_var("tcgen05_aux_pipeline_consumer_state"),
         rings=rings,
         use_tma_load=use_tma_load,
-        stage_count=stage_count,
+        stage_count=stage_count * stage_split,
         epilogue_issued=epilogue_issued,
         epi_tile_var=epi_tile_var,
     )

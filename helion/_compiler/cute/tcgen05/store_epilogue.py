@@ -28,6 +28,7 @@ from ...compile_environment import CompileEnvironment
 from ...indexing_strategy import exact_tile_block_ids
 from ..cutedsl_compat import emit_pipeline_advance
 from ..device_state import CuteTcgen05MatmulPlan
+from ..device_state import Tcgen05EpiAuxLookahead
 from ..device_state import Tcgen05EpiRowPrefetch
 from ..device_state import Tcgen05GroupedDMode
 from ..device_state import Tcgen05Orientation
@@ -1880,11 +1881,28 @@ def _codegen_cute_store_tcgen05_tile(
                     df.new_var(f"tcgen05_aux_tma_gmem_part_{ring_idx}"),
                 )
             )
+    # The ring across the role's tiles (``tcgen05_epi_tma_cross_tile``): the
+    # next tile's partitions, whether that tile is a logical one, and whether
+    # the previous tile issued this one's first stages.
+    epi_tma_cross_tile = bool(epi_tma_rings) and tcgen05_value.epi_tma_cross_tile
+    epi_tma_next_gmem_parts: list[str] = []
+    epi_tma_next_valid = ""
+    epi_tma_next_issued = ""
+    if epi_tma_cross_tile:
+        epi_tma_next_valid = df.new_var("tcgen05_aux_next_valid")
+        epi_tma_next_issued = df.new_var("tcgen05_aux_next_issued")
+        epi_tma_next_gmem_parts = [
+            df.new_var(f"tcgen05_aux_next_tma_gmem_part_{ring_idx}")
+            for ring_idx in range(len(epi_tma_rings))
+        ]
 
-    def _epi_tma_aux_issue_lines(indent: str, subtile_expr: str) -> list[str]:
+    def _epi_tma_aux_issue_lines(
+        indent: str, subtile_expr: str, gmem_parts: list[str] | None = None
+    ) -> list[str]:
         """Warp 0 acquires one ring stage, issues every ring's bulk load of
         ``subtile_expr`` into it and advances the producer state. Runs under
-        an outer ``if warp_idx == 0`` the caller emits."""
+        an outer ``if warp_idx == 0`` the caller emits. ``gmem_parts`` loads
+        another tile's subtile (the next tile's partitions)."""
         assert aux_pipeline_plan_obj is not None
         producer_state = aux_pipeline_plan_obj.producer_state
         lines = [
@@ -1894,7 +1912,16 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{aux_pipeline_name}.producer_get_barrier({producer_state})\n"
             ),
         ]
-        for tma_atom, _tma_tensor, _smem, _gtile, smem_part, gmem_part in epi_tma_rings:
+        for ring_idx, (
+            tma_atom,
+            _tma_tensor,
+            _smem,
+            _gtile,
+            smem_part,
+            gmem_part,
+        ) in enumerate(epi_tma_rings):
+            if gmem_parts is not None:
+                gmem_part = gmem_parts[ring_idx]
             lines.append(
                 f"{indent}cute.copy({tma_atom}, "
                 f"{gmem_part}[None, {subtile_expr}], "
@@ -1919,50 +1946,136 @@ def _codegen_cute_store_tcgen05_tile(
         if not epi_tma_rings:
             return []
         assert aux_pipeline_plan_obj is not None
-        assert aux_matmul_plan is not None
-        cluster_m = aux_matmul_plan.cluster_m
-        if tcgen05_lifecycle.is_two_cta:
-            bm_per_cta = tcgen05_aux_bm // cluster_m
-            peer_m = (
-                "(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) "
-                f"% cutlass.Int32({cluster_m}))"
-            )
-            aux_tile_m = f"({tile_coord_m}) * cutlass.Int32({cluster_m}) + {peer_m}"
-        else:
-            bm_per_cta = tcgen05_aux_bm
-            aux_tile_m = tile_coord_m
-        epi_tile_var = aux_pipeline_plan_obj.epi_tile_var
+        bm_per_cta, aux_tile_m = _epi_tma_aux_tile_coords()
         lines: list[str] = []
         for tma_atom, tma_tensor, smem, gtile, smem_part, gmem_part in epi_tma_rings:
-            gsub = f"{gtile}_subtiles"
             lines.extend(
-                [
-                    (
-                        f"{gtile} = cute.local_tile({tma_tensor}, "
-                        f"({bm_per_cta}, {tcgen05_aux_bn}), "
-                        f"({aux_tile_m}, {tile_coord_n}))"
-                    ),
-                    f"{gsub} = cute.flat_divide({gtile}, {epi_tile_var})",
-                    f"{gsub} = cute.group_modes({gsub}, 2, cute.rank({gsub}))",
-                    (
-                        f"{smem_part}, {gmem_part} = cute.nvgpu.cpasync.tma_partition("
-                        f"{tma_atom}, 0, cute.make_layout(1), "
-                        f"cute.group_modes({smem}, 0, cute.rank({smem}) - 1), "
-                        f"cute.group_modes({gsub}, 0, cute.rank({gsub}) - 1))"
-                    ),
-                ]
+                _epi_tma_aux_partition_lines(
+                    tma_atom=tma_atom,
+                    tma_tensor=tma_tensor,
+                    smem=smem,
+                    gtile=gtile,
+                    smem_part=smem_part,
+                    gmem_part=gmem_part,
+                    bm_per_cta=bm_per_cta,
+                    aux_tile_m=aux_tile_m,
+                    aux_tile_n=tile_coord_n,
+                )
             )
         stage_count = aux_pipeline_plan_obj.stage_count
         issue = "".join(
             _epi_tma_aux_issue_lines("        ", "cutlass.Int32(_tcgen05_aux_prefetch)")
         )
+        # The previous tile issued these stages in its last refills
+        # (``_epi_tma_aux_refill_source``) when this tile is its successor.
+        skip_issued = f" and not {epi_tma_next_issued}" if epi_tma_cross_tile else ""
         lines.append(
-            f"if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
+            f"if {tcgen05_value.warp_idx} == cutlass.Int32(0){skip_issued}:\n"
             f"    for _tcgen05_aux_prefetch in cutlass.range("
             f"min({stage_count}, {subtile_count}), unroll_full=True):\n"
             f"{issue}"
         )
         return lines
+
+    def _epi_tma_aux_tile_coords() -> tuple[int, str]:
+        """Rows of the per-CTA staged tile and its M tile coordinate: a CTA
+        pair's epilogue owns the per-CTA half of the pair tile's rows
+        (``peer_m`` of the cluster)."""
+        assert aux_matmul_plan is not None
+        cluster_m = aux_matmul_plan.cluster_m
+        if tcgen05_lifecycle.is_two_cta:
+            peer_m = (
+                "(cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster()) "
+                f"% cutlass.Int32({cluster_m}))"
+            )
+            return (
+                tcgen05_aux_bm // cluster_m,
+                f"({tile_coord_m}) * cutlass.Int32({cluster_m}) + {peer_m}",
+            )
+        return tcgen05_aux_bm, tile_coord_m
+
+    def _epi_tma_aux_partition_lines(
+        *,
+        tma_atom: str,
+        tma_tensor: str,
+        smem: str,
+        gtile: str,
+        smem_part: str,
+        gmem_part: str,
+        bm_per_cta: int,
+        aux_tile_m: str,
+        aux_tile_n: str,
+    ) -> list[str]:
+        """One staged operand's per-CTA ``(bm_per_cta, bn)`` tile at
+        ``(aux_tile_m, aux_tile_n)``, split into ``epi_tile`` subtiles against
+        its TMA atom and SMEM ring (the flat subtile axis the consumer
+        indexes)."""
+        assert aux_pipeline_plan_obj is not None
+        epi_tile_var = aux_pipeline_plan_obj.epi_tile_var
+        gsub = f"{gtile}_subtiles"
+        return [
+            (
+                f"{gtile} = cute.local_tile({tma_tensor}, "
+                f"({bm_per_cta}, {tcgen05_aux_bn}), "
+                f"({aux_tile_m}, {aux_tile_n}))"
+            ),
+            f"{gsub} = cute.flat_divide({gtile}, {epi_tile_var})",
+            f"{gsub} = cute.group_modes({gsub}, 2, cute.rank({gsub}))",
+            (
+                f"{smem_part}, {gmem_part} = cute.nvgpu.cpasync.tma_partition("
+                f"{tma_atom}, 0, cute.make_layout(1), "
+                f"cute.group_modes({smem}, 0, cute.rank({smem}) - 1), "
+                f"cute.group_modes({gsub}, 0, cute.rank({gsub}) - 1))"
+            ),
+        ]
+
+    def _register_epi_tma_aux_lookahead() -> None:
+        """Hand the role-local loop the next tile's partitions
+        (``Tcgen05EpiAuxLookahead``): bf16 16384x768x768 + bias + residual
+        on the 256x256 pair, at the top of each epilogue tile::
+
+            tcgen05_role_local_2_aux_lookahead_work = tcgen05_role_local_2_aux_lookahead_sched.get_current_work()
+            tcgen05_aux_next_valid = tcgen05_role_local_2_aux_lookahead_work.is_valid_tile
+            ...  # the next tile's tile_offset_0 / tile_offset_1, renamed
+            tcgen05_aux_next_gmem_tile_0 = cute.local_tile(tcgen05_aux_tma_tensor_0, (128, 256), (tile_offset_0_aux_lookahead // cutlass.Int32(256) * cutlass.Int32(2) + <peer_m>, tile_offset_1_aux_lookahead // cutlass.Int32(256)))
+            ...  # its subtiles and TMA partition
+        """
+        assert not df.cute_state.tcgen05.epi_aux_lookahead, (
+            "one epilogue-issued aux ring per epilogue role"
+        )
+        bm_per_cta, aux_tile_m = _epi_tma_aux_tile_coords()
+
+        def bind(translate: Callable[[str], str]) -> str:
+            lines: list[str] = []
+            for ring_idx, (tma_atom, tma_tensor, smem, *_rest) in enumerate(
+                epi_tma_rings
+            ):
+                lines.extend(
+                    _epi_tma_aux_partition_lines(
+                        tma_atom=tma_atom,
+                        tma_tensor=tma_tensor,
+                        smem=smem,
+                        gtile=df.new_var(f"tcgen05_aux_next_gmem_tile_{ring_idx}"),
+                        smem_part=df.new_var(
+                            f"tcgen05_aux_next_tma_smem_part_{ring_idx}"
+                        ),
+                        gmem_part=epi_tma_next_gmem_parts[ring_idx],
+                        bm_per_cta=bm_per_cta,
+                        aux_tile_m=translate(aux_tile_m),
+                        aux_tile_n=translate(tile_coord_n),
+                    )
+                )
+            return "\n".join(lines)
+
+        df.cute_state.tcgen05.epi_aux_lookahead = Tcgen05EpiAuxLookahead(
+            coordinates=(aux_tile_m, tile_coord_n),
+            valid=epi_tma_next_valid,
+            issued=epi_tma_next_issued,
+            bind=bind,
+        )
+
+    if epi_tma_cross_tile:
+        _register_epi_tma_aux_lookahead()
 
     def _epi_tma_aux_refill_source(indent: str) -> str:
         """Refill the stage the subtile just released with the subtile
@@ -1977,10 +2090,40 @@ def _codegen_cute_store_tcgen05_tile(
                 f"cutlass.Int32(_tcgen05_subtile + {stage_count})",
             )
         )
-        return (
+        source = (
             f"{indent}if _tcgen05_subtile + {stage_count} < {subtile_count}:\n"
             f"{indent}    if {tcgen05_value.warp_idx} == cutlass.Int32(0):\n"
             f"{issue}"
+        )
+        if not epi_tma_cross_tile:
+            return source
+        # The refills that load nothing of this tile (its last
+        # ``min(stage_count, subtile_count)``; every one when the ring is as
+        # deep as the tile) load the next tile's first subtiles, the ones its
+        # prefetch would issue. Two (128, 32) subtiles of a 128x64 tile on a
+        # three-stage ring:
+        #
+        #     else:
+        #         if tcgen05_warp_idx == cutlass.Int32(0) and tcgen05_aux_next_valid:
+        #             ...
+        #             cute.copy(tcgen05_aux_tma_atom_0, tcgen05_aux_next_tma_gmem_part_0[None, cutlass.Int32(_tcgen05_subtile + min(3, tcgen05_subtile_count) - tcgen05_subtile_count)], ...)
+        #
+        # Loading only past the ring's depth instead would leave a ring
+        # deeper than the tile with nothing in flight for the next tile,
+        # whose skipped prefetch then waits on stages no one fills.
+        next_issue = "".join(
+            _epi_tma_aux_issue_lines(
+                indent + "        ",
+                f"cutlass.Int32(_tcgen05_subtile + min({stage_count}, "
+                f"{subtile_count}) - {subtile_count})",
+                gmem_parts=epi_tma_next_gmem_parts,
+            )
+        )
+        return (
+            source + f"{indent}else:\n"
+            f"{indent}    if {tcgen05_value.warp_idx} == cutlass.Int32(0) and "
+            f"{epi_tma_next_valid}:\n"
+            f"{next_issue}"
         )
 
     # Row-vector aux (``bias[n]`` / rowwise ``scale_b[n]``) reads stay

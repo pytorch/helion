@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     from .device_state import CuteVloopStoreFact
     from .device_state import CuteVloopWrapperFact
     from .device_state import Tcgen05AbStartupPrefill
+    from .device_state import Tcgen05EpiAuxLookahead
     from .device_state import Tcgen05EpiRowPrefetch
     from .direct_affine_candidate import DirectAffineCandidate
     from .direct_affine_plan import DirectAffinePlan
@@ -379,6 +380,9 @@ class CuteTcgen05State:
     epi_row_prefetches: list[Tcgen05EpiRowPrefetch] = dataclasses.field(
         default_factory=list
     )
+    # The next tile's partition of the epilogue-issued aux ring, which the
+    # epilogue role's scheduler lookahead binds (``Tcgen05EpiAuxLookahead``).
+    epi_aux_lookahead: Tcgen05EpiAuxLookahead | None = None
     # The work tile one step ahead of the epilogue role's, which the role's
     # scheduler lookahead (``scheduler_pids``) binds when the store stages the
     # CTA's last tile in the drained A ring (``cute_mma``'s

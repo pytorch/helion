@@ -349,6 +349,9 @@ class CuteTcgen05StoreValue(_CuteTcgen05OrientationMixin):
     # The partial-output store's staged rows load one tile ahead
     # (``cute_mma``'s ``tcgen05_partial_output_row_lookahead``).
     partial_output_row_lookahead: bool = False
+    # The epilogue-issued aux ring refills across the role's tiles
+    # (``cute_mma``'s ``tcgen05_epi_tma_cross_tile``).
+    epi_tma_cross_tile: bool = False
     # Element dtype the tcgen05 epilogue tile is sized by (the matmul plan's:
     # the widest output store's); ``None`` sizes it by the store's own dtype.
     epi_elem_dtype: torch.dtype | None = None
@@ -683,6 +686,28 @@ class Tcgen05EpiRowPrefetch:
 
     coordinates: tuple[str, ...]
     issue: Callable[[Callable[[str], str], str, str], str]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tcgen05EpiAuxLookahead:
+    """The next tile's partition of the epilogue-issued aux ring.
+
+    ``program_id``'s static role-local while renders, at the top of every
+    iteration and on a lookahead copy of the role's tile scheduler one step
+    ahead, ``valid = <the next work tile is a logical tile>`` and
+    ``bind(translate)``: the next tile's TMA partitions of the staged
+    operands, ``translate`` mapping each of ``coordinates`` (the store
+    lowering's expressions over the current tile's coordinates) onto the next
+    tile's. The tile's own epilogue issues the next tile's first ring stages
+    in its last subtiles' refills when ``valid``; the loop then sets
+    ``issued = valid`` behind the tile's body (``issued`` starts False), and
+    the next tile skips the prefetch those stages replaced.
+    """
+
+    coordinates: tuple[str, ...]
+    valid: str
+    issued: str
+    bind: Callable[[Callable[[str], str]], str]
 
 
 @dataclasses.dataclass(frozen=True)
