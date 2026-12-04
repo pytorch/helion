@@ -22,13 +22,21 @@ Semantics (those of the Helion source ``nvfp4_attention_sm120`` proves):
     difference is the source's: its block maximum (``torch.amax``) propagates NaN, as the CuTe lowering of
     ``torch.amax`` does, while the Triton quantizer's ``tl.max`` drops it, so a block holding a NaN gets scale
     byte 254 here (NaN codes for the NaN elements, zeros for the others); NaN-free blocks are bit-identical.
+  * A second difference, also with non-finite stored V only: the source loads, for every row of a query tile, the
+    keys from the tile's first row's oldest to its last row's newest and multiplies the stored V of the keys a row
+    does not see by p = 0, so an inf or NaN in such a key's V makes the row NaN, depending on the source's query
+    block size (which the proof leaves free).  Here a row reads only its own visible keys and the keys clamped into
+    them add nothing, so a row's output is computed over exactly its visible keys.  With finite V the two are equal.
 
 Layout of the work (GQA packing): one warp owns ONE query position and the 16 q heads of one kv head
 (the m16 rows of every mma are the 16 heads), so every decoded K/V fragment feeds all 16 heads and the
 causal / window / ring mask is a per-column (key) predicate only.  Each warp sweeps exactly its visible
 key range [lo, hi] (no fully masked blocks); the partial block at the end of the sweep reads the rows of
-keys clamped into the range, so no load leaves the visible keys.  Warps of one CTA are adjacent positions,
-so their K/V reads hit L1.  No shared memory, no block barriers.
+keys clamped into the range, so no load leaves the visible keys.  That block runs on its own after the others: it
+masks those keys' scores to -inf and zeroes their V scales (so their decoded V words are zeros), so a clamped key adds
+nothing to the PV MMAs even where the row it reads has a non-finite V (its p is 0, and 0 * inf is NaN).  The blocks
+before it lie inside the range: they clamp and mask nothing.  Warps of one CTA are adjacent positions, so their K/V
+reads hit L1.  No shared memory, no block barriers.
 
 Fragment maps (thread lane = 4*g + c):
   QK^T k index permuted so thread c owns d in [32c, 32c+32): k-step s, pair 2c+{0,1} <-> d 32c+4s+{0,1},
@@ -157,6 +165,26 @@ wrap = ptx_op(
     side_effects=False,
     memory=False,
     doc="ring slot of a key position below 2*Lk (one conditional subtract instead of an integer modulo)",
+)
+visible_pair_mask = ptx_op(
+    "visible_pair_mask",
+    "{.reg .pred p0, p1, p2, p3; .reg .b32 k1, lo16, hi16; setp.le.s32 p0, $2, $1; setp.le.s32 p1, $1, $3; "
+    "and.pred p0, p0, p1; add.s32 k1, $1, 1; setp.le.s32 p2, $2, k1; setp.le.s32 p3, k1, $3; and.pred p2, p2, p3; "
+    "selp.b32 lo16, 0x0000FFFF, 0, p0; selp.b32 hi16, 0xFFFF0000, 0, p2; or.b32 $0, lo16, hi16;}",
+    (Int32, Int32, Int32),
+    (U,),
+    side_effects=False,
+    memory=False,
+    doc="the halves of a word packing keys $1 (low) and $1 + 1 (high) that lie in [$2, $3]: 0xFFFF per kept half",
+)
+and_b32 = ptx_op(
+    "and_b32",
+    "and.b32 $0, $1, $2;",
+    (U, U),
+    (U,),
+    side_effects=False,
+    memory=False,
+    doc="$1 & $2",
 )
 ex2 = ptx_op(
     "ex2",
@@ -354,6 +382,10 @@ def make_kernel(
         # the key whose row is read: clamped into the visible range [lo, hi] (the score mask uses the raw key)
         return imax(key, lo) if REV else imin(key, hi)
 
+    def row_key(key, lo, hi, tail):
+        # every key of a block before the sweep's last lies in [lo, hi]: only the last block clamps
+        return address_key(key, lo, hi) if tail else key
+
     def ring_slot(key, base):
         # Every key a warp reads lies in [lo, hi] with hi - lo < lk (lo >= kv_len - lk, hi < kv_len), so with
         # base = lk * (lo // lk) one conditional subtract gives key % lk.
@@ -425,131 +457,145 @@ def make_kernel(
         sc = cute.make_rmem_tensor(4 * NT, Float32)
         pa = cute.make_rmem_tensor(2 * NT, Uint32)
 
-        for it in cutlass.range(ntile, unroll=1):
-            n0 = lo + it * BN
-            if cutlass.const_expr(
-                REV
-            ):  # newest keys first: warps of different CTAs start on different keys
-                n0 = hi + 1 - (it + 1) * BN
-            # ---- S = Q K^T (16 heads x BN keys) ----
-            for i in cutlass.range_constexpr(4 * NT):
-                sc[i] = Float32(0.0)
-            for i in cutlass.range_constexpr(NT):
-                slot = ring_slot(address_key(n0 + 8 * i + g, lo, hi), base)
-                kw = ldg_v4(kqh + Int64(slot * 64 + 16 * c))
-                s01 = kscale2(ldg_u16(ksh + Int64(slot * 8 + 2 * c)))
-                for w in cutlass.range_constexpr(4):
-                    b = kdec4(kw[w], s01[w // 2])
-                    for hs in cutlass.range_constexpr(2):
-                        s = 2 * w + hs
-                        r4 = mma_f16(
-                            qa[2 * s],
-                            qa[16 + 2 * s],
-                            qa[2 * s + 1],
-                            qa[16 + 2 * s + 1],
-                            b[2 * hs],
-                            b[2 * hs + 1],
-                            sc[4 * i],
-                            sc[4 * i + 1],
-                            sc[4 * i + 2],
-                            sc[4 * i + 3],
-                        )
-                        for e in cutlass.range_constexpr(4):
-                            sc[4 * i + e] = r4[e]
-            # ---- scale, mask, online softmax ----
-            mx0 = st[0]
-            mx1 = st[1]
-            for i in cutlass.range_constexpr(NT):
-                for e in cutlass.range_constexpr(2):
-                    kraw = n0 + 8 * i + 2 * c + e
-                    slot = ring_slot(address_key(kraw, lo, hi), base)
-                    gk = ldg_f32(kgh + Int64(slot * 4)) * scale_log2
-                    x0 = sc[4 * i + e] * gk
-                    x1 = sc[4 * i + 2 + e] * gk
-                    if cutlass.const_expr(REV):
-                        x0 = mask_key_after(x0, lo, kraw)
-                        x1 = mask_key_after(x1, lo, kraw)
-                    else:
-                        x0 = mask_key_after(x0, kraw, hi)
-                        x1 = mask_key_after(x1, kraw, hi)
-                    sc[4 * i + e] = x0
-                    sc[4 * i + 2 + e] = x1
-                    mx0 = cute.arch.fmax(mx0, x0)
-                    mx1 = cute.arch.fmax(mx1, x1)
-            for o in cutlass.range_constexpr(2):
-                mx0 = cute.arch.fmax(mx0, cute.arch.shuffle_sync_bfly(mx0, 1 << o))
-                mx1 = cute.arch.fmax(mx1, cute.arch.shuffle_sync_bfly(mx1, 1 << o))
-            # exponents against the source's safe max: a row whose scores so far are all -inf (a visible score
-            # can overflow) keeps p = alpha = 0 instead of exp2(-inf - -inf) = NaN
-            sm0 = safe_max(mx0)
-            sm1 = safe_max(mx1)
-            al0 = exp2(st[0] - sm0)
-            al1 = exp2(st[1] - sm1)
-            st[0] = mx0
-            st[1] = mx1
-            ls0 = Float32(0.0)
-            ls1 = Float32(0.0)
-            for i in cutlass.range_constexpr(NT):
-                p00 = exp2(sc[4 * i] - sm0)
-                p01 = exp2(sc[4 * i + 1] - sm0)
-                p10 = exp2(sc[4 * i + 2] - sm1)
-                p11 = exp2(sc[4 * i + 3] - sm1)
-                ls0 = ls0 + p00 + p01
-                ls1 = ls1 + p10 + p11
-                # C layout of n-tiles (2kk, 2kk+1) == A layout of k-step kk
-                pa[2 * i] = pack_f16x2(p00, p01)
-                pa[2 * i + 1] = pack_f16x2(p10, p11)
-            st[2] = st[2] * al0 + ls0
-            st[3] = st[3] * al1 + ls1
-            for j in cutlass.range_constexpr(16):
-                acc[4 * j] = acc[4 * j] * al0
-                acc[4 * j + 1] = acc[4 * j + 1] * al0
-                acc[4 * j + 2] = acc[4 * j + 2] * al1
-                acc[4 * j + 3] = acc[4 * j + 3] * al1
-            # ---- O += P V ----
-            for kk in cutlass.range_constexpr(KK):
-                a0 = pa[4 * kk]
-                a1 = pa[4 * kk + 1]
-                a2 = pa[4 * kk + 2]
-                a3 = pa[4 * kk + 3]
-                vw = []
-                vsc = []
-                for kb in cutlass.range_constexpr(
-                    2
-                ):  # keys 2c+{0,1} (b0) and 2c+8+{0,1} (b1)
-                    slots = []
+        # The sweep's last block is the only one that can hold keys outside [lo, hi]: it runs on its own after the
+        # others (tail = 1), clamps those keys' rows into the range, masks their scores and zeroes their V scales.
+        # The blocks before it need none of that.
+        for tail in cutlass.range_constexpr(2):
+            first = imax(ntile - 1, Int32(0)) if tail else Int32(0)
+            for it in cutlass.range(first, ntile if tail else ntile - 1, unroll=1):
+                n0 = lo + it * BN
+                if cutlass.const_expr(
+                    REV
+                ):  # newest keys first: warps of different CTAs start on different keys
+                    n0 = hi + 1 - (it + 1) * BN
+                # ---- S = Q K^T (16 heads x BN keys) ----
+                for i in cutlass.range_constexpr(4 * NT):
+                    sc[i] = Float32(0.0)
+                for i in cutlass.range_constexpr(NT):
+                    slot = ring_slot(row_key(n0 + 8 * i + g, lo, hi, tail), base)
+                    kw = ldg_v4(kqh + Int64(slot * 64 + 16 * c))
+                    s01 = kscale2(ldg_u16(ksh + Int64(slot * 8 + 2 * c)))
+                    for w in cutlass.range_constexpr(4):
+                        b = kdec4(kw[w], s01[w // 2])
+                        for hs in cutlass.range_constexpr(2):
+                            s = 2 * w + hs
+                            r4 = mma_f16(
+                                qa[2 * s],
+                                qa[16 + 2 * s],
+                                qa[2 * s + 1],
+                                qa[16 + 2 * s + 1],
+                                b[2 * hs],
+                                b[2 * hs + 1],
+                                sc[4 * i],
+                                sc[4 * i + 1],
+                                sc[4 * i + 2],
+                                sc[4 * i + 3],
+                            )
+                            for e in cutlass.range_constexpr(4):
+                                sc[4 * i + e] = r4[e]
+                # ---- scale, mask, online softmax ----
+                mx0 = st[0]
+                mx1 = st[1]
+                for i in cutlass.range_constexpr(NT):
                     for e in cutlass.range_constexpr(2):
-                        key = n0 + 16 * kk + 8 * kb + 2 * c + e
-                        slots.append(ring_slot(address_key(key, lo, hi), base))
-                    wa = ldg_v2(vqh + Int64(slots[0] * 64 + 8 * g))
-                    wb = ldg_v2(vqh + Int64(slots[1] * 64 + 8 * g))
-                    s2 = vscale2(
-                        ldg_u8(vsh + Int64(slots[0] * 8 + g)),
-                        ldg_f32(vgh + Int64(slots[0] * 4)),
-                        ldg_u8(vsh + Int64(slots[1] * 8 + g)),
-                        ldg_f32(vgh + Int64(slots[1] * 4)),
-                    )
-                    vw.append((wa, wb))
-                    vsc.append(s2)
-                for u in cutlass.range_constexpr(2):
-                    B0 = vdec8(vw[0][0][u], vw[0][1][u], vsc[0])
-                    B1 = vdec8(vw[1][0][u], vw[1][1][u], vsc[1])
-                    for t in cutlass.range_constexpr(8):
-                        j = 8 * u + t
-                        r4 = mma_f16(
-                            a0,
-                            a1,
-                            a2,
-                            a3,
-                            B0[t],
-                            B1[t],
-                            acc[4 * j],
-                            acc[4 * j + 1],
-                            acc[4 * j + 2],
-                            acc[4 * j + 3],
+                        kraw = n0 + 8 * i + 2 * c + e
+                        slot = ring_slot(row_key(kraw, lo, hi, tail), base)
+                        gk = ldg_f32(kgh + Int64(slot * 4)) * scale_log2
+                        x0 = sc[4 * i + e] * gk
+                        x1 = sc[4 * i + 2 + e] * gk
+                        if cutlass.const_expr(tail and REV):
+                            x0 = mask_key_after(x0, lo, kraw)
+                            x1 = mask_key_after(x1, lo, kraw)
+                        elif cutlass.const_expr(tail):
+                            x0 = mask_key_after(x0, kraw, hi)
+                            x1 = mask_key_after(x1, kraw, hi)
+                        sc[4 * i + e] = x0
+                        sc[4 * i + 2 + e] = x1
+                        mx0 = cute.arch.fmax(mx0, x0)
+                        mx1 = cute.arch.fmax(mx1, x1)
+                for o in cutlass.range_constexpr(2):
+                    mx0 = cute.arch.fmax(mx0, cute.arch.shuffle_sync_bfly(mx0, 1 << o))
+                    mx1 = cute.arch.fmax(mx1, cute.arch.shuffle_sync_bfly(mx1, 1 << o))
+                # exponents against the source's safe max: a row whose scores so far are all -inf (a visible score
+                # can overflow) keeps p = alpha = 0 instead of exp2(-inf - -inf) = NaN
+                sm0 = safe_max(mx0)
+                sm1 = safe_max(mx1)
+                al0 = exp2(st[0] - sm0)
+                al1 = exp2(st[1] - sm1)
+                st[0] = mx0
+                st[1] = mx1
+                ls0 = Float32(0.0)
+                ls1 = Float32(0.0)
+                for i in cutlass.range_constexpr(NT):
+                    p00 = exp2(sc[4 * i] - sm0)
+                    p01 = exp2(sc[4 * i + 1] - sm0)
+                    p10 = exp2(sc[4 * i + 2] - sm1)
+                    p11 = exp2(sc[4 * i + 3] - sm1)
+                    ls0 = ls0 + p00 + p01
+                    ls1 = ls1 + p10 + p11
+                    # C layout of n-tiles (2kk, 2kk+1) == A layout of k-step kk
+                    pa[2 * i] = pack_f16x2(p00, p01)
+                    pa[2 * i + 1] = pack_f16x2(p10, p11)
+                st[2] = st[2] * al0 + ls0
+                st[3] = st[3] * al1 + ls1
+                for j in cutlass.range_constexpr(16):
+                    acc[4 * j] = acc[4 * j] * al0
+                    acc[4 * j + 1] = acc[4 * j + 1] * al0
+                    acc[4 * j + 2] = acc[4 * j + 2] * al1
+                    acc[4 * j + 3] = acc[4 * j + 3] * al1
+                # ---- O += P V ----
+                for kk in cutlass.range_constexpr(KK):
+                    a0 = pa[4 * kk]
+                    a1 = pa[4 * kk + 1]
+                    a2 = pa[4 * kk + 2]
+                    a3 = pa[4 * kk + 3]
+                    vw = []
+                    vsc = []
+                    for kb in cutlass.range_constexpr(
+                        2
+                    ):  # keys 2c+{0,1} (b0) and 2c+8+{0,1} (b1)
+                        slots = []
+                        for e in cutlass.range_constexpr(2):
+                            key = n0 + 16 * kk + 8 * kb + 2 * c + e
+                            slots.append(ring_slot(row_key(key, lo, hi, tail), base))
+                        wa = ldg_v2(vqh + Int64(slots[0] * 64 + 8 * g))
+                        wb = ldg_v2(vqh + Int64(slots[1] * 64 + 8 * g))
+                        s2 = vscale2(
+                            ldg_u8(vsh + Int64(slots[0] * 8 + g)),
+                            ldg_f32(vgh + Int64(slots[0] * 4)),
+                            ldg_u8(vsh + Int64(slots[1] * 8 + g)),
+                            ldg_f32(vgh + Int64(slots[1] * 4)),
                         )
-                        for e in cutlass.range_constexpr(4):
-                            acc[4 * j + e] = r4[e]
+                        if cutlass.const_expr(tail):
+                            # a clamped key's scale is zeroed (selected away, not multiplied: it may be inf), so
+                            # its decoded V words are zeros
+                            s2 = and_b32(
+                                s2,
+                                visible_pair_mask(
+                                    n0 + 16 * kk + 8 * kb + 2 * c, lo, hi
+                                ),
+                            )
+                        vw.append((wa, wb))
+                        vsc.append(s2)
+                    for u in cutlass.range_constexpr(2):
+                        B0 = vdec8(vw[0][0][u], vw[0][1][u], vsc[0])
+                        B1 = vdec8(vw[1][0][u], vw[1][1][u], vsc[1])
+                        for t in cutlass.range_constexpr(8):
+                            j = 8 * u + t
+                            r4 = mma_f16(
+                                a0,
+                                a1,
+                                a2,
+                                a3,
+                                B0[t],
+                                B1[t],
+                                acc[4 * j],
+                                acc[4 * j + 1],
+                                acc[4 * j + 2],
+                                acc[4 * j + 3],
+                            )
+                            for e in cutlass.range_constexpr(4):
+                                acc[4 * j + e] = r4[e]
         # ---- epilogue ----
         l0 = st[2]
         l1 = st[3]
