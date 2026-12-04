@@ -1,8 +1,9 @@
 """Kernels shared by the ``cute_guarded_lanes`` / ``cute_fmnmx_extrema`` tests
 (``test_cute_guarded_lanes.py`` on CPU, ``test_cute_guarded_lanes_cuda.py``
 on the GPU): windows over a channels-last activation, whose loads go through
-computed coordinates or a padding ``extra_mask``, and the filter for the
-packet tile seeds of their searches."""
+computed coordinates or a padding ``extra_mask``, a channel pass that
+reduces and stores through a flat index, and the filter for the packet tile
+seeds of their searches."""
 
 from __future__ import annotations
 
@@ -156,6 +157,67 @@ def padded_sum_reference(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def relu_concat(x0: torch.Tensor, x1: torch.Tensor) -> torch.Tensor:
+    """``cat([relu(x0), relu(x1)], 1)`` of two ``[N, C_i, S]`` activations,
+    each loaded under the mask of its channels, so an element reads one of
+    them (better-benchmark's ``relu_cat``, ``pointwise_3ebefe8b6cfb``)."""
+    batch, channels0, plane = x0.shape
+    channels = channels0 + x1.size(1)
+    out = torch.empty([batch, channels, plane], dtype=x0.dtype, device=x0.device)
+    for tile_n, tile_c, tile_s in hl.tile([batch, channels, plane]):
+        c = tile_c.index
+        from_x0 = (c < channels0)[None, :, None]
+        from_x1 = (c >= channels0)[None, :, None]
+        y0 = torch.relu(
+            hl.load(x0, [tile_n, tile_c, tile_s], extra_mask=from_x0).to(torch.float32)
+        )
+        y1 = torch.relu(
+            hl.load(x1, [tile_n, c - channels0, tile_s], extra_mask=from_x1).to(
+                torch.float32
+            )
+        )
+        out[tile_n, tile_c, tile_s] = torch.where(from_x0, y0, y1).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def plain_copy(x: torch.Tensor) -> torch.Tensor:
+    """A copy through plain tile loads: no guarded-lane site."""
+    out = torch.empty_like(x)
+    for tile_r, tile_c in hl.tile(x.shape):
+        out[tile_r, tile_c] = x[tile_r, tile_c] * 2.0
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def padded_row_sums(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
+    """Row sums over a padded load: a guarded-lane site in a kernel with a
+    reduction, which is not pointwise."""
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for tile_r in hl.tile(x.size(0)):
+        kept = hl.load(x, [tile_r, slice(None)], extra_mask=keep[tile_r][:, None])
+        out[tile_r] = kept.sum(-1)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def row_sums_and_next_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's sum, and each row plus the next one, the row past the last
+    reading as zero: a kernel with a reduction whose padded load of the next
+    row feeds a store alone."""
+    rows, columns = x.shape
+    sums = torch.empty([rows], dtype=torch.float32, device=x.device)
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(rows):
+        row = x[tile_r, :].to(torch.float32)
+        sums[tile_r] = row.sum(-1)
+        r = tile_r.index
+        below = hl.load(x, [r + 1, slice(None)], extra_mask=(r + 1 < rows)[:, None])
+        out[tile_r, :] = (row + below.to(torch.float32)).to(x.dtype)
+    return sums, out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def masked_accumulate(x: torch.Tensor, keep: torch.Tensor, y: torch.Tensor) -> None:
     """``x[r, c] = (x[r, c] if keep[r] else 0) + y[r, c]`` in place: the
     store writes the tensor the masked load reads."""
@@ -165,6 +227,42 @@ def masked_accumulate(x: torch.Tensor, keep: torch.Tensor, y: torch.Tensor) -> N
         x[tile_r, tile_c] = (
             kept.to(torch.float32) + y[tile_r, tile_c].to(torch.float32)
         ).to(x.dtype)
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def channel_center(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Each channel of ``x``, ``[N, C, P]``, less its mean: a channel's
+    ``N * P`` elements are summed and then rewritten through the flat view,
+    by the index math of Inductor's per-channel BatchNorm kernels (flat
+    element ``r`` of channel ``c`` is ``r // P * (C * P) + c * P + r % P``).
+    A kernel that reduces and stores through gathered coordinates."""
+    batch, channels, plane = x.shape
+    count = batch * plane
+    x_flat = x.view(-1)
+    mean_out = torch.empty([channels], dtype=torch.float32, device=x.device)
+    out = torch.empty([batch * channels * plane], dtype=x.dtype, device=x.device)
+    for tile_c in hl.tile(channels):
+        total = hl.zeros([tile_c], dtype=torch.float32)
+        for tile_r in hl.tile(count):
+            r = tile_r.index
+            index = (
+                (r // plane)[:, None] * (channels * plane)
+                + tile_c.index[None, :] * plane
+                + (r % plane)[:, None]
+            )
+            total = total + torch.sum(x_flat[index].to(torch.float32), dim=0)
+        mean = total / count
+        mean_out[tile_c] = mean
+        for tile_r in hl.tile(count):
+            r = tile_r.index
+            index = (
+                (r // plane)[:, None] * (channels * plane)
+                + tile_c.index[None, :] * plane
+                + (r % plane)[:, None]
+            )
+            centered = x_flat[index].to(torch.float32) - mean[None, :]
+            out[index] = centered.to(out.dtype)
+    return mean_out, out
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")

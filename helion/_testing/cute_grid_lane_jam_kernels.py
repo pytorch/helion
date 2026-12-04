@@ -137,6 +137,47 @@ def kept_row_norm(x: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def centered_rows(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    """Each row minus its mean, over full slices: a looped reduction per row
+    under ``CENTERED_ROWS_CONFIG``, and no device loop, so the one-axis row
+    tile lays out flattened and addresses its tensors by a copy of the lane
+    index."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        mean = torch.sum(v, dim=-1, keepdim=True) / n
+        out[tile_r, :] = (v - mean).to(out.dtype)
+    return out
+
+
+def centered_rows_transposed(
+    x: torch.Tensor, out_t: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``centered_rows`` stored twice, as is and transposed
+    (``out_t[n, rows]``): the rows of one column are adjacent in ``out_t``,
+    so the transposed store addresses the row tile on its stride-1
+    dimension."""
+    rows, n = x.shape
+    for tile_r in hl.tile(rows):
+        v = x[tile_r, :].to(torch.float32)
+        centered = v - torch.sum(v, dim=-1, keepdim=True) / n
+        out_t[:, tile_r] = centered.permute(1, 0).to(out_t.dtype)
+        out[tile_r, :] = centered.to(out.dtype)
+    return out
+
+
+CENTERED_ROWS_CONFIG = {
+    # Eight rows as one thread's lanes around a looped reduction of 256
+    # columns a chunk on 64 threads, the second sweep reloading the row.
+    "block_sizes": [8],
+    "num_threads": [1, 64],
+    "reduction_loops": [256],
+    "cute_vector_widths": [1, 1],
+    "cute_lane_layouts": ["blocked", "blocked"],
+    "cute_reduction_reloads": ["gmem"],
+}
+
+
 ROW_NORM_CONFIG = {
     # Four rows as one thread's lanes, each loop's 512 columns on 64 threads.
     "block_sizes": [4, 512, 512],
