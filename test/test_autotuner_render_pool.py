@@ -5,12 +5,14 @@ import gc
 import itertools
 import logging
 import multiprocessing as mp
+from multiprocessing import connection
 import multiprocessing.context
 import operator
 import os
 import pathlib
 import pickle
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -231,6 +233,20 @@ def _generate_code_taking_its_locks(
         return "code"
 
 
+def _exit_codes_while_held(lock: object, target: Callable[[], None]) -> list[object]:
+    """The exit code of a child forked to run ``target`` while another
+    thread holds ``lock`` (None for a child that had to be killed)."""
+    with _held_by_another_thread(lock):
+        process = mp.get_context("fork").Process(target=target)
+        process.start()
+        process.join(30)
+        if process.is_alive():
+            process.kill()
+            process.join()
+            return [None]
+        return [process.exitcode]
+
+
 def _join(process: mp.process.BaseProcess, timeout: float) -> None:
     """Join a forked test worker, killing it if it outlives ``timeout``."""
     process.join(timeout)
@@ -268,23 +284,64 @@ def _sleep_in_child(
     os._exit(0)
 
 
-def _leave_malformed_result(
+def _leave_a_deaf_sleeper(
     kernel: object,
     config: helion.Config,
     facts: object,
     result_path: str,
 ) -> None:
-    """Fork target standing in for a worker whose result loads and is not
-    what a render leaves: a source without its record and time."""
-    render_pool._write_result_file(result_path, {"status": "ok", "code": "source"})
+    """Fork target standing in for a worker whose code generation started a
+    process that ignores SIGTERM."""
+    process_utils.start_isolated_process_group()
+    # The shell says it is ready once it ignores the signal, which stays
+    # ignored in the ``sleep`` it becomes.
+    subprocess.Popen(
+        [
+            "sh",
+            "-c",
+            'trap \'\' TERM; echo $$ > "$0.part" && mv "$0.part" "$0"; exec sleep 600',
+            f"{result_path}.sleeper",
+        ]
+    )
+    time.sleep(600)
+    os._exit(0)
+
+
+def _gone(pid: int) -> bool:
+    """Whether process ``pid`` has exited (a zombie counts)."""
+    try:
+        state = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return state.rpartition(")")[2].split()[0] == "Z"
+
+
+def _close_descriptors_and_sleep(seconds: float) -> None:
+    """Fork target: a child that closes its end of the sentinel long before
+    it exits, as one in teardown does."""
+    os.closerange(3, os.sysconf("SC_OPEN_MAX"))
+    time.sleep(seconds)
+    os._exit(0)
+
+
+def _exit_leaving_a_sentinel_holder(conn: object) -> None:
+    """Fork target: a child that exits shortly after it started and leaves
+    a process of its own, which holds the child's end of the sentinel open;
+    its pid goes to ``conn``."""
+    holder = os.fork()
+    if holder == 0:
+        time.sleep(600)
+        os._exit(0)
+    conn.send(holder)  # pyrefly: ignore[missing-attribute]
+    time.sleep(0.2)
     os._exit(0)
 
 
 def _render_with_sigchld_ignored(conn: object, tmp: str) -> None:
     """Fork target: a process that ignores SIGCHLD, where the system reaps
     a worker itself and no exit status is to be had, renders one config in a
-    stub pool; the render's status and the seconds the pool took go to
-    ``conn``."""
+    stub pool; the render's status, the seconds the pool took, and the
+    workers it left behind go to ``conn``."""
     isolate_forked_worker()
     signal.signal(signal.SIGCHLD, signal.SIG_IGN)
     started = time.monotonic()
@@ -294,7 +351,27 @@ def _render_with_sigchld_ignored(conn: object, tmp: str) -> None:
     finally:
         # With the second worker still to be reaped.
         pool.close()
-    conn.send((status, time.monotonic() - started))  # pyrefly: ignore[missing-attribute]
+    conn.send((status, time.monotonic() - started, len(render_pool._left_behind)))  # pyrefly: ignore[missing-attribute]
+    os._exit(0)
+
+
+def _reap_left_behind_in_child() -> None:
+    """Fork target: whether a forked child starts without workers left
+    behind, and can take the lock that guards them."""
+    empty = not render_pool._left_behind
+    render_pool._reap_left_behind()
+    os._exit(0 if empty else 1)
+
+
+def _leave_malformed_result(
+    kernel: object,
+    config: helion.Config,
+    facts: object,
+    result_path: str,
+) -> None:
+    """Fork target standing in for a worker whose result loads and is not
+    what a render leaves: a source without its record and time."""
+    render_pool._write_result_file(result_path, {"status": "ok", "code": "source"})
     os._exit(0)
 
 
@@ -681,6 +758,272 @@ class TestRenderAheadBookkeeping(TestCase):
         # Nor does multiprocessing keep it, with its two descriptors.
         self.assertEqual(children, set())
 
+    def test_interrupt_reaping_an_earlier_worker_still_cancels_the_batch(
+        self,
+    ) -> None:
+        started: list[mp.process.BaseProcess] = []
+        interrupts = [KeyboardInterrupt()]
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        def interrupt_then_release(process: mp.process.BaseProcess) -> None:
+            if interrupts:
+                raise interrupts.pop()
+            release_exited_process(process)
+
+        # A worker an earlier batch left behind, which has exited since.
+        earlier = mp.get_context("fork").Process(target=os._exit, args=(0,))
+        earlier.start()
+        _join(earlier, 60)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+            patch.object(render_pool, "_left_behind", [earlier]),
+        ):
+            pool = _stub_pool(tmp, count=2, jobs=2)
+            pool._start_ahead(0)
+            self.assertEqual(len(started), 2)
+            # Ctrl-C inside the release of that earlier worker, the first
+            # thing close() does.
+            with (
+                patch.object(
+                    render_pool, "release_exited_process", interrupt_then_release
+                ),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                pool.close()
+            self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 2)
+            self.assertEqual([f.process for f in pool.futures], [None] * 2)
+            for process in started:
+                assert_released(process)
+
+    def test_interrupt_reaping_a_killed_worker_leaves_it_to_the_pool(self) -> None:
+        # Ctrl-C in either step of the first killed worker's reap: the wait
+        # for it, or the release of workers left behind before it (the
+        # second such release; close() itself does the first).
+        for step, calls_before in (("_wait_for_exit", 0), ("_reap_left_behind", 1)):
+            with self.subTest(step=step):
+                self._interrupt_the_reap(step, calls_before)
+
+    def _interrupt_the_reap(self, step: str, calls_before: int) -> None:
+        started: list[mp.process.BaseProcess] = []
+        handed_over: list[mp.process.BaseProcess] = []
+        calls = itertools.count()
+        real_step = getattr(render_pool, step)
+        leave_behind = render_pool._leave_behind
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        def interrupt_once(*args: object) -> object:
+            if next(calls) == calls_before:
+                raise KeyboardInterrupt
+            return real_step(*args)
+
+        def recording_leave_behind(process: mp.process.BaseProcess) -> None:
+            handed_over.append(process)
+            leave_behind(process)
+
+        left_behind: list[mp.process.BaseProcess] = []
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+            patch.object(render_pool, "_left_behind", left_behind),
+            patch.object(render_pool, "_leave_behind", recording_leave_behind),
+        ):
+            pool = _stub_pool(tmp, count=2, jobs=2)
+            pool._start_ahead(0)
+            self.assertEqual(len(started), 2)
+            with (
+                patch.object(render_pool, step, interrupt_once),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                pool.close()
+            self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 2)
+            self.assertEqual([f.process for f in pool.futures], [None] * 2)
+            # The interrupted worker was handed to the pool's later reaps,
+            # and is no longer one that multiprocessing joins at exit; the
+            # other was released.
+            self.assertEqual(handed_over, started[:1])
+            self.assertNotIn(started[0], mp.process._children)  # pyrefly: ignore[missing-attribute]
+            assert_released(started[1])
+            # It was killed: a reap releases it once it has gone (the
+            # second worker's reap may have done so already).
+            deadline = time.monotonic() + 60
+            while left_behind and time.monotonic() < deadline:
+                time.sleep(0.01)
+                render_pool._reap_left_behind()
+            self.assertEqual(left_behind, [])
+            assert_released(started[0])
+
+    def test_worker_left_behind_counts_toward_the_jobs(self) -> None:
+        started: list[mp.process.BaseProcess] = []
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        # A worker an earlier batch left behind, which has not exited.
+        stuck = mp.get_context("fork").Process(target=time.sleep, args=(600,))
+        stuck.start()
+        gone = False
+        try:
+            with (
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(render_pool, "start_without_collection", recording_start),
+                patch.object(render_pool, "_left_behind", [stuck]),
+            ):
+                pool = _stub_pool(tmp, count=2, jobs=1)
+                try:
+                    # It fills the pool of one: no worker starts, and the
+                    # consumer renders the config itself.
+                    first = pool.take(0)
+                    self.assertEqual((first.status, first.process), ("pending", None))
+                    self.assertEqual(started, [])
+                    stuck.kill()
+                    gone = render_pool._wait_for_exit(stuck, 60)
+                    self.assertTrue(gone)
+                    # Once it has gone the next config gets a worker, and
+                    # the one the consumer has passed gets none.
+                    self.assertEqual(pool.take(1).status, "ok")
+                    self.assertEqual(len(started), 1)
+                finally:
+                    pool.close()
+                self.assertEqual((first.status, first.process), ("pending", None))
+        finally:
+            # (the pool has closed its process object once it had gone)
+            if not gone:
+                stuck.kill()
+
+    def test_workers_that_outlive_their_kill_are_left_behind(self) -> None:
+        started: list[mp.process.BaseProcess] = []
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            # (a join would wait for the worker without a deadline)
+            process.join = Mock(side_effect=AssertionError("unbounded join"))  # pyrefly: ignore[missing-attribute]
+            started.append(process)
+            start_without_collection(process)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+            # Workers that SIGKILL does not end (uninterruptible I/O).
+            patch.object(render_pool, "signal_process_tree"),
+            patch.object(render_pool, "_REAP_TIMEOUT_SECONDS", 1.0),
+            patch.object(render_pool, "_left_behind", []) as left_behind,
+        ):
+            pool = _stub_pool(tmp, count=4, jobs=4)
+            pool._start_ahead(0)
+            self.assertEqual(len(started), 4)
+            try:
+                before = time.monotonic()
+                with self.assertLogs(render_pool.__name__, logging.WARNING) as logs:
+                    pool.close()
+                # One deadline for the batch, not one per worker.
+                self.assertLess(time.monotonic() - before, 3.0)
+                self.assertEqual(len(logs.output), 4)
+                self.assertIn("left behind", logs.output[0])
+                # The search goes on without the workers, whose process
+                # objects stay open for the pool to reap.
+                self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 4)
+                self.assertEqual([f.process for f in pool.futures], [None] * 4)
+                self.assertEqual(left_behind, started)
+                # multiprocessing would join them without a deadline when
+                # the process exits; they are off its list of children.
+                children = mp.process._children  # pyrefly: ignore[missing-attribute]
+                self.assertTrue(children.isdisjoint(started))
+                self.assertTrue(all(process.is_alive() for process in started))
+                # Still stuck: the pool keeps them.
+                render_pool._reap_left_behind()
+                self.assertEqual(len(left_behind), 4)
+            finally:
+                for process in started:
+                    process.kill()
+                # Once they have gone, the pool reaps and releases them.
+                deadline = time.monotonic() + 60
+                while left_behind and time.monotonic() < deadline:
+                    render_pool._reap_left_behind()
+                    time.sleep(0.01)
+            self.assertEqual(left_behind, [])
+            for process in started:
+                assert_released(process)
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="reads /proc/<pid>/stat")
+    def test_timeout_kills_what_a_worker_that_exited_left_behind(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "_render_in_child", _leave_a_deaf_sleeper),
+        ):
+            pool = _stub_pool(tmp, count=1)
+            pool._start_ahead(0)
+            (future,) = pool.futures
+            pid_path = pathlib.Path(f"{future.result_path}.sleeper")
+            sleeper = None
+            try:
+                deadline = time.monotonic() + 60
+                while not pid_path.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                sleeper = int(pid_path.read_text())
+                # Past its deadline: the worker goes at SIGTERM, which the
+                # process it started ignores.
+                future.timeout = 0.0
+                self.assertEqual(pool.take(0).status, "timeout")
+                deadline = time.monotonic() + 30
+                while not _gone(sleeper) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(_gone(sleeper))
+            finally:
+                pool.close()
+                if sleeper is not None and not _gone(sleeper):
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(sleeper, signal.SIGKILL)
+
+    def test_wait_for_exit_keeps_its_deadline(self) -> None:
+        # ``join(timeout)`` waits for such a child until it exits
+        # (KNOWN_GAPS.md, precompile-reap-has-no-deadline).
+        process = mp.get_context("fork").Process(
+            target=_close_descriptors_and_sleep, args=(5,)
+        )
+        process.start()
+        try:
+            # The child has closed its end of the sentinel and runs on.
+            self.assertTrue(connection.wait([process.sentinel], 30))
+            self.assertTrue(process.is_alive())
+            started = time.monotonic()
+            self.assertFalse(render_pool._wait_for_exit(process, 0.5))
+            self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            process.kill()
+            self.assertTrue(render_pool._wait_for_exit(process, 60))
+
+    def test_wait_for_exit_does_not_wait_for_the_sentinel(self) -> None:
+        ctx = mp.get_context("fork")
+        parent_conn, child_conn = ctx.Pipe()
+        process = ctx.Process(
+            target=_exit_leaving_a_sentinel_holder, args=(child_conn,)
+        )
+        process.start()
+        self.assertTrue(parent_conn.poll(60))
+        holder = parent_conn.recv()
+        try:
+            # The worker exits in a moment; the process it left keeps the
+            # sentinel open, and a wait on that would last the whole timeout.
+            started = time.monotonic()
+            self.assertTrue(render_pool._wait_for_exit(process, 10))
+            self.assertLess(time.monotonic() - started, 3.0)
+            # Nor is a worker that was reaped before waited for.
+            started = time.monotonic()
+            self.assertTrue(render_pool._wait_for_exit(process, 10))
+            self.assertLess(time.monotonic() - started, 1.0)
+        finally:
+            os.kill(holder, signal.SIGKILL)
+
     @pytest.mark.skipif(
         not hasattr(os, "waitid"),
         reason="needs os.waitid (missing on macOS before Python 3.13)",
@@ -697,12 +1040,27 @@ class TestRenderAheadBookkeeping(TestCase):
             child_conn.close()
             try:
                 self.assertTrue(parent_conn.poll(120))
-                status, seconds = parent_conn.recv()
+                status, seconds, left_behind = parent_conn.recv()
             finally:
                 _join(process, 60)
-        # The worker's result is taken, and not after the render's timeout.
-        self.assertEqual(status, "ok")
+        # Not after the render's timeout and the reap's deadlines, and
+        # with no worker kept for good.
+        self.assertEqual((status, left_behind), ("ok", 0))
         self.assertLess(seconds, 15)
+
+    def test_forked_child_starts_without_the_parents_left_behind_workers(
+        self,
+    ) -> None:
+        earlier = mp.get_context("fork").Process(target=os._exit, args=(0,))
+        earlier.start()
+        _join(earlier, 60)
+        with patch.object(render_pool, "_left_behind", [earlier]):
+            # Another thread holds the lock at the fork: the child's copy
+            # would stay locked.
+            statuses = _exit_codes_while_held(
+                render_pool._left_behind_lock, _reap_left_behind_in_child
+            )
+        self.assertEqual(statuses, [0])
 
     def test_malformed_result_is_a_failed_render(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
