@@ -16,7 +16,7 @@ lists its roots.
 | `moe_tp4.py` | the MoE (router, top-8, NVFP4 routed and shared experts), the all-reduce and the FFN -> next attention mHC boundary | 41 of the 42 MoE layers (the last layer's stays SGLang's) |
 | `dense_tp4.py` | the NVFP4 dense MLP, the all-reduce and the FFN -> next attention mHC boundary | layers 0-2 |
 | `mla_front_tp4.py` | the MLA prologue without the indexer | the MTP draft's attention |
-| `mtp_eh_tp4.py` | the draft's embedding, enorm / hnorm, eh projection and input norm | the MTP draft |
+| `mtp_eh_tp4.py` | the draft's embedding (a row of the replicated table, `SGLANG_ENABLE_EMBED_REPLICATION=1`, as GLM-5.3's draft), enorm / hnorm, eh projection and input norm | the MTP draft |
 | `mtp_attn_out_tp4.py` | the draft's sparse MLA, W_UV, o_proj, the all-reduce, residual and post-attention norm | the MTP draft |
 | `mtp_moe_tp4.py` | the draft's BF16 MoE, the all-reduce, residual and final norm | the MTP draft |
 | `mtp_lm_head_tp4.py` | the draft's LM head GEMM, logits all-gather and top-1 | the MTP draft |
