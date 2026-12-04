@@ -46,6 +46,7 @@ from .compile_environment import CompileEnvironment
 from .host_function import HostFunction
 from .host_function import NoCurrentFunction
 from .lane_loop_context import LaneLoopContext
+from .loop_dependency_checker import reaches_through_pointers
 from .output_header import reserved_names
 from .runtime_tensor_guards import tensor_pairs_with_proven_disjoint_storage
 from .source_location import SyntheticLocation
@@ -1394,6 +1395,67 @@ class DeviceFunction:
         among them needs ``async_store_drain`` first."""
         return [statement_from_string("tl.debug_barrier()"), *self.async_load_fence()]
 
+    def scope_proxy_fences(self, definition: ast.FunctionDef) -> None:
+        """Drop ``fence.proxy.async.global`` from each drain or wait whose
+        covers (``SyncRole.covers``) miss every allocation the async proxy
+        orders: those this kernel both writes and reaches through a TMA
+        descriptor.  Every other access is generic, or never conflicts with
+        a write, so such a sync orders no cross-proxy pair.  Unknown keeps
+        every fence: a store through a stack tensor's device pointers, a
+        written or TMA-accessed tensor behind an ambiguous SSA join, or
+        run-time overlapping arguments
+        (``CompileEnvironment.input_storage_aliases``) one of which is
+        TMA-accessed and one written.  Descriptors exist only once every root
+        is emitted, hence this late pass."""
+        if not self.uses_async_proxy_global:
+            return
+        from .cross_loop_codegen import _allocation
+        from .cross_loop_codegen import _written_targets
+
+        targets = _written_targets()
+        if any(reaches_through_pointers(t) for t in targets):
+            return  # device pointers may name any allocation
+        state = HostFunction.current().compiler_state
+        written = [t.meta["val"] for t in targets]
+        described = [key[0] for key in self._tensor_descriptor_args]
+        if any(state.ssa_source(t) is None for t in (*written, *described)):
+            return  # an ambiguous SSA join: unknown allocation
+        written_ids = {_allocation(t) for t in written}
+        described_ids = {_allocation(t) for t in described}
+        # Arguments that overlap at run time have distinct fake storages; the
+        # scheduler orders no pair across them.  A group with a TMA-accessed
+        # member and a written member may hold a cross-proxy conflict that
+        # only an unrelated sync's fence orders: keep every fence then.
+        # (Read-only groups, such as two views of one weight, hold none.)
+        aliases = CompileEnvironment.current().input_storage_aliases
+        overlapping = {*aliases, *aliases.values()}
+
+        def groups(ids: set[int]) -> set[int]:
+            return {aliases.get(a, a) for a in ids & overlapping}
+
+        if groups(described_ids) & groups(written_ids):
+            return
+        proxied = described_ids & written_ids
+        scoped: set[str] = set()
+        kept: set[str] = set()
+        for name, role in self.sync_roles.items():
+            free = role.covers is not None and role.covers.isdisjoint(proxied)
+            (scoped if free else kept).update(self.variable_aliases(name))
+        scoped -= kept  # a final rename may merge names
+        fence = "fence.proxy.async.global; "
+        roots = [
+            definition,
+            *(s for _, _, body, _ in self.triton_outlined_helpers for s in body),
+            *(r.scalar for r in self.sync_roles.values() if r.scalar is not None),
+        ]
+        for node in (n for root in roots for n in ast.walk(root)):
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in scoped for t in node.targets
+            ):
+                for const in ast.walk(node.value):
+                    if isinstance(const, ast.Constant) and isinstance(const.value, str):
+                        const.value = const.value.replace(fence, "")
+
     def note_tma_store(self, *, warp_specialized: bool) -> None:
         """Record a TMA global store or reduction for async_store_drain."""
         self._tma_store_warp_specialized |= warp_specialized
@@ -1965,6 +2027,7 @@ class DeviceFunction:
             ),
             self.variable_renames(),
         )
+        self.scope_proxy_fences(definition)
         trailing = backend.finalize_kernel_def(definition, prefix, body_context)
         definition.body = backend.pipeline_loops(definition.body, self)
         if not in_body:
