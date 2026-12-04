@@ -12,9 +12,15 @@ reduce sites of its own but shares the value and literal helpers:
 * :class:`_Site` / :func:`_find_sites` -- every cluster-reduce site, in order,
   or ``None`` when any site does not have the exact shape the rewrites
   understand;
+* :class:`_Variables` -- the passes run ahead of ``ast_rename``, where a value
+  that a loop carries or a branch joins has several names: what a proof asks
+  about bindings and reads is asked of variables;
 * :class:`_ElementValues` / :func:`_reduced_values` -- the canonical
   per-element values site A max-reduces, with the register caches written
   alongside its fold;
+* :func:`_terms_follow_the_maximum` -- the frame question of the rolled proof
+  and of the cached pair: is each term of the sum the exponential of the very
+  value the max reduced (the exact pair compares its minuends itself);
 * :func:`_prove` -- the rolled pair's frame and purity proof (sweep B folds
   ``exp2((x - m) * C)`` or ``exp(x - m)`` (:func:`_exponent`) of the same
   elements under the same mask, the maximum escapes only into those
@@ -29,6 +35,15 @@ unified: the explicit pass accepts any group span and cluster size above one,
 the rolled passes need both sites inside owners, a group span of at least 64
 and a cluster of at most 16 CTAs.  Nothing here mutates the body; every pass
 re-matches after its own rewrite.
+
+The proofs compare the text of expressions.  Equal text is equal value only
+while every name in it stands for one value: a definition replaces its name
+only where it still holds (:func:`_reaching_definitions`), and a name that
+stays in a compared value must not be bound, under any name of its variable,
+from the first read compared to the last (``changing``).  Counted there: the
+max sweep, the statements between the sweeps, and the sum sweep ahead of its
+reduce.  A binding behind the sum's reduce is not: both sweeps run once, so
+it follows every read of the sum sweep.
 """
 
 from __future__ import annotations
@@ -46,10 +61,14 @@ from typing import cast
 from ...ast_read_writes import ReadWrites
 from .._ast_pass_utils import _is_proven_relocatable_assignment
 from .._ast_pass_utils import is_name_assign
+from .._ast_pass_utils import loop_target_names
 from .._ast_pass_utils import reparse_expr
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
+    from collections.abc import Iterable
     from collections.abc import Iterator
+    from collections.abc import Mapping
 
 _CLUSTER_REDUCE = "_cute_grouped_reduce_cluster"
 _BLOCK_REDUCE = "_cute_grouped_reduce_block"
@@ -71,6 +90,65 @@ def _loads(node: ast.AST) -> list[str]:
         for n in ast.walk(node)
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
     ]
+
+
+class _Variables:
+    """The variables of a device body that ``ast_rename`` has not renamed yet.
+
+    There a value that a loop carries or a branch joins has several names;
+    ``rename_groups`` maps each of them to its group's name and the rename
+    makes them one variable.  A statement that binds one of the names binds
+    the variable, and a read of any of them reads its last binding.
+    """
+
+    def __init__(self, rename_groups: Mapping[str, str] | None) -> None:
+        self._groups = rename_groups or {}
+
+    def of(self, name: str) -> str:
+        """The variable ``name`` is a name of."""
+        return self._groups.get(name, name)
+
+    def read(self, node: ast.AST) -> set[str]:
+        """The variables ``node`` reads."""
+        return {self.of(name) for name in ReadWrites.from_ast(node).reads}
+
+    def bound(self, statements: Iterable[ast.AST]) -> Counter[str]:
+        """How many bindings (assignment and loop targets, at any depth) the
+        statements hold of each variable.  A generated loop target may carry
+        no Store context (``loop_target_names``)."""
+        counts: Counter[str] = Counter()
+        for statement in statements:
+            targets = {id(name) for name in loop_target_names(statement)}
+            counts.update(
+                self.of(node.id)
+                for node in ast.walk(statement)
+                if isinstance(node, ast.Name)
+                and (id(node) in targets or not isinstance(node.ctx, ast.Load))
+            )
+        return counts
+
+
+def _reaching_definitions(
+    statements: list[ast.stmt], later: Collection[str], variables: _Variables
+) -> dict[str, ast.expr]:
+    """The plain assignments of ``statements`` whose value is still their
+    name's value behind the last of them, at a read that only bindings of the
+    variables ``later`` can precede: neither the assigned variable nor a
+    variable the value reads is bound again in between."""
+    rebound = set(later)
+    definitions: dict[str, ast.expr] = {}
+    for statement in reversed(statements):
+        if is_name_assign(statement):
+            reads = variables.read(statement.value)
+            variable = variables.of(_assigned_name(statement))
+            if (
+                variable not in rebound
+                and variable not in reads
+                and not (reads & rebound)
+            ):
+                definitions[_assigned_name(statement)] = statement.value
+        rebound.update(variables.bound([statement]))
+    return definitions
 
 
 def _int_kw(call: ast.Call, name: str) -> int | None:
@@ -326,36 +404,34 @@ def _same_loop_ranges(
     )
 
 
-def _stable_outer_definitions(body: list[ast.stmt], before: int) -> dict[str, ast.expr]:
+def _stable_outer_definitions(
+    body: list[ast.stmt], before: int, variables: _Variables
+) -> dict[str, ast.expr]:
     """Pure scalar aliases whose dependencies have one unchanged SSA value.
 
     Expand only definitions preceding the first reduction. Every candidate and
-    dependency is either never assigned in this body or was already proved as
-    a single-assignment scalar. A later write, including a loop-carried write,
-    therefore prevents substitution into a subsequent load site's address.
+    dependency is a variable that this body never binds or one already proved
+    as a scalar with a single binding. A later binding under any name of the
+    variable, including a loop-carried one, therefore prevents substitution
+    into a subsequent load site's address.
     """
-    module = ast.Module(body=body, type_ignores=[])
-    writes = Counter(
-        node.id
-        for node in ast.walk(module)
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
-    )
-    stable = set(_loads(module)) - writes.keys()
+    bindings = variables.bound(body)
+    stable = variables.read(ast.Module(body=body, type_ignores=[])) - bindings.keys()
     definitions: dict[str, ast.expr] = {}
     for statement in body[:before]:
         if not is_name_assign(statement):
             continue
         name = _assigned_name(statement)
         if (
-            writes[name] != 1
-            or not set(_loads(statement.value)) <= stable
+            bindings[variables.of(name)] != 1
+            or not variables.read(statement.value) <= stable
             or not _is_proven_relocatable_assignment(statement, allow_load=False)
         ):
             continue
         # Canonicalize this acyclic prefix once, so an expression's nesting
         # depth does not change how far its outer aliases are substituted.
         definitions[name] = _Inliner(definitions).visit(reparse_expr(statement.value))
-        stable.add(name)
+        stable.add(variables.of(name))
     return definitions
 
 
@@ -364,32 +440,52 @@ class _ElementValues:
     whose innermost loop is ``range_constexpr(N)``: local definitions are
     inlined, the innermost index becomes each constant ``0..N-1``, the
     other loop indices become positional placeholders, and register-cache
-    reads become the values written into them."""
+    reads become the values written into them.
 
-    def __init__(self, outer_definitions: dict[str, ast.expr] | None = None) -> None:
+    ``changing`` holds the variables bound somewhere between the first and
+    the last read the caller compares.  A value that still names one of them
+    after the substitutions has no canonical form: its text would stand for
+    different values at the two reads.
+    """
+
+    def __init__(
+        self,
+        variables: _Variables,
+        changing: Collection[str],
+        outer_definitions: dict[str, ast.expr] | None = None,
+    ) -> None:
         # (cache name, canonical index) -> canonical stored value
         self.cache_values: dict[tuple[str, str], ast.expr] = {}
+        self.variables = variables
+        self.changing = changing
         self.outer_definitions = outer_definitions or {}
+        # The chain's statements -> the definitions that hold at its last.
+        self._definitions_at: dict[tuple[int, ...], dict[str, ast.expr]] = {}
 
-    @staticmethod
     def _definitions(
-        chain: list[tuple[ast.For, ast.stmt]],
-    ) -> dict[str, ast.expr] | None:
-        definitions: dict[str, ast.expr] = {}
-        for loop, holder in chain:
-            seen: set[str] = set()
-            for statement in loop.body:
-                if statement is holder:
-                    break
-                for node in ast.walk(statement):
-                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                        if node.id in seen:
-                            return None  # rebound: inlining could skip a write
-                        seen.add(node.id)
-                if is_name_assign(statement):
-                    name = statement.targets[0].id  # type: ignore[attr-defined]
-                    if name not in _loads(statement.value):  # type: ignore[attr-defined]
-                        definitions[name] = statement.value  # type: ignore[attr-defined]
+        self, chain: list[tuple[ast.For, ast.stmt]]
+    ) -> dict[str, ast.expr]:
+        """The definitions that hold at the chain's innermost statement, in
+        every iteration: at each loop of the chain, the assignments ahead of
+        the statement that holds it which nothing rebinds up to that
+        statement, nor inside the nested loop it is (which runs again
+        without running the assignment)."""
+        key = tuple(id(holder) for _, holder in chain)
+        definitions = self._definitions_at.get(key)
+        if definitions is None:
+            definitions = self._definitions_at[key] = {}
+            for level, (loop, holder) in enumerate(chain):
+                position = next(
+                    index
+                    for index, statement in enumerate(loop.body)
+                    if statement is holder
+                )
+                nested = (
+                    self.variables.bound([holder]) if level + 1 < len(chain) else ()
+                )
+                definitions.update(
+                    _reaching_definitions(loop.body[:position], nested, self.variables)
+                )
         return definitions
 
     @staticmethod
@@ -410,11 +506,18 @@ class _ElementValues:
         node: ast.expr,
         chain: list[tuple[ast.For, ast.stmt]],
         constant: dict[str, int],
+        given: Collection[str],
     ) -> ast.expr | None:
-        definitions = self._definitions(chain)
-        if definitions is None:
-            return None
-        expr = _Inliner(self.outer_definitions | definitions).visit(reparse_expr(node))
+        """``given``: variables of ``changing`` that the caller accounts for;
+        their names stay in the value, whatever defines them."""
+        definitions = {
+            name: value
+            for name, value in (
+                self.outer_definitions | self._definitions(chain)
+            ).items()
+            if self.variables.of(name) not in given
+        }
+        expr = _Inliner(definitions).visit(reparse_expr(node))
         names: dict[str, ast.expr] = {
             loop.target.id: ast.Name(id=f"_loop{level}_", ctx=ast.Load())  # type: ignore[attr-defined]
             for level, (loop, _) in enumerate(chain)
@@ -423,15 +526,21 @@ class _ElementValues:
         names.update(
             {name: ast.Constant(value=value) for name, value in constant.items()}
         )
-        return _strip_fp32_casts(self._rename(expr, names))
+        expr = self._rename(expr, names)
+        if any(
+            variable in self.changing and variable not in given
+            for variable in self.variables.read(expr)
+        ):
+            return None
+        return _strip_fp32_casts(expr)
 
     def record_cache_store(
         self, store: ast.Assign, chain: list[tuple[ast.For, ast.stmt]]
     ) -> bool:
         target = store.targets[0]
         assert isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
-        index = self._canonical(target.slice, chain, {})
-        value = self._canonical(store.value, chain, {})
+        index = self._canonical(target.slice, chain, {}, ())
+        value = self._canonical(store.value, chain, {}, ())
         if index is None or value is None:
             return False
         key = (target.value.id, ast.unparse(index))
@@ -445,6 +554,7 @@ class _ElementValues:
         node: ast.expr,
         chain: list[tuple[ast.For, ast.stmt]],
         caches: set[str],
+        given: Collection[str] = (),
     ) -> list[str] | None:
         """``node``'s canonical value at each innermost-loop position."""
         if not chain:
@@ -464,7 +574,7 @@ class _ElementValues:
         owner = self
         results: list[str] = []
         for position in range(iterator.args[0].value):
-            expr = self._canonical(node, chain, {inner.target.id: position})
+            expr = self._canonical(node, chain, {inner.target.id: position}, given)
             if expr is None:
                 return None
             missing = False
@@ -495,14 +605,19 @@ class _ElementValues:
 def _reduced_values(
     body: list[ast.stmt],
     site_a: _Site,
-    canon: Callable[[str], str],
+    site_b: _Site,
+    variables: _Variables,
     caches: set[str],
 ) -> tuple[_ElementValues, list[tuple[ast.For, ast.stmt]], list[str]] | None:
     """The values site A max-reduces, per position of its fold's
-    ``range_constexpr`` loop, with the register caches written alongside."""
+    ``range_constexpr`` loop, with the register caches written alongside.
+
+    The returned :class:`_ElementValues` compares them with values that
+    sweep B reads ahead of site B (both sweeps run once)."""
     acc = site_a.call.args[0]
     if not isinstance(acc, ast.Name):
         return None
+    canon = variables.of
     acc_name = canon(acc.id)
     root = site_a.for_node
     parents = {
@@ -557,7 +672,18 @@ def _reduced_values(
     chain = _loop_chain(fold, parents, root)
     if chain is None:
         return None
-    elements = _ElementValues(_stable_outer_definitions(body, site_a.top_idx))
+    changing = variables.bound(
+        [
+            site_a.for_node,
+            *body[site_a.top_idx + 1 : site_b.top_idx],
+            *site_b.for_node.body[: site_b.stmt_idx],
+        ]
+    )
+    elements = _ElementValues(
+        variables,
+        changing.keys(),
+        _stable_outer_definitions(body, site_a.top_idx, variables),
+    )
     # Register caches written beside the fold (same loops), and nowhere else.
     for statement in body:
         for node in ast.walk(statement):
@@ -665,8 +791,54 @@ def _pure_assignments(statements: list[ast.stmt]) -> list[ast.Assign] | None:
     return result
 
 
+def _terms_follow_the_maximum(
+    max_values: list[str],
+    terms: list[str] | None,
+    minuend: Callable[[ast.Call], ast.expr | None],
+    *,
+    masked: bool = True,
+) -> bool:
+    """Whether each term of the sum sweep is, under the mask of the value the
+    max sweep reduced at its position, an exponential whose exponent's
+    minuend is that value.  Only then does a maximum of those values bound
+    the exponent, so that the sum may be taken in the frame of the maximum
+    of a part of them.  ``max_values`` and ``terms`` are canonical values
+    per position (:class:`_ElementValues`); ``minuend`` reads the minuend
+    off an exponential the caller pairs, None off any other call.  The
+    frame says nothing about elements outside the mask: a caller that also
+    rewrites what other sweeps do with them passes ``masked=False`` and
+    gets unmasked sums only."""
+    if terms is None or len(terms) != len(max_values):
+        return False
+    for max_value, sum_term in zip(max_values, terms, strict=True):
+        max_domain, value = _domain(ast.parse(max_value, mode="eval").body, -math.inf)
+        sum_domain, exponential = _domain(ast.parse(sum_term, mode="eval").body, 0.0)
+        if (ast.unparse(max_domain) if max_domain is not None else None) != (
+            ast.unparse(sum_domain) if sum_domain is not None else None
+        ):
+            return False
+        if max_domain is not None and not masked:
+            return False
+        while _float32(exponential):
+            assert isinstance(exponential, ast.Call)
+            exponential = exponential.args[0]
+        if not isinstance(exponential, ast.Call) or any(
+            keyword.arg != "fastmath"
+            or not isinstance(keyword.value, ast.Constant)
+            or type(keyword.value.value) is not bool
+            for keyword in exponential.keywords
+        ):
+            return False
+        left = minuend(exponential)
+        if left is None or _under_domain(left, max_domain) != _under_domain(
+            value, max_domain
+        ):
+            return False
+    return True
+
+
 def _prove(
-    body: list[ast.stmt], site_a: _Site, site_b: _Site
+    body: list[ast.stmt], site_a: _Site, site_b: _Site, variables: _Variables
 ) -> tuple[str, float | None, list[ast.Name]] | None:
     tail = site_a.for_node.body[site_a.stmt_idx + 1 :]
     if len(tail) != 1 or not is_name_assign(tail[0]):
@@ -680,21 +852,28 @@ def _prove(
     acc = site_b.call.args[0]
     if assignments is None or not isinstance(acc, ast.Name):
         return None
+    max_variable = variables.of(maximum)
+    acc_variable = variables.of(acc.id)
+    # Sweep B reads site A's result under the maximum's names only while
+    # nothing else binds that variable: not sweep A, and nothing up to site B.
+    if variables.bound([site_a.for_node, *region])[max_variable] != 1:
+        return None
     folds = []
     for node in assignments:
-        if _assigned_name(node) != acc.id:
+        if variables.of(_assigned_name(node)) != acc_variable:
             continue
         value = node.value
         if (
             isinstance(value, ast.BinOp)
             and isinstance(value.op, ast.Add)
             and isinstance(value.left, ast.Name)
-            and value.left.id == acc.id
+            and variables.of(value.left.id) == acc_variable
         ):
             folds.append((node, value.right))
         elif _literal(value) != 0.0:
             return None
-    if len(folds) != 1:
+    # A start ahead of the region is not among its assignments.
+    if len(folds) != 1 or variables.bound(body[: site_a.top_idx + 1])[acc_variable]:
         return None
     caches = {
         _assigned_name(top)
@@ -703,7 +882,7 @@ def _prove(
         and isinstance(top.value, ast.Call)
         and ast.unparse(top.value.func) == "cute.make_rmem_tensor"
     }
-    reduced = _reduced_values(body, site_a, lambda name: name, caches)
+    reduced = _reduced_values(body, site_a, site_b, variables, caches)
     if reduced is None:
         return None
     elements, max_chain, max_values = reduced
@@ -716,30 +895,14 @@ def _prove(
     sum_chain = _loop_chain(fold, parents, site_b.for_node)
     if sum_chain is None or not _same_loop_ranges(max_chain, sum_chain):
         return None
-    terms = elements.values(term, sum_chain, caches)
-    if terms is None or len(terms) != len(max_values):
-        return None
+    # The terms name the maximum, which sweep A binds: checked above.
+    terms = elements.values(term, sum_chain, caches, given={max_variable})
     scales: set[float | None] = set()
-    for max_value, sum_term in zip(max_values, terms, strict=True):
-        max_domain, value = _domain(ast.parse(max_value, mode="eval").body, -math.inf)
-        sum_domain, exponential = _domain(ast.parse(sum_term, mode="eval").body, 0.0)
-        if (ast.unparse(max_domain) if max_domain is not None else None) != (
-            ast.unparse(sum_domain) if sum_domain is not None else None
-        ):
-            return None
-        while _float32(exponential):
-            assert isinstance(exponential, ast.Call)
-            exponential = exponential.args[0]
+
+    def minuend(exponential: ast.Call) -> ast.expr | None:
+        """``a`` of ``exp2((a - maximum) * C)`` or ``exp(a - maximum)``."""
         exponent = _exponent(exponential)
         if exponent is None:
-            return None
-        assert isinstance(exponential, ast.Call)
-        if any(
-            keyword.arg != "fastmath"
-            or not isinstance(keyword.value, ast.Constant)
-            or type(keyword.value.value) is not bool
-            for keyword in exponential.keywords
-        ):
             return None
         shift, scale = exponent
         while _float32(shift):
@@ -749,30 +912,31 @@ def _prove(
             isinstance(shift, ast.BinOp)
             and isinstance(shift.op, ast.Sub)
             and isinstance(shift.right, ast.Name)
-            and shift.right.id == maximum
-            and _under_domain(shift.left, max_domain)
-            == _under_domain(value, max_domain)
+            and variables.of(shift.right.id) == max_variable
+            and max_variable not in variables.read(shift.left)
         ):
             return None
         scales.add(scale)
-    if len(scales) != 1:
+        return shift.left
+
+    if not _terms_follow_the_maximum(max_values, terms, minuend) or len(scales) != 1:
         return None
-    dependent = {maximum}
+    dependent = {max_variable}
     changed = True
     while changed:
         changed = False
         for node in assignments:
-            if set(ReadWrites.from_ast(node.value).reads) & dependent:
-                target = _assigned_name(node)
+            if variables.read(node.value) & dependent:
+                target = variables.of(_assigned_name(node))
                 if target not in dependent:
                     dependent.add(target)
                     changed = True
-    escaped = dependent - {maximum, acc.id}
+    escaped = dependent - {max_variable, acc_variable}
     for statement in [
         *site_b.for_node.body[site_b.stmt_idx + 1 :],
         *body[site_b.top_idx + 1 :],
     ]:
-        if set(ReadWrites.from_ast(statement).reads) & escaped:
+        if variables.read(statement) & escaped:
             return None
     subtractions = [
         node.right
@@ -780,14 +944,14 @@ def _prove(
         if isinstance(node, ast.BinOp)
         and isinstance(node.op, ast.Sub)
         and isinstance(node.right, ast.Name)
-        and node.right.id == maximum
+        and variables.of(node.right.id) == max_variable
     ]
     reads = [
         node
         for node in ast.walk(ast.Module(body=region, type_ignores=[]))
         if isinstance(node, ast.Name)
         and isinstance(node.ctx, ast.Load)
-        and node.id == maximum
+        and variables.of(node.id) == max_variable
     ]
     if not subtractions or {id(node) for node in reads} != {
         id(node) for node in subtractions
@@ -882,10 +1046,11 @@ class OnlinePairMatcher:
             if self.gate.admits(site_a, site_b):
                 yield OnlinePairCandidate(index, site_a, site_b)
 
-    def proved(self) -> Iterator[OnlinePairMatch]:
-        """Candidates whose frame and purity proof (:func:`_prove`) holds."""
+    def proved(self, variables: _Variables) -> Iterator[OnlinePairMatch]:
+        """Candidates whose frame and purity proof (:func:`_prove`) holds for
+        the body's ``variables``."""
         for candidate in self.candidates():
-            proof = _prove(self.body, candidate.site_a, candidate.site_b)
+            proof = _prove(self.body, candidate.site_a, candidate.site_b, variables)
             if proof is not None:
                 maximum, scale, subtractions = proof
                 yield OnlinePairMatch(

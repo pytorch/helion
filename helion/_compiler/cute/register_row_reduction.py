@@ -12,11 +12,14 @@ from ._ast_pass_utils import is_name_assign
 from .analysis.online_pair import OnlinePairMatcher
 from .analysis.online_pair import _assigned_name
 from .analysis.online_pair import _exponential_src
+from .analysis.online_pair import _Variables
 from .analysis.online_pair import _wrap_sites
 from .analysis.online_pair import rolled_pair_gate
 from .hoist_warp_reduce import _static_trip_count
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from .register_row_tensor_copy import TensorCopyContext
 
 
@@ -39,15 +42,19 @@ def lower_register_row_reduction(
     body: list[ast.stmt],
     constants: dict[str, int] | None,
     *,
+    rename_groups: Mapping[str, str] | None,
     tensor_copy_context: TensorCopyContext | None = None,
 ) -> list[ast.stmt]:
+    """``rename_groups``: the names ``ast_rename`` will merge, each mapped to
+    its group's name; the pair's proof asks its questions of variables."""
     from .fuse_two_pass_loads import _range_bounds
 
     working, owners = _wrap_sites(body)
     matcher = OnlinePairMatcher(working, rolled_pair_gate(owners))
     if matcher.sites is None:
         return body
-    for match in matcher.proved():
+    variables = _Variables(rename_groups)
+    for match in matcher.proved(variables):
         site_a, site_b, maximum, scale = (
             match.site_a,
             match.site_b,
@@ -70,7 +77,7 @@ def lower_register_row_reduction(
             for name in pair._loads(statement)
         ):
             continue
-        reduced = pair._reduced_values(working, site_a, lambda name: name, caches)
+        reduced = pair._reduced_values(working, site_a, site_b, variables, caches)
         if reduced is None:
             continue
         _elements, chain, _values = reduced
@@ -85,6 +92,11 @@ def lower_register_row_reduction(
         acc = site_a.call.args[0]
         if not isinstance(acc, ast.Name):
             continue
+        # The fold and its element are found as the proof finds them
+        # (``_reduced_values``), by the accumulator's variable: ahead of the
+        # rename the fold may read the accumulator under another of its names,
+        # and that operand is not the element.
+        acc_variable = variables.of(acc.id)
         folds = [
             node
             for statement in site_a.for_node.body[: site_a.stmt_idx]
@@ -92,7 +104,7 @@ def lower_register_row_reduction(
             if isinstance(node, ast.Assign)
             and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name)
-            and _assigned_name(node) == acc.id
+            and variables.of(_assigned_name(node)) == acc_variable
             and isinstance(node.value, ast.Call)
             and ast.unparse(node.value.func)
             in ("cute.arch.fmax", "cute.math.max", "_cute_nan_max")
@@ -101,16 +113,58 @@ def lower_register_row_reduction(
             continue
         fold = folds[0]
         first, second = cast("ast.Call", fold.value).args
-        value = second if isinstance(first, ast.Name) and first.id == acc.id else first
-        row = pair._unique_name(working, lambda name: name, "_register_row")
-        values = pair._unique_name(working, lambda name: name, "_register_values")
-        local_max = pair._unique_name(working, lambda name: name, "_register_max")
-        frame = pair._unique_name(working, lambda name: name, "_register_frame")
-        exponents = pair._unique_name(working, lambda name: name, "_register_exponents")
-        global_max = pair._unique_name(
-            working, lambda name: name, "_register_global_max"
+        value = (
+            second
+            if isinstance(first, ast.Name) and variables.of(first.id) == acc_variable
+            else first
         )
+        sum_acc = site_b.call.args[0]
+        if not isinstance(sum_acc, ast.Name):
+            continue
+        # Of sweep B the rewrite keeps the lane assignments, which it runs
+        # first, and what stands behind the sum's reduce; every other
+        # statement ahead of the reduce goes, and the new statements take the
+        # lane, the buffer and the barrier from the reduce's call.  A variable
+        # that a dropped statement binds, under any of its names, must not be
+        # read by what stays: the read would get a binding from ahead of the
+        # sweep, or none.  That holds of the sum's variable too.  The rewrite
+        # binds it anew, but to the sum in the frame of the warp's own
+        # maximum, and only the pair's call rescales what it returns: a
+        # statement that reads the accumulator, ahead of the new sum (a lane
+        # assignment) or behind the reduce, would get another value than the
+        # fold's.  (The proof asks this of the variables that depend on the
+        # maximum, and leaves the accumulator out.)
+        lane = ast.unparse(site_b.call.args[3])
+        ahead_b = site_b.for_node.body[: site_b.stmt_idx]
+        lane_assignments = [
+            statement
+            for statement in ahead_b
+            if is_name_assign(statement) and _assigned_name(statement) == lane
+        ]
+        dropped = variables.bound(
+            statement
+            for statement in ahead_b
+            if not any(statement is kept for kept in lane_assignments)
+        )
+        if any(
+            variables.read(node) & dropped.keys()
+            for node in (
+                *lane_assignments,
+                *site_b.call.args[3:],
+                *site_b.for_node.body[site_b.stmt_idx + 1 :],
+                *working[site_b.top_idx + 1 :],
+            )
+        ):
+            continue
+        row = pair._unique_name(working, variables.of, "_register_row")
+        values = pair._unique_name(working, variables.of, "_register_values")
+        local_max = pair._unique_name(working, variables.of, "_register_max")
+        frame = pair._unique_name(working, variables.of, "_register_frame")
+        exponents = pair._unique_name(working, variables.of, "_register_exponents")
+        global_max = pair._unique_name(working, variables.of, "_register_global_max")
         path: list[tuple[str, int]] = []
+        # The statements of sweep A that the rewritten sweep does not run.
+        dropped_a: list[ast.stmt] = []
 
         def load_statements(
             statements: list[ast.stmt],
@@ -120,8 +174,9 @@ def lower_register_row_reduction(
             _row: str = row,
             _value: ast.expr = value,
             _caches: set[str] = caches,
-            _acc: ast.Name = acc,
+            _acc_variable: str = acc_variable,
             _working: list[ast.stmt] = working,
+            _dropped: list[ast.stmt] = dropped_a,
         ) -> list[ast.stmt]:
             result: list[ast.stmt] = []
             for statement in statements:
@@ -137,7 +192,7 @@ def lower_register_row_reduction(
                             "proved register-row loop lost its static bound"
                         )
                     index = pair._unique_name(
-                        _working, str, f"_register_index_{len(_path)}"
+                        _working, variables.of, f"_register_index_{len(_path)}"
                     )
                     _path.append((index, trip))
                     iterator = pair._stmt(
@@ -161,6 +216,7 @@ def lower_register_row_reduction(
                     result.append(
                         pair._stmt(f"{_row}[{position}] = {ast.unparse(_value)}")
                     )
+                    _dropped.append(statement)
                 elif (
                     isinstance(statement, ast.Assign)
                     and len(statement.targets) == 1
@@ -168,9 +224,10 @@ def lower_register_row_reduction(
                     and isinstance(statement.targets[0].value, ast.Name)
                     and statement.targets[0].value.id in _caches
                 ) or (
-                    is_name_assign(statement) and _assigned_name(statement) == _acc.id
+                    is_name_assign(statement)
+                    and variables.of(_assigned_name(statement)) == _acc_variable
                 ):
-                    continue
+                    _dropped.append(statement)
                 else:
                     result.append(statement)
             return result
@@ -191,25 +248,28 @@ def lower_register_row_reduction(
                 constants or {},
                 tensor_copy_context,
             )
-        load_body = (
-            [
-                copy_plan.assignment(values),
-                *(
-                    statement
-                    for statement in site_a.for_node.body[: site_a.stmt_idx]
-                    if is_name_assign(statement) and statement is not fold
-                ),
+        ahead_a = site_a.for_node.body[: site_a.stmt_idx]
+        if copy_plan is not None:
+            kept_a = [
+                statement
+                for statement in ahead_a
+                if is_name_assign(statement) and statement is not fold
             ]
-            if copy_plan is not None
-            else [
+            dropped_a.extend(
+                statement
+                for statement in ahead_a
+                if not any(statement is kept for kept in kept_a)
+            )
+            load_body = [copy_plan.assignment(values), *kept_a]
+        else:
+            load_body = [
                 pair._stmt(
                     f"{row} = cute.make_rmem_tensor({elements}, cutlass.Float32)"
                 ),
-                *load_statements(site_a.for_node.body[: site_a.stmt_idx]),
+                *load_statements(ahead_a),
                 pair._stmt(f"{values} = {row}.load()"),
             ]
-        )
-        site_a.for_node.body = [
+        new_a = [
             *load_body,
             pair._stmt(
                 f"{local_max} = cutlass.Float32({values}.reduce(cute.ReductionOp.MAX, "
@@ -225,19 +285,10 @@ def lower_register_row_reduction(
                 f"cutlass.Float32(float('-inf')) else {maximum}"
             ),
         ]
-        sum_acc = site_b.call.args[0]
-        if not isinstance(sum_acc, ast.Name):
-            continue
-        lane_assignments = [
-            statement
-            for statement in site_b.for_node.body[: site_b.stmt_idx]
-            if is_name_assign(statement)
-            and _assigned_name(statement) == ast.unparse(site_b.call.args[3])
-        ]
         sum_tail = site_b.for_node.body[site_b.stmt_idx + 1 :]
         # Only the sum (at least one in the warp's frame) reads these, so an
         # exp2 drops its denormal fixup.
-        site_b.for_node.body = [
+        new_b = [
             *lane_assignments,
             pair._stmt(
                 f"{exponents} = "
@@ -256,6 +307,30 @@ def lower_register_row_reduction(
             pair._stmt(f"{maximum} = {global_max}"),
             *sum_tail,
         ]
+        # Of sweep A the rewrite keeps what ``load_statements`` keeps of the
+        # statements ahead of the max's reduce (with a tensor copy: their
+        # name assignments), and binds the maximum where the reduce's cast
+        # bound it.  The fold, the accumulator's other assignments, the
+        # reduce and its target go, with a tensor copy the loops as well,
+        # and the register caches go with their definitions.  Nothing that
+        # runs from sweep A on may read a variable that one of those bound:
+        # not a statement the rewrite keeps, not one it adds (the maximum's
+        # lane is the reduce's argument).
+        gone = variables.bound([*dropped_a, *site_a.for_node.body[site_a.stmt_idx :]])
+        del gone[variables.of(maximum)]
+        gone.update(variables.of(name) for name in caches)
+        if any(
+            variables.read(statement) & gone.keys()
+            for statement in (
+                *new_a,
+                *working[site_a.top_idx + 1 : site_b.top_idx],
+                *new_b,
+                *working[site_b.top_idx + 1 :],
+            )
+        ):
+            continue
+        site_a.for_node.body = new_a
+        site_b.for_node.body = new_b
         pair._rebuffer_pair(working, site_a, site_b)
         for statement in working:
             if (
