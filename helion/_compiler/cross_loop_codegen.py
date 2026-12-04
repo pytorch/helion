@@ -5,6 +5,7 @@ import dataclasses
 import logging
 import math
 from typing import TYPE_CHECKING
+from typing import Any
 from typing import TypeGuard
 from typing import cast
 
@@ -460,8 +461,9 @@ def _covering(
     ordering every access.  ``gluon_ring._orders`` checks that when a partition
     reads the covers, since a wait emitted before the access that registers a
     tensor's argument (a barrier before a loop's first access of it) may
-    cover it."""
-    for name in _stored_names(wait) & device_function.sync_names("wait"):
+    cover it.  A release's drain records what its publication orders the
+    same way (``DeviceFunction.scope_proxy_fences``)."""
+    for name in _stored_names(wait) & device_function.sync_names("wait", "release"):
         role = device_function.sync_roles[name]
         role.covers, role.publication = allocations, publication
     return wait
@@ -696,15 +698,22 @@ def _access_allocations() -> dict[int, int]:
     }
 
 
-def _written_allocations() -> set[int]:
-    """The allocations this kernel stores to or atomically updates, on any rank,
-    from the device IR (so also in roots the codegen outlines)."""
-    return {
-        _allocation(node.args[0].meta["val"])
+def _written_targets() -> list[Any]:
+    """The targets of this kernel's stores and atomic updates, on any rank,
+    from the device IR (so also in roots the codegen outlines): a tensor's
+    node, or a stack tensor (``reaches_through_pointers``)."""
+    return [
+        node.args[0]
         for info in HostFunction.current().device_ir.graphs
         for node in info.graph.nodes
         if node.target is memory_ops.store or node.target in ATOMIC_OPS
-    }
+    ]
+
+
+def _written_allocations() -> set[int]:
+    """The allocations this kernel stores to or atomically updates
+    (``_written_targets``)."""
+    return {_allocation(target.meta["val"]) for target in _written_targets()}
 
 
 def _argument_allocations(device_function: DeviceFunction) -> dict[str, int]:
@@ -3726,12 +3735,21 @@ def emit_cross_loop_schedule(
             )
         ]
 
+    def ordered_release_sync(root: int) -> list[ast.stmt]:
+        """``_release_sync`` before ``root``'s publication, recorded as ordering
+        what the root's dependencies order (``ordered_allocations``)."""
+        return _covering(
+            device_function,
+            _release_sync(device_function),
+            frozenset(ordered_allocations.get(root, ())),
+        )
+
     def root_barrier_publication(root: int, *, synced: bool = False) -> list[ast.stmt]:
         arrivals = root_barrier_arrivals(root)
         if not arrivals:
             return []
         return [
-            *([] if synced else _release_sync(device_function)),
+            *([] if synced else ordered_release_sync(root)),
             *_emit_arrivals(device_function, list(arrivals), "release"),
         ]
 
@@ -5229,7 +5247,7 @@ def emit_cross_loop_schedule(
         if split is not None:
             tile_body[:] = [
                 *split[0],
-                *_release_sync(device_function),
+                *ordered_release_sync(root),
                 *_emit_arrivals(device_function, arrivals, "release"),
                 *split[1],
             ]
@@ -5267,7 +5285,11 @@ def emit_cross_loop_schedule(
             body = guard.body
         if not published:
             if producer_counters or peer_counter_adds or root_arrival is not None:
-                body.extend(_release_sync(device_function))
+                body.extend(
+                    _release_sync(device_function)
+                    if peer_counter_adds
+                    else ordered_release_sync(root)
+                )
             body.extend(_emit_arrivals(device_function, arrivals, "release"))
         body.extend(peer_counter_adds)
         if guard is not None:

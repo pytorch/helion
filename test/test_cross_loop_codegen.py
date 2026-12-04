@@ -2868,6 +2868,103 @@ class TestCrossLoopCodegen(RefEagerTestBase, TestCase):
         self.assertNotIn("fence.proxy.async", code)
 
     @skipIfNotCUDA()
+    @skipIfTileIR("TileIR emits no proxy fences")
+    @skipIfCudaCapabilityLessThan((9, 0), reason="TMA needs sm90+")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_proxy_fence_only_where_tma_touches_a_written_allocation(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def three_stage(x: torch.Tensor) -> torch.Tensor:
+            a = torch.empty_like(x)
+            b = torch.empty_like(x)
+            out = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                a[tile_m, tile_n] = x[tile_m, tile_n] + 1
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                b[tile_m, tile_n] = a[tile_m, tile_n] * 2
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                out[tile_m, tile_n] = b[tile_m, tile_n] + 3
+            return out
+
+        x = torch.arange(64 * 128, device=DEVICE, dtype=torch.float32).reshape(64, 128)
+        with mock.patch.object(
+            cross_loop_scheduler, "choose_final_arrival_continuations", return_value=()
+        ):
+            code, out = code_and_output(
+                three_stage,
+                (x,),
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="dynamic",
+                num_sm_multiplier=1,
+                num_warps=4,
+                # Only b is TMA-stored: b is written and async-accessed, a is
+                # written and read through pointers only.
+                indexing=[
+                    "pointer",
+                    "pointer",
+                    "pointer",
+                    "tensor_descriptor",
+                    "pointer",
+                    "pointer",
+                ],
+            )
+        torch.testing.assert_close(out, (x + 1) * 2 + 3)
+        drains = [
+            line for line in code.splitlines() if "cp.async.bulk.wait_group 0;" in line
+        ]
+        fenced = [line for line in drains if "fence.proxy.async.global" in line]
+        # The release ordering b keeps its proxy fence; the one ordering only a
+        # still completes the bulk group but needs none.
+        self.assertTrue(fenced, msg="\n".join(drains))
+        self.assertLess(len(fenced), len(drains), msg="\n".join(drains))
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR emits no proxy fences")
+    @skipIfCudaCapabilityLessThan((9, 0), reason="TMA needs sm90+")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfRefEager("persistent tile-dependency codegen is unavailable")
+    def test_proxy_fences_kept_when_tma_read_input_overlaps_written_one(self) -> None:
+        @helion.kernel(static_shapes=True, autotune_effort="none")
+        def two_stage(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+            a = torch.empty_like(x)
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                a[tile_m, tile_n] = x[tile_m, tile_n] * 2
+            for tile_m, tile_n in hl.tile(x.size(), block_size=[32, 32]):
+                out[tile_m, tile_n] = a[tile_m, tile_n] + 1
+            return out
+
+        def drains(*args: torch.Tensor) -> tuple[list[str], torch.Tensor]:
+            code, out = code_and_output(
+                two_stage,
+                args,
+                pid_type="persistent_blocked",
+                cross_loop_pipeline="dynamic",
+                num_sm_multiplier=1,
+                num_warps=4,
+                # x is TMA-read and never written; out is written with plain stores.
+                indexing=["tensor_descriptor", "pointer", "pointer", "pointer"],
+            )
+            lines = code.splitlines()
+            drained = [line for line in lines if "cp.async.bulk.wait_group 0;" in line]
+            return drained, out
+
+        x = torch.arange(64 * 128, device=DEVICE, dtype=torch.float32).reshape(64, 128)
+        separate, out = drains(x, torch.empty_like(x))
+        torch.testing.assert_close(out, x * 2 + 1)
+        # No allocation is both TMA-accessed and written: no drain fences.
+        self.assertTrue(separate)
+        self.assertFalse(
+            [line for line in separate if "fence.proxy.async.global" in line]
+        )
+        # Passed as out too, x is TMA-read and written through two arguments
+        # whose overlap no dependency names: every fence stays.
+        y = x.clone()
+        overlapping, out = drains(y, y)
+        torch.testing.assert_close(out, x * 2 + 1)
+        self.assertTrue(overlapping)
+        self.assertTrue(all("fence.proxy.async.global" in line for line in overlapping))
+
+    @skipIfNotCUDA()
     @skipIfRefEager("persistent tile-dependency codegen is unavailable")
     def test_completion_relation_covers_conditional_indirect_payload(self) -> None:
         x = torch.arange(
