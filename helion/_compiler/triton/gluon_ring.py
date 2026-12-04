@@ -602,13 +602,22 @@ def tail_fill(slot, empty, step, S: gl.constexpr, tiles, index):
 
 
 @gluon.jit
+def ring_release(empty, step, S: gl.constexpr):
+    """The body frees the step's slot once its reads of it landed in registers:
+    the reads ahead of the producer's next TMA write."""
+    fence_async_shared()
+    mbarrier.arrive(empty.index(step % S))  # (an arrive syncs its warps first)
+
+
+@gluon.jit
 def ring_read(slot, empty, step, S: gl.constexpr, FREE: gl.constexpr = True):  # pyrefly: ignore [bad-function-definition]
     """A register read of the step's slot, which then frees it (``FREE``; else
     the step's dot does)."""
     value = slot.load(gluon_ops.vector_layout(slot.shape, slot.dtype, gl.num_warps()))
-    fence_async_shared()  # the read ahead of the producer's next TMA write
     if FREE:
-        mbarrier.arrive(empty.index(step % S))  # (an arrive syncs its warps first)
+        ring_release(empty, step, S)
+    else:
+        fence_async_shared()  # the read ahead of the producer's next TMA write
     return value
 
 
@@ -1042,6 +1051,9 @@ class RingLowering:
         self.acquires: dict[object, str] = {}
         # The steps of dots a register read joined (``_register_read``).
         self.joined: set[int] = set()
+        # The ring dots below tcgen05's floor: the body reads their slots and
+        # issues mma.sync (``_ring_register_dot``).
+        self.register_dots: set[torch.fx.Node] = set()
         self.tails: list[_Tail] = []
         self.tail_loops: set[int] = set()
 
@@ -1065,7 +1077,13 @@ class RingLowering:
             return None
         if (uses := gluon_ops.dot_operands(node)) is None:
             return None
-        if uses and (
+        if uses and all(
+            gluon_ops.ring_register_dot_supported(self.device_function, d)
+            for d, _ in uses
+        ):
+            # A dot below tcgen05's floor reads its slots from the body (mma.sync).
+            self.register_dots.update(d for d, _ in uses)
+        elif uses and (
             # A tf32 MMA reads K-major operands only: a slot keeps the box's order.
             tensor.element_size() > 2
             or not all(
@@ -1169,12 +1187,21 @@ class RingLowering:
         )
         value = self.device_function.new_var("ring_value")
         links = _links(step, group, "empty", "step")
-        state.add_statement(
-            statement_from_string(
-                f"{value} = {ALIAS}.ring_read({slot}, {links}, "
-                f"{_link(step, group, 'depth')}, {dot is None})"
+        read = self._k_split_read(dot, node, descriptor)
+        if read is not None:
+            # The register dot's own release fences the read ahead of the refill.
+            state.add_statement(
+                statement_from_string(
+                    f"{value} = {gluon_ops.ALIAS}.ksplit_read({slot}, {read})"
+                )
             )
-        )
+        else:
+            state.add_statement(
+                statement_from_string(
+                    f"{value} = {ALIAS}.ring_read({slot}, {links}, "
+                    f"{_link(step, group, 'depth')}, {dot is None})"
+                )
+            )
         if dot is None:
             counter = _link(step, group, "step")
             state.add_statement(statement_from_string(f"{counter} = {counter} + 1"))
@@ -1335,6 +1362,8 @@ class RingLowering:
             return gluon_ops.codegen_view(interp, node)
         dot_index = self.dots[node]
         self.open.pop(node, None)
+        if node in self.register_dots:
+            return self._ring_register_dot(interp, node, dot_index)
         filled = self._fill(interp, node, dot_index)
         try:
             return self._ring_dot(interp, node, dot_index)
@@ -1536,6 +1565,176 @@ class RingLowering:
             ring,
             (slots[0], slots[1]) if slots else None,
         )
+
+    def _ring_register_dot(
+        self, interp: GraphInterpreter, node: torch.fx.Node, dot_index: int
+    ) -> ast.AST:
+        """A dot below tcgen05's floor on its ring step: the body reads the
+        step's slots straight into mma.sync operands, frees the slot (the
+        producer refills it under the MMAs), then issues the MMAs.  With a
+        resident accumulator each K step is split across the body's warps
+        (``_k_split``): warp group q multiplies the slots' K sub-block q in
+        place, and the sub-block products are summed once, after the loop."""
+        cg = cast("GenerateAST", interp.cg)
+        df = self.device_function
+        env = cast("dict[torch.fx.Node, object]", interp.env)
+        self.dot_roots[node] = self.tmem_root(cg)
+        self.mma[node] = False
+        groups = sorted({s.group for s in self.sites.values() if s.dot == dot_index})
+        empty, step, depth = (
+            _link(dot_index, groups[0], name) for name in ("empty", "step", "depth")
+        )
+        release = [
+            f"{ALIAS}.ring_release({empty}, {step}, {depth})",
+            f"{step} = {step} + 1",
+        ]
+        a_pos, b_pos = matmul_operand_positions()[node.target]
+        acc_node = gluon_ops._accumulator(node)
+        name = df.new_var(node.name)
+        wk = self._k_split(node)
+        if wk == 1:
+            # The register dot reads a shared operand in its operand layout.
+            operands = {}
+            for key, position in (("a", a_pos), ("b", b_pos)):
+                value = env[cast("torch.fx.Node", node.args[position])]
+                operands[key] = value.expr if isinstance(value, SharedValue) else value
+            acc = ""
+            if isinstance(acc_node, torch.fx.Node):
+                operands["acc"] = cast("ast.AST", env[acc_node])
+                acc = ", acc={acc}"
+            cg.add_statement(
+                statement_from_string(
+                    f"{name} = tl.dot({{a}}, {{b}}{acc}, out_dtype=tl.float32)",
+                    **operands,
+                )
+            )
+            for statement in release:
+                cg.add_statement(statement_from_string(statement))
+            return create(ast.Name, id=name, ctx=ast.Load())
+        loop = cg._active_loop_stack()[-1]
+        m, n = concrete_extents(node.meta["val"].shape)
+        acc3 = df.new_var("ksplit_acc")
+        loop.outer_prefix.append(
+            statement_from_string(
+                f"{acc3} = {gluon_ops.ALIAS}.ksplit_zeros({m}, {n}, {wk})"
+            )
+        )
+        a3, b3 = (
+            self._k_split_operand(env, node, position, wk, transposed)
+            for position, transposed in ((a_pos, False), (b_pos, True))
+        )
+        cg.add_statement(
+            statement_from_string(
+                f"{acc3} = {gluon_ops.ALIAS}.ksplit_mma({{a}}, {{b}}, {acc3})",
+                a=a3,
+                b=b3,
+            )
+        )
+        for statement in release:
+            cg.add_statement(statement_from_string(statement))
+        # The loop carries the accumulator unchanged; its value is the folded sum.
+        carried = cast("ast.AST", env[cast("torch.fx.Node", acc_node)])
+        cg.add_statement(statement_from_string(f"{name} = {{acc}}", acc=carried))
+        fresh = gluon_ops.fresh_accumulator(df, node)
+        loop.outer_suffix.append(
+            statement_from_string(
+                f"{name} = {gluon_ops.ALIAS}.ksplit_fold({acc3}, "
+                f"{'None' if fresh else name}, {not fresh})"
+            )
+        )
+        return create(ast.Name, id=name, ctx=ast.Load())
+
+    def _slot_of(
+        self, node: torch.fx.Node, position: int, transposed: bool
+    ) -> str | None:
+        """The ring slot dot operand ``position`` reads through views: its load's
+        acquired slot when the slot holds rows x the step's K (K contiguous, in
+        the descriptor's order, 128-byte swizzled) and the operand is that slot
+        (A) or its transpose (B, ``transposed``); else None."""
+        arg = cast("torch.fx.Node", node.args[position])
+        k = concrete_extents(arg.meta["val"].shape)[0 if transposed else 1]
+        transposes = 0
+        while gluon_ops._is_view(arg):
+            if arg.target in gluon_ops._TRANSPOSES:
+                transposes += 1
+            arg = cast("torch.fx.Node", arg.args[0])
+        site = self.sites.get(arg)
+        if (
+            site is None
+            or arg not in self.acquires
+            or transposes != int(transposed)
+            or site.descriptor is None
+            or site.descriptor.permutation is not None
+            or not site.slot_type[2]
+            or site.slot_type[1][-1] != k
+        ):
+            return None
+        return self.acquires[arg]
+
+    def _k_split(self, node: torch.fx.Node) -> int:
+        """Warp groups a register ring dot splits each K step across: the most
+        of the body's warps whose K sub-blocks are whole 128-byte column chunks
+        of every slot operand (read in place), with a resident accumulator;
+        else 1."""
+        df = self.device_function
+        if not gluon_ops.resident(df, node):
+            return 1
+        a_pos, b_pos = matmul_operand_positions()[node.target]
+        a = cast("torch.fx.Node", node.args[a_pos]).meta["val"]
+        k, element = concrete_extents(a.shape)[1], a.element_size()
+        for position, transposed in ((a_pos, False), (b_pos, True)):
+            arg = cast("torch.fx.Node", node.args[position])
+            while gluon_ops._is_view(arg):
+                arg = cast("torch.fx.Node", arg.args[0])
+            if arg in self.sites and self._slot_of(node, position, transposed) is None:
+                return 1
+        wk = df.config.num_warps
+        while wk > 1 and (k // wk) * element % 128:
+            wk //= 2
+        return wk
+
+    def _k_split_operand(
+        self,
+        env: dict[torch.fx.Node, object],
+        node: torch.fx.Node,
+        position: int,
+        wk: int,
+        transposed: bool,
+    ) -> ast.AST:
+        """Operand ``position`` as ``wk`` K sub-blocks: a slot's view, or a
+        register value reshaped."""
+        value = env[cast("torch.fx.Node", node.args[position])]
+        if isinstance(value, SharedValue):
+            slot = self._slot_of(node, position, transposed)
+            return expr_from_string(
+                f"{gluon_ops.ALIAS}.ksplit_slot({slot}, {wk}, {transposed})"
+            )
+        return expr_from_string(
+            f"{gluon_ops.ALIAS}.ksplit_value({{x}}, {wk}, {transposed})",
+            x=cast("ast.AST", value),
+        )
+
+    def _k_split_read(
+        self,
+        dot: torch.fx.Node | None,
+        load: torch.fx.Node,
+        descriptor: TensorDescriptorArg,
+    ) -> str | None:
+        """``ksplit_read``'s arguments after the slot for a register read that a
+        K-split register dot's operand computes from elementwise (the step's
+        joined read), else None."""
+        if (
+            dot is None
+            or dot not in self.register_dots
+            or descriptor.permutation is not None
+            or (path := _operand_path(dot, load)) is None
+            or (wk := self._k_split(dot)) == 1
+        ):
+            return None
+        position, transposed = path
+        m, n = concrete_extents(dot.meta["val"].shape)
+        lhs = position == matmul_operand_positions()[dot.target][0]
+        return f"{m}, {n}, {wk}, {lhs}, {transposed}"
 
     def _shared_ring(
         self, node: torch.fx.Node, shape: tuple[int, ...]
@@ -2153,7 +2352,8 @@ class RingLowering:
         dotted = {
             c
             for c, step in steps
-            if isinstance(node := nodes[step], _Tail) or gluon_ops.is_dot(node)
+            if isinstance(node := nodes[step], _Tail)
+            or (gluon_ops.is_dot(node) and node not in self.register_dots)
         }
         slots = dict.fromkeys(channels.values(), 0)
         for *_, c, nbytes in buffers:
@@ -2664,6 +2864,34 @@ def tmem_prefetch_candidates(device_ir: DeviceIR) -> list[list[int]]:
             log.info("%s: candidate loop %s", _TAIL_KEY, info.block_ids)
             loops.append(list(info.block_ids))
     return loops
+
+
+def _operand_path(dot: torch.fx.Node, load: torch.fx.Node) -> tuple[int, bool] | None:
+    """The operand position of ``dot`` that ``load`` reaches through views and
+    elementwise ops of its shape (another input of an op broadcast or of
+    another shape), and whether it arrives transposed; None if no such path."""
+    for position in matmul_operand_positions()[dot.target]:
+        node, transposes = cast("torch.fx.Node", dot.args[position]), 0
+        while node is not load:
+            if node.op != "call_function":
+                break
+            if node.target in gluon_ops._TRANSPOSES:
+                transposes += 1
+                node = cast("torch.fx.Node", node.args[0])
+                continue
+            val = node.meta["val"]
+            inputs = [
+                i
+                for i in node.all_input_nodes
+                if isinstance(i.meta.get("val"), torch.Tensor)
+                and list(i.meta["val"].shape) == list(val.shape)
+            ]
+            if gluon_ops._is_view(node) or len(inputs) != 1:
+                break
+            node = inputs[0]
+        if node is load:
+            return position, transposes % 2 == 1
+    return None
 
 
 def _dot_between(load: torch.fx.Node, dot: torch.fx.Node) -> bool:

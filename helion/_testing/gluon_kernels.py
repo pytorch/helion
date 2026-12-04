@@ -176,6 +176,27 @@ def scale_then_normed_wx(
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def wx_of_scaled_x(x: torch.Tensor, g: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Weight rows over an activation the body scales by a vector each K step,
+    in the weight's dtype, the weight tile loaded first: the activation's read
+    joins the weight's ring step."""
+    t, k = x.size()
+    n = w.size(0)
+    out = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    for tile_n, tile_t in hl.tile([n, t]):
+        acc = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            weight = w[tile_n, tile_k]
+            a = (
+                x[tile_t, tile_k].to(torch.float32)
+                * g[tile_k].to(torch.float32)[None, :]
+            ).to(w.dtype)
+            acc = hl.dot(weight, a.T, acc=acc)
+        out[tile_n, tile_t] = acc
+    return out
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def wx_then_scaled_vx(
     x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:

@@ -44,6 +44,7 @@ from helion._testing.gluon_kernels import scaled_gather_rms_norm
 from helion._testing.gluon_kernels import split_k_gemv
 from helion._testing.gluon_kernels import split_k_halves
 from helion._testing.gluon_kernels import split_k_parts
+from helion._testing.gluon_kernels import wx_of_scaled_x
 from helion._testing.gluon_kernels import wx_then_scaled_vx
 from helion._testing.timeline_checks import check_written
 from helion._testing.triton_codegen import GLUON_RING_CONFIG as RING
@@ -1039,6 +1040,61 @@ class TestGluonRing(TestCase):
                 self.assertRegex(code, r"stage\([^()]*, tmem_mma, tmem_count, 1\)")
                 self.assertRegex(code, r"tmem_dot\([^\n]*, tmem_mma\)")
                 self.assertEqual("native_kernel(maxnreg=" in code, ctas > 1)
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_register_ring_dot(self) -> None:
+        """A dot below tcgen05's 64 rows reads its ring slots from the body: both
+        operands on one step, each warp's mma.sync over its K sub-block of the
+        slots in place (two 128-byte chunks a warp at K steps of 512), the slot
+        freed before the MMAs; where a warp's share of a K step is less than a
+        chunk, the body's dot reads the slots whole."""
+        x = torch.randn([8, 2048], device=DEVICE, dtype=torch.bfloat16)
+        w = torch.randn([512, 2048], device=DEVICE, dtype=torch.bfloat16)
+        part = torch.zeros([1, 8, 512], device=DEVICE, dtype=torch.float32)
+        expected = (w.float() @ x.float().T).T
+        for rows, step in ((16, 256), (32, 512), (16, 64)):
+            with self.subTest(rows=rows, step=step):
+                code, out = code_and_output(
+                    split_k_gemv,
+                    (x, w, part),
+                    block_sizes=[rows, step, 64],
+                    **{**RING, "num_warps": 4},
+                )
+                torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+                self.assertIn("_helion_ring.ring_release(", code)
+                self.assertNotIn("_helion_ring.ring_read(", code)
+                if step > 64:
+                    self.assertRegex(
+                        code,
+                        r"ksplit_mma\(_helion_gluon\.ksplit_slot\(\w+, 4, False\), "
+                        r"_helion_gluon\.ksplit_slot\(\w+, 4, True\)",
+                    )
+                else:
+                    self.assertRegex(code, r"= tl\.dot\(ring_slot\w*, ")
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_register_ring_dot_computed_operand(self) -> None:
+        """An activation the body computes each K step from a read joined to the
+        weight's step is read in the register layout the K-split dot takes it
+        in (``ksplit_read``): the scaling keeps it and the MMAs take it as is."""
+        x = torch.randn([8, 2048], device=DEVICE, dtype=torch.bfloat16)
+        g = torch.rand([2048], device=DEVICE, dtype=torch.bfloat16) + 0.5
+        w = torch.randn([256, 2048], device=DEVICE, dtype=torch.bfloat16)
+        scaled = (x.float() * g.float()).to(torch.bfloat16).float()
+        expected = w.float() @ scaled.T
+        for step in (256, 512):
+            with self.subTest(step=step):
+                code, out = code_and_output(
+                    wx_of_scaled_x,
+                    (x, g, w),
+                    block_sizes=[16, 8, step],
+                    **{**RING, "num_warps": 4},
+                )
+                torch.testing.assert_close(out, expected, atol=1e-2, rtol=1e-2)
+                self.assertIn("_helion_gluon.ksplit_read(", code)
+                self.assertNotIn("_helion_ring.ring_read(", code)
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()
