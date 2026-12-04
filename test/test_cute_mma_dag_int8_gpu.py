@@ -20,57 +20,10 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfCudaCapabilityLessThan
 from helion._testing import skipIfNotCUDA
+from helion._testing.cute_int8_kernels import nibble_linear
+from helion._testing.cute_int8_kernels import nibble_operands
+from helion._testing.cute_int8_kernels import nibble_reference
 import helion.language as hl
-
-
-def nibble_linear(
-    codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    """``codes`` [M, K] int8 against 4-bit weights: block ``b`` of ``qdata``
-    [N, K / 2] holds its first 128 codes in the low nibbles and the next 128
-    in the high nibbles, each scaled per block by ``scale`` [N, K / 256]."""
-    m = codes.size(0)
-    k = hl.specialize(codes.size(1))
-    n = qdata.size(0)
-    blocks = k // 256
-    codes_v = codes.view(m, blocks, 2, 128)
-    qdata_v = qdata.view(n, blocks, 128)
-    out = torch.empty([m, n], dtype=torch.float32, device=codes.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        for b in hl.grid(blocks):
-            dot = hl.zeros([tile_m, tile_n], dtype=torch.int32)
-            for tile_j in hl.tile(128, block_size=128):
-                packed = qdata_v[tile_n, b, tile_j]
-                lo = ((packed & 15).to(torch.int32) * 16 - 128).to(torch.int8)
-                hi = ((packed >> 4).to(torch.int32) * 16 - 128).to(torch.int8)
-                dot = hl.dot(codes_v[tile_m, b, 0, tile_j], lo.T, acc=dot)
-                dot = hl.dot(codes_v[tile_m, b, 1, tile_j], hi.T, acc=dot)
-            group = scale[tile_n, b].to(torch.float32)
-            acc = acc + dot.to(torch.float32) * group[None, :]
-        out[tile_m, tile_n] = acc
-    return out
-
-
-def nibble_reference(
-    codes: torch.Tensor, qdata: torch.Tensor, scale: torch.Tensor
-) -> torch.Tensor:
-    codes, qdata, scale = codes.cpu(), qdata.cpu(), scale.cpu()
-    m, k = codes.shape
-    n = qdata.shape[0]
-    blocks = k // 256
-    q = qdata.view(n, blocks, 128).long()
-    lo, hi = (q & 15) * 16 - 128, (q >> 4) * 16 - 128
-    weight = torch.cat([lo, hi], dim=2).reshape(n, k)
-    dots = torch.einsum(
-        "mbk,nbk->bmn",
-        codes.long().view(m, blocks, 256),
-        weight.view(n, blocks, 256),
-    )
-    out = torch.zeros(m, n, dtype=torch.float32, device=codes.device)
-    for b in range(blocks):
-        out = out + dots[b].float() * scale[:, b].float()[None, :]
-    return out
 
 
 def byte_chain_dot(
@@ -176,16 +129,6 @@ def _compile(fn, args, config, **settings):
     return bound.to_code(normalized), bound.compile_config(normalized)
 
 
-def _nibble_operands(m: int, n: int, k: int):
-    generator = torch.Generator().manual_seed(0)
-    # Small codes keep every fp32 partial sum exact (the reference adds in
-    # the kernel's order, so equality is exact).
-    codes = torch.randint(-8, 9, (m, k), dtype=torch.int8, generator=generator)
-    qdata = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, generator=generator)
-    scale = (2.0 ** -torch.randint(4, 9, (n, k // 256), generator=generator)).half()
-    return codes.to(DEVICE), qdata.to(DEVICE), scale.to(DEVICE)
-
-
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((9, 0))
 @pytest.mark.parametrize(
@@ -200,7 +143,7 @@ def _nibble_operands(m: int, n: int, k: int):
     ],
 )
 def test_nibble_linear(block_sizes: list[int], warps: int, stages: int) -> None:
-    args = _nibble_operands(192, 384, 1024)
+    args = nibble_operands(192, 384, 1024)
     code, fn = _compile(
         nibble_linear,
         args,
@@ -229,14 +172,50 @@ def test_nibble_linear(block_sizes: list[int], warps: int, stages: int) -> None:
 
 @skipIfNotCUDA()
 @skipIfCudaCapabilityLessThan((9, 0))
-def test_int8_default_is_four_warps_at_one_stage() -> None:
+@pytest.mark.parametrize(
+    ("block_sizes", "warps", "stages"),
+    [([64, 128], 4, 1), ([64, 128], 4, 2), ([128, 128], 8, 2), ([16, 128], 4, 1)],
+)
+def test_nibble_linear_partial_last_n_tile(
+    block_sizes: list[int], warps: int, stages: int
+) -> None:
+    """N = 320 under a 128-wide N tile (64 divides it, 128 does not): the
+    last CTA's tile holds 64 columns past the extent, whose weight rows load
+    as zeros (and convert to codes of -128), whose scales are not loaded and
+    whose outputs are not stored."""
+    args = nibble_operands(48, 320, 1024)
+    code, fn = _compile(
+        nibble_linear,
+        args,
+        {
+            "block_sizes": block_sizes,
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": warps,
+            "cute_mma_dag_stages": stages,
+        },
+    )
+    torch.testing.assert_close(fn(*args).cpu(), nibble_reference(*args), rtol=0, atol=0)
+    assert "< 320" in code, code
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize(
+    ("n", "block_sizes"), [(384, [64, 128]), (4032, [64, 128]), (320, [128, 64])]
+)
+def test_int8_default_is_four_warps_at_one_stage(
+    n: int, block_sizes: list[int]
+) -> None:
     """The promoted default of an int8 program: four warps at one stage on
     the largest root tile whose fragments fit four warps, the wider last
-    axis first among equal areas -- [64, 128] here (128x128 needs eight
-    warps; 128x64 has the same area)."""
+    axis first among equal areas.  N = 384: [64, 128] (128x128 needs eight
+    warps; 128x64 has the same area).  N = 4032: [64, 128] as well, its last
+    128-wide N tile ending 64 columns past the extent (1.6% padding counts as
+    a whole tile).  N = 320: a 128-wide N tile would pad 17%, so its area is
+    weighed by the covered fraction and the dividing [128, 64] leads."""
     if torch.cuda.get_device_capability() not in {(9, 0), (10, 0), (10, 3), (12, 0)}:
         pytest.skip("int8 programs are promoted on sm90, sm100, sm103 and sm120")
-    args = _nibble_operands(256, 384, 1024)
+    args = nibble_operands(256, n, 1024)
     bound = helion.kernel(
         nibble_linear,
         backend="cute",
@@ -246,7 +225,7 @@ def test_int8_default_is_four_warps_at_one_stage() -> None:
     ).bind(args)
     config = dict(bound.config_spec.default_config())
     assert config["cute_mma_dag"] == "warp", config
-    assert config["block_sizes"] == [64, 128], config
+    assert config["block_sizes"] == block_sizes, config
     assert config["cute_mma_dag_warps"] == 4, config
     assert config["cute_mma_dag_stages"] == 1, config
     torch.testing.assert_close(
@@ -260,7 +239,7 @@ def test_nibble_linear_one_row() -> None:
     """M = 1: the activation tile's rows dim has unit extent, which the
     tensor map drops (``_tma_dims``), so that tile keeps its packets while
     the weight bytes come by TMA."""
-    args = _nibble_operands(1, 384, 1024)
+    args = nibble_operands(1, 384, 1024)
     code, fn = _compile(
         nibble_linear,
         args,
