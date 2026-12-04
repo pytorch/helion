@@ -821,11 +821,28 @@ class AOTAutotuneCache(AutotuneCacheBase):
         return self.autotuner.config_spec.default_config()
 
     def _usable_or_default(self, config: Config) -> Config:
-        if self._can_reuse(config):
+        # The compile mode keeps a slot's config whether or not it binds: an
+        # export holds each slot to its config.
+        if self._can_reuse(config) and (
+            self.mode == "compile" or self._binds_here(config)
+        ):
             return config
         log.warning("AOT heuristic unavailable on this host; using a compatible config")
         spec = self.autotuner.config_spec
         return spec.backend.aot_fallback_config(spec, config)
+
+    def _binds_here(self, config: Config) -> bool:
+        """Whether this binding takes the heuristic's ``config``:
+        ``BoundKernel.compile_config`` normalizes it as strictly, so a config
+        refused here would raise there.  A heuristic file of an older compute
+        capability, which the lookup reaches on a GPU without one of its own,
+        can hold knobs that this GPU's config spec refuses: an SM120 GPU reads
+        SM100 files, whose CuTe configs can set tcgen05 knobs."""
+        try:
+            self.autotuner.config_spec.normalized_config(config)
+        except exc.InvalidConfig:
+            return False
+        return True
 
     def _legacy_slot_is_exportable(self, config: Config) -> bool:
         try:

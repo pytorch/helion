@@ -2194,9 +2194,11 @@ class CuteBackend(Backend):
             )
 
     def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
-        from .autotune.config_keys import GRID_INIT_KEY
+        from .cooperative_grid_init import grid_init_requested
 
-        if GRID_INIT_KEY in config:
+        # A config with the knob spelled False (as search configs spell it)
+        # requests nothing of it, and takes the default like one without it.
+        if grid_init_requested(config):
             # A stored slot can normalize its geometry for this binding;
             # unrelated validation failures must still surface to the caller.
             return self.standalone_config(spec, config, stored=True)
