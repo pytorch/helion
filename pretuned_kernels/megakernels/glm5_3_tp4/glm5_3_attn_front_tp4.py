@@ -11,13 +11,18 @@ Per rank: 16 heads. The roots:
   K chunks and publishes their chunk-order sum, rounded to BF16 (the GEMM
   output), in symmetric memory; the kv_a | k_pe rows (BF16 [576, 6144]) stay
   replicated, FP32 partials of 6 K chunks in 64-row tasks. Given every q_a row
-  and a 1-rank group (TP8, where the exchange spans two trays), nothing is
-  published.
-- q norm: per token, every rank's q_a in rank order (or the rank's own
-  partials, summed), the q_a RMSNorm (BF16): ``q_lora``, the indexer's input.
-- q_b: BF16 [16 * 256, 2048] as FP32 partials of 4 K chunks.
+  and a 1-rank group (TP8, where the exchange spans two trays: ``replicated``),
+  nothing is published: q_a runs 16-row tasks over its whole K (BF16 rows, and
+  each task's sum of their squares per token; mma.sync on 8-token blocks, one
+  wave with kv_a's 64-row tasks of 2 K chunks).
+- q norm: per token, every rank's q_a in rank order, the q_a RMSNorm (BF16):
+  ``q_lora``, the indexer's input. Replicated, q_b computes it (below).
+- q_b: BF16 [16 * 256, 2048] as FP32 partials of 4 K chunks. Replicated: 16-row
+  tasks over the whole K of the BF16 q_a rows, each normalizing the rows it
+  streams by the RMS of the q_a tasks' sums of squares (BF16: the q norm's
+  values, q_lora from the first task), BF16 q.
 - absorb: per (head, 128 latent rows), W_UK over the head's 192 nope dims of
-  q (the q_b partials summed, BF16), BF16, then E4M3.
+  q (the q_b partials summed, or the BF16 q), BF16, then E4M3.
 - q rope: per token, the 64 pe dims of each head's q (BF16), interleaved RoPE,
   E4M3.
 - kv: per token, the kv_a rows (BF16) through the kv_a RMSNorm (BF16) and the
@@ -71,6 +76,18 @@ RING_LOADS = (
     "q_lora_chunked",
     "w_uk",
 )
+# Every q_a row on the rank (``replicated``): q_b streams the BF16 q_a rows (the
+# q norm folded in) and the absorb the BF16 q.
+REPLICATED_RING_LOADS = (
+    "qa_w",
+    "x_qa_chunked",
+    "kv_w",
+    "x_chunked",
+    "qb_w",
+    "qa_rows_chunked",
+    "w_uk",
+    "q_bf",
+)
 
 CONFIG = {
     "block_sizes": [16, 64, 16, 64, 16, 64, 16, 64],
@@ -84,17 +101,28 @@ CONFIG = {
     # tasks' waits (the absorb's W_UK loop takes none: its dot issues from the body).
     "cross_loop_tmem_prefetch": [8, 0],
 }
+# Replicated: q_a's and q_b's 16-row tasks issue mma.sync on 8-token blocks
+# (whole 256-column K steps); no tensor-memory prefetch (their dots issue from
+# the body).
+REPLICATED_CONFIG = {
+    **CONFIG,
+    "block_sizes": [8, 512, 16, 128, 8, 512, 16, 64],
+    "cross_loop_tmem_prefetch": [False, False],
+    # A 1-rank q_a group has no in-band transport to choose a protocol for.
+    "cross_loop_inband_protocol": [],
+}
 
 
 def mk_config(bound) -> helion.Config:
-    """``CONFIG`` with the ring's indexing and warp specialization (the roots
-    whose dots read a ``RING_LOADS`` operand) derived from ``bound``; a 1-rank
-    group (every q_a row on the rank) has no in-band transport to choose a
-    protocol for."""
-    config = dict(CONFIG)
+    """The config (``CONFIG``, or ``REPLICATED_CONFIG`` with every q_a row on the
+    rank: a 1-rank q_a group, as the kernel's ``is_replicated``) with the ring's
+    indexing and warp specialization (the roots whose dots read a ring operand)
+    derived from ``bound``."""
     if dist.distributed_c10d._resolve_process_group(bound.fake_args[-1]).size() == 1:
-        config["cross_loop_inband_protocol"] = []
-    return helion.Config(**config, **ring_config_fields(bound, RING_LOADS))
+        return helion.Config(
+            **REPLICATED_CONFIG, **ring_config_fields(bound, REPLICATED_RING_LOADS)
+        )
+    return helion.Config(**CONFIG, **ring_config_fields(bound, RING_LOADS))
 
 
 def rope_interleaved(x, cos, sin, sin_first=False):
@@ -138,19 +166,6 @@ def front_publish_q_a(qa_parts, qa_chunks, symmetric_q_a, qs_t, qs_n):
     symmetric_q_a[qs_t.begin, qs_n] = qs_x.to(torch.bfloat16)
 
 
-def front_q_norm_replicated(qa_parts, qa_chunks, q_a_norm, q_lora, q_lora_n, eps, ql_t):
-    """A token's q_lora from this rank's every q_a row: the chunk-order sum
-    rounded to BF16, the q_a RMSNorm (BF16)."""
-    ql_token = ql_t.begin
-    ql_q = hl.load(qa_parts, [0, ql_token, slice(None)])
-    for ql_a in hl.static_range(1, qa_chunks):
-        ql_q = ql_q + hl.load(qa_parts, [ql_a, ql_token, slice(None)])
-    ql_q = ql_q.to(torch.bfloat16).to(torch.float32)
-    ql_inv = torch.rsqrt(torch.sum(ql_q * ql_q) / q_lora_n + eps)
-    ql_w = hl.load(q_a_norm, [slice(None)]).to(torch.float32)
-    hl.store(q_lora, [ql_token, slice(None)], (ql_q * ql_inv * ql_w).to(torch.bfloat16))
-
-
 def front_q_b_store(qb_parts, qk_head, qb_c, qb_n, qb_t, qb_acc):
     """A q_b task's FP32 partial: ``qb_n`` rows (of ``heads * qk_head``) of K
     chunk ``qb_c``, by head and head dim."""
@@ -187,6 +202,21 @@ def front_q_rope(qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8
     # The pe columns by index: a slice (``kv_lora:``) gets a whole-row region
     # in the dependency analysis, so this root would wait for every absorb
     # task (a false write-after-write barrier on q8).
+    qr_q = rope_interleaved(qr_pe, qr_cos[None, :], qr_sin[None, :])
+    hl.store(
+        q8,
+        [qr_token, slice(None), kv_lora + hl.arange(rope)],
+        qr_q.to(torch.float8_e4m3fn),
+    )
+
+
+def front_q_rope_bf(q_bf, nope, rope, kv_lora, positions, cos_sin, q8, qr_t):
+    """``front_q_rope`` of BF16 q (whole-K q_b rows)."""
+    qr_token = qr_t.begin
+    qr_pos = hl.load(positions, [qr_token])
+    qr_cos = hl.load(cos_sin, [qr_pos, slice(None, rope // 2)])
+    qr_sin = hl.load(cos_sin, [qr_pos, slice(rope // 2, None)])
+    qr_pe = hl.load(q_bf, [qr_token, slice(None), slice(nope, None)]).to(torch.float32)
     qr_q = rope_interleaved(qr_pe, qr_cos[None, :], qr_sin[None, :])
     hl.store(
         q8,
@@ -290,32 +320,47 @@ def glm5_3_attn_front_tp4(
     dev = hidden_states.device
     # Literals: a module-level int reaches the kernel as a runtime scalar.
     eps = 1e-5
-    a_chunks = 6
+    remote_q_a = torch.ops.symm_mem.get_remote_tensors(symmetric_q_a, group_name)
+    # With every q_a row on this rank (TP8, where the cross-tray exchange costs
+    # more than the replicated rows' stream), q_a and q_b take their whole K a
+    # task (16-row tasks: one wave with kv_a's in 2 K chunks) and nothing is
+    # published; else (split q_a) K chunks of 128-row tasks.
+    is_replicated = len(remote_q_a) == 1
+    a_chunks = 2 if is_replicated else 6
     a_chunk_k = hidden // a_chunks
     x_chunked = hidden_states.view(rows, a_chunks, a_chunk_k)
     # This rank's q_a rows in more K chunks (fewer rows, as many tasks).
     q_local = q_a_local.size(0)
-    qa_chunks = a_chunks * (q_lora_n // q_local)
+    qa_chunks = 1 if is_replicated else a_chunks * (q_lora_n // q_local)
+    qa_tile = 16 if is_replicated else 128
     qa_chunk_k = hidden // qa_chunks
+    # Replicated, the publish and q norm roots are empty: one task each.
+    qs_tile = q_local if is_replicated else 128
+    empty_rows = 8 if is_replicated else 1
     x_qa_chunked = hidden_states.view(rows, qa_chunks, qa_chunk_k)
     qa_w = q_a_local.view(q_local, qa_chunks, qa_chunk_k)
     kv_n = kv_lora + rope
     kv_w = kv_a.view(kv_n, a_chunks, a_chunk_k)
     qa_parts = torch.empty((qa_chunks, rows, q_local), dtype=torch.float32, device=dev)
-    remote_q_a = torch.ops.symm_mem.get_remote_tensors(symmetric_q_a, group_name)
-    # With every q_a row on this rank (a 1-rank group: TP8, where the
-    # cross-tray exchange costs more than the replicated rows' stream), the q
-    # norm sums the partials itself and nothing is published.
-    replicated = len(remote_q_a) == 1
+    # Replicated: the q_a rows in BF16 (the GEMM output) and each q_a task's
+    # sum of their squares per token.
+    qa_rows = torch.empty((rows, q_local), dtype=torch.bfloat16, device=dev)
+    qa_ss = torch.empty((q_local // qa_tile, rows), dtype=torch.float32, device=dev)
     kv_parts = torch.empty((a_chunks, rows, kv_n), dtype=torch.float32, device=dev)
     q_lora = torch.empty((rows, q_lora_n), dtype=torch.bfloat16, device=dev)
-    b_chunks = 4
+    b_chunks = 1 if is_replicated else 4
+    b_tile = 16 if is_replicated else 128
     b_chunk_k = q_lora_n // b_chunks
+    # q_b's activation: replicated, the q_a rows (the q norm folded into q_b);
+    # else q_lora.
+    qa_rows_chunked = qa_rows.view(rows, b_chunks, q_local // b_chunks)
     q_lora_chunked = q_lora.view(rows, b_chunks, b_chunk_k)
     qb_w = q_b.view(heads * qk_head, b_chunks, b_chunk_k)
     qb_parts = torch.empty(
         (b_chunks, rows, heads, qk_head), dtype=torch.float32, device=dev
     )
+    # Replicated: q in BF16 (q_b's whole-K rows).
+    q_bf = torch.empty((rows, heads, qk_head), dtype=torch.bfloat16, device=dev)
     q8 = torch.empty(
         (rows, heads, kv_lora + rope), dtype=torch.float8_e4m3fn, device=dev
     )
@@ -323,9 +368,10 @@ def glm5_3_attn_front_tp4(
     hl.pdl_wait()
     hl.prefetch_code()
 
-    # This rank's q_a rows: FP32 partials of its K chunks.
+    # This rank's q_a rows: BF16 rows (replicated) or FP32 partials of its K
+    # chunks.
     for qa_n, qa_c, qa_t in hl.tile(
-        [q_local, qa_chunks, rows], block_size=[128, 1, None]
+        [q_local, qa_chunks, rows], block_size=[qa_tile, 1, None]
     ):
         qa_acc = hl.zeros([qa_n, qa_t], dtype=torch.float32)
         for qa_k in hl.tile(qa_chunk_k):
@@ -334,7 +380,14 @@ def glm5_3_attn_front_tp4(
                 x_qa_chunked[qa_t, qa_c.begin, qa_k].T,
                 acc=qa_acc,
             )
-        front_q_a_store(qa_parts, qa_n, qa_c, qa_t, qa_acc)
+        if is_replicated:
+            qa_bf = qa_acc.to(torch.bfloat16)
+            qa_rows[qa_t, qa_n] = qa_bf.T
+            # Its rows' squares per token, for q_b's q norm.
+            qa_f = qa_bf.to(torch.float32)
+            qa_ss[qa_n.id, qa_t] = torch.sum(qa_f * qa_f, dim=0)
+        else:
+            front_q_a_store(qa_parts, qa_n, qa_c, qa_t, qa_acc)
 
     # kv_a | k_pe rows.
     for kv_r, kv_c, kv_t in hl.tile([kv_n, a_chunks, rows], block_size=[64, 1, None]):
@@ -348,17 +401,14 @@ def glm5_3_attn_front_tp4(
         front_kv_a_store(kv_parts, kv_r, kv_c, kv_t, kv_acc)
 
     # Publish per (token, 128 columns) (split q_a only).
-    for qs_t, qs_n in hl.tile([rows, q_local], block_size=[1, 128]):
-        if not replicated:
+    for qs_t, qs_n in hl.tile([rows, q_local], block_size=[empty_rows, qs_tile]):
+        if not is_replicated:
             front_publish_q_a(qa_parts, qa_chunks, symmetric_q_a, qs_t, qs_n)
 
-    # q norm per token: q_lora, the indexer's input.
-    for ql_t in hl.tile(rows, block_size=1):
-        if replicated:
-            front_q_norm_replicated(
-                qa_parts, qa_chunks, q_a_norm, q_lora, q_lora_n, eps, ql_t
-            )
-        else:
+    # q norm per token: q_lora, the indexer's input (split q_a only; else q_b
+    # writes it).
+    for ql_t in hl.tile(rows, block_size=empty_rows):
+        if not is_replicated:
             # Every rank's published q_a in rank order. (A loop over the remote
             # buffers stays in the kernel: a helper's loop would see plain
             # tensors, not the kernel's per-rank arguments.)
@@ -376,29 +426,54 @@ def glm5_3_attn_front_tp4(
                     * q_a_norm[ql_cols].to(torch.float32)
                 ).to(torch.bfloat16)
 
-    # q_b: FP32 partials of 4 K chunks of q_lora. K chunks first: a head's tasks
-    # are consecutive, so its absorb starts early.
+    # q_b. Replicated: whole K a 16-row task over the q_a rows, the q norm
+    # folded in (each task normalizes the rows it streams by the RMS of the q_a
+    # tasks' sums of squares, in BF16: the MMA's operand and, from the first
+    # task, q_lora). Else FP32 partials of 4 K chunks of q_lora, K
+    # chunks first: a head's tasks are consecutive, so its absorb starts early.
     for qb_c, qb_n, qb_t in hl.tile(
-        [b_chunks, heads * qk_head, rows], block_size=[1, 128, None]
+        [b_chunks, heads * qk_head, rows], block_size=[1, b_tile, None]
     ):
-        # The task's weight slab toward L2 ahead of q_lora (the ring holds only
-        # its first steps): it streams under the q_a gather.
+        # The task's weight slab toward L2 ahead of its activation (the ring
+        # holds only its first steps): it streams under the q_a work.
         hl.prefetch(qb_w, [qb_n, qb_c.begin, slice(None)])
         qb_acc = hl.zeros([qb_n, qb_t], dtype=torch.float32)
+        if is_replicated:
+            # The q norm's RMS per token: the q_a tasks' sums of squares in
+            # task order.
+            qb_ss = torch.sum(qa_ss[:, qb_t], dim=0)
+            qb_rstd = torch.rsqrt(qb_ss / q_lora_n + eps)
         for qb_k in hl.tile(b_chunk_k):
-            qb_acc = hl.dot(
-                qb_w[qb_n, qb_c.begin, qb_k],
-                q_lora_chunked[qb_t, qb_c.begin, qb_k].T,
-                acc=qb_acc,
+            # The weight tile first: a computed activation joins its ring step.
+            qb_wt = qb_w[qb_n, qb_c.begin, qb_k]
+            if is_replicated:
+                # The q norm (BF16, q_lora's values), the MMA's operand.
+                qb_x = (
+                    qa_rows_chunked[qb_t, qb_c.begin, qb_k].to(torch.float32)
+                    * qb_rstd[:, None]
+                    * q_a_norm[qb_k].to(torch.float32)[None, :]
+                ).to(torch.bfloat16)
+                if qb_n.begin == 0:
+                    q_lora[qb_t, qb_k] = qb_x
+            else:
+                qb_x = q_lora_chunked[qb_t, qb_c.begin, qb_k]
+            qb_acc = hl.dot(qb_wt, qb_x.T, acc=qb_acc)
+        if is_replicated:
+            q_bf[qb_t, qb_n.begin // qk_head, qb_n.index % qk_head] = qb_acc.T.to(
+                torch.bfloat16
             )
-        front_q_b_store(qb_parts, qk_head, qb_c, qb_n, qb_t, qb_acc)
+        else:
+            front_q_b_store(qb_parts, qk_head, qb_c, qb_n, qb_t, qb_acc)
 
     hl.pdl_launch_dependents()
     # Absorb per (head, 128 latent rows): W_UK over the head's BF16 nope dims.
     for ab_h, ab_l, ab_t in hl.tile([heads, kv_lora, rows], block_size=[1, 128, None]):
         ab_acc = hl.zeros([ab_l, ab_t], dtype=torch.float32)
         for ab_k in hl.tile(nope):
-            ab_q = front_absorb_q(qb_parts, b_chunks, ab_h, ab_t, ab_k)
+            if is_replicated:
+                ab_q = q_bf[ab_t, ab_h.begin, ab_k]
+            else:
+                ab_q = front_absorb_q(qb_parts, b_chunks, ab_h, ab_t, ab_k)
             ab_acc = hl.dot(
                 w_uk[ab_h.begin, ab_l, ab_k], ab_q.to(torch.bfloat16).T, acc=ab_acc
             )
@@ -406,9 +481,12 @@ def glm5_3_attn_front_tp4(
 
     # q rope per token: every head's pe dims.
     for qr_t in hl.tile(rows, block_size=1):
-        front_q_rope(
-            qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t
-        )
+        if is_replicated:
+            front_q_rope_bf(q_bf, nope, rope, kv_lora, positions, cos_sin, q8, qr_t)
+        else:
+            front_q_rope(
+                qb_parts, b_chunks, nope, rope, kv_lora, positions, cos_sin, q8, qr_t
+            )
 
     # kv per token: the normed latent and the RoPE'd k_pe into the cache slot.
     for kc_t in hl.tile(rows, block_size=1):
