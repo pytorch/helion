@@ -1448,6 +1448,11 @@ class ConfigSpec:
         # ``cute_early_sweep_loads`` is tunable at every extent of a kernel
         # without a matmul.
         self.cute_late_read_sites = False
+        # Set by DeviceIR analysis: a reduction kernel that loads through a
+        # value it loads (``cached_gathers.has_loaded_index_gathers``), so
+        # ``cute_cached_gathers`` is tunable at every extent of a kernel
+        # without a matmul.
+        self.cute_loaded_index_gather_sites = False
         self.cute_scaled_mma_available = False
         self.cute_mxfp8_fused_scales_available = False
         self.cute_mxfp8_sf_tma_available = False

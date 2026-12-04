@@ -191,6 +191,7 @@ class Config(Mapping[str, object]):
         cute_fmnmx_extrema: bool | None = None,
         cute_predicated_element_loads: bool | None = None,
         cute_early_sweep_loads: bool | None = None,
+        cute_cached_gathers: bool | None = None,
         cute_store_packet_tiers: bool | None = None,
         cute_defer_tile_reduce: bool | None = None,
         cute_accumulate_stores: bool | None = None,
@@ -563,6 +564,17 @@ class Config(Mapping[str, object]):
                 indexed by the reduction dimension and every dimension of the
                 grid (not a tensor every tile along a grid dimension shares),
                 and elsewhere rejected (an explicit False is dropped).
+            cute_cached_gathers: In a reduction that sweeps its rows
+                several times and caches its first sweep's loads in
+                registers (``cute_reduction_reloads``), also cache a gather
+                through a loaded index (an embedding row, a relative-position
+                bias) for the later sweeps that gather through the same index,
+                instead of gathering again in each sweep.  The same elements
+                are read, so every value is unchanged; the gathered values
+                stay live across the sweeps, which can cost occupancy.  Off by
+                default; offered to the autotuner on kernels with a reduction
+                and no matmul that load through a value they load, and
+                elsewhere rejected (an explicit False is dropped).
             cute_store_packet_tiers: Store a vector lane loop's elements in
                 narrower packets where a row fails the full packet's
                 alignment check at run time (an output whose row stride is
@@ -1060,6 +1072,7 @@ class Config(Mapping[str, object]):
             "cute_fmnmx_extrema": cute_fmnmx_extrema,
             "cute_predicated_element_loads": cute_predicated_element_loads,
             "cute_early_sweep_loads": cute_early_sweep_loads,
+            "cute_cached_gathers": cute_cached_gathers,
             "cute_store_packet_tiers": cute_store_packet_tiers,
             "cute_defer_tile_reduce": cute_defer_tile_reduce,
             "cute_accumulate_stores": cute_accumulate_stores,
