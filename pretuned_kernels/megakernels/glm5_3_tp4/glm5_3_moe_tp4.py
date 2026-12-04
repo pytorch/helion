@@ -318,8 +318,11 @@ def glm5_3_moe_tp4(
     routed_rows = routed_output.view(rows * top_k, hidden)
 
     # Shared expert: K-split gate/up partials, then SiLU and the BF16 down
-    # input.
-    shared_chunks = 8
+    # input. 16 K chunks (64 tasks of 128 rows x 384 columns): the shared
+    # down's input is ready about half the stream sooner than with 8 chunks
+    # while the W13 weight prefetch saturates the HBM, and the down tasks hold
+    # their workers' W13 activation loads for that much less.
+    shared_chunks = 16
     shared_chunk_k = hidden // shared_chunks
     shared_partials = torch.empty(
         (shared_chunks, rows, shared_twice), dtype=torch.float32, device=w13.device
