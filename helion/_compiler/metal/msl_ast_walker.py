@@ -62,6 +62,8 @@ from .lane_fold import MASKED_LOAD
 from .lane_fold import load_mask_other
 from .lane_fold import tl_load
 from .lane_fold import tl_store
+from .lane_vectors import VECTOR_ALIGNED
+from .lane_vectors import VECTOR_LOADS
 from .mpp_matmul import ACC_SEED
 from .mpp_matmul import FRAG_HOIST_LOOP
 from .mpp_matmul import FRAG_RUN
@@ -1873,6 +1875,48 @@ inline auto {MASKED_LOAD}(T v, bool m, O other) {{
 }}"""
 
 
+def read_only_buffers(
+    stmts: list[ast.stmt], candidates: frozenset[str]
+) -> frozenset[str]:
+    """The buffers in *candidates* that *stmts* only load: every mention of
+    one is the pointer of a ``tl.load``, or the buffer of a run's vector load
+    or of its alignment check (``lane_vectors``)."""
+    loaded = Counter(
+        ptr.left.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if (load := tl_load(node)) is not None
+        for ptr in (
+            load.args[0],
+            *(k.value for k in load.keywords if k.arg == INSIDE_LOAD),
+        )
+        if isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
+    )
+    # A run's vector load reads its buffer, and an alignment check names it
+    # without an access.
+    loaded.update(
+        arg.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        for arg in (
+            node.args[1:2]
+            if node.func.id in VECTOR_LOADS
+            else node.args[:1]
+            if node.func.id == VECTOR_ALIGNED
+            else []
+        )
+        if isinstance(arg, ast.Name)
+    )
+    named = Counter(
+        node.id
+        for stmt in stmts
+        for node in ast.walk(stmt)
+        if isinstance(node, ast.Name)
+    )
+    return frozenset(name for name in candidates if loaded[name] == named[name])
+
+
 def select_masked_loads(
     stmts: list[ast.stmt], candidates: frozenset[str]
 ) -> list[ast.stmt]:
@@ -1890,24 +1934,7 @@ def select_masked_loads(
     the kernel uses it other than through ``tl.load`` (a store, an atomic, an
     MPP operand), since another thread may write element 0 while a
     masked-off lane reads it."""
-    loaded = Counter(
-        ptr.left.id
-        for stmt in stmts
-        for node in ast.walk(stmt)
-        if (load := tl_load(node)) is not None
-        for ptr in (
-            load.args[0],
-            *(k.value for k in load.keywords if k.arg == INSIDE_LOAD),
-        )
-        if isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
-    )
-    named = Counter(
-        node.id
-        for stmt in stmts
-        for node in ast.walk(stmt)
-        if isinstance(node, ast.Name)
-    )
-    read_only = {name for name in candidates if loaded[name] == named[name]}
+    read_only = read_only_buffers(stmts, candidates)
 
     class Select(ast.NodeTransformer):
         def visit_Call(self, node: ast.Call) -> ast.AST:
