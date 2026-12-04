@@ -32,6 +32,7 @@ from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
 from ..choices import restore_unfused_reindex
+from ..support import MIX_ORDER_REDUCTION
 from ..support import dot_rows_on_x
 from ..support import mix_order_split
 from ..support import numerics_modes
@@ -222,8 +223,16 @@ class HelionScheduling(SIMDScheduling):
         # Only what HelionKernel emits: in-place buffers, where an output takes
         # over the storage of an input of the kernel (kernel_params()). Without
         # the others, Inductor lowers scan, sort, bucketize and the like to
-        # aten kernels rather than to ops Helion lacks.
-        return OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        # aten kernels rather than to ops Helion lacks. And, where Inductor
+        # gates its mix-order check on a feature (PyTorch 2.17:
+        # https://github.com/pytorch/pytorch/pull/207497; before that it
+        # asked for the Triton backend by name, which
+        # HelionChoices.mix_order_reductions() answers), the mix-order pairs
+        # of codegen_mix_order_reduction(), which can_fuse_mix_order() picks.
+        features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        if MIX_ORDER_REDUCTION is not None:
+            features.add(MIX_ORDER_REDUCTION)
+        return features
 
     @classmethod
     def get_tiling_and_scores(
@@ -353,10 +362,22 @@ class HelionScheduling(SIMDScheduling):
         # Helion kernels of their own.
         return False
 
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        """Helion's conditions on a pair that passes Inductor's mix-order
+        check (MixOrderReduction.can_fuse(), which asks this last, from
+        PyTorch 2.17 on), so that every caller of that check gets the answer
+        of HelionChoices.mix_order_reductions()."""
+        return HelionChoices.mix_order_candidates(
+            node1, node2
+        ) and HelionChoices.takes_mix_order_pair(node1, node2)
+
     def can_fuse_horizontal(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        # SIMDScheduling asks MixOrderReduction, which takes Triton kernels only.
+        # SIMDScheduling asks MixOrderReduction, which before PyTorch 2.17
+        # takes Triton kernels only.
         return HelionChoices.mix_order_reductions(node1, node2) or self.can_fuse(
             node1, node2
         )
