@@ -194,6 +194,59 @@ def test_a_grid_index_span_keys_its_readers() -> None:
     assert re.search(r"tile_dependency_continuation_task = .* // 2\n", code), code
 
 
+def _reads_int16_elements_as_int8(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    raw = tmp.view(torch.int8)[:n]
+    out = torch.empty((n,), dtype=torch.int8, device=x.device)
+    for tile in hl.tile(n):
+        tmp[tile] = x[tile] + 1
+    for tile in hl.tile(n):
+        out[tile] = raw[tile]
+    return out
+
+
+def _reads_the_upper_bytes_of_the_written_half(x: torch.Tensor) -> torch.Tensor:
+    (n,) = x.size()
+    tmp = torch.empty_like(x)
+    upper = tmp.view(torch.int8)[n // 2 : n]
+    out = torch.empty((n // 2,), dtype=torch.int8, device=x.device)
+    for tile in hl.tile(n // 2):
+        tmp[tile] = x[tile] + 1
+    for tile in hl.tile(n // 2):
+        out[tile] = upper[tile]
+    return out
+
+
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR does not support barrier operations")
+@skipIfRefEager("tile dependencies are built only in compiled mode")
+def test_views_with_another_element_size_order_their_roots() -> None:
+    """Layouts count elements of each view's own dtype. An int8 view's task c
+    reads the bytes the int16 task c // 2 writes, not task c's, so the pair
+    takes a root barrier instead of a continuation; and int8 bytes n/2..n-1 lie
+    in int16 elements 0..n/2-1, so the second kernel's roots are ordered
+    although their element ranges are apart."""
+    args = (torch.zeros(256, dtype=torch.int16),)
+    config = helion.Config(
+        block_sizes=[16, 16],
+        pid_type="persistent_blocked",
+        cross_loop_pipeline="static",
+    )
+    with cuda_metadata_trace():
+        kernel = helion.kernel(_reads_int16_elements_as_int8, static_shapes=True)
+        code = kernel.bind(args).to_triton_code(config)
+    assert "tile_dependency_root_barrier_wait" in code, code
+    assert "tile_dependency_continuation_task" not in code, code
+    with cuda_metadata_trace():
+        kernel = helion.kernel(
+            _reads_the_upper_bytes_of_the_written_half, static_shapes=True
+        )
+        bound = kernel.bind(args)
+        code = bound.to_triton_code(bound.config_spec.default_config())
+    assert "grid_barrier(" in code, code
+
+
 def _merge_then_gemv(
     att: torch.Tensor, o: torch.Tensor, w: torch.Tensor
 ) -> torch.Tensor:
