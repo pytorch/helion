@@ -4484,13 +4484,18 @@ def _acc_expr(
     fill: str | None,
     seed: str | None,
     carry: str | None = None,
+    fresh: bool = False,
 ) -> ast.AST:
     """``_helion_mpp_acc(...)``: the group's op and cooperative accumulator, filled
     with the constant ``fill`` or from the staged tile ``seed``; a fragment
     group's carries its fragment grid as ``fragment=(rows, cols,
     transposed)`` (``FragmentLowering.acc_keywords``), and one that starts
     from another fragment group's result names that group's cooperative
-    value as ``carry`` (:func:`_carry_seeds`)."""
+    value as ``carry`` (:func:`_carry_seeds`).  An op over the launch's SIMD
+    groups whose run writes its result (:func:`_op_mode`) says so
+    (``multiply=True``), on its product's accumulator and on its fold's
+    alike, and the ``fresh`` accumulator, a matmul's own result
+    (:func:`_codegen_matmul`), takes no fill (``fresh=True``)."""
     lowering = current_plan().fragment
     registers = current_plan().registers
     spec = None if registers is None else _class_spec(cg, group, registers)
@@ -4533,6 +4538,11 @@ def _acc_expr(
                 f"an MPP matmul tile {m}x{n}x{k}: matmul2d needs M and N multiples "
                 "of 8, one of them of 16, and K a multiple of 16"
             )
+        mode = _op_mode(group)
+        if mode == "multiply":
+            keywords += ", multiply=True"
+            if fresh:
+                keywords += ", fresh=True"
     binds = virtual_thread(cg, ((group.m_block, "_e_m"), (group.n_block, "_e_n")))
     dtype_str = CompileEnvironment.current().backend.dtype_str
     # MSL's char is not int8_t (signed char), the only 8-bit integer type
@@ -4559,6 +4569,7 @@ def _acc_expr(
             dtypes,
             (_transposed(group.lhs), _transposed(group.rhs)),
             (group.lhs.staged, group.rhs.staged),
+            _op_mode(group),
         )
     )
     if group.product is not None:
@@ -4575,6 +4586,25 @@ def _acc_expr(
         f"{fill}, [{', '.join(binds)}], {staged[0]}, {staged[1]}, "
         f"{block_m}, {block_n}, {seed!r}{keywords})"
     )
+
+
+def _op_mode(group: MppGroup) -> str:
+    """The ``matmul2d_descriptor::mode`` of the group's op over the launch's
+    SIMD groups: ``multiply`` when its one run writes a fresh result, a
+    matmul with no acc (whose seed is None), so no fill of zeros is needed
+    for it to add to (4-5% of an int8 x int4b GEMM whose per-K-tile product
+    filled 32 slots a thread each K tile, M5 Max); else
+    ``multiply_accumulate``.  A per-K-tile product and its fold are one op
+    (:func:`_plan_fold`), whose fold declares the op it never runs in the
+    product's mode, so the two tensors share one type and one layout.  A
+    group with partners (:func:`_classify_partner_uses`), whose element loops
+    read each other's tensors at one slot and so take one op type, keeps
+    ``multiply_accumulate``; a fold and its product have none (their
+    ``_layout_key`` is None)."""
+    product = group.product or group
+    if product.seed is None and not product.partners:
+        return "multiply"
+    return "multiply_accumulate"
 
 
 def _class_spec(
@@ -5424,10 +5454,11 @@ def _codegen_matmul(
     _check_threads(cg, group)
     _check_batch(cg, group)
     if acc is None:
-        # A matmul with no acc writes a fresh cooperative tensor: zeros, then
-        # the op accumulates the product into them.
+        # A matmul with no acc writes a fresh cooperative tensor, which its
+        # one run writes (an op of the launch's SIMD groups in multiply mode,
+        # :func:`_op_mode`) or accumulates into zeros (every other op).
         assert group.seed is None
-        acc = cg.lift(_acc_expr(cg, group, "0.0", None), prefix="_mpp_c")
+        acc = cg.lift(_acc_expr(cg, group, "0.0", None, fresh=True), prefix="_mpp_c")
     assert isinstance(acc, ast.Name)
     lowering = current_plan().fragment
     if lowering is not None:
