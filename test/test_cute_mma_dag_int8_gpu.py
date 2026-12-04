@@ -6,7 +6,9 @@ by lane is rewritten four bytes at a time in registers (its tile holds the
 source bytes, shared by every chain over them); an int32 tile reaches an fp32
 operand through its own pass; a fixed-block loop whose block does not divide
 its extent runs a masked last trip; fp32 operands under ``tf32x3`` run as
-3xTF32; and a one-trip nested ring spans its outer loop's iterations.
+3xTF32; a one-trip nested ring spans its outer loop's iterations; and a TMA
+ring may hand its slots back through per-slot mbarriers instead of a CTA
+barrier every iteration (``cute_mma_dag_slot_release``).
 """
 
 from __future__ import annotations
@@ -397,6 +399,149 @@ def test_int8_dots_off_the_byte_paths(case: str) -> None:
     }
     with pytest.raises((helion.exc.InvalidConfig, helion.exc.BackendUnsupported)):
         _compile(fn, args, warp)
+
+
+def _released_and_barrier(fn, args, config):
+    """The kernel at ``config`` with the ring's slots released by mbarriers
+    and behind CTA barriers: (released code, released kernel, barrier code)."""
+    code, kernel = _compile(
+        fn, args, {**config, "cute_mma_dag_slot_release": "mbarrier"}
+    )
+    bound = helion.kernel(
+        fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    ).bind(args)
+    with bound.env:
+        barrier = bound.config_spec.normalized_config(
+            helion.Config(**config, cute_mma_dag_slot_release="barrier")
+        )
+    return code, kernel, bound.to_code(barrier)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize(
+    ("n", "block_sizes", "warps", "stages"),
+    [
+        (384, [128, 128], 8, 2),
+        (384, [128, 64], 8, 2),
+        (384, [64, 128], 4, 2),
+        (384, [64, 64], 4, 3),
+        # The last N tile ends 64 columns past the extent.
+        (320, [128, 128], 8, 2),
+    ],
+)
+def test_released_ring_spanning_the_outer_loop(
+    n: int, block_sizes: list[int], warps: int, stages: int
+) -> None:
+    """The one-trip nested ring spanning the group loop: every warp arrives
+    on the slot's ``empty`` mbarrier after its reads, and the slot is
+    refilled with group ``i + stages`` at the end of group ``i``'s epilogue
+    by one warp -- a different one each group -- after the slot's arrivals:
+    the iteration barrier, the barrier ahead of the refill and the group
+    loop's trailing barrier are not emitted."""
+    args = nibble_operands(256, n, 1024)
+    config = {
+        "block_sizes": block_sizes,
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": warps,
+        "cute_mma_dag_stages": stages,
+    }
+    code, fn, barrier_code = _released_and_barrier(nibble_linear, args, config)
+    torch.testing.assert_close(fn(*args).cpu(), nibble_reference(*args), rtol=0, atol=0)
+    assert re.search(rf"mbarrier_init\(md_empty\d+ \+ 0, {warps}\)", code), code
+    assert re.search(r"mbarrier_arrive\(md_empty\d+ \+ md_stage\d*\)", code), code
+    assert re.search(
+        rf"if md_warp == md_cnt\d+ % {warps} and md_lane == 0:\n\s+"
+        r"_helion_mma_dag_tc\.mbar_wait\(md_empty\d+ \+ ",
+        code,
+    ), code
+    assert (
+        barrier_code.count("cute.arch.barrier()") - code.count("cute.arch.barrier()")
+        == 3
+    )
+    assert "md_empty" not in barrier_code
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize(
+    ("block_sizes", "warps", "stages"),
+    [([64, 64], 4, 2), ([64, 128], 4, 3), ([128, 128], 8, 2)],
+)
+def test_released_ring_in_the_k_loop(
+    block_sizes: list[int], warps: int, stages: int
+) -> None:
+    """A K loop of 12 trips (``byte_chain_dot``'s xor chain): the refill at
+    iteration ``i`` (of iteration ``i + stages - 1`` into the slot read at
+    ``i - 1``) waits for that slot's arrivals (at the ring's first
+    iteration, a slot no iteration read: the wait on a fresh barrier's
+    parity-1 phase passes), and the iteration barrier is gone."""
+    m, n, k = 192, 256, 1536
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randint(-128, 128, (m, k), dtype=torch.int8, generator=generator)
+    q = torch.randint(0, 256, (n, k), dtype=torch.uint8, generator=generator)
+    args = (a.to(DEVICE), q.to(DEVICE), 2)
+    config = {
+        "block_sizes": block_sizes,
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": warps,
+        "cute_mma_dag_stages": stages,
+    }
+    code, fn, barrier_code = _released_and_barrier(byte_chain_dot, args, config)
+    w = _CHAINS[2](q.long()).to(torch.int8).long()
+    expected = (a.long() @ w.T).float()
+    torch.testing.assert_close(fn(*args).cpu(), expected, rtol=0, atol=0)
+    assert re.search(
+        rf"if md_warp == md_cnt\d+ % {warps} and md_lane == 0:\n\s+"
+        rf"_helion_mma_dag_tc\.mbar_wait\(md_empty\d+ \+ \(md_stage\d* \+ "
+        rf"{stages - 1}\) % {stages}, \(md_cnt\d+ \+ {2 * stages - 1}\) // "
+        rf"{stages} & 1\)",
+        code,
+    ), code
+    assert re.search(r"mbarrier_arrive\(md_empty\d+ \+ md_stage\d*\)", code), code
+    assert (
+        barrier_code.count("cute.arch.barrier()") - code.count("cute.arch.barrier()")
+        == 1
+    )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_slot_release_needs_a_ring_of_two_stages() -> None:
+    """At one stage (the ring's own slot) or without the warp mode the
+    knob has no subject: the normalizer pins it to ``barrier``."""
+    args = nibble_operands(256, 384, 1024)
+    bound = helion.kernel(
+        nibble_linear,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    ).bind(args)
+    base = {
+        "block_sizes": [64, 128],
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": 4,
+        "cute_mma_dag_slot_release": "mbarrier",
+    }
+    with bound.env:
+        spec = bound.config_spec
+        two = spec.normalized_config(
+            helion.Config(**base, cute_mma_dag_stages=2)
+        ).config
+        one = spec.normalized_config(
+            helion.Config(**base, cute_mma_dag_stages=1)
+        ).config
+        off = spec.normalized_config(
+            helion.Config(**{**base, "cute_mma_dag": "off"})
+        ).config
+    assert two["cute_mma_dag_slot_release"] == "mbarrier", two
+    assert one["cute_mma_dag_slot_release"] == "barrier", one
+    assert off["cute_mma_dag_slot_release"] == "barrier", off
 
 
 @skipIfNotCUDA()

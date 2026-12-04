@@ -78,6 +78,9 @@ from ..cute_mma_dag import MMA_DAG_QUERY_TMA_KEY
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_CHOICES
 from ..cute_mma_dag import MMA_DAG_RELEASE_LEAD_KEY
 from ..cute_mma_dag import MMA_DAG_SLEEP_WAITS_KEY
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_BARRIER
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_CHOICES
+from ..cute_mma_dag import MMA_DAG_SLOT_RELEASE_KEY
 from ..cute_mma_dag import MMA_DAG_SPLIT_CHOICES
 from ..cute_mma_dag import MMA_DAG_SPLIT_CLUSTER
 from ..cute_mma_dag import MMA_DAG_SPLIT_FIXUP
@@ -592,6 +595,10 @@ def enable_cute_mma_dag_search(config_spec: ConfigSpec, facts: CuteMmaDagFacts) 
                 choices=(False, True)
             )
     config_spec.cute_mma_dag_loads = EnumFragment(choices=MMA_DAG_LOADS_CHOICES)
+    if facts.tma_ring:
+        config_spec.cute_mma_dag_slot_release = EnumFragment(
+            choices=MMA_DAG_SLOT_RELEASE_CHOICES
+        )
     if facts.aux_candidates:
         config_spec.cute_mma_dag_aux = EnumFragment(choices=MMA_DAG_AUX_CHOICES)
     config_spec.cute_mma_dag_derived = EnumFragment(choices=MMA_DAG_DERIVED_CHOICES)
@@ -1614,18 +1621,25 @@ def _normalize_cute_mma_dag(
         (MMA_DAG_EXCHANGE_KEY, config_spec.cute_mma_dag_exchange),
         (MMA_DAG_PASS_WARPS_KEY, config_spec.cute_mma_dag_pass_warps),
         (MMA_DAG_LOADS_KEY, config_spec.cute_mma_dag_loads),
+        (MMA_DAG_SLOT_RELEASE_KEY, config_spec.cute_mma_dag_slot_release),
         (MMA_DAG_AUX_KEY, config_spec.cute_mma_dag_aux),
         (MMA_DAG_DERIVED_KEY, config_spec.cute_mma_dag_derived),
         (MMA_DAG_EPILOGUE_KEY, config_spec.cute_mma_dag_epilogue),
         (MMA_DAG_LOOKAHEAD_KEY, config_spec.cute_mma_dag_lookahead),
     ):
         if fragment is None:
-            # The aux / epilogue knob has no subject here: inert, no
-            # choices.
-            assert key in (MMA_DAG_AUX_KEY, MMA_DAG_EPILOGUE_KEY)
+            # The aux / epilogue / slot release knob has no subject here:
+            # inert, no choices.
+            assert key in (
+                MMA_DAG_AUX_KEY,
+                MMA_DAG_EPILOGUE_KEY,
+                MMA_DAG_SLOT_RELEASE_KEY,
+            )
             config[key] = (
                 MMA_DAG_AUX_CHOICES[0]
                 if key == MMA_DAG_AUX_KEY
+                else MMA_DAG_SLOT_RELEASE_BARRIER
+                if key == MMA_DAG_SLOT_RELEASE_KEY
                 else MMA_DAG_EPILOGUE_ROW
             )
             continue
@@ -1780,6 +1794,7 @@ def _normalize_cute_mma_dag(
         config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
         _pin_paired_knobs(config)
         config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+        config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
         config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
         config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -1965,6 +1980,7 @@ def _normalize_cute_mma_dag(
             config[MMA_DAG_EXCHANGE_KEY] = MMA_DAG_EXCHANGE_CHOICES[0]
             config[MMA_DAG_PASS_WARPS_KEY] = MMA_DAG_PASS_WARPS_OFF
             config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+            config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
             config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
             config[MMA_DAG_DERIVED_KEY] = MMA_DAG_DERIVED_CHOICES[0]
             config[MMA_DAG_EPILOGUE_KEY] = MMA_DAG_EPILOGUE_ROW
@@ -2068,6 +2084,15 @@ def _normalize_cute_mma_dag(
         loads_subject = facts.tma_ring or facts.fixed_derived
     if not loads_subject:
         config[MMA_DAG_LOADS_KEY] = MMA_DAG_LOADS_CHOICES[0]
+    # The slot release has a subject in the warp mode's TMA ring at two
+    # stages or more (the emitter decides per ring whether it applies).
+    if (
+        config[MMA_DAG_KEY] != MMA_DAG_WARP
+        or not facts.tma_ring
+        or config[MMA_DAG_LOADS_KEY] != MMA_DAG_LOADS_TMA
+        or cast("int", config[MMA_DAG_STAGES_KEY]) < 2
+    ):
+        config[MMA_DAG_SLOT_RELEASE_KEY] = MMA_DAG_SLOT_RELEASE_BARRIER
     if config[MMA_DAG_KEY] == MMA_DAG_TCGEN05:
         config[MMA_DAG_AUX_KEY] = MMA_DAG_AUX_CHOICES[0]
     else:
