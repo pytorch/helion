@@ -36,6 +36,8 @@ from triton.experimental.gluon.language._layouts import SliceLayout
 from triton.experimental.gluon.language._semantic import GluonSemantic
 import triton.language as tl
 
+from .prefetch import PREFETCH_ASMS
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
@@ -710,18 +712,45 @@ class HelionGluonSemantic(GluonSemantic):
     def where(self, condition: Any, x: Any, y: Any) -> Any:
         return super().where(*self.unify([condition, x, y]))
 
-    def seed_default(self, args: Any) -> Any:
-        """Triton's default layout for a side-effecting op whose tensor operands are all auto."""
+    def seed_default(self, args: Any, warp_first: bool = False) -> Any:
+        """Triton's default layout for a side-effecting op whose tensor operands are all auto;
+        with ``warp_first``, the copies a small operand's layout gives several threads stay in
+        lanes of one warp (``_warp_first``)."""
         tensors = [x for x in args if _is_block(x)]
         if not tensors or not all(_is_auto(x) for x in tensors):
             return args
         args = self._consume(list(args))
-        return [
-            self._adopt(x, default_layout(_shape(x), self._warps()))
-            if _is_block(x)
-            else x
-            for x in args
-        ]
+
+        def layout(x: Any) -> Any:
+            lay = default_layout(_shape(x), self._warps())
+            return self._warp_first(lay, _shape(x)) if warp_first else lay
+
+        return [self._adopt(x, layout(x)) if _is_block(x) else x for x in args]
+
+    def _warp_first(self, layout: Any, shape: list[int]) -> Any:
+        """``layout`` with no warp holding a copy of another warp's elements: each warp basis
+        that moves no element (a copy across warps) is traded for the highest lane basis that
+        does, so the same elements are spread over the warps and the copies sit in lanes of
+        one warp; ``layout`` itself when no warp holds a copy (or no lane basis is left to
+        trade: fewer elements than warps).  For per-element side effects that a copy repeats
+        (an ``hl.prefetch``: a warp merges equal lanes into one issue, warps do not)."""
+        ll = gl._unwrap_if_constexpr(self.to_linear_layout(layout, shape))
+        warps = [list(b) for b in ll.warp_bases]  # pyrefly: ignore [missing-attribute]
+        lanes = [list(b) for b in ll.lane_bases]  # pyrefly: ignore [missing-attribute]
+        copies = [i for i, b in enumerate(warps) if not any(b)]
+        moving = [j for j, b in enumerate(lanes) if any(b)]
+        pairs = list(zip(copies[::-1], moving[::-1], strict=False))
+        if not pairs:
+            return layout
+        for i, j in pairs:
+            warps[i], lanes[j] = lanes[j], [0] * len(shape)
+        return gl.DistributedLinearLayout(
+            [list(b) for b in ll.reg_bases],  # pyrefly: ignore [missing-attribute]
+            lanes,
+            warps,
+            [list(b) for b in ll.block_bases],  # pyrefly: ignore [missing-attribute]
+            list(shape),
+        )
 
     def _join(self, args: list[Any]) -> list[Any]:
         """``unify``, then the auto tensor operands adopt that layout."""
@@ -1515,7 +1544,10 @@ def install(enabled: Any) -> None:
     ):
         if isinstance(_semantic, HelionGluonSemantic):
             if not tl.core._unwrap_if_constexpr(is_pure):
-                args = _semantic.seed_default(args)
+                # A prefetch's operand repeats no element across warps.
+                args = _semantic.seed_default(
+                    args, warp_first=tl.core._unwrap_if_constexpr(asm) in PREFETCH_ASMS
+                )
                 _wrote()
             args = _semantic.unify(list(args))
         return inline_asm(
