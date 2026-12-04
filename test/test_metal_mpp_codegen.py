@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import functools
+import itertools
 from itertools import starmap
 import re
 import textwrap
@@ -27,7 +28,11 @@ from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_q_before_loop_into
+from helion._testing.metal import attention_split_p
 from helion._testing.metal import attention_v_converted
+from helion._testing.metal import chained_addmm
+from helion._testing.metal import chained_addmm_scaled
+from helion._testing.metal import chained_around_another
 from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 import helion.language as hl
@@ -669,6 +674,190 @@ _RUN = r"(_mpp_op_\d+)\.run\(_mpp_a, _mpp_b, (\w+)\);"
 
 def _mpp(block_sizes: list[int]) -> helion.Config:
     return helion.Config(block_sizes=block_sizes, num_warps=4, metal_matmul="mpp")
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_mixed_dtypes(
+    a1: torch.Tensor, a2: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """Two addmm chained on one carry whose lhs operands differ in dtype."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=F32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_int8(a1: torch.Tensor, a2: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Two int8 addmm chained on one int32 carry."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=I32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=I32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_view_and_staged(
+    a1: torch.Tensor, a2: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """Two addmm chained on one carry, whose rhs is staged (computed) in the
+    first and a view in the second."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=F32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=F32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, a1[tm, tk], b[tk, tn] * 2)
+            acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+class TestMppChainedAccumulators(unittest.TestCase):
+    """Matmuls chained on one accumulator, each one's result the next one's
+    acc: one cooperative tensor that the accumulator's op runs each of them
+    into in turn (``mpp_matmul.MppGroup.links``)."""
+
+    def _chain(self, msl: str, count: int) -> list[tuple[str, str]]:
+        """The runs on the chain's tensor: ``count`` of them, of one op,
+        each on the destination the run before it named."""
+        runs = re.findall(_RUN, msl)[-count:]
+        self.assertEqual(len({op for op, _ in runs}), 1)
+        for (_, before), (_, after) in itertools.pairwise(runs):
+            self.assertRegex(msl, rf"thread auto& {after} = {before};")
+        return runs
+
+    def test_two_links_share_their_staged_operand(self) -> None:
+        """``chained_addmm``: one op runs twice per K tile, and half(b), which
+        both read, has one tile."""
+        h = torch.float16
+        args = (
+            torch.randn(48, 80, dtype=h),
+            torch.randn(48, 80, dtype=h),
+            torch.randn(80, 40, dtype=torch.bfloat16),
+        )
+        for block_sizes in ([16, 16, 32], [32, 32, 16]):
+            with self.subTest(block_sizes=block_sizes):
+                msl = render_msl(chained_addmm, args, _mpp(block_sizes))
+                self.assertEqual(len(re.findall(_RUN, msl)), 2)
+                self._chain(msl, 2)
+                self.assertEqual(
+                    len(re.findall(r"threadgroup half _mpp_tile\w*\[", msl)), 1
+                )
+
+    def test_another_op_between_two_links(self) -> None:
+        """``chained_around_another``: the links read half(b)'s one tile on
+        both sides of the other group's run, whose own staged tile is
+        another (``share_tiles`` merges only tiles whose reads don't
+        overlap)."""
+        h, bf = torch.float16, torch.bfloat16
+        args = (
+            torch.randn(48, 80, dtype=h),
+            torch.randn(48, 80, dtype=h),
+            torch.randn(80, 40, dtype=bf),
+            torch.randn(48, 80, dtype=h),
+            torch.randn(80, 40, dtype=bf),
+        )
+        msl = render_msl(chained_around_another, args, _mpp([16, 16, 32]))
+        rhs = re.findall(
+            r"_mpp_b = tensor<threadgroup half, .*?tensor_inline>\((_mpp_tile\w*),", msl
+        )
+        runs = re.findall(_RUN, msl)
+        self.assertEqual(len(runs), 3)
+        self.assertEqual(len(rhs), 3)
+        self.assertEqual(rhs[0], rhs[2])
+        self.assertNotEqual(rhs[0], rhs[1])
+
+    def test_update_ahead_of_three_links(self) -> None:
+        """``chained_addmm_scaled``: the update runs once, on the carry, and
+        the first run takes its result."""
+        h = torch.float16
+        args = (
+            *(torch.randn(48, 80, dtype=h) for _ in range(3)),
+            torch.randn(80, 40, dtype=h),
+        )
+        msl = render_msl(chained_addmm_scaled, args, _mpp([16, 16, 32]))
+        ((_, first), *_) = self._chain(msl, 3)
+        self.assertEqual(len(re.findall(_RUN, msl)), 3)
+        self.assertRegex(first, r"^_mpp_u_\d+$")
+
+    def test_split_p_attention(self) -> None:
+        """``attention_split_p``: QK^T's op, then P.V's twice per key tile,
+        both runs reading V's one tile."""
+        bf = torch.bfloat16
+        args = (
+            torch.randn(2, 64, 128, dtype=bf),
+            torch.randn(2, 256, 128, dtype=bf),
+            torch.randn(2, 256, 128, dtype=bf),
+        )
+        for block_sizes in ([32, 64], [32, 32], [16, 32]):
+            with self.subTest(block_sizes=block_sizes):
+                msl = render_msl(attention_split_p, args, _mpp(block_sizes))
+                self.assertEqual(len(re.findall(_RUN, msl)), 3)
+                self._chain(msl, 2)
+                v_tile = 128 * block_sizes[1]
+                self.assertEqual(
+                    len(re.findall(rf"threadgroup half _mpp_tile\w*\[{v_tile}\]", msl)),
+                    1,
+                )
+
+    def test_links_refused(self) -> None:
+        """A link whose rhs is staged beside the group's view, and int8 links
+        (whose int32 accumulation the chain doesn't take)."""
+        h, i8 = torch.float16, torch.int8
+        for kernel, args, message in (
+            (
+                chained_view_and_staged,
+                (
+                    torch.randn(32, 64, dtype=h),
+                    torch.randn(32, 64, dtype=h),
+                    torch.randn(64, 32, dtype=h),
+                ),
+                "chained on one accumulator whose operands differ in element "
+                "type, staging",
+            ),
+            (
+                chained_int8,
+                (
+                    torch.randint(-8, 8, (32, 64), dtype=i8),
+                    torch.randint(-8, 8, (32, 64), dtype=i8),
+                    torch.randint(-8, 8, (64, 32), dtype=i8),
+                ),
+                "chained on one accumulator over integer or 4-bit operands",
+            ),
+        ):
+            with (
+                self.subTest(kernel=kernel.name),
+                self.assertRaisesRegex(exc.BackendUnsupported, message),
+            ):
+                render_msl(kernel, args, _mpp([16, 16, 32]))
+
+    def test_links_of_two_dtypes_refused(self) -> None:
+        """Each run is the accumulator's op, whose descriptor fixes its
+        operands' element types."""
+        args = (
+            torch.randn(32, 64, dtype=torch.float16),
+            torch.randn(32, 64, dtype=torch.float32),
+            torch.randn(64, 32, dtype=torch.float16),
+        )
+        with self.assertRaisesRegex(
+            exc.BackendUnsupported,
+            "chained on one accumulator whose operands differ in element type",
+        ):
+            render_msl(chained_mixed_dtypes, args, _mpp([16, 16, 32]))
 
 
 class TestMppSinkStaging(unittest.TestCase):
