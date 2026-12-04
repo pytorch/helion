@@ -86,6 +86,7 @@ EMITTERS = (
             "exc.py",
             "_compiler/cute/nvfp4_attention_sm120.py",
             "_compiler/cute/nvfp4_attention_config.py",
+            "_compiler/cute/kv_attention_proof.py",
             "_compiler/cute/sm120_nvfp4_attention_runtime.py",
             "_compiler/cute/_flash_row_mma_runtime.py",
             "_compiler/cute/device/ptx.py",
