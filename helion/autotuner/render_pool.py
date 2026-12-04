@@ -16,15 +16,30 @@ device before forking (:meth:`CudaDeviceFacts.capture`) and the child serves
 them from that snapshot (:meth:`CudaDeviceFacts.install`). Any other CUDA
 call in a child still fails loudly; the parent then renders that config
 itself, so a new CUDA dependency in code generation degrades to the serial
-path rather than to wrong code. Code generation is a pure function of the
-bound kernel and the config, so a worker's source is byte-identical to the
-parent's; the facts it records on the kernel stay in the worker, but for
-what the backend sends with the source (``Backend.render_record``; see
-``BoundKernel.prime_rendered_code``). A worker renders from the parent's
-state at fork time: with ``static_shapes=False`` the parent's shape-env
-guards accumulate as the search renders, but they only widen the dispatch
-key, never the generated source, and the config the search finally selects
-is rendered again in the parent, after the search and outside its budget.
+path rather than to wrong code. Code generation is a function of the config
+and of the bound kernel's state, so a worker's source is the source the
+parent would generate at the moment of the fork; the facts it records on
+the kernel stay in the child, but for what the backend sends with the
+source (``Backend.render_record``; see
+``BoundKernel.prime_rendered_code``).
+
+Where every input extent of the bound kernel is concrete (static shapes
+over real tensors) code generation has no input size to specialize, and
+the parent's own renders leave no specialized size to the workers forked
+afterwards. Where one is symbolic
+(``static_shapes=False``; also the fake tensors of an outer trace, whose
+symbolic sizes stay symbolic under static shapes) the state changes: a
+config the parent generates itself leaves the sizes its code generation
+specialized in the bound kernel's shape environment, and the workers
+forked afterwards generate with those integers. The parent generates a
+config whose worker failed or timed out, which includes every config that
+code generation refuses, and a batch of fewer than two. A selected config
+whose timed source came from a worker is rendered again in the parent,
+after the search and outside its budget, and that render can differ from
+the source the search timed. A selected config the parent rendered itself
+keeps the code it was timed with; a fresh process can still generate
+other code for it. See ``KNOWN_GAPS.md``,
+to-code-specializes-sizes-for-later-configs.
 """
 
 from __future__ import annotations

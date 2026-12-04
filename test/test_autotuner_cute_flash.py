@@ -7739,7 +7739,8 @@ class TestCuteFlashSearchPolicyCacheKey(unittest.TestCase):
         )
 
     def test_precompile_parallelism_does_not_change_policy(self) -> None:
-        # Precompile processes or render workers change no result.
+        # The number of precompile processes or render workers is not in the
+        # policy (``cache_policy`` says what it can change).
         self.assertEqual(
             self._hash(self._search()),
             self._hash(self._search(precompile_jobs=2)),

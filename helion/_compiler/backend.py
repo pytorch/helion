@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from ..autotuner.search_surface import BackendSearchSurface
     from ..runtime.config import Config
     from ..runtime.kernel import BoundKernel
+    from ..runtime.kernel import OutputCodeOptions
     from ..runtime.settings import DotPrecision
     from ..runtime.settings import PrecompileMode
     from ..runtime.settings import Settings
@@ -302,7 +303,9 @@ class Backend(abc.ABC):
     The printers, ``inductor_op_overrides`` and ``grid_barrier_stmt`` raise
     ``BackendUnsupported`` until overridden; the launcher / JAX export hooks
     (``dependency_free_launcher_info``, ``capture_jax_launch_metadata``,
-    ``build_jax_fn_code``) raise ``NotImplementedError``.  Every other method
+    ``build_jax_fn_code``) raise ``NotImplementedError``, and ``check_export``
+    refuses the exports they stand for before any code is generated (a
+    backend with a JAX launch path overrides it too).  Every other method
     has a default describing the Triton-style tile backend, so a new backend
     overrides only what differs.  Per-op codegen handlers live in the
     backend package's ``_codegen_modules`` (loaded by
@@ -1589,12 +1592,13 @@ class Backend(abc.ABC):
     def supports_parallel_render(self) -> bool:
         """Whether autotune candidates may be rendered in forked workers.
 
-        Code generation for such a backend is a pure function of the bound
-        kernel and the config whose only CUDA reads are the device facts
-        ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a child
-        forked from the autotuning process renders byte-identical source
-        without touching the driver. Backends with a precompile pool do not
-        need it; see :mod:`helion.autotuner.render_pool`.
+        Code generation for such a backend is a function of the bound
+        kernel's state and the config whose only CUDA reads are the device
+        facts ``helion.autotuner.render_pool.CudaDeviceFacts`` captures, so a
+        child forked from the autotuning process renders the source the
+        parent would at that moment, without touching the driver. Backends
+        with a precompile pool do not need it; see
+        :mod:`helion.autotuner.render_pool`.
         """
         return False
 
@@ -2170,8 +2174,43 @@ class Backend(abc.ABC):
         import_lines: list[str],
         body_root: ast.Module,
     ) -> ast.Module | None:
-        """Optionally specialize standalone launch code for the bound workload."""
+        """Optionally specialize standalone launch code for the bound workload.
+
+        A backend that returns a module here builds its dependency-free
+        export without :attr:`dependency_free_launcher_info`.  Where it has
+        no such launcher it overrides :meth:`check_export` as well: the
+        default check admits a dependency-free export by that launcher
+        alone, and refuses the export before this hook is asked.
+        """
         return None
+
+    def check_export(self, bound: BoundKernel[Any], options: OutputCodeOptions) -> None:
+        """Refuse an export that this backend has for no config of ``bound``.
+
+        ``to_code`` calls this for its ``options`` before it generates any
+        code.  Code generation may specialize sizes on the bound kernel, and
+        an export refused after it would leave them to the configs generated
+        afterwards.  What an export refuses of the generated code it still
+        refuses where the module is built.  Default: ``jax_fn`` needs a JAX
+        launch path, which a backend that has one says by overriding this,
+        and a dependency-free module needs a launcher to embed
+        (:attr:`dependency_free_launcher_info`, which raises where there is
+        none).  The default knows no other export path: a backend without
+        that launcher whose :meth:`build_standalone_code` returns a module,
+        and a backend that implements the JAX hooks
+        (:meth:`capture_jax_launch_metadata` and
+        :meth:`build_jax_fn_code`), override this too, or the export they
+        build is refused here.
+        """
+        if options.jax_fn:
+            raise self._jax_fn_unsupported()
+        if not options.allow_helion_deps:
+            _ = self.dependency_free_launcher_info
+
+    def _jax_fn_unsupported(self) -> NotImplementedError:
+        return NotImplementedError(
+            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
+        )
 
     def standalone_entry_args(
         self, bound: BoundKernel[Any], args: Sequence[object]
@@ -2187,9 +2226,7 @@ class Backend(abc.ABC):
         running a capturing launch on real tensors -- must run *outside* the
         fake-tensor env. Consumed by :meth:`build_jax_fn_code`; backends without a
         JAX launch path raise."""
-        raise NotImplementedError(
-            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
-        )
+        raise self._jax_fn_unsupported()
 
     def build_jax_fn_code(
         self,
@@ -2205,9 +2242,7 @@ class Backend(abc.ABC):
         or imported from helion. ``meta`` is the value from
         :meth:`capture_jax_launch_metadata`. Backends without a JAX launch path raise.
         """
-        raise NotImplementedError(
-            f"the {self.name!r} backend does not support to_code(jax_fn=True)"
-        )
+        raise self._jax_fn_unsupported()
 
     def launcher_keyword_args(self, config: Config, *, has_barrier: bool) -> list[str]:
         """Keyword arguments appended to the generated launch call

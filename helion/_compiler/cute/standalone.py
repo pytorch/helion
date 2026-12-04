@@ -949,12 +949,19 @@ def _module_identifiers(statements: list[ast.stmt]) -> set[str]:
     return names
 
 
+def check_standalone_export(bound: BoundKernel[Any]) -> None:
+    """What the export refuses of the bound kernel alone, whatever the
+    config: ``to_code`` asks before it generates code, which specializes
+    sizes of a kernel without static shapes on the bound kernel."""
+    if not bound.settings.static_shapes:
+        raise NotImplementedError("Standalone CuTe export requires static_shapes=True")
+
+
 def build_standalone_code(
     bound: BoundKernel[Any], import_lines: list[str], body_root: ast.Module
 ) -> ast.Module:
     """Capture static launch schemas and embed readable native CuTe wrappers."""
-    if not bound.settings.static_shapes:
-        raise NotImplementedError("Standalone CuTe export requires static_shapes=True")
+    check_standalone_export(bound)
     # Callable arguments are compiled into the kernel and the entry point
     # omits them, so host code must not use one; refuse before capture runs
     # the host code with their fake stand-ins.

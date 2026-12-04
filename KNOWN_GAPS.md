@@ -1996,6 +1996,131 @@ these labelled lines.
   worklist's table for the rewritten clamps), both in
   `test/test_cute_shared_rhs_grouped.py`.
 
+## to-code-specializes-sizes-for-later-configs
+
+- Area: `BoundKernel.to_code` on a binding with a symbolic input size (a
+  kernel without static shapes, or one bound over an outer trace's fake
+  tensors), on a backend whose code generation reads a symbolic size as
+  an integer (`int(size)`); measured on CuTe, for a B200 and a GB300, on
+  a kernel without static shapes. Whatever generates more than one
+  config on one bound kernel reaches it, an autotune search above all.
+- What is wrong: the sizes a `to_code` call specializes stay in the bound
+  kernel's shape environment, as a replacement, a range and a guard, and
+  every config generated afterwards on that bound kernel computes with
+  the integers. The code of a config therefore depends on the calls made
+  before it. Bind `examples/grouped_gemm.py`'s `grouped_gemm_jagged` with
+  `static_shapes=False` and `cute_segmented_matmul_tiling=True` for a BF16
+  `A` of [640, 128], a BF16 `B` of [128, 128] and the offsets
+  `torch.arange(5, dtype=torch.int32) * 160`, and let `generic` be
+  `helion.Config(block_sizes=[16, 16, 16])`. Two forms, each on a bound
+  kernel of its own:
+  1. One config generated again. `bound.to_code(generic)` three times: the
+     first code has `tile_offset_2 = cutlass.Int64(pid_2) * _BLOCK_SIZE_2`,
+     the second and the third have `tile_offset_2 = pid_2 * _BLOCK_SIZE_2`.
+     The generic lowering asks the tcgen05 planner, which declines, and
+     the planner's operand checks specialize K and N on the way
+     (`_static_int` and `int(lhs_k_size)` in `plan_tcgen05_pipeline`).
+  2. A config generated after another one. `generic`; then the N,M
+     worklist config (`block_sizes=[256, 128, 64]`,
+     `pid_type="persistent_interleaved"`,
+     `tcgen05_grouped_mode="worklist_nm"`, `tcgen05_cluster_m=2`,
+     `tcgen05_ab_stages=7`), whose plan specializes the row count
+     (`m_size = int(lhs_m_size)`); then `generic`, which differs from the
+     second code of form 1: it has 640 where that has the argument
+     `A_packed_size_0`, and it launches its dependents without the test
+     of the last CTAs. Whether the config in between has code does not
+     matter. The worklist config renders. With
+     `tcgen05_grouped_full_allocation_a=True` added it is refused after
+     the specialization ("full-allocation physical A requires ...") and
+     leaves the same 640 behind.
+     On a bound kernel of its own either config leaves three sizes as
+     integers: K and N, as `generic` does, and the row count. This
+     refusal could be decided before the row count is read (the planner
+     knows by then that the groups share one `B`), and so could others,
+     one at a time. That moves single refusals and does not close the
+     gap: the planner has many refusals after its size reads, and a
+     config that renders leaves the same sizes.
+
+  The offsets' values do not decide any of it: with the uneven offsets
+  `torch.tensor([0, 37, 200, 461, 640], dtype=torch.int32)` every code of
+  the two forms is the same text, and so is the refusal.
+
+  The later code is other code, not wrong code. It is right for the
+  sizes its bound kernel is called with: the three sizes of this kernel
+  are in the dispatch key from the bind on, and the test the code lost
+  holds in each of the 160 CTAs of its grid. (On a binding the kernel's
+  dispatch manages, an input size that a call specialized and the
+  dispatch key does not hold is keyed by the next call that returns
+  code: `BoundKernel._guarded_input_facts` makes a guard fact of each
+  replacement whose symbols are all sizes or strides of tensor inputs.)
+  What does not hold is that a config has one code. An autotune search
+  with render workers (CuTe's default) generates each candidate in a
+  child forked from the parent, and the parent generates a candidate
+  itself when its worker failed or timed out: a candidate that code
+  generation refuses is generated again in the parent, and every child
+  forked afterwards inherits the sizes it specialized. The parent also
+  generates a batch of fewer than two candidates. After the search it
+  generates the selected config again where the source the search timed
+  came from a worker, and that code can differ from the timed one; a
+  selected config the parent generated itself keeps the code it was
+  timed with. Without workers every candidate is generated on the one
+  bound kernel. Either way a search can time code that a fresh process
+  does not generate for the config it stores, and the time its selection
+  reads is a fact about other code. Where every input extent of the
+  binding is concrete, as with static shapes over real tensors, no input
+  size is left to specialize and the two forms do not arise; a binding
+  over the fake tensors of an outer trace keeps their symbolic sizes
+  under static shapes too.
+- Since: on `main` when the entry was added.
+- Why deferred: no part of it has a small fix.
+  - Taking back what a call specialized when it raises (form 2 with the
+    refused config) is a transaction over state that is
+    not Helion's. Torch builds a ShapeEnv to only ever learn, and it has
+    to be put back in place, because the fake tensors' sizes hold it.
+    That takes at least fifteen of its attributes, most of them private,
+    on every torch from 2.9 (`guards`, `axioms`, `replacements`,
+    `replacements_slocs`, `divisible`, `fake_tensor_cache`,
+    `var_to_range`, `symbol_guard_counter`, `deferred_runtime_asserts`,
+    `num_deferred_runtime_asserts`, `size_like`,
+    `_resimplify_floor_div_axioms`, `_prev_cache_key`, and
+    `_version_counter` and `_replacements_version_counter`, which have to
+    advance instead). It takes torch's method caches: `evaluate_expr`
+    answers a question it was asked before from an `lru_cache` without
+    recording the guard and the replacement again (measured while trying
+    it: after a restore `int(size)` returned the integer and the
+    environment knew nothing of it). It takes Helion's own
+    records of specialized symbols, and the symbols the failed call made,
+    which the environment keeps by their key (measured: a ShapeEnv that
+    forgot one gave its name to the next symbol made, and two unrelated
+    extents compared equal), with the ranges they were made with. It
+    has to span the export steps that run after code generation, which
+    can refuse a call for what its code holds. And it needs
+    a lock from the snapshot to the publication of the guard facts: a
+    restore beside another render on the bound kernel takes the guard
+    from under code that was specialized by it. A mistake in any of this
+    gives code without a guard it needs, where the defect gives other
+    code that is right under its guards. That is a redesign of how the
+    renders of a bound kernel share its shape environment, inside
+    `to_code`, which every backend runs.
+  - Taking back what a call that returns code specialized (form 1, and
+    form 2 with the config that renders) makes every render the bound
+    kernel's first. It alters the generated code of every config that
+    is generated second or later and whose code depends on a size an
+    earlier call specialized, on every backend, the final render of a
+    config a search selects among them. Whether those kernels should run
+    the specialized or the unspecialized code is a question of their
+    measured time.
+  - Keeping the parent of a search from generating code, so that every
+    candidate is a worker's (a worker for a batch of one too, and a
+    refused candidate's error taken from its worker), would help the
+    search alone and is not small either. The parent generates a failed
+    candidate again on purpose: to raise the real error, and to tell a
+    failure that only happens in a forked child from a failure of the
+    config. A candidate whose worker timed out, and every candidate of a
+    search without workers (no fork mode, workers given up after
+    failing), would still be generated in the parent.
+- Pinned by: none.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

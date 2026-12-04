@@ -2169,7 +2169,8 @@ default.
 `thread_index_expr`, `reduction_expr`, `argreduce_result_expr`,
 `argreduce_loop_update_statements`, `inductor_op_overrides`), plus three
 `NotImplementedError` hooks (`dependency_free_launcher_info`,
-`capture_jax_launch_metadata`, `build_jax_fn_code`).  Every other method has a
+`capture_jax_launch_metadata`, `build_jax_fn_code`), whose exports
+`check_export` refuses before any code is generated.  Every other method has a
 default describing the Triton-style tile backend; the class docstring lists
 the facets the section comments mark.  A new backend registers through
 `backend_registry.register_compiler_backend`, lists its op handlers in its own

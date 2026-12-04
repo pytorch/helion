@@ -738,15 +738,26 @@ class BaseSearch(BaseAutotuner):
                     settings.autotune_benchmark_subprocess
                 ),
                 "autotune_benchmark_timeout": settings.autotune_benchmark_timeout,
-                # Rendering candidates in forked workers (a backend without a
-                # precompile pool keeping the fork mode) changes no result.
+                # Whether candidates are rendered in forked workers (a backend
+                # without a precompile pool keeping the fork mode) is not in
+                # the key. It was left out as changing no result; rendering
+                # ahead in workers can change how far a search with a budget
+                # gets, and on a kernel without static shapes the source a
+                # search times (KNOWN_GAPS.md,
+                # to-code-specializes-sizes-for-later-configs). The key stays
+                # as it is, so the entries stored under it keep loading.
                 "autotune_precompile": (
                     settings.autotune_precompile
                     if self.config_spec.backend.supports_precompile()
                     else None
                 ),
-                # The number of precompile processes or render workers changes
-                # no result; the entry stays (as None) so existing keys hold.
+                # The number of precompile processes or render workers is not
+                # in the key either. It can change how far a search with a
+                # budget gets, and for render workers the timed source of
+                # such a kernel: a worker renders from the parent's state at
+                # its fork, so how many start ahead of the parent's own
+                # renders matters. The entry stays (as None) so existing
+                # keys hold.
                 "autotune_precompile_jobs": None,
                 "autotune_ignore_errors": settings.autotune_ignore_errors,
                 "autotune_best_of_k": settings.autotune_best_of_k,
