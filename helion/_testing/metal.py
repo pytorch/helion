@@ -471,3 +471,62 @@ def row_scaled_sums(x: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
             acc = acc + (x[tile_m, tile_k] * sv[:, None]).sum(-1)
         out[tile_m] = acc
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def scaled_rint_matvec(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """``s * sum_k rint(x[k] / s) * w[n, k]`` with ``s = max(|x|) / 128``: a
+    per-program prologue loop (the amax, which no output column reads) and
+    a loop doing math (``metal::rint``, ``c10::metal::max``) beside a lane
+    loop over each thread's output columns, when the column block holds
+    more columns than threads (lane-loop placement runs the prologue once,
+    outside the column lanes, and jams them into the main loop)."""
+    (k,) = x.size()
+    n = w.size(0)
+    bk = hl.register_block_size(1, k)
+    out = torch.empty([n], dtype=torch.float32, device=x.device)
+    for tile_n in hl.tile(n):
+        amax = hl.zeros([bk], dtype=torch.float32)
+        for tile_a in hl.tile(k, block_size=bk):
+            amax = torch.maximum(amax, torch.abs(x[tile_a]))
+        s = amax.amax(0) / 128.0
+        acc = hl.zeros([tile_n, bk], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=bk):
+            q = torch.round(x[tile_k] / s)
+            acc = acc + w[tile_n, tile_k] * q[None, :]
+        out[tile_n] = acc.sum(1) * s
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def slice_sum_beside_loop_sum(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
+    """``x.sum(-1) + z.sum(-1)``: a ':' slice's sum, whose lanes run in a
+    loop when the slice is wider than its threads, then a device loop's
+    accumulator, which the slice's reduction (a call the lane loop pins)
+    reads after it; the loop and its accumulator's start run in the slice's
+    lane loop together."""
+    m, n = x.shape
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_n = hl.register_block_size(n)
+    for tile_m in hl.tile(m):
+        row = z[tile_m, :].sum(-1)
+        acc = hl.zeros([tile_m, block_n], dtype=torch.float32)
+        for tile_n in hl.tile(n, block_size=block_n):
+            acc += x[tile_m, tile_n]
+        out[tile_m] = acc.sum(-1) + row
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def split_scaled_sum(part: torch.Tensor, sx: torch.Tensor) -> torch.Tensor:
+    """``part.sum(0) * sx[:, None]`` over a tile of rows and columns wider than
+    its threads: the row scale, read after the loop over the splits, stays
+    after that loop in the column lane loop."""
+    splits, m, n = part.size()
+    out = torch.empty([m, n], dtype=torch.float32, device=part.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for s in range(splits):
+            acc = acc + part[s, tile_m, tile_n]
+        out[tile_m, tile_n] = acc * sx[tile_m][:, None]
+    return out

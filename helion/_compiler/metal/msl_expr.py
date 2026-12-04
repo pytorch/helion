@@ -53,6 +53,49 @@ TEMPLATE_CALLS = frozenset(
 #: registers: the casts and ``decltype``.  (``MetalBackend.pure_device_calls``)
 PURE_CALLS = TEMPLATE_CALLS | {"decltype"}
 
+#: The elementwise math the Metal standard library and torch's c10 Metal
+#: headers define for Inductor's and Helion's op overrides: each computes a
+#: register from its register arguments, with no memory access,
+#: synchronization or exchange between threads.  ``frexp`` and ``modf``
+#: (results through a reference), the ``simd_``, ``quad_`` and
+#: ``threadgroup_`` collectives, atomics, barriers and c10's random number
+#: functions are not among them.
+_METAL_MATH = frozenset(
+    {
+        "abs", "acos", "acosh", "asin", "asinh", "atan", "atan2", "atanh",
+        "ceil", "clamp", "clz", "copysign", "cos", "cosh", "ctz", "divide",
+        "exp", "exp10", "exp2", "fabs", "fdim", "floor", "fma", "fmax", "fmin",
+        "fmod", "isfinite", "isinf", "isnan", "isnormal", "isordered",
+        "isunordered", "ldexp", "log", "log10", "log2", "mad", "max", "min",
+        "mix", "popcount", "pow", "powr", "rint", "round", "rsqrt", "saturate",
+        "select", "sign", "signbit", "sin", "sinh", "sqrt", "step", "tan",
+        "tanh", "trunc",
+    }
+)  # fmt: skip
+_C10_MATH = frozenset(
+    {
+        "max", "min", "floor_divide", "remainder", "safe_mod", "hypot",
+        "log1p", "expm1f", "sinc",
+    }
+)  # fmt: skip
+
+#: ``_METAL_MATH`` and ``_C10_MATH`` as the call paths their device-code
+#: AST spells (``metal.rint``, ``metal.precise.sin``, ``c10.metal.max``),
+#: with or without MSL's leading ``::`` (``GLOBAL_SCOPE``): what lane-loop
+#: placement may run once instead of once per lane, or move across the
+#: statements around it (``MetalBackend.pure_device_calls``).
+MATH_CALLS = frozenset(
+    f"{root}{space}.{name}"
+    for root in ("", f"{GLOBAL_SCOPE}.")
+    for space, names in (
+        ("metal", _METAL_MATH),
+        ("metal.precise", _METAL_MATH),
+        ("metal.fast", _METAL_MATH),
+        ("c10.metal", _C10_MATH),
+    )
+    for name in names
+)
+
 #: A statement ``helion_device_barrier()`` emits a threadgroup barrier over
 #: device memory (``multi_root.write_updates_once``).
 DEVICE_BARRIER = "helion_device_barrier"
