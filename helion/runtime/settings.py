@@ -1204,8 +1204,8 @@ class Settings(_Settings):
             "cute_exact_div_form picks the form (redo / plain) per kernel. "
             "Default False; set "
             "HELION_CUTE_EXACT_DIVISION=1 to enable. A quotient that is "
-            "truncated or floored is exact either way, and under fast_math an "
-            "fp32 division is div.approx.ftz either way."
+            "truncated is exact and a floor division is eager's either way, "
+            "and under fast_math an fp32 division is div.approx.ftz either way."
         ),
         "cute_ptxas_opt_level": (
             "CuTe only. The optimization level ptxas assembles the kernel at "

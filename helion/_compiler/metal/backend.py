@@ -25,6 +25,7 @@ from ..backend import AutotuneGridPolicy
 from ..backend import Backend
 from ..backend import BackendState
 from ..backend import DeviceIRStage
+from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import FAST_MATH_GLOBAL
@@ -983,6 +984,11 @@ class MetalBackend(Backend):
     @property
     def name(self) -> str:
         return "metal"
+
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        # Eager's kernel on Metal is ``c10::metal::div_floor``.
+        return FloorDivision.EAGER
 
     @property
     def lowers_mask_select(self) -> bool:

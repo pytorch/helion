@@ -27,9 +27,12 @@ from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
+from ..backend import FloorDivision
 from ..backend import HandlerOpOverrides
 from ..backend import LauncherInfo
+from ..backend import ldexp_product
 from ..backend import log
+from ..output_code_utils import inlined_module_statements
 from ..output_code_utils import private_module_statements
 from .spin_loops import pin_spin_loops_of
 
@@ -50,9 +53,11 @@ if TYPE_CHECKING:
     from ..device_function import DeviceBodyContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
+    from ..device_ir import GraphInfo
     from ..emitter_protocols import RetryPolicy
     from ..inductor_lowering import GenerateASTFromInductor
     from ..inductor_lowering import GraphInterpreter
+    from ..tile_dispatch import TileStrategyDispatch
 
     InductorOpOverrides = OpsHandler[Any]
 
@@ -103,6 +108,62 @@ _TRITON_FAST_MATH: dict[object, str] = {
     torch.ops.aten.maximum.default: "maximum/minimum",
     torch.ops.aten.minimum.default: "maximum/minimum",
 }
+
+
+def _power_that_is_not_eagers(node: torch.fx.Node) -> str | None:
+    """What ``node`` is, when it is one of two kinds of float power that the
+    backend's ``pow`` (``TritonHandlerOpOverrides.pow``) would let compile
+    and that the backend refuses, with what to write instead; else None.
+    Before that hook nothing that reached ``ops.pow`` compiled on Triton, so
+    these did not either: Inductor's ``TritonOverrides.pow`` refuses the
+    handler's names.  It took them before PyTorch 2.12, and what compiled
+    with it keeps compiling.
+
+    A power whose base or exponent is a scalar value of the kernel, an
+    argument or a value computed from one (``x ** p``, ``p ** x``).  An fp64
+    one would read a float argument rounded to fp32, as the launch passes
+    it, and a scalar computed in the device loop has none of eager's checks
+    of an exponent.  The backend does not tell those apart from the rest:
+    every such power stays refused.
+
+    ``torch.ldexp`` with a float ``n`` or an integer ``x``, which Inductor
+    lowers as ``x * 2.0 ** n`` (a float ``x`` with an integer ``n`` is
+    ``ops.ldexp``).  The power of a float ``n`` is not eager's: eager
+    computes ``pow(2.0, n)`` in the dtype of ``n`` (for a 0-dim ``n`` under
+    an fp64 or 16-bit ``x``, in the dtype the two promote to) and rounds a
+    16-bit one, where Inductor asks for it in the dtype of ``x``, unrounded
+    (an fp32 ``x`` with an fp16 ``n`` of 16: 32768, where eager's fp16 power
+    is inf).  The refusal names the product that is eager's, where there is
+    one (``ldexp_product``)."""
+    result = node.meta.get("val")
+    if not (isinstance(result, torch.Tensor) and result.dtype.is_floating_point):
+        return None
+    if not _compat.requires_torch_version("2.12"):
+        return None
+    if node.target is torch.ops.aten.pow.Tensor_Scalar:
+        scalar = node.args[1]
+    elif node.target is torch.ops.aten.pow.Scalar:
+        scalar = node.args[0]
+    else:
+        scalar = None
+    if isinstance(scalar, torch.fx.Node):
+        return (
+            "a float power whose base or exponent is a scalar value of the "
+            "kernel, such as an argument (`x ** p`, `p ** x`). Write the "
+            "scalar as a literal (`x ** 1.5`), or pass it in a tensor and "
+            "take the power of its elements (`x[tile] ** p[tile]`), which "
+            "PyTorch computes with `pow` for every element"
+        )
+    if node.target is torch.ops.aten.ldexp.Tensor:
+        x, n = (arg.meta["val"] for arg in node.args[:2])  # pyrefly: ignore [missing-attribute]
+        integer_n = not n.dtype.is_floating_point and n.dtype != torch.bool
+        if not (x.dtype.is_floating_point and integer_n):
+            product = ldexp_product(x, n)
+            return (
+                "torch.ldexp(x, n) unless `x` is a float tensor and `n` an "
+                "integer one" + (f". {product}" if product else "")
+            )
+    return None
 
 
 class TritonBackend(Backend):
@@ -162,6 +223,16 @@ class TritonBackend(Backend):
     @property
     def native_nested_tile_bounds(self) -> bool:
         # All three front ends use the same native nested range induction.
+        return True
+
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        return FloorDivision.EAGER_CUDA
+
+    @property
+    def refuses_bool_power_by_loop_bool(self) -> bool:
+        # Inductor's lowering of the power raised for the bool's expression
+        # ("expected non-str arg"): the form never compiled here.
         return True
 
     @property
@@ -295,6 +366,8 @@ class TritonBackend(Backend):
         return True
 
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
+        if (refused := _power_that_is_not_eagers(node)) is not None:
+            raise self.unsupported(refused)
         if node.target is torch.ops.aten.sort.stable:
             from ..aten_lowering import sort_lowering
             from ..indexing_strategy import may_hold_padding_lanes
@@ -337,6 +410,19 @@ class TritonBackend(Backend):
                 )
             return sort_lowering
         return super().pre_inductor_lowering(node)
+
+    def pre_codegen(
+        self,
+        graphs: list[GraphInfo],
+        config: Config,
+        tile_strategy: TileStrategyDispatch,
+    ) -> None:
+        from ..packed_values import refuse_packed_operations
+
+        # The storage of a packed fp4 tensor is bound as uint8
+        # (``transform_host_arg``), so an operation on its elements would
+        # compute with the bytes.
+        refuse_packed_operations(graphs, self.name)
 
     def transform_host_arg(
         self,
@@ -741,15 +827,19 @@ class TritonBackend(Backend):
             statements += ast.parse(
                 "helion_tensor_maps = _make_helion_tensor_maps()"
             ).body
-        if "helion_triton_helpers" in body:
-            names = _global_module_attrs(body, "helion_triton_helpers")
-            if unsupported := names - {"device_error"}:
+        if "helion_triton_helpers" in body and (
+            names := _global_module_attrs(body, "helion_triton_helpers")
+        ):
+            # The helpers' module imports Triton.  Only a body that names one
+            # of its attributes loads it: a body that spells the module in a
+            # string is exported on a build without Triton as well.
+            from ...runtime.triton import helpers
+
+            if unsupported := names - {"device_error", *helpers.__all__}:
                 raise ValueError(
                     f"unsupported standalone Triton helpers: {sorted(unsupported)}"
                 )
-            if names:
-                from ...runtime.triton import helpers
-
+            if names == {"device_error"}:
                 statements += private_module_statements(
                     "import triton.language as tl\nfrom triton.language.semantic import TritonSemantic\n"
                     + inspect.getsource(inspect.unwrap(helpers.device_error)),
@@ -760,6 +850,16 @@ class TritonBackend(Backend):
                     'helion_triton_helpers = types.ModuleType("helion_triton_helpers")\n'
                     "helion_triton_helpers.device_error = _make_helion_triton_helpers().device_error"
                 ).body
+            else:
+                # One of the module's other helpers (``integer_full``, the
+                # NaN-propagating extrema): the whole module, as a module of
+                # its own.  Of its globals a Triton kernel may name a module
+                # and not a namespace object, a helper finds the module's
+                # other functions among its own globals, and ``device_error``
+                # beside it is the builtin that the module defines.
+                statements += inlined_module_statements(
+                    inspect.getsource(helpers), "helion_triton_helpers"
+                )
         return ast.unparse(ast.Module(body=statements, type_ignores=[]))
 
     @property
@@ -1408,6 +1508,51 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
     ) -> str | None:
         return self._bf16_helper_extremum(handler, a, b, maximum=False)
 
+    def pow(self, handler: GenerateASTFromInductor, a: object, b: object) -> str | None:
+        # Inductor's ``TritonOverrides.pow`` picks the function and the casts
+        # of its operands by the dtypes of their CSE variables, and its dtype
+        # rule refuses the plain names this handler passes ("expected non-str
+        # arg"): nothing that reached ``ops.pow`` lowered.  ``libdevice.pow``
+        # takes fp32 and fp64.  The names carry no dtype here either, so both
+        # operands are converted to the dtype the node computes its power in:
+        # fp64 for an fp64 node and fp32 otherwise.  The lowering of a 16-bit
+        # power asks with fp32 operands and rounds the result
+        # (``FP32_FALLBACK_OPS_BINARY``).
+        dtype = handler._expected_tensor_dtype()
+        if dtype is None or not dtype.is_floating_point:
+            return None
+        compute = torch.float64 if dtype == torch.float64 else torch.float32
+        return handler._lift(
+            expr_from_string(
+                "libdevice.pow({a}, {b})",
+                a=handler._create_cast_expr(a, compute),
+                b=handler._create_cast_expr(b, compute),
+            )
+        )
+
+    def integer_shift(
+        self,
+        handler: GenerateASTFromInductor,
+        name: str,
+        x: object,
+        y: object,
+        dtype: torch.dtype | None,
+        *,
+        selected: bool,
+    ) -> str | None:
+        if selected and dtype in (torch.int64, torch.uint64):
+            # PTX's shift takes a 32-bit count and gives zero from the width
+            # on.  LLVM's NVPTX backend hands it the low word of a 64-bit
+            # count, and the one of some Triton releases also drops the
+            # select on that count around the shift, as if the instruction
+            # had read all 64 bits: a count of 2**32 + 3 shifted by three.
+            # The masked count is the count wherever the select takes the
+            # shift, and the backend keeps a select around a shift by it.
+            last_bit = handler._default("constant", (63, dtype), {})
+            y = handler._default("bitwise_and", (y, last_bit), {})
+            return handler._default(name, (x, y), {})
+        return None
+
     def float_test(
         self,
         handler: GenerateASTFromInductor,
@@ -1496,6 +1641,46 @@ class TritonHandlerOpOverrides(HandlerOpOverrides):
             )
         )
 
+    def mul_rn(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        # A floor division's product with a host scalar's reciprocal, which
+        # eager rounds.  A plain ``*`` is contracted with the step after it
+        # into one fma by the Triton of PyTorch 2.17's nightlies, and
+        # Inductor's ``libdevice.mul_rn`` flushes subnormals (Triton links
+        # libdevice flush-to-zero): the quotient of a subnormal multiple by
+        # the reciprocal of 1e-40, an infinity, was NaN.  ``mul.rn`` is
+        # neither.  The product is in fp32, or in fp64 for a node that
+        # computes in it.  PTX on NVIDIA GPUs only.  The product of a scaled
+        # ``addcmul`` is Inductor's.
+        from torch._inductor.virtualized import V
+
+        from ..compile_environment import CompileEnvironment
+        from ..inductor_lowering import division_dtype
+        from ..inductor_lowering import rounds_its_quotient
+
+        node = V.current_node
+        if not isinstance(node, torch.fx.Node) or not rounds_its_quotient(node):
+            return None
+        if CompileEnvironment.current().device.type != "cuda" or _compat.is_hip():
+            # No PTX: the plain product, as it was.
+            return handler._default("mul", (a, b), {})
+        wide = division_dtype(node) == torch.float64
+        dtype, name, ptx, register = (
+            (torch.float64, "float64", "f64", "d")
+            if wide
+            else (torch.float32, "float32", "f32", "f")
+        )
+        return handler._lift(
+            expr_from_string(
+                f"tl.inline_asm_elementwise('mul.rn.{ptx} $0, $1, $2;', "
+                f"'={register},{register},{register}', [{{a}}, {{b}}], "
+                f"dtype=tl.{name}, is_pure=True, pack=1)",
+                a=handler._create_cast_expr(a, dtype),
+                b=handler._create_cast_expr(b, dtype),
+            )
+        )
+
 
 class TileIRHandlerOpOverrides(TritonHandlerOpOverrides):
     def div_rn(
@@ -1503,6 +1688,15 @@ class TileIRHandlerOpOverrides(TritonHandlerOpOverrides):
     ) -> str | None:
         # ``tl.div_rn`` was not tried on TileIR: it keeps ``/``.
         return None
+
+    def mul_rn(
+        self, handler: GenerateASTFromInductor, a: object, b: object
+    ) -> str | None:
+        # TileIR's compiler takes no PTX, and failed on Inductor's
+        # ``libdevice.mul_rn`` (``tt.extern_elementwise`` is not legalized),
+        # the product of a scaled ``addcmul``: a plain product.  That one is
+        # a multiplicand of an fma, which no contraction takes into another.
+        return handler._default("mul", (a, b), {})
 
 
 class TileIRBackend(TritonBackend):
@@ -1520,6 +1714,12 @@ class TileIRBackend(TritonBackend):
     @property
     def uses_triton_compiler(self) -> bool:
         return False
+
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        # TileIR's compiler fails on ``libdevice.fmod`` and on
+        # ``libdevice.copysign`` (``PassManager::run``).
+        return FloorDivision.INDUCTOR
 
     def handler_op_overrides(self) -> HandlerOpOverrides:
         return TileIRHandlerOpOverrides()

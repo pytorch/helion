@@ -4,7 +4,10 @@ import ast
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import functools
+from functools import partial
 import math
+import operator
 import os
 from pathlib import Path
 import subprocess
@@ -32,6 +35,7 @@ from helion import _compat
 from helion import exc
 from helion._compat import supports_block_ptr
 from helion._compiler.backend_registry import get_backend_class
+from helion._compiler.clamp_bounds import eager_compares_python_integers
 from helion._compiler.cute.printer import cute_texpr
 from helion._compiler.integer_power import lower_integer_powers
 from helion._testing import DEVICE
@@ -42,6 +46,7 @@ from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import get_test_dot_precision
 from helion._testing import import_path
+from helion._testing import matchesBackends
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import skipIfCute
@@ -96,10 +101,31 @@ from helion._testing.host_scalars import rounded_to_a_decimal
 from helion._testing.host_scalars import rounded_to_a_decimal_in_python
 from helion._testing.host_scalars import rounded_to_the_nearest
 from helion._testing.host_scalars import rounded_to_the_nearest_in_python
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
+from helion.runtime import default_launcher
 from helion.runtime.settings import _get_backend
 
 _CUTE_BACKEND = get_backend_class("cute")()
+
+
+@functools.cache
+def _negated_int16_extremum_keeps_32768() -> bool:
+    """Whether the device compares the negation of an int16 -32768 as
+    +32768 in an extremum (KNOWN_GAPS.md,
+    negation-of-the-least-int16-read-wider-is-32768): the entry's
+    reproducer, ``torch.clamp(-x, -5, 7)`` at -32768, which is -5 in eager
+    and -32768 where the device has the gap."""
+
+    @helion.kernel(autotune_effort="none")
+    def clamped(x: torch.Tensor) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = torch.clamp(-x[tile], -5, 7)
+        return out
+
+    least = torch.tensor([-(2**15)], dtype=torch.int16, device=DEVICE)
+    return int(clamped(least)[0]) == -(2**15)
 
 
 @onlyBackends(["triton", "cute"])
@@ -600,7 +626,7 @@ class TestMisc(RefEagerTestBase, TestCase):
                         )
                     )
 
-    @skipIfCute("CuTe lowers none of hypot, erfinv, lgamma or i0")
+    @skipIfCute("CuTe lowers none of erfinv, lgamma or i0")
     @skipIfTileIR("TileIR fails to compile the libdevice calls (PassManager::run)")
     def test_half_precision_libdevice_special_functions_compute_in_fp32(self):
         @helion.kernel(autotune_effort="none")
@@ -645,6 +671,352 @@ class TestMisc(RefEagerTestBase, TestCase):
                     rtol=1e-2,
                     atol=1e-2,
                     equal_nan=True,
+                )
+
+    @skipUnlessBackends(["triton"])
+    @unittest.skipUnless(DEVICE.type == "cuda", "eager's CUDA pow is the reference")
+    @skipIfRocm("libdevice's pow was measured against eager on NVIDIA GPUs only")
+    @skipIfRefEager("launches a compiled config with and without fp fusion")
+    def test_float_powers_match_eager(self):
+        # Nothing that reached ops.pow lowered on Triton: Inductor's pow reads
+        # its operands' dtypes, which the handler's plain names do not carry.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([8, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = y[tile]
+                out[0, tile] = v**1.5
+                out[1, tile] = torch.pow(v, w)
+                out[2, tile] = 1.5**w
+                out[3, tile] = v**40
+                out[4, tile] = torch.pow(v, w.to(torch.int32))
+                # Literals that a 16-bit dtype does not hold.
+                out[5, tile] = v**0.1
+                out[6, tile] = 1.7**w
+                # A 16-bit power is rounded before the next op.
+                out[7, tile] = (v**1.5) * v
+            return out
+
+        # Triton's fp fusion contracts inside libdevice's pow.  It is on by
+        # default in Triton's releases through 3.9 (3.10 turns it off), and
+        # Helion launches with Triton's default.  Without it the fp32 pow is
+        # eager's bit for bit and the fp64 one within an ulp; with it the fp64
+        # pow is eager's and the fp32 one up to 13 ulps off (measured on a
+        # B200, a million values a form), with other results where eager's
+        # are subnormal.  A 16-bit power is the fp32 one rounded: eager's
+        # without fusion, a rare ulp off with it (two after the product of
+        # row 7).  Triton before 3.9 is within five ulps either way and
+        # flushes subnormal results.
+        launches = {
+            "without fp fusion": {
+                "_launcher": partial(default_launcher, enable_fp_fusion=False)
+            },
+            "default": {},
+        }
+        old = _compat.get_triton_version().release < (3, 9)
+        special = [0.0, 1.0, 2.0, 4.0, float("inf"), float("nan")]
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            x = torch.rand(10000, device=DEVICE, dtype=torch.float64) * 3 + 0.05
+            x[: len(special)] = torch.tensor(special, dtype=torch.float64)
+            x = x.to(dtype)
+            y = torch.randn(10000, device=DEVICE, dtype=torch.float64) * 3
+            y = y.to(dtype)
+            bound = powers.bind((x, y))
+            compiled = bound.compile_config(bound.config_spec.default_config())
+            expected = torch.stack(
+                [
+                    x**1.5,
+                    torch.pow(x, y),
+                    1.5**y,
+                    x**40,
+                    torch.pow(x, y.to(torch.int32)),
+                    x**0.1,
+                    1.7**y,
+                    (x**1.5) * x,
+                ]
+            )
+            finfo = torch.finfo(dtype)
+            for name, options in launches.items():
+                with self.subTest(dtype=str(dtype), launch=name):
+                    result = compiled(x, y, **options)
+                    fused = name == "default"
+                    if dtype == torch.float32:
+                        ulps = 16 if fused or old else 0
+                    elif dtype == torch.float64:
+                        ulps = 2
+                    else:
+                        ulps = 2 if fused or old else 0
+                    torch.testing.assert_close(
+                        result,
+                        expected,
+                        rtol=ulps * finfo.eps,
+                        atol=finfo.tiny if fused or old else 0,
+                        equal_nan=True,
+                    )
+
+    @skipUnlessBackends(["triton", "cute"])
+    @unittest.skipUnless(DEVICE.type == "cuda", "eager's CUDA ldexp is the reference")
+    @skipIfRocm("libdevice's pow was measured against eager on NVIDIA GPUs only")
+    @skipIfRefEager("launches a compiled config without fp fusion")
+    def test_the_product_named_for_a_refused_ldexp_is_eagers(self):
+        # The backends refuse torch.ldexp(x, n) of a float n or an integer x
+        # (CuTe every torch.ldexp) and name the product to write.  Eager
+        # computes x * pow(2.0, n), the power in the dtype of n: so is the
+        # power of two tensors.
+        @helion.kernel(autotune_effort="none")
+        def product(
+            x: torch.Tensor, n: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                w = n[tile]
+                out[tile] = x[tile] * torch.full_like(w, 2.0) ** w
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def product_by_integers(
+            x: torch.Tensor, n: torch.Tensor, out: torch.Tensor
+        ) -> torch.Tensor:
+            for tile in hl.tile(x.size(0)):
+                w = n[tile].float()
+                out[tile] = x[tile] * torch.full_like(w, 2.0) ** w
+            return out
+
+        # Without Triton's fp fusion, which contracts inside libdevice's pow
+        # (test_float_powers_match_eager).
+        launcher = partial(default_launcher, enable_fp_fusion=False)
+        inf, nan = float("inf"), float("nan")
+        values = torch.randn(4096, device=DEVICE, dtype=torch.float64) * 3
+        values[:6] = torch.tensor([0.0, -0.0, inf, -inf, nan, 0.5])
+        exponents = torch.rand(4096, device=DEVICE, dtype=torch.float64) * 60 - 30
+        exponents[:8] = torch.tensor([0.0, 1.0, -1.0, 16.0, 0.5, inf, -inf, nan])
+        counts = torch.randint(-30, 31, (4096,), device=DEVICE)
+        f16, f32, f64 = torch.float16, torch.float32, torch.float64
+        i32 = torch.int32
+        for kernel, x_dtype, n_dtype in (
+            (product, f32, f32),
+            (product, f64, f64),
+            (product, f32, f16),
+            (product, f16, f32),
+            (product, i32, f32),
+            (product_by_integers, i32, i32),
+            (product_by_integers, i32, torch.bool),
+        ):
+            with self.subTest(x=str(x_dtype), n=str(n_dtype)):
+                x = (counts if x_dtype == i32 else values).to(x_dtype)
+                if n_dtype == torch.bool:
+                    n = counts > 0
+                else:
+                    n = (counts if n_dtype == i32 else exponents).to(n_dtype)
+                expected = torch.ldexp(x, n)
+                out = torch.empty_like(expected)
+                if _get_backend() == "triton":
+                    bound = kernel.bind((x, n, out))
+                    compiled = bound.compile_config(bound.config_spec.default_config())
+                    result = compiled(x, n, out, _launcher=launcher)
+                else:
+                    _, result = code_and_output(kernel, (x, n, out))
+                # libdevice's fp64 pow is within an ulp of eager's.  Triton
+                # before 3.9 has an fp32 pow within five ulps and flushes
+                # subnormal results (test_float_powers_match_eager).
+                old = (
+                    _get_backend() != "cute"
+                    and _compat.get_triton_version().release < (3, 9)
+                )
+                finfo = torch.finfo(expected.dtype)
+                if expected.dtype == f64:
+                    ulps = 2
+                else:
+                    ulps = 16 if old else 0
+                torch.testing.assert_close(
+                    result,
+                    expected,
+                    rtol=ulps * finfo.eps,
+                    atol=finfo.tiny if old else 0,
+                    equal_nan=True,
+                )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_of_a_number_base_match_eager(self):
+        # The DSL's ``**`` needs one of its values for the base: 1.5 ** x
+        # raised TypeError when the kernel was compiled.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = 1.5**v
+                out[1, tile] = 3**v
+                out[2, tile] = 1.7**v
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x = (torch.randn(10000, device=DEVICE, dtype=torch.float64) * 3).to(
+                    dtype
+                )
+                _, result = code_and_output(powers, (x,))
+                expected = torch.stack([1.5**x, 3**x, 1.7**x])
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_by_a_constant_exponent_match_eager(self):
+        # The DSL's compiler took a power by an exponent it knew to be 0.5,
+        # -0.5, 0.75, 1, 2, 3 or -1 for roots, products and a quotient:
+        # x ** 0.75 was NaN for -inf, where eager's pow is +inf, and they
+        # round differently.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([10, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**0.75
+                # Literals that fp32 and the 16-bit dtypes round to 0.5,
+                # -0.5 and -1: eager reads them as given, and they are none.
+                out[1, tile] = v**0.5000000001
+                out[2, tile] = v**-0.5000000001
+                out[3, tile] = v**-1.00000000001
+                # Tensor exponents that are constants.
+                out[4, tile] = v ** torch.full_like(v, 0.5)
+                out[5, tile] = v ** torch.full_like(v, -0.5)
+                out[6, tile] = v ** torch.full_like(v, 2.0)
+                out[7, tile] = v ** torch.full_like(v, 1.0)
+                out[8, tile] = v ** torch.full_like(v, 3.0)
+                out[9, tile] = v ** torch.full_like(v, -1.0)
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x, special = self._power_operands(dtype)
+                _, result = code_and_output(powers, (x,))
+                expected = torch.stack(
+                    [
+                        x**0.75,
+                        x**0.5000000001,
+                        x**-0.5000000001,
+                        x**-1.00000000001,
+                        x ** torch.full_like(x, 0.5),
+                        x ** torch.full_like(x, -0.5),
+                        x ** torch.full_like(x, 2.0),
+                        x ** torch.full_like(x, 1.0),
+                        x ** torch.full_like(x, 3.0),
+                        x ** torch.full_like(x, -1.0),
+                    ]
+                )
+                self._assert_powers(result, expected, special, rtol=0)
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfNotCUDA()
+    def test_powers_by_an_integer_literal_are_eagers_pow(self):
+        # Inductor multiplies an integer exponent below 32 in magnitude out,
+        # by squares, of the reciprocal for a negative one, and each product
+        # rounds: fp32 x ** 8 of 0.7 was 0.05764799937605858 for eager's
+        # 0.05764800310134888, and three in four fp32 elements differed, by
+        # up to 42 ulps.  Eager's table multiplies for 2 and 3 (and -2, of
+        # the square); every other integer is its pow.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**4
+                out[1, tile] = v**8
+                out[2, tile] = v**31
+                out[3, tile] = v**-3
+                out[4, tile] = v**-4
+                out[5, tile] = v**-31
+            return out
+
+        # The CuTe backend's pow is eager's bit for bit.  Triton's is
+        # libdevice's under its default fp fusion, with the bounds of
+        # test_float_powers_match_eager.
+        triton = _get_backend() == "triton"
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.rand(4096, device=DEVICE, dtype=torch.float64) * 5.7 + 0.3
+                x[::3] *= -1
+                x[:2] = torch.tensor([5.3, 0.7], dtype=torch.float64)
+                x = x.to(dtype)
+                _, result = code_and_output(powers, (x,))
+                expected = torch.stack([x**4, x**8, x**31, x**-3, x**-4, x**-31])
+                finfo = torch.finfo(dtype)
+                ulps = (16 if dtype == torch.float32 else 2) if triton else 0
+                torch.testing.assert_close(
+                    result,
+                    expected,
+                    rtol=ulps * finfo.eps,
+                    atol=finfo.tiny if triton else 0,
+                    equal_nan=True,
+                )
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_of_two_constants_match_eager(self):
+        # With a base and an exponent that are both constants of the kernel
+        # the DSL computed the power when it traced the kernel, in Python's
+        # double: 1.7 ** 2.3 was an ulp from the fp32 pow that eager computes
+        # on the device.  A 16-bit power is that fp32 pow of the numbers as
+        # the dtype holds them, which the fills are.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([9, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = 1.7 ** torch.full_like(v, 2.3)
+                out[1, tile] = 0.3 ** torch.full_like(v, 0.75)
+                out[2, tile] = 1.3 ** torch.full_like(v, 31.7)
+                out[3, tile] = torch.full_like(v, 1.7) ** 2.3
+                out[4, tile] = torch.full_like(v, 0.3) ** 0.75
+                out[5, tile] = torch.full_like(v, 1.3) ** 31.7
+                out[6, tile] = torch.full_like(v, 1.7) ** torch.full_like(v, 2.3)
+                out[7, tile] = torch.full_like(v, 0.3) ** torch.full_like(v, 0.75)
+                out[8, tile] = torch.full_like(v, 1.3) ** torch.full_like(v, 31.7)
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.ones(64, device=DEVICE, dtype=dtype)
+                _, result = code_and_output(powers, (x,))
+                pairs = [(1.7, 2.3), (0.3, 0.75), (1.3, 31.7)]
+                expected = torch.stack(
+                    [b ** torch.full_like(x, e) for b, e in pairs]
+                    + [torch.full_like(x, b) ** e for b, e in pairs]
+                    + [torch.full_like(x, b) ** torch.full_like(x, e) for b, e in pairs]
+                )
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @skipIfNotCUDA()
+    def test_fp64_square_root_matches_eager(self):
+        # An fp64 torch.sqrt, and x ** 0.5, which is lowered through it, did
+        # not compile on Triton: tl.sqrt_rn takes fp32 only.
+        @helion.kernel(autotune_effort="none")
+        def roots(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = torch.sqrt(v)
+                out[1, tile] = v**0.5
+            return out
+
+        inf, nan = float("inf"), float("nan")
+        special = [0.0, -0.0, inf, -inf, nan, -1.0, 2.0, 1e-30, 1e30]
+        for dtype in (torch.float64, torch.float32):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.rand(4096, device=DEVICE, dtype=torch.float64) * 100
+                x[: len(special)] = torch.tensor(special, dtype=torch.float64)
+                x = x.to(dtype)
+                _, result = code_and_output(roots, (x,))
+                expected = torch.stack([torch.sqrt(x), x**0.5])
+                torch.testing.assert_close(
+                    result, expected, rtol=0, atol=0, equal_nan=True
+                )
+                self.assertTrue(
+                    torch.equal(
+                        torch.signbit(result) | result.isnan(),
+                        torch.signbit(expected) | expected.isnan(),
+                    )
                 )
 
     @skipIfTileIR("TileIR fails to compile libdevice.fmod (PassManager::run)")
@@ -700,6 +1072,644 @@ class TestMisc(RefEagerTestBase, TestCase):
                         torch.equal(torch.signbit(result), torch.signbit(expected))
                     )
 
+    @staticmethod
+    def _power_operands(dtype: torch.dtype) -> tuple[torch.Tensor, int]:
+        """Operands for the power tests, and how many of them are special:
+        signed zeros, infinities, NaN, powers of two whose squares overflow
+        and underflow and the largest values (whose reciprocal, rounded to a
+        16-bit dtype, times the value is not one), then values of both signs
+        whose powers stay normal."""
+        exponent = {torch.float16: 9, torch.float64: 520}.get(dtype, 70)
+        inf, big, largest = float("inf"), 2.0**exponent, torch.finfo(dtype).max
+        special = [0.0, -0.0, inf, -inf, float("nan"), 1.0, -1.0, 4.0, -4.0, 0.25]
+        special += [big, -big, 1 / big, largest, -largest]
+        span = 5 if dtype == torch.float16 else 20
+        uniform = torch.rand(4096, device=DEVICE, dtype=torch.float64) * 2 - 1
+        values = torch.exp2(uniform * span)
+        values[::3] *= -1
+        operands = torch.cat(
+            [torch.tensor(special, device=DEVICE, dtype=torch.float64), values]
+        )
+        return operands.to(dtype), len(special)
+
+    def _assert_powers(
+        self,
+        result: torch.Tensor,
+        expected: torch.Tensor,
+        special: int,
+        rtol: float,
+    ) -> None:
+        """``result`` is ``expected``: bit for bit in the first ``special``
+        columns and in the sign of every zero, within ``rtol`` elsewhere."""
+        torch.testing.assert_close(
+            result[..., :special],
+            expected[..., :special],
+            rtol=0,
+            atol=0,
+            equal_nan=True,
+        )
+        torch.testing.assert_close(result, expected, rtol=rtol, atol=0, equal_nan=True)
+        self.assertTrue(
+            torch.equal(
+                torch.signbit(result) | result.isnan(),
+                torch.signbit(expected) | expected.isnan(),
+            )
+        )
+
+    @skipIfNotCUDA()
+    def test_scalar_exponent_powers_match_eager(self):
+        # Eager picks a kernel by the value of a scalar exponent: its rsqrt
+        # for -0.5 (-inf for -0.0 and NaN for -inf, where a pow gives +inf
+        # and +0.0), 1 / (x * x) for -2 (zero where the square overflows,
+        # where the square of the reciprocal is a subnormal) and the
+        # reciprocal for -1.  A 16-bit one is rounded before the next op.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**-0.5
+                out[1, tile] = torch.pow(v, -0.5) * v
+                out[2, tile] = v**-2
+                out[3, tile] = torch.pow(v, -2.0) * v
+                out[4, tile] = v**-1
+                out[5, tile] = (v**-1) * v
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x, special = self._power_operands(dtype)
+                _, result = code_and_output(powers, (x,))
+                expected = torch.stack(
+                    [
+                        x**-0.5,
+                        torch.pow(x, -0.5) * x,
+                        x**-2,
+                        torch.pow(x, -2.0) * x,
+                        x**-1,
+                        (x**-1) * x,
+                    ]
+                )
+                # The rsqrt is eager's.  The other rows divide: fp64 exactly,
+                # the other dtypes with the backends' fp32 ``/`` (within an
+                # ulp of fp32, which can move a 16-bit rounding).
+                self._assert_powers(result[:2], expected[:2], special, 0)
+                divided = 0 if dtype == torch.float64 else 2 * torch.finfo(dtype).eps
+                self._assert_powers(result[2:], expected[2:], special, divided)
+
+    @skipIfNotCUDA()
+    def test_a_literal_exponent_that_the_dtype_rounds_to_zero_gives_ones(self):
+        # ``x ** 1e-50`` is pow(x, 0.0) in eager at fp32 and the 16-bit
+        # dtypes: one for every x, a NaN included.
+        @helion.kernel(autotune_effort="none")
+        def power(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** 1e-50
+            return out
+
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x, special = self._power_operands(dtype)
+                _, result = code_and_output(power, (x,))
+                self._assert_powers(result, x**1e-50, special, 0)
+                self.assertTrue(torch.equal(result, torch.ones_like(x)))
+
+    @staticmethod
+    def _pow_ulps(dtype: torch.dtype) -> int:
+        """How far the backend's pow may be from eager's: CuTe's is eager's;
+        Triton's is within the bounds of test_float_powers_match_eager,
+        launched with Triton's default for fp fusion."""
+        if not matchesBackends(["triton"]):
+            return 0
+        return 16 if dtype == torch.float32 else 2
+
+    # The Triton backend refuses a float power by an argument of the kernel.
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_host_scalar_exponent_powers_match_eager(self):
+        # A float argument of the kernel has its value when the kernel runs,
+        # and eager picks the kernel of the power by that value.
+        @helion.kernel(autotune_effort="none")
+        def power(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[tile] = v**p
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.bfloat16):
+            x, special = self._power_operands(dtype)
+            eps = torch.finfo(dtype).eps
+            for p in (1.0, 0.5, -0.5, -1.0, 2.0, 3.0, -2.0, 0.0):
+                with self.subTest(dtype=str(dtype), p=p):
+                    _, result = code_and_output(power, (x, p))
+                    divides = p in (-1.0, -2.0) and dtype != torch.float64
+                    self._assert_powers(result, x**p, special, 2 * eps * divides)
+            # No kernel of its own, also for a double that fp32 rounds to
+            # 0.5: the backend's pow, which is eager's.  (An fp64 power
+            # reads the argument rounded to fp32: only 1.5 there.)
+            for p in (1.5, 0.5000000001, -0.5000000001):
+                if dtype == torch.float64 and p != 1.5:
+                    continue
+                with self.subTest(dtype=str(dtype), p=p):
+                    _, result = code_and_output(power, (x, p))
+                    self._assert_powers(result, x**p, 0, 0)
+
+        # A copy of the argument that the device loop makes is the argument:
+        # the host compares its double too.  A scalar that the device loop
+        # computes is fp32 there, where 0.5000000001 is 0.5: it selects no
+        # root, and the double beside 0.5 is the pow that eager computes.
+        @helion.kernel(autotune_effort="none")
+        def copied(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                q = p
+                out[0, tile] = x[tile] ** q
+                one = tile.begin // x.size(0) + 1
+                out[1, tile] = x[tile] ** (p * one)
+            return out
+
+        x, special = self._power_operands(torch.float32)
+        for p in (0.5, 0.5000000001, -0.5000000001):
+            with self.subTest(copied=p):
+                _, result = code_and_output(copied, (x, p))
+                self._assert_powers(result[0], x**p, special if p == 0.5 else 0, 0)
+                if p != 0.5:
+                    self._assert_powers(result[1], x**p, 0, 0)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_by_a_tunable_of_the_device_loop_match_eager(self):
+        # A tunable that the device loop declares is a number of the kernel's
+        # code for a config, and so are its copy and a number that the loop
+        # computes from it: eager picks the kernel of the power by that
+        # number's double, the root for 0.5 and pow for the double beside it.
+        @helion.kernel(autotune_effort="none")
+        def power(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                p = hl.register_tunable(
+                    "p", EnumFragment(choices=(0.5, -0.5, 0.5000000001))
+                )
+                q = p
+                out[0, tile] = x[tile] ** p
+                out[1, tile] = x[tile] ** q
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def doubled(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.25, -0.25)))
+                out[tile] = x[tile] ** (h * 2)
+            return out
+
+        for dtype, exponents in (
+            (torch.float32, (0.5, -0.5, 0.5000000001)),
+            (torch.float16, (0.5,)),
+        ):
+            x, special = self._power_operands(dtype)
+            for p in exponents:
+                with self.subTest(dtype=str(dtype), p=p):
+                    _, result = code_and_output(power, (x,), block_sizes=[128], p=p)
+                    root = special if abs(p) == 0.5 else 0
+                    self._assert_powers(result[0], x**p, root, 0)
+                    self._assert_powers(result[1], x**p, root, 0)
+        x, special = self._power_operands(torch.float32)
+        for h in (0.25, -0.25):
+            with self.subTest(doubled=h):
+                _, result = code_and_output(doubled, (x,), block_sizes=[128], h=h)
+                self._assert_powers(result, x ** (h * 2), special, 0)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_by_a_sum_of_a_tunable_of_the_device_loop_match_eager(self):
+        # The number that the loop computes is the double that the statements
+        # compute, in their order: h + 0.4 is 0.5 for h = 0.1 (the root; the
+        # number's expression less 0.5 is 2.8e-17 there), h + 0.2 is the
+        # double above -0.5 for h = -0.7 (a pow; the expression plus 0.5 is
+        # zero there), and (h + 0.1) + 2.2 is 2.0 for h = -0.3 (the square;
+        # the expression's value is the double above 2.0).
+        @helion.kernel(autotune_effort="none")
+        def sums(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.1, -0.7, -0.3)))
+                q = h
+                out[0, tile] = x[tile] ** (h + 0.4)
+                out[1, tile] = x[tile] ** (h + 0.2)
+                out[2, tile] = x[tile] ** ((h + 0.1) + 2.2)
+                out[3, tile] = x[tile] ** (q + 0.4)
+            return out
+
+        for dtype in (torch.float32, torch.float64, torch.float16):
+            x, _ = self._power_operands(dtype)
+            for h in (0.1, -0.7, -0.3):
+                with self.subTest(dtype=str(dtype), h=h):
+                    _, result = code_and_output(sums, (x,), block_sizes=[128], h=h)
+                    exponents = (h + 0.4, h + 0.2, (h + 0.1) + 2.2, h + 0.4)
+                    for row, exponent in zip(result, exponents, strict=True):
+                        self._assert_powers(row, x**exponent, 0, 0)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_power_by_an_exponent_that_a_loop_rebinds_matches_eager(self):
+        # `e = h` copies a tunable of the device loop, and the nested loop
+        # that reads `e` assigns it again: each of its iterations has
+        # another exponent, and none of them selects a kernel by the
+        # tunable's number.
+        @helion.kernel(autotune_effort="none")
+        def carried(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.5)))
+                e = h
+                for inner in hl.tile(x.size(1)):
+                    out[tile, inner] = x[tile, inner] ** e
+                    e = e + 0.5
+            return out
+
+        # Values whose root is their pow: the first iteration's exponent is
+        # one that the device loop computes
+        # (float-power-by-a-half-of-the-device-loop).
+        x = torch.rand([4, 8], device=DEVICE) * 4 + 0.25
+        for h in (0.5, -0.5):
+            with self.subTest(h=h):
+                _, result = code_and_output(carried, (x,), block_sizes=[4, 2], h=h)
+                expected = torch.empty_like(x)
+                for step in range(4):
+                    columns = slice(2 * step, 2 * step + 2)
+                    expected[:, columns] = x[:, columns] ** (h + 0.5 * step)
+                torch.testing.assert_close(result, expected, rtol=1e-6, atol=0)
+
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_powers_by_a_copy_that_no_loop_carries_match_eager(self):
+        # A loop or a branch assigns `e` again.  A copy of it that is made
+        # anywhere but inside the loop that does so is the tunable's number:
+        # one saved ahead of the statement, one that a loop makes which only
+        # reads the name ahead of a branch that assigns it, and the branch's
+        # own ahead of its assignment.  For 0.5 and -0.5 eager's kernel is
+        # the root: -0.0 and NaN, and -inf and NaN, at -0.0 and -inf, where
+        # `pow` has +0.0 and +inf, and +inf and +0.0.
+        @helion.kernel(autotune_effort="none")
+        def saved_ahead_of_the_loop(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.5, 1.5)))
+                e = h
+                saved = e
+                for inner in hl.tile(x.size(1)):
+                    out[tile, inner] = x[tile, inner] ** saved
+                    e = e + 0.5
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def read_by_a_loop_ahead_of_the_branch(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.5, 1.5)))
+                e = h
+                q = e
+                for inner in hl.tile(x.size(1)):
+                    out[tile, inner] = x[tile, inner] ** e
+                if tile.begin < 4:
+                    e = e * 2.0
+                for inner in hl.tile(x.size(1)):
+                    out[tile, inner] = out[tile, inner] + x[tile, inner] ** q
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def read_in_the_arm_ahead_of_its_assignment(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.5, 1.5)))
+                e = h
+                if tile.begin < 4:
+                    out[tile, :] = x[tile, :] ** e
+                    e = e + 0.5
+            return out
+
+        values = [-0.0, 0.0, float("-inf"), float("inf"), 4.0, 0.25, 2.5, 7.0]
+        x = torch.tensor(
+            [[values[(2 * r + c) % 8] for c in range(8)] for r in range(8)],
+            device=DEVICE,
+        )
+        taken = torch.arange(8, device=DEVICE)[:, None] < 4
+        for h in (0.5, -0.5, 1.5):
+            power = x**h
+            for kernel, sizes, expected in (
+                (saved_ahead_of_the_loop, [4, 4], power),
+                (read_by_a_loop_ahead_of_the_branch, [4, 4, 4], power + power),
+                (
+                    read_in_the_arm_ahead_of_its_assignment,
+                    [4],
+                    torch.where(taken, power, torch.zeros_like(x)),
+                ),
+            ):
+                with self.subTest(kernel=kernel.name, h=h):
+                    _, result = code_and_output(kernel, (x,), block_sizes=sizes, h=h)
+                    self._assert_powers(result, expected, 8, 0)
+
+    @onlyBackends(["triton", "cute"])
+    @skipIfRefEager("ref eager mode runs one tile and refuses no power")
+    @skipIfNotCUDA()
+    def test_float_that_both_arms_of_a_branch_assign_is_their_number(self):
+        # Each arm computes a number of the config, which the kernel's code
+        # holds as a number: the branch reads the two by the names of their
+        # variables, and the product behind it the arm's.  A power by such a
+        # name is refused: which of eager's kernels computes it is the
+        # arm's to say when the kernel runs.
+        @helion.kernel(autotune_effort="none")
+        def product(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.75)))
+                e = h
+                if tile.begin < 4:
+                    e = e + 0.5
+                else:
+                    e = e + 1.0
+                out[tile] = x[tile] * e
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def power(x: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, -0.75)))
+                e = h
+                if tile.begin < 4:
+                    e = e + 0.5
+                else:
+                    e = e + 1.0
+                out[tile] = x[tile] ** e
+            return out
+
+        x = torch.arange(1, 9, device=DEVICE, dtype=torch.float32)
+        for h in (0.5, -0.75):
+            with self.subTest(h=h):
+                _, result = code_and_output(product, (x,), block_sizes=[4], h=h)
+                expected = torch.cat([x[:4] * (h + 0.5), x[4:] * (h + 1.0)])
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        with self.assertRaisesRegex(
+            helion.exc.BackendUnsupported,
+            "both arms of a branch|a float power whose base or exponent is a scalar",
+        ):
+            code_and_output(power, (x,), block_sizes=[4], h=0.5)
+
+    @skipIfNotCUDA()
+    def test_16_bit_literals_rounded_to_a_kernel_exponent_are_pows(self):
+        # bf16 x ** 0.501 and x ** -0.4999 are pow(x, 0.5) and pow(x, -0.5)
+        # in eager, whose scalar is no 0.5: +0.0 and +inf, and +inf and
+        # +0.0, at -0.0 and -inf, where the roots have -0.0 and NaN, and
+        # -inf and NaN.  x ** -1.00004 is pow(x, -1.0), rounded to 16 bits
+        # before the product, and x ** 4.001 is pow(x, 4.0): no chain of
+        # 16-bit products.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**0.501
+                out[1, tile] = v**-0.4999
+                out[2, tile] = (v**-1.00004) * v
+                out[3, tile] = v**4.001
+            return out
+
+        # Triton before 3.9 flushes a subnormal result of the fp32 pow to
+        # zero: the reciprocal of the largest bf16 values, which the product
+        # of the last row reads.
+        flushes = matchesBackends(
+            ["triton"]
+        ) and _compat.get_triton_version().release < (3, 9)
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=str(dtype)):
+                x, special = self._power_operands(dtype)
+                if flushes:
+                    x = x[x.abs() != torch.finfo(dtype).max]
+                _, result = code_and_output(powers, (x,))
+                expected = torch.stack(
+                    [x**0.501, x**-0.4999, (x**-1.00004) * x, x**4.001]
+                )
+                # Each row is the backend's pow, rounded.
+                ulps = self._pow_ulps(dtype)
+                self._assert_powers(
+                    result,
+                    expected,
+                    0 if ulps else special,
+                    ulps * torch.finfo(dtype).eps,
+                )
+
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_shifts_by_a_literal_count_past_the_width_equal_eager(self):
+        # A shift by a literal count that is negative or at least the
+        # dtype's width, once eager has converted it to the dtype, moves
+        # every bit out: zero, and the sign for the right shift of a signed
+        # dtype.  The shift by such a constant is undefined in the compiled
+        # code: x_uint8 << 9 was 128 on Triton and x_int32 >> 32 zero for a
+        # negative element.
+        @helion.kernel(autotune_effort="none")
+        def shifts(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([16, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v << 3
+                out[1, tile] = v >> 3
+                out[2, tile] = v << 8
+                out[3, tile] = v >> 8
+                out[4, tile] = v << 16
+                out[5, tile] = v >> 16
+                out[6, tile] = v << 32
+                out[7, tile] = v >> 32
+                out[8, tile] = torch.bitwise_left_shift(v, 64)
+                out[9, tile] = torch.bitwise_right_shift(v, 64)
+                # Eager converts the count to the dtype first: 256 is zero
+                # in an 8-bit dtype and 257 one, -1 is 255 in uint8.
+                out[10, tile] = v << 256
+                out[11, tile] = v >> 256
+                out[12, tile] = v << 257
+                out[13, tile] = v >> 257
+                out[14, tile] = v << -1
+                out[15, tile] = v >> -1
+            return out
+
+        for dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            with self.subTest(dtype=str(dtype)):
+                info = torch.iinfo(dtype)
+                values = [0, 1, 3, 5, 77, info.max, info.max - 1, info.min]
+                values += [-1, -3, -77, info.min + 1] if dtype.is_signed else [200]
+                x = torch.tensor(values * 4, dtype=dtype, device=DEVICE)
+                _, result = code_and_output(shifts, (x,))
+                expected = torch.stack(
+                    [
+                        x << 3,
+                        x >> 3,
+                        x << 8,
+                        x >> 8,
+                        x << 16,
+                        x >> 16,
+                        x << 32,
+                        x >> 32,
+                        torch.bitwise_left_shift(x, 64),
+                        torch.bitwise_right_shift(x, 64),
+                        x << 256,
+                        x >> 256,
+                        x << 257,
+                        x >> 257,
+                        x << -1,
+                        x >> -1,
+                    ]
+                )
+                self.assertTrue(torch.equal(result, expected))
+
+    @skipIfRefEager("one count is the block size, which ref mode does not have")
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_shifts_by_a_count_that_is_no_literal_equal_eager(self):
+        # A count that is negative or at least the dtype's width moves every
+        # bit out, whatever holds it: a count tensor, a kernel argument, a
+        # constant tensor, the block size.  The compiled shift by such a
+        # count is undefined.  LLVM folds a count that it can evaluate into
+        # an arbitrary value (a kernel shifting by torch.full_like(v, 100)
+        # stored nothing on CuTe), and PTX's shift takes the low 32 bits of
+        # an int64 count, so x << 2**32 was x.
+        @helion.kernel(autotune_effort="none")
+        def shifts(x: torch.Tensor, c: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty([14, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = c[tile]
+                out[0, tile] = v << w
+                out[1, tile] = v >> w
+                out[2, tile] = v << n
+                out[3, tile] = v >> n
+                out[4, tile] = torch.bitwise_left_shift(n, w)
+                out[5, tile] = torch.bitwise_right_shift(n, w)
+                out[6, tile] = v << torch.full_like(v, 3)
+                out[7, tile] = v >> torch.full_like(v, 3)
+                out[8, tile] = v << torch.full_like(v, 100)
+                out[9, tile] = v >> torch.full_like(v, 100)
+                out[10, tile] = v << (torch.full_like(v, 4) + 5)
+                out[11, tile] = v >> torch.full_like(v, -1)
+                out[12, tile] = v << tile.block_size
+                out[13, tile] = v >> tile.block_size
+            return out
+
+        block_size = 64
+        for dtype in (torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64):
+            info = torch.iinfo(dtype)
+            bits = info.bits
+            values = [0, 1, 3, 5, 77, info.max, info.max - 1, info.min]
+            values += [-1, -3, -77, info.min + 1] if dtype.is_signed else [200]
+            counts = [0, 1, 3, bits - 1, bits, bits + 1, 2 * bits - 1, info.max]
+            counts += [-1, -bits, info.min] if dtype.is_signed else [128, 200]
+            if dtype == torch.int64:
+                # Counts whose low 32 bits are a count in range.
+                counts += [2**32, 2**32 + 3, 2**40 + 63, -(2**32), -(2**32) + 3]
+            x = torch.tensor(
+                [value for value in values for _ in counts], dtype=dtype, device=DEVICE
+            )
+            c = torch.tensor(
+                [count for _ in values for count in counts], dtype=dtype, device=DEVICE
+            )
+
+            def full(count: int, like: torch.Tensor = x) -> torch.Tensor:
+                return torch.full_like(like, count)
+
+            # A kernel argument in range, at the width, and negative.
+            for n in (3, bits, -1):
+                with self.subTest(dtype=str(dtype), n=n):
+                    _, result = code_and_output(
+                        shifts, (x, c, n), block_size=block_size
+                    )
+                    expected = torch.stack(
+                        [
+                            x << c,
+                            x >> c,
+                            x << n,
+                            x >> n,
+                            torch.bitwise_left_shift(n, c),
+                            torch.bitwise_right_shift(n, c),
+                            x << full(3),
+                            x >> full(3),
+                            x << full(100),
+                            x >> full(100),
+                            x << (full(4) + 5),
+                            x >> full(-1),
+                            x << block_size,
+                            x >> block_size,
+                        ]
+                    )
+                    self.assertTrue(torch.equal(result, expected))
+
+    def test_uint64_shifts_by_a_count_tensor_move_every_bit_out(self):
+        # Both shifts of an unsigned dtype select zero behind the shift, for
+        # a count at or above the width.  PTX's shift reads a 32-bit count,
+        # and NVVM and the NVPTX backend of some Triton releases compile the
+        # select into that instruction: x_uint64 >> 2**32 was x.  The count
+        # of a 64-bit shift is masked, which keeps the select.
+        @helion.kernel(autotune_effort="none")
+        def shifts(x: torch.Tensor, c: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = c[tile]
+                out[0, tile] = v << w
+                out[1, tile] = v >> w
+                out[2, tile] = torch.bitwise_left_shift(n, w)
+                out[3, tile] = torch.bitwise_right_shift(n, w)
+            return out
+
+        top = 2**64
+        values = [0, 1, 3, 5, 77, top - 1, top - 2, 2**63, 2**63 + 1, 2**32]
+        counts = [0, 1, 3, 31, 32, 33, 63, 64, 65, 127, 200, top - 1]
+        # Counts whose low 32 bits are a count in range.
+        counts += [2**32, 2**32 + 3, 2**40 + 63, 2**63, 2**63 + 3, top - 2**32 + 3]
+        xs = [value for value in values for _ in counts]
+        cs = [count for _ in values for count in counts]
+        n = 3
+
+        def bits(numbers: list[int]) -> torch.Tensor:
+            # The int64 tensor with the bits of uint64 ``numbers``: eager
+            # stacks and compares int64 tensors on every device, where it
+            # may lack an operator for uint64 ones.
+            signed = [number - top if number >= 2**63 else number for number in numbers]
+            return torch.tensor(signed, dtype=torch.int64, device=DEVICE)
+
+        x, c = bits(xs).view(torch.uint64), bits(cs).view(torch.uint64)
+        try:
+            expected = torch.stack(
+                [
+                    (x << c).view(torch.int64),
+                    (x >> c).view(torch.int64),
+                    torch.bitwise_left_shift(n, c).view(torch.int64),
+                    torch.bitwise_right_shift(n, c).view(torch.int64),
+                ]
+            )
+        except NotImplementedError:
+            # This eager has no uint64 shift on the device: Python's
+            # integers, cut to 64 bits.
+            if os.environ.get("HELION_INTERPRET") == "1":
+                self.skipTest("ref mode shifts in eager, which has no uint64 shift")
+            pairs = list(zip(xs, cs, strict=True))
+            expected = torch.stack(
+                [
+                    bits([(a << k) % top if k < 64 else 0 for a, k in pairs]),
+                    bits([a >> k if k < 64 else 0 for a, k in pairs]),
+                    bits([(n << k) % top if k < 64 else 0 for k in cs]),
+                    bits([n >> k if k < 64 else 0 for k in cs]),
+                ]
+            )
+        _, result = code_and_output(shifts, (x, c, n), block_size=64)
+        self.assertTrue(torch.equal(result.view(torch.int64), expected))
+
     @skipIfXPU("one wrapped 8-bit result differs from XPU eager by 256")
     @skipIfFbTriton(
         "fbtriton crashes the test worker on 8- and 16-bit integer math "
@@ -749,6 +1759,507 @@ class TestMisc(RefEagerTestBase, TestCase):
                     ]
                 )
                 torch.testing.assert_close(result, expected, rtol=0, atol=0)
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("Autotuning not supported in ref eager mode")
+    def test_a_refused_exponent_raises_eagers_error_from_an_autotuning_call(self):
+        # A kernel without a config autotunes on its first call, and the
+        # autotuner first runs the kernel for its baseline: the host
+        # function's check of the exponent raises eager's error there too,
+        # not as a config that failed.
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[32]), helion.Config(block_sizes=[64])],
+            autotune_log_level=0,
+        )
+        def power(x: torch.Tensor, exponent: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** exponent
+            return out
+
+        x = torch.arange(-8, 120, dtype=torch.int32, device=DEVICE)
+        # No config is chosen by a call that raises: the next autotunes too.
+        for _ in range(2):
+            with self.assertRaisesRegex(
+                RuntimeError, "Integers to negative integer powers are not allowed"
+            ) as raised:
+                power(x, -1)
+            self.assertIs(type(raised.exception), RuntimeError)
+
+    @skipIfNotCUDA()
+    def test_a_bool_tensor_to_a_bool_is_a_bool(self):
+        # The tensor for True and ones for False, a bool tensor in eager.
+        # PyTorch's reference types the power int64, so the next operation
+        # read it as one: ``y + y`` was 2, or a wrapped 0, where a bool's
+        # sum is True, and ``~y`` was -2.  An argument and a literal.
+        @helion.kernel(autotune_effort="none")
+        def flags_read_again(x: torch.Tensor, flag: bool) -> torch.Tensor:
+            out = torch.empty([6, x.size(0)], dtype=torch.int64, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                y = x[tile] ** flag
+                z = x[tile] ** False
+                out[0, tile] = y + y
+                out[1, tile] = ~y
+                out[2, tile] = y * 5
+                out[3, tile] = z + z
+                out[4, tile] = ~z
+                out[5, tile] = z * 5
+            return out
+
+        flags = torch.tensor([False, True] * 64, device=DEVICE)
+        for flag in (True, False):
+            _, result = code_and_output(flags_read_again, (flags, flag))
+            y, z = flags**flag, flags**False
+            expected = torch.stack([y + y, ~y, y * 5, z + z, ~z, z * 5])
+            self.assertTrue(torch.equal(result, expected.to(torch.int64)))
+
+    @skipIfNotCUDA()
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_integer_powers_match_eager(self):
+        # An integer power whose exponent is no literal is eager's kernel:
+        # square and multiply over the bits of the exponent, wrapping as the
+        # dtype does, and for a negative exponent 1, -1 or 0 by the base.
+        # Eager raises for a negative scalar exponent, and for one the dtype
+        # cannot hold, when the power is called.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = y[tile]
+                out[0, tile] = v**w
+                out[1, tile] = 3**w
+                out[2, tile] = (-2) ** w
+                # A base that an int8 tensor wraps to 44.
+                out[3, tile] = 300**w
+                # 1 or -1, for a negative exponent too.
+                out[4, tile] = (-1) ** w
+                # A base that an int8 tensor wraps to 1.
+                out[5, tile] = 257**w
+                # A base of 1.
+                out[6, tile] = True**w
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def by_arguments(x: torch.Tensor, base: int, exponent: int) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**exponent
+                out[1, tile] = base**v
+            return out
+
+        # A bool argument is an exponent or a base of 0 or 1.
+        @helion.kernel(autotune_effort="none")
+        def by_a_flag(x: torch.Tensor, flag: bool) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**flag
+                out[1, tile] = flag**v
+            return out
+
+        @helion.kernel(autotune_effort="none")
+        def flags_by_a_flag(x: torch.Tensor, flag: bool) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** flag
+            return out
+
+        # A value that host code computes before the loop is passed whole:
+        # the sum of two ints that each fit int32 does not.
+        @helion.kernel(autotune_effort="none")
+        def by_a_host_value(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            m = n + n
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**m
+                out[1, tile] = m**v
+            return out
+
+        # So is a bool that host code computes before the loop.
+        @helion.kernel(autotune_effort="none")
+        def by_a_host_flag(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            positive = n + n > 0
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**positive
+                out[1, tile] = positive**v
+            return out
+
+        big = 2**62
+        wide = [0, 1, -1, 2, -2, 3, 7, 127, -128, 2**31, -(2**31) - 1, 3037000500]
+        wide += [big, 2 * big - 1, -2 * big]
+        wide_exponents = [0, 1, 2, 3, 5, 31, 62, 63, 64, 100, -1, -2, -63]
+        wide_exponents += [big, 2 * big - 1, -2 * big]
+        cases = {
+            # Every pair of int8 elements.
+            torch.int8: (range(-128, 128), range(-128, 128), [(3, 5), (300, 127)]),
+            torch.int64: (wide, wide_exponents, [(3037000500, 40), (-3, 2**31)]),
+        }
+        for dtype, (bases, exponents, arguments) in cases.items():
+            with self.subTest(dtype=str(dtype)):
+                x, y = torch.cartesian_prod(
+                    torch.tensor(list(bases), dtype=dtype, device=DEVICE),
+                    torch.tensor(list(exponents), dtype=dtype, device=DEVICE),
+                ).unbind(1)
+                _, result = code_and_output(powers, (x, y))
+                self.assertEqual(result.dtype, dtype)
+                expected = torch.stack(
+                    [x**y, 3**y, (-2) ** y, 300**y, (-1) ** y, 257**y, True**y]
+                )
+                self.assertTrue(torch.equal(result, expected))
+                for flag in (True, False):
+                    _, result = code_and_output(by_a_flag, (x, flag))
+                    self.assertEqual(result.dtype, dtype)
+                    self.assertTrue(
+                        torch.equal(result, torch.stack([x**flag, flag**x]))
+                    )
+                for base, exponent in arguments:
+                    _, result = code_and_output(by_arguments, (x, base, exponent))
+                    expected = torch.stack([x**exponent, base**x])
+                    self.assertTrue(torch.equal(result, expected))
+                with self.assertRaisesRegex(RuntimeError, "negative integer powers"):
+                    by_arguments(x, 3, -1)
+        n = 2**30 + 1
+        _, result = code_and_output(by_a_host_value, (x, n))
+        self.assertTrue(torch.equal(result, torch.stack([x ** (n + n), (n + n) ** x])))
+        # ... and so is the sign of that sum, which wraps in int32.
+        for m in (n, -n):
+            _, result = code_and_output(by_a_host_flag, (x, m))
+            flag = m + m > 0
+            self.assertTrue(torch.equal(result, torch.stack([x**flag, flag**x])))
+        # An exponent that int64 cannot hold is refused by that name, at
+        # every dtype.
+        with self.assertRaisesRegex(RuntimeError, "int64_t without overflow"):
+            by_arguments(x, 3, 2**63)
+        with self.assertRaisesRegex(RuntimeError, "int64_t without overflow"):
+            by_arguments(x.to(torch.int8), 3, 2**63)
+        with self.assertRaisesRegex(RuntimeError, "int8_t without overflow"):
+            by_arguments(x.to(torch.int8), 3, 128)
+        # A bool tensor to a bool argument is the tensor, or ones.
+        flags = torch.tensor([False, True] * 64, device=DEVICE)
+        for flag in (True, False):
+            _, result = code_and_output(flags_by_a_flag, (flags, flag))
+            self.assertTrue(torch.equal(result, flags**flag))
+
+        # A base wraps under an integer tensor.  Under a bool tensor one
+        # that int64 cannot hold is a uint64 scalar, which eager does not
+        # promote a bool tensor with.
+        @helion.kernel(autotune_effort="none")
+        def base_of_flags(x: torch.Tensor, base: int) -> torch.Tensor:
+            out = torch.empty([x.size(0)], dtype=torch.int64, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = base ** x[tile]
+            return out
+
+        for base in (3, -5, 2**63 - 1):
+            _, result = code_and_output(base_of_flags, (flags, base))
+            self.assertTrue(torch.equal(result, base**flags))
+        with self.assertRaisesRegex(RuntimeError, "attempted to promote Bool"):
+            base_of_flags(flags, 2**63)
+
+    @skipIfNotCUDA()
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_integer_powers_of_an_element_wrap_as_the_element_does(self):
+        # An hl.grid element to an int argument, and the argument to the
+        # element: the power is in the element's dtype, which eager gives a
+        # tensor beside a Python int.  Inductor promotes the two 0-dim
+        # operands to int64, where a square that leaves the element's dtype
+        # does not wrap: the store wraps it, and what reads the power before
+        # the store (a division, a shift, a comparison, a product with a
+        # float) would read another number.  The int64 rows of the output
+        # hold each value as the element's dtype has it.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.zeros([6, x.size(0)], dtype=torch.int64, device=x.device)
+            for i in hl.grid(x.size(0)):
+                out[0, i] = x[i] ** n
+                out[1, i] = (x[i] ** n) // 2
+                out[2, i] = (x[i] ** n) >> 1
+                out[3, i] = torch.where(x[i] ** n > 0, 1, 0)
+                out[4, i] = (x[i] ** n) * 0.5
+                out[5, i] = (n ** x[i]) // 2
+            return out
+
+        elements = {
+            # 46341 ** 2 wraps to a negative int32 and 65536 ** 2 to 0.
+            torch.int32: [3, 16, 12, 181, 46341, 65536, -46341, 7],
+            # 16 ** 2 wraps to 0 and 12 ** 2 to -112.
+            torch.int8: [3, 16, 12, 7, -5, 11, 2, 1],
+            torch.uint8: [3, 16, 12, 7, 200, 15, 2, 1],
+        }
+        for dtype, values in elements.items():
+            x = torch.tensor(values, dtype=dtype, device=DEVICE)
+            for n in (2, 5):
+                with self.subTest(dtype=str(dtype), n=n):
+                    _, result = code_and_output(powers, (x, n))
+                    power = x**n
+                    rows = (
+                        power,
+                        power // 2,
+                        power >> 1,
+                        torch.where(power > 0, 1, 0),
+                        power * 0.5,
+                        (n**x) // 2,
+                    )
+                    expected = torch.stack([row.to(torch.int64) for row in rows])
+                    self.assertTrue(torch.equal(result, expected))
+
+    @skipIfNotCUDA()
+    @skipIfRefEager("eager has no power for these dtypes")
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    def test_literal_powers_of_unsigned_tensors_are_wrapped_products(self):
+        # Eager has no power for uint16, uint32 and uint64 ("pow" not
+        # implemented for 'UInt16').  A literal power of one compiles, as it
+        # did before the integer powers of tensors and arguments were
+        # lowered, to the product wrapped in the dtype; nothing of eager's
+        # compares with it.  So does True ** x, to ones.
+        @helion.kernel(autotune_effort="none")
+        def powers(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**3
+                out[1, tile] = v**40
+                # Beyond the largest uint16.
+                out[2, tile] = v**70000
+                out[3, tile] = True**v
+            return out
+
+        values = [0, 1, 2, 3, 41, 1000, 7, 65535]
+        dtypes = [torch.uint32, torch.uint64]
+        if _get_backend() == "triton":
+            # The CuTe backend has no uint16.
+            dtypes.append(torch.uint16)
+        for dtype in dtypes:
+            with self.subTest(dtype=str(dtype)):
+                modulus = 2 ** torch.iinfo(dtype).bits
+                x = torch.tensor(values * 16, device=DEVICE).to(dtype)
+                _, result = code_and_output(powers, (x,))
+                self.assertEqual(result.dtype, dtype)
+                for row, exponent in enumerate((3, 40, 70000)):
+                    self.assertEqual(
+                        [v % modulus for v in result[row, : len(values)].tolist()],
+                        [pow(v, exponent, modulus) for v in values],
+                    )
+                self.assertTrue(torch.equal(result[3], torch.ones_like(x)))
+
+    # The Triton backend does not bind a power by an argument of the kernel.
+    @onlyBackends(["cute"])
+    @skipIfNotCUDA()
+    def test_host_exponent_the_dtype_cannot_hold_raises_as_eager(self):
+        # Eager converts a scalar exponent to the dtype of the power and
+        # raises when the dtype cannot hold it.  An argument of the kernel
+        # has its value when the kernel is called: the host function raises
+        # (the kernel computed pow(x, inf)).  An infinity converts.
+        @helion.kernel(autotune_effort="none")
+        def power(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** p
+            return out
+
+        values = [0.0, 0.5, 1.0, 2.0, -2.0]
+        for dtype, exponent, name in (
+            (torch.float16, 1e5, "c10::Half"),
+            (torch.bfloat16, 1e39, "c10::BFloat16"),
+            (torch.float32, -1e40, "float"),
+        ):
+            with self.subTest(dtype=str(dtype)):
+                x = torch.tensor(values * 8, dtype=dtype, device=DEVICE)
+                message = f"value cannot be converted to type {name} without overflow"
+                with self.assertRaisesRegex(RuntimeError, message):
+                    x**exponent
+                with self.assertRaisesRegex(RuntimeError, message):
+                    power(x, exponent)
+                for held in (float("inf"), float("-inf")):
+                    _, result = code_and_output(power, (x, held))
+                    torch.testing.assert_close(result, x**held, rtol=0, atol=0)
+
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    @unittest.skipUnless(
+        eager_compares_python_integers(),
+        "this eager converts a clamp bound to the tensor's dtype",
+    )
+    def test_integer_clamp_by_literals_outside_the_dtype_equals_eager(self):
+        # Since PyTorch 2.15 eager compares the elements with a Python
+        # integer bound as it is: a lower bound below the dtype's range, or
+        # an upper bound above it, changes nothing.  The bound was converted
+        # to the dtype first: -5 clamped a uint8 tensor from below at 251,
+        # 300 from above at 44.
+        @helion.kernel(autotune_effort="none")
+        def clamps(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([8, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                u = x[tile]
+                out[0, tile] = torch.clamp(-u, -5, 7)
+                out[1, tile] = torch.clamp(u, -200, 300)
+                out[2, tile] = torch.clamp(u, 3, 2**40)
+                out[3, tile] = torch.clamp_min(u, -(2**40))
+                out[4, tile] = u.clamp(max=40000)
+                out[5, tile] = torch.clip(u, -70000, 100)
+                lower = u + 0
+                lower.clamp_min_(-200)
+                out[6, tile] = lower
+                # Two maxima around a bound that changes nothing: a chain
+                # that ptxas miscompiles for int16 unless CuTe keys it.
+                inner = torch.clamp(torch.maximum(-u, -(u * 2)), max=40000)
+                out[7, tile] = torch.maximum(inner, -(u + 1))
+            return out
+
+        def clamps_reference(x: torch.Tensor) -> torch.Tensor:
+            return torch.stack(
+                [
+                    torch.clamp(-x, -5, 7),
+                    torch.clamp(x, -200, 300),
+                    torch.clamp(x, 3, 2**40),
+                    torch.clamp_min(x, -(2**40)),
+                    x.clamp(max=40000),
+                    torch.clip(x, -70000, 100),
+                    x.clone().clamp_min_(-200),
+                    torch.maximum(
+                        torch.clamp(torch.maximum(-x, -(x * 2)), max=40000),
+                        -(x + 1),
+                    ),
+                ]
+            )
+
+        # The wide unsigned dtypes, which eager does not negate.
+        @helion.kernel(autotune_effort="none")
+        def unsigned_clamps(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                u = x[tile]
+                out[0, tile] = torch.clamp(u, -200, 300)
+                out[1, tile] = torch.clamp_min(u, -(2**40))
+                out[2, tile] = torch.clamp(u, -5, 2**40)
+                out[3, tile] = u.clamp(max=2**33)
+            return out
+
+        def unsigned_clamps_reference(x: torch.Tensor) -> torch.Tensor:
+            return torch.stack(
+                [
+                    torch.clamp(x, -200, 300),
+                    torch.clamp_min(x, -(2**40)),
+                    torch.clamp(x, -5, 2**40),
+                    x.clamp(max=2**33),
+                ]
+            )
+
+        # KNOWN_GAPS.md, negation-of-the-least-int16-read-wider-is-32768: where
+        # the device compares a negated int16 -32768 as +32768 in an extremum
+        # (the entry's reproducer), the int16 cells (row, element, the
+        # entry's value) of the two extremum forms with a negation may hold
+        # the entry's numbers; every other cell is eager's.
+        listed = (
+            (0, -(2**15), -(2**15)),
+            (7, -(2**14), 2**14 - 1),
+            (7, 2**14, -(2**14) - 1),
+        )
+
+        # Every value of the narrow dtypes; the wide ones at the ends of
+        # their range and next to each bound that lies in it.
+        marks = [0, 1, 3, 5, 7, 8, 100, 101, 200, 201, 300, 301, 40000, 40001]
+        marks += [70000, 70001, 2**33, 2**33 + 1, 2**40, 2**40 + 1, 2**63]
+        for dtype in (
+            torch.uint8,
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint32,
+            torch.uint64,
+        ):
+            info = torch.iinfo(dtype)
+            if info.bits <= 16:
+                x = torch.arange(info.min, info.max + 1, device=DEVICE).to(dtype)
+            else:
+                ends = [info.min, info.min + 1, info.max - 1, info.max]
+                ends += marks + [-mark for mark in marks]
+                values = [value for value in ends if info.min <= value <= info.max]
+                x = torch.tensor(values * 10, dtype=dtype, device=DEVICE)
+            negates = info.min < 0 or info.bits <= 16
+            kernel = clamps if negates else unsigned_clamps
+            reference = clamps_reference if negates else unsigned_clamps_reference
+            with self.subTest(dtype=str(dtype)):
+                _, result = code_and_output(kernel, (x,))
+                expected = reference(x)
+                if dtype is torch.int16 and _negated_int16_extremum_keeps_32768():
+                    for row, value, number in listed:
+                        if int(result[row, value - info.min]) == number:
+                            expected[row, value - info.min] = number
+                self.assertTrue(torch.equal(result, expected))
+
+    @skipIfFbTriton(
+        "fbtriton crashes the test worker on 8- and 16-bit integer math "
+        "(every fbtriton-h100 CI run, Nov 2026)"
+    )
+    @skipIfRefEager("the bounds are what tracing reads at a hint")
+    @unittest.skipUnless(
+        eager_compares_python_integers(),
+        "this eager converts a clamp bound to the tensor's dtype",
+    )
+    def test_integer_clamp_by_a_bound_read_at_a_hint_keeps_its_wrap(self):
+        # An integer that tracing took from a hint reaches the clamp through
+        # a call or a name, not as a bound that the call writes: the stock
+        # lowering wraps it, and the wrapped value can be the bound's.
+        # Dropped as a bound above the dtype, it would clamp nothing.  The
+        # host statement's min() is evaluated at the block size's hint, 32:
+        # ``high`` is 256 there, 0 in eight bits, and 0 for the block size
+        # of 4 that the kernel runs with.
+        @helion.kernel(autotune_effort="none")
+        def block_size_bound(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            block_size = hl.register_block_size(x.size(0))
+            high = min(block_size - 3, 3) * 128 - 128
+            for tile in hl.tile(x.size(0), block_size=block_size):
+                out[tile] = torch.clamp_max(x[tile], high)
+            return out
+
+        for dtype in (torch.uint8, torch.int8):
+            x = (torch.arange(32, device=DEVICE) - 8).to(dtype)
+            with self.subTest(bound="block size", dtype=str(dtype)):
+                _, result = code_and_output(block_size_bound, (x,), block_sizes=[4])
+                self.assertTrue(torch.equal(result, torch.clamp_max(x, 0)))
+
+        # A written bound in a kernel with one that is not keeps its wrap
+        # too: in one call, in a clamp of a clamp, with another op or a
+        # stored tensor between the two.  The argument -5 is 251 in eight
+        # bits and the written 300 is 44: together they return 44 for every
+        # element, which is eager's result for an input of 44s.  The 300
+        # dropped alone would leave 251.
+        @helion.kernel(autotune_effort="none")
+        def argument_beside_a_written_bound(x: torch.Tensor, low: int) -> torch.Tensor:
+            out = torch.empty([4, x.size(0)], dtype=x.dtype, device=x.device)
+            stored = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[0, tile] = torch.clamp(x[tile], low, 300)
+                out[1, tile] = torch.clamp_max(torch.clamp_min(x[tile], low), 300)
+                out[2, tile] = torch.clamp_max(torch.clamp_min(x[tile], low) * 1, 300)
+                stored[tile] = torch.clamp_min(x[tile], low)
+                out[3, tile] = torch.clamp_max(stored[tile], 300)
+            return out
+
+        x = torch.full([32], 44, dtype=torch.uint8, device=DEVICE)
+        with self.subTest(bound="an argument beside a written bound"):
+            _, result = code_and_output(argument_beside_a_written_bound, (x, -5))
+            expected = torch.clamp(x, -5, 300).expand(4, -1)
+            self.assertTrue(torch.equal(result, expected))
 
     @skipIfTileIR("TileIR's integer remainder of a partial tile stores out of bounds")
     def test_integer_division_of_a_partial_tile_stays_in_bounds(self):
@@ -2970,7 +4481,13 @@ def _run_narrow_shift_generated(code, x, shifts):
     constants = [n for n in tree.body if isinstance(n, ast.Assign)]
     module = ast.Module(body=[*constants, device], type_ignores=[])
     arch = SimpleNamespace()
-    namespace = {"cutlass": cutlass, "cute": SimpleNamespace(arch=arch)}
+    # ``operator`` is a library import of every generated module (the guard
+    # of a shift by a tensor count compares through it).
+    namespace = {
+        "cutlass": cutlass,
+        "cute": SimpleNamespace(arch=arch),
+        "operator": operator,
+    }
     exec(
         compile(ast.fix_missing_locations(module), "<generated narrow shifts>", "exec"),
         namespace,

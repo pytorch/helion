@@ -40,6 +40,7 @@ from helion._testing import xfailIfPallasTpu
 from helion._testing.device_loop_bound_kernels import LOOPS_OVER_A_SIZE
 from helion._testing.device_loop_bound_kernels import loop_args
 from helion._testing.device_loop_bound_kernels import loop_expected
+from helion.autotuner.config_fragment import EnumFragment
 import helion.language as hl
 
 datadir = Path(__file__).parent / "data"
@@ -551,6 +552,47 @@ class TestLoops(RefEagerTestBase, TestCase):
         x = torch.zeros(16, device=DEVICE, dtype=torch.float32)
         code, result = code_and_output(kernel, (x,))
         torch.testing.assert_close(result, torch.full_like(x, 4.0))
+
+    @xfailIfPallas(
+        "Pallas lowers only statically counted while loops (StaticLoopUnroller)"
+    )
+    def test_while_carries_a_float_computed_from_a_tunable(self) -> None:
+        # ``e`` is a number of the config ahead of the loop (-1.25), and the
+        # float that the loop carries inside it: the body's sum reads the
+        # carried value in each iteration, the product in the body too, and
+        # the one behind the loop the last sum.  The body read the number
+        # that ``e`` was ahead of the loop, so that the loop added 0.5 once.
+        @helion.kernel(autotune_effort="none")
+        def kernel(x: torch.Tensor, limits: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                t = hl.register_tunable("t", EnumFragment(choices=(-1.5, -2.5)))
+                e = t + 0.25
+                acc = torch.zeros_like(x[tile])
+                steps = hl.full([], 0, dtype=torch.int32)
+                limit = limits[0]
+                while steps < limit:
+                    acc = acc + x[tile] * e
+                    e = e + 0.5
+                    steps = steps + 1
+                out[0, tile] = acc
+                out[1, tile] = x[tile] * e
+            return out
+
+        x = torch.arange(1, 17, device=DEVICE, dtype=torch.float32)
+        for count in (0, 1, 3):
+            limits = torch.tensor([count], device=DEVICE, dtype=torch.int32)
+            for t in (-1.5, -2.5):
+                with self.subTest(count=count, t=t):
+                    _, result = code_and_output(
+                        kernel, (x, limits), block_sizes=[8], t=t
+                    )
+                    e = t + 0.25
+                    acc = torch.zeros_like(x)
+                    for _ in range(count):
+                        acc = acc + x * e
+                        e = e + 0.5
+                    torch.testing.assert_close(result, torch.stack([acc, x * e]))
 
     @xfailIfPallas(
         "Pallas lowers only statically counted while loops (StaticLoopUnroller)"

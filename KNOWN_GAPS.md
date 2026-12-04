@@ -1965,16 +1965,24 @@ these labelled lines.
 
 ## python-number-taken-at-a-hint
 
-- Area: tracing of scalars, every backend: `int()` of an expression of a
-  tile's block size, which runs where the kernel is traced and hands the
-  kernel a Python number. Five forms; every config whose block size is not
-  the one the trace assumed.
-- What is wrong: `int()` runs on the hint of the block size, which is the
-  loop's default block size, and the kernel computes with that number under
-  every config. Each form is measured with Triton's code in Triton's CPU
-  interpreter at origin/main 9f249f95a: `x` sits at storage offset 2 and has
-  `x.size(0) == 2`, `y` has 16 elements, so the hint is a block size of 16,
-  and the loop's statement is `out[tile] = y[tile] + z[...]`. Each form is
+- Area: tracing of scalars, every backend: a Python conversion or
+  comparison of a symbolic value that runs where the kernel is traced and
+  hands the kernel a Python number. Eight forms. Forms 1 to 5 are `int()`
+  (form 5 also `float()`) of an expression of a tile's block size; every
+  config whose block size is not the one the trace assumed. Forms 6 to 8
+  are `min()` of a block size in a host statement, `int()` of a float
+  expression of a block size, and a limit of `F.hardtanh` that is an
+  integer argument of the kernel; each of the three is a defect of its
+  own.
+- What is wrong: in forms 1 to 5 the conversion runs on the hint of the
+  block size, and the kernel computes with that number under every config.
+  Each form is measured with Triton's code in Triton's CPU interpreter
+  at origin/main 9f249f95a, with dynamic shapes: `x` sits at storage
+  offset 2 and has `x.size(0) == 2`, `y` has 16 elements, and the loop's
+  statement is `out[tile] = y[tile] + z[...]`. The hint is 16 for a block
+  size registered for `y.size(0)` (forms 2 and 5) and 64 for a tile's
+  own default block size (forms 1, 3 and 4), which the subscript's
+  `% 16` makes the element that a block size of 16 reads. Each form is
   right at a block size of 16 and has every element wrong at 2 and at 8.
 
   1. The tile's default block size. In `for tile in hl.tile(y.size(0)):`
@@ -2004,6 +2012,37 @@ these labelled lines.
      tile, where a block size of 2 adds 1.0 and one of 8 adds 4.0: the
      hint's number as a float. `z[int(tile.block_size) % 16]` reads `z[0]`
      where a block size of 2 reads `z[2]` and one of 8 `z[8]`.
+
+  In forms 6 to 8 the call runs on the symbol's hint, and the kernel
+  computes with the resulting number in every tile, under every config
+  and at every launch. Each is measured with Triton's code in Triton's
+  CPU interpreter at origin/main 9f249f95a, with kernels of its own.
+
+  6. `min()` of a block size in a host statement. With `x` of 32 elements
+     and `block_size = hl.register_block_size(x.size(0))` the hint of the
+     block size is 32, the size it is registered for. With a block size
+     of 4 in the config and `low = min(block_size - 3, 3)` before the
+     loop, `out[tile] = x[tile] + low` adds 3 where Python adds 1.
+  7. `int()` of a float expression of a block size in a device loop. With
+     the same `x` and block size,
+     `out[tile] = x[tile] + int(block_size * 1.5)` adds 48 where Python
+     adds 6.
+  8. A limit of `F.hardtanh` that is an integer argument of the kernel.
+     `out[tile] = F.hardtanh(x[tile], low, 100)` with `low: int`, traced
+     with -5 and launched with 3, clamps at -5: 131 wrong elements of the
+     256 int16 values from -128.
+
+  Such a number can stand where a clamp takes its bound. The CuTe code of
+  a clamp of uint8 elements by the bound
+  `high = min(block_size - 3, 3) * 128 - 128` at a block size of 4,
+  rendered at origin/main 9f249f95a and at the commit that added forms 6
+  to 8, holds the hint's number as a constant (256, which is
+  `cutlass.Uint8(0)`). On a B200 the kernel returns
+  eager's result only because the number is 0 in eight bits, which is the
+  bound the kernel has there.
+  It reaches the clamp through a call or a name, never as an integer
+  that the clamp call writes, so it keeps the lowering that a clamp by
+  a number had, on every backend (`clamp-bound-not-a-python-integer`).
 - Since: on `main` when this entry was added.
 - Why deferred: the number is made in the trace, before a backend sees the
   loop, so no backend's code is the place to stop it.
@@ -2015,11 +2054,21 @@ these labelled lines.
   takes such a number is right at its default block size and compiles
   today. That needs a census of its own first, of the suite, the examples
   and the ported benchmark kernels, for kernels that evaluate a block size
-  at its hint and work today.
+  at its hint and work today. Forms 6 and 7 evaluate a block size at its
+  hint as well. Form 8 evaluates an integer argument of the kernel, which
+  a refusal for a block size's symbol does not name: for it the
+  expression has to stay symbolic and be computed in host or device
+  code, which changes the typing of scalars in the trace for every
+  backend. It is a change of its own.
 - Pinned by: `test/test_cute_block_size_sources.py` holds form 2 on CuTe,
   the element loop's refusal and the lane loop's render, and
   `test/test_metal_block_size_sources.py` its render on Metal; none for
-  the numbers.
+  the numbers. That a clamp by such a number (forms 6 and 8) keeps
+  its lowering is held, in the trace of every backend, by
+  `test/test_clamp_bounds.py::test_a_number_that_tracing_took_at_a_hint_keeps_its_lowering`,
+  and that a uint8 clamp by the integer of form 6 keeps its constant on
+  CuTe by
+  `test/test_cute_integer_extrema.py::test_a_uint8_clamp_by_an_integer_taken_at_a_hint_keeps_its_constant`.
 
 ## python-conversion-taken-at-the-binding-call
 
@@ -2488,7 +2537,11 @@ these labelled lines.
   Python adds 2; `x[tile] + math.ceil(s * 2.0)` adds 2 for 3, and
   `if s > 1.0:` in the loop takes the other branch. With an fp64 `x`,
   `x[tile] * s` for `s = 0.1` multiplies by 0.10000000149011612. Measured
-  on a B200 on both backends, on `main` and at this entry's commit. With
+  on a B200 on both backends, on `main` and at this entry's commit.
+  Against eager on 11,032 fp64 values, on both backends, `x * s` differs
+  in all but 7 elements and `x + s` in 9,284; on CuTe `s ** x` differs in
+  6,430 and `x ** s` in 9,015 (the Triton backend refuses a float power by
+  a scalar value of the kernel with PyTorch 2.12 and later). With
   `n = math.ceil(s)` above the loop, `x[tile] + n` adds 2 (measured under
   Triton).
 
@@ -4703,6 +4756,18 @@ these labelled lines.
   The same results at origin/main 1b187725a and at this entry's commit.
   These kernels were not run on a device, nor with bfloat16 tensors.
 - Since: on `main` when this entry was added.
+  Three forms that do not compile on `main` (the first two fail in
+  Triton's compiler, the third raises when it is bound) compile now and
+  reach it too, each reading the fp32 quotient: `(x / y) // z`,
+  `torch.div(x / y, 0.3, rounding_mode="trunc")` and `(x / y) ** 2.5`
+  of float16 tensors. With 4,096 random elements in [7.5, 37.5],
+  [1.75, 8.75] and [0.375, 1.875], in Triton's CPU interpreter against
+  eager on the CPU, the first differs in 5 elements and the second in
+  6, where the same kernels on a quotient that was stored first and
+  loaded differ in 0 and in 2 (that kernel multiplies by the number's
+  reciprocal, as eager does on a CUDA device, and the reference is
+  eager on the CPU). The power was not run: the interpreter has no
+  `pow`.
 - Why deferred: a fix is one more case of `_rounded_result_dtype`, the
   quotient of two 16-bit tensors cast to its dtype where it is computed.
   That adds a cast to the generated code of every Triton kernel that
@@ -4791,6 +4856,1056 @@ these labelled lines.
 - Pinned by: `test_stable_sort_of_lanes_that_may_be_padding_is_refused` in
   `test/test_triton_selection.py` holds the refusal of the stable sort;
   none for the readers of the default overload or of a top-k.
+
+## integer-element-with-a-symbolic-int-computed-in-int64
+
+- Area: compiled kernels, the element-wise lowering that every backend
+  shares (`convert_arg`, `helion/_compiler/inductor_lowering.py`): an
+  ELEMENT of an integer tensor narrower than Int64 (`x[j]` at a grid's
+  index, a value without a dim; measured for Int8, Int16, Int32 and UInt8)
+  in an operation with a symbolic integer: a loop's index, a tile's `begin`
+  or `block_size`, an int argument.
+
+- What is wrong: the trace gives the operation the tensor's dtype, as
+  eager PyTorch does for a tensor and a Python int, which it wraps into
+  that dtype. The lowering declares the symbolic integer to its IR as an
+  Int64 value without a dim, the IR promotes two such values to Int64, and
+  nothing converts the result back:
+
+      for j in hl.grid(x.size(0)):      # x Int8, out Int64
+          for i in hl.grid(n):
+              out[j] = x[j] * i
+
+  Triton's code is `v_0 = tl.cast(load, tl.int64)` and
+  `v_1 = v_0 * offset_1` (CuTe, Metal and Pallas convert the load the same
+  way, by their rendered code). With `x[j]` of 100 and `i` of 2 the kernel
+  stores 200 and eager has -56. A tile (`x[tile] * i`, a tensor with a dim)
+  keeps its dtype, `v_0 = tl.cast(offset_1, tl.int8)` and `v_1 = load * v_0`,
+  and is eager's.
+
+  Measured on a B200 and in Triton's CPU interpreter, the same cells in
+  both: the product and `torch.maximum(x[j] * i, y[j])` of an Int32
+  element (2**30 times 4), an Int8 element (100 times 2) and a UInt8
+  element (253 times 5), and the sum of a UInt8 element (253 plus 5), for
+  the index of a root grid and of a nested grid with and without a step,
+  a nested tile's `begin` and `block_size`, under each of the eight
+  integer index dtypes: 304 cells are not eager's. Where the result is
+  stored into a tensor of the element's dtype, the store's conversion
+  wraps it and `+`, `-` and `*` are eager's by their low bits; the
+  difference shows where the wide result is read first: stored into a
+  wider tensor, an operand of a maximum, compared, divided, shifted right.
+
+  The integer power of an element by an int argument, `x[j] ** n`, is
+  computed in the element's dtype and is eager's (the kernel was refused,
+  a `LoweringException`, before that power was lowered). Its product with
+  a second int argument, `(x[j] ** n) * m`, is an element's value times a
+  symbolic integer and is computed in Int64: for an Int8 element of 10,
+  `n` of 2 and `m` of 2 the kernel stores 200 into an Int64 tensor and
+  eager has -56. Measured on a B200 for an Int8, an Int16, an Int32 and a
+  UInt8 element whose power fits the dtype and whose product does not:
+  not eager's in the four.
+
+  A value carried through a loop changes its type: `value = x[j] * 0`
+  ahead of a nested loop and `value = x[j] * i` inside it are an Int32 and
+  an Int64, and Triton's compiler refuses the kernel ("Loop-carried
+  variable ... has initial type int32 but is re-assigned to int64"), for
+  Int8, Int16 and Int32 tensors under every index dtype (compiled for the
+  `cuda` target without a GPU).
+
+- Since: on `main` when the entry was added (reproduced at 1b187725a).
+  The product of an element's power, `(x[j] ** n) * m`, since the integer
+  power of an element by an int argument compiles: `main` refuses that
+  kernel.
+
+- Why deferred: converting the lowering's integer result to the trace's
+  dtype where the two differ is a dozen lines, and it makes the 304 cells
+  eager's. It also changes a result that is Python's today:
+
+      for j in hl.grid(x.size(0)):      # x Int32, out Int64, m = 2**40
+          out[j] = x[j] + m
+
+  stores `m + x[j]` today, and eager's `x[j]` with the conversion (eager
+  wraps the Python int into Int32, where 2**40 is 0). A narrow index plus a
+  wide base, stored wide, is a kernel that works today. Which of the two an
+  integer element with a symbolic integer computes is a question about the
+  language, what a loop index or an int argument is in an integer
+  operation, and it moves results in both directions; it is raised with
+  the user. In the suite's generated Triton code the conversion changes 41
+  of 5,628 records, in 32 tests: megakernel code checks (19 records),
+  Gluon unit kernels (16), new-axis subscripts (4), an integer power's
+  host check (1) and the example `grouped_gemm_jagged_persistent` (1).
+
+- Pinned by: none.
+
+## float-floor-division-on-pallas-tileir-flydsl
+
+- Area: float floor division on the Pallas, TileIR and FlyDSL backends, and
+  the float remainders of the latter two.
+- What is wrong: a float `//` keeps Inductor's lowering on these backends
+  (`FloorDivision.INDUCTOR`), the floor of the rounded quotient
+  (`jnp.floor(a / b)`, `libdevice.floor(a / b)`, `fmath.floor(a / b)`),
+  where the other backends compute the quotient of the dividend less its
+  remainder, as eager does. It is one too high where the exact quotient
+  lies just below a whole number (`1.0 // 0.1` is 10 for eager's 9); on the
+  Triton backend, which had the same lowering, 8349 of 20000 float32
+  products `k * d` floor-divided by `d` differed from eager on a B200.
+  - Pallas: in interpret mode (JAX on the CPU), of 2704 float32 operand
+    pairs 551 differ from eager's CPU kernel for `a // b` and 402 for
+    `a // 0.1`. Eager's algorithm is not right there as it stands: XLA
+    compiles a division by a constant as a product with its reciprocal
+    (`v / 0.1` under `jax.jit` differs from the IEEE quotient in 587 of 4096
+    float32 values around 1e7), and with that `-1469924.75 // 0.1` is
+    -14699249, where eager and the floor of the quotient give -14699248.
+  - TileIR's compiler fails on `libdevice.fmod` and on
+    `libdevice.copysign` (`PassManager::run`); `test/test_misc.py` skips
+    their tests there.
+  - FlyDSL's op handler (`FlyDSLOpOverrides`) inherits Triton's text, which
+    names what a FlyDSL module does not have: `torch.fmod` of two float
+    tensors prints `libdevice.fmod(load, load_1)`, and `torch.remainder`
+    and `%` print `load % load_1` with `libdevice.signbit(...)` and
+    `tl.float32`. The handler's guard for an op without a FlyDSL form
+    (`__getattr__`) does not see these, since the base class has them.
+
+  No TPU, TileIR toolchain or FlyDSL is on the machine this was written
+  on: the code of a float `//` was generated for TileIR with
+  `ENABLE_TILE=1` and for FlyDSL with the environment check stubbed, on the
+  CPU, and not run.
+- Since: on `main` when this entry was added.
+- Why deferred: each needs a quotient its compiler keeps exact (for
+  Pallas, a division that XLA does not rewrite; for TileIR and FlyDSL, a
+  remainder to begin with: `a - trunc(a / b) * b` is not one), judged on
+  its hardware: a TPU, the TileIR toolchain, ROCm with FlyDSL.
+- Pinned by: the lowering they keep, in
+  `test/test_rounded_division.py::TestRoundedDivision::test_a_backend_without_a_remainder_keeps_inductors_lowering`
+  and
+  `test/test_pallas.py::TestPallas::test_float_floor_division_keeps_inductors_lowering`.
+
+## scalar-keyword-not-a-python-number
+
+- Area: `torch.add` with `alpha=`, `torch.addcmul` and `torch.addcdiv`
+  with `value=`, in a device loop, where the keyword is no Python number:
+  a tunable (`hl.register_tunable`, before or in the device loop), a value
+  that host code computes, a float argument of the kernel, or a block
+  size. Inductor's lowerings of the three; Triton and CuTe.
+- What is wrong: the kernel does not compile, where eager computes the
+  result.
+
+  ```python
+  def kernel(x, y, s: float):        # or s = hl.register_tunable(...)
+      out = torch.empty_like(x)
+      for tile in hl.tile(x.size(0)):
+          out[tile] = torch.addcmul(x[tile], y[tile], y[tile], value=s)
+      return out
+  ```
+
+  raises `InductorLoweringError` when the kernel is bound: "Error in
+  codegen for node addcmul (aten.addcmul.default): must be real number,
+  not TensorBox" (CuTe's text; the Triton backend bound on the CPU says
+  "float() argument must be a string or a real number, not
+  'TensorBox'"). So does `torch.addcdiv(..., value=s)`, and so does
+  `torch.add(x[tile], y[tile], alpha=s)` with tensors on the device (it
+  binds with CPU tensors). Measured on a B200 with fp16 and bf16 tensors
+  on CuTe (each of the three with a tunable of either kind, a
+  host-computed value, an argument and a block size), and with
+  `torch.add` and `torch.addcmul` on Triton. The failure is loud: no such
+  kernel returns a result. With a literal (`value=0.7`, `alpha=0.7`) the
+  three compile and equal eager.
+- Since: on `main` when this entry was added.
+- Why deferred: a fix was built, a commit that scales `add`, `addcmul` and
+  `addcdiv` by a scalar kernel argument, and its reviews showed that it
+  changes the results of programs that work today, in subsystems the
+  16-bit rounding does not touch: on Triton the argument form takes
+  `libdevice.mul_rn`, which flushes a subnormal product (1588 elements
+  on a B200), and routing a Python number through the same function
+  changes 30,602 of 61,440 elements of the Pallas table. Judging that
+  takes measurements and a TPU of its own.
+- Pinned by: none.
+
+## int-config-constant-read-through-a-double
+
+- Area: an `int` constant of the config (a tunable that
+  `hl.register_tunable` registers, or a value that host code computes
+  from one) that fp32 does not hold, read as a float in device code:
+  Triton's fills and `torch.where`, and `masked_fill` on Triton and
+  CuTe.
+- What is wrong: eager reads a Python int beside a float tensor as an
+  integer scalar and converts it in fp32: 2**62 + 2**38 + 1 is 2**62 +
+  2**39. The kernel converts the int's double, 2**62 + 2**38, which lies
+  in the middle of two fp32 values and rounds to 2**62.
+
+  ```python
+  e = hl.register_tunable("big", EnumFragment((2**62 + 2**38 + 1, 5)))
+  for tile in hl.tile(x.size(0)):
+      u = x[tile]                              # x is fp32
+      out[0, tile] = torch.full_like(u, e)     # Triton
+      out[1, tile] = u.masked_fill(u > 0, e)   # Triton and CuTe
+  ```
+
+  Measured on a B200 with fp16, bf16 and fp32 tensors, the tunable
+  registered before the device loop and inside it, and eight ints: 7,
+  -5, 2**24 + 1, 2**31 + 129, 2**53 + 1, 2**62 + 2**38 + 1, its
+  negative, and 2**62 + 2**54 + 2**38 + 1 (its fp32 number lies above
+  the middle of two bf16 values, its double's fp32 number in it):
+  - Triton: `torch.full_like(x, e)`, `hl.full`, a fill read by `*` or by
+    `torch.maximum`, both arms of `torch.where` and `masked_fill` hold
+    the number that the double rounds to (`tl.full([...], e,
+    tl.float32)`): at fp32 for the last three ints, at bf16 for the
+    last. Its `+`, `-`, `*`, `%`, `torch.fmod` and comparisons equal
+    eager.
+  - CuTe: `x.masked_fill(mask, e)` of an fp32 tensor, the last three
+    ints. The decomposition of `masked_fill` converts the value with
+    `float()` before a backend reads it (`sym_float = e + 0.0` in the
+    kernel). Its fills, its `torch.where`, its operators and its
+    comparisons equal eager: the kernel converts the constant when it
+    is traced (`cute/handler_ops.py::config_constant_in_dtype`).
+
+  An int that fp32 holds (7, -5), and one whose double rounds as the
+  integer does (2**24 + 1, 2**31 + 129, 2**53 + 1), equal eager in each
+  of these on both backends.
+- Since: on `main` when this entry was added. There CuTe's fills, its
+  `torch.where`, its fp32 operators and its comparisons differ as well.
+- Why deferred: a Triton kernel is compiled from its source text, and
+  `tl.full` converts the `tl.constexpr` parameter from the int's double.
+  Converting the constant as eager does takes a statement of the host
+  function and one more constant argument of the kernel for every float
+  dtype that reads it, which every call of every Triton kernel with a
+  tunable in a fill or a `torch.where` then pays, or another way for
+  Triton kernels to take a tunable: a change to a backend that this
+  entry's commit does not touch. For `masked_fill` the conversion is in
+  the decomposition that every backend traces: handing the integer on
+  changes the traced graph of each backend's `masked_fill` by a value
+  that is no Python number.
+- Pinned by: none.
+
+## scalar-forms-that-differ-from-cuda-eager
+
+- Area: a Python number beside a float tensor in device code, in the
+  six forms below; CuTe, and Triton in forms 4 and 6. They are what a
+  generated table of scalar operands (32 binary operations and 16 sinks
+  of one scalar, a literal, a tunable or an argument, fp16, bf16 and
+  fp32, against eager on a B200) still shows as different after the
+  commit that rounds a number converted to a 16-bit float type.
+- What is wrong: the kernel's value is not the one that eager computes
+  on CUDA. `x` is a tile of the tensor, `e` the number.
+  1. `torch.div(e, x)` and `torch.true_divide(e, x)`, the number first,
+     at fp16 and bf16 (45 cells): eager makes the number a tensor of
+     the dtype and divides that (0.7 is fp16's 0.7001953125, and
+     x = -15.046875 gives -0.046539306640625); the kernel divides the
+     number's fp32 value (-0.0465087890625). `e / x` is equal.
+  2. `torch.clamp_min(x, e)` and `torch.clamp_max(x, e)`, `e` a float
+     within 2**-40 of the middle of two numbers of the dtype (6 cells;
+     1 + 2**-11 + 2**-40 at fp16): CUDA eager clamps to 1.0, the bound
+     converted through fp32; the kernel clamps to 1.0009765625, one
+     rounding of the double, which is also what CPU eager does.
+     `torch.clamp(x, min=e)` equals CUDA eager.
+  3. `torch.where(x > 0, x, e).double()`, `e` a tunable of -0.0, at
+     fp32 (1 cell): 0.0 for x = 0.0, eager's -0.0. An fp32 float operand
+     is the DSL's constant, which does not tell -0.0 from 0.0.
+  4. `torch.div(x, e, rounding_mode="trunc")`, `e` an int tunable of
+     -5, at fp32, on CuTe and on Triton (1 cell each): 2147483904.0
+     gives -429496768.0, the truncated quotient, which is also CPU
+     eager's; CUDA eager multiplies by the reciprocal, -429496800.0.
+  5. A float argument of the kernel, or a host value computed from one,
+     within an fp32 rounding of the middle of two numbers of a 16-bit
+     dtype, in a store, a fill, `torch.fmod`, `%`, a comparison,
+     `torch.where` and `masked_fill` (19 cells a source and 16-bit
+     dtype): the argument is an fp32 value of the kernel, so
+     1 + 2**-11 + 2**-40 is 1.0 there; eager, on the CPU and on CUDA,
+     rounds the double once, 1.0009765625.
+  6. An int literal that fp32 does not hold, written in the statement
+     beside an fp32 or bf16 tensor, in `+`, `-`, `*`, `%`, `/`,
+     `torch.fmod`, a comparison, a clamp bound or `masked_fill` (45
+     cells on CuTe, 62 on Triton). Eager converts the int to fp32 and
+     computes there.
+     On CuTe, `x * (2**31 + 129)` is 6442451456.0 for x = 3.0, eager's
+     6442451968.0: the CuTe DSL types a literal past int32 as an Int64
+     and computes the operation in fp64.
+     On Triton that statement equals eager. The cells there are the
+     literals whose double lies in the middle of two fp32 numbers
+     (2**62 + 2**38 + 1, its negative and 2**62 + 2**54 + 2**38 + 1),
+     in those statements and in a fill, a fill read by `*` or by
+     `torch.maximum`, and both arms of `torch.where`:
+     `x * (2**62 + 2**38 + 1)` is 2**62 for x = 1.0, eager's
+     2**62 + 2**39. The literal reaches fp32 through its double
+     (`tl.full([], 4.611686293305295e+18, tl.float32)` in the generated
+     code), which rounds to 2**62.
+
+  Eager was read on the CPU as well, with torch 2.16.0a0 (the build of
+  the measurements) and with 2.14.1: forms 1, 3 and 4 are there as
+  said above on both. In forms 2 and 5 torch 2.14.1 gives 1.0 on
+  the CPU: it converts a Python float to a 16-bit dtype through fp32,
+  as the kernel's argument is converted. Forms 1 to 3 and 5 were not
+  measured on Triton, and form 6 not on the CPU.
+- Since: on `main` when this entry was added.
+- Why deferred: in forms 2, 4 and 5 eager has no one rule: CUDA and the
+  CPU differ on one build (2, 4), and torch 2.14.1 differs from
+  2.16.0a0 (2, 5), so a lowering that follows one is wrong for the
+  other; which eager a kernel has to equal there is a decision about
+  the language. Form 5 also needs a float argument to reach the kernel
+  as a double: the launch signature of every kernel with a float
+  argument. Form 1 is a rule of the lowering that every backend shares
+  (which dtype the scalar of a 16-bit `div` is read in): changing it
+  alters results on Triton and Pallas, which were not measured. Form 3
+  takes every
+  fp32 float operand of a kernel out of the DSL's Python numbers, the
+  text of every kernel with one. Form 6 is how the shared lowering
+  hands an integer literal to an
+  operation, on both backends: the literal reaches no conversion of a
+  scalar, and giving it one changes the text of every kernel with an
+  int literal beside a float tensor.
+- Pinned by: none.
+
+## triton-remainder-flushes-subnormals
+
+- Area: Triton backend, the float32 and bfloat16 remainders `torch.fmod`,
+  `torch.remainder` and `%` (`libdevice.fmod`, `HelionTritonOverrides.mod`).
+- What is wrong: Triton compiles libdevice flush-to-zero (its
+  `enable_reflect_ftz`), so `libdevice.fmod` reads a subnormal float32
+  operand as zero and returns zero for a subnormal remainder, where eager's
+  `fmod` is exact. On a B200 against eager: of 5000 float32 operand pairs
+  around the smallest normal number, 3570 differ for each of `torch.fmod`,
+  `torch.remainder` and `%` (`fmod(3.26e-38, 3.04e-38)` is 0.0 for
+  2.23e-39, and a zero by a subnormal is NaN for 0.0), and 3525 of the
+  bfloat16 pairs; with a literal divisor, 511 of the 5000 float32 dividends
+  (`x % 0.1` is 0.0 for a subnormal `x`, and `x % -0.3` is 0.0 for -0.3).
+  Float64 and fp16 results are eager's, the CuTe backend's remainder is
+  exact, and float floor division scales such operands around its
+  remainder (`inductor_lowering_extra._floor_divide_float`).
+- Since: on `main` when this entry was added.
+- Why deferred: that scaling is two compares, three selects and three
+  multiplies an element. In the remainders it would go into every Triton
+  kernel that takes a float32 one, kernels that are right today for every
+  operand that is not subnormal: it changes their generated code and their
+  timing, and takes a census and timings of its own.
+- Pinned by: none.
+
+## float-power-by-a-half-of-the-device-loop
+
+- Area: compiled kernels, a backend that compiles a float power by a
+  scalar value (the CuTe backend, and the others that share its
+  lowering; the Triton backend refuses the form with PyTorch 2.12 and
+  later): `x ** q` for a float scalar `q` that the device loop computes,
+  from a tile's bounds or from an argument and such a value, or that a
+  loop or a branch inside the device loop assigns again, read inside that
+  loop or behind the loop or the branch.
+- What is wrong: eager computes a power by a scalar of 0.5 with `sqrt` and
+  one by -0.5 with `rsqrt`, which differ from `pow` at -0.0 and at -inf
+  (`sqrt` has -0.0 and NaN where `pow(x, 0.5)` has +0.0 and +inf; `rsqrt`
+  has -inf and NaN where `pow(x, -0.5)` has +inf and +0.0). The kernel
+  computes `pow` for a scalar of the device loop, whatever its value.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      q = 0.5 * (tile.begin + 1)
+      out[tile] = x[tile] ** q
+  ```
+
+  With one tile (`q` is 0.5) and an fp32 `x` of -0.0, 0.0, -inf and inf,
+  on a B200 with the CuTe backend and under the Pallas interpreter: the
+  kernel stores 0.0, 0.0, inf, inf where eager has -0.0, 0.0, NaN, inf,
+  and with -0.5 it stores inf, inf, 0.0, 0.0 where eager has -inf, inf,
+  NaN, 0.0. A scalar that the host function has (an argument of the
+  kernel, host arithmetic on one, a copy of either) is compared there and
+  selects eager's kernel. So does a value of the config that the loop
+  reads (a tunable that it declares, a copy of one, a number that it
+  computes from such tunables alone), compared when the kernel's code is
+  generated: that number is the double that the loop's statements
+  compute, in their order. A name that a nested loop or a branch assigns
+  again (`e = h`, then `e = e + 0.5`) holds that number in a copy made
+  ahead of the statement, in a loop or a branch that only reads the name,
+  and in a branch ahead of its own assignment. It holds no one number
+  where the power reads it inside the loop that assigns it (a `while`
+  loop too, and through a branch nested in that loop), which carries it,
+  or behind that loop or behind a branch one of whose arms assigns it:
+  the power is `pow` there, of the kernel's variable. Behind a branch
+  whose two arms assign the name it is that `pow` as well, on the
+  backends that compiled the form on `main` (under the Pallas interpreter
+  it ran; Metal's code was generated); the CuTe backend, whose compile
+  failed for every read of such a name, refuses the power.
+- Since: on `main` when this entry was added.
+- Why deferred: the device has the scalar in fp32, where a double beside
+  0.5 (0.5000000001) is 0.5. Selecting the root by the device's value
+  gives such a double the root's results, where eager computes `pow` and
+  the kernel does today. Telling the two apart takes the scalar's double in
+  device code (`float-arguments-read-as-fp32`), for every scalar that the
+  device loop computes.
+- Pinned by: `test/test_scalar_power.py` holds that a power by a scalar of
+  the device loop selects no root, and one by a name inside the loop that
+  assigns it again or behind a branch that assigned it; `test_pallas.py`
+  holds the first one's values for -0.5.
+
+## ldexp-float-exponent-power-dtype
+
+- Area: device code, the backends that compile `torch.ldexp(x, n)` with a
+  float `n` or an integer `x` (Pallas, Metal, and Triton with PyTorch
+  2.11): Inductor's lowering of the op, which PyTorch 2.11 and later have.
+  The Triton backend refuses the form with PyTorch 2.12 and later; with
+  2.11 it compiles the lowering (read from the code: no such environment
+  ran it). The CuTe backend refuses the form.
+- What is wrong: eager defines `ldexp(x, n)` as `x * pow(2.0, n)`, the power
+  in the dtype of `n` (for a 0-dim `n` under an fp64 or 16-bit `x`, in the
+  dtype the two promote to; fp32 for an integer `n`), a 16-bit power
+  rounded, and the product in the dtype the two promote to. Inductor's
+  lowering computes the power and the product in the dtype of `x` (fp32 for
+  an integer one), unrounded.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = torch.ldexp(x[tile], n[tile])
+  ```
+
+  Under the Pallas interpreter on the CPU, with `x` of 0.5: an fp32 `x` and
+  an fp16 `n` of 16 give 32768, where eager's fp16 `2.0 ** 16.0` overflows
+  and it returns inf (the same with `n[0]` for the exponent); an fp16 `x`
+  with an fp32 `n`, and a bf16 `x` with an fp16 `n`, fail when the kernel
+  runs ("Invalid dtype for `swap`. Ref dtype: float32. Value dtype:
+  float16", and "Value dtype: bfloat16" for the bf16 `x`), since eager's
+  result is fp32 and the kernel's has the dtype of `x`. Operands of one
+  dtype, an integer `n` and an integer `x` with an fp32 or integer `n` are
+  equal to eager.
+- Since: on `main` when this entry was added.
+- Why deferred: a lowering by eager's rule (the dtype of the power by the
+  dtypes and the ranks of both operands, a 16-bit power computed in fp32
+  and rounded) changes the results and the result dtypes of kernels that
+  compile today on Pallas and Metal, whose devices (TPU, MPS) were not at
+  hand to compare with eager; only the Pallas interpreter runs here.
+- Pinned by: none.
+
+## pallas-power-that-is-a-fill-with-ones
+
+- Area: the Pallas backend: a power whose result is one constant, stored
+  into a tile. Inductor lowers a power with a literal exponent of 0 or a
+  literal base of 1 to a fill with ones (`x ** 0`, `1 ** x`, `1.0 ** x`).
+- What is wrong: the kernel binds and fails when it runs.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = x[tile] ** 0
+  ```
+
+  Under the Pallas interpreter on the CPU (`HELION_PALLAS_INTERPRET=1`),
+  with an fp32 or an int32 `x` of 16 elements: "ValueError: Invalid shape
+  for `swap`. Ref shape: (16,). Expected shape: (16,). Value shape: ()."
+  The same for `1 ** x` (int32, fp32) and `1.0 ** x` (fp32). The fill
+  reads no tensor, and the generated kernel stores a value without
+  dimensions:
+
+  ```python
+  v_0 = jnp.array(1, dtype=jnp.float32)
+  out[:] = v_0
+  ```
+
+  `broadcast_value_for_store` (`helion/_compiler/pallas/codegen.py`)
+  broadcasts a stored value when its traced shape is not the tile's, and
+  the traced shape of the fill is the tile's. `torch.ones_like(v)`,
+  `torch.full_like(v, 1.0)`, `v * 0 + 1` and `v ** 0 + v` store eager's
+  values: the first two are built with their shape (`jnp.full`), the
+  others read `v`. Not run on a TPU.
+- Since: on `main` when this entry was added.
+- Why deferred: the Pallas backend has to give a value that reads no
+  tensor the shape of its tile, where it prints the constant or at every
+  store. Either changes the code that it generates for kernels that work,
+  and the interpreter is the only Pallas execution on this hardware:
+  judging the change takes a TPU.
+- Pinned by: none.
+
+## loop-scalar-exponent-out-of-range
+
+- Area: device code, a backend that compiles a float power by a scalar
+  value (the CuTe backend, and the others that share its lowering; the
+  Triton backend refuses the form with PyTorch 2.12 and later): a power
+  by a scalar that the device loop computes (`x[tile] ** tile.begin`), or
+  by an argument where the host function cannot tell whether the power is
+  reached.
+- What is wrong: eager converts a scalar exponent to the dtype of the
+  power and raises when the dtype cannot hold it ("value cannot be
+  converted to type c10::Half without overflow"). A literal exponent is
+  refused that way when the kernel is compiled, and an argument of the
+  kernel by the host function when the kernel is called, for a power that
+  the host function knows the launch to reach (every loop around it has
+  an iteration). Two powers have neither check, and the kernel converts
+  the scalar, to an infinity, and computes `pow(x, inf)`: one by a scalar
+  that the device loop computes (from a tile's bounds, or from an integer
+  argument by arithmetic written in the loop), and one by an argument
+  under a branch of the device loop or in a loop whose range the device
+  loop computes (`hl.tile(ends[i])`), where the host function cannot tell
+  before the launch whether the power is reached.
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = x[tile] ** tile.begin
+  ```
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      if x[tile].sum() > 0:
+          out[tile] = x[tile] ** p
+  ```
+
+  On a B200 with the CuTe backend and an fp16 `x` of 131,072 ones, whose
+  `tile.begin` passes 65504, the largest fp16 value: the kernel runs and
+  stores 1.0 in every element (`pow(1, inf)` past that value), where
+  eager raises for `x ** 65536`. Under the Pallas interpreter, the second
+  kernel with a bf16 `x` of 2.0 and `p = 1e39` stores inf in every
+  element, where eager raises for the power it reaches.
+- Since: on `main` when this entry was added.
+- Why deferred: device code cannot raise, and the host function has no
+  value to check before the launch, or cannot tell whether the power is
+  reached: a check for the launch raises where a branch guards the power
+  (`if p < 1000.0:`) and eager does not. Raising takes a way for a kernel
+  to report a condition to its host function after it ran, which no
+  backend has. Refusing the forms would stop kernels that compile and are
+  right while the scalar stays in the dtype's range.
+- Pinned by: `test/test_host_exponent_checks.py` holds that the host
+  function has no check for a scalar computed in the device loop and none
+  for a power under a branch or in a loop of a computed range.
+
+## triton-libdevice-flushes-subnormals
+
+- Area: Triton backend, float32 and bfloat16: `torch.rsqrt`, `torch.exp2`,
+  and the powers that are lowered to them or to `libdevice.pow`
+  (`x ** -0.5`, `2 ** x`, `x ** 0.1`, `x ** y`).
+- What is wrong: Triton compiles libdevice flush-to-zero (its
+  `enable_reflect_ftz`), which is the cause of
+  `triton-remainder-flushes-subnormals` as well: a libdevice function reads
+  a subnormal float32 operand as zero and returns zero for a subnormal
+  result. On a B200 against eager, with 11,032 operands a dtype of which
+  four are subnormal: `torch.rsqrt(x)` is inf for a positive subnormal
+  operand and -inf for a negative one, where eager has a finite value
+  (1.3043817e19 for 5.877e-39) and NaN: 4 elements at float32 and 4 at
+  bfloat16. `torch.exp2(x)` differs where the result is subnormal: 9
+  elements at float32 and 6 at bfloat16. The powers have these elements
+  too: `x ** -0.5` is the kernel of `torch.rsqrt` (4), a bfloat16 `2 ** x`
+  that of `torch.exp2` (6), and a power that calls `libdevice.pow` differs
+  for the smallest subnormal operand and for its negative (`x ** 0.1`,
+  `x ** -0.3` and `x ** y` with a tensor of 0.5 or of -0.5: 1 element;
+  `x ** y` with a tensor of 1 or of -1: 2). Float64 and fp16 results are
+  eager's, and so are the CuTe backend's.
+- Since: on `main` when this entry was added, for `torch.rsqrt` and
+  `torch.exp2`. The powers did not compile on Triton there (every power
+  that reaches `ops.pow` raised an internal error); they have these
+  elements since the commit that added this entry.
+- Why deferred: the flush is a launch option of Triton, on by default, for
+  every kernel that calls libdevice. Turning it off changes the compiled
+  code and the timing of all of them, which takes a census and timings of
+  its own, and whether Helion pins a launch option of Triton is a decision
+  about the backend. Scaling a subnormal operand around each call, as float
+  floor division does around its remainder, is a rewrite of each of these
+  lowerings with the cost that `triton-remainder-flushes-subnormals` gives.
+- Pinned by: none. `test/test_misc.py` (`test_float_powers_match_eager`)
+  takes normal operands and, under Triton's default launch, leaves an
+  element unchecked where eager's result is subnormal.
+
+## triton-16-bit-truncating-division-by-a-number
+
+- Area: Triton backend on a device that is not CUDA (an XPU),
+  `torch.div(x, n, rounding_mode="trunc")` of a float16 or bfloat16 tensor
+  by a Python number.
+- What is wrong: the generated code is one that does not compile where it
+  could be run. With `x` a float16 or a bfloat16 tensor:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = torch.div(x[tile], 7, rounding_mode="trunc")
+  ```
+
+  Inductor lowers the quotient by a number to a product with its
+  reciprocal on every device but the CPU and truncates that; the handler
+  rounds a product with a literal to the 16-bit dtype
+  (`GenerateASTFromInductor.mul`, which asks no device), and
+  `libdevice.trunc` takes float32 and float64:
+
+  ```python
+  v_0 = tl.full([], 0.14285714285714285, tl.float32)
+  v_1 = tl.cast(load * v_0, tl.float16)
+  v_2 = libdevice.trunc(v_1)
+  ```
+
+  On a CUDA device this text was `CompilationError: at 10:10: ... v_2 =
+  libdevice.trunc(v_1) ... (triton.language.float16)` for every divisor
+  tried (a B200), and a CUDA device now computes the division in float32
+  and rounds it once, as eager's CUDA kernel does
+  (`inductor_lowering._truncates_a_host_scalar_division`). That rule is
+  eager's on CUDA and applies there only, so another device keeps the text
+  above. It was not run on an XPU: none is on the machine that measured
+  this, and Intel's `libdevice.trunc` could not be read there. A tensor
+  divisor and a scalar kernel argument are lowered to a division, not to
+  this product, and a float32 or float64 product is not rounded before it
+  is truncated.
+- Since: on `main` when this entry was added.
+- Why deferred: judging a fix takes an XPU. What the division has to
+  compute there is what eager's XPU kernel computes, which is not the CUDA
+  kernel (for two float16 tensors it truncates the unrounded quotient,
+  `inductor_lowering._rounds_before_truncating`), and whether the text
+  compiles there at all depends on Intel's `libdevice.trunc`. Leaving the
+  product in float32 on every device would turn a refusal to compile into
+  a value that nobody has compared with eager.
+- Pinned by: none.
+
+## cute-operations-of-numbers-alone-are-pythons
+
+- Area: CuTe backend, a pointwise operation whose operands are all numbers
+  to the DSL when it traces the kernel: a fill (`torch.full_like(x, 7)`), a
+  Python number, a value of the config, a conversion or an operation of
+  such. No instruction of the device computes such an operation. The DSL
+  computes its arithmetic itself, in Python, on the doubles that its float
+  constants hold whatever their type; its conversion to an integer type is
+  the host's; and a `cute.math` function of a constant is computed by the
+  compiler, on the host. An operation with a tensor's elements among its
+  operands is the device's and is not affected. Where one statement can
+  say what eager computes, the backend writes it: a fill and a number
+  converted to fp16, bf16 or fp32 as the dtype holds them
+  (`handler_ops.rounded_number`, `number_operand_in_fp32`), the result of
+  each operation rounded to its dtype, a 16-bit one through fp32 with its
+  scalar in fp32, as eager's kernels compute it
+  (`number_result_in_dtype`), a
+  float remainder (`remainder_of_numbers`), a division by a zero
+  (`zero_divisor_of_numbers`) and the products of a power that eager
+  multiplies out (`product_in_a_power_of_a_number`). The forms below
+  remain.
+- What is wrong: the number is another one than eager's. `v` is a tile of
+  an fp32 tensor; measured on a B200 against CUDA eager.
+  1. A function of an fp32 or fp64 number that the device does not round
+     correctly is the host's value. `torch.rsqrt(torch.full_like(v, 5.3,
+     dtype=torch.float64))` is 0.4343722427630694, the host's
+     `1 / sqrt(x)`, eager's 0.43437224276306935. Of 528 kernels (33
+     one-operand functions of a fill in fp16, bf16, fp32 and fp64, the
+     numbers 5.3 and 0.7, stored and read by a product) 29 differ, all in
+     fp32 or fp64: `atanh`, `cosh`, `erfc`, `exp`, `rsqrt`, `sinh`, `tan`
+     and `tanh`. Of the 2,000 numbers 0.01 to 20.00, the device's `rsqrt`
+     is not the host's `1 / sqrt(x)` for 720 in fp32 and 540 in fp64. A
+     power of a number is such a function where eager calls one: a float
+     exponent that is no row of eager's table is Python's power (right in
+     the 132 kernels measured). Its row of -0.5 is form 4.
+  2. A conversion of a float fill to an integer dtype is the DSL's (18 of
+     3,824 kernels of numbers alone: each operation as a value and as a
+     divisor; fills of int32, int64, uint8, fp32 and fp64 and Python
+     numbers; operands of both signs, past 2**53 and at a dtype's bounds):
+     a float beyond the dtype's range converts as the host's C cast does
+     (`cutlass.Int32(full)`). `torch.full_like(v, 1e30).to(torch.int32)`
+     is -2**31, and 0 to int8 and uint8, which are eager's values on the
+     CPU; eager on CUDA, which the kernel was compared with, has 2**31 - 1,
+     -1 and 255.
+  3. The minimum of int32 divided by -1 (2 of the 3,824: floor and
+     truncating division by a fill, as a divisor). This one is the
+     device's: the divisor of an integer division by a tensor is a select
+     (`_nonzero_divisor`), a value of the kernel, and the device's
+     division overflows. `1.0 / torch.floor_divide(torch.full_like(v,
+     -2**31, dtype=torch.int32), torch.full_like(v, -1,
+     dtype=torch.int32)).float()` is -2147483648.0, eager's
+     -4.656612873077393e-10 (eager's quotient wraps to the minimum).
+  4. An expression of numbers with the reciprocal root of a number in an
+     fp32 or fp64 power (`x ** -0.5`) is computed as on origin/main: the
+     DSL computes the whole expression in doubles, of the fill as it is
+     written, and a store or a conversion of a value rounds the result
+     (`keeps_the_dsls_doubles`, `reciprocal_root_of_a_number`). No number
+     of such an expression is rounded. Eager's root is the device's
+     `rsqrtf`, which is not the nearest fp32 for 474 of the 2,000 numbers;
+     the compiler computes `cute.math.rsqrt` of a constant itself, as in
+     form 1; and Python's power, rounded to fp32, is the nearest.
+     `torch.full_like(v, 5.3) ** -0.5` is 0.4343722462654114, eager's
+     0.434372216463089. Of the 30 fp32 and fp64 kernels of the row (the
+     base a fill, a 0-dim tensor, a fill of a fill; stored, widened, read
+     by a product with 3.0; 5.3 and 0.7) 9 differ, all in fp32: the root
+     of 5.3 stored (3) and the root of either number widened to fp64 (6),
+     the same kernels with the same values as on origin/main. With each
+     result of the expression rounded as the other operations of numbers
+     are, the 3 widened roots of 0.7 are eager's and the 3 products of the
+     root of 5.3 are not (`(torch.full_like(v, 5.3) ** -0.5) * 3.0` is
+     then 1.303116798400879 for eager's 1.3031166791915894, which the
+     doubles' product is when the store rounds it): eager's values decide
+     for neither, and the expression keeps what it had. The expression is
+     the root's across the graphs of the kernel: the fill ahead of a
+     branch or a nested loop whose graph holds the root keeps its double
+     too. Another operation of numbers that reads a number of the
+     expression is computed with it, in doubles, as on origin/main, in
+     the same graph or in another: beside the root of
+     `base = torch.full_like(v, 0.7)`, `base * 0.3` is
+     0.20999999344348907, eager's 0.21000000834465027, where a product of
+     numbers without a root is eager's. A 16-bit root is not such an
+     expression: it is the device's, computed in fp32 and converted, and
+     is eager's. The kernels of the row that equal eager, on origin/main
+     and here: fp32 9 and 9 of 18, fp64 12 and 12 of 12 (origin/main's
+     code and its values); fp16 12 and 18 of 18, bf16 6 and 18 of 18. By
+     where the root stands against its fill (144 kernels: the same graph,
+     a branch, a nested loop, a branch in a nested loop, two graphs out,
+     the root in one arm of a branch and `base * 0.3` in the other,
+     `base * 0.3` or `base + 0.3` beside the root, `base * 0.3` ahead of
+     the root's branch; stored and times 3.0; 5.3 and 0.7): fp32 17 and 17
+     of 36, fp64 36 and 36 of 36, fp16 30 and 36 of 36, bf16 17 and 36 of
+     36. The 19 fp32 kernels that differ have origin/main's values: the
+     stored root of 5.3 (5) and 14 of the 16 with such another operation.
+- Since: on `main` when this entry was added.
+- Why deferred: the one place that gives every such operation to the
+  device is where a pointwise node loads its operands: a number that a
+  node of numbers alone reads would enter the lowering as a value of the
+  kernel, written by the bits of the number that its dtype holds, in place
+  of the rules above. That changes the text of every kernel with an
+  operation of numbers, makes an fp32 quotient of two numbers the device's
+  `/` (the documented departure of `Settings.cute_exact_division`, which
+  these quotients do not have today), takes a 64-bit bit cast for fp64,
+  and leaves form 1 to a compiler that may still compute a function of a
+  constant behind a bit cast: the compiler does for the root of form 4
+  (the base of the fp64 root of 5.3 written by its bits gave form 1's
+  0.4343722427630694), so that root needs its base as an argument of the
+  launch, which the compiler does not see. Form 2 has no defined result
+  (C leaves the conversion undefined, and eager's two devices differ).
+  Form 3 is a division that C leaves undefined.
+- Pinned by: `test/test_cute_tunable_scalar_cast.py` holds the text of a
+  function of a fill (`cute.math` of the DSL's constant) beside the host's
+  and eager's reciprocal roots, the text of an expression with the root
+  of a number in a power, in one graph and across a branch and a nested
+  loop, and the DSL's conversion of a fill beyond int32's range.
+
+## clamp-bound-not-a-python-integer
+
+- Area: compiled kernels, the Triton and the CuTe backends: `torch.clamp`,
+  `clamp_min`, `clamp_max` and `clip` of an integer tensor by a scalar
+  bound outside the tensor's dtype that the clamp call does not write as
+  an integer. That is a bound that is no Python integer where the op is
+  traced: a module constant, an integer argument of the kernel, a size
+  under dynamic shapes, a tunable, a block size, a loop value such as
+  `tile.begin`, and what host or device code computes from one of them.
+  It is also a Python integer that reaches the call another way than as
+  its text: a name bound to a literal, a size under static shapes or
+  under `hl.specialize`, what a host statement or a call computes from
+  those, and every bound of a clamp in a function that the kernel calls
+  from outside its source or in a combine function of `hl.reduce` or
+  `hl.associative_scan`. A bound that the call writes,
+  `torch.clamp_min(x[tile], -5)`, is traced as eager applies it only in
+  a kernel whose clamps of integer tensors all write their bounds and
+  that registers no tunable: one clamp of an integer tensor by a bound
+  that is not written, anywhere in the kernel, or one tunable, keeps the
+  conversion of every written bound of that kernel. On the
+  CuTe backend also a clamp of a uint64 tensor by a scalar bound below
+  zero that the trace keeps, for the elements from `2**63` up that are
+  below the bound's 64 bits.
+- What is wrong: since PyTorch 2.15 (pytorch/pytorch#193169) eager compares
+  the elements with the bound as it is: a lower bound below the dtype's
+  range, or an upper bound above it, changes no element. The lowering
+  converts the bound to the tensor's dtype first, so the bound wraps and
+  clamps elements that eager leaves alone. Each line below stands in
+  `for tile in hl.tile(x.size(0)):`; `x` holds the 256 values of uint8
+  where no dtype is named.
+
+  ```python
+  LIMIT = 300  # at module level
+  out[tile] = torch.clamp_max(x[tile], LIMIT)        # clamps at 44
+
+  doubled = high * 2  # before the loop; high: int = 150
+  out[tile] = torch.clamp_max(x[tile], doubled)      # clamps at 44
+
+  limit = hl.register_tunable("limit", IntegerFragment(1, 64, 4))
+  out[tile] = torch.clamp_min(x[tile], limit - 9)    # clamps at 251
+
+  # x uint32, hl.tile(x.size(0), block_size=4)
+  out[tile] = torch.clamp_min(x[tile], tile.begin - 5)
+
+  # x int64, high: int = 2**63 + 5
+  out[tile] = torch.clamp_max(x[tile], high)
+  ```
+
+  Triton's code, run through Triton's CPU interpreter at origin/main
+  9f249f95a, returns 211, 211 and 251 wrong elements of 256 for the first
+  three. The fourth clamps the tiles that begin at 0 and 4 from below at
+  4294967291 and 4294967295: their 8 elements are wrong. In the fifth
+  Triton types an integer argument of `2**63` or more uint64 and compares
+  the elements with it as unsigned numbers, so every negative element above
+  `5 - 2**63` becomes `5 - 2**63` where eager returns `x`; the CuTe launcher
+  refuses such an argument.
+
+  On a B200 the Triton backend returns those counts (211, 211, 251, 8 and
+  12 of 36 elements), and the CuTe backend the first four. For a signed
+  tensor the bound is converted in the same way: the second kernel with
+  the 256 values of int8 clamps at 44 on both backends, 83 wrong elements.
+
+  A Python integer that the call does not write is converted in the same
+  way (`table` has 300 entries, under static shapes; `capped` is a
+  function at module level that returns `torch.clamp_max(v, 300)`):
+
+  ```python
+  low = -5  # before the loop
+  out[tile] = torch.clamp_min(x[tile], low)             # clamps at 251
+  out[tile] = torch.clamp_max(x[tile], table.size(0))   # clamps at 44
+  high = 150 * 2  # before the loop
+  out[tile] = torch.clamp_max(x[tile], high)            # clamps at 44
+  out[tile] = capped(x[tile])                           # clamps at 44
+  ```
+
+  On a B200, at origin/main 9f249f95a and here, the Triton and the CuTe
+  backend return 251, 211, 211 and 211 wrong elements of 256; so do a size
+  that `hl.specialize` fixes, `abs(-300)` and a function from outside the
+  kernel that is passed 300 (211 each). On the Triton backend a combine
+  function of `hl.reduce` that clamps its maximum at 300 returns 44 for
+  the seven of eight rows whose maximum is larger (the CuTe backend
+  refuses a custom combine function).
+
+  A written bound keeps its conversion in a kernel that holds a clamp of
+  an integer tensor by a bound that is not written, or that registers a
+  tunable (`low: int` is -5 where the kernel runs):
+
+  ```python
+  out[0, tile] = torch.clamp_min(x[tile], -5)          # clamps at 251
+  out[1, tile] = torch.clamp_max(x[tile], low + 105)
+  ```
+
+  On a B200, at origin/main 9f249f95a and here, both backends return 251
+  wrong elements of 256 in the first row (here none in a kernel whose
+  second clamp writes 100, where origin/main has the same 251). The two
+  conversions of `torch.clamp(x[tile], low, 300)` return 44 for every
+  element, 255 wrong of 256, and eager's result for an input of 44s: a
+  written bound that was dropped beside a converted one would leave 251
+  there, so the trace does not tell the clamps of a kernel apart.
+
+  For uint64 the CuTe backend compares a bound that is not below zero
+  unsigned, which is eager's result for every element. A bound below zero
+  changes no element in eager; the CuTe backend compares the elements
+  with one that the trace keeps as signed 64-bit integers, the bound's
+  bits kept, as it did with every bound while a uint64 element was a
+  signed register: an element from `2**63` up is a negative number there.
+  On a B200, over 64 elements (0 to 31, and four times each 0, 1, 5, the
+  two values at the middle of the range, the middle plus 5, the maximum
+  minus 5 and the maximum), at origin/main 9f249f95a and here: with
+  `low: int = -5`, `torch.clamp_min(x, low)` leaves the elements below
+  `2**63`, as eager does, and replaces the ones above that are below
+  `2**64 - 5` (12 wrong), where the Triton backend, which converts the
+  bound, has 60 wrong, as both backends have for uint8.
+
+  A generated probe of one clamp a kernel (`clamp_min` or `clamp_max` of an
+  int8, uint8, uint32, int64 or uint64 tensor by one or two operators over
+  a literal, a module constant, an integer argument, a size, a tunable, a
+  block size or a tile's begin or end, in a host statement and in the
+  loop, and the other clamp forms by such bounds) holds 5,506 kernels
+  whose bound is a symbolic integer where the clamp is traced and lies
+  outside the tensor's dtype where the kernel runs, whose form eager
+  accepts (it changes no element for such a bound), and whose Triton code
+  runs in the interpreter. At origin/main 9f249f95a, 5,387 of them return
+  wrong elements; the other 119 are right because the converted bound
+  clamps nothing either. It holds 3,378 more kernels whose bound is a
+  Python integer outside the dtype that the call does not write and that
+  eager accepts: 621 by a name bound to a literal expression, 621 by a
+  size under static shapes and 571 by a size that `hl.specialize` fixes,
+  each in a host statement; 439 by a literal expression with a call or an
+  operator other than `+`, `-`, `*`, `**` and `<<`; the others by what
+  the trace computed from a size, a block size, an argument, a tunable,
+  a loop value, a float literal or a module constant. In Triton's CPU
+  interpreter at origin/main 9f249f95a, 512 of them return wrong
+  elements; for the other 2,866 the interpreter raises an
+  `OverflowError` on the constant, a Python integer outside the dtype (a
+  B200 runs such a kernel with the constant converted: the cells above).
+- Since: on `main` when this entry was added; eager changed with PyTorch
+  2.15.
+- Why deferred: the bound's range is not known where the clamp is lowered.
+  The bound is a symbolic expression of values of the launch, of the config
+  and of the device loop, and device code computes it in a type of its own:
+  an int32 expression that overflows has the bits of a negative number,
+  Triton types an integer argument by its value, and an expression of
+  tunables is folded into a constant. Three versions of a fix each closed
+  one kind of bound (host scalars capped by their value range, bounds that
+  host code computes, constants of the config), and the review of each
+  found the next kind. The general fix is a range analysis for host
+  scalars together with the widths device code computes them in: a project
+  of its own, which changes the generated code of clamps that are right
+  today (every clamp by a size or an argument whose range is not proved).
+  A Python integer that the call does not write cannot be told, where the
+  clamp is traced, from a number that tracing took at a symbol's hint
+  (`python-number-taken-at-a-hint`), whose conversion can be the bound
+  that the kernel has where it runs: only the text of the call is the
+  author's number for certain. Telling the two apart takes a record of
+  every evaluation of a symbolic value while the kernel is traced, the
+  ones that leave no guard among them, with the compiler's own set apart,
+  or the fix of that entry: a change of the tracing of scalars for every
+  backend. A written bound beside a bound that is not written keeps its
+  conversion because the pair of conversions can be right where one of
+  them alone is not, and the value can pass from one clamp to the other
+  through other ops, loops, branches and tensors that the kernel stores
+  and loads again: dropping it there takes an analysis of the kernel's
+  values, or the fix above. With a tunable, a config can give the
+  clamped tensor another dtype than the trace's
+  (`selected_tunable_types`), so the bound's place in the dtype's range
+  is not known where the clamp is traced. For uint64 a number below
+  zero can be the 64 bits of a bound of `2**63` or more that tracing
+  took at a hint or that device code computed (-5 for `2**64 - 5`): the
+  signed comparison is right for such a bound on the elements from
+  `2**63` up, and eager's rule for the number -5 is right on the ones
+  below.
+- Pinned by: the first five kernels on Triton, in
+  `test/test_clamp_bounds.py::test_a_bound_that_is_no_python_integer_is_converted`;
+  the stock lowering of a Python integer that the call does not write, in
+  `test/test_clamp_bounds.py::test_a_bound_that_the_call_does_not_write_keeps_its_lowering`
+  and `::test_a_clamp_in_a_combine_function_keeps_its_lowering`; that of
+  a written bound beside one, in
+  `::test_a_bound_that_is_not_written_keeps_every_bound_of_its_kernel`,
+  `::test_the_clamps_of_every_loop_of_a_kernel_are_looked_at_together`
+  and `::test_no_bound_is_dropped_in_a_kernel_with_a_tunable`; on the CuTe
+  backend,
+  `test/test_cute_integer_extrema.py::test_a_clamp_of_uint64_elements_by_a_number_compares_by_its_sign`
+  and `::test_a_clamp_of_other_elements_by_a_number_is_lowered_as_before`,
+  and the wrong elements themselves in
+  `test/test_cute_integer_extrema_cuda.py::test_a_clamp_of_uint64_elements_by_a_number_equals_eager`.
+
+## int-of-a-negative-symbolic-quotient-floors
+
+- Area: tracing of scalars, every backend: `int()` of a true division of
+  a symbolic integer by an integer, where the quotient is negative and no
+  integer.
+- What is wrong: Python's `int()` truncates toward zero; the kernel
+  computes the floor, which is one less. Inside
+  `for tile in hl.tile(x.size(0), block_size=4):`,
+  `out[tile] = x[tile] + int((-tile.block_size) / 3)` adds -2 where
+  Python adds -1, and `int((-tile.block_size) / 8)` adds -1 where Python
+  adds 0: Triton's code holds the constants -2 and -1 (run in Triton's
+  CPU interpreter at origin/main 9f249f95a, int32 elements). The number
+  follows the block size of the loop, 4, and not the symbol's hint, so
+  this is no form of `python-number-taken-at-a-hint`. The expression is
+  `TruncToInt(IntTrueDiv(-s, 3))` of the block size's symbol `s`, and
+  PyTorch's `ShapeEnv.simplify`
+  (`torch/fx/experimental/symbolic_shapes.py`, under the comment
+  `TruncToInt(IntTrueDiv(a,b)) == FloorDiv(a, b)`) replaces it by
+  `FloorDiv(-s, 3)` without asking for the quotient's sign.
+- Since: on `main` when this entry was added.
+- Why deferred: the rewrite is PyTorch's (2.13, 2.14 and the 2.16
+  development build have it), and `int()` and `/` of a symbolic scalar
+  are PyTorch's operations: no code of this repository builds the
+  expression or simplifies it. The fix belongs in PyTorch, as a rewrite
+  that asks for the operands' signs. Avoiding it here would mean
+  recognizing the pattern in the typing of every scalar expression before
+  PyTorch simplifies it, a change to the tracing of scalars for every
+  backend.
+- Pinned by: none.
+
+## negation-of-the-least-int16-read-wider-is-32768
+
+- Area: the Triton backend on an NVIDIA GPU, through the assembler that
+  the installed Triton ships (`ptxas`, `ptxas-blackwell`). The negation of
+  an int16 tile (`-x`, `0 - x`, `x * -1`) whose result is stored into a
+  wider tensor or shifted to the right, or that an extremum takes
+  (`torch.clamp`, `torch.maximum`, `torch.minimum`) where the assembler
+  compares in 32 bits.
+- What is wrong: eager's negation of an int16 -32768 wraps to -32768, and
+  the kernel's is +32768 where a wider value reads it. With `x` of int16
+  and `out` of int64,
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = -x[tile]
+  ```
+
+  stores 32768 for -32768 on a B200 under Triton 3.7.1 with PyTorch
+  2.13.0. So do `0 - x[tile]` and `x[tile] * -1`, and `(-x[tile]) >> 1`
+  stores 16384 for eager's -16384. `torch.where(-x[tile] > 0, 1, 0)` is
+  eager's (the comparison is compiled without the negation), and so is
+  every other value of `x` in these forms, -32767 and -1 among them, and
+  every value of an int8 and of an int32 `x`. Under Triton 3.8.0 with
+  PyTorch 2.14.1 and under Triton 3.9.0 with the nightly every cell above
+  is eager's on the B200.
+
+  The wrong step is the assembler's. The three Tritons compile the
+  negation to the same PTX, `neg.s16` and then `cvt.s64.s16` (with
+  `shr.s16` between them for the shift). For a B200 (sm_100a),
+  `ptxas-blackwell` 13.3.33 (Triton 3.8.0) and 13.4.59 (Triton 3.9.0)
+  assemble it into a sign extension from 16 bits, the negation in the
+  32-bit register, a second sign extension from 16 bits, and the
+  widening; `ptxas-blackwell` 13.1.80 (Triton 3.7.1) leaves the second
+  extension out, so the register holds +32768 when it is widened or
+  shifted. Behind `add.s16` and `sub.s16` all three extend again.
+
+  Read from the machine code, and not measured on such a GPU: below
+  sm_100 Triton 3.7.1 and 3.8.0 assemble with `ptxas` (12.8.93 and
+  12.9.86), and Triton 3.9.0 does below sm_90 (12.9.86). Both leave the
+  second extension out for an A10G (sm_86), under the three Tritons,
+  and for an H100 (sm_90a) under Triton 3.7.1 and 3.8.0; Triton 3.9.0
+  assembles for sm_90a with `ptxas-blackwell` 13.4.59, which has it.
+
+  An extremum reads the negation there too. For sm_86, Triton 3.9.0's
+  `ptxas` assembles `max.s16` and `min.s16` behind `neg.s16` into the
+  32-bit `IMNMX` of the negated register ahead of its sign extension, so
+  the extremum compares +32768; sm_90 and sm_100 compare 16-bit lanes
+  (`VIMNMX.S16x2`). The reproducer:
+
+  ```python
+  for tile in hl.tile(x.size(0)):
+      out[tile] = torch.clamp(-x[tile], -5, 7)
+  ```
+
+  of an int16 `x` is -32768 at -32768, where eager is -5. Emulating that
+  sm_86 machine code over the 65,536 int16 values, the cells that differ
+  from eager are the reproducer's one and two of
+  `torch.maximum(torch.clamp(torch.maximum(-x, -(x * 2)), max=40000),
+  -(x + 1))`: 16383 at -16384 and -16385 at 16384 (eager: 16384 and
+  -16384). CI's A10G job (Triton 3.9.0+gitb7ddcf86, PyTorch
+  2.17.0.dev20261208) fails the int16 case of the test that holds both;
+  the same test is eager's on a B200 under Triton 3.9.0 with PyTorch 2.16
+  and with that nightly.
+- Since: on `main` when this entry was added. Measured at `1b187725a` on
+  a B200 for the forms of the negation stored wider: wrong under Triton
+  3.7.1 with PyTorch 2.13.0, eager's under Triton 3.8.0 with PyTorch
+  2.14.1 and under Triton 3.9.0 with the nightly. For sm_86 and sm_90 it
+  is read from the machine code that each Triton's assembler writes for
+  the same PTX; it is not measured on an A10G or an H100. Of the two
+  extremum forms, the reproducer's Triton code is the same at upstream
+  main `dc131531b`; there the clamp of the second keeps its bound,
+  converted to the int16 -25536, which makes 65,535 of the 65,536 cells
+  other than eager's on every device (emulated; the sm_86 machine code
+  computes that code's own int16 values there).
+- Why deferred: the wrong step is NVIDIA's assembler, below Helion and
+  below Triton's compiler. Every form of an int16 negation that was
+  tried (the unary minus, zero less the value, the product with -1, the
+  negation in int32 converted back) is folded by LLVM to
+  `sub i16 0, x` and printed as `neg.s16`, so another form of the
+  negation does not write around it. What is left is to change the
+  generated code of every int16 negation that is read wider, by a
+  statement the compiler cannot fold away, which changes kernels that
+  are right under the newer assemblers and takes a device of each
+  architecture to judge.
+- Pinned by: none on the CPU: the PTX is the same under the builds that
+  are right and the one that is wrong, and only a device shows the
+  number. `test/test_misc.py`,
+  `test_integer_clamp_by_literals_outside_the_dtype_equals_eager`,
+  launches the extremum's reproducer once and, where the device returns
+  -32768 for it, holds the three int16 cells above to eager's number or
+  to this entry's.
+
+## pallas-16-bit-power-computed-on-16-bit-lanes
+
+- Area: the Pallas backend on a real TPU: `torch.pow` and `**` of a
+  float16 or bfloat16 tensor by a float exponent, which is a `pow` of
+  eager's table (no root, reciprocal or product). Pallas emits
+  `jnp.power` of the 16-bit operands, and the power is made on 16-bit
+  lanes; the rule that computes a 16-bit operation in fp32 and rounds it
+  once covers Triton and CuTe, not Pallas.
+- What is wrong: with `x` a bfloat16 tensor and, inside
+  `for tile in hl.tile(x.size(0)):`,
+
+  ```python
+  out[tile] = x[tile] ** 0.501
+  ```
+
+  (`jnp.power(v, jnp.array(0.501, dtype=jnp.bfloat16))`; 0.501 is 0.5 in
+  bfloat16) CI's TPU job gives 2**32, 4.295e9, at 2e19, where the root is
+  4.47e9: 3.76e-2 relative. That number is what a logarithm taken in
+  bfloat16 gives: log2(2e19), 64.12, is 64.0 in bfloat16 (its spacing is
+  0.5 there), and 0.5 * 64 = 32. The other seven operands of that row
+  were within 1e-2 there; the power by -0.4999 (-0.5 in bfloat16), which
+  the test checks next, was not reached. The interpreter is within 1e-2
+  for every one of them. float16 was not measured on a TPU.
+- Since: on `main` when this entry was added: the same `jnp.power` of
+  bfloat16 operands is rendered at upstream main `dc131531b`.
+- Why deferred: the fix is a few lines:
+  `create_fp16_to_fp32_fallback_lowering` returns the operation unchanged
+  under Pallas, and `_fp32_power` would
+  leave the power out of that exception (fp32 operands, one rounding, as
+  on Triton and CuTe). The exception is a choice of "[Pallas] Skip fp32
+  fallback for unary transcendentals on TPU" (#2268): Mosaic computes
+  16-bit transcendentals natively, and the fp32 round trip doubles each
+  element's VMEM working set. So the fix changes the generated code, the
+  timing and the memory of every 16-bit power on a TPU, and only a TPU
+  can judge it: Pallas's interpreter already computes this power within
+  1e-2 at both trees, so no CPU test tells the fixed code from today's.
+- Pinned by: `test/test_pallas.py`,
+  `test_scalar_exponent_powers_follow_eagers_table`, whose two bfloat16
+  rows take a tolerance of 1e-1 on a real TPU and 1e-2 under the
+  interpreter.
 
 ## triton-explicit-range-scans-lose-the-logical-lane-domain
 

@@ -156,12 +156,10 @@ edit as well until its point is autotuned again.
   square root on both backends and in Inductor's kernel, off by more than
   half an ulp in one direction over ranges of its argument, which an exact
   variance no longer offsets; in fp64 it measured within an fp64 ulp on
-  both backends, while `torch.sqrt` of an fp64 value does not compile on
-  Triton, whose `tl.sqrt_rn` takes fp32 only). Store a NaN sum for a block
-  that holds an infinity or a NaN, so that its channel's statistics are NaN
-  as the recurrence returns them, and give a block without elements a zero
-  weight and a guarded quotient
-  (`kernels/var_mean_mean_5a1b8c788e4b.py`; with masked loads
+  both backends). Store a NaN sum for a block that holds an infinity or a
+  NaN, so that its channel's statistics are NaN as the recurrence returns
+  them, and give a block without elements a zero weight and a guarded
+  quotient (`kernels/var_mean_mean_5a1b8c788e4b.py`; with masked loads
   `kernels/var_mean_mean_e790938418f4.py`; with index math
   `kernels/var_mean_var_mean_5cc92f5d49c1.py`;
   `test/test_better_benchmark_statistics.py` holds each kernel to the

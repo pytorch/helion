@@ -970,6 +970,21 @@ class CuteDeviceFunctionState:
         # its K loop (``cute_mma``): the MMA lowering types them (fp32, or
         # int32 for int8 operands), so a K-loop carry keeps them as emitted.
         self.mma_result_vars: set[str] = set()
+        # A constant of the config and the float dtype it is rounded to
+        # (``e_fp16``) -> the name that the kernel's preamble binds to the
+        # rounded number (``handler_ops.config_constant_in_dtype``).
+        self.rounded_constants: dict[str, str] = {}
+        # A node of the device graphs -> whether everything that it reads
+        # is a number when the kernel is traced
+        # (``handler_ops.reads_numbers_alone``): each node is asked once.
+        self.numbers_alone: dict[Node, bool] = {}
+        # A node -> whether a reciprocal root of a number in a power is
+        # among the numbers that it is computed from, and the numbers of
+        # the device function's graphs in an expression with such a root,
+        # which are left as the DSL computes them
+        # (``handler_ops.keeps_the_dsls_doubles``).
+        self.holds_a_root: dict[Node, bool] = {}
+        self.root_expressions: frozenset[Node] | None = None
         self.signed_byte_packets: dict[Node, SignedBytePacket] = {}
         # The load_eviction_policies slot each load node took
         # (``memory_ops._cute_load_eviction_slot``): a load lowered again (a

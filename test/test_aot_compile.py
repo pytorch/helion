@@ -428,10 +428,44 @@ def _aot_prefetch_copy(w: torch.Tensor, wp: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(
+    static_shapes=True,
+    config=helion.Config(block_sizes=[64], num_warps=4, num_stages=1),
+)
+def _aot_add_integer_fill(x: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + torch.full([tile], 3, dtype=torch.int32)
+    return out
+
+
 @onlyBackends(["triton", "cute"])
 @skipIfCute(_TRITON_RUNTIME_EMBEDDING)
 @onlyOn(["cuda", "xpu"])
 class TestAOTStandaloneRuntime(RefEagerTestDisabled, TestCase):
+    def test_device_helpers_are_inlined(self) -> None:
+        """A kernel that calls a device helper of Helion (an integer fill)
+        compiles to a file without a Helion import: the helpers are inlined
+        as ``to_code``'s Helion-free output inlines them.  A helper other
+        than ``device_error`` was refused as unsupported."""
+        x = torch.randn(64, device=DEVICE)
+        code = _aot_add_integer_fill.bind((x,)).to_triton_code()
+        self.assertIn("helion_triton_helpers.integer_full(", code)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = generate_standalone_file(
+                "_aot_add_integer_fill", [code], "", Path(tmp)
+            )
+            source = path.read_text()
+            self.assertNotIn("import helion", source)
+            self.assertNotIn("from helion", source)
+            self.assertEqual(source.count("def _define_helion_triton_helpers("), 1)
+            name = "_helion_aot_device_helpers_test"
+            spec = importlib.util.spec_from_file_location(name, path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            torch.testing.assert_close(module._aot_add_integer_fill(x), x + 3)
+
     def test_multiple_configs_share_and_execute_canonical_runtime(self) -> None:
         heuristic = "def key_add(*args):\n    return 0\n"
         with tempfile.TemporaryDirectory() as tmp:

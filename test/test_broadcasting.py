@@ -136,6 +136,52 @@ class TestBroadcasting(RefEagerTestBase, TestCase):
         code, out = code_and_output(fn, args, block_sizes=[16, 16])
         torch.testing.assert_close(out, sum(args))
 
+    @skipIfPallas(
+        "Pallas takes no slice such as x[r, 0:1] beside a tile, in a plain sum either"
+    )
+    def test_broadcast_operands_of_addcmul_addcdiv_and_shifts(self):
+        # An operand that broadcasts along one of the two tile dimensions:
+        # PyTorch infers the result of these operations with a function
+        # that expands the operands itself, which failed in the trace of
+        # the device function (test_traced_broadcast_operands.py).
+        @helion.kernel
+        def scaled(x, y, w):
+            out = torch.empty([4, *y.shape], dtype=y.dtype, device=y.device)
+            for r, c in hl.tile(y.size()):
+                out[0, r, c] = torch.addcmul(y[r, c], x[r, 0:1], y[r, c])
+                out[1, r, c] = torch.addcmul(x[r, 0:1], y[r, c], x[r, c], value=0.5)
+                out[2, r, c] = torch.addcmul(y[r, c], x[r, c], w[()])
+                out[3, r, c] = torch.addcdiv(y[r, c], x[r, c], y[0:1, c], value=0.5)
+            return out
+
+        @helion.kernel
+        def shifted(i, j):
+            out = torch.empty([2, *i.shape], dtype=i.dtype, device=i.device)
+            for r, c in hl.tile(i.size()):
+                out[0, r, c] = i[r, c] >> j[r, 0:1]
+                out[1, r, c] = i[r, c] << j[0:1, c]
+            return out
+
+        x = torch.randn(96, 200, device=DEVICE)
+        y = torch.randn(96, 200, device=DEVICE) + 3.0
+        w = torch.tensor(0.75, device=DEVICE)
+        _, out = code_and_output(scaled, (x, y, w))
+        torch.testing.assert_close(
+            out,
+            torch.stack(
+                [
+                    torch.addcmul(y, x[:, 0:1], y),
+                    torch.addcmul(x[:, 0:1], y, x, value=0.5),
+                    torch.addcmul(y, x, w),
+                    torch.addcdiv(y, x, y[0:1, :], value=0.5),
+                ]
+            ),
+        )
+        i = torch.randint(-1000, 1000, (96, 200), device=DEVICE, dtype=torch.int32)
+        j = torch.randint(0, 8, (96, 200), device=DEVICE, dtype=torch.int32)
+        _, out = code_and_output(shifted, (i, j))
+        torch.testing.assert_close(out, torch.stack([i >> j[:, 0:1], i << j[0:1, :]]))
+
     @patch.object(_compat, "_supports_tensor_descriptor", lambda: False)
     @skipIfTileIR("TileIR does not support block_ptr indexing")
     @skipIfXPU("Type promotion issue on XPU backend")

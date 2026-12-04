@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 import tempfile
+import types
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -23,8 +24,13 @@ from helion._testing import cpu_render_target
 from helion._testing import onlyBackends
 from helion._testing import skipIfCute
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfRefEagerMark
 from helion._testing import skipUnlessPallas
+from helion._testing.cpu_generated_code import bind_on_cpu
+from helion._testing.cpu_generated_code import run_on_cpu
 from helion._testing.standalone import run_add_without_helion
+from helion._testing.standalone import run_without_helion
+from helion._testing.triton_codegen import cpu_codegen as cpu_codegen
 import helion.language as hl
 from helion.runtime.settings import _get_backend
 
@@ -105,6 +111,38 @@ def _write(tmp: str, code: str) -> str:
     path = Path(tmp) / "generated.py"
     path.write_text(code)
     return str(path)
+
+
+@helion.kernel(config=helion.Config(block_sizes=[32]), static_shapes=True)
+def row_max_plus_integer_fill(x: torch.Tensor) -> torch.Tensor:
+    """A row maximum and an integer fill: in a Triton kernel each calls a
+    device helper of ``helion.runtime.triton.helpers``."""
+    out = torch.empty([x.size(0)], dtype=x.dtype, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        steps = torch.full([tile], 3, dtype=torch.int32)
+        out[tile] = torch.amax(x[tile, :], dim=1) + steps
+    return out
+
+
+@pytest.mark.cpu_only
+@skipIfRefEagerMark("binds a kernel, which ref mode does not")
+@onlyBackends(["triton"])
+def test_inlined_device_helpers_run_in_the_interpreter(
+    cpu_codegen: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a GPU.  Triton's CPU interpreter runs a function with its
+    module's names and no enclosing function's: the kernel finds the helpers'
+    module, and ``max_propagate_nan`` the two functions of that module it
+    calls."""
+    x = torch.randn([64, 16])
+    x[5, 3] = float("nan")
+    bound = bind_on_cpu("triton", row_max_plus_integer_fill.fn, (x,))
+    code = bound.to_code(bound.config_spec.default_config(), options=_FREE)
+    assert "helion_triton_helpers.max_propagate_nan(" in code
+    assert "import helion" not in code and "from helion" not in code
+    out = run_on_cpu("triton", code, (x,), tmp_path, monkeypatch)
+    assert isinstance(out, torch.Tensor)
+    torch.testing.assert_close(out, torch.amax(x, dim=1) + 3, equal_nan=True)
 
 
 def _import_code(code: str, name: str, tmp: str) -> Any:
@@ -239,6 +277,49 @@ class TestToCodeTriton(TestCase):
         )
         self.assertIn("_default_launcher = helion.runtime.default_launcher", code)
         self.assertIn("def add(", code)
+        # No device helper is called, and none is inlined.
+        self.assertNotIn("helion_triton_helpers", code)
+
+    def test_device_helpers_are_inlined(self) -> None:
+        """The kernel calls ``helion_triton_helpers.integer_full`` and
+        ``max_propagate_nan``.  The module that the file defines holds them:
+        a Helion-free export inlined ``device_error`` alone and refused a
+        kernel that names another helper."""
+        x = torch.randn([64, 16], device=DEVICE)
+        x[5, 3] = float("nan")
+        code = row_max_plus_integer_fill.bind((x,)).to_code(options=_FREE)
+        self.assertIn("helion_triton_helpers.integer_full(", code)
+        self.assertIn("helion_triton_helpers.max_propagate_nan(", code)
+        self.assertNotIn("import helion", code)
+        self.assertNotIn("from helion", code)
+        self.assertEqual(code.count("def _define_helion_triton_helpers("), 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            name = "device_helpers_standalone_test"
+            mod = _import_code(code, name, tmp)
+            try:
+                # A Triton kernel may name a module among its globals, and
+                # the helpers' own names stay out of the file's.
+                self.assertIs(type(mod.helion_triton_helpers), types.ModuleType)
+                self.assertFalse(hasattr(mod, "integer_full"))
+                self.assertFalse(hasattr(mod, "_promote_to_32_bits"))
+                self.assertFalse(hasattr(mod, "_define_helion_triton_helpers"))
+                torch.testing.assert_close(
+                    mod.row_max_plus_integer_fill(x),
+                    torch.amax(x, dim=1) + 3,
+                    equal_nan=True,
+                )
+            finally:
+                sys.modules.pop(name, None)
+
+    @pytest.mark.slow  # spawns an interpreter
+    def test_device_helpers_run_without_helion(self) -> None:
+        """The same export in an interpreter in which ``helion`` cannot be
+        imported."""
+        x = torch.randn([64, 16], device=DEVICE)
+        x[5, 3] = float("nan")
+        code = row_max_plus_integer_fill.bind((x,)).to_code(options=_FREE)
+        out = run_without_helion(code, "row_max_plus_integer_fill", (x,))
+        torch.testing.assert_close(out, torch.amax(x, dim=1) + 3, equal_nan=True)
 
     def test_host_code_calls_functions_of_helion(self) -> None:
         """A kernel's host code may call ``helion.cdiv`` and

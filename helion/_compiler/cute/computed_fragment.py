@@ -44,6 +44,7 @@ from ..inductor_lowering import PointwiseLowering
 from ..inductor_lowering import ReductionLowering
 from ..inductor_lowering import SympyExprLowering
 from ..inductor_lowering import install_inductor_kernel_handlers
+from ..inductor_lowering import opmath_scalar_dtype
 from . import target_facts
 from .analysis.gathered_bf16_mma import gathered_phase_region
 from .atomic_consumer_fusion import AtomicConsumerRegion
@@ -74,7 +75,9 @@ from .gathered_launch import gathered_launch_compatible
 from .gathered_page_finalization import emit_direct_gathered_page
 from .gathered_softmax import emit_gathered_softmax_preamble
 from .gathered_softmax import gathered_softmax_page
-from .handler_ops import integer_to_float_expr
+from .handler_ops import conversion_by_source_expr
+from .handler_ops import converted_scalar
+from .handler_ops import scalar_read_dtype
 from .handler_ops import scalar_value_dtype
 from .launch_shape import LINEAR_THREAD
 from .local_atomic import local_atomic_allocations
@@ -138,7 +141,17 @@ class FragmentOps(GenerateASTFromInductor):
         node, value = self.inputs[name]
         fake = node.meta["val"]
         if not isinstance(fake, torch.Tensor):
-            return self._lift(expr_from_string(value.read(())))
+            operand = expr_from_string(value.read(()))
+            if (
+                isinstance(fake, (torch.SymInt, int))
+                and not isinstance(fake, bool)
+                and opmath_scalar_dtype(V.current_node) is not None
+            ):
+                # An integer would take the 16-bit operand's type: the cast
+                # of the pointwise lowering's operands (``input_asts``).
+                backend = CompileEnvironment.current().backend
+                operand = backend.scalar_integer_operand_ast(operand)
+            return self._lift(operand)
         assert isinstance(fake, torch.Tensor)
         # The inner function indexes the layout saved when it was lowered.
         # A later _mask_to can replace that input with a contiguous fake value;
@@ -232,13 +245,18 @@ class FragmentOps(GenerateASTFromInductor):
         # The parent handler's FP8 byte decoder belongs to ordinary raw-byte
         # global loads; applying it to a typed Float8 register corrupts its bits.
         # An integer or a bool still becomes a float as in the pointwise
-        # lowering, where MLIR could fold an 8-bit float conversion into it.
+        # lowering, where MLIR could fold an 8-bit float conversion into it,
+        # and a constant of the config a 16-bit float as a tensor holds it
+        # (the divisor of a truncating quotient its fp32 number).
         x_ast = self._to_ast(x)
-        converted = integer_to_float_expr(
-            x_ast, dtype, src_dtype, self.cg.device_function
+        converted = converted_scalar(
+            x_ast, scalar_read_dtype(dtype), src_dtype, self.cg.device_function
         )
         if converted is not None:
             return self._lift(converted)
+        by_source = conversion_by_source_expr(x_ast, dtype, src_dtype)
+        if by_source is not None:
+            return self._lift(by_source)
         return self._lift(self._create_cast_expr(x_ast, dtype))
 
     def index_expr(self, expr: sympy.Expr, dtype: torch.dtype) -> str:
@@ -1081,6 +1099,7 @@ class FragmentCompiler(
                     if isinstance(value, Fragment)
                     else scalar_value_dtype(value),
                     fake.dtype,
+                    fill=True,
                 ),
                 dependencies=(value,) if isinstance(value, Fragment) else (),
                 logical_domain=(

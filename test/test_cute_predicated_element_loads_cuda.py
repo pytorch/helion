@@ -280,7 +280,8 @@ def test_gather_through_a_loaded_index_matches_eager(
 
 # A constant within an fp32 rounding of a tie of the half type: one value
 # rounded once, as the DSL casts a Python float, another through fp32, as
-# eager PyTorch rounds it.
+# older versions of eager PyTorch round it.  The fill is written as the
+# value that the installed eager holds.
 @pytest.mark.parametrize(
     ("dtype", "fill"),
     [
@@ -289,13 +290,14 @@ def test_gather_through_a_loaded_index_matches_eager(
     ],
     ids=["bf16", "fp16"],
 )
-def test_half_fill_near_a_rounding_tie_stores_what_the_select_did(
+def test_half_fill_near_a_rounding_tie_stores_eagers_fill(
     dtype: torch.dtype, fill: float
 ) -> None:
-    """The masked-off elements hold what the kernel without the knob
-    stores, bit for bit (its select's cast of the constant, one unit in the
-    last place above eager PyTorch's value): the fill of such a constant
-    is not folded into the load."""
+    """The masked-off elements hold eager PyTorch's fill, bit for bit, with
+    the knob and without it.  Where eager converts through fp32, the DSL's
+    cast of the constant is one unit in the last place above it; the fill's
+    statement holds the value eager holds, which the select casts and the
+    load folds alike."""
     x = _image((6, 37), dtype, specials=False)
     index = torch.tensor(
         [0, -1, 5, 40, 36, 37, 3, -7], dtype=torch.int32, device=DEVICE
@@ -307,10 +309,12 @@ def test_half_fill_near_a_rounding_tie_stores_what_the_select_did(
     }
     inside = (index >= 0) & (index < 37)
     expected = gathered_or_fill_reference(x, index, fill)
-    for knobs, actual in outputs.items():
-        assert torch.equal(_bits(actual), _bits(outputs["off"])), knobs
-        assert torch.equal(_bits(actual[:, inside]), _bits(expected[:, inside])), knobs
     assert not inside.all()
+    assert (
+        expected[0, ~inside][0].item() == torch.full([2], fill, dtype=dtype)[0].item()
+    )
+    for knobs, actual in outputs.items():
+        assert torch.equal(_bits(actual), _bits(expected)), knobs
 
 
 def test_mask_over_another_lane_keeps_the_gathered_bound() -> None:

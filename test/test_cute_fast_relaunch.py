@@ -39,6 +39,17 @@ def _make_add_pair() -> helion.Kernel:
     return add_pair
 
 
+def _make_add_int() -> helion.Kernel:
+    @helion.kernel(static_shapes=True, config=helion.Config(block_sizes=[64]))
+    def add_int(x: torch.Tensor, n: int) -> torch.Tensor:
+        out = torch.empty_like(x)
+        for tile in hl.tile(x.size(0)):
+            out[tile] = x[tile] + n
+        return out
+
+    return add_int
+
+
 def _cute_kernel(bound: helion.runtime.kernel.BoundKernel) -> object:
     """The ``@cute.kernel`` object of a compiled bound kernel."""
     run = bound._run
@@ -237,6 +248,50 @@ class TestCuteFastRelaunch(RefEagerTestDisabled, TestCase):
         self.assertEqual(len(contexts), 1)
         self.assertNotEqual(contexts[0], 0)
         torch.testing.assert_close(out, x + y)
+
+    def test_an_int_that_does_not_fit_in_int64_raises_on_every_wrapper(self) -> None:
+        """The wrapper takes a runtime int as ``cutlass.Int64``.  For an int
+        in [2**63, 2**64) the TVM-FFI function of a fresh compile raised
+        TypeError ("Mismatched type on argument"), and the plain C-API
+        function that a wrapper reloaded from the on-disk cache is packed it
+        without a check: 2**63 reached the kernel as -2**63, and
+        ``x + 2**63`` was ``x - 2**63``.  The launcher refuses the int before
+        either, naming the kernel and its parameter."""
+        add_int = _make_add_int()
+        x = torch.zeros(256, device=DEVICE)
+
+        def refused() -> None:
+            for n in (2**63, 2**64 - 1, -(2**63) - 1):
+                with self.assertRaisesRegex(
+                    OverflowError,
+                    rf"argument `n` of the CuTe kernel \w+ is {n}, which does not fit",
+                ):
+                    add_int(x, n)
+            # The edge of int64 launches.
+            torch.testing.assert_close(add_int(x, 2**63 - 1), x + (2**63 - 1))
+
+        with (
+            tempfile.TemporaryDirectory() as cache_dir,
+            patch.dict(os.environ, {"CUTE_DSL_CACHE_DIR": cache_dir}),
+        ):
+            torch.testing.assert_close(add_int(x, 3), x + 3)
+            cute_kernel = cast("Any", _cute_kernel(add_int.bind((x, 3))))
+            (compiled,) = cute_kernel._helion_cute_compiled_launchers.values()
+            with self.subTest(wrapper="compiled in this process"):
+                self.assertTrue(is_tvm_ffi_compiled_function(compiled._compiled))
+                refused()
+                self.assertEqual(len(cute_kernel._helion_cute_compiled_launchers), 1)
+            # Forget the compiled launcher, the fast relaunch and the last
+            # launch: the next launch reloads the persisted module, as a
+            # later process does.
+            cute_kernel._helion_cute_compiled_launchers.clear()
+            cute_kernel._helion_cute_fastpath = None
+            cute_kernel._helion_cute_last_launch_cache = None
+            torch.testing.assert_close(add_int(x, 5), x + 5)
+            (compiled,) = cute_kernel._helion_cute_compiled_launchers.values()
+            with self.subTest(wrapper="reloaded from the disk cache"):
+                self.assertFalse(is_tvm_ffi_compiled_function(compiled._compiled))
+                refused()
 
     def test_fast_relaunch_finds_a_cuda_context_on_every_launch(self) -> None:
         """A kernel launched on the main thread and relaunched on a new thread

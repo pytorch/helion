@@ -84,7 +84,7 @@ def run_scalar_threads(source: str, inputs: tuple[object, ...]) -> object:
             ),
         ),
         "_default_cute_launcher": launcher,
-        "_cute_join_cast": lambda value, like: value,
+        "_cute_join_cast": lambda value, like, exact=False: value,
     }
     exec(compile(tree, "<generated CuTe>", "exec"), scope)
     wrapper = next(

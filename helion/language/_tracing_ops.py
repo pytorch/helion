@@ -726,8 +726,10 @@ def _(value: _T) -> _T:
     if isinstance(value, torch.SymFloat):
         shape_env = CompileEnvironment.current().shape_env
         with shape_env.ignore_fresh_unbacked_symbols():
-            # pyrefly: ignore [bad-return]
-            return shape_env.create_unbacked_symfloat()
+            copy = shape_env.create_unbacked_symfloat()
+        HostFunction.current().compiler_state.float_copies[copy._sympy_()] = value
+        # pyrefly: ignore [bad-return]
+        return copy
     if isinstance(value, (int, float, bool)) or value is None:
         # pyrefly: ignore [bad-return]
         return value

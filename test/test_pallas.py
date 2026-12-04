@@ -1586,6 +1586,47 @@ class TestPallas(TestCase):
             ):
                 code_and_output(kernel, (x, *scalars), block_sizes=[8])
 
+    def test_float_floor_division_keeps_inductors_lowering(self) -> None:
+        # Eager's algorithm divides the dividend less its remainder, and XLA
+        # compiles a division by a constant as a product with its
+        # reciprocal: ``-1469924.75 // 0.1`` came out one below eager's
+        # -14699248 that way, where the floor of the quotient is right.
+        # KNOWN_GAPS.md, float-floor-division-on-pallas-tileir-flydsl.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def floor_divided(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size()):
+                out[tile] = x[tile] // 0.1
+            return out
+
+        # Quotients with no whole number near them.
+        x = torch.full((8, 128), 2.55, device=DEVICE, dtype=torch.float32)
+        code, result = code_and_output(floor_divided, (x,), block_sizes=[8, 128])
+        self.assertIn("jnp.floor(", code)
+        self.assertNotIn("jnp.fmod(", code)
+        torch.testing.assert_close(result, x // 0.1)
+
+    def test_a_16_bit_difference_of_elements_scaled_by_an_argument(self) -> None:
+        # Inductor promotes the 0-dim elements with the scalar argument, a
+        # 0-dim fp32 value: the fp32 difference is rounded to the tensor's
+        # dtype (the store refused an fp32 value for a bf16 tensor).
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def scaled_difference(
+            x: torch.Tensor, y: torch.Tensor, scale: float
+        ) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for i in hl.grid(x.size(0)):
+                out[i] = torch.sub(x[i], y[i], alpha=scale)
+            return out
+
+        x = torch.randn(64, device=DEVICE, dtype=torch.bfloat16)
+        y = torch.randn(64, device=DEVICE, dtype=torch.bfloat16)
+        _code, result = code_and_output(scaled_difference, (x, y, 0.5))
+        self.assertEqual(result.dtype, torch.bfloat16)
+        # Half a bf16 value and its difference from another are exact in fp32.
+        expected = (x.float() - 0.5 * y.float()).to(torch.bfloat16)
+        torch.testing.assert_close(result.cpu(), expected.cpu(), rtol=0, atol=0)
+
     def test_rsqrt_uses_native_lax_op(self) -> None:
         @helion.kernel(backend="pallas", static_shapes=True)
         def rsqrt_kernel(x: torch.Tensor) -> torch.Tensor:
@@ -1599,6 +1640,374 @@ class TestPallas(TestCase):
         torch.testing.assert_close(result, torch.rsqrt(x))
         self.assertIn("lax.rsqrt", code)
         self.assertNotIn("jnp.sqrt", code)
+
+    def test_scalar_exponent_powers_follow_eagers_table(self) -> None:
+        """Eager picks a kernel by a scalar exponent: rsqrt for -0.5 and
+        ``1 / (x * x)`` for -2, which are not ``pow`` of that exponent at a
+        zero, at -inf and where the square overflows.  An exponent that is
+        no -0.5 until it is rounded (a float argument in fp32, a literal in
+        bf16) is a ``pow``."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def powers(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty([3, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**-0.5
+                out[1, tile] = v**-2
+                out[2, tile] = v**p
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def rounded(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**0.501
+                out[1, tile] = v**-0.4999
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def copied(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                q = p
+                out[0, tile] = x[tile] ** q
+                out[1, tile] = x[tile] ** (p * (tile.begin + 1))
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def beyond_fp32(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** 1e39
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def zero_and_half(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**1e-50
+                out[1, tile] = v**0.5
+            return out
+
+        inf, nan = math.inf, math.nan
+        operands = [-0.0, 0.0, -inf, inf, nan, 4.0, 0.25, 2e19]
+        rsqrt = [-inf, inf, nan, 0.0, nan, 0.5, 2.0, 2.2360679e-10]
+        pow_of_minus_half = [inf, inf, 0.0, 0.0, nan, 0.5, 2.0, 2.2360679e-10]
+        pow_of_half = [0.0, 0.0, inf, inf, nan, 2.0, 0.5, 4.4721359e9]
+        reciprocal_of_square = [inf, inf, 0.0, 0.0, nan, 0.0625, 16.0, 0.0]
+
+        # A real TPU's ``pow`` loses accuracy as ``|p * log(x)|`` grows:
+        # 1.24e-6 relative at 2e19 ** -0.5 (``|p * log(x)|`` about 22) in
+        # CI's TPU job, about what ``exp(p * log(x))`` in fp32 loses there.
+        pow_rtol = 1e-6 if is_pallas_interpret() else 4e-6
+
+        def check(row: torch.Tensor, expected: list[float], rtol: float) -> None:
+            want = torch.tensor(expected, dtype=row.dtype)
+            got = row[: len(expected)].cpu()
+            torch.testing.assert_close(got, want, rtol=rtol, atol=0, equal_nan=True)
+            # assert_close takes -0.0 for +0.0.
+            self.assertEqual(
+                torch.signbit(got)[~want.isnan()].tolist(),
+                torch.signbit(want)[~want.isnan()].tolist(),
+            )
+
+        x = torch.ones(128, device=DEVICE, dtype=torch.float32)
+        x[: len(operands)] = torch.tensor(operands)
+        _code, result = code_and_output(powers, (x, -0.5), block_sizes=[128])
+        check(result[0], rsqrt, 1e-6)
+        check(result[1], reciprocal_of_square, 1e-6)
+        check(result[2], rsqrt, 1e-6)
+        # The host compares the double: -0.5000000001 is -0.5 in fp32.
+        _code, result = code_and_output(powers, (x, -0.5000000001), block_sizes=[128])
+        check(result[2], pow_of_minus_half, pow_rtol)
+        # A copy of the argument made in the device loop is the argument.  A
+        # scalar that the device loop computes (the argument times 1, with
+        # one tile) is fp32 there and selects no root: a pow for the double
+        # beside -0.5, as eager has, and for -0.5 itself, as it was.
+        _code, result = code_and_output(copied, (x, -0.5), block_sizes=[128])
+        check(result[0], rsqrt, 1e-6)
+        check(result[1], pow_of_minus_half, pow_rtol)
+        _code, result = code_and_output(copied, (x, -0.5000000001), block_sizes=[128])
+        check(result[0], pow_of_minus_half, pow_rtol)
+        check(result[1], pow_of_minus_half, pow_rtol)
+
+        _code, result = code_and_output(
+            rounded, (x.to(torch.bfloat16),), block_sizes=[128]
+        )
+        # ``jnp.power`` of bf16 operands, as at upstream main.  A real TPU
+        # takes the logarithm in bf16: log2(2e19), 64.1, is 64 there, so the
+        # root of 2e19 is 2**32 for 4.47e9, 3.76e-2 relative (CI's TPU job;
+        # KNOWN_GAPS.md, pallas-16-bit-power-computed-on-16-bit-lanes).
+        bf16_rtol = 1e-2 if is_pallas_interpret() else 1e-1
+        check(result[0], pow_of_half, bf16_rtol)
+        check(result[1], pow_of_minus_half, bf16_rtol)
+
+        # The table is that of eager's CUDA kernel.  On another device an
+        # fp16 power has no kernel but pow (eager's CPU kernel): -0.5 is no
+        # rsqrt, as a literal or as an argument, and -2 is the product of
+        # two reciprocals, as it was, where the square of 300 overflows.  The
+        # fp16 kernels run under the interpreter only: a real TPU's Mosaic
+        # loads no float16 vector ("Invalid vector type for load" at the load
+        # of ``x``, which these kernels make at upstream main too).
+        narrow = torch.ones(128, device=DEVICE, dtype=torch.float16)
+        narrow[:8] = torch.tensor([-0.0, 0.0, -inf, inf, nan, 4.0, 0.25, 300.0])
+        minus_half = [inf, inf, 0.0, 0.0, nan, 0.5, 2.0, 0.057735]
+        if is_pallas_interpret():
+            _code, result = code_and_output(powers, (narrow, -0.5), block_sizes=[128])
+            check(result[0], minus_half, 2e-3)
+            check(result[1], [inf, inf, 0.0, 0.0, nan, 0.0625, 16.0, 1.1111e-5], 5e-3)
+            check(result[2], minus_half, 2e-3)
+        # The fp32 rows below are subtests, so that one which a real TPU
+        # computes otherwise does not hide the others: they are its ``pow``
+        # and ``sqrt`` at zeros, infinities and NaN.
+        # ... and an fp32 power takes an exponent beyond the largest fp32
+        # value, an infinity to its pow, where the CUDA kernel raises.
+        with self.subTest(kernel="beyond_fp32"):
+            _code, result = code_and_output(beyond_fp32, (x,), block_sizes=[128])
+            check(result, [0.0, 0.0, inf, inf, nan, inf, 0.0, inf], 0)
+        # A literal that the dtype rounds to zero is eager's pow(x, 0.0): one
+        # for every x, computed from the tile (a power by the literal 0 is a
+        # fill with ones, which this backend does not run).  0.5 is the root
+        # at fp32, and eager's CPU pow at fp16: +0.0 and +inf at -0.0 and
+        # -inf.
+        with self.subTest(kernel="zero_and_half"):
+            _code, result = code_and_output(zero_and_half, (x,), block_sizes=[128])
+            with self.subTest(row="x ** 1e-50"):
+                check(result[0], [1.0] * 8, 0)
+            with self.subTest(row="x ** 0.5"):
+                check(
+                    result[1], [-0.0, 0.0, nan, inf, nan, 2.0, 0.5, 4.4721359e9], 1e-6
+                )
+        if is_pallas_interpret():
+            _code, result = code_and_output(zero_and_half, (narrow,), block_sizes=[128])
+            check(result[0], [1.0] * 8, 0)
+            check(result[1], [0.0, 0.0, inf, inf, nan, 2.0, 0.5, 17.3205], 2e-3)
+
+    def test_a_power_by_a_float_that_both_arms_assign_compiles(self) -> None:
+        """A float power by a name that both arms of a branch of the device
+        loop assign is a power by a scalar of the device loop, as it was:
+        the CuTe backend refuses the form, which it never compiled, and the
+        backends that compiled it keep it."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def power(x: torch.Tensor) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                h = hl.register_tunable("h", EnumFragment(choices=(0.5, 1.5)))
+                e = h
+                if tile.begin < 128:
+                    e = e + 0.5
+                else:
+                    e = e + 1.0
+                out[tile] = x[tile] ** e
+            return out
+
+        x = torch.linspace(0.5, 4.0, 256, device=DEVICE, dtype=torch.float32)
+        _code, result = code_and_output(power, (x,), block_sizes=[128], h=0.5)
+        exponent = torch.full_like(x, 1.0)
+        exponent[128:] = 1.5
+        torch.testing.assert_close(result, x**exponent, rtol=1e-6, atol=0)
+
+    def test_host_exponent_the_dtype_cannot_hold_raises_as_eager(self) -> None:
+        """Eager converts a scalar exponent to the dtype of the power and
+        raises when the dtype cannot hold it.  For an argument of the kernel
+        the host function does; an infinity converts."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def power(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** p
+            return out
+
+        x = torch.full([128], 2.0, device=DEVICE, dtype=torch.bfloat16)
+        message = "value cannot be converted to type c10::BFloat16 without overflow"
+        if DEVICE.type == "tpu":
+            # Eager's pow on a TPU converts no float exponent: neither it nor
+            # the host function raises, and the kernel computes eager's power.
+            _code, result = code_and_output(power, (x, 1e39), block_sizes=[128])
+            self.assertTrue(torch.equal(result.cpu(), (x**1e39).cpu()))
+        else:
+            with self.assertRaisesRegex(RuntimeError, message):
+                x**1e39
+            with self.assertRaisesRegex(RuntimeError, message):
+                code_and_output(power, (x, 1e39), block_sizes=[128])
+        _code, result = code_and_output(power, (x, math.inf), block_sizes=[128])
+        self.assertTrue(torch.equal(result.cpu(), (x**math.inf).cpu()))
+        # An fp32 power's exponent is converted by eager's CUDA kernel alone.
+        # On another device it is an infinity to the pow, as it was.
+        wide = torch.full([128], 2.0, device=DEVICE, dtype=torch.float32)
+        _code, result = code_and_output(power, (wide, 1e39), block_sizes=[128])
+        self.assertTrue(bool(torch.isinf(result).all()))
+
+        # A power that a branch guards against the exponent is not reached,
+        # and eager does not raise: neither does the host function.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def guarded(x: torch.Tensor, p: float) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                if p < 1000.0:
+                    out[tile] = x[tile] ** p
+                else:
+                    out[tile] = x[tile]
+            return out
+
+        _code, result = code_and_output(guarded, (x, 1e39), block_sizes=[128])
+        self.assertTrue(torch.equal(result.cpu(), x.cpu()))
+        _code, result = code_and_output(guarded, (x, 3.0), block_sizes=[128])
+        self.assertTrue(torch.equal(result.cpu(), (x**3.0).cpu()))
+
+    def test_integer_powers_match_eager(self) -> None:
+        """An integer power whose exponent is no literal is eager's kernel:
+        square and multiply over the bits of the exponent, wrapping as the
+        dtype does, and for a negative exponent 1, -1 or 0 by the base.  An
+        argument of the kernel as the exponent has eager's errors, raised by
+        the host function.  A base that the dtype wraps to 1, and ``True``,
+        give ones in the shape of their tile: a constant stored there would
+        fail (KNOWN_GAPS.md, pallas-power-that-is-a-fill-with-ones)."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def powers(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+            out = torch.empty([7, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                w = y[tile]
+                out[0, tile] = v**w
+                out[1, tile] = 3**w
+                out[2, tile] = (-2) ** w
+                # A base that an int8 tensor wraps to 44.
+                out[3, tile] = 300**w
+                # 1 or -1, for a negative exponent too.
+                out[4, tile] = (-1) ** w
+                # A base that an int8 tensor wraps to 1.
+                out[5, tile] = 257**w
+                out[6, tile] = True**w
+            return out
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def by_arguments(x: torch.Tensor, base: int, exponent: int) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**exponent
+                out[1, tile] = base**v
+            return out
+
+        # A bool argument is an exponent or a base of 0 or 1.
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def by_a_flag(x: torch.Tensor, flag: bool) -> torch.Tensor:
+            out = torch.empty([2, x.size(0)], dtype=x.dtype, device=x.device)
+            for tile in hl.tile(x.size(0)):
+                v = x[tile]
+                out[0, tile] = v**flag
+                out[1, tile] = flag**v
+            return out
+
+        def same_powers(
+            result: torch.Tensor,
+            rows: list[tuple[str, object, object, torch.Tensor]],
+        ) -> None:
+            # Each row: its name, its base and its exponent (a host tensor or a
+            # number) and eager's power of them on the host.
+            got = result.cpu()
+            expected = torch.stack([want for *_, want in rows])
+            if torch.equal(got, expected):
+                return
+
+            def at(value: object, i: int) -> int:
+                return int(value[i]) if isinstance(value, torch.Tensor) else int(value)
+
+            report = []
+            for row, (name, base, exponent, want) in enumerate(rows):
+                wrong = (got[row] != want).nonzero().flatten()
+                if wrong.numel():
+                    i = int(wrong[0])
+                    report.append(
+                        f"{name}: {wrong.numel()} of {want.numel()} wrong, first "
+                        f"{at(base, i)} ** {at(exponent, i)} = {int(got[row, i])}, "
+                        f"eager {int(want[i])}"
+                    )
+            self.fail("; ".join(report))
+
+        exponents = [0, 1, 2, 3, 5, 7, 8, 31, 100, 127, -1, -2, -3, -127, -128, 64]
+        # Mosaic does not compile the int8 kernels on a real TPU ("Only
+        # vector<i16> and vector<i32> are supported, but got 'i8'"): their
+        # 8-bit vector arithmetic is no form of the TPU's.
+        dtypes = (torch.int8, torch.int32) if is_pallas_interpret() else (torch.int32,)
+        for dtype in dtypes:
+            # Every int8 base (and the same values as int32) with exponents
+            # at each case of the kernel: 4096 elements.
+            x, y = torch.cartesian_prod(
+                torch.arange(-128, 128, dtype=dtype, device=DEVICE),
+                torch.tensor(exponents, dtype=dtype, device=DEVICE),
+            ).unbind(1)
+            _code, result = code_and_output(powers, (x, y), block_sizes=[128])
+            self.assertEqual(result.dtype, dtype)
+            # Eager's powers of host copies: the device's eager may compute
+            # its own (a TPU's).
+            xc, yc = x.cpu(), y.cpu()
+            rows = [
+                ("x ** y", xc, yc, xc**yc),
+                ("3 ** y", 3, yc, 3**yc),
+                ("(-2) ** y", -2, yc, (-2) ** yc),
+                ("300 ** y", 300, yc, 300**yc),
+                ("(-1) ** y", -1, yc, (-1) ** yc),
+                ("257 ** y", 257, yc, 257**yc),
+                ("True ** y", True, yc, True**yc),
+            ]
+            same_powers(result, rows)
+            for flag in (True, False):
+                _code, result = code_and_output(by_a_flag, (x, flag), block_sizes=[128])
+                same_powers(
+                    result,
+                    [
+                        (f"x ** {flag}", xc, flag, xc**flag),
+                        (f"{flag} ** x", flag, xc, flag**xc),
+                    ],
+                )
+            _code, result = code_and_output(
+                by_arguments, (x, 300, 7), block_sizes=[128]
+            )
+            same_powers(
+                result, [("x ** 7", xc, 7, xc**7), ("300 ** x", 300, xc, 300**xc)]
+            )
+            with self.assertRaisesRegex(RuntimeError, "negative integer powers"):
+                code_and_output(by_arguments, (x, 3, -1), block_sizes=[128])
+        with self.assertRaisesRegex(RuntimeError, "int8_t without overflow"):
+            code_and_output(by_arguments, (x.to(torch.int8), 3, 128), block_sizes=[128])
+
+    def test_a_bool_power_by_a_bool_of_the_loop_matches_eager(self) -> None:
+        """A bool tensor to a bool that the device loop computes is the
+        tensor or ones by that bool, and eager has no check of such an
+        exponent.  The form compiled here before the checks of a power's
+        scalar and keeps compiling: its refusal is that of the backends on
+        which it never compiled (``Backend.refuses_bool_power_by_loop_bool``).
+        An integer tensor by such a scalar has eager's checks, and is
+        refused."""
+
+        @helion.kernel(backend="pallas", static_shapes=True)
+        def by_a_flag_of_the_loop(x: torch.Tensor, n: int) -> torch.Tensor:
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] ** (n + n > 4)
+            return out
+
+        x = torch.arange(256, device=DEVICE) % 3 == 0
+        for n in (3, 1):
+            _code, result = code_and_output(
+                by_a_flag_of_the_loop, (x, n), block_sizes=[128]
+            )
+            self.assertEqual(result.dtype, torch.bool)
+            self.assertTrue(torch.equal(result.cpu(), (x ** (n + n > 4)).cpu()))
+        with self.assertRaisesRegex(
+            helion.exc.BackendUnsupported, "computed in the device loop"
+        ):
+            code_and_output(
+                by_a_flag_of_the_loop, (x.to(torch.int32), 3), block_sizes=[128]
+            )
 
     def test_slice_addressing_classification(self) -> None:
         """_slice_addressing: major dim -> DIRECT; f32 single-lane-tile sublane

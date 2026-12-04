@@ -4179,3 +4179,30 @@ def test_persistent_flattened_tile_clamps_each_axis_before_multiplying(tmp_path)
         for height, width in ((25, 20), (6, 7), (6, 12), (10, 20), (30, 30)):
             module.copied(data, out, height, width, _launcher=capture)
     assert observed == [2, 0, 0, 0, 4]
+
+
+@skipUnlessBackends(["triton"])
+def test_zero_step_check_is_not_shadowed_by_a_kernel_variable(tmp_path):
+    # The check of a zero step raises ValueError through the module's import
+    # of ``builtins``, whose alias is no variable of the kernel: a step called
+    # ``_global_source0`` (that import's alias in a kernel that imports nothing
+    # else) is refused with Python's error, not an AttributeError of the step.
+    @helion.kernel(backend="triton", static_shapes=True)
+    def stepped(x, _global_source0):
+        out = torch.zeros_like(x)
+        for i in hl.grid(0, x.size(0), _global_source0):
+            out[i] = x[i] + 1
+        return out
+
+    x = torch.zeros(8)
+    with cpu_render_target():
+        bound = cpu_bind(stepped, (x, 2))
+        source = bound.to_code(bound.config_spec.default_config())
+    path = tmp_path / "stepped.py"
+    path.write_text(source)
+    run = load_generated_module(path).stepped
+    launches = []
+    run(x, 2, _launcher=lambda *args, **kwargs: launches.append(args))
+    assert len(launches) == 1
+    with pytest.raises(ValueError, match="arg 3 must not be zero"):
+        run(x, 0, _launcher=lambda *a, **kw: pytest.fail("launched with zero step"))

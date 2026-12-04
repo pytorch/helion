@@ -57,6 +57,8 @@ from ..dtype_utils import cast_ast
 from .argreduce import codegen_cute_tile_argreduce
 from .cute_mma import codegen_cute_mma
 from .cute_mma import codegen_cute_mma_direct_mm
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_read
 from .indexing import CutePackedAffineLoad
 from .indexing import CutePackedTerms
 from .indexing import CuteShapeChainView
@@ -153,37 +155,51 @@ def _serial_mm_from_load_views(
     return result
 
 
-def _integer_fill_cute(ctx: LoweringContext, node: Node, value: object) -> object:
-    """One element per thread: the fill's ``value``, an integer or a bool
-    converted to the float dtype as in the pointwise lowering
+def _converted_fill_cute(ctx: LoweringContext, node: Node, value: object) -> object:
+    """One element per thread: the fill's ``value`` converted as the
+    pointwise lowering converts it, where that is not the DSL's own
+    conversion: an integer or a bool to the float dtype
     (``integer_to_float_expr``), where MLIR could fold an 8-bit float
-    conversion into it; None for any other fill."""
-    from .handler_ops import integer_to_float_expr
+    conversion into it, and a constant of the config or a literal to a
+    16-bit float or to fp32, which the fill holds as a tensor of its dtype
+    does (``converted_scalar``, ``fill_literal_in_dtype``); None for any
+    other fill."""
+    from .handler_ops import converted_scalar
+    from .handler_ops import fill_literal_in_dtype
+    from .handler_ops import keeps_the_dsls_doubles
     from .handler_ops import scalar_value_dtype
 
     dtype = node.kwargs.get("dtype", torch.get_default_dtype())
-    if not (isinstance(value, Node) and isinstance(dtype, torch.dtype)):
+    if not isinstance(dtype, torch.dtype):
         return None
+    if not isinstance(value, Node):
+        if keeps_the_dsls_doubles(node, ctx.cg.device_function):
+            # A fill of an expression with a reciprocal root of a number in
+            # a power keeps its double.
+            return None
+        return fill_literal_in_dtype(value, dtype)
     value_ast = _env_arg(ctx, value)
     if not isinstance(value_ast, ast.AST):
         return None
-    return integer_to_float_expr(
+    return converted_scalar(
         value_ast,
         dtype,
         scalar_value_dtype(value.meta.get("val")),
         ctx.cg.device_function,
+        fill=True,
+        node=node,
     )
 
 
 @full_lowering.register_codegen("cute")
 def codegen_full_cute(ctx: LoweringContext, node: Node) -> object:
-    converted = _integer_fill_cute(ctx, node, node.args[1])
+    converted = _converted_fill_cute(ctx, node, node.args[1])
     return codegen_full(ctx, node) if converted is None else converted
 
 
 @scalar_tensor_lowering.register_codegen("cute")
 def codegen_scalar_tensor_cute(ctx: LoweringContext, node: Node) -> object:
-    converted = _integer_fill_cute(ctx, node, node.args[0])
+    converted = _converted_fill_cute(ctx, node, node.args[0])
     return codegen_scalar_tensor(ctx, node) if converted is None else converted
 
 
@@ -1124,7 +1140,9 @@ def _wrap_iota_coord_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{CompileEnvironment.current().backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(
+            expr, CompileEnvironment.current().backend.dtype_str(dtype)
+        )
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1204,7 +1222,7 @@ def _cute_iota_expr(
         # dim is a scalar, so the range is its ``start``.
         expr = "{start}"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(expr, start=ctx.to_ast(start))
     length_hint: int | None = None
     if isinstance(length_arg, (int, torch.SymInt)):
@@ -1331,7 +1349,7 @@ def _cute_iota_expr(
         if start != 0:
             expr = f"{{start}} + ({expr})"
         if dtype != torch.int32:
-            expr = f"{env.backend.dtype_str(dtype)}({expr})"
+            expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
         return expr_from_string(
             expr,
             start=ctx.to_ast(start),
@@ -1384,7 +1402,7 @@ def _cute_iota_expr(
                 if start != 0:
                     expr = f"{{start}} + ({expr})"
                 if dtype != torch.int32:
-                    expr = f"{env.backend.dtype_str(dtype)}({expr})"
+                    expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
                 return expr_from_string(
                     expr,
                     start=ctx.to_ast(start),
@@ -1526,7 +1544,7 @@ def _cute_iota_expr(
     if start != 0:
         expr = f"{{start}} + ({expr})"
     if dtype != torch.int32:
-        expr = f"{env.backend.dtype_str(dtype)}({expr})"
+        expr = cute_cast_text(expr, env.backend.dtype_str(dtype))
     return expr_from_string(
         expr,
         start=ctx.to_ast(start),
@@ -1914,6 +1932,15 @@ def codegen_gather_cute(ctx: LoweringContext, node: Node) -> object:
     mask_expr = " and ".join(f"({term})" for term in terms)
     tensor_name = ctx.cg.device_function.tensor_arg(tensor).name
     load_expr = f"{tensor_name}[{', '.join(index_exprs)}]"
+    if tensor.dtype is torch.uint64:
+        # The read of an unsigned tensor is a signed value
+        # (``dtypes.cute_unsigned_read``).  A uint64 gather compiled while
+        # the zero of its masked lanes was an ``Int64``; the zero is a
+        # ``Uint64`` now, so the read is cast to go on joining it.  The
+        # subscript is untouched, and so is every other dtype's read: a
+        # masked gather of uint8 or uint32 elements does not compile, as
+        # before.
+        load_expr = cute_unsigned_read(load_expr, tensor.dtype)
     if tensor.dtype is torch.bool:
         load_expr = f"({load_expr} != cutlass.Uint8(0))"
         if mask_expr is None:

@@ -8,17 +8,22 @@ import sys
 import tempfile
 import textwrap
 
+import torch
+
 from . import DEVICE
 
 
-def run_add_without_helion(code: str, entrypoint: str, shape: tuple[int, int]) -> None:
-    """Run an **add** standalone in a subprocess where importing ``helion`` is
-    blocked, proving zero Helion runtime dependency and the right result. Specific
-    to add kernels -- it hardcodes the ``x + y`` reference."""
-    m, n = shape
+def run_without_helion(
+    code: str, entrypoint: str, inputs: tuple[torch.Tensor, ...]
+) -> torch.Tensor:
+    """What ``entrypoint`` of the standalone module ``code`` returns for
+    ``inputs``, run in a subprocess where importing ``helion`` is blocked."""
     with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "generated.py"
-        path.write_text(code)
+        module, given, result = (
+            Path(tmp) / name for name in ("generated.py", "inputs.pt", "result.pt")
+        )
+        module.write_text(code)
+        torch.save(inputs, given)
         script = textwrap.dedent(f"""
             import sys
             # Poison the helion package so any leftover dependency fails loudly.
@@ -26,22 +31,28 @@ def run_add_without_helion(code: str, entrypoint: str, shape: tuple[int, int]) -
             import importlib.util
             import torch
 
-            spec = importlib.util.spec_from_file_location("_standalone", {str(path)!r})
+            spec = importlib.util.spec_from_file_location("_standalone", {str(module)!r})
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
-
-            torch.manual_seed(0)
-            x = torch.randn([{m}, {n}], device="{DEVICE}", dtype=torch.bfloat16)
-            y = torch.randn([{m}, {n}], device="{DEVICE}", dtype=torch.bfloat16)
-            out = mod.{entrypoint}(x, y)
-            torch.testing.assert_close(out, x + y)
+            torch.save(mod.{entrypoint}(*torch.load({str(given)!r})), {str(result)!r})
             print("STANDALONE_OK")
         """)
-        result = subprocess.run(
+        finished = subprocess.run(
             [sys.executable, "-c", script], capture_output=True, text=True
         )
-    if "STANDALONE_OK" not in result.stdout:
-        raise AssertionError(
-            f"standalone run failed:\nstdout:\n{result.stdout}\n"
-            f"stderr:\n{result.stderr}"
-        )
+        if "STANDALONE_OK" not in finished.stdout:
+            raise AssertionError(
+                f"standalone run failed:\nstdout:\n{finished.stdout}\n"
+                f"stderr:\n{finished.stderr}"
+            )
+        return torch.load(result)
+
+
+def run_add_without_helion(code: str, entrypoint: str, shape: tuple[int, int]) -> None:
+    """Run an **add** standalone in a subprocess where importing ``helion`` is
+    blocked, proving zero Helion runtime dependency and the right result. Specific
+    to add kernels -- it hardcodes the ``x + y`` reference."""
+    torch.manual_seed(0)
+    x = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    y = torch.randn(shape, device=DEVICE, dtype=torch.bfloat16)
+    torch.testing.assert_close(run_without_helion(code, entrypoint, (x, y)), x + y)

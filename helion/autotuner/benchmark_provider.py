@@ -19,6 +19,7 @@ import os
 import pickle
 import tempfile
 import time
+from types import FunctionType
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -286,6 +287,41 @@ def _launch_has_too_many_programs(error: BaseException) -> bool:
     programs, so the reference config does not shrink for it; the sampled
     configs, larger blocks among them, are tried instead."""
     return HIP_DISPATCH_REFUSED in runtime_error_message(error)
+
+
+def _raised_by_host_code(error: Exception, compiled: object) -> bool:
+    """Whether ``error``, from a run of a config's ``compiled`` function, is
+    the kernel's own for the call's arguments rather than the config's: the
+    host code raised it outside every launch, and it is none of the errors a
+    config or the device is expected to fail with
+    (``classify_triton_exception``: out of memory or resources, an
+    unrecoverable runtime error).  A failed ``assert`` of the kernel and a
+    host statement whose call refuses its arguments raise so, as they do in
+    a call that does not autotune.
+
+    A launch is a call of the host function's ``_launcher``, by the host
+    function or by a helper that it hands the launcher to: a frame below
+    the host function's in the traceback that runs the launcher's code.  A
+    function without a ``_launcher`` function to tell a launch by (an
+    external kernel's) may launch in any call it makes, so only an error
+    that its own frame raises counts."""
+    if not isinstance(compiled, FunctionType):
+        return False
+    traceback = error.__traceback__
+    while traceback is not None and traceback.tb_frame.f_code is not compiled.__code__:
+        traceback = traceback.tb_next
+    if traceback is None:
+        return False
+    called = traceback.tb_next
+    if called is not None:
+        launcher = traceback.tb_frame.f_locals.get("_launcher")
+        if not isinstance(launcher, FunctionType):
+            return False
+        while called is not None:
+            if called.tb_frame.f_code is launcher.__code__:
+                return False
+            called = called.tb_next
+    return classify_triton_exception(error) == "raise"
 
 
 class _BaselineAttemptError(Exception):
@@ -1036,6 +1072,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # the picklability flag must resolve even before setup()/__init__ set it.
     _args_unpicklable: bool = False
     _subprocess_wrapper_unloadable: bool = False
+    # While ``_kernel_baseline`` computes the baseline: the errors of its
+    # attempts that are the kernel's own (``_raised_by_host_code``).
+    _kernel_errors: list[Exception] | None = None
     # Search facts (see ``unmeasured_config_values``): the categorical
     # (key, value) pairs some measured candidate carried, per pair of a
     # candidate that failed to compile its failure count and first error, and
@@ -1760,7 +1799,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                     f"Baseline function: {self.settings.autotune_baseline_fn}\n"
                 ) from e
         else:
-            baseline_output, new_args = self._compute_reference_baseline()
+            baseline_output, new_args = self._kernel_baseline()
 
         original_args_flat, _ = tree_flatten(self.args)
         new_args_flat, _ = tree_flatten(new_args)
@@ -1877,6 +1916,26 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             for position, arg in enumerate(self.args)
             for name in _leaf_names(arg, f"argument {position}")
         ]
+
+    def _kernel_baseline(self) -> tuple[object, Sequence[object]]:
+        """The kernel's own baseline run (``_compute_reference_baseline``).
+        When no config runs and an attempt failed with the kernel's own
+        error for the call's arguments (``_raised_by_host_code``), the first
+        such error is raised as it is, as a call that does not autotune
+        raises it, not ``exc.InvalidConfig`` for a config that failed.  The
+        attempts are those of every failure: the fallbacks do not look at
+        whose error it is.  An unrecoverable runtime error keeps its report:
+        the device may be in a bad state."""
+        errors: list[Exception] = []
+        self._kernel_errors = errors
+        try:
+            return self._compute_reference_baseline()
+        except exc.InvalidConfig as failed:
+            if not errors or _baseline_failure_is_unrecoverable(failed):
+                raise
+        finally:
+            self._kernel_errors = None
+        raise errors[0]
 
     def _compute_reference_baseline(self) -> tuple[object, Sequence[object]]:
         """Run a config to produce the accuracy baseline output.
@@ -2241,8 +2300,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         fails the same way, before it runs here (``_compile_baseline_config``).
         ``failures`` collects the error of each failed attempt, ``refused``
         that of each attempt this process's code generation refused
-        (``_compile_baseline_config``), and ``attempted`` every config that
-        was tried: ``config`` and its smaller block sizes."""
+        (``_compile_baseline_config``), ``attempted`` every config that was
+        tried (``config`` and its smaller block sizes), and ``_kernel_errors``
+        those that are the kernel's own."""
         if failures is None:
             failures = []
         failure: tuple[Exception, Config, str] | None = None
@@ -2269,6 +2329,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                 synchronize_device()
             except Exception as e:
                 failures.append(e)
+                # Read from the traceback, which the fallbacks drop.
+                if self._kernel_errors is not None and _raised_by_host_code(
+                    e, compiled
+                ):
+                    self._kernel_errors.append(e)
                 if not shrink and not match_unrecoverable_runtime_error(e):
                     raise
                 if not self._can_back_off_baseline(e):

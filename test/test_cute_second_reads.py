@@ -1284,7 +1284,8 @@ _A_LOWER_BOUND = r"0 <= \w+ and "
 # The entry of the table by a thread's place in the first tile, the element
 # of the member by its place in the second.
 _AN_ENTRY_AND_ITS_ELEMENT = (
-    r"(?s)load = \(ptrs\.iterator \+ cutlass\.Int(?:32|64)\(indices_0\).+"
+    r"(?s)load = cutlass\.Uint64\(\(ptrs\.iterator \+ "
+    r"cutlass\.Int(?:32|64)\(indices_0\).+"
     r"\(cute\.make_ptr\(cutlass\.Float32, cutlass\.Int64\(load\), [^\n]+ \+ "
     r"cutlass\.Int(?:32|64)\(indices_1\) \* cutlass\.Int(?:32|64)\(1\)\)\.store\("
 )
@@ -2501,15 +2502,16 @@ _CELLS = [
         r"torch\.uint8\)",
         config=_FOUR_WARPS,
     ),
-    # Generated code has ``cutlass.Int64`` for ``torch.uint64``: the
-    # difference of two such values, which PyTorch wraps, is negative there.
+    # Generated code has ``cutlass.Uint64`` for ``torch.uint64``, which
+    # wraps as PyTorch does; the combine's ``torch.where`` is no form of the
+    # kernel's list.
     _Cell(
         _A_SCAN,
         "a value through torch.uint64 in the combine function",
         _scan_across_warps,
         _scan("a value through uint64"),
-        refused=r"holds a value of an element type that generated code spells "
-        r"as another type \(torch\.uint64 as cutlass\.Int64\)",
+        refused=r"torch\.where in a kernel that scans unsigned elements across "
+        r"warps",
         config=_FOUR_WARPS,
     ),
     # ``lhs if lhs > rhs else rhs`` drops a NaN on its left.

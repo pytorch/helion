@@ -191,6 +191,17 @@ def load_generated_module(path: Path) -> ModuleType:
     return module
 
 
+def power_expression(base: str, exponent: str, element: str = "Float32") -> str:
+    """The CuTe backend's ``ops.pow`` of two names
+    (``CuteHandlerOpOverrides.pow``): the base converted to a DSL value, and
+    the exponent written so that the DSL's compiler does not know it."""
+    block = "cutlass.Float32(cute.arch.block_idx()[0])"
+    return (
+        f"cutlass.{element}({base}) ** (cutlass.{element}({exponent})"
+        f" + cutlass.{element}(operator.ne({block}, {block})) * 0.0)"
+    )
+
+
 def require_cute_codegen() -> None:
     # Source generation imports SDK types even when native compilation is
     # forbidden. Keep these tests runnable in Triton-only installations.
@@ -385,6 +396,18 @@ def whole_refusal(limit: str) -> str:
     one: what a limit tells a kernel it may write is part of what such a
     test holds."""
     return re.escape(f"proof declined: {limit}") + r"(\nWhile processing:\n|$)"
+
+
+def aten_operations(bound: BoundKernel[object]) -> list[torch.fx.Node]:
+    """The nodes of the aten operations in the device IR of ``bound``, in
+    graph order."""
+    assert bound.host_function is not None
+    return [
+        node
+        for graph in bound.host_function.device_ir.graphs
+        for node in graph.graph.nodes
+        if node.op == "call_function" and str(node.target).startswith("aten.")
+    ]
 
 
 def roll_loops(code: str, target: str = "roffset_1") -> list[ast.For]:

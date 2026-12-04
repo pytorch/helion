@@ -24,6 +24,7 @@ from ._ast_pass_utils import call_path_str
 from ._ast_pass_utils import live_in
 from ._ast_pass_utils import loop_extent
 from .cache_policy_loads import _CUTE_CACHE_LOAD_HELPER_NAMES
+from .dtypes import cute_unsigned_buffer_read
 from .lane_loops.markers import _HELION_LANE_REDUCE_MARKER
 from .lane_loops.markers import _dtype_ctor_from_identity
 from .lane_loops.markers import _is_lane_reduce_marker_assign
@@ -649,12 +650,12 @@ def _finalize(
         new_var("sequence_" + name)
         for name in ("smem_ptr", "smem", "tid", "group_value", "warp")
     )
-    partial_read = f"{buffer}[({tid} // {region.threads}) * {warps} + {index}]"
-    if dtype.startswith("cutlass.Uint"):
-        # The shared-memory tensor of an unsigned dtype reads back as the
-        # signed dtype of its width, which the DSL refuses to combine with
-        # the unsigned accumulator.
-        partial_read = f"{dtype}({partial_read})"
+    # The shared-memory tensor of an unsigned dtype reads back as the signed
+    # dtype of its width, which the DSL refuses to combine with the unsigned
+    # accumulator.
+    partial_read = cute_unsigned_buffer_read(
+        f"{buffer}[({tid} // {region.threads}) * {warps} + {index}]", dtype
+    )
     return [
         statement_from_string(
             f"{pointer} = cute.arch.alloc_smem({dtype}, {region.thread_count // 32})"

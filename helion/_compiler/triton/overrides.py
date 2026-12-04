@@ -256,6 +256,13 @@ class HelionTritonOverrides(TritonOverrides):
         return TritonOverrides.minimum(a, b)
 
     @staticmethod
+    def _node_dtype() -> torch.dtype | None:
+        """The dtype of the tensor that the node being lowered computes."""
+        node = V.current_node
+        val = node.meta.get("val") if node is not None else None
+        return val.dtype if isinstance(val, torch.Tensor) else None
+
+    @staticmethod
     def _can_simplify_div() -> bool:
         """Check if the current floordiv/remainder can use simple ``//``/``%``.
 
@@ -269,14 +276,14 @@ class HelionTritonOverrides(TritonOverrides):
         node = V.current_node
         if node is None or len(node.args) < 2:
             return False
-        val = node.meta.get("val")
-        if not isinstance(val, torch.Tensor) or val.dtype.is_floating_point:
+        dtype = HelionTritonOverrides._node_dtype()
+        if dtype is None or dtype.is_floating_point:
             return False
         dividend, divisor = node.args[0], node.args[1]
         return (
             isinstance(dividend, torch.fx.Node)
             and _is_provably_non_negative(dividend)
-            and _is_provably_positive_divisor(divisor, val.dtype)
+            and _is_provably_positive_divisor(divisor, dtype)
         )
 
     @staticmethod
@@ -299,11 +306,23 @@ class HelionTritonOverrides(TritonOverrides):
         Triton's float ``%`` rounds an exact multiple to +0 where ``fmod``
         (and eager) keep the dividend's sign, e.g. ``-1.5 % 0.5``.
         """
-        node = V.current_node
-        val = node.meta.get("val") if node is not None else None
-        if isinstance(val, torch.Tensor) and val.dtype.is_floating_point:
+        dtype = HelionTritonOverrides._node_dtype()
+        if dtype is not None and dtype.is_floating_point:
             return f"libdevice.fmod({x}, {y})"
         return TritonOverrides.mod(x, y)
+
+    @staticmethod
+    def sqrt(x: str) -> str:
+        """The correctly rounded root.
+
+        Inductor renders it as ``tl.sqrt_rn``, which takes fp32 only: Triton
+        refused a kernel with an fp64 root ("Expected dtype ['fp32'] but got
+        fp64").  ``tl.sqrt`` takes fp64, and is ``sqrt.rn.f64`` there (for
+        fp32 it is the approximate ``sqrt.approx.ftz.f32``).
+        """
+        if HelionTritonOverrides._node_dtype() == torch.float64:
+            return f"tl.sqrt({x})"
+        return TritonOverrides.sqrt(x)
 
     @staticmethod
     def remainder(a: str, b: str) -> str:

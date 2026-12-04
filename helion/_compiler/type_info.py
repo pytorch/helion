@@ -3821,26 +3821,37 @@ def _preserve_host_float_operation(
         or not CompileEnvironment.has_current()
     ):
         return result
+    computed = host_float_operation(operator, operands)
+    return result if computed is None else computed
+
+
+def host_float_operation(
+    operator: type[ast.operator | ast.unaryop], operands: tuple[object, ...]
+) -> torch.SymFloat | None:
+    """``operator`` over host floats and numbers as a scalar that the host
+    computes: a fresh symbol whose origin is the operation, a tunable one
+    when its operands are.  None when an operand has no host origin (a
+    value of the device loop) or there is no host function."""
     try:
         host = HostFunction.current()
     except NoCurrentFunction:
-        return result
+        return None
     origins: list[Origin | int | float | bool] = []
     for value in operands:
         if isinstance(value, torch.SymFloat):
             info = host.expr_to_origin.get(value._sympy_())
             if info is None or not info.origin.is_host():
-                return result
+                return None
             origins.append(info.origin)
         elif type(value) in (float, int, bool):
             if type(value) is int:
                 try:
                     float(value)
                 except OverflowError:
-                    return result
+                    return None
             origins.append(cast("int | float | bool", value))
         else:
-            return result
+            return None
     origin = ScalarArithmeticOrigin(operator, tuple(origins))
     result = SymFloatType.new_unbacked(origin).value
     CompileEnvironment.current().preserve_tunable_float_provenance(result, operands)

@@ -50,7 +50,9 @@ from ..ast_extension import statement_from_string
 from ..backend import Backend
 from ..backend import BackendState
 from ..backend import DeviceIRStage
+from ..backend import FloorDivision
 from ..backend import _largest_divisor_at_most
+from ..backend import ldexp_product
 from ..backend import log
 from ..zero_fill_kernels import helper_kernel_names
 from .analysis.attention_match import _attention_flash_gate_enabled
@@ -70,6 +72,7 @@ from .attention_plan import flash_head_dims_supported
 from .cache_policy_loads import PACKET_LOAD_HELPERS
 from .compile_options import config_compile_options
 from .direct_affine_plan import DIRECT_AFFINE_ORDINARY_SCHEDULE
+from .dtypes import cute_cast_text
 from .exp2_fastmath import FTZ_SAFE_EXP2_META_KEY
 from .exp2_fastmath import TEMPLATE_EXP2_META_KEY
 from .gathered_launch import gathered_launch_compatible
@@ -173,7 +176,11 @@ if TYPE_CHECKING:
     InductorOpOverrides = OpsHandler[Any]
 
 # Integer dtypes narrower than the Int32 the DSL gives a Python int.
-_NARROW_INTEGER_DTYPES = (torch.int8, torch.int16, torch.uint8)
+_NARROW_INTEGER_DTYPES = (torch.int8, torch.int16, torch.uint8, torch.uint16)
+# The 32-bit integer dtypes.  An operation with one of their values converts
+# an Int32 literal to the value's type; a literal outside Int32 is Int64 in
+# the DSL, which widens the operation instead.
+_INT32_WIDE_INTEGER_DTYPES = (torch.int32, torch.uint32)
 
 # Operations the ``fast_math`` setting lowers to an approximate fp32
 # instruction on this backend only (``sqrt.approx.ftz`` for the IEEE
@@ -261,12 +268,15 @@ _CUTE_ARCH_PER_THREAD_CALLS = frozenset(
 )
 # Helion's kernel-side helpers a thread calls on its own; the others
 # (``_cute_grouped_reduce_*``, ``_cute_resident_*``, the rank-1 and tcgen05
-# paths) combine or stage values across threads.
+# paths) combine or stage values across threads.  ``_cute_constant_bits``
+# is called by the trace, with a constant of the config
+# (``handler_ops.config_constant_in_dtype``).
 _CUTE_PER_THREAD_HELPERS = frozenset(
     {
         "_cute_argreduce_index",
         "_cute_atomic_max_float32",
         "_cute_atomic_min_float32",
+        "_cute_constant_bits",
         "_cute_float4_e2m1fn_x16_dot_float32",
         "_cute_fp8e4m3fn_to_float32",
         "_cute_erf_exact_f32x2",
@@ -1870,6 +1880,16 @@ class CuteBackend(Backend):
 
         return serial_row_nest(host_function)
 
+    @property
+    def float_floor_division(self) -> FloorDivision:
+        return FloorDivision.EAGER_CUDA
+
+    @property
+    def refuses_bool_power_by_loop_bool(self) -> bool:
+        # The kernel bound, and the DSL did not compile its power of two
+        # bools: the form never compiled here.
+        return True
+
     def default_final_selection_regime(self) -> str | None:
         """Finalists are timed from the CUDA activity trace (``kernel``):
         CUDA events read tcgen05 GEMM finalists that differ by 2-3% alike
@@ -2535,6 +2555,7 @@ class CuteBackend(Backend):
 
     def pre_inductor_lowering(self, node: torch.fx.Node) -> Lowering | None:
         from ..aten_lowering import sort_lowering
+        from ..inductor_lowering_extra import float_power_by_a_scalar_of_both_arms
         from .aten_lowering import NumericExtremumLowering
         from .scalar_fragment_assertion import ScalarFragmentAssertionLowering
         from .static_indexing import StaticIndexLowering
@@ -2548,6 +2569,33 @@ class CuteBackend(Backend):
         if node.target is torch.ops.aten.sort.stable:
             # CuTe's rank/fragment sorting already breaks ties by input index.
             return sort_lowering
+        if node.target is torch.ops.aten.ldexp.Tensor:
+            # The backend has no ``ldexp`` (a float ``x`` with an integer
+            # ``n`` raised an internal error).  With a float ``n`` or an
+            # integer ``x`` Inductor lowers the op as ``x * 2.0 ** n``, the
+            # power of a float ``n`` in the dtype of ``x``, where eager
+            # computes it in the dtype of ``n``: that did not compile, since
+            # the DSL has no ``**`` for the number base, and the backend's
+            # ``pow`` (``CuteHandlerOpOverrides.pow``) would let it through.
+            # The refusal names the product that is eager's, where there is
+            # one (``ldexp_product``).
+            x, n = (arg.meta["val"] for arg in node.args[:2])  # pyrefly: ignore [missing-attribute]
+            product = ldexp_product(x, n)
+            raise self.unsupported("torch.ldexp" + (f". {product}" if product else ""))
+        if float_power_by_a_scalar_of_both_arms(node):
+            # The DSL refused every read of such a name (a NameError of its
+            # compile), a power or not, until the branch bound each arm's
+            # number to a variable: no kernel of this backend had such a
+            # power, and it would be the ``pow`` that stands for a root.
+            # The backends that compiled the form keep their ``pow``.
+            raise self.unsupported(
+                "a float power by a scalar that both arms of a branch of the "
+                "device loop assign (`if c: e = a` / `else: e = b`, then "
+                "`x ** e`). PyTorch computes a power by 0.5 or -0.5 as a root, "
+                "which differs from `pow` at -0.0 and -inf, and which exponent "
+                "the name holds is known when the kernel runs. Compute the power "
+                "in each arm (`y = x ** e` in both)"
+            )
         if (lowering := super().pre_inductor_lowering(node)) is not None:
             return lowering
         if node.target in (torch.ops.aten.fmin.default, torch.ops.aten.fmax.default):
@@ -3067,6 +3115,7 @@ class CuteBackend(Backend):
         from ..compile_environment import CompileEnvironment
         from ..device_function import DeviceFunction
         from ..device_ir import RootGraphInfo
+        from ..packed_values import refuse_packed_operations
         from .block_scaled_mma import plan_block_scaled
         from .chunk_prepare import plan_chunk_prepare
         from .chunk_recurrence import plan_chunk_recurrence
@@ -3086,6 +3135,7 @@ class CuteBackend(Backend):
         )
         from .view_subtile import annotate_view_subtiles
 
+        refuse_packed_operations(graphs, self.name)
         device_function = DeviceFunction.current()
         # The marks depend on the graphs and the target only, so every config
         # lowers the marked exps alike, whichever planner below takes the root.
@@ -3605,7 +3655,7 @@ class CuteBackend(Backend):
         if dtype is torch.uint32:
             return "cutlass.Uint32"
         if dtype is torch.uint64:
-            return "cutlass.Int64"
+            return "cutlass.Uint64"
 
         raise ValueError(f"Unsupported dtype for Cute backend: {dtype}")
 
@@ -3986,6 +4036,7 @@ class CuteBackend(Backend):
             "_default_cute_launcher": "from helion.runtime import default_cute_launcher as _default_cute_launcher",
             "_cute_check_held_grouped_call": "from helion._compiler.cute.host_values import check_held_grouped_call as _cute_check_held_grouped_call",
             "_cute_checked_block_dims": "from helion._compiler.cute.thread_budget import checked_thread_block_dims as _cute_checked_block_dims",
+            "_cute_constant_bits": "from helion._compiler.cute.dtypes import constant_bits as _cute_constant_bits",
             "_next_power_of_2": "from helion._utils import next_power_of_2 as _next_power_of_2",
             "_cute_argreduce_index": "from helion._compiler.cute.reduce_helpers import _cute_argreduce_index",
             "_cute_nan_max": "from helion._compiler.cute.reduce_helpers import _cute_nan_max",
@@ -4169,6 +4220,7 @@ class CuteBackend(Backend):
             "_cute_exp_f32x2_parts": "from helion._compiler.cute.device.ptx import exp_f32x2_parts as _cute_exp_f32x2_parts",
             "_cute_half_packet_extremum_f32": "from helion._compiler.cute.device.half_extrema import half_packet_extremum_f32 as _cute_half_packet_extremum_f32",
             "_cute_copysign": "from helion._compiler.cute.copysign import copysign as _cute_copysign",
+            "_cute_hypot": "from helion._compiler.cute.hypot import hypot as _cute_hypot",
             "_cute_atomic_max_float32": "from helion._compiler.cute.atomic_helpers import atomic_max_float32 as _cute_atomic_max_float32",
             "_cute_atomic_min_float32": "from helion._compiler.cute.atomic_helpers import atomic_min_float32 as _cute_atomic_min_float32",
             "_cute_atomic_warp_fetch_add_int32": "from helion._compiler.cute.warp_atomic_runtime import warp_fetch_add_int32 as _cute_atomic_warp_fetch_add_int32",
@@ -4291,15 +4343,27 @@ class CuteBackend(Backend):
                 # range. Eager first converts the scalar to the tensor dtype,
                 # wrapping it (x_uint8 % -7 divides by 249). Comparisons need
                 # this before promotion: int32(0) < 2**31 compares against
-                # -2**31, rather than widening both operands to Int64.
+                # -2**31, rather than widening both operands to Int64, and
+                # uint32(0) == 2**32 is true. So does arithmetic: an Int64
+                # literal makes x_uint32 * 4294967295 an Int64 product.
+                # A kernel whose unsigned pointer-table members keep their
+                # signed words (``uses_unsigned_member_values``) keeps those
+                # words' uint32 literals as below.
+                member_values = (
+                    dtype is torch.uint32
+                    and cute_env_state(
+                        CompileEnvironment.current()
+                    ).uses_unsigned_member_values
+                )
                 if isinstance(value, int) and (
                     dtype in _NARROW_INTEGER_DTYPES
-                    or (dtype == torch.int32 and not -(2**31) <= value < 2**31)
                     or (
-                        dtype is torch.uint32
-                        and cute_env_state(
-                            CompileEnvironment.current()
-                        ).uses_unsigned_member_values
+                        dtype in _INT32_WIDE_INTEGER_DTYPES
+                        and not member_values
+                        and not -(2**31) <= value < 2**31
+                    )
+                    or (
+                        member_values
                         and not 0 <= value < 2**31
                         and (expected := CuteDSLOpOverrides._expected_tensor_val())
                         is not None
@@ -4310,20 +4374,9 @@ class CuteBackend(Backend):
                     value &= (1 << bits) - 1
                     if dtype.is_signed and value >= 1 << (bits - 1):
                         value -= 1 << bits
-                    if dtype is torch.uint32:
-                        # Inductor's CuTe cast helper falls back to the bare
-                        # Python integer for uint32, which the DSL can widen
-                        # to Int64 before comparing a native Int32 word.
-                        return f"cutlass.Uint32({value})"
-                    return CuteDSLOpOverrides._cast_expr(repr(value), dtype)
-                if (
-                    dtype is torch.uint32
-                    and cute_env_state(
-                        CompileEnvironment.current()
-                    ).uses_unsigned_member_values
-                    and type(value) is int
-                    and not 0 <= value < 2**31
-                ):
+                    # Inductor's table of DSL types has no uint32.
+                    return f"{self.dtype_str(dtype)}({value!r})"
+                if member_values and type(value) is int and not 0 <= value < 2**31:
                     # Keep the former arithmetic carrier at subsequent raw
                     # joins. A literal that originally needed Int64 can hold
                     # every wrapped uint32 value in that same signed type.
@@ -4335,6 +4388,22 @@ class CuteBackend(Backend):
                     return CuteDSLOpOverrides._cast_expr(
                         self.scalar_literal_expr(value), dtype
                     )
+                if type(value) is float and dtype in (
+                    torch.float32,
+                    torch.float16,
+                    torch.bfloat16,
+                ):
+                    # Beside numbers alone the DSL computes with the double.
+                    from ..device_function import DeviceFunction
+                    from ..device_function import NoCurrentFunction
+                    from .handler_ops import number_operand_in_fp32
+
+                    try:
+                        device_function = DeviceFunction.current()
+                    except NoCurrentFunction:
+                        pass
+                    else:
+                        value = number_operand_in_fp32(value, device_function, dtype)
                 return CuteDSLOpOverrides.constant(value, dtype)
 
             @staticmethod
@@ -4348,6 +4417,25 @@ class CuteBackend(Backend):
 
                 node = V.current_node
                 expected = CuteDSLOpOverrides._expected_tensor_val()
+                if isinstance(node, torch.fx.Node):
+                    # A product of numbers in a power that eager multiplies
+                    # out is rounded to the dtype, as eager rounds each one.
+                    from ..device_function import DeviceFunction
+                    from ..device_function import NoCurrentFunction
+                    from .handler_ops import product_in_a_power_of_a_number
+
+                    try:
+                        device_function = DeviceFunction.current()
+                    except NoCurrentFunction:
+                        pass
+                    else:
+                        product = product_in_a_power_of_a_number(
+                            node, str(a), str(b), device_function
+                        )
+                        if product is not None:
+                            return CuteDSLOpOverrides._apply_binary_op(
+                                a, b, ast.unparse(product)
+                            )
                 if (
                     not HelionCuteDSLOpOverrides._fastmath_on()
                     and isinstance(node, torch.fx.Node)
@@ -4377,6 +4465,66 @@ class CuteBackend(Backend):
                         a, b, FP32_MULTIPLY_ROUNDING_EXPR
                     )
                 return CuteDSLOpOverrides.mul(a, b)
+
+            @staticmethod
+            def _computation_dtype() -> tuple[torch.fx.Node | None, torch.dtype | None]:
+                """The FX node being lowered and the dtype it computes in
+                (``division_dtype``, which is not about divisions only):
+                fp32 for a compound operation of 16-bit floats, which is
+                lowered on operands widened to fp32
+                (``compound_sixteen_bit_dtype``).  ``(None, None)`` outside
+                a node."""
+                from torch._inductor.virtualized import V
+
+                from ..inductor_lowering import computes_in_fp32
+                from ..inductor_lowering import division_dtype
+
+                node = V.current_node
+                if not isinstance(node, torch.fx.Node):
+                    return None, None
+                if computes_in_fp32(node):
+                    return node, torch.float32
+                return node, division_dtype(node)
+
+            @staticmethod
+            # pyrefly: ignore [bad-override]
+            def mul_rn(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                """The product a lowering rounds before it uses it, for a
+                node that computes in fp32 or fp64.
+
+                ``ops.mul_rn`` is the product of ``torch.addcmul`` with a
+                ``value`` other than 1, ``fma(value, mul_rn(y, z), x)``:
+                eager rounds ``y * z`` and fuses the scaling with the sum.
+                The base lowering is a plain ``*``, which the device compiler
+                may fuse instead: NVVM folds ``fma(-1, y * z, x)`` to
+                ``x - y * z`` and contracts that into ``fma(-y, z, x)``, the
+                unrounded product.  ``mul.rn`` is not contracted.
+
+                As for ``fma``, the dtype is the one the node computes in.
+                ``fast_math`` keeps the plain product, and so does a floor
+                division's product with a host scalar's reciprocal, which
+                NVVM leaves as it is (its quotients are eager's on a B200).
+                """
+                from ..inductor_lowering import rounds_its_quotient
+                from .scalar_recipe_rounding import FP32_MULTIPLY_ROUNDING_EXPR
+
+                node, dtype = HelionCuteDSLOpOverrides._computation_dtype()
+                if (
+                    HelionCuteDSLOpOverrides._fastmath_on()
+                    or dtype not in (torch.float32, torch.float64)
+                    or (node is not None and rounds_its_quotient(node))
+                ):
+                    return HelionCuteDSLOpOverrides.mul(a, b)
+                if dtype == torch.float32:
+                    return CuteDSLOpOverrides._apply_binary_op(
+                        a, b, FP32_MULTIPLY_ROUNDING_EXPR
+                    )
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a,
+                    b,
+                    "cute.math.mul(cutlass.Float64({a}), cutlass.Float64({b}), "
+                    "rounding=cute.math.RoundingMode.NEAREST_EVEN)",
+                )
 
             @staticmethod
             def _unary_math(x: CuteDSLArg, name: str) -> CuteDSLArg:
@@ -4484,6 +4632,22 @@ class CuteBackend(Backend):
                 )
 
             @staticmethod
+            # pyrefly: ignore [bad-override]
+            def hypot(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                # CuTe DSL has no hypot.  The helper is the CUDA math
+                # library's routine, eager's, in the compute type; a 16-bit
+                # result is its fp32 result rounded (FP32_FALLBACK_OPS_BINARY).
+                expected = CuteDSLOpOverrides._expected_tensor_val()
+                result_dtype = expected.dtype if expected is not None else None
+                dtype = upcast_compute_type(result_dtype or torch.float32)
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a,
+                    b,
+                    f"_cute_hypot({CuteDSLOpOverrides._cast_expr('{a}', dtype)}, "
+                    f"{CuteDSLOpOverrides._cast_expr('{b}', dtype)})",
+                )
+
+            @staticmethod
             def erf(x: CuteDSLArg) -> CuteDSLArg:
                 return HelionCuteDSLOpOverrides._unary_math(x, "erf")
 
@@ -4564,24 +4728,29 @@ class CuteBackend(Backend):
                   rounded to fp32 (eager CUDA's result).  In fp64 neither
                   scalar is rounded: it is the fma, eager's result, where
                   the folded sum would add the rounded product.
+
+                A compound operation of 16-bit floats is no 16-bit
+                computation: its lowering widens the operands to fp32 and
+                rounds the fp32 result (``compound_sixteen_bit_dtype``), so
+                the fma of ``torch.addcmul(x, y, z, value=0.5)`` or of
+                ``torch.addcdiv`` with a value is the fp32 one, as in
+                eager's kernels.
                 """
-                from torch._inductor.virtualized import V
-
-                from ..inductor_lowering import division_dtype
-
-                node = V.current_node
-                dtype = (
-                    division_dtype(node) if isinstance(node, torch.fx.Node) else None
-                )
+                node, dtype = HelionCuteDSLOpOverrides._computation_dtype()
                 # A Python scalar as the second argument is ``add``'s
                 # ``other``, beside its scalar ``alpha``: the other nodes
-                # that reach ``ops.fma`` take tensors there.
+                # that reach ``ops.fma`` take tensors there.  With a scalar
+                # kernel argument for ``alpha`` (``torch.sub(x, 2.5,
+                # alpha=s)``) nothing is folded.
                 if (
-                    dtype is None
+                    node is None
+                    or dtype is None
                     or dtype not in (torch.float32, torch.float64)
                     or (
                         dtype == torch.float32
                         and isinstance(node.args[1], (int, float))
+                        and isinstance(node.kwargs.get("alpha", 1), (int, float))
+                        and not isinstance(node.args[-1], torch.fx.Node)
                     )
                 ):
                     # pyrefly: ignore [bad-argument-type]
@@ -4710,6 +4879,7 @@ class CuteBackend(Backend):
                 from ..inductor_lowering import division_dtype
                 from ..inductor_lowering import rounds_its_quotient
 
+                b = HelionCuteDSLOpOverrides._zero_divisor_of_numbers(a, b)
                 node = V.current_node
                 dtype = (
                     division_dtype(node) if isinstance(node, torch.fx.Node) else None
@@ -4815,14 +4985,85 @@ class CuteBackend(Backend):
                 return ops.floordiv(ops.sub(a, ops.mod(a, b)), b)
 
             @staticmethod
+            def _zero_divisor_of_numbers(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
+                """``b``, the divisor of a float division or remainder of
+                ``a``, or a zero of the kernel in its place where both are
+                numbers to the DSL and ``b`` is zero: the DSL would divide
+                them itself, in Python, which raises
+                (``handler_ops.zero_divisor_of_numbers``).
+
+                The rule reads the device function's graph and statements.
+                A printer that is called for no device function (the
+                score-mod emulation of the flex attention kernels prints
+                its own graph) has neither: its divisor is left as it is."""
+                from torch._inductor.virtualized import V
+
+                from ..device_function import DeviceFunction
+                from ..device_function import NoCurrentFunction
+                from .handler_ops import zero_divisor_of_numbers
+
+                node = V.current_node
+                expected = CuteDSLOpOverrides._expected_tensor_val()
+                if (
+                    not isinstance(node, torch.fx.Node)
+                    or expected is None
+                    or not expected.dtype.is_floating_point
+                ):
+                    return b
+                try:
+                    device_function = DeviceFunction.current()
+                except NoCurrentFunction:
+                    return b
+                dividend = ast.parse(str(a), mode="eval").body
+                divisor = ast.parse(str(b), mode="eval").body
+                zero = zero_divisor_of_numbers(
+                    node, dividend, divisor, device_function, expected.dtype
+                )
+                return b if zero is None else ast.unparse(zero)
+
+            @staticmethod
+            def _remainder_of_numbers(
+                a: CuteDSLArg, b: CuteDSLArg, floored: bool = False
+            ) -> str | None:
+                """The text of the remainder of ``a`` by ``b`` where both
+                are numbers to the DSL, which would compute Python's ``%``
+                of them, with the divisor's sign and of their doubles: the
+                device's remainder, or ``floored`` ``torch.remainder``'s
+                (``handler_ops.remainder_of_numbers``).  None for values of
+                the kernel, whose ``%`` is the device's, and for a printer
+                without a device function."""
+                from torch._inductor.virtualized import V
+
+                from ..device_function import DeviceFunction
+                from ..device_function import NoCurrentFunction
+                from .handler_ops import remainder_of_numbers
+
+                node = V.current_node
+                if not isinstance(node, torch.fx.Node):
+                    return None
+                try:
+                    device_function = DeviceFunction.current()
+                except NoCurrentFunction:
+                    return None
+                dividend = ast.parse(str(a), mode="eval").body
+                divisor = ast.parse(str(b), mode="eval").body
+                return remainder_of_numbers(
+                    node, dividend, divisor, device_function, floored
+                )
+
+            @staticmethod
             def mod(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
                 b = HelionCuteDSLOpOverrides._nonzero_divisor(b)
-                return CuteDSLOpOverrides._apply_binary_op(a, b, "(({a}) % ({b}))")
+                b = HelionCuteDSLOpOverrides._zero_divisor_of_numbers(a, b)
+                text = HelionCuteDSLOpOverrides._remainder_of_numbers(a, b)
+                return CuteDSLOpOverrides._apply_binary_op(
+                    a, b, "(({a}) % ({b}))" if text is None else text
+                )
 
             @staticmethod
             # pyrefly: ignore [bad-override]
             def fmod(a: CuteDSLArg, b: CuteDSLArg) -> CuteDSLArg:
-                # CuTe DSL's % truncates like C: the result takes a's sign.
+                # ``%`` truncates like C: the result takes a's sign.
                 return HelionCuteDSLOpOverrides.mod(a, b)
 
             @staticmethod
@@ -4856,8 +5097,13 @@ class CuteBackend(Backend):
                     )
                 # A float remainder is Python-style too: a nonzero C remainder
                 # whose sign differs from the divisor's moves by one divisor.
+                # Of two numbers that is computed when the code is written:
+                # the DSL would add the divisor to the doubles.
                 from torch._inductor.virtualized import ops
 
+                number = HelionCuteDSLOpOverrides._remainder_of_numbers(a, b, True)
+                if number is not None:
+                    return CuteDSLOpOverrides._apply_binary_op(a, b, number)
                 result = ops.mod(a, b)
                 zero = ops.constant(0, torch.int32)
                 wrong_sign = ops.logical_and(
@@ -4898,7 +5144,7 @@ class CuteBackend(Backend):
         return self.uint64_expr(value)
 
     def cast_expr(self, expr_str: str, dtype_str: str) -> str:
-        return f"{dtype_str}({expr_str})"
+        return cute_cast_text(expr_str, dtype_str)
 
     def cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         from ..device_function import DeviceFunction
@@ -4916,6 +5162,20 @@ class CuteBackend(Backend):
                 ):
                     return x
         return super().cast_ast(x, target_dtype)
+
+    def pointwise_result_ast(self, node: torch.fx.Node, result: ast.AST) -> ast.AST:
+        # The DSL computes an operation of numbers alone in doubles, and its
+        # constant keeps the double under any float type.
+        from ..device_function import DeviceFunction
+        from ..device_function import NoCurrentFunction
+        from .handler_ops import number_result_in_dtype
+
+        try:
+            device_function = DeviceFunction.current()
+        except NoCurrentFunction:
+            return result
+        rounded = number_result_in_dtype(node, result, device_function)
+        return result if rounded is None else rounded
 
     def scalar_literal_expr(self, value: float | bool) -> str:
         if _is_negative_zero(value):
@@ -4943,6 +5203,18 @@ class CuteBackend(Backend):
         ):
             return x
         return self.cast_ast(x, torch.float32)
+
+    def scalar_integer_operand_ast(self, x: ast.AST) -> ast.AST:
+        # A constant of the config, and an int that the kernel's text
+        # writes, is a Python int when the kernel is traced: the DSL's cast
+        # rounds its double, where torch converts the integer.
+        from ..device_function import DeviceFunction
+        from .handler_ops import rounded_number
+
+        converted = rounded_number(
+            x, torch.float32, torch.int64, DeviceFunction.current()
+        )
+        return self.cast_ast(x, torch.float32) if converted is None else converted
 
     def transform_host_arg(
         self, arg: Argument, host_str: str, tensor_host_args: list[str]
@@ -5465,7 +5737,7 @@ class CuteBackend(Backend):
         self, shape_dims: list[str], value_expr: str, dtype: torch.dtype
     ) -> str:
         # One element per thread: tile-shaped temporaries are scalars.
-        return f"{self.dtype_str(dtype)}({value_expr})"
+        return self.cast_expr(value_expr, self.dtype_str(dtype))
 
     def reshape_expr(self, expr: str, shape: str) -> str:
         return expr
@@ -6850,6 +7122,13 @@ class CuteBackend(Backend):
         from .loop_carries import finish_device_loop_body
 
         finish_device_loop_body(state, device_loop, outputs, initials)
+
+    def finish_while_loop_body(
+        self, state: CodegenState, outputs: list[object], initials: dict[int, str]
+    ) -> None:
+        from .loop_carries import finish_while_loop_body
+
+        finish_while_loop_body(state, outputs, initials)
 
     def synthetic_thread_axis_sizes(self, codegen: GenerateAST) -> Mapping[int, int]:
         return cute_codegen_state(codegen).synthetic_arange_axis_sizes

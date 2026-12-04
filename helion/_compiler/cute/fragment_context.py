@@ -48,6 +48,7 @@ from ..variable_origin import TileEndOrigin
 from ..variable_origin import TileExtentOrigin
 from ..variable_origin import TileIdOrigin
 from .dead_zero_atomics import dead_zero_atomic_results
+from .dtypes import cute_cast_text
 from .fragment_domain import OwnershipMask
 from .fragment_domain import OwnershipTerm
 from .fragment_domain import broadcast_ownership
@@ -56,7 +57,7 @@ from .fragment_domain import render_ownership
 from .fragment_storage import aligned_shared_bytes
 from .fragment_storage import configured_fragment_expr
 from .fragment_storage import metadata_guarded
-from .handler_ops import integer_to_float_expr
+from .handler_ops import converted_scalar
 from .handler_ops import kernel_has_signed_integer_extrema
 from .local_atomic_registers import MAX_SLOTS
 from .local_atomic_registers import local_atomic_register_chains
@@ -1132,21 +1133,31 @@ class FragmentContext:
         return self.env.backend.dtype_str(dtype)
 
     def convert(
-        self, expression: str, source: torch.dtype | None, dtype: torch.dtype
+        self,
+        expression: str,
+        source: torch.dtype | None,
+        dtype: torch.dtype,
+        fill: bool = False,
     ) -> str:
-        """``expression``, of dtype ``source``, cast to ``dtype``: an integer
-        or a bool becomes a float as in the pointwise lowering
-        (``integer_to_float_expr``), where MLIR could fold an 8-bit float
-        conversion into it."""
-        converted = integer_to_float_expr(
-            expr_from_string(expression), dtype, source, self.cg.device_function
+        """``expression``, of dtype ``source``, cast to ``dtype``, as the
+        pointwise lowering converts a scalar (``converted_scalar``): an
+        integer or a bool becomes a float where MLIR could fold an 8-bit
+        float conversion into it, and a constant of the config or a literal
+        a 16-bit float, or the fp32 of a ``fill``, as a tensor holds it."""
+        converted = converted_scalar(
+            expr_from_string(expression), dtype, source, self.cg.device_function, fill
         )
         if converted is None:
-            return self.cast(expression, dtype)
+            return self.cast(expression, dtype, source)
         return ast.unparse(converted)
 
-    def cast(self, expression: str, dtype: torch.dtype) -> str:
-        return f"{self.dtype(dtype)}({expression})"
+    def cast(
+        self, expression: str, dtype: torch.dtype, source: torch.dtype | None = None
+    ) -> str:
+        """``expression`` converted to ``dtype``; ``source`` is its dtype where
+        the caller knows it (``dtypes.cute_cast_text``: a conversion to uint64
+        goes through Int64 unless the value is known to be a float)."""
+        return cute_cast_text(expression, self.dtype(dtype), source)
 
     def coordinate_locals(self, coordinates: tuple[str, ...]) -> tuple[str, ...]:
         """Evaluate composed scalar coordinates in their current lexical body.

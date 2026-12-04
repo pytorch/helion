@@ -48,6 +48,9 @@ from .atomic_privatization import privatizes
 from .cute_reshape import cute_lane_loops_active
 from .cute_reshape import describe_rebound_block_dims
 from .cute_reshape import subscript_rebound_block_dims
+from .dtypes import cute_cast_text
+from .dtypes import cute_unsigned_buffer_read
+from .dtypes import cute_unsigned_read
 from .thread_budget import MAX_THREADS_PER_BLOCK
 from .warp_atomic import warp_atomic_candidate
 
@@ -127,25 +130,65 @@ _CUTE_FLOAT_ATOMIC_HELPERS: dict[str, str] = {
 _CUTE_WARP_FETCH_ADD_HELPER = "_cute_atomic_warp_fetch_add_int32"
 
 
+_CUTE_BITWISE_ATOMICS = frozenset({"atomic_and", "atomic_or", "atomic_xor"})
+
+
+def cute_atomic_refusal(cute_func: str, dtype: torch.dtype) -> str | None:
+    """Why the backend has no ``cute.arch.<cute_func>`` atomic for elements
+    of ``dtype``, or None when it has one.
+
+    NVVM's atomics take 32- and 64-bit integers, for which every operation
+    exists; of a 16-bit integer the compare-and-swap alone; and of a 16-,
+    32- or 64-bit float the add and the compare-and-swap, the exchange at 32
+    and 64 bits, and no bitwise operation.  Nothing narrower has one: bool,
+    the 8-bit integers, fp8 and packed fp4.  PTX has no float ``atom.max`` /
+    ``atom.min`` either; the backend emulates them with integer atomics, for
+    float32 alone (``_cute_atomic_callee``).
+
+    The CuTe DSL checks none of this.  Handed another combination it ends
+    in its ``INTERNAL: The compiler could not build valid IR``, and the
+    exchange of a 16-bit float aborts the process inside libNVVM (measured
+    for every operation and dtype with DSL 4.7.0 for sm_100a).
+    """
+    bits = dtype.itemsize * 8
+    narrow = "atomics take elements of at least 16 bits"
+    if dtype.is_floating_point:
+        if bits < 16:
+            return narrow
+        if cute_func in _CUTE_BITWISE_ATOMICS:
+            return "a bitwise atomic takes integers"
+        if cute_func in _CUTE_FLOAT_ATOMIC_HELPERS and dtype is not torch.float32:
+            return "a float maximum or minimum is emulated for float32 alone"
+        if cute_func == "atomic_exch" and bits == 16:
+            return "an atomic exchange takes elements of 32 or 64 bits"
+        return None
+    if dtype is torch.bool or bits < 16:
+        return narrow
+    if bits == 16 and cute_func != "atomic_cas":
+        return "of a 16-bit integer only the compare-and-swap is atomic"
+    return None
+
+
 def _cute_atomic_callee(cute_func: str, target_dtype_torch: torch.dtype) -> str:
     """Pick the callee for a CuTe atomic op.
 
     NVVM/PTX has no native ``atom.max``/``atom.min`` for floating point, so
-    float ``atomic_max``/``atomic_min`` are routed through runtime helpers that
-    emulate them with integer atomics (registered in
+    float32 ``atomic_max``/``atomic_min`` are routed through runtime helpers
+    that emulate them with integer atomics (registered in
     ``CuteBackend.library_imports``). All other ops, and integer max/min, use
-    the native ``cute.arch.<func>`` directly.
+    the native ``cute.arch.<func>`` directly.  A combination of operation
+    and dtype that has no atomic is refused here (``cute_atomic_refusal``).
     """
-    helper = _CUTE_FLOAT_ATOMIC_HELPERS.get(cute_func)
-    if helper is None or not target_dtype_torch.is_floating_point:
-        return f"cute.arch.{cute_func}"
-    if target_dtype_torch is not torch.float32:
+    refusal = cute_atomic_refusal(cute_func, target_dtype_torch)
+    if refusal is not None:
         raise exc.BackendUnsupported(
             "cute",
-            f"{cute_func} on floating-point dtype {target_dtype_torch} "
-            "(only float32 is supported)",
+            f"hl.{_CUTE_ATOMIC_NAMES[cute_func]} on a {target_dtype_torch} "
+            f"tensor: {refusal}",
         )
-    return helper
+    if target_dtype_torch.is_floating_point:
+        return _CUTE_FLOAT_ATOMIC_HELPERS.get(cute_func, f"cute.arch.{cute_func}")
+    return f"cute.arch.{cute_func}"
 
 
 def _codegen_common_cute(
@@ -334,9 +377,13 @@ def _codegen_cute_atomic_rmw(
         callee = _CUTE_WARP_FETCH_ADD_HELPER
 
     def cast_operand(position: int, value: ast.AST) -> ast.AST:
+        # Each operand converted to the target's dtype by what it converts
+        # (``dtypes.cute_cast_text``): a signed integer that is narrower than
+        # an unsigned target through the signed type of the target's width,
+        # where the DSL would zero-extend it.
         dtype = scalar_value_dtype(state.proxy_arg(position))
         return expr_from_string(
-            backend.ast_to_dtype_expr("{value}", target_dtype),
+            cute_cast_text("{value}", target_dtype, dtype),
             value=unsigned_word_numeric_expr(value, dtype, state.device_function),
         )
 
@@ -560,8 +607,6 @@ def _cute_where_zero_elision(
         if not _cute_literal_positive_zero(on_true):
             return None
     if not isinstance(kept, Node):
-        return None
-    if target.dtype is torch.bool or target.dtype.is_complex:
         return None
     where_value = value_node.meta.get("val")
     kept_value = kept.meta.get("val")
@@ -988,7 +1033,7 @@ def _cute_broadcast_leader_value(
         f"{buffer} = cute.make_tensor(cute.arch.alloc_smem({dtype}, {size}), ({size},))",
         f"if {leader}:\n    {buffer}[{slot}] = {value_var}",
         _CUTE_BLOCK_BARRIER,
-        f"{value_var} = {buffer}[{slot}]",
+        f"{value_var} = {cute_unsigned_buffer_read(f'{buffer}[{slot}]', dtype)}",
         _CUTE_BLOCK_BARRIER,
     ):
         state.codegen.add_statement(statement_from_string(statement))
@@ -2148,13 +2193,18 @@ def _codegen_tensor_index_loop_common_cute(
                     "once when it has one",
                 )
             tensor_arg = state.device_function.tensor_arg(value_proxy)
-            indexed_values.append(
-                expr_from_string(
-                    "{value}[{idx}]",
-                    value=expr_from_string(tensor_arg.name),
-                    idx=expr_from_string(entry),
+            # The element as a value of its dtype (the raw read of an unsigned
+            # tensor is a signed one), then converted to the target's dtype,
+            # as the operand of every other atomic is and as the reference
+            # converts it: the DSL picks the signed or the unsigned
+            # instruction of an atomic maximum or minimum by the operand's
+            # type.
+            read = cute_unsigned_read(f"{tensor_arg.name}[{entry}]", value_proxy.dtype)
+            if value_proxy.dtype != target.dtype:
+                read = cute_cast_text(
+                    read, env.backend.dtype_str(target.dtype), value_proxy.dtype
                 )
-            )
+            indexed_values.append(expr_from_string(read))
             continue
         # A scalar (a Python or symbolic number) or a 0-d tensor is the one
         # value of every entry.
@@ -2268,6 +2318,12 @@ def _atomic_value(state: CodegenState, position: int) -> object:
         if text is not None:
             return expr_from_string(text)
     return state.ast_args[position]
+
+
+# The ``hl.atomic_*`` name of each ``cute.arch`` function, for messages.
+_CUTE_ATOMIC_NAMES = {
+    cute_func: operation.__name__ for operation, cute_func, *_ in _ATOMIC_RMW_FORMS
+}
 
 
 def _atomic_rmw_codegen(

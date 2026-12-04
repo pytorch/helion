@@ -996,6 +996,35 @@ class TestAutotunerAccuracy(AutotunerTestCase):
         ):
             add(*args)
 
+    def test_a_host_assert_on_an_argument_raises_from_the_autotuning_call(
+        self,
+    ) -> None:
+        """The kernel's own error for the call's arguments is raised as it is.
+
+        The baseline runs the kernel before a config is chosen.  A failed
+        ``assert`` of the host code is the caller's error, which a call that
+        does not autotune raises, and not ``InvalidConfig`` for a config
+        that failed.  A call that raises chooses no config, so the next one
+        autotunes too.
+        """
+
+        @helion.kernel(
+            configs=[helion.Config(block_sizes=[32]), helion.Config(block_sizes=[64])],
+            autotune_log_level=0,
+            autotune_benchmark_subprocess=False,
+        )
+        def scaled(x: torch.Tensor, n: int) -> torch.Tensor:
+            assert n >= 0, "n must not be negative"
+            out = torch.empty_like(x)
+            for tile in hl.tile(x.size(0)):
+                out[tile] = x[tile] * n
+            return out
+
+        x = torch.randn([128], device=DEVICE)
+        for _ in range(2):
+            with self.assertRaisesRegex(AssertionError, "n must not be negative"):
+                scaled(x, -1)
+
     def test_reference_baseline_shrinks_after_hardware_rejection(self) -> None:
         """A reference config the device rejects backs off instead of aborting.
 
