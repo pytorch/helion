@@ -103,7 +103,7 @@ def _position_lane_offset(
             f"{lanes.get(i, index)} * "
             f"{state.device_function.tensor_stride(tensor, i).name}"
             for i, index in enumerate(per_dim.dim_index_exprs)
-            if not env.known_equal(tensor.size(i), 1)
+            if lanes.get(i, index) != "0" and not env.known_equal(tensor.size(i), 1)
         )
     )
 
