@@ -433,14 +433,19 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     # elsewhere the knob is read as off (``_vectorize_affine_tile_lanes``),
     # so the configs and the code of such a kernel are the ones it had
     # before the knob.
-    from .pointer_packets import has_device_pointer_accesses
+    from .pointer_packets import device_pointer_itemsize
 
-    config_spec.cute_pointer_packet_sites = (
-        env.settings.static_shapes
+    itemsize = (
+        device_pointer_itemsize(device_ir)
+        if env.settings.static_shapes
         and env.index_dtype == torch.int32
         and not config_spec.matmul_facts
-        and has_device_pointer_accesses(device_ir)
+        else 0
     )
+    config_spec.cute_pointer_packet_sites = itemsize > 0
+    # ... and the widest element among those accesses, which no tensor of the
+    # kernel shows.
+    config_spec.cute_pointer_packet_itemsize = itemsize
     # Inline assembly that is proven scalar arithmetic and that the lane
     # passes take (not the stream of ``hl.rand``): a lane loop with it keeps
     # its packets under ``cute_asm_packets``, which the search sets on the

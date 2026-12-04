@@ -1364,8 +1364,13 @@ class ConfigSpec:
         # read on the device), in a kernel with static shapes,
         # ``index_dtype=torch.int32`` and no matmul.  The search then gives
         # the configs it decodes ``cute_pointer_packets`` where they have
-        # vector lanes (``pointer_packets.has_device_pointer_accesses``).
+        # vector lanes (``pointer_packets.device_pointer_itemsize``, as the
+        # next).
         self.cute_pointer_packet_sites = False
+        # ... and the widest element among those accesses in bytes, 0 without
+        # a site: a stack tensor is no tensor of the kernel, so no other fact
+        # of the spec holds the element that its packets carry.
+        self.cute_pointer_packet_itemsize = 0
         # Set by DeviceIR analysis: whether the kernel has inline assembly
         # (``hl.inline_asm_elementwise``) that is declared pure and proven to
         # be scalar arithmetic, the compiler's own uniform stream

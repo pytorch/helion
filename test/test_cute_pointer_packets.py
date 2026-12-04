@@ -720,6 +720,7 @@ def test_a_row_of_bytes_has_no_site() -> None:
     )
     bound = cpu_bind(_peer_rows, args)
     assert not bound.config_spec.cute_pointer_packet_sites
+    assert bound.config_spec.cute_pointer_packet_itemsize == 0
     codes = [
         bound.to_code(
             bound.config_spec.normalized_config(
@@ -1006,6 +1007,8 @@ def test_the_knob_acts_in_a_kernel_with_static_shapes_only(
     bound = cpu_bind(kernel, _peer_args(False)[:-1])
     spec = bound.config_spec
     assert spec.cute_pointer_packet_sites == static_shapes
+    # (the rows are bf16: two bytes an element, and none without a site)
+    assert spec.cute_pointer_packet_itemsize == (2 if static_shapes else 0)
     with bound.env:
         generation = ConfigGeneration(spec)
         config = spec.normalized_config(helion.Config.from_dict(_LANES))
@@ -1049,6 +1052,7 @@ def test_the_knob_changes_nothing_under_64_bit_indices(case: str) -> None:
     bound = cpu_bind(kernel, arguments)
     spec = bound.config_spec
     assert not spec.cute_pointer_packet_sites
+    assert spec.cute_pointer_packet_itemsize == 0
     with bound.env:
         generation = ConfigGeneration(spec)
         config = spec.normalized_config(helion.Config.from_dict(_LANES))
