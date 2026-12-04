@@ -226,6 +226,8 @@ def test_int8_default_releases_an_eight_warp_ring(n: int) -> None:
     assert config["cute_mma_dag_warps"] == 8, config
     assert config["cute_mma_dag_stages"] == 2, config
     assert config["cute_mma_dag_slot_release"] == "mbarrier", config
+    # One int8 accumulator: the group loop unrolls by two.
+    assert config["cute_mma_dag_unroll"] == 2, config
     torch.testing.assert_close(
         bound(*args).cpu(), nibble_reference(*args), rtol=0, atol=0
     )
@@ -255,6 +257,7 @@ def test_int8_default_without_a_released_ring_is_four_warps() -> None:
     assert config["cute_mma_dag_warps"] == 4, config
     assert config["cute_mma_dag_stages"] == 1, config
     assert config["cute_mma_dag_slot_release"] == "barrier", config
+    assert config["cute_mma_dag_unroll"] == 1, config
     w = _CHAINS[5](q.long()).to(torch.int8).long()
     expected = (a.long() @ w.T).float()
     torch.testing.assert_close(bound(*args).cpu(), expected, rtol=0, atol=0)
@@ -623,3 +626,124 @@ def test_int32_sums_wrap_like_torch() -> None:
     assert "mma_s8(" in code
     expected = torch.full((64, 64), 2.0**24, device=DEVICE)
     torch.testing.assert_close(fn(a, q, 2), expected, rtol=0, atol=0)
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+@pytest.mark.parametrize("unroll", [2, 4])
+def test_unroll_hint_on_the_ring_loops(unroll: int) -> None:
+    """``cute_mma_dag_unroll`` marks the loops walking a ring: the group loop
+    a one-trip ring spans (``nibble_linear``) and an innermost ring loop of
+    many trips (``byte_chain_dot``'s K loop); a one-trip loop and the loops
+    walking no ring stay rolled.  Exact results either way."""
+    args = nibble_operands(256, 384, 1024)
+    config = {
+        "block_sizes": [128, 128],
+        "cute_mma_dag": "warp",
+        "cute_mma_dag_warps": 8,
+        "cute_mma_dag_stages": 2,
+        "cute_mma_dag_slot_release": "mbarrier",
+        "cute_mma_dag_unroll": unroll,
+    }
+    code, fn = _compile(nibble_linear, args, config)
+    torch.testing.assert_close(fn(*args).cpu(), nibble_reference(*args), rtol=0, atol=0)
+    unrolled = re.findall(r"for (md_i\d*) in cutlass\.range\(([^)]*)\):", code)
+    assert [bounds for _var, bounds in unrolled if "unroll" in bounds] == [
+        f"0, 4, unroll={unroll}"
+    ], unrolled
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randint(-128, 128, (192, 1536), dtype=torch.int8, generator=generator)
+    q = torch.randint(0, 256, (256, 1536), dtype=torch.uint8, generator=generator)
+    k_args = (a.to(DEVICE), q.to(DEVICE), 2)
+    code, fn = _compile(
+        byte_chain_dot,
+        k_args,
+        {**config, "block_sizes": [64, 64], "cute_mma_dag_warps": 4},
+    )
+    w = _CHAINS[2](q.long()).to(torch.int8).long()
+    torch.testing.assert_close(
+        fn(*k_args).cpu(), (a.long() @ w.T).float(), rtol=0, atol=0
+    )
+    assert f"cutlass.range(0, 12, unroll={unroll})" in code, code
+
+
+def grouped_byte_dot(
+    a: torch.Tensor, q: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """Per 256-wide group of K, ``a`` int8 times ``q ^ 85`` (as int8) summed
+    in int32 over a K loop of four trips, then scaled per column into fp32."""
+    m, k = a.size()
+    n = q.size(0)
+    groups = k // 256
+    a_v = a.view(m, groups, 256)
+    q_v = q.view(n, groups, 256)
+    out = torch.empty([m, n], dtype=torch.float32, device=a.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for g in hl.grid(groups):
+            dot = hl.zeros([tile_m, tile_n], dtype=torch.int32)
+            for tile_k in hl.tile(256, block_size=64):
+                w = (q_v[tile_n, g, tile_k] ^ 85).to(torch.int8)
+                dot = hl.dot(a_v[tile_m, g, tile_k], w.T, acc=dot)
+            acc = acc + dot.to(torch.float32) * scale[tile_n, g][None, :]
+        out[tile_m, tile_n] = acc
+    return out
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_unroll_leaves_the_loop_over_a_multi_trip_ring_rolled() -> None:
+    """A nested K loop of four trips is the ring loop the hint marks; the
+    group loop around it (eight groups), whose epilogue issues only the next
+    group's first trips (the ring does not span it), stays rolled."""
+    generator = torch.Generator().manual_seed(0)
+    a = torch.randint(-128, 128, (128, 2048), dtype=torch.int8, generator=generator)
+    q = torch.randint(0, 256, (128, 2048), dtype=torch.uint8, generator=generator)
+    scale = torch.rand(128, 8, generator=generator) + 0.5
+    args = (a.to(DEVICE), q.to(DEVICE), scale.to(DEVICE))
+    code, fn = _compile(
+        grouped_byte_dot,
+        args,
+        {
+            "block_sizes": [64, 64],
+            "cute_mma_dag": "warp",
+            "cute_mma_dag_warps": 4,
+            "cute_mma_dag_stages": 2,
+            "cute_mma_dag_unroll": 2,
+        },
+    )
+    w = _CHAINS[2](q.long()).to(torch.int8).long()
+    dots = torch.einsum("mgk,ngk->mng", a.long().view(128, 8, 256), w.view(128, 8, 256))
+    # The fp32 group sums in the kernel's order (an FMA may round once less).
+    expected = torch.zeros(128, 128)
+    for g in range(8):
+        expected = expected + dots[:, :, g].float() * scale[None, :, g]
+    atol = float(expected.abs().max()) * 2**-21
+    torch.testing.assert_close(fn(*args).cpu(), expected, rtol=0, atol=atol)
+    loops = re.findall(r"cutlass\.range\(([^)]*)\)", code)
+    assert "0, 8" in loops, loops
+    assert [bounds for bounds in loops if "unroll" in bounds] == ["0, 4, unroll=2"], (
+        loops
+    )
+
+
+@skipIfNotCUDA()
+@skipIfCudaCapabilityLessThan((9, 0))
+def test_unroll_needs_the_warp_mode() -> None:
+    """Without the warp mode the unroll hint has no subject: the normalizer
+    pins it to 1."""
+    args = nibble_operands(256, 384, 1024)
+    bound = helion.kernel(
+        nibble_linear,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        ignore_warnings=[helion.exc.FastMathUnused],
+    ).bind(args)
+    with bound.env:
+        off = bound.config_spec.normalized_config(
+            helion.Config(
+                block_sizes=[64, 128], cute_mma_dag="off", cute_mma_dag_unroll=2
+            )
+        ).config
+    assert off["cute_mma_dag_unroll"] == 1, off
