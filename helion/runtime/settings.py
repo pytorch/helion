@@ -131,6 +131,11 @@ def _env_get_optional_float(var_name: str) -> float | None:
         raise ValueError(f"{var_name} must be a float, got {value!r}") from err
 
 
+def _env_get_float(var_name: str, default: float) -> float:
+    result = _env_get_optional_float(var_name)
+    return default if result is None else result
+
+
 def _env_get_bool(var_name: str, default: bool) -> bool:
     return _parse_env_bool(var_name, os.environ.get(var_name), default)
 
@@ -516,6 +521,9 @@ class _Settings:
     )
     distributed: bool = dataclasses.field(
         default_factory=functools.partial(_env_get_bool, "HELION_DISTRIBUTED", False)
+    )
+    wait_deadline_s: float = dataclasses.field(
+        default_factory=functools.partial(_env_get_float, "HELION_WAIT_DEADLINE_S", 0.0)
     )
     autotune_log_level: int = dataclasses.field(default_factory=_get_autotune_log_level)
     autotune_log: str | None = dataclasses.field(default_factory=_get_autotune_log_path)
@@ -907,6 +915,15 @@ class Settings(_Settings):
         "autotune_force_persistent": (
             "If True, restrict pid_type choices to persistent kernels only during config selection. "
             "Set HELION_AUTOTUNE_FORCE_PERSISTENT=1 to force persistent kernel autotuning globally."
+        ),
+        "wait_deadline_s": (
+            "Seconds a CTA's in-band cross-GPU wait (the vote loop of a peer "
+            "load's poll) may spin before it faults: once the device's wait record "
+            "is armed (``helion.runtime.arm_wait_record``), the first CTA past the "
+            "deadline writes the record (``helion.runtime.read_wait_record``) and "
+            "the kernel traps; unarmed, the wait restarts its clock. 0 (default) "
+            "bounds nothing and emits no code. Set HELION_WAIT_DEADLINE_S=S or pass "
+            "wait_deadline_s=S to helion.kernel."
         ),
         "distributed": (
             "Force distributed compilation behavior (persistent-only PID types, signal-pad SM "

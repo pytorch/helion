@@ -998,6 +998,9 @@ class TritonBackend(Backend):
                 if peer is not None and peer.mirrors:
                     shares = tuple(peer.mirrors[i].share for i in sorted(peer.mirrors))
                     out.append(f"_persistent_state_rank_shares={shares!r}")
+                # Bounded waits: the launcher stores the wait record's address.
+                if peer is not None and peer.wait_record:
+                    out.append(f"_wait_record=({peer.slot}, {peer.wait_record})")
         env = CompileEnvironment.current()
         if env.pdl_entry or env.pdl_exit:
             out.append("launch_pdl=True")

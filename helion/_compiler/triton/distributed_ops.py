@@ -687,6 +687,8 @@ class InbandPoll:
     scope: list[ast.AST] | None = field(default=None, compare=False)
     base: str | None = None
     delta: int = 0
+    # The word offset of the source's slot in this rank's state (a scalar).
+    slot: str | None = None
 
     def load(self, epoch: str) -> ast.stmt:
         # A plain volatile load vectorizes; masked lanes read as current (and
@@ -1722,6 +1724,7 @@ def inband_load_codegen(state: CodegenState, codegen_load: LoadCodegen) -> LoadC
                 scope=scope,
                 base=base,
                 delta=delta,
+                slot=slot,
             )
         )
         device_function.inband_access_ids.update(ids)
@@ -1824,6 +1827,149 @@ def _stale(peer_epoch: str, polls: list[InbandPoll]) -> str:
         f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', args=[{flags}], "
         "dtype=tl.int32, is_pure=False, pack=1)"
     )
+
+
+def _wait_clock(dummy: str) -> str:
+    """%globaltimer >> 20 (~1.05 ms ticks) as a nonzero int32, read by each
+    thread (``dummy``: an operand, unused)."""
+    asm = (
+        "{ .reg .b64 t; mov.u64 t, %globaltimer; shr.u64 t, t, 20; "
+        "cvt.u32.u64 $0, t; or.b32 $0, $0, 1; }"
+    )
+    return (
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', "
+        f"args=[{dummy}], dtype=tl.int32, is_pure=False, pack=1)"
+    )
+
+
+def _vote_or(flag: str, threads: int) -> str:
+    """Whether any thread of the CTA's ``threads`` holds a nonzero ``flag``."""
+    asm = (
+        "{ .reg .pred p, q; setp.ne.s32 p, $1, 0; "
+        f"bar.red.or.pred q, 0, {threads}, p; selp.s32 $0, 1, 0, q; }}"
+    )
+    return (
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,r', "
+        f"args=[{flag}], dtype=tl.int32, is_pure=False, pack=1)"
+    )
+
+
+def _wait_site(node: torch.fx.Node) -> int:
+    """The site code of a bounded wait on ``node``: a crc of its file in the
+    high half (its top bit set: never 0) and its line, registered in
+    ``helion.runtime.wait_sites``."""
+    import os
+    import zlib
+
+    from ...runtime import wait_sites
+
+    location = node.meta.get("location")
+    filename = os.path.basename(getattr(location, "filename", "") or "")
+    line = getattr(location, "lineno", 0) or 0
+    site = (0x8000 | zlib.crc32(filename.encode()) & 0x7FFF) << 16 | line & 0xFFFF
+    wait_sites[site] = f"{filename}:{line}"
+    return site
+
+
+def _wait_expired(
+    peer: PeerState, now: str, clock: str, mailbox: str, site: int, deadline: float
+) -> str:
+    """Past the deadline: unarmed (the record's word 8 is 0), the wait restarts
+    its clock (returns ``now``); armed, thread 0 of the first CTA to claim the
+    record writes it (sgl-nvidia-mega's hop error record: the magic last, by a
+    system-scope release store) and every thread traps 1 ms after the magic is
+    visible to it, or 100 ms on.  Scalar operands only, and no barrier: every
+    thread of the CTA enters it.  No fence instruction: one anywhere in a
+    kernel makes ptxas keep every unused-result atomic (the tile dependency
+    releases) as a returning ATOMG instead of a REDG.  ``$0`` is written last:
+    without an early-clobber constraint it may share an input's register."""
+    from ...runtime.triton.launcher import WAIT_KIND_INBAND_POLL
+    from ...runtime.triton.launcher import WAIT_RECORD_ARMED
+    from ...runtime.triton.launcher import WAIT_RECORD_MAGIC
+
+    record, claim = 8 * peer.wait_record, 8 * (peer.wait_record + 1)
+
+    def store(word: int, value: str) -> str:
+        return f"@w st.relaxed.sys.global.b32 [rec+{4 * word}], {value};"
+
+    asm = " ".join(
+        [
+            "{ .reg .pred p, w; .reg .b32 a, o, v, x, lo, hi; .reg .b64 rec, m, t, u;",
+            f"ld.global.u64 rec, [$1+{record}];",
+            f"ld.relaxed.sys.global.b32 a, [rec+{4 * WAIT_RECORD_ARMED}];",
+            "setp.eq.u32 p, a, 0; @p bra DONE${:uid};",
+            "mov.u32 x, %tid.x; setp.eq.u32 w, x, 0;",
+            f"@w atom.relaxed.gpu.global.cas.b32 o, [$1+{claim}], 0, 1;",
+            "@w setp.eq.u32 w, o, 0;",
+            "@w ld.relaxed.sys.global.u64 m, [$5];",
+            f"@w mov.u32 x, {WAIT_KIND_INBAND_POLL};",
+            store(1, "x"),
+            f"@w mov.u32 x, {site};",
+            store(2, "x"),
+            "@w mov.u32 x, 65535;",
+            store(3, "x"),
+            store(4, "$4"),
+            "@w sub.s32 x, $2, $3; @w mul.lo.u32 x, x, 1074; @w shr.u32 x, x, 10;",
+            store(5, "x"),
+            "@w mov.b64 {lo, hi}, m;",
+            store(6, "hi"),
+            f"@w mov.u32 x, {round(deadline * 1000)};",
+            store(7, "x"),
+            f"@w mov.u32 x, {WAIT_RECORD_MAGIC};",
+            "@w st.release.sys.global.b32 [rec], x;",
+            "mov.u64 t, %globaltimer;",
+            "WAIT${:uid}: ld.relaxed.sys.global.b32 v, [rec];",
+            f"setp.eq.u32 p, v, {WAIT_RECORD_MAGIC};",
+            "mov.u64 u, %globaltimer; sub.s64 u, u, t;",
+            "@p setp.ge.s64 p, u, 1000000; @p bra TRAP${:uid};",
+            "setp.lt.s64 p, u, 100000000; @p bra WAIT${:uid};",
+            "TRAP${:uid}: trap;",
+            "DONE${:uid}: mov.u32 $0, $2; }",
+        ]
+    )
+    return (
+        f"tl.inline_asm_elementwise(asm={asm!r}, constraints='=r,l,r,r,r,l', "
+        f"args=[{peer.state}, {now}, {clock}, tl.cast({peer.epoch}, tl.uint32), "
+        f"{mailbox}], dtype=tl.int32, is_pure=False, pack=1)"
+    )
+
+
+def _bounded_wait(
+    device_function: DeviceFunction,
+    peer: PeerState,
+    stale: str,
+    clock: str,
+    voting: list[InbandPoll],
+    deadline: float,
+) -> ast.stmt:
+    """The vote loop's deadline check, on its stale trips (``stale``, a CTA vote,
+    is uniform): each thread's clock starts at its first stale vote; a second
+    vote on whether any thread is past the deadline keeps the expiry uniform."""
+    ticks = -(-int(deadline * 1e9) // (1 << 20))
+    now = device_function.new_var("inband_now", dce=False)
+    late = device_function.new_var("inband_late", dce=False)
+    poll = voting[0]
+    assert poll.slot is not None and poll.threads is not None
+    mailbox = f"{peer.state} + ({poll.slot})"
+    expired = statement_from_string(f"if {late} != 0: pass")
+    assert isinstance(expired, ast.If)
+    expired.body = [
+        statement_from_string(
+            f"{clock} = "
+            f"{_wait_expired(peer, now, clock, mailbox, _wait_site(poll.node), deadline)}"
+        )
+    ]
+    check = statement_from_string(f"if {stale} != 0: pass")
+    assert isinstance(check, ast.If)
+    check.body = [
+        statement_from_string(f"{now} = {_wait_clock(stale)}"),
+        statement_from_string(f"{clock} = tl.where({clock} == 0, {now}, {clock})"),
+        statement_from_string(
+            f"{late} = {_vote_or(f'(({now} - {clock}) > {ticks}).to(tl.int32)', poll.threads)}"
+        ),
+        expired,
+    ]
+    return check
 
 
 def _select(index: str, values: list[int] | list[str]) -> str:
@@ -2123,6 +2269,14 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         raise exc.CrossLoopSchedulingError(
             "because an inband scatter read must be a block outside WS loops"
         )
+    deadline = CompileEnvironment.current().settings.wait_deadline_s
+    if deadline > 0 and any(poll.threads is None for poll in polls):
+        # Only the CTA vote is bounded; its spins then end within a reload.
+        raise exc.BackendUnsupported(
+            "triton",
+            "wait_deadline_s > 0 with an in-band poll outside a CTA vote "
+            "(a warp-specialized loop's or a scalar's)",
+        )
     # Issue every group's first loads before any spin so their latencies overlap.
     for poll in polls:
         cg.add_statement(poll.load(peer.epoch))
@@ -2131,11 +2285,17 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         # A per-thread spin reloads one asm's words at a time; this reloads all.
         # The first trip votes on the first loads, so the vote is emitted once.
         stale = device_function.new_var("inband_stale", dce=False)
-        first = device_function.new_var("inband_first", dce=False)
         device_function.sync_roles[stale] = SyncRole("poll")
         cg.add_statement(statement_from_string(f"{stale} = 1"))
-        cg.add_statement(statement_from_string(f"{first} = 1"))
-        reload = statement_from_string(f"if {first} == 0: pass")
+        if deadline > 0:
+            # The clock doubles as the first-trip flag (0 until a stale vote).
+            first = device_function.new_var("inband_t0", dce=False)
+            cg.add_statement(statement_from_string(f"{first} = 0"))
+            reload = statement_from_string(f"if {first} != 0: pass")
+        else:
+            first = device_function.new_var("inband_first", dce=False)
+            cg.add_statement(statement_from_string(f"{first} = 1"))
+            reload = statement_from_string(f"if {first} == 0: pass")
         assert isinstance(reload, ast.If)
         reload.body = [
             *(poll.load(peer.epoch) for poll in voting),
@@ -2143,11 +2303,18 @@ def flush_inband_polls(cg: CodegenInterface, node: torch.fx.Node) -> None:
         ]
         loop = statement_from_string(f"while {stale} != 0: pass")
         assert isinstance(loop, ast.While)
-        loop.body = [
-            reload,
-            statement_from_string(f"{first} = 0"),
-            statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
-        ]
+        if deadline > 0:
+            loop.body = [
+                reload,
+                statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
+                _bounded_wait(device_function, peer, stale, first, voting, deadline),
+            ]
+        else:
+            loop.body = [
+                reload,
+                statement_from_string(f"{first} = 0"),
+                statement_from_string(f"{stale} = {_stale(peer.epoch, voting)}"),
+            ]
         cg.add_statement(loop)
     for group in _by_group(polls).values():
         words = [poll.word for poll in group]
