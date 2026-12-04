@@ -809,6 +809,19 @@ class Graphs:
             graph = node.graph
         return True
 
+    def carried(self, placeholder: Node) -> bool:
+        """Whether ``placeholder`` is a value its graph's own loop carries, or
+        an input of a while loop's graph, rather than a value passed in once."""
+        gid = self.graph_id[placeholder.graph]
+        if gid in self.whiles:
+            return True
+        owner = self.owner(placeholder)
+        return (
+            owner is not None
+            and _tracing_ops.is_for_loop_target(owner.target)
+            and _carry(placeholder, owner) is not None
+        )
+
     def outer(self, placeholder: Node) -> object:
         """The value the enclosing graph passes in for ``placeholder``."""
         _, args = self.owners[self.graph_id[placeholder.graph]]
