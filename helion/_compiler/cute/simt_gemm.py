@@ -1,7 +1,7 @@
 """Register-blocked SIMT FMA GEMM for exact fp32 matmuls (``cute_simt_mma``).
 
-``dot_precision="ieee"`` (and ``"tf32x3"``) keep fp32 matmuls off the tensor
-cores.  The generic lowering then computes every output element with its own
+``dot_precision="ieee"`` (and ``"tf32x3"`` outside the register-MMA DAG, which
+runs it as 3xTF32) keep fp32 matmuls off the tensor cores.  The generic lowering then computes every output element with its own
 scalar K loop whose two operand loads come straight from global memory, so a
 CTA re-reads each A row ``bn`` times and each B column ``bm`` times and sits
 around one TFLOPS.  This lowering is the classic SIMT SGEMM structure cuBLAS

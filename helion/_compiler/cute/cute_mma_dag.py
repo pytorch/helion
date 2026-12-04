@@ -1209,6 +1209,8 @@ MMA_DAG_TILE_LADDER: tuple[int, ...] = (16, 32, 64, 128)
 MMA_DAG_MIN_BM = 16
 MMA_DAG_MIN_BN = 8
 MMA_DAG_K_STEP = 16
+# An int8 MMA steps 32 elements of K (``mma.sync.m16n8k32``).
+MMA_DAG_INT8_K_STEP = 32
 
 
 def mma_dag_takes_row(extent: int) -> bool:
@@ -1254,11 +1256,38 @@ _TF32_DTYPE = torch.float32
 
 
 def _operand_dtypes() -> tuple[torch.dtype, ...]:
+    """The operand dtypes of the warp MMAs: the 16-bit ones, int8 (the int8
+    MMA accumulating exactly in int32) and fp32 where the dot precision
+    computes it on tensor cores (tf32, or 3xTF32 under ``tf32x3``)."""
+    from .mma_support import cute_fp32_dot_uses_3xtf32
     from .mma_support import cute_fp32_dot_uses_tf32
 
-    if cute_fp32_dot_uses_tf32():
-        return (*_OPERAND_DTYPES, _TF32_DTYPE)
-    return _OPERAND_DTYPES
+    if cute_fp32_dot_uses_tf32() or cute_fp32_dot_uses_3xtf32():
+        return (*_OPERAND_DTYPES, _TF32_DTYPE, torch.int8)
+    return (*_OPERAND_DTYPES, torch.int8)
+
+
+def mma_dag_int_carries_ok(program: MmaDagProgram) -> bool:
+    """Whether every int32 fragment is an int8 dot's result or accumulator:
+    an int32 carry, dot or derived value elsewhere has no register form."""
+    int_slots = mma_dag_int_slots(program)
+    for loop in program.loops:
+        for carry in loop.carries:
+            val = carry.placeholder.meta.get("val")
+            if isinstance(val, torch.Tensor) and val.dtype == torch.int32:
+                if carry.slot not in int_slots:
+                    return False
+    for dot in program.dots:
+        val = dot.node.meta.get("val")
+        int_result = isinstance(val, torch.Tensor) and val.dtype == torch.int32
+        int_operands = dot.a.dtype == torch.int8 and dot.b.dtype == torch.int8
+        if int_result != int_operands:
+            return False
+    for derived in program.derived:
+        val = derived.node.meta.get("val")
+        if isinstance(val, torch.Tensor) and val.dtype == torch.int32:
+            return False
+    return True
 
 
 # Scalar / vector side loads (decays, masks, scales) the per-lane loads read.
@@ -1685,6 +1714,12 @@ class Operand:
     # The axis of each dim of ``value`` (None for a size-1 dim): the frame
     # of the coordinates a pass evaluates the value at.
     dims: tuple[Axis | None, ...] = ()
+    # An int8 operand computed from a byte tile by a chain ``swar_byte_ops``
+    # takes four bytes at a time: its shared tile holds the source bytes as
+    # loaded (one tile for every such chain over the same source, the
+    # ``chain_key``), and each lane rewrites its fragment words in
+    # registers between the ``ldmatrix`` and the MMA.
+    register_convert: bool = False
 
     @property
     def cols_pos(self) -> int:
@@ -2483,10 +2518,18 @@ class CuteMmaDagFacts:
     tiles: tuple[TileFacts, ...]
     # Loop carry snapshots staged through shared memory: (rows, cols, bytes).
     staging: tuple[tuple[int, int, int], ...]
-    # Axis indices that serve as a dot K extent (multiples of 16).
+    # Axis indices that serve as a dot K extent (multiples of 16; of 32 for
+    # an int8 dot's, ``int8_k_axes``).
     k_axes: tuple[int, ...]
     smem_capacity: int
     grid_blocks: int = 1
+    int8_k_axes: tuple[int, ...] = ()
+    # A register-converted byte tile whose source cannot be staged as whole
+    # 16-byte packets (``async_tile_reason``): the warp mode declines it.
+    unstaged_byte_tiles: bool = False
+    # Loop axes whose last trip may be partial (a block that does not divide
+    # a static extent): ``ragged_loop_axes``.
+    ragged_loop_axes: frozenset[int] = frozenset()
     # The loop nest (``TileFacts.frame`` indexes it); one innermost loop
     # with no nesting is the single-loop shape.
     loops: tuple[LoopFacts, ...] = (LoopFacts(-1, True),)
@@ -2840,9 +2883,10 @@ class MmaDagPlan:
             # guarded). A cluster-split rdim (``extent // cluster`` per CTA)
             # is not padded: its slices are whole.
             return axis.size is not None and axis.size != axis.extent
-        return axis.kind == AXIS_ROOT and (
-            block != self.size(axis) or axis.extent % block != 0
-        )
+        return (
+            axis.kind == AXIS_ROOT
+            and (block != self.size(axis) or axis.extent % block != 0)
+        ) or (axis.kind == AXIS_LOOP and axis.extent % block != 0)
 
     def slot_shape(self, slot: int) -> tuple[int, int]:
         rows, cols = self.program.slots[slot]
@@ -4092,7 +4136,30 @@ def mma_dag_config_reason(
                     f"block size {size} must divide the extent {axis.extent} of tile "
                     f"axis {axis.block_id}: a loop bound varies with its tiles"
                 )
-            if not attention_padding and not (axis.ragged and mode == MMA_DAG_WARP):
+            # A ragged static loop: a static bound the block does not divide,
+            # on an axis the per-access predication covers, with no whole-
+            # block side copy along it (the side tile and runs copy every
+            # element of the block).
+            bounded = (
+                axis.kind == AXIS_LOOP
+                and index in facts.ragged_loop_axes
+                and any(
+                    loop.end is not None
+                    and loop.axis == index
+                    and sympy.sympify(loop.end).is_Integer
+                    for loop in facts.loops
+                )
+                and not any(
+                    index in (record.axis, record.along)
+                    and record.kind in ("shared", "run")
+                    for record in facts.aux_loads
+                )
+            )
+            if (
+                not attention_padding
+                and not (axis.ragged and mode == MMA_DAG_WARP)
+                and not (bounded and mode == MMA_DAG_WARP)
+            ):
                 return Reason(
                     f"block size {size} must divide the extent {axis.extent} of tile axis {axis.block_id}"
                 )
@@ -4101,6 +4168,17 @@ def mma_dag_config_reason(
         if resolved[index] % MMA_DAG_K_STEP:
             return Reason(
                 f"the dot K extent {resolved[index]} must be a multiple of {MMA_DAG_K_STEP}"
+            )
+    if facts.unstaged_byte_tiles and mode == MMA_DAG_WARP:
+        return Reason(
+            "a register-converted byte tile must stage whole packets (its source "
+            "is not provably 16-byte aligned)"
+        )
+    for index in facts.int8_k_axes:
+        if resolved[index] % MMA_DAG_INT8_K_STEP:
+            return Reason(
+                f"the int8 dot K extent {resolved[index]} must be a multiple of "
+                f"{MMA_DAG_INT8_K_STEP}"
             )
     for loop in facts.loops:
         if loop.end is None:
@@ -5128,7 +5206,7 @@ def _is_zero_full(node: Node) -> bool:
     fill = node.args[1]
     if type(fill) not in (int, float) or fill != 0:
         return False
-    return node.args[2] is torch.float32
+    return node.args[2] in (torch.float32, torch.int32)
 
 
 def _tile_index_position(node: Node) -> int | None:
@@ -5687,8 +5765,9 @@ class _Matcher:
                 # Computed over its padded row, which the program must keep
                 # to dots over zero-filled loads (``padded_rows_zero_filled``).
                 size = mma_dag_padded_row(extent)
-            if kind == AXIS_LOOP and size is not None and extent % size:
-                raise _NotMine
+            # A ragged static loop (``size`` does not divide ``extent``) runs
+            # a partial last trip under a constant bound (``_loop``); a dot
+            # over it masks the positions past the extent.
             axis = Axis(len(self.axis_list), block_id, kind, extent, loop, size)
             self.axes[block_id] = axis
             self.axis_list.append(axis)
@@ -6999,6 +7078,10 @@ class _Matcher:
         # and per-lane loads cost 16 per atom and K step.
         transposed_tile = role == "b" and val.dtype == torch.float32
         if self.is_frag_leaf(source):
+            if val.dtype == torch.int8:
+                # No exchange or shuffle route writes or holds bytes: an int8
+                # operand comes from a loaded tile.
+                raise _NotMine
             rows, cols = source_dims
             trans = k_source_pos == 0
             transposed_tile = transposed_tile and trans
@@ -7057,7 +7140,12 @@ class _Matcher:
             torch.float32,
             torch.int8,
             torch.uint8,
+            torch.int32,
         ):
+            raise _NotMine
+        # An int32 tile reaches an operand only as fp32 (``group_sum.to(
+        # float32)``: the int32 convert pass writes fp32 packets).
+        if pointwise and access.dtype == torch.int32 and val.dtype != torch.float32:
             raise _NotMine
         if pointwise and access.dtype == val.dtype == torch.float32:
             raise _NotMine
@@ -7066,6 +7154,9 @@ class _Matcher:
         if access.dtype in (torch.int8, torch.uint8) and val.dtype == torch.float32:
             raise _NotMine
         trans = k_source_pos == rows_pos
+        # The int32 convert pass writes the natural, K-contiguous tile only.
+        if pointwise and access.dtype == torch.int32 and trans:
+            raise _NotMine
         # (Only the widen pass scatters into the transposed tile: an
         # unaligned source keeps the natural tile and per-lane B reads.)
         transposed_tile = (
@@ -7079,7 +7170,7 @@ class _Matcher:
             rows, cols = cols, rows
             trans = False
             chain = (*chain, "transposed")
-        return Operand(
+        result = Operand(
             role=role,
             kind="load",
             value=value,
@@ -7097,6 +7188,34 @@ class _Matcher:
             rows_pos=rows_pos,
             transposed_tile=transposed_tile,
         )
+        if (
+            pointwise
+            and val.dtype == torch.int8
+            and access.dtype in (torch.int8, torch.uint8)
+            and not trans
+            and not transposed_tile
+            and not aux
+            and swar_byte_ops(result) is not None
+        ):
+            result = dataclasses.replace(
+                result, register_convert=True, chain_key=(source, ("bytes",))
+            )
+        if val.dtype == torch.int8 and (
+            result.trans
+            or result.transposed_tile
+            or (
+                pointwise
+                and not result.register_convert
+                and access.dtype != torch.uint8
+            )
+        ):
+            # An int8 operand is read by the byte ldmatrix with K along the
+            # tile columns (``ldmatrix.trans`` moves 16-bit pairs), and a
+            # computed one is rewritten in registers or by the byte convert
+            # pass of a uint8 source: the in-place pass (an int8 source) and
+            # the fp32 / 16-bit convert passes write 16-bit packets.
+            raise _NotMine
+        return result
 
     def squeeze_lead(self, node: Node) -> Node:
         """A dot operand through the views that touch only its leading
@@ -7555,7 +7674,8 @@ class _Matcher:
         for node in dot_nodes:
             val = node.meta.get("val")
             if not isinstance(val, torch.Tensor) or (
-                val.dtype != torch.float32 and rounded_dot_dtype(node) is None
+                val.dtype not in (torch.float32, torch.int32)
+                and rounded_dot_dtype(node) is None
             ):
                 raise _NotMine
             for size in val.shape[-2:]:
@@ -7919,6 +8039,14 @@ class _Matcher:
                     tile_end = self.loop_ends[block_id][1]
                 elif self.static_int(hi_val) != axis.extent:
                     raise _NotMine
+                elif axis.size is not None and axis.extent % axis.size:
+                    # A static extent the loop's fixed block size does not
+                    # divide: the last trip is partial, run like a varying
+                    # bound (``mma_dag_bound_masks`` zeroes its K positions
+                    # past the extent).
+                    if len(block_ids) != 1:
+                        raise _NotMine
+                    tile_end = sympy.Integer(axis.extent)
         if len(axes) > 1:
             # A multi-dim tile loop has no single bound; its iteration
             # space is the product of its axes' trips.
@@ -7980,7 +8108,10 @@ class _Matcher:
                 continue
             init, out, phi = carried[placeholder]
             val = placeholder.meta.get("val")
-            if not isinstance(val, torch.Tensor) or val.dtype != torch.float32:
+            if not isinstance(val, torch.Tensor) or val.dtype not in (
+                torch.float32,
+                torch.int32,
+            ):
                 raise _NotMine
             dims = self.tile_dims(placeholder)
             if len(dims) == 2:
@@ -8955,6 +9086,8 @@ def match_mma_dag(
     Heuristics omit the resolver; plan-time matching uses configured extents.
     """
     program = _Matcher(graphs, resolve_block_size).match()
+    if program is not None and not mma_dag_int_carries_ok(program):
+        return None
     if program is not None and any(
         access.index_map is not None for access in program.accesses
     ):
@@ -9002,6 +9135,97 @@ def _frag_readers(program: MmaDagProgram) -> dict[Node, list[tuple[object, ...]]
     for scan in program.scans:
         add(scan.frag, "scan", scan)
     return readers
+
+
+def mma_dag_int_slots(program: MmaDagProgram) -> frozenset[int]:
+    """The fragment slots holding int32 registers: the result and accumulator
+    slots of the int8 dots, which accumulate exactly in int32."""
+    slots: set[int] = set()
+    for dot in program.dots:
+        if dot.a.dtype == torch.int8:
+            slots.add(dot.slot)
+            if dot.acc_slot is not None:
+                slots.add(dot.acc_slot)
+    return frozenset(slots)
+
+
+_SWAR_BINARY: dict[object, str] = {
+    torch.ops.aten.bitwise_and.Scalar: "and",
+    torch.ops.aten.bitwise_or.Scalar: "or",
+    torch.ops.aten.bitwise_xor.Scalar: "xor",
+    torch.ops.aten.__and__.Scalar: "and",
+    torch.ops.aten.__or__.Scalar: "or",
+    torch.ops.aten.__xor__.Scalar: "xor",
+    torch.ops.aten.__rshift__.Scalar: "shr",
+    torch.ops.aten.__lshift__.Scalar: "shl",
+    torch.ops.aten.mul.Tensor: "mul",
+    torch.ops.aten.add.Tensor: "add",
+    torch.ops.aten.sub.Tensor: "sub",
+}
+
+_SWAR_INT_DTYPES = (torch.int8, torch.uint8, torch.int16, torch.int32, torch.int64)
+
+
+def swar_byte_ops(operand: Operand) -> tuple[tuple[str, int], ...] | None:
+    """The pointwise chain from a byte tile to an 8-bit operand value as
+    operations on four packed bytes at once, or None when some step has no
+    such form.  Every step must be exact modulo 256 lane by lane: bitwise
+    ops, left shifts, power-of-two multiplies, additions and subtractions
+    of integer constants and integer casts (``((packed & 15).to(int32) * 16
+    - 128).to(int8)``), plus logical right shifts of a value still typed
+    ``uint8`` (``packed >> 4``); a right shift of a wider or signed value,
+    a comparison or a general multiply needs the element values."""
+    load = operand.load
+    if (
+        load is None
+        or load.dtype not in (torch.int8, torch.uint8)
+        or operand.dtype not in (torch.int8, torch.uint8)
+    ):
+        return None
+    steps: list[tuple[str, int, torch.dtype]] = []
+    node = operand.value
+    while node is not load.node:
+        if node.op != "call_function" or not node.args or node.kwargs:
+            return None
+        source = node.args[0]
+        if not isinstance(source, torch.fx.Node):
+            return None
+        if node.target is torch.ops.aten.permute.default:
+            # The operand's transposed read moves elements, not values.
+            node = source
+            continue
+        source_val = source.meta.get("val")
+        if not isinstance(source_val, torch.Tensor):
+            return None
+        if node.target is torch.ops.prims.convert_element_type.default:
+            if node.args[1] not in _SWAR_INT_DTYPES:
+                return None
+            node = source
+            continue
+        kind = _SWAR_BINARY.get(node.target)
+        if kind is None or len(node.args) != 2:
+            return None
+        constant = node.args[1]
+        if not isinstance(constant, int) or isinstance(constant, bool):
+            return None
+        if source_val.dtype not in _SWAR_INT_DTYPES:
+            return None
+        steps.append((kind, constant, source_val.dtype))
+        node = source
+    ops: list[tuple[str, int]] = []
+    for kind, constant, dtype in reversed(steps):
+        if kind == "mul":
+            if constant <= 0 or constant & (constant - 1):
+                return None
+            kind, constant = "shl", constant.bit_length() - 1
+        if kind == "shr" and (dtype != torch.uint8 or constant < 0):
+            return None
+        if kind == "shl" and constant < 0:
+            return None
+        if kind == "sub":
+            kind, constant = "add", -constant
+        ops.append((kind, constant))
+    return tuple(ops)
 
 
 def mma_dag_pass_chains(program: MmaDagProgram) -> dict[Node, tuple[Derived, ...]]:
@@ -9176,6 +9400,42 @@ def ragged_root_axes(program: MmaDagProgram) -> frozenset[int]:
     return frozenset(candidates)
 
 
+def ragged_loop_axes(program: MmaDagProgram) -> frozenset[int]:
+    """The loop axes (by index) whose last trip may run partial on the warp
+    path (``mma_dag_config_reason`` admits a block that does not divide such
+    an axis' static extent): the exclusions of ``ragged_root_axes`` that the
+    per-access predication relies on -- no folded-address or repeated-axis
+    access, a contiguous dim only where its extent fills whole moves
+    (``contiguous_granule_bytes``), no offset subscript and no scanned
+    fragment along the axis.  A dot's K is admitted: the bound masks zero its
+    positions past the extent."""
+    candidates = {axis.index for axis in program.axes if axis.kind == AXIS_LOOP}
+    for access in program.accesses:
+        if access.index_map is not None or access.repeated_axes:
+            candidates.difference_update(axis.index for axis in access.dims)
+            continue
+        if len(access.tile_dims) == 2:
+            # A packet or element pair along the contiguous dim must lie
+            # wholly inside the extent or wholly past it (``packet_exists``,
+            # ``pair_preds`` check its first element).
+            granule = contiguous_granule_bytes(access)
+            candidates.difference_update(
+                axis.index
+                for axis, stride in zip(
+                    access.tile_dims, access.tile_dim_strides, strict=True
+                )
+                if stride == 1 and (axis.extent * access.dtype.itemsize) % granule
+            )
+        candidates.difference_update(
+            cast("Axis", subscript.axis).index
+            for subscript in access.subscripts
+            if subscript.kind == "axis" and subscript.offset is not None
+        )
+    for scan in program.scans:
+        candidates.difference_update(axis.index for axis in program.slots[scan.slot])
+    return frozenset(candidates)
+
+
 def ragged_min_blocks(program: MmaDagProgram, ragged: frozenset[int]) -> dict[int, int]:
     """Axis index -> the smallest block of each ``ragged`` axis that is the
     contiguous dim of a 2-D access (``AxisFacts.min_block``): the elements
@@ -9261,7 +9521,11 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 continue
             seen.add(operand.chain_key)
             source_bytes = 0
-            if operand.load is not None and operand.load.dtype != operand.dtype:
+            if (
+                operand.load is not None
+                and operand.load.dtype != operand.dtype
+                and not operand.register_convert
+            ):
                 source_bytes = operand.load.dtype.itemsize
             frame = program.operand_frame(dot, operand)
             tiles.append(
@@ -9363,6 +9627,17 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
         k_axes=tuple(sorted({dot.k.index for dot in program.dots})),
         smem_capacity=target_facts.per_cta_smem_capacity_bytes(env.device),
         grid_blocks=grid_blocks,
+        int8_k_axes=tuple(
+            sorted({dot.k.index for dot in program.dots if dot.a.dtype == torch.int8})
+        ),
+        unstaged_byte_tiles=any(
+            operand.register_convert
+            and operand.load is not None
+            and async_tile_reason(env, operand.load, operand.cols_pos) is not None
+            for dot in program.dots
+            for operand in (dot.a, dot.b)
+        ),
+        ragged_loop_axes=ragged_loop_axes(program),
         tcgen05=tcgen05_facts(program),
         live=mma_dag_live_slots(program),
         edges=mma_dag_frag_edges(program),
@@ -9412,7 +9687,11 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                     dot.loop == loop.index
                     and dot.k is loop.axes[0]
                     and any(
-                        operand.kind == "load" and operand.pointwise
+                        operand.kind == "load"
+                        and operand.pointwise
+                        # Its rows past the extent are not zero after the
+                        # in-register rewrite (``mma_dag_bound_masks``).
+                        and not operand.register_convert
                         for operand in (dot.a, dot.b)
                     )
                     for dot in program.dots
@@ -9553,6 +9832,7 @@ def async_route_reason(
     byte_conversion = load.dtype in (torch.int8, torch.uint8) and operand.dtype in (
         torch.float16,
         torch.bfloat16,
+        torch.int8,
     )
     if (
         load.dtype != operand.dtype
@@ -9777,7 +10057,11 @@ def mma_dag_bound_masks(
             if dot.k is not axis:
                 continue
             for operand in (dot.a, dot.b):
-                if operand.kind == "load" and operand.pointwise:
+                if (
+                    operand.kind == "load"
+                    and operand.pointwise
+                    and not operand.register_convert
+                ):
                     masks[dot.node] = operand.role
                     break
             else:
@@ -10038,7 +10322,15 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
                 continue
             assert operand.load is not None
             source_cols = sizes[operand.load.tile_dims[operand.cols_pos].index]
-            if async_route_reason(env, operand, source_cols) is not None:
+            if operand.register_convert:
+                # The tile holds the source bytes; the lanes rewrite their
+                # fragment words (``Operand.register_convert``).
+                if async_tile_reason(env, operand.load, operand.cols_pos) is not None:
+                    raise _decline(
+                        "a register-converted byte tile must stage whole packets"
+                    )
+                route = ROUTE_DIRECT
+            elif async_route_reason(env, operand, source_cols) is not None:
                 route = ROUTE_SYNC
             elif operand.load.dtype != operand.dtype:
                 route = ROUTE_CONVERT

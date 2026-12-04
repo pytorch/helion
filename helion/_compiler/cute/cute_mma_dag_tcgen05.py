@@ -144,6 +144,7 @@ from .cute_mma_dag_emitter_base import _TmaMap
 from .cute_mma_dag_emitter_base import tma_wrapper_plan
 from .cute_warp_mma_gemm import _swizzled_chunk
 from .matmul_utils import strip_new_vars
+from .mma_support import cute_fp32_dot_uses_3xtf32
 from .state import cute_codegen_state
 
 if TYPE_CHECKING:
@@ -480,6 +481,13 @@ def tcgen05_facts(program: MmaDagProgram) -> Tcgen05Facts | None:
         # warp emitter's as well (a shuffle scan over the mma.sync layout),
         # and so is a windowed store (rows at a runtime offset under a
         # runtime limit: the TMA / staged stores here do not drop rows).
+        return None
+    if any(dot.a.dtype == torch.int8 for dot in program.dots) or (
+        cute_fp32_dot_uses_3xtf32()
+        and any(dot.a.dtype == torch.float32 for dot in program.dots)
+    ):
+        # The int8 dots and the 3xTF32 fp32 dots run on the warp emitter's
+        # INT8 / split-TF32 mma.sync forms only.
         return None
     if program.windowed:
         # A windowed load (its tile's rows at a runtime offset, zero at and
