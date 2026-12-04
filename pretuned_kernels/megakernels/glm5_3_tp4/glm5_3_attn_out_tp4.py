@@ -103,7 +103,7 @@ CONFIG = {
     # W_UV's K, then per o_proj chunk its rows and K, then the router fold's
     # residual and attention terms (rows, K).
     "block_sizes": [64, 16, 64, 16, 64, 16, 64, 16, 64, 16, 64],
-    "num_warps": 4,
+    "num_warps": 8,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
