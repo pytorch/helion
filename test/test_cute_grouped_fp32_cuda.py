@@ -97,6 +97,9 @@ def _bind(
     """Bind and select ``selection``; a binding may normalize the
     ``optional`` keys away. Returns the kernel and the source of its native
     grouped module."""
+    # The flat grouped template is planned for row indices of the default
+    # 32-bit index type: the kernel names that type, whatever
+    # HELION_INDEX_DTYPE says.
     kernel = helion.kernel(
         jagged_dense_bmm.fn,
         backend="cute",
@@ -108,6 +111,7 @@ def _bind(
         cute_segmented_matmul_tiling=True,
         cute_flatten_nested_reductions=True,
         cute_materialize_transformed_operands=True,
+        index_dtype=torch.int32,
     )
     bound = kernel.bind(inputs)
     config = bound.config_spec.normalized_config(

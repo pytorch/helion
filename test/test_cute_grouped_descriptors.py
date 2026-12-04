@@ -233,8 +233,17 @@ def test_two_ordinary_inputs_clear_every_template_they_rewrite() -> None:
         tcgen05_grouped_worklist_source_m_tile=128,
         tcgen05_grouped_full_allocation_a=False,
     )
+    # The int32 offsets are a worklist under 32-bit row indices alone: the
+    # kernel names that type, whatever HELION_INDEX_DTYPE says.
+    kernel = helion.kernel(
+        _grouped_fp32_output.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        index_dtype=torch.int32,
+    )
     with tcgen05_target(), mock_cuda_unavailable(), forbid_cuda_work():
-        source = cpu_bind(_grouped_fp32_output, args).to_code(config)
+        source = cpu_bind(kernel, args).to_code(config)
     statements = _expression_statements(source)
     copies = [
         index
