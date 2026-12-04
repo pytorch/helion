@@ -1658,10 +1658,11 @@ class RingLowering:
             if arg.target in gluon_ops._TRANSPOSES:
                 transposes += 1
             arg = cast("torch.fx.Node", arg.args[0])
-        site = self.sites.get(arg)
+        key = self._site_key(arg, node)
+        site = self.sites.get(key)
         if (
             site is None
-            or arg not in self.acquires
+            or key not in self.acquires
             or transposes != int(transposed)
             or site.descriptor is None
             or site.descriptor.permutation is not None
@@ -1669,7 +1670,12 @@ class RingLowering:
             or site.slot_type[1][-1] != k
         ):
             return None
-        return self.acquires[arg]
+        return self.acquires[key]
+
+    def _site_key(self, load: torch.fx.Node, dot: torch.fx.Node) -> object:
+        """A load's ring site for ``dot``: the dot's own slot of a deferred load
+        that several dots read (``_take_deferred``), else the load's."""
+        return (load, dot) if (load, dot) in self.sites else load
 
     def _k_split(self, node: torch.fx.Node) -> int:
         """Warp groups a register ring dot splits each K step across: the most
@@ -1686,7 +1692,10 @@ class RingLowering:
             arg = cast("torch.fx.Node", node.args[position])
             while gluon_ops._is_view(arg):
                 arg = cast("torch.fx.Node", arg.args[0])
-            if arg in self.sites and self._slot_of(node, position, transposed) is None:
+            if (
+                self._site_key(arg, node) in self.sites
+                and self._slot_of(node, position, transposed) is None
+            ):
                 return 1
         wk = df.config.num_warps
         while wk > 1 and (k // wk) * element % 128:
