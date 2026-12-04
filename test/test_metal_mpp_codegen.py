@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import functools
+from itertools import starmap
 import re
 import textwrap
 import unittest
@@ -617,6 +618,103 @@ class TestMppInvariantViews(unittest.TestCase):
         self.assertEqual(
             least_threadgroup_buffers(body, declarations, {"Q"}),
             [("A", "half", 512)],
+        )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def mm_beside_addmm(
+    x: torch.Tensor, y: torch.Tensor, p: torch.Tensor, q: torch.Tensor
+) -> torch.Tensor:
+    """A matmul with no acc and one from a fill of zeros, added element-wise:
+    partners of one layout class."""
+    m, k = x.size()
+    n = y.size(1)
+    k = hl.specialize(k)
+    out = torch.empty([m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        zero = hl.zeros([tile_m, tile_n], dtype=F32)
+        out[tile_m, tile_n] = torch.mm(x[tile_m, :], y[:, tile_n]) + torch.addmm(
+            zero, p[tile_m, :], q[:, tile_n]
+        )
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def bmm_no_acc(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """A matmul with no acc per batch index: a fresh cooperative tensor whose
+    views read an outer index, range-tested at the op."""
+    b, m, k = x.size()
+    n = y.size(2)
+    k = hl.specialize(k)
+    out = torch.empty([b, m, n], dtype=F32, device=x.device)
+    for tile_m, tile_n in hl.tile([m, n]):
+        for i in hl.grid(b):
+            out[i, tile_m, tile_n] = torch.mm(x[i, tile_m, :], y[i, :, tile_n])
+    return out
+
+
+class TestMppFreshResults(unittest.TestCase):
+    """A matmul with no acc, a per-K-tile product or a whole-K op, writes a
+    fresh cooperative tensor: its op multiplies (``mode::multiply``) with no
+    fill of zeros, and where its views are range-tested, the fill takes the
+    place of empty views.  An accumulator its op adds to keeps
+    ``multiply_accumulate`` and its fill."""
+
+    def test_per_k_tile_product(self) -> None:
+        xq = torch.randint(-127, 128, (64, 128), dtype=torch.int8)
+        q = torch.randint(0, 16, (128, 64), dtype=torch.uint8)
+        sx, sw = torch.rand(64, 4), torch.rand(4, 64)
+        msl = render_msl(
+            grouped_int8_products,
+            (xq, q, sx, sw),
+            helion.Config(block_sizes=[32, 32], num_warps=4),
+        )
+        self.assertRegex(msl, r"matmul2d_descriptor\([^;]*mode::multiply\);")
+        self.assertNotRegex(msl, r"_mpp_c_\d+\[_e\] = 0;")
+        # The float carry, an int32 tensor of the op's type holding its bits,
+        # keeps its fill, and declares the op it never runs in the product's
+        # mode: one type, one layout for the two tensors.
+        self.assertIn("[_e] = as_type<int>(0.0f);", msl)
+        self.assertNotIn("multiply_accumulate", msl)
+
+    def test_k_loop_accumulator(self) -> None:
+        h = torch.float16
+        msl = render_msl(
+            mm_store,
+            (torch.randn(80, 96).to(h), torch.randn(96, 72).to(h), torch.empty(80, 72)),
+            _STORE_CONFIG,
+        )
+        self.assertIn("mode::multiply_accumulate);", msl)
+        self.assertNotIn("mode::multiply);", msl)
+
+    def test_partners_keep_one_mode(self) -> None:
+        """A result with no acc beside a partner's from a fill keeps
+        ``multiply_accumulate``: partners' element loops read each other's
+        tensors at one slot, so their ops take one type."""
+        msl = render_msl(
+            mm_beside_addmm,
+            tuple(starmap(torch.randn, ((48, 64), (64, 40), (48, 64), (64, 40)))),
+            helion.Config(block_sizes=[16, 32], num_warps=4, metal_matmul="mpp"),
+        )
+        self.assertEqual(msl.count(".run("), 2)
+        # The element loop over the matmul's result reads its partner's at
+        # its own slot.
+        self.assertIn("(*_it) + zero[_ei]", msl)
+        self.assertNotIn("mode::multiply)", msl)
+        self.assertRegex(msl, r"_mpp_c_\d+\[_e\] = 0\.0f;")
+
+    def test_range_tested_views(self) -> None:
+        msl = render_msl(
+            bmm_no_acc,
+            (torch.randn(3, 48, 64), torch.randn(3, 64, 40)),
+            helion.Config(block_sizes=[16, 32]),
+        )
+        self.assertRegex(msl, r"matmul2d_descriptor\([^;]*mode::multiply\);")
+        self.assertRegex(msl, r"if \(0 <= _mpp_a_x0 && _mpp_a_x0 < ")
+        self.assertRegex(
+            msl,
+            r"\} else \{\s*#pragma clang loop unroll\(full\)\s*for \(ushort _e = 0; "
+            r"_e < (_mpp_c_\d+)\.get_capacity\(\); _e\+\+\) \1\[_e\] = 0\.0f;",
         )
 
 
