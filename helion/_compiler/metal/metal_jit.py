@@ -480,6 +480,14 @@ class MSLKernel:
     #: (``EmitState.device_views``), which a runtime that binds small inputs
     #: in ``constant`` memory, as MLX does, cannot run.
     device_views: frozenset[str]
+    #: The threadgroup arrays the body stores four elements at a time
+    #: (``EmitState.vector_tiles``), declared aligned to 16 bytes.
+    aligned: frozenset[str] = frozenset()
+
+    def scratch_decl(self, t: str, n: str, slots: int) -> str:
+        """The declaration of the threadgroup array ``n``."""
+        align = " __attribute__((aligned(16)))" if n in self.aligned else ""
+        return f"threadgroup {t} {n}[{slots}]{align};"
 
     def render(self) -> str:
         """The complete MSL source of the ``kernel void``."""
@@ -500,7 +508,10 @@ class MSLKernel:
                 f"{threads}kernel void {self.name}(\n    {sig}\n) {{",
                 *(line for _, line in self.constexprs),
                 *self.prologue,
-                *(f"    threadgroup {t} {n}[{slots}];" for t, n, slots in self.scratch),
+                *(
+                    f"    {self.scratch_decl(t, n, slots)}"
+                    for t, n, slots in self.scratch
+                ),
                 *self.body,
                 "}",
             ]
@@ -961,6 +972,8 @@ def _generate_msl_kernel(
             <= MAX_THREADGROUP_MEMORY_BYTES
         )
         scratch.append(("float", SPLIT_BUFFER, state.split_slots))
+    # A vector store's alignment comes from its tile's declaration.
+    assert state.vector_tiles <= {n for _, n, _ in scratch}, state.vector_tiles
     slots = (c10_at, reduction_at, preamble_at)
     kernel = MSLKernel(
         name=kernel_name,
@@ -977,6 +990,7 @@ def _generate_msl_kernel(
         scratch=tuple(scratch),
         body=tuple(body),
         device_views=frozenset(state.device_views),
+        aligned=frozenset(state.vector_tiles),
     )
     c10_lines, reduction_lines = c10_source(kernel.render(), uses_reductions, fast_math)
     filled: list[str | None] = [*preamble]
