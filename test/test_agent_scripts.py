@@ -1,6 +1,7 @@
 """Tests of the agent tooling in ``scripts/``: ``gpu_board.py`` (the shared-GPU
 board), ``run_tests.py`` (the lane runner), and ``helion_pytest_nodeids.py``
-(the isolation identity plugin), which mirror CI's test lanes."""
+(the isolation identity plugin), which mirror CI's test lanes; and of the
+worker count ``test/conftest.py`` gives the pytest runs of those lanes."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import contextlib
 from dataclasses import replace
 import errno
 import fcntl
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -21,6 +23,8 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+
+from test import conftest as test_conftest
 
 if TYPE_CHECKING:
     import types
@@ -3764,3 +3768,37 @@ def test_cleanup_unconfirmed_runner_selection_never_acquires(
     assert "--force" not in str(refused.value)
     (retained,) = gpu_board.load_claims(gpu_board.BoardDir(board))
     assert retained.id == claim.id and retained.cleanup_unconfirmed
+
+
+# --------------------------------------------------------------------------
+# test/conftest.py: the default xdist worker count
+
+
+@pytest.mark.parametrize(
+    ("torch_version", "platform", "asks_torch"),
+    [
+        ("2.13.0+rocm7.1", "linux", True),
+        # A source build names its commit or nothing, not its GPU stack.
+        ("2.17.0a0+gitceb5c9d", "linux", True),
+        ("2.17.0", "linux", True),
+        ("2.17.0a0+gitceb5c9d", "darwin", False),
+        ("2.13.0+cpu", "linux", False),
+    ],
+)
+def test_worker_sizing_asks_torch_for_gpu_memory_without_nvidia_smi(
+    monkeypatch, torch_version, platform, asks_torch
+):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command[0])
+        if command[0] == "nvidia-smi":
+            raise FileNotFoundError(command[0])
+        return subprocess.CompletedProcess(command, 0, stdout="16384\n")
+
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: torch_version)
+    monkeypatch.setattr(sys, "platform", platform)
+    monkeypatch.setattr(subprocess, "run", run)
+    free_gib = test_conftest._free_device_memory_gib()
+    assert free_gib == (16.0 if asks_torch else None)
+    assert commands == ["nvidia-smi", *([sys.executable] if asks_torch else [])]

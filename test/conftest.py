@@ -137,9 +137,11 @@ def _free_device_memory_gib() -> float | None:
         ]
     ]
     # The torch wheel's local version names its GPU stack (cu130, rocm7.1,
-    # xpu); skip the fallback for the cpu wheel, macOS, and source builds.
+    # xpu), and a source build's its commit (git1a2b3c4) or nothing: such a
+    # build may have any of them.  Skip the fallback for the cpu wheel and
+    # for macOS, which has neither ROCm nor XPU.
     torch_build = importlib.metadata.version("torch").partition("+")[2]
-    if torch_build.startswith(("cu", "rocm", "xpu")):
+    if sys.platform != "darwin" and not torch_build.startswith("cpu"):
         commands.append([sys.executable, "-c", _ACCELERATOR_FREE_MIB])
     for command in commands:
         try:
