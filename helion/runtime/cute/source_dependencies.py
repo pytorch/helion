@@ -25,8 +25,13 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 # compiled wrapper carries without naming their modules: ``occupancy`` (the
 # persistent flash grid clamp is baked into the wrapper text as a literal)
 # and ``dtypes`` (the ``make_ptr`` element type of every tensor argument).
+# So is the standalone launcher: the key holds a launch's compile options as
+# a string, and ``_standalone_compile``, through which the launcher compiles
+# (``compile_cache.compile_with_options``), decides what the string means to
+# the DSL (its option objects, the libNVVM division option).
 _COMMON_DEPENDENCIES = (
     "runtime/cute/launcher.py",
+    "runtime/cute/standalone_launcher.py",
     "runtime/cute/host_wrappers/__init__.py",
     "runtime/cute/host_wrappers/block_scaled.py",
     "runtime/cute/host_wrappers/context.py",
