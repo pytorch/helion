@@ -1014,6 +1014,28 @@ MMA_DAG_LOADS_LANE = "lane"
 # stay lane loads), ``lane`` keeps every lane's global pair loads (one sector
 # per lane per load) and the shared memory for occupancy.  Inert elsewhere.
 MMA_DAG_LOADS_CHOICES: tuple[str, ...] = (MMA_DAG_LOADS_TMA, MMA_DAG_LOADS_LANE)
+# How the warp mode's TMA ring hands a slot back for its refill.  ``barrier``
+# (the default): a CTA barrier after every iteration's reads, after which
+# thread 0 refills the slot.  ``mbarrier``: every warp arrives on the slot's
+# ``empty`` mbarrier once its reads of the slot are issued, and one warp --
+# a different one each iteration -- waits for the slot's arrivals before it
+# refills it (behind the iteration's epilogue for a ring spanning its outer
+# loop), so no CTA barrier aligns the warps every iteration: a warp waits
+# only for its own data.  The ring must hold TMA tiles alone and its loop no
+# shared write of its own (passes, exchange tiles, side tiles, staged
+# snapshots), whose readers still need the barrier (``slot_release_ring``
+# in the emitter); elsewhere the knob is inert.  sm_120 runs no
+# ``setmaxnreg`` (ptxas accepts it and drops it), so a dedicated producer
+# warp would cost every warp registers on the SM sub-partition holding it:
+# the issuing warp is a math warp.  RTX 5080, int8 W4A8 linear 4096 x 6656 x
+# 4096 (gs 256), 128x128 tiles, 8 warps, 2 stages: 701 -> 651 us.
+MMA_DAG_SLOT_RELEASE_KEY = "cute_mma_dag_slot_release"
+MMA_DAG_SLOT_RELEASE_BARRIER = "barrier"
+MMA_DAG_SLOT_RELEASE_MBARRIER = "mbarrier"
+MMA_DAG_SLOT_RELEASE_CHOICES: tuple[str, ...] = (
+    MMA_DAG_SLOT_RELEASE_BARRIER,
+    MMA_DAG_SLOT_RELEASE_MBARRIER,
+)
 # How the warp mode's loop-variant per-thread side loads (a decay row of the
 # operand pass, a scalar of the carry rescale) reach the iteration:
 # ``register`` loads them one iteration ahead into registers; ``ring``
@@ -1170,6 +1192,7 @@ MMA_DAG_KEYS: tuple[str, ...] = (
     MMA_DAG_CLIPPED_PAGE_LEAD_KEY,
     MMA_DAG_PARTITION_LOOK_KEY,
     MMA_DAG_LOADS_KEY,
+    MMA_DAG_SLOT_RELEASE_KEY,
     MMA_DAG_AUX_KEY,
     MMA_DAG_PERSISTENT_KEY,
     MMA_DAG_CLUSTER_KEY,
@@ -2769,6 +2792,9 @@ class MmaDagPlan:
     # whose box one tensor map covers (the emitter decides per tile),
     # ``lane`` keeps the per-thread cp.async packets.
     loads: str = MMA_DAG_LOADS_TMA
+    # ``MMA_DAG_SLOT_RELEASE_KEY``: how the warp mode's TMA rings hand their
+    # slots back (the emitter decides per ring).
+    slot_release: str = MMA_DAG_SLOT_RELEASE_BARRIER
     # ``MMA_DAG_STORE_TMA`` in the warp mode with staged snapshots: the
     # emitter stores the snapshots it admits by bulk tensor copies.
     tma_stores: bool = False
@@ -10262,6 +10288,21 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         raise _decline(
             f"{MMA_DAG_LOADS_KEY} {loads_mode!r} must be one of {MMA_DAG_LOADS_CHOICES}"
         )
+    slot_release = get(MMA_DAG_SLOT_RELEASE_KEY, MMA_DAG_SLOT_RELEASE_BARRIER)
+    if slot_release not in MMA_DAG_SLOT_RELEASE_CHOICES:
+        raise _decline(
+            f"{MMA_DAG_SLOT_RELEASE_KEY} {slot_release!r} must be one of "
+            f"{MMA_DAG_SLOT_RELEASE_CHOICES}"
+        )
+    if slot_release == MMA_DAG_SLOT_RELEASE_MBARRIER and (
+        mode != MMA_DAG_WARP
+        or cast("int", stages) < 2
+        or loads_mode != MMA_DAG_LOADS_TMA
+    ):
+        raise _decline(
+            f"{MMA_DAG_SLOT_RELEASE_KEY}={slot_release!r} needs the warp mode's "
+            "TMA ring at two stages or more"
+        )
     if aux_mode not in MMA_DAG_AUX_CHOICES:
         raise _decline(
             f"{MMA_DAG_AUX_KEY} {aux_mode!r} must be one of {MMA_DAG_AUX_CHOICES}"
@@ -10501,6 +10542,7 @@ def plan_mma_dag(graphs: Sequence[GraphInfo], config: object) -> MmaDagPlan | No
         derived_routes=derived_routes,
         bound_masks=bound_masks,
         loads=cast("str", loads_mode),
+        slot_release=cast("str", slot_release),
         blocks=blocks,
         derived_mode=cast("str", derived_mode),
         load_hints=mma_dag_load_hints(program, get("load_eviction_policies", [])),
@@ -10776,6 +10818,10 @@ __all__ = [
     "MMA_DAG_PASS_WARPS_ON",
     "MMA_DAG_PASS_WARP_STAGES",
     "MMA_DAG_SEED_STAGES",
+    "MMA_DAG_SLOT_RELEASE_BARRIER",
+    "MMA_DAG_SLOT_RELEASE_CHOICES",
+    "MMA_DAG_SLOT_RELEASE_KEY",
+    "MMA_DAG_SLOT_RELEASE_MBARRIER",
     "MMA_DAG_SMEM_CTA_RESERVED",
     "MMA_DAG_SPLIT_CHOICES",
     "MMA_DAG_SPLIT_CLUSTER",
