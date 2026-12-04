@@ -16,13 +16,13 @@ The structure is ``qwen3_5_moe_tp4``'s; what differs is the model:
   correction bias, their scores renormalized times the routed scale (2.5).
 - The shared expert is BF16 (gate rows [0, 512), up rows [512, 1024) of
   ``shared_w13``) with no gate: K-split gate / up, SiLU in BF16, BF16 down.
-- W2's K (512) is one MMA step: 128-row tiles (``scale_tile``), eight per task.
+- W2's K (512) is one MMA step: 32 KB tiles (``scale_tiles``), two per task.
 
 The roots: input quant (NVFP4, 128 groups a task), routing (one token a task;
 the picks also as a bitmap of the 256 experts, 8 words), shared gate / up, shared activation,
 shared down (its weights stream while the routing runs), routed W13 (128-row
 tile x distinct-expert slot, full K, SwiGLU, NVFP4 activation), routed W2
-(sixth x slot), combine into this rank's symmetric partial, the all-reduce with
+(64 KB part x slot), combine into this rank's symmetric partial, the all-reduce with
 the residual and the norm. The routing heads the kernel: W13's weights wait
 for it, so the shared expert fills the HBM meanwhile.
 
@@ -131,6 +131,16 @@ def _route(logits, bias, live, experts, routed_scale):
     total = torch.sum(weights)
     ids = torch.where(live, ids, experts)
     return ids, weights / total * routed_scale, pick_bits(ids, live, experts // 32)
+
+
+def scale_tiles(chunk, tiles, groups):
+    """[tiles * groups * 2, 256]-byte swizzled scales of ``tiles`` consecutive
+    128-row tiles (``scale_tile``'s per tile) -> [128 * tiles, 4 * groups]."""
+    return (
+        chunk.reshape(tiles, groups, 32, 4, 4)
+        .permute(0, 3, 2, 1, 4)
+        .reshape(128 * tiles, 4 * groups)
+    )
 
 
 CONFIG = {
@@ -252,11 +262,23 @@ def glm5_3_moe_tp4(
     # K steps of 512 FP4 values: 256 packed bytes and 32 scales per row.
     w13_steps = packed_hidden // 256
     w13_tiles = twice_intermediate // 128
-    # W2: 128-row tiles of one K step, a sixth of them per task.
-    w2_tiles = hidden // 128
-    w2_parts = 6
-    w2_part_tiles = w2_tiles // w2_parts
-    w2_rows = w2.view(experts, w2_tiles, 128, packed_intermediate)
+    # W2: 32 KB ring steps (one K step of 256 rows at TP8's K 256, of 128 at TP4's K 512), so the ring step's
+    # fixed cost (~0.16 us) stays small against its bytes.
+    # Task size, by counting waves: W2's phase ~ (tasks on the critical worker) x (f + bytes / rate), with a
+    # task's fixed cost f ~0.7-2 us (its activation's readiness and load before the first MMA, the epilogue).
+    # Finer tasks pay f more often and win only where a coarser grid leaves a fractional last wave, so the part
+    # count is chosen per model over its served windows. GLM-5.3 (D 25-40 distinct experts, 138 workers): sixths
+    # of 128-row tiles (147 KB tasks) make 1.09-1.74 waves at TP8; two 32 KB tiles a task make 2.2-3.5 (TP8) /
+    # 4.3-7.0 (TP4) waves: -0.3..-1.4 (TP8) and -0.6..-2.4 (TP4) us/layer. (``qwen3_5_moe_tp4`` keeps 128 KB
+    # tasks: its served D ~30 is 0.83 waves of them on 144 workers, and 64 KB tasks there lose +0.7.)
+    w2_tile_rows = 32768 // packed_intermediate
+    w2_tiles = hidden // w2_tile_rows
+    w2_part_tiles = 2
+    w2_parts = w2_tiles // w2_part_tiles
+    w2_rows = w2.view(experts, w2_tiles, w2_tile_rows, packed_intermediate)
+    w2_scale_rows = w2_scale.view(
+        experts, w2_tiles, w2_scale.size(2) * w2_tile_rows // 128, 256
+    )
     w2_scale_groups = intermediate // 64  # of four E4M3 scales (16 FP4 values each)
 
     input_q = torch.empty(
@@ -469,7 +491,7 @@ def glm5_3_moe_tp4(
             ).to(torch.uint8)
             activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_block_scale
 
-    # Routed W2 per (sixth, distinct expert): 128-row tiles of one K step, for
+    # Routed W2 per (64 KB part, distinct expert): 32 KB tiles of one K step, for
     # every token of the window that picked the expert, stored in the token's
     # row of its pick.
     for q_part, q_t, q_j in hl.tile([w2_parts, rows, slots], block_size=[1, None, 1]):
@@ -489,12 +511,14 @@ def glm5_3_moe_tp4(
             q_used = (torch.sum(q_hits.to(torch.int32), dim=1) > 0) & (q_t.index < rows)
             for q_n in hl.tile(w2_part_tiles, block_size=1):
                 q_row_tile = q_part.begin * w2_part_tiles + q_n.begin
-                q_acc = hl.zeros([128, q_t], dtype=torch.float32)
+                q_acc = hl.zeros([w2_tile_rows, q_t], dtype=torch.float32)
                 for _q_k in hl.tile(1, block_size=1):
                     q_acc = hl.dot_scaled(
                         w2_rows[q_expert, q_row_tile, :, :],
-                        scale_tile(
-                            w2_scale[q_expert, q_row_tile, :, :], w2_scale_groups
+                        scale_tiles(
+                            w2_scale_rows[q_expert, q_row_tile, :, :],
+                            w2_tile_rows // 128,
+                            w2_scale_groups,
                         ),
                         "e2m1",
                         activation_q[q_j.begin, q_t, :].T,
@@ -505,13 +529,13 @@ def glm5_3_moe_tp4(
                     )
                 # Physical row b*32 + 8 c + m holds hidden b*32 + 4 m + c.
                 q_values = (q_acc.T * q_alpha).to(torch.bfloat16)
-                q_phys = hl.arange(128)
+                q_phys = hl.arange(w2_tile_rows)
                 q_hidden = (q_phys // 32) * 32 + (q_phys % 8) * 4 + (q_phys % 32) // 8
                 hl.store(
                     routed_rows,
                     [
                         (q_t.index * top_k + q_where)[:, None],
-                        (q_row_tile * 128 + q_hidden)[None, :],
+                        (q_row_tile * w2_tile_rows + q_hidden)[None, :],
                     ],
                     q_values,
                     extra_mask=q_used[:, None],
