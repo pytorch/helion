@@ -5,6 +5,7 @@ prelude's work out of their readings, and a search started inside
 from __future__ import annotations
 
 import functools
+import math
 import statistics
 from typing import TYPE_CHECKING
 
@@ -15,11 +16,13 @@ import helion
 from helion._testing import DEVICE
 from helion._testing import skipIfRefEagerMark
 from helion._testing import skipIfRocm
+from helion.autotuner import benchmark_prelude
 from helion.autotuner import benchmarking
 from helion.autotuner.benchmark_prelude import BenchmarkPrelude
 from helion.autotuner.benchmark_prelude import KernelSequence
 from helion.autotuner.benchmark_prelude import PreludeOutput
 from helion.autotuner.benchmark_prelude import PreludeStep
+from helion.autotuner.benchmark_prelude import time_sequence_cycles
 from helion.autotuner.benchmark_prelude import timed_behind
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 import helion.language as hl
@@ -236,4 +239,84 @@ def test_a_search_inside_timed_behind_times_its_candidates_behind_the_sequence(
     assert jobs and None not in jobs and len(set(jobs)) == 1
     torch.testing.assert_close(
         scaled, x / (x.sum(-1)[:, None] + 1.0), rtol=1e-4, atol=1e-5
+    )
+
+
+@skipIfRocm("the spin kernel's clock rate is NVIDIA's")
+def test_a_cycle_reading_counts_what_a_call_adds_to_the_work() -> None:
+    """``time_sequence_cycles`` reads the time a call adds to back-to-back
+    cycles of the work: a call that spins the device ``cycles`` longer reads
+    about that much longer, and a call that costs little reads little."""
+    source = torch.randn(1024, 1024, device=DEVICE)
+    runs = torch.zeros(1, device=DEVICE)
+    sequence = KernelSequence()
+    made = _produce(source, 20_000, runs)
+    sequence.record(_produce, (source, 20_000, runs), made)
+    out = torch.empty_like(made)
+    loaded = sequence.prelude((made, out)).loaded()
+    loaded.run()
+    spin = 200_000
+
+    def spinning(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        torch.cuda._sleep(spin)
+        return torch.add(x, 2.0, out=out)
+
+    cheap = 1000.0 * time_sequence_cycles(_candidate, loaded, rep=30)
+    slow = 1000.0 * time_sequence_cycles(spinning, loaded, rep=30)
+    # (the spin's own time, on the device's clock as it runs now)
+    spin_us = 1000.0 * float(
+        benchmarking.do_bench(
+            functools.partial(torch.cuda._sleep, spin),
+            warmup=5,
+            rep=30,
+            return_mode="median",
+            l2_flush_mode="off",
+        )
+    )
+    assert 0.0 < cheap < spin_us / 4 and math.isfinite(slow)
+    assert 0.5 * spin_us < slow - cheap < 2.0 * spin_us
+
+
+@skipIfRocm("the spin kernel's clock rate is NVIDIA's")
+def test_every_call_of_a_cycle_replay_has_the_work_behind_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both of ``time_sequence_cycles``' graphs run the work once more after
+    their last call, so every call has the next cycle's work behind it.
+    What a call does to that work, such as letting it launch under the
+    call's tail, shows only in the work's time. A cycle of a couple of
+    milliseconds over operands that take the fewest copies leaves room for
+    a single round of two calls in a replay, where the last call without
+    the work behind it would be half of them."""
+    # (operands that big take the fewest copies: these take two by fiat)
+    monkeypatch.setattr(benchmark_prelude, "_CYCLE_COPIES", (2, 2))
+    order: list[str] = []
+    source = torch.randn(1024, 1024, device=DEVICE)
+
+    def work(source: torch.Tensor) -> torch.Tensor:
+        order.append("work")
+        torch.cuda._sleep(4_000_000)
+        return source * 1.0001
+
+    def call(x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+        order.append("call")
+        return torch.add(x, 2.0, out=out)
+
+    sequence = KernelSequence()
+    made = work(source)
+    sequence.record(work, (source,), made)
+    out = torch.empty_like(made)
+    loaded = sequence.prelude((made, out)).loaded()
+    loaded.run()
+    order.clear()
+    assert math.isfinite(time_sequence_cycles(call, loaded, rep=5))
+    # The host runs the steps in the order of the graphs' nodes, in each
+    # capture and in the eager run ahead of it; the capture of the work and
+    # the call comes last, one round of the two copies and the work.
+    assert order[-5:] == ["work", "call", "work", "call", "work"]
+    followers = [*order[1:], None]
+    assert all(
+        after == "work"
+        for step, after in zip(order, followers, strict=True)
+        if step == "call"
     )

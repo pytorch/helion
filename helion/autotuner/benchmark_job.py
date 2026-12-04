@@ -16,6 +16,7 @@ from .accuracy import poison_cached_device_memory
 from .benchmark_prelude import LoadedPrelude
 from .benchmark_prelude import PreludeFailed
 from .benchmark_prelude import load_prelude
+from .benchmark_prelude import time_sequence_cycles
 from .benchmark_worker import PHASE_COMPILED
 from .benchmark_worker import PhasedJob
 from .benchmarking import KernelTraceUnreadable
@@ -113,6 +114,11 @@ class BenchmarkJob(PhasedJob):
     # (``benchmarking.l2_flush_sweep``; the search's
     # ``autotune_l2_flush_sweep``).
     l2_flush_sweep: bool = False
+    # How the candidate is timed behind the prelude (the search's
+    # ``autotune_prelude_regime``): ``flush``, each call after an L2 flush
+    # and the prelude's work, or ``cycle``, back-to-back cycles of the work
+    # and the candidate (``benchmark_prelude.time_sequence_cycles``).
+    prelude_regime: str = "flush"
 
     def _check_prelude_mode(self) -> None:
         """A prelude needs a timer that flushes before every call and can
@@ -244,6 +250,16 @@ class BenchmarkJob(PhasedJob):
                                     pre_timing=pre_timing,
                                 ),
                             )
+                        )
+                    elif prelude is not None and self.prelude_regime == "cycle":
+                        # (one input bank, as a prelude requires: the timer
+                        # makes the copies it rotates through)
+                        result = time_sequence_cycles(
+                            fn,
+                            prelude,
+                            rep=self.rep,
+                            warmup=self.warmup,
+                            fixed_repetitions=self.fixed_repetitions,
                         )
                     else:
                         kernel_window = (

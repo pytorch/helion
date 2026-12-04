@@ -953,10 +953,11 @@ def benchmark_prelude_unsupported(
 ) -> str | None:
     """Why a search of ``kernel`` (with its ``settings`` and ``config_spec``)
     cannot time its candidates behind a benchmark prelude, None when it can.
-    Such a search takes every reading in the benchmark worker, between an L2
-    flush and a CUDA event pair or trace marker (``benchmark_prelude``), so
-    the setups that time elsewhere, or without a flush before every call,
-    cannot. The provider refuses a prelude with this reason
+    Such a search takes every reading in the benchmark worker: in the default
+    regime between an L2 flush and a CUDA event pair or trace marker, in the
+    ``cycle`` regime in captured cycles of the work and the candidate
+    (``benchmark_prelude``), so the setups that time elsewhere, or whose
+    search regime does not flush before every call, cannot. The provider refuses a prelude with this reason
     (``LocalBenchmarkProvider._check_benchmark_prelude``), so a caller can
     ask first and tune such a kernel alone instead."""
     backend = config_spec.backend
@@ -2743,7 +2744,12 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             self.log(
                 f"Timing every candidate behind a prelude of "
                 f"{len(self._benchmark_prelude.steps)} earlier kernel call(s), "
-                "run between the L2 flush and each timed call"
+                + (
+                    "in back-to-back cycles of the prelude's work and the "
+                    "candidate over rotating argument copies"
+                    if self.settings.autotune_prelude_regime == "cycle"
+                    else "run between the L2 flush and each timed call"
+                )
             )
 
     def _benchmark_in_process(self, error: Exception) -> None:
@@ -4472,6 +4478,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             l2_flush_mode=l2_flush_mode,
             input_banks=self._input_bank_count,
             prelude_path=self._prelude_path,
+            prelude_regime=self.settings.autotune_prelude_regime,
             # (the search's ``autotune_l2_flush_sweep`` block)
             l2_flush_sweep=l2_flush_sweep_enabled(),
             # the final selection names its windows' regime; the search's

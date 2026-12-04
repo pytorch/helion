@@ -2626,6 +2626,17 @@ def _l2_sweep_kernel() -> Any:  # noqa: ANN401
     return helion_l2_sweep_evict_last
 
 
+def release_l2_pins() -> None:
+    """``_release_l2_pins`` on the current device's flush buffer: a timer
+    without a flush per call starts its window with it
+    (``benchmark_prelude.time_sequence_cycles``)."""
+    from triton import runtime
+
+    _release_l2_pins(
+        runtime.driver.active.get_empty_cache_for_benchmark()  # type: ignore[attr-defined]
+    )
+
+
 def _release_l2_pins(cache: torch.Tensor) -> None:
     """Displace the L2 lines that earlier work on ``cache``'s device loaded
     with an evict-last hint.
