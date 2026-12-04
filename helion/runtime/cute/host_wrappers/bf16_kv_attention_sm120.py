@@ -12,6 +12,7 @@ from .... import exc
 from ...._compiler.cute.bf16_kv_attention_config import BF16_KV_ATTENTION_CHOICES
 from ...._compiler.cute.bf16_kv_attention_config import MAX_SHARED_KIB_PER_SM
 from ...._compiler.cute.bf16_kv_attention_config import MAX_WARPS_PER_SM
+from ...._compiler.cute.bf16_kv_attention_config import bf16_kv_attention_shared_kib
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 
@@ -28,7 +29,12 @@ def emit_bf16_kv_attention(ctx: HostWrapperContext, plan: dict[str, object]) -> 
         or ctx.plan_int("ctas")
         not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_ctas"]
         or ctx.plan_int("ctas") * ctx.plan_int("warps") > MAX_WARPS_PER_SM
-        or ctx.plan_int("ctas") * ctx.plan_int("bn") > MAX_SHARED_KIB_PER_SM
+        or ctx.plan_int("tail")
+        not in BF16_KV_ATTENTION_CHOICES["cute_bf16_kv_attn_tail"]
+        or (ctx.plan_int("tail") and ctx.plan_int("warps") != 4)
+        or ctx.plan_int("ctas")
+        * bf16_kv_attention_shared_kib(ctx.plan_int("bn"), ctx.plan_int("tail"))
+        > MAX_SHARED_KIB_PER_SM
         or ctx.plan_int("window") < 0
         or ctx.plan_int("lk") <= 0
         or ctx.plan_int("columns") <= 0
@@ -45,7 +51,7 @@ def bf16_kv_attention_namespace(plan: dict[str, object]) -> dict[str, object]:
     launch = make_kernel(
         int(plan["window"]), int(plan["lk"]), int(plan["columns"]), int(plan["hkv"]), int(plan["lq"]),  # type: ignore[arg-type]
         P=int(plan["warps"]), BN=int(plan["bn"]), REV=bool(plan["rev"]), FAST_MATH=bool(plan["fast_math"]),  # type: ignore[arg-type]
-        CTAS=int(plan["ctas"]),  # type: ignore[arg-type]
+        CTAS=int(plan["ctas"]), TAIL=int(plan["tail"]),  # type: ignore[arg-type]
     )  # fmt: skip
     return {"_helion_bf16_kv_attention_launch": launch}
 
