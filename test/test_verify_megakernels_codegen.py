@@ -911,10 +911,10 @@ def _glm5_3_flash_args(
     if name == "mtp_eh_tp4":
         sym = module.symmetric_buffers(T, H // 4, group_name, _CPU)[0]
         return module.kernel_args(
-            empty(T, dtype=i64), empty(154880 // 4, H, dtype=bf16),
+            empty(T, dtype=i64), empty(154880, H, dtype=bf16),
             empty(T, H, dtype=bf16), empty(H, dtype=bf16), empty(H, dtype=bf16),
             empty(H // 4, 2 * H, dtype=bf16), empty(H, dtype=bf16), sym,
-            (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16)), group_name, 0,
+            (empty(T, H, dtype=bf16), empty(T, H, dtype=bf16)), group_name,
         )  # fmt: skip
     if name == "mtp_moe_tp4":
         w = {
