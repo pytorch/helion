@@ -4,8 +4,8 @@ SM120 (RTX 50xx / RTX PRO Blackwell) has no tcgen05 / TMEM; its block-scaled ten
 warp-level ``mma.sync.aligned.*.block_scale`` family (SASS ``QMMA.SF``), which the warp-MMA GEMM
 ``sm120_block_scaled_runtime`` runs: a 128x128 CTA tile (CTA tile K 128 elements, or the ``nvfp4`` plan's
 ``cute_scaled_tile_k``), one TMA producer warp and two ping-pong math warpgroups, TMA A/B and blocked scale factors
-into an mbarrier ring, an epilogue mode, TMA store.  A format's planner
-(``mxfp8_sm120``, ``nvfp4_sm120``) proves a contraction and returns an ``Sm120BlockScaledPlan``; ``block_scaled_mma`` replaces the
+into an mbarrier ring, an epilogue mode, TMA store.  A format's planner (``mxfp8_sm120``, ``nvfp4_sm120``,
+``w4a8_sm120``) proves a contraction and returns an ``Sm120BlockScaledPlan``; ``block_scaled_mma`` replaces the
 device root with ``pass`` and records the plan's wrapper dict, and the host wrapper
 (``runtime/cute/host_wrappers/block_scaled_sm120``) calls the format's host entry (``sm120_block_scaled_entry``)
 in place of the launch.

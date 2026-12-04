@@ -12,7 +12,9 @@ from typing import cast
 import torch
 
 from ...language import creation_ops
+from ...language import memory_ops
 from ...language import view_ops
+from ...language.matmul_ops import dot_scaled
 from ..compile_environment import CompileEnvironment
 from ..indexing_strategy import subscript_tile_info
 from ..mxfp8 import host_tensor
@@ -22,6 +24,7 @@ from .fx_matcher import _ancestors
 from .fx_matcher import call_node
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Sequence
 
     from ..device_ir import DeviceIR
@@ -41,10 +44,16 @@ def is_zero_float32_carry(acc: object) -> bool:
 
 
 def store_only_root_axes(
-    root: GraphInfo, store: torch.fx.Node, rows: Sequence[object], ir: DeviceIR
+    root: GraphInfo,
+    store: torch.fx.Node,
+    rows: Sequence[object],
+    ir: DeviceIR,
+    *,
+    any_order: bool = False,
 ) -> tuple[int, ...] | None:
     """The canonical block ids of the ``rows`` tile indices when the root computes nothing but ``store`` and its
-    grid is exactly those tiles, unoffset and not of a fixed block size; else None."""
+    grid is exactly those tiles, unoffset and not of a fixed block size; else None.  The grid lists the tiles in
+    ``rows`` order, or, with ``any_order``, in any order (the result stays in ``rows`` order)."""
     env = CompileEnvironment.current()
     allowed = _ancestors(store)
     if any(node.op != "output" and node not in allowed for node in root.graph.nodes):
@@ -59,9 +68,53 @@ def store_only_root_axes(
         ):
             return None
         axes.append(env.canonical_block_id(tile.block_id))
-    if tuple(ir.grid_block_ids[0]) != tuple(axes):
+    grid = tuple(ir.grid_block_ids[0])
+    if grid != tuple(axes) and not (
+        any_order and len(set(axes)) == len(axes) and sorted(grid) == sorted(axes)
+    ):
         return None
     return tuple(axes)
+
+
+def sm120_single_store_root(
+    graphs: Sequence[GraphInfo], ir: DeviceIR
+) -> tuple[GraphInfo, list[torch.fx.Node], torch.fx.Node] | None:
+    """``(root, dots, store)`` of a kernel an SM120 whole-root GEMM plan may replace: an SM120 target, one root
+    graph and one phase, and exactly one ``hl.store`` in the root (``dots`` are the root's ``dot_scaled`` nodes);
+    else None."""
+    capability = CompileEnvironment.current().config_spec.target_device_capability
+    if (
+        capability is None
+        or capability[0] != 12
+        or len(ir.root_ids) != 1
+        or len(ir.phases) != 1
+    ):
+        return None
+    root = graphs[ir.root_ids[0]]
+    stores = list(root.graph.find_nodes(op="call_function", target=memory_ops.store))
+    if len(stores) != 1:
+        return None
+    return (
+        root,
+        list(root.graph.find_nodes(op="call_function", target=dot_scaled)),
+        stores[0],
+    )
+
+
+def covers_output(
+    output: torch.Tensor,
+    axes: Sequence[int],
+    extents: Sequence[int],
+    resolve: Callable[[object], int | None],
+) -> bool:
+    """``output`` has shape ``extents`` and the root tiles ``axes`` (``store_only_root_axes``) iterate over exactly
+    those extents, so the plan's GEMM writes the output the root's tiles do; ``resolve`` maps a size to its keyed
+    integer."""
+    env = CompileEnvironment.current()
+    return tuple(resolve(x) for x in output.shape) == tuple(extents) and all(
+        resolve(env.block_sizes[axis].numel) == extent
+        for axis, extent in zip(axes, extents, strict=True)
+    )
 
 
 def k_contiguous_rows(strides: Sequence[int | None], row_extent: int) -> bool:

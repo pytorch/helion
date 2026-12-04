@@ -2,9 +2,9 @@
 
 CPU tests bind for a modelled RTX 5090 (capability 12.0, 170 SMs, 99 KiB SMEM) and check which forms the
 native plan proves (and so take it by default), the whole-root wrapper plan and its rendered host entry, and
-compile the plans the GPU tests run for sm_120a without a device.  The ``cuda`` tests run the default config on
-SM120 hardware against the dequantized float64 product, and the runtime's epilogue and schedule extension points
-through a hand-rendered host entry.
+compile the plans the GPU tests run, and the runtime's hand-rendered epilogue and schedule extension points, for
+sm_120a without a device.  The ``cuda`` tests run the default config on SM120 hardware against the dequantized
+float64 product, and the runtime's epilogue and schedule extension points through a hand-rendered host entry.
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from helion._compiler.cute.sm120_block_scaled_entry import scale_factor_views
 from helion._compiler.cute.sm120_block_scaled_plan import SM120_KIND
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120AlphaEpilogue
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120BlockScaledGemmKernel
+from helion._compiler.cute.sm120_block_scaled_runtime import Sm120Epilogue
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120Schedule
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120VectorScaleEpilogue
 from helion._testing import DEVICE
@@ -43,6 +44,7 @@ from helion._testing import skipIfFn
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
 from helion._testing.cute_offline import compile_entry_sm120_offline
 from helion._testing.cute_offline import compile_sm120_offline
+from helion._testing.cute_sm120 import SM120_NUM_SM
 from helion._testing.cute_sm120 import not_sm100
 from helion._testing.cute_sm120 import not_sm120
 from helion._testing.cute_sm120 import sm120_render_target
@@ -386,12 +388,116 @@ def test_plan_compiles_for_sm120a(form: tuple[object, ...]) -> None:
     } == {"kind::mxf8f6f4"}
 
 
+class _Fold2(Sm120AlphaEpilogue):
+    """``fold = 2``: output column block ``e`` combines accumulator blocks ``2e`` and ``2e + 1``."""
+
+    fold = 2
+
+    def combine(self, fragments, args, c_dtype):
+        return (fragments[0] * args[0] + fragments[1]).to(c_dtype)
+
+
+# The runtime's epilogue modes and schedule through a hand-rendered host entry, (epilogue, schedule, fold,
+# epilogue args) by name: the vector-scale mode per row (the NVFP4 plan's activation scale, under a non-default tile
+# schedule) and per column (``axis=1``, the base of the W4A8 column-scale mode), and ``fold = 2``.
+_RUNTIME_MODES: dict[str, tuple[Sm120Epilogue, Sm120Schedule | None, int, str]] = {
+    "row scale": (
+        Sm120VectorScaleEpilogue(),
+        Sm120Schedule(swizzle_size=2, raster_along_m=False),
+        1,
+        "(vec, pts)",
+    ),
+    "column scale": (Sm120VectorScaleEpilogue(axis=1), None, 1, "(cvec, pts)"),
+    "fold 2": (_Fold2(), None, 2, "(alpha,)"),
+}
+_RUNTIME_SHAPE = (300, 512, 256)
+# The entry's pointer arguments and their element types.
+_RUNTIME_POINTERS = {
+    "pa": cutlass.Float8E4M3FN,
+    "pb": cutlass.Float8E4M3FN,
+    "psa": cutlass.Uint8,
+    "psb": cutlass.Uint8,
+    "pw": cutlass.Uint8,
+    "pc": cutlass.BFloat16,
+    "pv": cutlass.Float32,
+    "pcv": cutlass.Float32,
+    "pp": cutlass.Float32,
+}
+
+
+def _runtime_workspace_bytes() -> int:
+    m, n, k = _RUNTIME_SHAPE
+    mp, np_, kp = block_scaled_workspace_shape(m, n, k, 128, 128)
+    return (mp + np_) * kp // 32
+
+
+def _runtime_entry(mode: str, num_sm: int) -> object:
+    """The host entry of the MXFP8 GEMM of ``_RUNTIME_SHAPE`` under ``_RUNTIME_MODES[mode]`` on ``num_sm`` SMs:
+    ``_entry(<_RUNTIME_POINTERS>, alpha, stream)``, its output ``N // fold`` columns wide."""
+    epilogue, schedule, fold, epilogue_args = _RUNTIME_MODES[mode]
+    m, n, k = _RUNTIME_SHAPE
+    columns = n // fold
+    address = f"row * {k // 32} + group * 1"
+    prepare, threads = scale_preparation_source(m, n, k, 128, 128, address, address)
+    mp, np_, kp = block_scaled_workspace_shape(m, n, k, 128, 128)
+    pointers = ", ".join(f"{name}: cute.Pointer" for name in _RUNTIME_POINTERS)
+    source = prepare + "\n".join(
+        [
+            "",
+            "",
+            "@cute.jit",
+            f"def _entry({pointers}, alpha: cutlass.Float32, stream: CUstream):",
+            *(
+                f"    {name} = cute.make_tensor({pointer}, cute.make_layout({layout}))"
+                for name, pointer, layout in (
+                    ("sa", "psa", f"({m}, {k // 32}), stride=({k // 32}, 1)"),
+                    ("sb", "psb", f"({n}, {k // 32}), stride=({k // 32}, 1)"),
+                    ("workspace", "pw", f"{_runtime_workspace_bytes()}"),
+                    ("vec", "pv", f"{m}"),
+                    ("cvec", "pcv", f"{n}"),
+                    ("pts", "pp", "1"),
+                )
+            ),
+            f"    _prepare(sa, sb, workspace).launch(grid=({(threads + 255) // 256}, 1, 1), block=(256, 1, 1), stream=stream)",
+            operand_view("a3", "pa", m, k, f"{k}"),
+            operand_view("b3", "pb", n, k, f"{k}"),
+            operand_view("c3", "pc", m, columns, f"{columns}"),
+            *scale_factor_views("cutlass.Float8E8M0FNU", mp * kp // 32, np_ * kp // 32),
+            gemm_call({"num_sm": num_sm}, epilogue_args),
+            "",
+        ]
+    )
+    return build_entry(
+        {"format": "mxfp8", "num_sm": num_sm, "swizzle": 1},
+        source,
+        sf_vec_size=32,
+        epilogue=epilogue,
+        schedule=schedule,
+    )
+
+
 def _fake_pointers(*dtypes: type[cutlass.Numeric]) -> list[object]:
     """Global-memory pointers of ``dtypes`` for an offline compile, which reads no address."""
     return [
         make_ptr(dtype, 1 << 20, cute.AddressSpace.gmem, assumed_align=16)
         for dtype in dtypes
     ]
+
+
+@pytest.mark.parametrize("mode", _RUNTIME_MODES)
+def test_runtime_epilogue_modes_compile_for_sm120a(mode: str) -> None:
+    # The hand-rendered entries of ``test_runtime_epilogue_modes_and_schedule`` (extension points of the runtime no
+    # plan uses as they stand) compiled offline for sm_120a.
+    module = compile_entry_sm120_offline(
+        _runtime_entry(mode, SM120_NUM_SM),
+        *_fake_pointers(*_RUNTIME_POINTERS.values()),
+        cutlass.Float32(1.0),
+        CUstream(0),
+    )
+    assert ".target sm_120a" in module.ptx
+    assert any(
+        "kind::mxf8f6f4.block_scale" in mma for mma in module.instructions("mma.sync")
+    )
 
 
 def test_retrace_keeps_the_cta_size() -> None:
@@ -540,104 +646,41 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
         )
 
     def test_runtime_epilogue_modes_and_schedule(self) -> None:
-        # The runtime's epilogue modes and schedule through a hand-rendered host entry: the vector-scale mode (the
-        # NVFP4 plan's per-row activation scale, under a non-default tile schedule) and ``fold = 2`` (output column
-        # block ``e`` combines accumulator blocks ``2e`` and ``2e + 1``).
-
-        class Fold2(Sm120AlphaEpilogue):
-            fold = 2
-
-            def combine(self, fragments, args, c_dtype):
-                return (fragments[0] * args[0] + fragments[1]).to(c_dtype)
-
-        m, n, k = 300, 512, 256
+        # The runtime's epilogue modes and schedule through a hand-rendered host entry (``_RUNTIME_MODES``): the
+        # vector-scale mode per row and per column, and ``fold = 2`` (output column block ``e`` combines accumulator
+        # blocks ``2e`` and ``2e + 1``).
+        m, n, k = _RUNTIME_SHAPE
         torch.manual_seed(0)
         a, b, sa, sb, _ = _inputs("nt", m, n, k, device=DEVICE)
         row_scale = torch.rand(m, device=DEVICE) + 0.5
+        column_scale = torch.rand(n, device=DEVICE) + 0.5
         pts = torch.tensor([0.75], device=DEVICE)
         num_sm = torch.cuda.get_device_properties(DEVICE).multi_processor_count
-        plan = {"format": "mxfp8", "num_sm": num_sm, "swizzle": 1}
-        address = f"row * {k // 32} + group * 1"
-        prepare, threads = scale_preparation_source(m, n, k, 128, 128, address, address)
-        mp, np_, kp = block_scaled_workspace_shape(m, n, k, 128, 128)
         workspace = torch.empty(
-            ((mp + np_) * kp // 32,), dtype=torch.uint8, device=DEVICE
+            (_runtime_workspace_bytes(),), dtype=torch.uint8, device=DEVICE
         )
-
-        def source(columns: int, epilogue_args: str) -> str:
-            pointers = ", ".join(
-                f"{name}: cute.Pointer"
-                for name in ("pa", "pb", "psa", "psb", "pw", "pc", "pv", "pp")
-            )
-            return prepare + "\n".join(
-                [
-                    "",
-                    "",
-                    "@cute.jit",
-                    f"def _entry({pointers}, alpha: cutlass.Float32, stream: CUstream):",
-                    *(
-                        f"    {name} = cute.make_tensor({pointer}, cute.make_layout({layout}))"
-                        for name, pointer, layout in (
-                            ("sa", "psa", f"({m}, {k // 32}), stride=({k // 32}, 1)"),
-                            ("sb", "psb", f"({n}, {k // 32}), stride=({k // 32}, 1)"),
-                            ("workspace", "pw", f"{workspace.numel()}"),
-                            ("vec", "pv", f"{m}"),
-                            ("pts", "pp", "1"),
-                        )
-                    ),
-                    f"    _prepare(sa, sb, workspace).launch(grid=({(threads + 255) // 256}, 1, 1), block=(256, 1, 1), stream=stream)",
-                    operand_view("a3", "pa", m, k, f"{k}"),
-                    operand_view("b3", "pb", n, k, f"{k}"),
-                    operand_view("c3", "pc", m, columns, f"{columns}"),
-                    *scale_factor_views(
-                        "cutlass.Float8E8M0FNU", mp * kp // 32, np_ * kp // 32
-                    ),
-                    gemm_call(plan, epilogue_args),
-                    "",
-                ]
-            )
-
         accumulators = _dequantize(a, sa) @ _dequantize(b, sb).T
         blocks = accumulators.view(m, n // 64, 2, 32)
-        for (
-            name,
-            epilogue,
-            schedule,
-            columns,
-            epilogue_args,
-            alpha,
-            expected,
-        ) in (
+        for mode, alpha, expected in (
+            ("row scale", 1.0, accumulators * row_scale.double()[:, None] * 0.75),
             (
-                "row scale",
-                Sm120VectorScaleEpilogue(),
-                Sm120Schedule(swizzle_size=2, raster_along_m=False),
-                n,
-                "(vec, pts)",
+                "column scale",
                 1.0,
-                accumulators * row_scale.double()[:, None] * 0.75,
+                accumulators * column_scale.double()[None, :] * 0.75,
             ),
             (
                 "fold 2",
-                Fold2(),
-                None,
-                n // 2,
-                "(alpha,)",
                 2.0,
                 (2.0 * blocks[:, :, 0] + blocks[:, :, 1]).reshape(m, n // 2),
             ),
         ):
-            with self.subTest(name):
-                entry = build_entry(
-                    plan,
-                    source(columns, epilogue_args),
-                    sf_vec_size=32,
-                    epilogue=epilogue,
-                    schedule=schedule,
-                )
+            with self.subTest(mode):
+                entry = _runtime_entry(mode, num_sm)
+                columns = n // _RUNTIME_MODES[mode][2]
                 out = torch.full(
                     (m, columns), float("nan"), dtype=torch.bfloat16, device=DEVICE
                 )
+                tensors = (a, b, sa, sb, workspace, out, row_scale, column_scale, pts)
                 entry(
                     *(
                         make_ptr(
@@ -646,15 +689,8 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
                             cute.AddressSpace.gmem,
                             assumed_align=16,
                         )
-                        for t, dtype in (
-                            (a, cutlass.Float8E4M3FN),
-                            (b, cutlass.Float8E4M3FN),
-                            (sa, cutlass.Uint8),
-                            (sb, cutlass.Uint8),
-                            (workspace, cutlass.Uint8),
-                            (out, cutlass.BFloat16),
-                            (row_scale, cutlass.Float32),
-                            (pts, cutlass.Float32),
+                        for t, dtype in zip(
+                            tensors, _RUNTIME_POINTERS.values(), strict=True
                         )
                     ),
                     cutlass.Float32(alpha),

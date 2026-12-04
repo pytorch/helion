@@ -102,6 +102,7 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "pts_name",
     "rhs_up_scale_name",
     "pts_up_name",
+    "col_scale_name",
     "workspace_name",
     "c_name",
     "d_name",
