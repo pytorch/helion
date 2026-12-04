@@ -660,7 +660,8 @@ def mtp_moe_weights(seed: int = 0, device="cuda", shape: MoeShape = MOE_SHAPE) -
 
 def mtp_moe_reference(x, w: dict, shape: MoeShape = MOE_SHAPE):
     """This rank's draft MoE partial (BF16 [T, H]) and top-k ids at SGLang's
-    rounding points: the routed SwiGLU (no clamp) and each W2 row in BF16, the
+    rounding points: the routed SwiGLU (FP32 gate|up clamped at the SwiGLU limit, as
+    SGLang's gemm1_clamp_limit) and each W2 row in BF16, the
     rows weighted by BF16 weights; the shared expert's gate|up and activation in
     BF16 with SGLang's clamps; routed + shared in BF16."""
     _, ids, wts = route_reference(x, w, shape)
@@ -671,6 +672,8 @@ def mtp_moe_reference(x, w: dict, shape: MoeShape = MOE_SHAPE):
             e = int(ids[t, k])
             gate = x[t].float() @ c["gate"][e].float().T
             up = x[t].float() @ c["up"][e].float().T
+            gate = gate.clamp(max=SWIGLU_LIMIT)
+            up = up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
             act = (gate * torch.sigmoid(gate) * up).bfloat16().float()
             y = (act @ c["down"][e].float().T).bfloat16().float()
             out[t] += y * wts[t, k].bfloat16().float()
