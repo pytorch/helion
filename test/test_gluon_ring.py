@@ -28,6 +28,7 @@ from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessGluon
 from helion._testing.gluon_kernels import filled_after_a_lagging_body
 from helion._testing.gluon_kernels import filled_beside_two_dots
+from helion._testing.gluon_kernels import gate_up_wx
 from helion._testing.gluon_kernels import gather_rms_norm
 from helion._testing.gluon_kernels import gathered_attention
 from helion._testing.gluon_kernels import live_mm_scale_mm
@@ -1072,6 +1073,34 @@ class TestGluonRing(TestCase):
                     )
                 else:
                     self.assertRegex(code, r"= tl\.dot\(ring_slot\w*, ")
+
+    @skipIfRefEager("checks generated code")
+    @skipUnlessGluon()
+    def test_register_ring_dots_share_a_load(self) -> None:
+        """Two K-split register dots reading one activation load (an MLP's gate
+        and up) each read their own step's slot of it."""
+        x = torch.randn([8, 2048], device=DEVICE, dtype=torch.bfloat16)
+        w1 = torch.randn([256, 2048], device=DEVICE, dtype=torch.bfloat16)
+        w3 = torch.randn([256, 2048], device=DEVICE, dtype=torch.bfloat16)
+        code, (out1, out3) = code_and_output(
+            gate_up_wx,
+            (x, w1, w3),
+            block_sizes=[16, 8, 256],
+            **{**RING, "num_warps": 4},
+        )
+        torch.testing.assert_close(out1, w1.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(out3, w3.float() @ x.float().T, atol=1e-2, rtol=1e-2)
+        self.assertNotIn("ksplit_slot(None", code)
+        self.assertEqual(
+            len(
+                re.findall(
+                    r"ksplit_mma\(_helion_gluon\.ksplit_slot\(\w+, 4, False\), "
+                    r"_helion_gluon\.ksplit_slot\(ring_slot\w*, 4, True\)",
+                    code,
+                )
+            ),
+            2,
+        )
 
     @skipIfRefEager("checks generated code")
     @skipUnlessGluon()

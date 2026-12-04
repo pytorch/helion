@@ -197,6 +197,28 @@ def wx_of_scaled_x(x: torch.Tensor, g: torch.Tensor, w: torch.Tensor) -> torch.T
 
 
 @helion.kernel(static_shapes=True, backend="gluon")
+def gate_up_wx(
+    x: torch.Tensor, w1: torch.Tensor, w3: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two weights' rows over one activation tile a K step (an MLP's gate and
+    up): one load of the activation feeds both dots."""
+    t, k = x.size()
+    n = w1.size(0)
+    out1 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    out3 = torch.empty([n, t], dtype=torch.float32, device=x.device)
+    for tile_n, tile_t in hl.tile([n, t]):
+        acc1 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        acc3 = hl.zeros([tile_n, tile_t], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = x[tile_t, tile_k]
+            acc1 = hl.dot(w1[tile_n, tile_k], a.T, acc=acc1)
+            acc3 = hl.dot(w3[tile_n, tile_k], a.T, acc=acc3)
+        out1[tile_n, tile_t] = acc1
+        out3[tile_n, tile_t] = acc3
+    return out1, out3
+
+
+@helion.kernel(static_shapes=True, backend="gluon")
 def wx_then_scaled_vx(
     x: torch.Tensor, w: torch.Tensor, v: torch.Tensor
 ) -> torch.Tensor:
