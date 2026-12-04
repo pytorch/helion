@@ -708,7 +708,8 @@ def _glm5_3_args(
         }
         return (
             empty(tokens, H, dtype=bf16),
-            *_setup.moe_weight_args(weights, m),
+            empty(tokens, E),
+            *_setup.moe_kernel_weight_args(weights, m),
             empty(tokens, H, dtype=bf16),
             empty(H, dtype=bf16),
             partial(H),
