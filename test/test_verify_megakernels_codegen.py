@@ -1024,8 +1024,9 @@ def test_glm5_3_flash_ring_loads(name: str, tokens: int, raw: bool) -> None:
 @_needs_gluon
 @pytest.mark.parametrize("tokens", [6, 1])
 def test_glm5_3_front_replicated_q_a(tokens: int) -> None:
-    """TP8's front: every q_a row on the rank, "gathered" over a 1-rank group,
-    so the q norm sums the q_a partials itself and nothing is published."""
+    """TP8's front: every q_a row on the rank over a 1-rank group, so nothing
+    is published and q_b streams the BF16 q_a rows (``REPLICATED_RING_LOADS``,
+    its config ``REPLICATED_CONFIG``'s)."""
     from pretuned_kernels.megakernels.glm5_3_tp4 import glm5_3_attn_front_tp4 as module
 
     with _modelled_ranks(1) as group:
@@ -1045,4 +1046,5 @@ def test_glm5_3_front_replicated_q_a(tokens: int) -> None:
         if f.kind == "load"
         and config["indexing"][f.indexing_index] == "tensor_descriptor"
     }
-    assert ring == set(module.RING_LOADS), ring ^ set(module.RING_LOADS)
+    expected = set(module.REPLICATED_RING_LOADS)
+    assert ring == expected, ring ^ expected
