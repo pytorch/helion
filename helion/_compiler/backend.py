@@ -2057,6 +2057,14 @@ class Backend(abc.ABC):
         threads), so lane-loop placement may move or repeat them freely."""
         return frozenset()
 
+    @property
+    def device_range_calls(self) -> frozenset[str]:
+        """Qualified names of the iterators this backend's device loops take
+        in device code beside ``range`` (``for i in tl.range(...)``): a loop
+        over one of them whose statements lane-loop placement may move is
+        movable whole, as a ``range`` loop is."""
+        return frozenset()
+
     def cast_ast(self, x: ast.AST, target_dtype: torch.dtype) -> ast.AST:
         """``x`` cast to ``target_dtype`` as an AST (``cast_expr`` over ``dtype_str``)."""
         return expr_from_string(
