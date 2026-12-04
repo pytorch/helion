@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from ..reduction_strategy import BlockReductionStrategy
     from ..tile_dispatch import TileStrategyDispatch
     from ..tile_strategy import DeviceGridState
+    from ..tile_strategy import DeviceLoopState
     from ..tile_strategy import TileStrategy
     from .free_arange import FreeArangePlan
     from .grid_budget import RootWork
@@ -1724,6 +1725,20 @@ class MetalBackend(Backend):
             limit = 1 << (self._literal_tile_limit.bit_length() - 1)
             return MAX_THREADS_PER_THREADGROUP // limit
         return 1
+
+    def finish_device_loop_body(
+        self,
+        state: CodegenState,
+        device_loop: DeviceLoopState,
+        outputs: list[object],
+        initials: dict[int, str],
+    ) -> None:
+        """Keep the thread axes the loop gave its blocks, now that its body is
+        rendered, for a reduction of one of them after the loop
+        (``reduction.record_exited_loop``)."""
+        from .reduction import record_exited_loop
+
+        record_exited_loop(state.device_function, device_loop)
 
     def adjust_reduction_thread_count(
         self, requested: int, existing_strategies: list[TileStrategy]

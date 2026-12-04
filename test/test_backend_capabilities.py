@@ -179,7 +179,10 @@ class TestCapabilityHooks(unittest.TestCase):
         ``after_device_codegen`` for ``hl.barrier()`` and kernels with several
         roots, which ``test_metal_phase_codegen.py`` and
         ``test_metal_multi_root.py`` test; its ``after_device_codegen`` does
-        nothing before a root was lowered."""
+        nothing before a root was lowered.  Its ``finish_device_loop_body``
+        records the thread axes a finished loop gave its blocks, for a
+        reduction after the loop, which ``test_metal_exited_reduction.py``
+        tests."""
         arg = SimpleNamespace()
         ctx = SimpleNamespace(
             device_function=SimpleNamespace(triton_unbounded_uint64_axes=set())
@@ -200,9 +203,10 @@ class TestCapabilityHooks(unittest.TestCase):
                 self.assertIs(backend.explain_root_failure(arg, error), error)
                 self.assertIsNone(backend.prepare_device_loop(arg, arg, arg))
                 outputs: list[object] = [arg]
-                self.assertIsNone(
-                    backend.finish_device_loop_body(arg, arg, outputs, {})
-                )
+                if name != "metal":
+                    self.assertIsNone(
+                        backend.finish_device_loop_body(arg, arg, outputs, {})
+                    )
                 self.assertEqual(outputs, [arg])
                 if name != "gluon":  # gluon finalizes its ring and pipelining
                     self.assertEqual(backend.finalize_kernel_def(arg, [], ctx), [])
