@@ -5744,6 +5744,7 @@ def _rectangular_overlap_sources(
     owner: CoordinateRelation,
     query: CoordinateRelation,
     over_approximate: bool = False,
+    whole_query_axes: bool = False,
 ) -> CoordinateRelation | None:
     if (
         owner.target_domain != query.target_domain
@@ -5771,6 +5772,12 @@ def _rectangular_overlap_sources(
             if (
                 sympy.simplify(owner_begin) == 0
                 and sympy.simplify(owner_end - allocation_counts[allocation_axis]) == 0
+            ) or (
+                # A query reading the whole axis meets every owner range on it,
+                # whatever owner coordinates move that range (e.g. a row s * 8 + t).
+                whole_query_axes
+                and sympy.simplify(query_begin) == 0
+                and sympy.simplify(query_end - allocation_counts[allocation_axis]) == 0
             ):
                 continue
             fixed = _constant_range(owner_begin, owner_end)
@@ -5998,8 +6005,11 @@ def _access_incidence(
     query_relation, _ = query
     if over_approximate:
         # The rectangular over-approximation (which a wait may take), whose
-        # keys must be its converse to agree with it.
-        items = _rectangular_overlap_sources(owner_relation, query_relation, True)
+        # keys must be its converse to agree with it; a query reading a whole
+        # axis meets every owner range on it.
+        items = _rectangular_overlap_sources(
+            owner_relation, query_relation, True, whole_query_axes=True
+        )
     else:
         items = _rectangular_overlap_sources(
             owner_relation, query_relation
