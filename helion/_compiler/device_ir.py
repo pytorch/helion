@@ -245,6 +245,11 @@ def _get_custom_decomp_table() -> dict[torch._ops.OpOverload, Callable[..., obje
     return decomp_table
 
 
+def _slot_itself(slot: object) -> object:
+    """What the proxy slot hook of ``_make_fx`` does for a caller without a transform."""
+    return slot
+
+
 def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
     """
     We monkey patch get_proxy_slot to support Tensor/SymInt/SymFloat/SymBool in the
@@ -256,7 +261,7 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
         obj: object,
         tracer: proxy_tensor.PythonKeyTracer,
         default: object = proxy_tensor.no_default,
-        transform: Callable[[object], object] = lambda x: x,
+        transform: Callable[[object], object] = _slot_itself,
     ) -> object:
         if isinstance(obj, torch.Tensor) and not isinstance(obj, Tile):
             tracker = tracer.tensor_tracker
@@ -304,7 +309,17 @@ def _make_fx(fn: Callable[..., object], *args: object) -> torch.fx.Graph:
                     raise KeyError(
                         f"Tensor {obj} not found in tensor_to_origin and is not a scalar constant"
                     )
-            return transform(tracker[obj])
+            slot = tracker[obj]
+            if isinstance(slot, torch.fx.Proxy) and transform is not _slot_itself:
+                # A tensor originated above (a host tensor, a scalar constant)
+                # has the proxy itself for its slot, where the slots torch
+                # makes hold one in their ``proxy`` field. A caller's
+                # transform is written for those: the tracer takes ``.proxy``
+                # from the slot of every tensor a traced body returns, and on
+                # the proxy itself that traces an attribute access. Give the
+                # transform a slot of torch's form.
+                slot = proxy_tensor._ProxyTensor(slot, None)
+            return transform(slot)
         if isinstance(obj, proxy_tensor.py_sym_types):
             tracker = tracer.symnode_tracker
             if obj not in tracker:
