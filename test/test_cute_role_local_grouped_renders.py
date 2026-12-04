@@ -82,12 +82,16 @@ STATIC_GROUP_QUOTA = "tcgen05_grouped_static_quota"
 RUNTIME_DIRECT_LINEAR_INDEX = "_runtime_direct_linear_idx"
 RUNTIME_DIRECT_GRID_STRIDE = "_runtime_direct_grid_stride"
 
+# The journal holds the text of the default 32-bit index type (under 64-bit
+# row indices the example's int32 offsets render a worklist too, in another
+# text): the kernel names that type, whatever HELION_INDEX_DTYPE says.
 _jagged_grouped_gemm = helion.kernel(
     grouped_gemm_jagged.fn,
     backend="cute",
     static_shapes=False,
     autotune_effort="none",
     cute_segmented_matmul_tiling=True,
+    index_dtype=torch.int32,
 )
 
 

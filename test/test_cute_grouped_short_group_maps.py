@@ -197,6 +197,17 @@ def _statements(
     return _assignments_of(_worklist_code(config, rows, reduction))
 
 
+def _index_type(
+    config: dict[str, object], rows: int = _ROWS, reduction: int = _REDUCTION
+) -> str:
+    """The type in which that worklist counts the rows from an operand's
+    address to a map's base: the kernel's row indices', ``cutlass.Int64``
+    where the kernel has 64-bit ones. The type is read from the generated
+    text, whatever index type a test's bind names."""
+    wide = "._helion_cute_index_bits = 64" in _worklist_code(config, rows, reduction)
+    return "cutlass.Int64" if wide else "cutlass.Int32"
+
+
 _SHIFT = "tcgen05_grouped_tensormap_row_shift"
 _GROUP_START = "tcgen05_grouped_global_m_start"
 _GROUP_ROWS = "tcgen05_grouped_problem_m"
@@ -247,10 +258,10 @@ def test_a_short_group_map_holds_the_fetch_window(
         assert moved == start or group_rows + moved >= window
         assert moved == 0 or group_rows + moved == window or moved == start
     # The base moves back by the shift, in rows of the operand.
+    index = _index_type(config)
     (base,) = found[f"tcgen05_grouped_tensormap_{operand}_base"]
     assert base == (
-        f"a.iterator + cutlass.Int32({_GROUP_START} - {_SHIFT}) * "
-        "cutlass.Int32(a.layout.stride[0])"
+        f"a.iterator + {index}({_GROUP_START} - {_SHIFT}) * {index}(a.layout.stride[0])"
     )
     # The map ends at the group's last row.
     (view,) = found[f"tcgen05_grouped_tensormap_real_{operand}"]
@@ -267,8 +278,8 @@ def test_a_short_group_map_holds_the_fetch_window(
     # The weights' map is the group's matrix, as before.
     (weight_base,) = found[f"tcgen05_grouped_tensormap_{weights}_base"]
     assert weight_base == (
-        "weights.iterator + cutlass.Int32(tcgen05_grouped_group_idx) * "
-        "cutlass.Int32(weights.layout.stride[0])"
+        f"weights.iterator + {index}(tcgen05_grouped_group_idx) * "
+        f"{index}(weights.layout.stride[0])"
     )
     (weight_view,) = found[f"tcgen05_grouped_tensormap_real_{weights}"]
     assert "cute.make_layout((tcgen05_grouped_problem_n, " in weight_view
@@ -307,11 +318,9 @@ def test_an_operand_smaller_than_the_window_keeps_the_group_map() -> None:
     # test above) and each group keeps the map of its own rows.
     found = _statements(_NM, rows=128)
     assert _SHIFT not in found
+    index = _index_type(_NM, rows=128)
     (base,) = found["tcgen05_grouped_tensormap_b_base"]
-    assert base == (
-        f"a.iterator + cutlass.Int32({_GROUP_START}) * "
-        "cutlass.Int32(a.layout.stride[0])"
-    )
+    assert base == f"a.iterator + {index}({_GROUP_START}) * {index}(a.layout.stride[0])"
     (view,) = found["tcgen05_grouped_tensormap_real_b"]
     assert f"cute.make_layout(({_GROUP_ROWS}, tcgen05_grouped_problem_k), " in view
     (tile_view,) = found["gB_tma"]
