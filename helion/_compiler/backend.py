@@ -1095,24 +1095,27 @@ class Backend(abc.ABC):
         return False
 
     def prefers_persistent_padded_reduction(
-        self, extent: int, *, masked: bool, late_reads: int = 0
+        self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
         """Whether a persistent reduction over ``extent`` static elements runs
         faster as one block than as a loop on this backend: a tensor factory's
         reduction dim, padded to a power of two (a reduction dim of its own,
         which ``Config.reduction_loops`` can roll) or a power of two already
         (its own dim, one block whatever the config).  ``masked`` says
-        whether the kernel has masked parts (a cat's, a pad's), and
-        ``late_reads`` how many tensors it reads along the reduction dim only
-        after its reductions (a residual added to the normalized output;
-        ``HelionScheduling.late_reads``).  helion.inductor emits such a
+        whether the kernel has masked parts (a cat's, a pad's), ``late_reads``
+        how many tensors it reads along the reduction dim only after its
+        reductions (a residual added to the normalized output;
+        ``HelionScheduling.late_reads``), and ``run`` the length of the
+        reduction dim's contiguous runs in memory (the HW of an NCHW
+        BatchNorm's N runs; ``extent`` for a contiguous reduction dim; 0 where
+        it is unknown, as for a strided one).  helion.inductor emits such a
         reduction dim as one block only where this holds
         (``HelionScheduling.rolls_factory_rdim``).
 
         The default, for a backend that has not measured a bound of its own:
         one padded block of at most 2048 elements, and a loop for a kernel
-        with masked parts, whatever the kernel reads late, and for a power of
-        two, which could not roll.
+        with masked parts, whatever the kernel reads late and in what runs,
+        and for a power of two, which could not roll.
         """
         return (
             not masked

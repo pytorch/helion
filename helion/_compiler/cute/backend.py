@@ -4915,7 +4915,7 @@ class CuteBackend(Backend):
         return 1024
 
     def prefers_persistent_padded_reduction(
-        self, extent: int, *, masked: bool, late_reads: int = 0
+        self, extent: int, *, masked: bool, late_reads: int = 0, run: int = 0
     ) -> bool:
         # A padded persistent row keeps its values in registers on whole warps
         # (unrolled_masked_row_lanes(): at most MAX_VECTOR_ROW_LANES per
@@ -4926,17 +4926,23 @@ class CuteBackend(Backend):
         # row measured (rdim 12544: three bf16 BatchNorms over 128 channels),
         # while every narrower one measured ran level or ahead.  A measured
         # preference, then, not a capability: CuTe compiles both.
-        if late_reads:
+        if late_reads and (run % 2 == 0 or extent & (extent - 1) == 0):
             # Except a row that reads a tensor only after its reductions (a
-            # residual BatchNorm's residual): the persistent branch
-            # vectorizer loads it after the row's block reductions, so its
-            # DRAM latency follows theirs, where the one-trip loop loads it
-            # in its first trip (one_trip_packets) and overlaps both.  The
-            # five such rows past the default's 2048 padded elements (rdims
-            # 6144 and 6272) ran 4.4%, 1.0% and 0.9% behind the loop and
-            # 0.7% and 1.1% ahead; the same row without the residual ran
-            # level.  Such a row keeps the default rule: one block of at most
-            # 2048 padded elements without masked parts, the loop otherwise.
+            # residual BatchNorm's residual) over a power of two, which the
+            # default never measured as one block, or in runs of an even
+            # length, which the one-trip loop reads in packets
+            # (one_trip_packets), loading that tensor in its first trip
+            # beside the reductions' own.  Five such rows past the default's
+            # 2048 padded elements (rdims 6144 and 6272, runs of 64, 196 and
+            # 784) ran level with the loop or up to 11% behind it as one
+            # block, with cute_early_sweep_loads in its search space too
+            # (GB300, 3 fresh searches each).  Such a row keeps the default
+            # rule: one block of at most 2048 padded elements without masked
+            # parts, the loop otherwise.  Runs of an odd length the loop
+            # reads an element at a time, where the persistent row's
+            # predicated element loads, the late read among them
+            # (cute_early_sweep_loads), issue together: a residual BatchNorm
+            # over runs of 49 (rdim 4704) ran 36% ahead of the loop.
             return super().prefers_persistent_padded_reduction(extent, masked=masked)
         # Imported here, as in autotuner_heuristics(): the heuristics pull the
         # config spec.

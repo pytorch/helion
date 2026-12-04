@@ -1069,25 +1069,37 @@ def test_a_persistent_reduction_fits_the_wide_row_threads_of_32_lanes(
 
 
 @pytest.mark.parametrize(
-    ("extent", "masked", "fits"),
+    ("extent", "masked", "run", "fits"),
     [
-        (1568, False, True),
-        (1568, True, False),
-        (2049, False, False),
-        (6272, False, False),
-        (2048, False, False),
+        (1568, False, 0, True),
+        (1568, True, 0, False),
+        (2049, False, 0, False),
+        (6272, False, 196, False),
+        (6144, False, 64, False),
+        (4704, False, 49, True),
+        (4704, True, 49, True),
+        (12544, False, 49, False),
+        (2048, False, 2048, False),
+        (2048, False, 1, False),
     ],
 )
-def test_a_row_read_late_keeps_the_default_padded_block(
-    extent: int, masked: bool, fits: bool
+def test_a_row_read_late_keeps_the_default_padded_block_over_even_runs(
+    extent: int, masked: bool, run: int, fits: bool
 ) -> None:
     # A row that reads a tensor only after its reductions (a residual;
-    # HelionScheduling.late_reads) keeps the default rule: one block of at
-    # most 2048 padded elements without masked parts, the loop past it and
-    # for a power of two, which the default never measured as one block.
+    # HelionScheduling.late_reads) in runs of an even length, or of an
+    # unknown one (0), keeps the default rule: one block of at most 2048
+    # padded elements without masked parts, the loop past it; so does one
+    # over a power of two, whatever its runs, which the default never
+    # measured as one block and loops. Over runs of an odd length (a
+    # [96, 160, 7, 7] BatchNorm's 49) a padded row takes CuTe's own bound, as
+    # a row without a late read does: 32 lanes on each of 256 threads, or of
+    # 512 for a row with masked parts.
     backend = CuteBackend()
     assert (
-        backend.prefers_persistent_padded_reduction(extent, masked=masked, late_reads=1)
+        backend.prefers_persistent_padded_reduction(
+            extent, masked=masked, late_reads=1, run=run
+        )
         is fits
     )
 
