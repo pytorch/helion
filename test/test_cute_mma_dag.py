@@ -14,7 +14,6 @@ import dataclasses
 import functools
 import importlib.util
 import itertools
-import os
 from pathlib import Path
 import re
 import signal
@@ -46,6 +45,7 @@ from helion._compiler.variable_origin import BlockSizeOrigin
 from helion._compiler.variable_origin import DeviceOrigin
 from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
+from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag_stored import bmm_stored
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
@@ -10336,10 +10336,7 @@ def test_the_rounding_root_is_found_through_views() -> None:
 # and the stage / store / exchange knobs being pure data movement.
 
 
-_COMPILED_PATH = pytest.mark.skipif(
-    os.environ.get("HELION_INTERPRET") == "1" or not torch.cuda.is_available(),
-    reason="runtime checks require native CUDA and pinned compiled configs",
-)
+_COMPILED_PATH = compiled_path_mark()
 
 
 def _randn(

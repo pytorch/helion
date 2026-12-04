@@ -24,6 +24,7 @@ import torch
 from helion._compiler.cute.autotune.flash_surface import enable_cute_flash_search
 from helion._testing import EXAMPLES_PACKAGE
 from helion._testing import import_example
+from helion._testing import skipIfRefEager
 from helion._testing import skipUnlessCuteAvailable
 import helion.autotuner.benchmarking as benchmarking
 import helion.autotuner.metrics as autotune_metrics
@@ -4433,6 +4434,7 @@ def test_attention_canonical_compiler_seeds_fit_all_eight_b200_populations(
     ),
 )
 @skipUnlessCuteAvailable("binding a cute-backend kernel requires the CuTe DSL")
+@skipIfRefEager("reads the compiler's seeds, which ref mode does not compute")
 def test_attention_bound_varied_b200_compiler_seed_order_and_population(
     monkeypatch,
     kernel_name,

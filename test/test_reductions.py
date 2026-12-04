@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from typing import TYPE_CHECKING
 import unittest
 from unittest.mock import patch
@@ -17,6 +16,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import code_and_output
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import onlyOn
 from helion._testing import output_only
@@ -3292,10 +3292,7 @@ class TestReductions(RefEagerTestBase, TestCase):
 
     @onlyBackends(["triton", "cute"])
     @xfailIfFn(
-        lambda: (
-            _get_backend() in ("triton", "tileir")
-            and os.environ.get("HELION_INTERPRET") != "1"
-        ),
+        lambda: _get_backend() in ("triton", "tileir") and not in_ref_eager_mode(),
         "Triton lowers the view as a tl.reshape of the range's 8 padded lanes "
         "to its length, 5, which does not compile",
     )

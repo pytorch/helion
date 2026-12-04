@@ -27,6 +27,7 @@ from helion._testing import RefEagerTestBase
 from helion._testing import TestCase
 from helion._testing import code_and_output
 from helion._testing import get_test_dot_precision
+from helion._testing import in_ref_eager_mode
 from helion._testing import is_cuda
 from helion._testing import onlyBackends
 from helion._testing import skipIfCudaCapabilityLessThan
@@ -1557,7 +1558,7 @@ for input_dtype, acc_dtype, static_shapes_option in itertools.product(
         # For e4m3fn tests, only skip if GPU capability < 9
         _test_func = skipIfFn(
             lambda: (
-                os.environ.get("HELION_INTERPRET") == "1"
+                in_ref_eager_mode()
                 and torch.cuda.is_available()
                 and torch.cuda.get_device_capability(0)[0] < 9
             ),

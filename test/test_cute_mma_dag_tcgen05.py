@@ -21,7 +21,6 @@ import pytest
 import torch
 
 from test.cute_population_contracts import tcgen05_mma_support
-from test.test_cute_mma_dag import _COMPILED_PATH
 from test.test_cute_mma_dag import _KDA_INEXACT
 from test.test_cute_mma_dag import _KDA_SCALED
 from test.test_cute_mma_dag import _M4_ARGS
@@ -89,6 +88,7 @@ from helion._testing import skipIfRefEagerMark
 from helion._testing.cute_mma_dag import DETERMINISM_LAUNCHES
 from helion._testing.cute_mma_dag import LAUNCHES
 from helion._testing.cute_mma_dag import assert_close
+from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag import run_cute
 from helion._testing.cute_mma_dag import run_triton
 from helion._testing.cute_mma_dag import tensors
@@ -103,6 +103,8 @@ if TYPE_CHECKING:
 
     from helion.autotuner.config_spec import ConfigSpec
     from helion.runtime.kernel import BoundKernel
+
+_COMPILED_PATH = compiled_path_mark()
 
 pytestmark = [
     pytest.mark.cpu_only,

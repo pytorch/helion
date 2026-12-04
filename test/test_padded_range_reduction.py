@@ -11,7 +11,6 @@ whose reductions mask the lanes past the range.
 
 from __future__ import annotations
 
-import os
 import re
 
 import pytest
@@ -22,6 +21,7 @@ from helion import exc
 from helion._testing import TestCase
 from helion._testing import _get_backend
 from helion._testing import cpu_render_target
+from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.padded_range_kernels import grid_offset_range_sum
@@ -455,7 +455,7 @@ def test_a_full_row_sorted_beside_the_range_matches_eager() -> None:
 @helion._testing.onlyOn(["cuda", "xpu"])
 @onlyBackends(["triton", "cute"])
 @pytest.mark.xfail(
-    _get_backend() == "triton" and os.environ.get("HELION_INTERPRET") != "1",
+    _get_backend() == "triton" and not in_ref_eager_mode(),
     reason="Triton's reverse scans fold the range's padding lanes too, as on "
     "origin/main: their validity flag follows a tile's mask, and the range's "
     "dim has none",
