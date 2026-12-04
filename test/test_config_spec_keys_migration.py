@@ -42,6 +42,7 @@ _BASE_VALID_KEYS = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_pipeline
     cute_affine_scan_schedule cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
+    cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16x2_recurrence cute_bool_byte_packets cute_chunk_prepare_schedule
     cute_chunk_recurrence_dv_partitions cute_chunk_recurrence_register_cap
     cute_cluster_n cute_cluster_warp_online cute_collective_compute
@@ -234,7 +235,8 @@ _BASE_VALID_KEYS = """
 _BASE_BACKEND_SPECIFIC_KEYS = """
     cross_loop_pipeline cute_affine_scan_schedule cute_async_load_cache
     cute_async_load_group_rows cute_async_load_lookahead cute_async_load_stages
-    cute_async_store_policy cute_bf16x2_recurrence
+    cute_async_store_policy cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
+    cute_bf16x2_recurrence
     cute_bool_byte_packets cute_chunk_prepare_schedule
     cute_chunk_recurrence_dv_partitions cute_chunk_recurrence_register_cap
     cute_cluster_n cute_cluster_warp_online cute_collective_compute
@@ -424,6 +426,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
 _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     atomic_indexing cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
+    cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16x2_recurrence
     cute_bool_byte_packets cute_cluster_warp_online cute_collective_compute
     cute_collective_copy cute_collective_epilogue cute_collective_mma
@@ -492,6 +495,7 @@ _BASE_CUTE_ACCEPTED = """
     advanced_controls_file atomic_indexing block_sizes cross_loop_pipeline
     cute_affine_scan_schedule cute_async_load_cache cute_async_load_group_rows
     cute_async_load_lookahead cute_async_load_stages cute_async_store_policy
+    cute_nvfp4_attn_bn cute_nvfp4_attn_rev cute_nvfp4_attn_warps
     cute_bf16x2_recurrence cute_bool_byte_packets cute_chunk_prepare_schedule
     cute_chunk_recurrence_dv_partitions cute_chunk_recurrence_register_cap
     cute_cluster_n cute_cluster_warp_online cute_collective_compute

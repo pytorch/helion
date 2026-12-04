@@ -94,6 +94,16 @@ _BAKING_PLAN_KINDS = frozenset(
 # The wrapper-plan entries naming a tensor argument; each is rewritten to the
 # ``_idx`` position of that argument in the launcher's argument order.
 _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
+    "attn_q_name",
+    "attn_kq_name",
+    "attn_ks_name",
+    "attn_kg_name",
+    "attn_vq_name",
+    "attn_vs_name",
+    "attn_vg_name",
+    "attn_out_name",
+    "attn_pos_name",
+    "attn_scale_name",
     "lhs_name",
     "rhs_name",
     "lhs_scale_name",

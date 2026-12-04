@@ -35,6 +35,7 @@ _COMMON_DEPENDENCIES = (
     "runtime/cute/host_wrappers/gathered.py",
     "runtime/cute/host_wrappers/grouped_static.py",
     "runtime/cute/host_wrappers/mma_dag.py",
+    "runtime/cute/host_wrappers/nvfp4_attention_sm120.py",
     "runtime/cute/host_wrappers/recurrences.py",
     "runtime/cute/host_wrappers/tcgen05.py",
     "runtime/cute/flash_flex.py",

@@ -116,6 +116,8 @@ from ..gathered_launch import GATHERED_SEED_THREADS
 from ..gathered_launch import gathered_launch_compatible
 from ..gathered_panel_layout import RING_STAGES
 from ..gathered_panel_layout import VALUE_PANEL
+from ..nvfp4_attention_config import NVFP4_ATTENTION_CHOICES
+from ..nvfp4_attention_config import normalize_nvfp4_attention_config
 from ..packet_store_policy import store_policy_reaches_a_packet
 from ..paged_attention_page_order import MMA_DAG_CLIPPED_PAGE_LEAD_KEY
 from ..paged_attention_page_order import MMA_DAG_PAGE_ORDER_KEY
@@ -291,6 +293,7 @@ from .mma_dag_surface import value_ring_tiles_needs
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from collections.abc import Mapping
     from collections.abc import Sequence
 
@@ -384,6 +387,12 @@ _CUTE_MXFP8_ROOT_LOWERING_KEYS = frozenset(
         "epilogue_subtile",
     }
 )
+# A proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``) replaces its whole root with one launch of the
+# standalone runtime, which only the ``cute_nvfp4_attn_*`` knobs (and the compile options) change: the coordinates of
+# the displaced lowering, its store policy included, cannot.
+_NVFP4_ATTENTION_ROOT_LOWERING_KEYS = _CUTE_MXFP8_ROOT_LOWERING_KEYS | {
+    "cute_store_policy"
+}
 
 
 _COMPILER_PIPELINE_FRAGMENT = EnumFragment(choices=CUTE_COMPILER_PIPELINE_CHOICES)
@@ -4715,8 +4724,30 @@ def _normalize_cute_mxfp8_root_lowering(
         if capability[0] == 12 and config_spec.cute_sm120_w4a8_shape is not None
         else set()
     )
+    _collapse_to_defaults(
+        config_spec, config, _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config) - kept
+    )
+
+
+def _normalize_nvfp4_attention_root_lowering(
+    config_spec: ConfigSpec, config: dict[str, object]
+) -> None:
+    """Collapse the displaced lowering's choices for a proved NVFP4-KV attention root: the plan replaces the
+    whole root (``plan_nvfp4_attention_sm120``), so they would only multiply configs that run one kernel."""
+    if config_spec.cute_nvfp4_attention_available:
+        _collapse_to_defaults(
+            config_spec,
+            config,
+            _NVFP4_ATTENTION_ROOT_LOWERING_KEYS.intersection(config),
+        )
+
+
+def _collapse_to_defaults(
+    config_spec: ConfigSpec, config: dict[str, object], keys: Iterable[str]
+) -> None:
+    """Set ``keys`` of ``config`` to their defaults (drop those without a field); user tunables stay."""
     fields = config_spec._flat_fields()
-    for key in _CUTE_MXFP8_ROOT_LOWERING_KEYS.intersection(config) - kept:
+    for key in keys:
         if key in config_spec.user_defined_tunables:
             continue
         field = fields.get(key)
@@ -4749,6 +4780,7 @@ def normalize_entry(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
     _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
+    _normalize_nvfp4_attention_root_lowering(config_spec, config)
     if CUTE_COMPILER_PIPELINE_KEY in config:
         _normalize_enum_fragment(
             config,
@@ -6142,6 +6174,11 @@ def normalize_reduction_threads(
 def normalize_after_defaults(
     config_spec: ConfigSpec, config: dict[str, object], *, fix_invalid: bool
 ) -> None:
+    normalize_nvfp4_attention_config(
+        config,
+        available=config_spec.cute_nvfp4_attention_available,
+        fix_invalid=fix_invalid,
+    )
     normalize_block_scaled_config(
         config,
         available=config_spec.cute_scaled_mma_available,
@@ -7643,6 +7680,12 @@ def cute_flat_fields(
                 config_spec.cute_sm120_w4a8_shape,
                 native_only=config_spec.cute_sm120_block_scaled_native_only,
             ).items()
+        )
+    if config_spec.cute_nvfp4_attention_available:
+        # SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``)
+        fields.update(
+            (key, EnumFragment(choices=choices))
+            for key, choices in NVFP4_ATTENTION_CHOICES.items()
         )
     if config_spec.cute_matmul_min_blocks_search_enabled:
         fields["cute_min_blocks_per_mp"] = EnumFragment(choices=(0, 1))

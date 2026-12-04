@@ -87,6 +87,8 @@ if TYPE_CHECKING:
     from .host_remainder_fills import RemainderFill
     from .iota_utils import FreeArangeLanes
     from .materialized_fission import MaterializedFissionPlan
+    from .nvfp4_attention_sm120 import Nvfp4AttentionMatch
+    from .nvfp4_attention_sm120 import Nvfp4AttentionPlan
     from .parallel_row_sum import RowSumAnchor
     from .register_region import RegisterRegionPlan
     from .resident_reductions import ResidentReductionLayout
@@ -115,6 +117,9 @@ class CuteSearchFacts:
 @dataclasses.dataclass
 class CuteEnvState:
     """``CompileEnvironment.backend_state`` of the CuTe backend."""
+
+    # The proved SM120 NVFP4-KV attention (``nvfp4_attention_sm120``), set by the expose pass.
+    nvfp4_attention_match: Nvfp4AttentionMatch | None = None
 
     resolved_wrapper_plans: list[dict[str, object]] = dataclasses.field(
         default_factory=list
@@ -815,6 +820,8 @@ class CuteRootPlans:
     # after the complete semantic graph and packed workspace ABI match.
     chunk_prepare_plan: CuteChunkPreparePlan | None = None
     block_scaled_plan: NativeBlockScaledPlan | None = None
+    # Whole-root SM120 NVFP4-KV prefill attention (``nvfp4_attention_sm120``).
+    nvfp4_attention_plan: Nvfp4AttentionPlan | None = None
     # Whole-root BT16 KDA recurrence/output schedule. Like the
     # prepare plan, this exists only after the complete semantic graph and
     # packed workspace ABI have matched.

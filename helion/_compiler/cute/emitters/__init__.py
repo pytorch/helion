@@ -273,6 +273,14 @@ BLOCK_SCALED_ROOT = PlannedRootEmitter(
     failure=_late_validation("block scaling"),
     clears_slot=False,
 )
+NVFP4_ATTENTION_ROOT = PlannedRootEmitter(
+    "nvfp4_attention_sm120",
+    slot="nvfp4_attention_plan",
+    module="nvfp4_attention_sm120",
+    entry="codegen_nvfp4_attention",
+    failure=_late_validation("NVFP4-KV attention"),
+    clears_slot=False,
+)
 TOPK_ROOT = PlannedRootEmitter(
     "topk",
     slot="topk_plan",
@@ -357,6 +365,7 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
     GatedRootEmitter(
         "requested_computed_fragment", COMPUTED_FRAGMENT_ROOT, _requests_fragments
     ),
+    NVFP4_ATTENTION_ROOT,
     BLOCK_SCALED_ROOT,
     TOPK_ROOT,
     REGISTER_REGION_ROOT,

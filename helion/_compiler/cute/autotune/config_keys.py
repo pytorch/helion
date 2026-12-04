@@ -25,6 +25,7 @@ from ..cute_flash import FLASH_CONFIG_KEYS
 from ..cute_mma_dag import MMA_DAG_KEYS
 from ..cute_register_subblocks import KEYS as RSB_KEYS
 from ..flash_knobs import FLASH_BWD_CONFIG_KEYS
+from ..nvfp4_attention_config import NVFP4_ATTENTION_CONFIG_KEYS
 from ..selection.radix_selection_config import CONFIG_KEYS as RADIX_CONFIG_KEYS
 from ..split_k_cluster_config import FINALIZER_KEY as SPLIT_K_FINALIZER_KEY
 from ..split_k_cluster_config import SCHEDULE_KEY as SPLIT_K_SCHEDULE_KEY
@@ -308,6 +309,7 @@ CUTE_CONFIG_KEYS: frozenset[str] = frozenset(
         *CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS,
         *CUTE_TCGEN05_STRATEGY_CONFIG_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
+        *NVFP4_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
@@ -363,6 +365,7 @@ CUTE_IMPLICIT_DEFAULT_KEYS: frozenset[str] = frozenset(
         *CUTE_MISC_SCHEDULE_KEYS,
         *CUTE_COLLECTIVE_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
+        *NVFP4_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
