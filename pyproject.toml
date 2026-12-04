@@ -206,7 +206,7 @@ markers = [
   # passes with CUDA_VISIBLE_DEVICES="".
   "cpu_only: passes without an accelerator",
   # Fresh-interpreter replays, real autotune searches, and stress tests.
-  # Pull requests run `-m 'not slow'`; pushes to main run everything.
+  # Pull requests run `-m 'not slow'`; pushes run everything.
   "slow: spawns interpreters or runs a real autotune search",
   # Runs the test under helion._testing.cpu_render_target(**kwargs): CPU code
   # generation against a fake B200 with CUDA and native compilation forbidden.
