@@ -20,6 +20,7 @@ from torch.utils._pytree import tree_leaves
 from ... import exc
 from ..ast_extension import convert
 from ..ast_extension import expr_from_string
+from ..ast_extension import statement_from_string
 from ..backend import AutotuneGridPolicy
 from ..backend import Backend
 from ..backend import BackendState
@@ -27,8 +28,10 @@ from ..backend import DeviceIRStage
 from ..backend import _largest_divisor_at_most
 from ._constants import DTYPE_TO_METAL
 from ._constants import MAX_THREAD_AXES
+from ._constants import MAX_THREADGROUP_MEMORY_BYTES
 from ._constants import MAX_THREADS_PER_THREADGROUP
 from ._constants import SIMD_WIDTH
+from .mask_elision import InvariantStagingOverBudget
 from .mask_elision import MaskElisionRefuted
 from .msl_expr import PURE_CALLS
 from .msl_expr import cast_source
@@ -53,6 +56,7 @@ if TYPE_CHECKING:
     from ..compile_environment import BlockSizeInfo
     from ..compile_environment import CompileEnvironment
     from ..device_function import Argument
+    from ..device_function import DeviceBodyContext
     from ..device_function import DeviceFunction
     from ..device_ir import DeviceIR
     from ..device_ir import GraphInfo
@@ -468,6 +472,10 @@ class MetalBackend(Backend):
         self.mpp_plan: MppPlan | None = None
         #: Whether this pass's MPP planner raised (``MatmulFallback``).
         self.mpp_plan_refused = False
+        #: Whether this pass reads the loads before their loops that MPP ops
+        #: take as device views at the ops (``MetalRetry``, set after a pass
+        #: that staged them needed too much threadgroup memory).
+        self.invariant_views = False
         self._tid_axes: set[int] = set()
         # Set by ``pre_codegen`` (see ``allows_elided_tile_mask``), and
         # cleared by ``create_loop_strategy`` because strategies of the next
@@ -1183,6 +1191,55 @@ class MetalBackend(Backend):
 
         return MetalRetry()
 
+    def finalize_kernel_def(
+        self,
+        fn_def: ast.FunctionDef,
+        prefix: list[ast.stmt],
+        ctx: DeviceBodyContext,
+    ) -> list[ast.stmt]:
+        """A pass whose MPP plan stages loads before their loops, which its
+        ops could read as device views, asks for another pass that reads them
+        so (``InvariantStagingOverBudget``) when its threadgroup buffers
+        can't fit the threadgroup memory and would without those tiles: a
+        tile kept for the whole loop should not be what keeps larger tiles
+        from fitting.  A pass that reads them so names their tensors
+        (``INVARIANT_VIEWS_GLOBAL``): ``metal_jit`` refuses a call where one
+        shares its storage with a tensor the kernel writes."""
+        from .metal_jit import least_threadgroup_bytes
+        from .mpp_matmul import INVARIANT_VIEWS_GLOBAL
+
+        plan = self.mpp_plan
+        if plan is None:
+            return []
+        statements = ctx.device_function.codegen.module_statements
+        if self.invariant_views:
+            names = sorted(
+                {
+                    ctx.device_function.tensor_arg(view.tensor).name
+                    for view in plan.invariant_views()
+                }
+            )
+            if names:
+                statements.append(
+                    statement_from_string(
+                        f"{INVARIANT_VIEWS_GLOBAL} = {tuple(names)!r}"
+                    )
+                )
+        tiles = set() if self.invariant_views else plan.invariant_tiles()
+        if not tiles:
+            return []
+        staged = least_threadgroup_bytes(fn_def.body, statements)
+        if (
+            staged
+            > MAX_THREADGROUP_MEMORY_BYTES
+            >= least_threadgroup_bytes(fn_def.body, statements, tiles)
+        ):
+            raise InvariantStagingOverBudget(
+                f"MPP staging with loads staged before their loops needs {staged} "
+                f"bytes of threadgroup memory (max {MAX_THREADGROUP_MEMORY_BYTES})"
+            )
+        return []
+
     def pre_codegen(
         self,
         graphs: list[GraphInfo],
@@ -1246,6 +1303,7 @@ class MetalBackend(Backend):
                 else None,
                 functools.partial(_widen_k, config),
                 REGISTER_LOWERING if metal_matmul(config) == "mpp" else None,
+                self.invariant_views,
             )
             self.mpp_plan_refused = False
         if metal_matmul(config) == "mpp":
