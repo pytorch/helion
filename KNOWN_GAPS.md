@@ -1858,3 +1858,83 @@ these labelled lines.
   across rolled chunks +0.5% geomean; it needs its own measurement over
   every persistent kernel.
 - Pinned by: none.
+
+## cute-ptxas-o3-tile-loop-miscompile
+
+- Area: the CuTe backend on GB300 (sm_103a) with the ptxas of CUDA 13.0.88
+  that nvidia-cutlass-dsl 4.8.1 runs at its default -O3, at searched configs
+  of a persistent reduction whose CTA loops over its tile at runtime. Seen
+  at a GoogleFnet layer's fused kernel: a dropout, a residual add and a
+  LayerNorm over an rdim of 768 float32 values that also store the real view
+  of a complex64 output, at `block_sizes=[4]`,
+  `num_threads=[1, 64]`, `reduction_loops=[1024]`, `cute_vector_widths`
+  `[1, 1]` or `[1, 8]` and `cute_lane_unroll` 2 or 16: a runtime loop over
+  the CTA's four rdims, two a trip, each with three sweeps of 16 lanes and
+  two shared-memory reductions.
+- What is wrong: the PTX is sound (only `.global` and `.shared` accesses, no
+  local memory, every masked lane resolved at compile time), but its -O3
+  cubin faults ("an illegal memory access was encountered", "operation not
+  supported on global/shared address space") or writes the outputs that
+  read the weight and bias 12-60% off, depending on the process; the same
+  PTX assembled at -O2 (`cute_compile_options="--ptxas-options='-O2'"` on
+  the launcher call), -O1 or -O0 is right. compute-sanitizer (memcheck,
+  racecheck, synccheck) and cuda-gdb runs pass. Unrolling the tile loop or
+  the lane loops at compile time, or dropping any one of the stores, avoids
+  the failure at a config, and other configs of the changed code fail
+  instead. This kernel, with `cute_rng_stream="word0"` and
+  `static_shapes=True`, x and residual [2048, 768] float32, weight and bias
+  [768], and complex_out `torch.view_as_real` of a [2048, 768] complex64
+  tensor:
+
+      for tile_x in hl.tile(x.size(0)):
+          rdim = hl.zeros([tile_x, 768]).size(1)
+          offsets = (
+              hl.arange(rdim) + 768 * tile_x.index.reshape([tile_x, 1])
+          ).to(torch.int32)
+          keep = (
+              hl.rand(
+                  [], seed=seed[()],
+                  offsets=offsets.to(torch.int64) & 0xFFFFFFFF,
+              )
+              > 0.1
+          )
+          keep_out[tile_x, :] = keep
+          dropped = (
+              keep.to(torch.float32) * x[tile_x, :] * 1.1111111111111112
+              + residual[tile_x, :]
+          )
+          centered = dropped - (torch.sum(dropped, -1) / 768.0).reshape(
+              [tile_x, 1]
+          )
+          rstd = torch.rsqrt(
+              torch.sum(centered * centered, -1) / 768.0 + 1e-12
+          )
+          normalized = centered * rstd.reshape([tile_x, 1])
+          normalized_out[tile_x, :] = normalized
+          y = normalized * weight[:] + bias[:]
+          out[tile_x, :] = y
+          complex_out[tile_x, :, 0] = y
+          complex_out[tile_x, :, 1] = torch.zeros_like(y)
+          rstd_out[tile_x] = rstd * 0.0013020833333333333
+
+  at the config above with `cute_vector_widths=[1, 1]`,
+  `cute_lane_unroll=2` and `cute_reduction_reloads=["register"]` faults in
+  every fresh process (3 of 3) on `main` at a5e5b3a09 (GB300), and so it
+  does with `cute_lane_unroll=16` and with `cute_vector_widths=[1, 8]`;
+  each of the three runs right in 2 of 2 processes with the launcher call's
+  `cute_compile_options="--ptxas-options='-O2'"`, and
+  `cute_reduction_reloads=["auto"]` runs right at -O3.
+- Since: on `main` (a5e5b3a09) when this entry was added; a defect of the
+  toolchain, not of the code Helion generates. A search drops such configs
+  (the fault, or its accuracy check against the default config's outputs),
+  but a config that passed in the search's process may fail in another.
+  A kernel of this shape reaches it at ptxas's default level, unless it
+  sets `Settings.cute_ptxas_opt_level` to 2.
+- Why deferred: the fix is ptxas's. Helion could assemble every CuTe kernel
+  at -O2, or unroll every runtime tile loop, but either changes the code or
+  the timing of every CuTe kernel (unrolling changed the default or seed
+  code of 821 of 1737 better-benchmark training kernels), and an unrolled
+  form failed at another config of the same kernel.
+- Pinned by: test_cute_compiler_pipeline.py,
+  `test_ptxas_opt_level_joins_the_ptxas_options` (the level a kernel can
+  set); none for the miscompile itself.

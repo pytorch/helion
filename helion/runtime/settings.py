@@ -758,6 +758,11 @@ class _Settings:
             _env_get_bool, "HELION_CUTE_EXACT_DIVISION", False
         )
     )
+    cute_ptxas_opt_level: int | None = dataclasses.field(
+        default_factory=functools.partial(
+            _env_get_optional_int, "HELION_CUTE_PTXAS_OPT_LEVEL"
+        )
+    )
     cute_promote_half_atomic_outputs: bool = dataclasses.field(
         default_factory=functools.partial(
             _env_get_bool, "HELION_CUTE_PROMOTE_HALF_ATOMIC_OUTPUTS", False
@@ -1121,6 +1126,14 @@ class Settings(_Settings):
             "truncated or floored is exact either way, and under fast_math an "
             "fp32 division is div.approx.ftz either way."
         ),
+        "cute_ptxas_opt_level": (
+            "CuTe only. The optimization level ptxas assembles the kernel at "
+            "(0 to 3, its -O option); None (the default) keeps ptxas's own "
+            "default, -O3. Set HELION_CUTE_PTXAS_OPT_LEVEL to apply one to "
+            "every kernel. ptxas -O3 of CUDA 13.0 miscompiles some configs of "
+            "one CuTe kernel shape, which -O2 assembles right (KNOWN_GAPS.md, "
+            "cute-ptxas-o3-tile-loop-miscompile)."
+        ),
         "cute_promote_half_atomic_outputs": (
             "If True, a fresh float16 allocation that the CuTe kernel only "
             "ever writes through hl.atomic_add is accumulated in a float32 "
@@ -1419,6 +1432,11 @@ class Settings(_Settings):
             raise ValueError(
                 "autotune_fp8_accuracy must be 'ulp' or 'bitwise', "
                 f"got {self.autotune_fp8_accuracy!r}"
+            )
+        level = self.cute_ptxas_opt_level
+        if level is not None and (type(level) is not int or not 0 <= level <= 3):
+            raise ValueError(
+                f"cute_ptxas_opt_level must be None or 0 to 3, got {level!r}"
             )
 
         self._check_ref_eager_mode_before_print_output_code()
