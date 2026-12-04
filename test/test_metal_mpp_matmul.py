@@ -10289,8 +10289,17 @@ _BATCH_VIEW = (
     r"0 <= _mpp_[ab]_x0 && _mpp_[ab]_x0 < \(long\)\(3\)",
     r"_mpp_[ab]_x0 \* \d+\)",
 )
-#: A matmul with no acc fills its cooperative tensor with zeros at the op.
-_ZERO_FILL = r"_mpp_c_\d+\.get_capacity\(\); _e\+\+\) _mpp_c_\d+\[_e\] = 0\.0f;"
+#: A matmul with no acc writes a fresh cooperative tensor: its op multiplies,
+#: with no fill of zeros to add the product to.
+_FRESH = r"matmul2d_descriptor\([^;]*mode::multiply\);"
+#: Where a view is range-tested, the fill takes the place of empty views.
+_FRESH_FILL = (
+    r"\} else \{\s*#pragma clang loop unroll\(full\)\s*for \(ushort _e = 0; "
+    r"_e < (_mpp_c_\d+)\.get_capacity\(\); _e\+\+\) \1\[_e\] = 0\.0f;"
+)
+#: A fill of zeros right before the op's block, which a fresh accumulator
+#: doesn't take.
+_ZERO_FILL = r"_mpp_c_\d+\[_e\] = 0\.0f;\n\s*\{"
 
 
 def _bmm(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -10378,7 +10387,7 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 #define DESTINATION                                                          \
     constexpr auto desc = matmul2d_descriptor({m}, {n}, {k}, {tl}, {tr},     \
-        false, matmul2d_descriptor::mode::multiply_accumulate);              \
+        false, matmul2d_descriptor::mode::{mode});                           \
     matmul2d<desc, execution_simdgroups<{groups}>> op;                       \
     auto c = op.get_destination_cooperative_tensor<{left}, {right}, {dtype}>();
 kernel void capacity(device int* out [[buffer(0)]],
@@ -10425,6 +10434,7 @@ def _slots_agree(op: coop_layout.DestinationOp, dtype: str, groups: int) -> bool
                 left=op.left,
                 right=op.right,
                 dtype=t,
+                mode=op.mode,
             )
         )
         for t in (op.acc, dtype)
@@ -10448,8 +10458,10 @@ def _slots_agree(op: coop_layout.DestinationOp, dtype: str, groups: int) -> bool
 
 def _destination_agrees(msl: str, dtype: str) -> bool:
     """:func:`_slots_agree` for the first op of a kernel's MSL."""
-    ((m, n, k, tl, tr),) = re.findall(
-        r"matmul2d_descriptor\((\d+), (\d+), (\d+), (true|false), (true|false)", msl
+    ((m, n, k, tl, tr, mode),) = re.findall(
+        r"matmul2d_descriptor\((\d+), (\d+), (\d+), (true|false), (true|false), "
+        r"false, matmul2d_descriptor::mode::(\w+)\)",
+        msl,
     )
     ((left, right),) = re.findall(
         rf"_mpp_op_0\.get_destination_cooperative_tensor<({_TENSOR_TYPE}), "
@@ -10460,7 +10472,7 @@ def _destination_agrees(msl: str, dtype: str) -> bool:
         int(t) for t in re.findall(r"constexpr uint _TG_SIZE_[XYZ] = (\d+);", msl)
     )
     op = coop_layout.DestinationOp(
-        int(m), int(n), int(k), tl == "true", tr == "true", left, right, "float"
+        int(m), int(n), int(k), tl == "true", tr == "true", left, right, "float", mode
     )
     return _slots_agree(op, dtype, threads // 32)
 
@@ -10553,8 +10565,13 @@ class TestMppTileStore(unittest.TestCase):
     def test_destination_probe(self) -> None:
         """The probe the tile store asks (``coop_layout``) agrees with each
         thread's slots read back to the host, for half and bfloat
-        destinations at one, four and eight SIMD groups."""
-        for dtype in ("half", "bfloat"):
+        destinations at one, four and eight SIMD groups, of an op in either
+        mode."""
+        for dtype, mode in (
+            ("half", "multiply_accumulate"),
+            ("bfloat", "multiply_accumulate"),
+            ("half", "multiply"),
+        ):
             for m, n, k, groups in (
                 (32, 128, 256, 4),
                 (64, 128, 256, 8),
@@ -10569,8 +10586,9 @@ class TestMppTileStore(unittest.TestCase):
                     f"tensor<device {dtype}, extents<int32_t, {k}, {m}>, tensor_inline>",
                     f"tensor<device {dtype}, extents<int32_t, {k}, {n}>, tensor_inline>",
                     "float",
+                    mode,
                 )
-                with self.subTest(dtype=dtype, op=(m, n, k), groups=groups):
+                with self.subTest(dtype=dtype, op=(m, n, k), groups=groups, mode=mode):
                     self.assertEqual(
                         coop_layout.same_destination_layout(op, dtype, groups, True),
                         _slots_agree(op, dtype, groups),
@@ -10581,8 +10599,8 @@ class TestMppTileStore(unittest.TestCase):
 class TestMppBatched(unittest.TestCase):
     """``bmm``, ``bmm.dtype``, ``baddbmm`` and ``@`` on 3-D tiles, whose
     batch block holds one index: one rank-2 op on that index's matrices.
-    And ``mm``/``bmm`` with no acc over a ':' K: the op fills a fresh
-    cooperative tensor with zeros."""
+    And ``mm``/``bmm`` with no acc over a ':' K: the op writes a fresh
+    cooperative tensor in multiply mode."""
 
     def setUp(self) -> None:
         torch.manual_seed(0)
@@ -10746,20 +10764,27 @@ class TestMppBatched(unittest.TestCase):
         self._check(bmm_4d, (x4, y4), None, _bmm(x4, y4), r"_mpp_[ab]_x1 \* \d+\)")
         x = torch.randn(3, 48, 32, device=DEVICE, dtype=h)
         y = torch.randn(3, 32, 40, device=DEVICE, dtype=h)
-        self._check(bmm_sum_scalar, (x, y), None, 3 * _bmm(x, y), _ZERO_FILL)
+        self._check(bmm_sum_scalar, (x, y), None, 3 * _bmm(x, y), _FRESH, _FRESH_FILL)
         self._check(matmul_op3, (xf, yf), None, _bmm(xf, yf), *_BATCH_VIEW)
 
     def test_no_acc(self) -> None:
+        """A matmul with no acc writes its result in multiply mode, with no
+        fill of zeros at the op; a view of an outer index that may be out of
+        range fills the result instead where the view is empty."""
         x = torch.randn(48, 64, device=DEVICE)
         y = torch.randn(64, 40, device=DEVICE)
         for config in (None, helion.Config(block_sizes=[32, 32])):
-            self._check(mm_colon, (x, y), config, _mm(x, y) + 1, _ZERO_FILL)
+            self._check(
+                mm_colon, (x, y), config, _mm(x, y) + 1, _FRESH, absent=(_ZERO_FILL,)
+            )
         k = torch.randn(40, 64, device=DEVICE)
-        self._check(mm_loop, (x, k), None, _mm(x, k.T), _ZERO_FILL)
-        self._check(matmul_op2, (x, y), None, _mm(x, y), _ZERO_FILL)
+        self._check(mm_loop, (x, k), None, _mm(x, k.T), _FRESH, absent=(_ZERO_FILL,))
+        self._check(matmul_op2, (x, y), None, _mm(x, y), _FRESH, absent=(_ZERO_FILL,))
         xs = torch.randn(3, 48, 64, device=DEVICE)
         ys = torch.randn(3, 64, 40, device=DEVICE)
-        self._check(mm_carry_sum, (xs, ys), None, _bmm(xs, ys).sum(0), _ZERO_FILL)
+        self._check(
+            mm_carry_sum, (xs, ys), None, _bmm(xs, ys).sum(0), _FRESH, _FRESH_FILL
+        )
 
     def test_seed_and_partner_results(self) -> None:
         """A result with no acc as another op's seed goes through threadgroup
