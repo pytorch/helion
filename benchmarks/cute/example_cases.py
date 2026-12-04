@@ -145,6 +145,7 @@ CUSTOM = [
     "cross_entropy",
     "embedding",
     "grouped_gemm",
+    "grouped_gemm_capacity",
     "grpo_loss",
     "jagged_dense_add",
     "jagged_dense_bmm",
@@ -734,6 +735,47 @@ def collect(module: str, shape_index: int) -> list[Case]:
                     },
                     reference,
                     (packed_a, packed_b, offsets),
+                    rtol=1e-2,
+                    atol=0.05,
+                )
+            elif module == "grouped_gemm_capacity":
+                groups, cap, k, n = [
+                    (4, 64, 128, 128),
+                    (8, 128, 512, 512),
+                    (16, 256, 1024, 1024),
+                ][i]
+                # Deterministic skewed counts spanning empty (0) through
+                # exactly-full (cap) groups, as the capacity-dispatched
+                # regime guarantees.
+                counts = [(cap // 4) * (j % 5) for j in range(groups)]
+                starts = [0]
+                for count in counts:
+                    starts.append(starts[-1] + count)
+                offsets = torch.tensor(starts, device="cuda", dtype=torch.int32)
+                aa = rand(starts[-1], k, dtype=torch.bfloat16)
+                bb = rand(groups, n, k, dtype=torch.bfloat16)
+
+                def reference(
+                    a: torch.Tensor,
+                    w: torch.Tensor,
+                    o: torch.Tensor,
+                    cap_: int,
+                    block_m: int,
+                    trans_b: bool,
+                ) -> torch.Tensor:
+                    return torch.cat(
+                        [
+                            a[int(o[g]) : int(o[g + 1])]
+                            @ w[g].transpose(-2, -1).to(a.dtype)
+                            for g in range(w.size(0))
+                        ]
+                    )
+
+                # block_m must divide cap (padded-space group id invariant).
+                record(
+                    m.gg_capacity_fwd,
+                    reference,
+                    (aa, bb, offsets, cap, 64, True),
                     rtol=1e-2,
                     atol=0.05,
                 )
