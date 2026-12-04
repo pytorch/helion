@@ -476,8 +476,9 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
           extent), so each thread's carried value is its own element.  With
           lanes, a thread's value already folded its lanes with the carry's op;
           with surplus threads, some threads hold no element;
-        - a grid execution plan fixes the block's axis, so the axis the body
-          used is the one :func:`exited_block_thread_axis` returns.
+        - the axis the body gave the block is known
+          (:func:`exited_block_thread_axis`): a grid execution plan fixes it,
+          or the loops over the block, once exited, recorded one axis for it.
 
         Every other exited block spread over more than one thread raises.  A
         block on at most one thread keeps the passthrough.
@@ -502,9 +503,8 @@ class MetalBlockReductionStrategy(BlockReductionStrategy):
             raise exc.BackendUnsupported(
                 "metal",
                 f"reduction over tile dim {block_id} after its loop: no layout "
-                "plan fixes the thread axis its loop used (threaded sibling "
-                "loops, a reduction dimension or a matmul prevent one); reduce "
-                "inside the loop, or run the other sibling loops on one thread",
+                "plan fixes the thread axis its loop used, and its loops did not "
+                "record one axis for it; reduce inside the loop",
             )
         return False
 

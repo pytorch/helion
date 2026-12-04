@@ -51,6 +51,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from typing import TYPE_CHECKING
+import weakref
 
 from ... import exc
 from ..ast_extension import statement_from_string
@@ -66,7 +67,9 @@ if TYPE_CHECKING:
 
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
+    from ..generate_ast import GenerateAST
     from ..tile_dispatch import TileStrategyDispatch
+    from ..tile_strategy import DeviceLoopState
 
 #: Prefix of the generated module-level globals that carry threadgroup scratch
 #: declarations from codegen to ``metal_jit._generate_msl_kernel``.  Mirrors how
@@ -293,24 +296,48 @@ def _tile_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
     return None
 
 
+#: The thread axes each tile block took in the device loops that have exited,
+#: per code generation (:func:`record_exited_loop`); ``None`` marks a loop
+#: that gave the block no axis.
+_EXITED_AXES: weakref.WeakKeyDictionary[GenerateAST, dict[int, set[int | None]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def record_exited_loop(device_fn: DeviceFunction, state: DeviceLoopState) -> None:
+    """Keep the thread axes a device loop gave its blocks once its body is
+    complete (``MetalBackend.check_lane_loop_nest``), for a reduction of one
+    of them after the loop (:func:`exited_block_thread_axis`).  A block the
+    loop gave no axis (one thread, or a lane loop) records ``None``, which
+    leaves it no axis to trust."""
+    axes = _EXITED_AXES.setdefault(device_fn.codegen, {})
+    for block_id in state.block_ids:
+        axes.setdefault(block_id, set()).add(state.block_thread_axes.get(block_id))
+
+
 def exited_block_thread_axis(device_fn: DeviceFunction, block_id: int) -> int | None:
     """Thread axis a tile block used in its loop, after that loop has exited.
 
-    Only the dispatcher's plan is left once the loop state is gone.  Under a
-    grid execution plan that gives the block an axis priority, the body took
-    its axis offset from ``thread_axis_for_strategy``
+    Under a grid execution plan that gives the block an axis priority, the
+    body took its axis offset from ``thread_axis_for_strategy``
     (``BlockSizeTileStrategy._compute_thread_axis_offset``), which
     ``thread_axis_for_block_id`` is built on, so the two agree.  Without such a
-    plan the body counts the active loops' axes instead, and the two diverge:
-    threaded sibling loops share their nesting level's axis in the body but
-    get separate axes from the dispatcher.  Then there is no axis to trust and
-    this returns ``None``.
+    plan the body counts the active loops' axes instead, and the dispatcher's
+    layout can differ: threaded sibling loops share their nesting level's
+    axis in the body but get separate axes from the dispatcher.  The axis is
+    then the one the body gave the block, recorded when its loop exited
+    (:func:`record_exited_loop`).  The threads holding the block's partials lie
+    along it wherever the reduction sits, right after the loop or inside a
+    later one, and the launch is built from the body's axes.  A block that
+    no exited loop gave an axis, or whose loops gave it different axes, has
+    none to trust: this returns ``None``.
     """
     tile_strategy = device_fn.tile_strategy
     plan = tile_strategy.current_cute_grid_execution_plan(block_ids=(block_id,))
-    if plan is None or plan.priority_for_block(block_id) is None:
-        return None
-    return tile_strategy.thread_axis_for_block_id(block_id)
+    if plan is not None and plan.priority_for_block(block_id) is not None:
+        return tile_strategy.thread_axis_for_block_id(block_id)
+    axes = _EXITED_AXES.get(device_fn.codegen, {}).get(block_id, set())
+    return next(iter(axes)) if len(axes) == 1 else None
 
 
 def group_path(axis: int, dims: tuple[int, int, int]) -> str:

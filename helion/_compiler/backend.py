@@ -2692,7 +2692,11 @@ class Backend(abc.ABC):
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         """Make the lane loop nest a device loop built around its body the
         tile program (redistribute or reject an inexact nest, order the
-        accesses threads could race on), once the body is complete."""
+        accesses threads could race on), once the body is complete.
+
+        ``GenerateAST.add_device_loop`` calls it once for every device loop,
+        with or without lane loops, so a backend may also keep here what the
+        finished loop decided (Metal records its blocks' thread axes)."""
         return None
 
     def add_lane_nest_barriers(
