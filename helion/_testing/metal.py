@@ -67,6 +67,7 @@ def render_msl(
     args: tuple[object, ...],
     config: helion.Config,
     num_sm: int = 16,
+    run_args: tuple[object, ...] | None = None,
 ) -> str:
     """The MSL ``kernel`` generates for ``args`` at ``config``, without an
     Apple GPU: its generated module runs on ``args``, CPU tensors whose
@@ -78,8 +79,14 @@ def render_msl(
     The module is generated anew, not taken from the bound kernel's compile
     cache, so a render under a patched heuristic sees the code the patch
     generates.  Each launch renders its MSL again, so one module serves
-    every core count."""
+    every core count.
+
+    ``run_args``, when given, are what the module runs on instead of
+    ``args``: the same shapes and dtypes, sharing storage differently from
+    the arguments codegen saw."""
     module, _, args = _load(kernel, args, config, "render_msl")
+    if run_args is not None:
+        args = kernel.normalize_args(*run_args)
     entry = getattr(module, kernel.fn.__name__)
     (launch,) = record_launches(entry, args, num_sm=num_sm)
     return launch.source

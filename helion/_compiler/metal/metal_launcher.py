@@ -36,3 +36,19 @@ def check_launcher_kwargs(kwargs: dict[str, object]) -> None:
         raise exc.BackendUnsupported(
             "metal", f"unexpected launcher kwargs: {sorted(kwargs)}"
         )
+
+
+#: Threadgroups along x a launch may have: a flat launch's program ids, and
+#: the boundaries between its roots (``ForEachProgramID``), are sums of
+#: threadgroup counts in ``int``.
+MAX_GRID_X = 2**31 - 1
+
+
+def check_grid(threadgroups_x: int) -> None:
+    """Refuse a launch of more than ``MAX_GRID_X`` threadgroups along x."""
+    if threadgroups_x > MAX_GRID_X:
+        raise exc.BackendUnsupported(
+            "metal",
+            f"a launch of {threadgroups_x} threadgroups along x: its program "
+            "ids are int sums of threadgroup counts, which pass 2**31 - 1",
+        )

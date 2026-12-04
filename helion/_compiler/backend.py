@@ -473,6 +473,15 @@ class Backend(abc.ABC):
         """Specialize the compiler's root dispatch to one known PID interval."""
         return list(body)
 
+    @property
+    def kernels_sync_across_ranks(self) -> bool:
+        """Whether the backend's kernels can synchronize across the ranks of
+        a process group (symmetric memory, a cross-rank ``hl.barrier()``),
+        which needs persistent kernels
+        (``CompileEnvironment.restrict_pid_types_for_persistent``).  A backend
+        whose kernels can't keeps its pid types in a distributed process."""
+        return True
+
     def barrier_allows_pid_type(self, pid_type: str) -> bool:
         """Whether this PID schedule preserves a phase boundary between root loops.
 

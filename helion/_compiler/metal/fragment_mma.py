@@ -544,8 +544,13 @@ def row_split_refusal(plan: MppPlan, graphs: list[GraphInfo]) -> str | None:
     which every SIMD group would write: no reduction but the row
     reductions of fragment results, no ``hl.dot`` the runs don't take, no
     ``torch.topk`` (whose selection merges through it), no seed tile or
-    update vector.  SIMD groups splitting the K loops (``split_refusal``)
-    are a different launch."""
+    update vector; and it has no ``hl.barrier()`` phases, whose ticket,
+    wait and arrival each threadgroup's first thread takes alone
+    (``ticketed_phases``), where each SIMD group's ``tid`` starts from 0.
+    SIMD groups splitting the K loops (``split_refusal``) are a different
+    launch."""
+    if len(HostFunction.current().device_ir.phases) > 1:
+        return "the kernel has hl.barrier() phases"
     groups = list(plan.by_matmul.values())
     if len({g.n_block if transposed(g) else g.m_block for g in groups}) > 1:
         return "the fragment groups' rows lie over different blocks"

@@ -26,6 +26,13 @@ from helion._testing.metal_multi_root import argmax_bump
 from helion._testing.metal_multi_root import grid_beside_row
 from helion._testing.metal_multi_root import matmul_then_scale
 from helion._testing.metal_multi_root import scale_beside_update_then_read
+from helion._testing.metal_multi_root import scale_then_accumulate_then_tile
+from helion._testing.metal_multi_root import scale_then_add_masked_rowsum
+from helion._testing.metal_multi_root import scale_then_add_rowsum
+from helion._testing.metal_multi_root import scale_then_copy_then_tile
+from helion._testing.metal_multi_root import scale_then_round_trip_then_tile
+from helion._testing.metal_multi_root import scale_then_toggle_then_tile
+from helion._testing.metal_multi_root import scale_then_update_then_tile
 from helion._testing.metal_multi_root import scatter_beside_scale
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
@@ -107,6 +114,102 @@ class TestMultiRootCodegen(unittest.TestCase):
         self.assertRegex(
             code, r"tl\.store\(ys \+ [^\n]*, tid\[1\] < 1(?: and mask_\d+)?\)"
         )
+
+    def test_phased_repeated_update_refused(self) -> None:
+        """A barrier kernel's second phase updates an element of ``c`` in
+        place, then lays ``y``'s tiles out on threads: 64 of them, or 2 that
+        walk 32 lanes each, would repeat the update, so codegen refuses it.
+        With the tiles walked in lanes by one thread, both stores take
+        ``tid[0] < 1``."""
+        x, c, y = torch.randn(1 << 12), torch.randn(64), torch.randn(1 << 12)
+        args = (x, c, y)
+        for num_threads in ([0, 0, 64], [0, 0, 0]):
+            with self.subTest(num_threads=num_threads):
+                threads = helion.Config(
+                    block_sizes=[64, 1, 64], num_threads=num_threads, pid_type="flat"
+                )
+                with self.assertRaisesRegex(exc.BackendUnsupported, "in-place update"):
+                    scale_then_update_then_tile.bind(args).to_code(threads)
+        lanes = helion.Config(
+            block_sizes=[64, 1, 64], num_threads=[0, 0, 1], pid_type="flat"
+        )
+        msl = render_msl(scale_then_update_then_tile, args, lanes)
+        self.assertRegex(msl, r"if \(\(tid\[0\] < 1\)\) \{\s*c\[\w+\] = ")
+        self.assertRegex(msl, r"if \(\(tid\[0\] < 1\)\) \{\s*out\[\w+\] = ")
+
+    def test_phased_update_of_reduction_refused(self) -> None:
+        """A barrier kernel's second phase adds a row sum into an element of
+        ``s``, unmasked or masked by the sum.  The store's pointer depends on
+        no thread, though its value and mask read the sum, which all 1024
+        threads of the reduction get: each would apply the update, so
+        codegen refuses it."""
+        y, x, s = torch.randn(1 << 12), torch.randn(64, 1024), torch.randn(64)
+        config = helion.Config(block_sizes=[64, 1], num_warps=32, pid_type="flat")
+        for kernel in (scale_then_add_rowsum, scale_then_add_masked_rowsum):
+            with (
+                self.subTest(kernel.fn.__name__),
+                self.assertRaisesRegex(exc.BackendUnsupported, "in-place update"),
+            ):
+                kernel.bind((y, x, s)).to_code(config)
+
+    def test_phased_update_by_test_scratch_or_loop_refused(self) -> None:
+        """Barrier kernels whose second phase rewrites an element of ``c`` on
+        all 64 threads of ``y``'s tiles: a sign flip by a test of the element
+        (its stores write constants), an update through a scratch tensor
+        written and read back on the way, and one carried through a loop.
+        Stores the threads repeat load what such stores write, so codegen
+        refuses all three."""
+        x, y = torch.randn(1 << 12), torch.randn(1 << 12)
+        c, tmp = torch.randn(64), torch.randn(64)
+        cases = (
+            (
+                scale_then_toggle_then_tile,
+                (x, c, y),
+                helion.Config(
+                    block_sizes=[64, 64], num_threads=[0, 64], pid_type="flat"
+                ),
+            ),
+            (
+                scale_then_round_trip_then_tile,
+                (x, c, tmp, y),
+                helion.Config(
+                    block_sizes=[64, 1, 64], num_threads=[0, 0, 64], pid_type="flat"
+                ),
+            ),
+            (
+                scale_then_accumulate_then_tile,
+                (x, c, y),
+                helion.Config(
+                    block_sizes=[64, 1, 4, 64],
+                    num_threads=[0, 0, 1, 64],
+                    pid_type="flat",
+                ),
+            ),
+        )
+        for kernel, args, config in cases:
+            with (
+                self.subTest(kernel.fn.__name__),
+                self.assertRaisesRegex(exc.BackendUnsupported, "in-place update"),
+            ):
+                kernel.bind(args).to_code(config)
+
+    def test_aliased_update_refused_at_call(self) -> None:
+        """A barrier kernel's second phase copies an element of ``d`` into
+        ``c`` on the 64 threads of ``y``'s tiles, unguarded: separate tensors
+        make every thread write the same value.  Called with ``c`` and ``d``
+        one tensor, the copy is an in-place update each of those threads
+        would apply, which shows only at the call: metal_jit refuses it."""
+        x, y = torch.randn(1 << 12), torch.randn(1 << 12)
+        c, d = torch.randn(64), torch.randn(64)
+        config = helion.Config(
+            block_sizes=[64, 1, 64], num_threads=[0, 0, 64], pid_type="flat"
+        )
+        msl = render_msl(scale_then_copy_then_tile, (x, c, d, y), config)
+        self.assertRegex(msl, r"\n *c\[\w+\] = ")
+        with self.assertRaisesRegex(exc.BackendUnsupported, "c overlaps d in memory"):
+            render_msl(
+                scale_then_copy_then_tile, (x, c, d, y), config, run_args=(x, c, c, y)
+            )
 
     def test_repeated_updates(self) -> None:
         """An in-place update whose pointer depends on no thread is guarded
@@ -473,6 +576,21 @@ class TestMultiRootCodegen(unittest.TestCase):
             "_METAL_REPEATED_READS",
             argmax_bump_beside_row_sum.bind(args).to_code(config),
         )
+
+    def test_barrier_under_a_process_group(self) -> None:
+        """A barrier kernel keeps its flat launch in a process with a process
+        group: Metal runs the phases in order itself, so the persistent pid
+        types a cross-rank barrier needs don't apply (none were left, and
+        binding failed on a bare assertion)."""
+        torch.distributed.init_process_group(
+            "gloo", store=torch.distributed.HashStore(), rank=0, world_size=1
+        )
+        try:
+            args = (torch.randn(64), torch.randn(16), torch.randn(32))
+            bound = scale_then_update_then_tile.bind(args)
+            self.assertEqual(bound.config_spec.allowed_pid_types, ("flat",))
+        finally:
+            torch.distributed.destroy_process_group()
 
     def test_update_under_a_test_of_what_it_stores(self) -> None:
         """An update under a test of a tensor the kernel stores is refused:
