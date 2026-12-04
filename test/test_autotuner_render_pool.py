@@ -9,6 +9,8 @@ import operator
 import os
 import pathlib
 import pickle
+import signal
+import sys
 import tempfile
 import threading
 import time
@@ -21,14 +23,18 @@ import zlib
 
 import pytest
 import torch
+from torch._dynamo.convert_frame import compile_lock
 
 import helion
+from helion._compiler import inductor_lowering_extra
 from helion._compiler.backend import autotune_precompile_mode
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
 from helion._testing import skipIfNotCUDA
 from helion._testing import skipIfRefEager
+from helion._testing import skipIfTileIR
+from helion._testing.released_process import assert_released
 from helion.autotuner import DifferentialEvolutionSearch
 from helion.autotuner import PatternSearch
 from helion.autotuner import benchmark_provider as benchmark_provider_module
@@ -40,6 +46,7 @@ from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.logger import AutotuningLogger
 from helion.autotuner.precompile_future import PrecompileFuture
 from helion.autotuner.process_utils import isolate_forked_worker
+from helion.autotuner.process_utils import release_exited_process
 from helion.autotuner.process_utils import start_without_collection
 from helion.autotuner.render_pool import CudaDeviceFacts
 from helion.autotuner.render_pool import RenderAhead
@@ -52,27 +59,40 @@ if TYPE_CHECKING:
     from helion.autotuner.render_pool import RenderFuture
 
 
-def _make_bound(**settings: object) -> tuple[object, tuple[torch.Tensor, torch.Tensor]]:
-    kwargs: dict[str, object] = {
+def _kernel_settings(**settings: object) -> dict[str, object]:
+    return {
         "autotune_log_level": logging.CRITICAL,
         "autotune_benchmark_subprocess": False,
         "autotune_baseline_fn": operator.add,
         "autotune_random_seed": 1234,
         "autotune_progress_bar": False,
+        # The defaults the tests assume, whatever the environment sets
+        # (HELION_AUTOTUNE_PRECOMPILE, _COMPILE_TIMEOUT, _BUDGET_SECONDS):
+        # render workers need the fork mode, and the tests read the default
+        # timeout and search without a budget.
+        "autotune_precompile": "fork",
+        "autotune_compile_timeout": 60,
+        "autotune_budget_seconds": None,
         **settings,
     }
 
-    @helion.kernel(**kwargs)  # pyrefly: ignore[bad-argument-type]
+
+def _args() -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.randn([1024], device=DEVICE),
+        torch.randn([1024], device=DEVICE),
+    )
+
+
+def _make_bound(**settings: object) -> tuple[object, tuple[torch.Tensor, torch.Tensor]]:
+    @helion.kernel(**_kernel_settings(**settings))  # pyrefly: ignore[bad-argument-type]
     def add(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         out = torch.empty_like(a)
         for tile in hl.tile(out.size()):
             out[tile] = a[tile] + b[tile]
         return out
 
-    args = (
-        torch.randn([1024], device=DEVICE),
-        torch.randn([1024], device=DEVICE),
-    )
+    args = _args()
     return add.bind(args), args
 
 
@@ -129,6 +149,53 @@ def _generate_code_collecting_garbage(
     return "code"
 
 
+@contextlib.contextmanager
+def _held_by_another_thread(lock: object) -> Iterator[None]:
+    """``lock`` held by another thread: a child forked meanwhile gets a copy
+    that stays locked."""
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold() -> None:
+        with lock:  # pyrefly: ignore[bad-context-manager]
+            held.set()
+            release.wait()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    held.wait()
+    try:
+        yield
+    finally:
+        release.set()
+        holder.join()
+
+
+def _render_statuses_while_held(
+    bound: object, configs: list[helion.Config], lock: object
+) -> list[str]:
+    """Render ``configs`` in workers forked while another thread holds
+    ``lock``; every future's status."""
+    statuses: list[str] = []
+    with _held_by_another_thread(lock):
+        _render_all(
+            bound,
+            configs,
+            timeout=30,
+            each=lambda _index, future: statuses.append(future.status),
+        )
+    return statuses
+
+
+def _generate_code_taking_its_locks(
+    config: helion.Config, emit_repro_caller: bool
+) -> str:
+    """Stand-in for a render worker's code generation: the process-wide
+    locks it takes."""
+    with compile_lock, inductor_lowering_extra._patch_lock:
+        return "code"
+
+
 def _join(process: mp.process.BaseProcess, timeout: float) -> None:
     """Join a forked test worker, killing it if it outlives ``timeout``."""
     process.join(timeout)
@@ -137,9 +204,68 @@ def _join(process: mp.process.BaseProcess, timeout: float) -> None:
         process.join()
 
 
-def _render_once(tmp: str) -> RenderFuture:
-    """Render one config in a forked render worker whose code generation
-    collects garbage (a stub kernel); the finished future."""
+def _fail_in_child(
+    kernel: object,
+    config: helion.Config,
+    facts: object,
+    result_path: str,
+) -> None:
+    """Fork target standing in for a render that fails in the worker only."""
+    render_pool._write_result_file(
+        result_path,
+        {
+            "status": "error",
+            "error": "RuntimeError: tensor data is not readable here",
+            "traceback": "Traceback\nRuntimeError: tensor data is not readable here",
+        },
+    )
+    os._exit(1)
+
+
+def _sleep_in_child(
+    kernel: object,
+    config: helion.Config,
+    facts: object,
+    result_path: str,
+) -> None:
+    """Fork target standing in for a worker that does not finish."""
+    time.sleep(600)
+    os._exit(0)
+
+
+def _leave_malformed_result(
+    kernel: object,
+    config: helion.Config,
+    facts: object,
+    result_path: str,
+) -> None:
+    """Fork target standing in for a worker whose result loads and is not
+    what a render leaves: a source without its record and time."""
+    render_pool._write_result_file(result_path, {"status": "ok", "code": "source"})
+    os._exit(0)
+
+
+def _render_with_sigchld_ignored(conn: object, tmp: str) -> None:
+    """Fork target: a process that ignores SIGCHLD, where the system reaps
+    a worker itself and no exit status is to be had, renders one config in a
+    stub pool; the render's status and the seconds the pool took go to
+    ``conn``."""
+    isolate_forked_worker()
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+    started = time.monotonic()
+    pool = _stub_pool(tmp, count=2, jobs=2, timeout=30)
+    try:
+        status = pool.take(0).status
+    finally:
+        # With the second worker still to be reaped.
+        pool.close()
+    conn.send((status, time.monotonic() - started))  # pyrefly: ignore[missing-attribute]
+    os._exit(0)
+
+
+def _stub_pool(tmp: str, count: int = 1, **kwargs: object) -> RenderAhead:
+    """A pool of ``count`` configs over a stub kernel whose code generation
+    collects garbage, so its workers need no device."""
     kernel = SimpleNamespace(
         settings=SimpleNamespace(print_output_code=False),
         to_triton_code=_generate_code_collecting_garbage,
@@ -147,15 +273,26 @@ def _render_once(tmp: str) -> RenderFuture:
             backend=SimpleNamespace(render_record=lambda kernel, config: None)
         ),
     )
-    pool = RenderAhead(
+    counter = iter(range(count))
+    options: dict[str, object] = {
+        "jobs": 1,
+        "timeout": 60,
+        "facts": None,
+        "result_path": lambda: os.path.join(tmp, f"render_{next(counter)}.pkl"),
+        "log": Mock(),
+        **kwargs,
+    }
+    return RenderAhead(
         kernel,  # pyrefly: ignore[bad-argument-type]
-        [helion.Config()],
-        jobs=1,
-        timeout=60,
-        facts=None,
-        result_path=lambda: os.path.join(tmp, "render.pkl"),
-        log=Mock(),
+        [helion.Config() for _ in range(count)],
+        **options,  # pyrefly: ignore[bad-argument-type]
     )
+
+
+def _render_once(tmp: str) -> RenderFuture:
+    """Render one config in a forked render worker (a stub kernel); the
+    finished future."""
+    pool = _stub_pool(tmp)
     try:
         return pool.take(0)
     finally:
@@ -259,7 +396,7 @@ def _parent_cuda_event_garbage() -> Iterator[None]:
 
 @onlyBackends(["triton", "cute"])
 class TestForkedWorkerIsolation(TestCase):
-    """Forked autotune workers (CuTe renders, Triton precompiles) stay off the
+    """Forked autotune workers (renders, Triton precompiles) stay off the
     parent state they share through the fork."""
 
     def test_worker_dying_in_tqdm_lock_leaves_the_parent_lock_free(self) -> None:
@@ -374,11 +511,183 @@ class TestForkedWorkerIsolation(TestCase):
         self.assertEqual(parent_conn.recv(), (True, True))
 
 
-@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
-@onlyBackends(["cute"])
-class TestRenderPool(TestCase):
-    """CuTe candidates render in forked workers; the parent loads the source."""
+@onlyBackends(["triton", "cute"])
+class TestRenderAheadBookkeeping(TestCase):
+    """The pool's handling of its workers."""
 
+    def test_finished_and_cancelled_workers_are_closed(self) -> None:
+        started: list[mp.process.BaseProcess] = []
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+        ):
+            pool = _stub_pool(tmp, count=4, jobs=2)
+            try:
+                taken = [pool.take(0), pool.take(1)]
+                self.assertEqual([f.status for f in taken], ["ok", "ok"])
+                # A joined worker keeps two pipe descriptors until it is
+                # closed, and a batch's futures outlive its renders.
+                self.assertEqual(len(started), 3)
+                for process in started[:2]:
+                    assert_released(process)
+            finally:
+                pool.close()
+            self.assertEqual(
+                [f.status for f in pool.futures], ["ok", "ok", "cancelled", "pending"]
+            )
+            assert_released(started[2])
+            self.assertEqual([f.process for f in pool.futures], [None] * 4)
+
+    def test_interrupted_release_leaves_the_cleanup_working(self) -> None:
+        started: list[mp.process.BaseProcess] = []
+        interrupts = [KeyboardInterrupt()]
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
+            release_exited_process(process)
+            if interrupts:
+                raise interrupts.pop()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+            patch.object(render_pool, "release_exited_process", release_then_interrupt),
+        ):
+            pool = _stub_pool(tmp, count=3, jobs=2)
+            try:
+                # Ctrl-C inside the close of the first worker's process
+                # object, which on Python 3.12 and later can no longer be
+                # asked or joined.
+                with self.assertRaises(KeyboardInterrupt):
+                    pool.take(0)
+            finally:
+                # The cleanup does not raise over that worker, and cancels
+                # the one in flight.
+                pool.close()
+            self.assertEqual(len(started), 2)
+            assert_released(started[1])
+            self.assertEqual([f.process for f in pool.futures], [None] * 3)
+            self.assertEqual(pool.futures[1].status, "cancelled")
+            self.assertEqual(os.listdir(tmp), [])
+
+    def test_interrupt_in_a_release_inside_close_reaches_the_other_workers(
+        self,
+    ) -> None:
+        started: list[mp.process.BaseProcess] = []
+        interrupts = [KeyboardInterrupt()]
+
+        def recording_start(process: mp.process.BaseProcess) -> None:
+            started.append(process)
+            start_without_collection(process)
+
+        def release_then_interrupt(process: mp.process.BaseProcess) -> None:
+            release_exited_process(process)
+            if interrupts:
+                raise interrupts.pop()
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(render_pool, "start_without_collection", recording_start),
+            patch.object(render_pool, "_render_in_child", _sleep_in_child),
+            patch.object(render_pool, "release_exited_process", release_then_interrupt),
+        ):
+            pool = _stub_pool(tmp, count=3, jobs=3)
+            pool._start_ahead(0)
+            self.assertEqual(len(started), 3)
+            # Ctrl-C inside the release of the first worker: the other two
+            # are cancelled all the same, and the interrupt is raised then.
+            with self.assertRaises(KeyboardInterrupt):
+                pool.close()
+            self.assertEqual([f.status for f in pool.futures], ["cancelled"] * 3)
+            self.assertEqual([f.process for f in pool.futures], [None] * 3)
+            for process in started[1:]:
+                assert_released(process)
+
+    def test_worker_starts_with_the_code_generation_locks_free(self) -> None:
+        # Another parent thread may hold either at the fork (a torch.compile,
+        # another kernel's render): the worker's copy would stay locked.
+        for lock in (compile_lock, inductor_lowering_extra._patch_lock):
+            with (
+                self.subTest(lock=lock),
+                tempfile.TemporaryDirectory() as tmp,
+                patch.object(
+                    sys.modules[__name__],
+                    "_generate_code_collecting_garbage",
+                    _generate_code_taking_its_locks,
+                ),
+                _held_by_another_thread(lock),
+            ):
+                pool = _stub_pool(tmp, timeout=10)
+                try:
+                    self.assertEqual(pool.take(0).status, "ok")
+                finally:
+                    pool.close()
+
+    def test_worker_without_an_exit_status_is_dropped(self) -> None:
+        # With SIGCHLD ignored the system reaps the worker, and its process
+        # object never learns that it exited: ``close`` would refuse it.
+        process = Mock(exitcode=None)
+        future = render_pool.RenderFuture(
+            config=helion.Config(), result_path="unused", timeout=1, process=process
+        )
+        children = {process}
+        with patch.object(mp.process, "_children", children):
+            future._release_process()
+        self.assertIsNone(future.process)
+        process.close.assert_not_called()
+        # Nor does multiprocessing keep it, with its two descriptors.
+        self.assertEqual(children, set())
+
+    @pytest.mark.skipif(
+        not hasattr(os, "waitid"),
+        reason="needs os.waitid (missing on macOS before Python 3.13)",
+    )
+    def test_worker_is_seen_to_exit_where_sigchld_is_ignored(self) -> None:
+        ctx = mp.get_context("fork")
+        parent_conn, child_conn = ctx.Pipe()
+        with tempfile.TemporaryDirectory() as tmp:
+            process = ctx.Process(
+                target=_render_with_sigchld_ignored, args=(child_conn, tmp)
+            )
+            # (it collects nothing of the parent's: see isolate_forked_worker)
+            start_without_collection(process)
+            child_conn.close()
+            try:
+                self.assertTrue(parent_conn.poll(120))
+                status, seconds = parent_conn.recv()
+            finally:
+                _join(process, 60)
+        # The worker's result is taken, and not after the render's timeout.
+        self.assertEqual(status, "ok")
+        self.assertLess(seconds, 15)
+
+    def test_malformed_result_is_a_failed_render(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(render_pool, "_render_in_child", _leave_malformed_result):
+                future = _render_once(tmp)
+            # The parent renders such a config itself; ``take`` never raises,
+            # and the future keeps nothing of the half-read result.
+            self.assertEqual(future.status, "error")
+            self.assertIn("KeyError", future.error or "")
+            self.assertIsNone(future.code)
+            self.assertEqual(os.listdir(tmp), [])
+
+
+@skipIfRefEager("Rendering requires compilation, not supported in ref eager mode")
+@onlyBackends(["triton", "cute"])
+class TestRenderWorkers(TestCase):
+    """What a forked worker renders, on either backend."""
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
     def test_forked_renders_match_the_parent(self) -> None:
         bound, _args = _make_bound()
         configs = _configs(bound, 6)
@@ -393,6 +702,39 @@ class TestRenderPool(TestCase):
             self.assertGreater(future.elapsed, 0.0)
 
         self.assertFalse(_render_all(bound, configs, timeout=120, each=check))
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_renders_succeed_while_another_thread_holds_the_bind_lock(self) -> None:
+        bound, _args = _make_bound()
+        configs = _configs(bound, 3)
+        self.assertTrue(bound._cache_managed)  # pyrefly: ignore[missing-attribute]
+        # Code generation publishes guard facts and specializations under the
+        # kernel's bind lock; a worker publishes nothing, so it never waits.
+        self.assertEqual(
+            _render_statuses_while_held(bound, configs, bound.kernel._bind_lock),  # pyrefly: ignore[missing-attribute]
+            ["ok"] * len(configs),
+        )
+
+    @skipIfNotCUDA()
+    @skipIfTileIR("TileIR renders in the parent")
+    def test_renders_succeed_while_another_thread_holds_the_compile_lock(
+        self,
+    ) -> None:
+        bound, _args = _make_bound()
+        configs = _configs(bound, 3)
+        # Code generation takes Dynamo's compile lock; a worker forked while
+        # another thread holds it gets a lock of its own.
+        self.assertEqual(
+            _render_statuses_while_held(bound, configs, compile_lock),
+            ["ok"] * len(configs),
+        )
+
+
+@skipIfRefEager("Autotuning requires compilation, not supported in ref eager mode")
+@onlyBackends(["cute"])
+class TestRenderPool(TestCase):
+    """CuTe candidates render in forked workers; the parent loads the source."""
 
     def test_device_facts_answer_cuda_queries_in_a_forked_child(self) -> None:
         facts = CudaDeviceFacts.capture(DEVICE)
@@ -429,29 +771,9 @@ class TestRenderPool(TestCase):
         lock = threading.RLock()
         self.addCleanup(tqdm_cls.set_lock, tqdm_cls.get_lock())
         tqdm_cls.set_lock(lock)
-        held = threading.Event()
-        release = threading.Event()
-
-        def hold() -> None:
-            with lock:
-                held.set()
-                release.wait()
-
-        holder = threading.Thread(target=hold, daemon=True)
-        holder.start()
-        held.wait()
-        statuses: list[str] = []
-        try:
-            _render_all(
-                bound,
-                configs,
-                timeout=30,
-                each=lambda _index, future: statuses.append(future.status),
-            )
-        finally:
-            release.set()
-            holder.join()
-        self.assertEqual(statuses, ["ok"] * len(configs))
+        self.assertEqual(
+            _render_statuses_while_held(bound, configs, lock), ["ok"] * len(configs)
+        )
 
     def test_provider_loads_worker_renders_and_rerenders_before_execution(
         self,
@@ -588,31 +910,18 @@ class TestRenderPool(TestCase):
     def test_worker_errors_fall_back_and_disable_the_workers_after_a_streak(
         self,
     ) -> None:
-        bound, args = _make_bound()
+        # A worker for every config: a config without one stays pending.
+        bound, args = _make_bound(autotune_precompile_jobs=6)
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
         assert isinstance(provider, LocalBenchmarkProvider)
         configs = _configs(bound, 6)
-
-        def failing_render(
-            kernel: object, config: helion.Config, facts: object, result_path: str
-        ) -> None:
-            render_pool._write_result_file(
-                result_path,
-                {
-                    "status": "error",
-                    "error": "RuntimeError: tensor data is not readable here",
-                    "traceback": "Traceback\nRuntimeError: tensor data is not readable here",
-                },
-            )
-            os._exit(1)
-
         parent_renders = Mock(wraps=bound.to_triton_code)  # pyrefly: ignore[missing-attribute]
         log = Mock(wraps=provider.log)
         pools = _record_pools()
         with (
-            patch.object(render_pool, "_render_in_child", failing_render),
+            patch.object(render_pool, "_render_in_child", _fail_in_child),
             patch.object(bound, "to_triton_code", parent_renders),
             patch.object(provider, "log", log),
             pools,
@@ -639,8 +948,7 @@ class TestRenderPool(TestCase):
         self.assertIn("tensor data is not readable here", streak[0])
 
     def test_worker_result_that_does_not_load_falls_back_to_the_parent(self) -> None:
-        # Render workers are forked: another precompile mode has no pool.
-        bound, args = _make_bound(autotune_precompile="fork")
+        bound, args = _make_bound()
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -726,7 +1034,9 @@ class TestRenderPool(TestCase):
         self.assertFalse(provider._render_pool_enabled())
 
     def test_budget_cut_cancels_workers_in_flight(self) -> None:
-        bound, args = _make_bound()
+        # A worker for every config, whatever the host's CPU count or
+        # HELION_AUTOTUNE_PRECOMPILE_JOBS: a config without one stays pending.
+        bound, args = _make_bound(autotune_precompile_jobs=8)
         search = PatternSearch(bound, args, initial_population=8, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -764,7 +1074,8 @@ class TestRenderPool(TestCase):
         )
 
     def test_exception_in_the_batch_still_stops_the_workers(self) -> None:
-        bound, args = _make_bound()
+        # A worker for every config: a config without one stays pending.
+        bound, args = _make_bound(autotune_precompile_jobs=6)
         search = PatternSearch(bound, args, initial_population=6, copies=1)
         search._prepare()
         provider = search.benchmark_provider
@@ -808,7 +1119,8 @@ class TestRenderPool(TestCase):
         parent_renders.assert_not_called()
 
     def test_render_jobs_follow_affinity_and_local_ranks(self) -> None:
-        bound, args = _make_bound()
+        # The default count, not the one HELION_AUTOTUNE_PRECOMPILE_JOBS may set.
+        bound, args = _make_bound(autotune_precompile_jobs=None)
         search = PatternSearch(bound, args, initial_population=2)
         search._prepare()
         provider = search.benchmark_provider
