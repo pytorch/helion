@@ -5,6 +5,7 @@ tiles past the three thread axes.  Binds CPU tensors only."""
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING
 import unittest
 
@@ -55,6 +56,58 @@ def add_one_nested(x: torch.Tensor) -> torch.Tensor:
         for tile_c, tile_d in hl.tile([c, d]):
             out[tile_a, tile_b, tile_c, tile_d] = x[tile_a, tile_b, tile_c, tile_d] + 1
     return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_max_then_scaled_groups(x: torch.Tensor) -> torch.Tensor:
+    """A row's maximum over one loop of its groups, read by a sibling loop
+    over the same groups; each group's ``:`` dim is a reduction dimension."""
+    m, g, _ = x.shape
+    out = torch.empty_like(x)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        acc = hl.zeros([tile_m, block_a, x.size(2)], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            acc = torch.maximum(acc, torch.abs(x[tile_m, tile_a, :]))
+        top = torch.amax(torch.amax(acc, -1), -1)
+        for tile_b in hl.tile(g, block_size=block_b):
+            out[tile_m, tile_b, :] = x[tile_m, tile_b, :] / top[:, None, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def sibling_tile_copies(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Two sibling loops over 2-D tiles of the same rows, each copying full
+    ``:`` slices: thread shapes that differ per axis."""
+    m, a, b, _ = x.shape
+    out1 = torch.empty_like(x)
+    out2 = torch.empty_like(x)
+    for tile_m in hl.tile(m, block_size=1):
+        for tile_a, tile_b in hl.tile([a, b]):
+            out1[tile_m, tile_a, tile_b, :] = x[tile_m, tile_a, tile_b, :] + 1
+        for tile_a, tile_b in hl.tile([a, b]):
+            out2[tile_m, tile_a, tile_b, :] = x[tile_m, tile_a, tile_b, :] * 2
+    return out1, out2
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def nested_beside_sibling(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A loop nesting another beside a flat sibling loop, each copying full
+    ``:`` slices."""
+    m, a, b, _ = x.shape
+    c = y.size(1)
+    out1 = torch.empty_like(x)
+    out2 = torch.empty_like(y)
+    for tile_m in hl.tile(m, block_size=1):
+        for tile_a in hl.tile(a):
+            for tile_b in hl.tile(b):
+                out1[tile_m, tile_a, tile_b, :] = x[tile_m, tile_a, tile_b, :] + 1
+        for tile_c in hl.tile(c):
+            out2[tile_m, tile_c, :] = y[tile_m, tile_c, :] * 2
+    return out1, out2
 
 
 def _threaded(dims: Sequence[int]) -> list[int]:
@@ -115,6 +168,36 @@ class TestThreadCounts(unittest.TestCase):
                 self.assertEqual(
                     _threaded(predicted), _threaded(launch_dims(bound.to_code(config)))
                 )
+
+    def test_sibling_loops_share_the_budget(self) -> None:
+        """Sibling loops run one after the other on their nesting level's
+        threads, so the reduction dimension beside them takes what the wider
+        of the two leaves of the budget, not what both together would."""
+        x = torch.randn(4, 16, 32)
+        for warps, dims in ((8, (32, 8, 1)), (4, (16, 8, 1))):
+            with self.subTest(num_warps=warps):
+                config = helion.Config(
+                    block_sizes=[8, 8], num_threads=[8, 8], num_warps=warps
+                )
+                code = row_max_then_scaled_groups.bind((x,)).to_code(config)
+                self.assertEqual(launch_dims(code), dims)
+
+    def test_siblings_take_the_widest_per_axis(self) -> None:
+        """Siblings share their nesting level's axes, so the launch holds
+        each axis's widest: (32, 2) and (2, 32) tiles take (32, 32), and a
+        loop nesting 2 x 8 beside a sibling of 16 takes (16, 8).  The ``:``
+        dims take what that leaves of the budget."""
+        x = torch.randn(1, 32, 32, 32)
+        config = helion.Config(block_sizes=[32, 2, 2, 32], num_threads=[32, 2, 2, 32])
+        code = sibling_tile_copies.bind((x,)).to_code(config)
+        self.assertLessEqual(math.prod(launch_dims(code)), 1024)
+        self.assertEqual(launch_dims(code), (32, 32, 1))
+        x, y = torch.randn(1, 2, 8, 32), torch.randn(1, 16, 32)
+        config = helion.Config(
+            block_sizes=[2, 8, 16], num_threads=[2, 8, 16], num_warps=8
+        )
+        code = nested_beside_sibling.bind((x, y)).to_code(config)
+        self.assertLessEqual(math.prod(launch_dims(code)), 256)
 
     def test_launch_past_three_axes(self) -> None:
         """While a loop's tiles take more thread axes than Metal's three
