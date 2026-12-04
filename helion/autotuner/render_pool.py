@@ -35,15 +35,38 @@ specialized in the bound kernel's shape environment, and the workers
 forked afterwards generate with those integers. The parent generates a
 config whose worker failed or timed out, which includes every config that
 code generation refuses, a config taken while workers left behind fill
-the pool (``RenderAhead``), and a batch of fewer than two. A selected config
+the pool (``RenderAhead``), and a batch of fewer than two. On a backend
+whose renders register specializations on the kernel (CuTe), a selected config
 whose timed source came from a worker is rendered again in the parent,
-after the search and outside its budget, and that render can differ from
+after the search and outside its budget
+(``BoundKernel.prime_rendered_code``), and that render can differ from
 the source the search timed. A selected config the parent rendered itself
 keeps the code it was timed with; a fresh process can still generate
 other code for it. See ``KNOWN_GAPS.md``,
 to-code-specializes-sizes-for-later-configs; a render that compares a size
 with 1 leaves its answer there in the same way
 (render-history-changes-source).
+
+On the others (Triton) the backend's hooks register nothing, and the kernel
+loaded from a worker's source is the one that runs wherever it stays cached,
+like one rendered in the parent (``Backend.render_registers_specializations``);
+the parent publishes the guard facts when it loads the source. For them the
+pool hands out a worker's source only when it is the one the parent would
+render now (:func:`shape_env_state`, as :class:`RenderAhead`'s
+``shape_state``): the worker's render left that state as it was at the fork,
+and the parent's is still that one. Otherwise the future turns ``stale`` and
+the parent renders the config itself, which records what the render learns
+for the workers forked after it; a batch then gets the sources, and the
+parent that state, of a batch rendered in turn without workers. Triton's
+ephemeral compile cache still evicts the winner of a
+``BoundKernel.autotune`` search, which is then rendered again. A backend
+that renders the selected config again is not given the check: every stale
+config would move the parent's state under the sources already timed.
+
+Triton, which has a precompile pool, renders a batch in these workers too,
+ahead of the precompiles: a megakernel's code generation takes a second or
+more per config. The workers serve kernels on NVIDIA GPUs only; kernels on
+other devices (ROCm, XPU, MTIA, CPU) render in the parent.
 """
 
 from __future__ import annotations
@@ -99,16 +122,55 @@ def in_render_worker() -> bool:
     Its kernel is a copy that dies with it, so code generation publishes
     nothing on it there: the locks that guard publication may have been held
     by another parent thread at the fork, and the worker's copies then never
-    open. The config that runs is rendered again in the parent, which
-    publishes (``BoundKernel.prime_rendered_code``).
+    open. The parent publishes for the config that runs, when it renders the
+    config again or loads the worker's source
+    (``BoundKernel.prime_rendered_code``).
     """
     return _in_render_worker
 
 
 _DeviceLike = int | str | torch.device | None
 RenderStatus = Literal[
-    "pending", "ok", "error", "timeout", "unavailable", "cancelled", "cached"
+    "pending", "ok", "error", "timeout", "unavailable", "cancelled", "cached", "stale"
 ]
+
+
+def shape_env_state(kernel: BoundKernel) -> object:
+    """What code generation records on ``kernel``'s environment.
+
+    The shape environment's replacements (a size that a comparison resolved,
+    which later renders read), its number of guards, the size equalities a
+    render keys the kernel on (``keyed_size_equalities``, which the parent
+    publishes as guard facts), and the blocks: a render can allocate a
+    reduction block (the tensor-descriptor check does, for a slice of size
+    1), which later renders find in ``env.block_sizes``, or clear the
+    ``literal_size`` mark of one it reuses; and the names the host function
+    imports (``global_imports``: a render adds the source module for a named
+    Triton helper, or ``struct.unpack`` for a float literal that is not
+    finite). Equal before and after a render, the render left nothing that a
+    later render reads or that this process publishes. So is the number of
+    runtime asserts the shape environment deferred: one adds axioms that
+    later renders prove with, without a guard. These are the facts known to
+    carry over between renders; the shape environment's value ranges are
+    not counted.
+    """
+    env = kernel.env
+    # The blocks first: printing a symbolic size looks its replacements up,
+    # which can shorten a chain of them in place.
+    blocks = tuple(
+        (block.reduction, str(block.size), block.literal_size)
+        for block in env.block_sizes
+    )
+    replacements = sorted(f"{k}={v}" for k, v in env.shape_env.replacements.items())
+    equalities = sorted(f"{k}={v}" for k, v in env.keyed_size_equalities)
+    return (
+        tuple(replacements),
+        len(env.shape_env.guards),
+        tuple(equalities),
+        blocks,
+        tuple(sorted(kernel.host_function.global_imports)),
+        env.shape_env.num_deferred_runtime_asserts,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,8 +235,10 @@ def _render_in_child(
     config: Config,
     facts: CudaDeviceFacts | None,
     result_path: str,
+    shape_state: Callable[[BoundKernel], object] | None = None,
 ) -> None:
-    """Fork target: render ``config`` and leave the source at ``result_path``."""
+    """Fork target: render ``config`` and leave the source at ``result_path``,
+    with the kernel's ``shape_state`` after the render."""
     global _in_render_worker
     _in_render_worker = True
     start_isolated_process_group()
@@ -203,6 +267,7 @@ def _render_in_child(
                 "code": code,
                 "record": kernel.env.backend.render_record(kernel, config),
                 "elapsed": elapsed,
+                "shape_state": None if shape_state is None else shape_state(kernel),
             },
         )
     except Exception as error:
@@ -328,6 +393,10 @@ class RenderFuture:
     # What the worker's code generation recorded for the searching process
     # (``Backend.render_record``).
     record: object = None
+    # The kernel's shape state (``RenderAhead``'s ``shape_state``) in the
+    # parent when the worker was forked, and in the worker after its render.
+    forked_shape_state: object = None
+    rendered_shape_state: object = None
     # The worker's wall time for the render (code generation only).
     elapsed: float | None = None
     error: str | None = None
@@ -376,6 +445,7 @@ class RenderFuture:
                 self.code = str(message["code"])
                 self.record = message["record"]
                 self.elapsed = float(message["elapsed"])  # pyrefly: ignore[bad-argument-type]
+                self.rendered_shape_state = message.get("shape_state")
             else:
                 error = str(message.get("traceback") or message.get("error"))
         except FileNotFoundError:
@@ -496,13 +566,17 @@ class RenderAhead:
     ``take(i)`` returns the i-th config's future, complete: it starts workers
     for the configs up to ``jobs`` positions ahead (never more than ``jobs``
     alive at once) and waits for the i-th. The consumer takes configs in
-    order, as the provider's streaming loop does, so a budget cut wastes at
+    order, as the provider's batch loop does, so a budget cut wastes at
     most ``jobs`` renders; ``close`` kills whatever is still running and
     starts no more. Configs the consumer wants no worker for
     (``needs_worker``: the kernel has them compiled, say) get none
     (``cached``). While workers that a pool of this process left behind
     fill the pool (``_leave_behind``), no worker starts and the future taken
-    stays ``pending``, without a process.
+    stays ``pending``, without a process. With ``shape_state`` (a function
+    of the kernel, such as :func:`shape_env_state`), a worker's source is
+    handed out only when the state after its render and the parent's state
+    now both equal the parent's state at the fork; otherwise the future is
+    ``stale`` and has no source.
     When a worker cannot be forked (an OS limit, a daemonic
     parent that may not have children, ...) the remaining futures turn
     ``unavailable``; whatever a future's status, the consumer still compiles
@@ -521,8 +595,10 @@ class RenderAhead:
         result_path: Callable[[], str],
         log: AutotuningLogger,
         needs_worker: Sequence[bool] | None = None,
+        shape_state: Callable[[BoundKernel], object] | None = None,
     ) -> None:
         self.kernel = kernel
+        self.shape_state = shape_state
         self.jobs = max(1, jobs)
         self.facts = facts
         self.log = log
@@ -547,6 +623,15 @@ class RenderAhead:
         self._start_ahead(index)
         future = self.futures[index]
         future.wait()
+        if future.status == "ok" and self.shape_state is not None:
+            forked = future.forked_shape_state
+            if not (
+                future.rendered_shape_state == forked
+                and self.shape_state(self.kernel) == forked
+            ):
+                # Not the source the parent would render now.
+                future.status = "stale"
+                future.code = None
         return future
 
     def close(self) -> None:
@@ -599,10 +684,18 @@ class RenderAhead:
             self._next += 1
 
     def _start(self, future: RenderFuture) -> None:
+        if self.shape_state is not None:
+            future.forked_shape_state = self.shape_state(self.kernel)
         try:
             process = mp.get_context("fork").Process(
                 target=_render_in_child,
-                args=(self.kernel, future.config, self.facts, future.result_path),
+                args=(
+                    self.kernel,
+                    future.config,
+                    self.facts,
+                    future.result_path,
+                    self.shape_state,
+                ),
             )
             process.daemon = True
             start_without_collection(process)

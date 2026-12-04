@@ -2286,8 +2286,9 @@ these labelled lines.
   (`finalize_ephemeral_cache`), which is the case above. It is also
   rendered again where its source came from a render worker of a backend
   whose renders register specializations (CuTe). Where the timed kernel
-  stays in the compile cache (a config that CuTe rendered in the parent),
-  it is the one that runs.
+  stays in the compile cache (a config that CuTe rendered in the parent,
+  or one that Triton loaded from a render worker's source), it is the one
+  that runs.
   A render worker's source is the render in the parent's state at the
   worker's fork, and what the worker's render records is lost with it. The
   parent's state therefore stays where it was while workers render, and
@@ -2296,6 +2297,20 @@ these labelled lines.
   batch of one config (which gets no workers), a config whose worker
   failed, timed out or could not be forked, and every config once the
   workers are off for the kernel.
+  `render_pool.RenderAhead` can hand out a worker's source only when it is
+  the one the parent would render at that point (`shape_state`,
+  `render_pool.shape_env_state`), for a consumer that keeps the kernel it
+  loads from that source. The Triton search asks for it: a config whose
+  worker source is not that one is rendered in the parent, so a batch has
+  the sources, and the parent the state, of a batch rendered in turn
+  without workers, and workers add nothing to the gap there. The CuTe
+  search does not ask for it, because
+  every config the parent then rendered itself would move the state under
+  the sources already timed. That check also counts the reduction blocks a
+  render allocates with static shapes (Triton's tensor-descriptor check,
+  for a slice of size 1) as a precaution: a later render of
+  `out[tile, :, :] = x[tile, :, :]` with `x` of shape (256, 1, 64) has the
+  same source with and without that block (Triton, H200, at 29c1bc1f2).
 - Since: on `main` when the entry was added.
 - Why deferred: making a render independent of earlier ones means
   resolving size-1 comparisons the same way on every render (replaying the
@@ -2303,7 +2318,11 @@ these labelled lines.
   which changes the generated code of every `static_shapes=False` kernel
   that compares a size with 1, on every backend; judging it takes
   measurements of its own.
-- Pinned by: none.
+- Pinned by: none. The check that
+  keeps the render pool from handing over such a source is pinned by
+  `test/test_render_worker_sources.py::TestRenderWorkerSources::test_workers_give_the_sources_of_a_batch_rendered_in_turn`
+  (the three workers forked before the first render resolved the size are
+  stale): it pins the change of the shape state, not that of the source.
 
 ## precompile-reap-has-no-deadline
 

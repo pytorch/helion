@@ -34,6 +34,7 @@ from torch.utils._pytree import tree_flatten_with_path
 from torch.utils._pytree import tree_map_only
 
 from .. import exc
+from .._compat import is_hip
 from ..runtime.config import Config
 from ..runtime.config import _config_key
 from ..runtime.config import _ConfigObjectIdentity
@@ -116,6 +117,7 @@ from .render_pool import DEFAULT_MAX_JOBS as _RENDER_POOL_DEFAULT_MAX_JOBS
 from .render_pool import CudaDeviceFacts
 from .render_pool import RenderAhead
 from .render_pool import RenderFuture
+from .render_pool import shape_env_state
 from .tensor_serialization import save_tensor_tree
 from helion._dist_utils import all_gather_object
 from helion._dist_utils import sync_object
@@ -1015,6 +1017,16 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     # of a worker whose first job was one of them (``compile_deadline_cascade``).
     _compile_deadline_failures: int = 0
     _longest_cold_start_seconds: float = 0.0
+    # Render workers (see ``_render_ahead``): the CUDA facts they serve,
+    # captured once; whether they were given up (a fork failed, or they
+    # kept failing where the parent renders fine); the fork-only failure
+    # streak; and whether a worker timeout was already warned about. Class
+    # defaults, as the facts above: a batch with a precompile pool asks for
+    # render workers too, on a provider built without ``__init__`` as well.
+    _cuda_facts: CudaDeviceFacts | None = None
+    _render_pool_unavailable: bool = False
+    _render_fork_only_failures: int = 0
+    _render_timeout_warned: bool = False
     # Candidates that had no reading because of the prelude
     # (``prelude_failure_cascade``).
     _prelude_failures: int = 0
@@ -1132,14 +1144,6 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         # the budget hook ``PopulationBasedSearch._initial_population_budget``
         # installs to price the initial population.
         self.batch_configs_started: int = 0
-        # Render workers (see ``_render_ahead``): the CUDA facts they serve,
-        # captured once; whether they were given up (a fork failed, or they
-        # kept failing where the parent renders fine); the fork-only failure
-        # streak; and whether a worker timeout was already warned about.
-        self._cuda_facts: CudaDeviceFacts | None = None
-        self._render_pool_unavailable: bool = False
-        self._render_fork_only_failures: int = 0
-        self._render_timeout_warned: bool = False
         self._effective_source_hashes: set[str] = set()
         self._effective_source_results: dict[str, BenchmarkResult] = {}
         self._invalid_effective_source_hashes: set[str] = set()
@@ -3012,21 +3016,22 @@ class LocalBenchmarkProvider(BenchmarkProvider):
     def _render_pool_enabled(self) -> bool:
         """Whether candidates render in forked workers (``render_pool``).
 
-        Fork mode on a backend without a precompile pool whose code
-        generation is fork-safe (``supports_parallel_render``), for a real
-        bound kernel, until a fork fails.
+        Fork mode on a backend whose code generation is fork-safe
+        (``supports_parallel_render``), with or without a precompile pool,
+        for a real bound kernel on an NVIDIA GPU (the device a forked child
+        can answer for), until a fork fails.
         """
-        if (
-            self.settings.autotune_precompile != "fork"
-            or self._precompile_pool_enabled()
-            or self._render_pool_unavailable
-        ):
+        if self.settings.autotune_precompile != "fork" or self._render_pool_unavailable:
             return False
         from ..runtime.kernel import BoundKernel
 
         return (
             isinstance(self.kernel, BoundKernel)
             and self.config_spec.backend.supports_parallel_render()
+            # A forked child can only answer for ``CudaDeviceFacts``. ROCm
+            # also reports "cuda" and was not measured.
+            and self.kernel.env.device.type == "cuda"
+            and not is_hip()
         )
 
     def _render_jobs(self) -> int:
@@ -3057,6 +3062,14 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         cut then skips as well, which a batch without workers never
         normalizes. No worker for
 
+        - a config that leaves out a user-defined tunable, on a backend
+          whose pool takes only the source the parent would render (Triton;
+          ``_render_ahead``). It is returned as it is: the parent's compile
+          resolves the default, after the batch's budget check, as it does
+          without workers, and renders the config, which that pool is made
+          for. On a backend that renders the selected config again (CuTe)
+          a render in the parent would move its state under the sources
+          already timed, so there such a config is planned as above;
         - a config the kernel has compiled;
         - a config this cannot answer for, whatever the error (a rejected
           knob, a malformed value), which is returned as it is: a worker
@@ -3065,6 +3078,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
           parent's compile of that config, which reports it for that config
           alone.
         """
+        if not kernel.env.backend.render_registers_specializations() and any(
+            key not in config.config
+            for key in kernel.env.config_spec.user_defined_tunables
+        ):
+            return config, False
         try:
             normalized = kernel._normalized_config_copy(config)
             return normalized, not kernel.has_compiled_config(normalized)
@@ -3090,8 +3108,28 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         return rendered.config
 
     def _render_ahead(self, configs: list[Config]) -> RenderAhead | None:
-        """Start rendering ``configs`` in forked workers, or None for inline."""
+        """Start rendering ``configs`` in forked workers, or None for inline.
+
+        Inline for a single config. Inline for a single worker too, where
+        the state check below is on: one worker renders nothing concurrently
+        (the parent waits for each config in turn), and with the check its
+        sources are those of the parent's renders in turn, so it would only
+        add a fork and a result file per config. Without the check (CuTe) a
+        single worker stays: its renders leave the parent's state alone,
+        which a batch rendered in the parent would move, so the sources
+        timed must not depend on the number of workers.
+        """
         if len(configs) < 2 or not self._render_pool_enabled():
+            return None
+        # Where the kernel loaded from a worker's source is the one that
+        # runs, only the source the parent would render now is taken. Where
+        # the selected config is rendered again instead (CuTe), the check
+        # stays off: the parent's render of every stale config would move
+        # its state under the sources already timed (render_pool).
+        keeps_loaded_kernels = (
+            not self.config_spec.backend.render_registers_specializations()
+        )
+        if keeps_loaded_kernels and self._render_jobs() < 2:
             return None
         from ..runtime.kernel import BoundKernel
 
@@ -3109,6 +3147,7 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             result_path=self._next_precompile_result_path,
             log=self.log,
             needs_worker=[worker for _, worker in plans],
+            shape_state=shape_env_state if keeps_loaded_kernels else None,
         )
 
     def benchmark(
@@ -3127,13 +3166,15 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         timed in turn ("streaming"): results exist as soon as the first
         config finishes, and a budget that runs out mid-batch leaves at most
         one compiled-but-untimed config. A backend whose code generation is
-        fork-safe (``supports_parallel_render``, CuTe) renders the streamed
+        fork-safe (``supports_parallel_render``: CuTe, Triton) renders the
         configs in forked workers ahead of their turn in fork mode (see
         :mod:`helion.autotuner.render_pool`); the parent then only loads the
-        source, JIT-compiles at first call and times. Whatever a worker's
-        outcome (source, error, timeout past ``autotune_compile_timeout``, no
-        worker at all) the parent compiles the config in-process, loading
-        the worker's source when there is one and generating it otherwise,
+        source (and, streaming, JIT-compiles at first call and times). With a
+        pool the batch's precompiles start once every source is loaded.
+        Whatever a worker's outcome (source, error, timeout past
+        ``autotune_compile_timeout``, no worker at all) the parent compiles
+        the config in-process, loading the worker's source when there is one
+        and generating it otherwise,
         so a worker never fails a config and the per-config control flow,
         including the distributed collectives, is the same on every rank.
         Workers that keep failing where the parent renders fine are given
@@ -3216,8 +3257,8 @@ class LocalBenchmarkProvider(BenchmarkProvider):
             if streaming
             else [list(range(len(all_configs)))]
         )
-        # Forked workers render the streamed configs ahead of their compile.
-        renders = self._render_ahead(all_configs) if streaming else None
+        # Forked workers render the configs ahead of their compile.
+        renders = self._render_ahead(all_configs)
         if renders is not None:
             # A config whose plan resolved a default goes on as planned:
             # compiled, timed and reported as that one config.
@@ -3361,6 +3402,17 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         else logging.DEBUG,
                     )
                     self._render_timeout_warned = True
+                elif rendered is not None and rendered.status == "stale":
+                    # The worker rendered; only its source is not the one
+                    # this process would render now. Not a failure in a row.
+                    self._render_fork_only_failures = 0
+                    self.log.debug(
+                        lambda config=config: (
+                            f"Render worker's source for {config!r} is not "
+                            "the one this process would render now; rendering "
+                            "in-process."
+                        )
+                    )
                 elif rendered is not None and rendered.status == "error":
                     # The parent's render raises the real error, if any.
                     self.log.debug(
@@ -3409,9 +3461,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         rendered is not None and rendered.status == "cached"
                     ):
                         # The parent fails too: a real failure of the config.
-                        # So is that of a config the plan gave no worker
-                        # (one it could not answer for; a compiled config
-                        # does not fail here): its worker would have failed.
+                        # So is that of a config the plan gave no worker:
+                        # one it could not answer for, whose worker would
+                        # have failed, or one that leaves out a user tunable
+                        # on a backend that renders it in the parent (a
+                        # compiled config does not fail here).
                         self._render_fork_only_failures = 0
                     results[i] = results[i]._replace(completed_at=time.perf_counter())
                     no_viable_config = (
@@ -3440,10 +3494,11 @@ class LocalBenchmarkProvider(BenchmarkProvider):
                         self._no_viable_config_error = e
                 return True
 
-            # With a pool the whole batch's code is generated here, serially,
-            # before the first precompile starts: seconds per config for a
-            # large kernel, so the batch gets a bar of its own. A streamed
-            # unit is one config, which the per-unit bar already reports.
+            # With a pool the whole batch's code is generated here before the
+            # first precompile starts, in render workers when the backend has
+            # them and serially otherwise: a second or more per config for a
+            # megakernel, so the batch gets a bar of its own. A streamed unit
+            # is one config, which the per-unit bar already reports.
             with contextlib.closing(
                 iter_with_progress(
                     unit,
@@ -3808,6 +3863,9 @@ class LocalBenchmarkProvider(BenchmarkProvider):
         try:
             for unit in unit_progress:
                 compile_unit(unit)
+                if renders is not None and not streaming:
+                    # Stop renders the batch no longer needs (a budget cut).
+                    renders.close()
                 benchmark_unit(deduplicate_unit(unit))
                 if streaming and not any(results[i].completed_at is None for i in unit):
                     continue
