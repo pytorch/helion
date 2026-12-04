@@ -2604,6 +2604,9 @@ class CuteMmaDagFacts:
     # (a contiguous, 16-byte aligned source): ``MMA_DAG_LOADS_KEY`` has a
     # subject in the warp mode (``MMA_DAG_LOADS_TMA``).
     tma_ring: bool = False
+    # Some innermost ring loop whose slots the ``mbarrier`` slot release can
+    # hand back (``mma_dag_release_ring``): the int8 seed leads with it.
+    release_ring: bool = False
     # Whether an epilogue value reads a loop-invariant 2-D tile with
     # contiguous columns (the loads knob's other warp subject: staged once
     # ahead of the loops under ``tma``, loaded per lane under ``lane``).
@@ -9746,6 +9749,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
         ),
         aux_candidates=bool(aux_loads),
         tma_ring=mma_dag_tma_ring(program),
+        release_ring=mma_dag_release_ring(program),
         fixed_derived=mma_dag_fixed_derived(program),
         identity_candidates=any(
             ((dot.a.kind == "frag" and not dot.a.logical_swap) or dot.b.kind == "frag")
@@ -10045,6 +10049,26 @@ def mma_dag_frag_edges(program: MmaDagProgram) -> tuple[FragEdgeFacts, ...]:
     return tuple(edges)
 
 
+def mma_dag_square_layout(bm: int, bn: int, warps: int) -> tuple[int, int] | None:
+    """``(wm, wn)`` of the squarest warp tile of a ``bm x bn`` fragment over
+    ``warps`` warps (ties: fewer warps along M, so fewer warps convert the
+    same B columns), or None when no grid tiles it."""
+    if bm % 16 or bn % 8:
+        return None
+    best: tuple[tuple[float, int], tuple[int, int]] | None = None
+    for wm in range(1, warps + 1):
+        if warps % wm:
+            continue
+        wn = warps // wm
+        if (bm // 16) % wm or (bn // 8) % wn:
+            continue
+        wtm, wtn = bm // wm, bn // wn
+        key = (max(wtm, wtn) / min(wtm, wtn), wm)
+        if best is None or key < best[0]:
+            best = (key, (wm, wn))
+    return None if best is None else best[1]
+
+
 def mma_dag_layout_solution(
     facts: CuteMmaDagFacts, resolved: Sequence[int], warps: int
 ) -> tuple[Layouts, tuple[str, ...], int]:
@@ -10053,10 +10077,25 @@ def mma_dag_layout_solution(
     memory per loop iteration: among the M-first / N-first choices per
     shape, the combination that carries every vector reduction (its
     fragments split the vector's dim the same way) and exchanges the fewest
-    bytes per iteration (ties: fewer exchanged tiles, then M-first)."""
+    bytes per iteration (ties: fewer exchanged tiles, then M-first).
+
+    A program with int8 dots also weighs the squarest grid of each shape
+    (``mma_dag_square_layout``) and takes it at equal violations, ahead of
+    the exchanged bytes: its byte operands are rewritten in every warp's
+    registers, and an M-first or N-first warp tile at eight warps holds one
+    operand's fragments for the whole row or column of the tile (128 x 16
+    or 16 x 128 at a 128 x 128 tile; 255 registers and spills where 64 x 32
+    takes 245).  RTX 5080, int8 W4A8 linears at M = 4096 (gs 256), 128x128
+    tiles, 8 warps, 2 stages, ``mbarrier`` slot release: qkv 1394 us on the
+    2 x 4 grid; the lm_head projection (M = 1024) 8038 us against 29960 on
+    the N-first grid's spills; a gate/up 128 x 64 tile's two accumulators
+    take the 4 x 2 grid (6759 us against 10819 on 2 x 4)."""
     slot_shapes = [(resolved[rows], resolved[cols]) for rows, cols in facts.frags]
     shapes = sorted(set(slot_shapes))
-    best: tuple[tuple[int, int, int, int], Layouts, tuple[str, ...], int] | None = None
+    best: (
+        tuple[tuple[int, int, int, int, int], Layouts, tuple[str, ...], int] | None
+    ) = None
+    candidates: list[tuple[int, Layouts]] = []
     for n_first in itertools.product((False, True), repeat=len(shapes)):
         layouts: Layouts = {}
         for shape, flag in zip(shapes, n_first, strict=True):
@@ -10064,8 +10103,16 @@ def mma_dag_layout_solution(
             if layout is None:
                 break
             layouts[shape] = layout
-        if len(layouts) != len(shapes):
-            continue
+        if len(layouts) == len(shapes):
+            # The square grids rank first among equal costs (``-1``).
+            candidates.append((sum(n_first), layouts))
+    square_first = False
+    if facts.int8_dots:
+        square = {shape: mma_dag_square_layout(*shape, warps) for shape in shapes}
+        if all(layout is not None for layout in square.values()):
+            candidates.insert(0, (-1, cast("Layouts", square)))
+            square_first = True
+    for tie, layouts in candidates:
         violations = mma_dag_vec_violations(facts, resolved, layouts, warps)
         routes: list[str] = []
         exchanged: set[int] = set()
@@ -10091,7 +10138,10 @@ def mma_dag_layout_solution(
                     if edge.region == "loop":
                         loop_bytes += producer[0] * producer[1] * edge.elem_bytes
             routes.append(route)
-        cost = (violations, loop_bytes, len(exchanged), sum(n_first))
+        # (The square grid outranks exchanged bytes: an exchange costs a
+        # pass over shared memory, a spilled fragment every MMA.)
+        rank = 0 if tie == -1 or not square_first else 1
+        cost = (violations, rank, loop_bytes, len(exchanged), tie)
         if best is None or cost < best[0]:
             best = (cost, layouts, tuple(routes), loop_bytes)
     assert best is not None
@@ -10623,6 +10673,57 @@ def mma_dag_tma_ring(program: MmaDagProgram) -> bool:
         for derived in program.derived
         for access in derived.loads
     )
+
+
+def mma_dag_release_ring(program: MmaDagProgram) -> bool:
+    """Whether some innermost ring loop of a fixed bound can hand its slots
+    back through mbarriers (``MMA_DAG_SLOT_RELEASE_MBARRIER``) whatever the
+    config: its dots' ring operands are tiles a tensor map can fetch, read
+    as loaded or rewritten in registers (``register_convert``), no dot of
+    the loop takes a fragment operand (an exchange tile) and no derived
+    value or side load rides the loop.  The emitter's own test
+    (``slot_release_ring``) also checks the config's routes and tensor
+    maps."""
+    loops = {
+        dot.loop
+        for dot in program.dots
+        if dot.loop >= 0 and program.loops[dot.loop].innermost
+    }
+    for index in sorted(loops):
+        loop = program.loops[index]
+        if loop.tile_end is not None:
+            continue
+        dots = [dot for dot in program.dots if dot.loop == index]
+        ring = [
+            (dot, operand)
+            for dot in dots
+            for operand in (dot.a, dot.b)
+            if operand.load is not None and program.is_ring(dot, operand)
+        ]
+        if not ring or any(
+            operand.kind == "frag" or operand.aux_loads
+            for dot in dots
+            for operand in (dot.a, dot.b)
+        ):
+            continue
+        if any(
+            program.ring_derived_load(derived, access)
+            for derived in program.derived
+            for access in derived.loads
+            if derived.loop == index
+        ):
+            continue
+        if all(
+            tma_tile_source(operand.load, operand.cols_pos)
+            and (
+                operand.register_convert
+                or (not operand.pointwise and operand.load.dtype == operand.dtype)
+            )
+            for _dot, operand in ring
+            if operand.load is not None
+        ):
+            return True
+    return False
 
 
 def mma_dag_tma_slots(program: MmaDagProgram) -> tuple[int, ...]:
