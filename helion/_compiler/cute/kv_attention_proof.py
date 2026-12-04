@@ -1,6 +1,7 @@
-"""The structural proof of the SM120 KV-cache prefill attention plans (``nvfp4_attention_sm120``).
+"""The structural proof the SM120 KV-cache prefill attention plans share (``nvfp4_attention_sm120``,
+``bf16_kv_attention_sm120``).
 
-Their sources are GQA-packed flash attentions of one form: one program owns one kv head and a tile of query positions
+Both sources are GQA-packed flash attentions of one form: one program owns one kv head and a tile of query positions
 for all ``G = H_q / H_kv`` q heads, reads its positions at run time from an int32 device tensor, and sweeps the keys it
 may see in one KV loop with an online exp2 softmax::
 
@@ -29,6 +30,7 @@ themselves are free); the cache length and the window are integer constants the 
 from __future__ import annotations
 
 import logging
+import math
 import operator
 from typing import TYPE_CHECKING
 from typing import cast
@@ -165,6 +167,8 @@ class KvAttentionProof:
     MASKS_ROWS = False
     # The number of output stores the root may hold (``output`` proves them).
     STORES: tuple[int, ...] = (1,)
+    # The score scale may also be a float constant of the source (a closure value), not only a scalar of the call.
+    CONSTANT_SCALE = False
     GROUPS = 16
     HEAD_DIM = 128
 
@@ -176,7 +180,7 @@ class KvAttentionProof:
         ]
         self.tensors: dict[str, torch.fx.Node] = {}
         self.constants: dict[str, int] = {}
-        self.scale: torch.fx.Node | None = None
+        self.scale: torch.fx.Node | float | None = None
         # set by ``kv_loop``
         self.placeholders: list[torch.fx.Node] = []
         self.kv_head = cast("torch.fx.Node", None)
@@ -241,7 +245,15 @@ class KvAttentionProof:
         return through(value)
 
     def score_scale(self, value: object, what: str) -> None:
-        """``value`` is the score scale, a float scalar of the call (the launch passes it as an argument)."""
+        """``value`` is the score scale: a float scalar of the call (the launch passes it as an argument) or, with
+        ``CONSTANT_SCALE``, a finite float constant of the source (the launch passes its value)."""
+        if self.CONSTANT_SCALE and type(value) is float:
+            if not math.isfinite(value) or (
+                self.scale is not None and self.scale != value
+            ):
+                raise MatchFailure(what)
+            self.scale = value
+            return
         node = node_calling(value, _tracing_ops._get_symnode, 1, what)
         val = node.meta.get("val")
         if not (

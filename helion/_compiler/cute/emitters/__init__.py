@@ -281,6 +281,14 @@ NVFP4_ATTENTION_ROOT = PlannedRootEmitter(
     failure=_late_validation("NVFP4-KV attention"),
     clears_slot=False,
 )
+BF16_KV_ATTENTION_ROOT = PlannedRootEmitter(
+    "bf16_kv_attention_sm120",
+    slot="bf16_kv_attention_plan",
+    module="bf16_kv_attention_sm120",
+    entry="codegen_bf16_kv_attention",
+    failure=_late_validation("BF16-KV attention"),
+    clears_slot=False,
+)
 TOPK_ROOT = PlannedRootEmitter(
     "topk",
     slot="topk_plan",
@@ -366,6 +374,7 @@ ROOT_EMITTERS: tuple[RootEmitter, ...] = (
         "requested_computed_fragment", COMPUTED_FRAGMENT_ROOT, _requests_fragments
     ),
     NVFP4_ATTENTION_ROOT,
+    BF16_KV_ATTENTION_ROOT,
     BLOCK_SCALED_ROOT,
     TOPK_ROOT,
     REGISTER_REGION_ROOT,

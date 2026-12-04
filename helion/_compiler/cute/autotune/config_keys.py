@@ -16,6 +16,7 @@ tables they replaced.
 
 from __future__ import annotations
 
+from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CONFIG_KEYS
 from ..block_scaled_config import BLOCK_SCALED_CONFIG_KEYS
 from ..compile_options import (
     CUTE_COMPILER_PIPELINE_CHOICES as CUTE_COMPILER_PIPELINE_CHOICES,
@@ -310,6 +311,7 @@ CUTE_CONFIG_KEYS: frozenset[str] = frozenset(
         *CUTE_TCGEN05_STRATEGY_CONFIG_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
         *NVFP4_ATTENTION_CONFIG_KEYS,
+        *BF16_KV_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
@@ -366,6 +368,7 @@ CUTE_IMPLICIT_DEFAULT_KEYS: frozenset[str] = frozenset(
         *CUTE_COLLECTIVE_KEYS,
         *BLOCK_SCALED_CONFIG_KEYS,
         *NVFP4_ATTENTION_CONFIG_KEYS,
+        *BF16_KV_ATTENTION_CONFIG_KEYS,
         SPLIT_K_SCHEDULE_KEY,
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
