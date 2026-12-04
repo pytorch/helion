@@ -710,6 +710,7 @@ def _coop_view(
     k_tail: bool = True,
     *,
     views: set[str],
+    whole: tuple[bool, bool] = (False, False),
 ) -> tuple[list[str], list[str], str]:
     """A device view of one tile, from ``tensor, (origin, extent, size,
     stride)`` per dim, and ``(index, size, stride)`` per outer dim, each
@@ -734,6 +735,11 @@ def _coop_view(
     (``mpp_registers.emit_register_run``): ``k_dim``'s origin moves by
     ``k_shift`` and its block is the step's K, and a step past the dim's
     extent isn't live; with no K tail (``k_tail`` false) every step is.
+
+    A ``whole`` dim (``mpp_matmul.whole_dims``) spans its block at every
+    tile, so its extent is the block; with both dims whole the handle's
+    extents are static (``extents<int32_t, ...>``), which MPP's run
+    specializes on (1-3% of the MG1.5 int8 x int4b GEMM, M5 Max).
     """
     ptr = _ast_expr_to_msl(args[0])
     root = args[0]
@@ -756,7 +762,9 @@ def _coop_view(
         if tile_dims[d]:
             origins.append(f"(long)({o})")
             extents.append(
-                f"(int)metal::min((long)({size}) - (long)({o}), (long){blocks[d]})"
+                str(blocks[d])
+                if whole[d]
+                else f"(int)metal::min((long)({size}) - (long)({o}), (long){blocks[d]})"
             )
             continue
         ov, ev = f"{var}_o{d}", f"{var}_e{d}"
@@ -789,9 +797,14 @@ def _coop_view(
     else:
         assert strides[0] == "1", "an MPP view without a unit stride"
         dims, handle_strides = f"{extents[0]}, {extents[1]}", f"1, {strides[1]}"
+    shape = (
+        f"extents<int32_t, {dims}>"
+        if all(whole) and k_shift == "0"
+        else "dextents<int32_t, 2>"
+    )
     handle = (
-        f"auto {var} = tensor<device {dtype}, dextents<int32_t, 2>, tensor_inline>("
-        f"{base}, dextents<int32_t, 2>({dims}), "
+        f"auto {var} = tensor<device {dtype}, {shape}, tensor_inline>("
+        f"{base}, {shape}({'' if shape.startswith('extents') else dims}), "
         f"metal::array<int32_t, 2>({{{handle_strides}}}));"
     )
     return decls, live, handle
@@ -861,6 +874,12 @@ def _emit_coop_run(
     # tile-dim flags, four block sizes.
     tile_dims = [bool(ast.literal_eval(a)) for a in call.args[20:24]]
     blocks = [int(ast.literal_eval(a)) for a in call.args[24:28]]
+    wholes = [
+        bool(w)
+        for k in call.keywords
+        if k.arg == "whole"
+        for w in ast.literal_eval(k.value)
+    ] or [False] * 4
     (spaces,) = [ast.literal_eval(k.value) for k in call.keywords if k.arg == "spaces"]
     (outers,) = [k.value for k in call.keywords if k.arg == "outer"]
     assert isinstance(outers, ast.List)
@@ -877,7 +896,14 @@ def _emit_coop_run(
             assert isinstance(outer, ast.List)
             handles.append(
                 _coop_view(
-                    args, dtype, var, tile, dims, outer.elts, views=state.device_views
+                    args,
+                    dtype,
+                    var,
+                    tile,
+                    dims,
+                    outer.elts,
+                    views=state.device_views,
+                    whole=(wholes[2 * i], wholes[2 * i + 1]),
                 )
             )
     (a_decls, a_live, a_handle), (b_decls, b_live, b_handle) = handles
