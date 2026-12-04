@@ -89,6 +89,15 @@ def _claim(user: str, gpus: list[int], expires: float, created: float = NOW - 10
 FAKE_OWNERS: dict[tuple[int, int], str] = {}
 
 
+@pytest.fixture(autouse=True)
+def isolate_gpu_masks(monkeypatch):
+    # CI may pin an MI350 through HIP and ROCr. These tests have synthetic
+    # inventories; keep real AMD devices hidden from their subprocesses.
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("GPU_DEVICE_ORDINAL", raising=False)
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "")
+
+
 @pytest.fixture
 def board(tmp_path, monkeypatch):
     """A private board directory with nvidia-smi stubbed, this account named
@@ -1425,10 +1434,15 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
     # claim lifetime and pytest subprocesses without importing a GPU runtime.
     devices = _gpus()[:4]
     for device in devices:
+        if fail:
+            device.backend = "rocm"
         device.processes.clear()
         device.memory_used_mib = 116
         device.utilization = 0.0
     monkeypatch.setattr(gpu_board, "sample_gpus", lambda *a, **kw: devices)
+    monkeypatch.setattr(
+        gpu_board, "visible_rocm_indices", lambda gpus, **kw: [g.index for g in gpus]
+    )
     monkeypatch.setattr(run_tests, "LOGS_DIR", tmp_path / "logs")
     monkeypatch.setenv("PYTEST_ADDOPTS", "-n2")
     monkeypatch.setenv("HELION_TEST_SHARD", "3/4")
@@ -1438,6 +1452,7 @@ def test_multi_gpu_claim_and_visibility_survive_serial_reruns(
         "import json, os\nfrom pathlib import Path\nimport pytest\n"
         "def test_visible_devices(request):\n"
         "    assert os.environ['CUDA_VISIBLE_DEVICES'] == '0,1,2,3'\n"
+        f"    if {fail!r}: assert os.environ['ROCR_VISIBLE_DEVICES'] == 'GPU-aaa,GPU-bbb,GPU-ccc,GPU-ddd'\n"
         "    assert 'HELION_TEST_SHARD' not in os.environ\n"
         "    assert not hasattr(request.config, 'workerinput')\n"
         f"    claims = list(Path({str(board / 'claims')!r}).glob('*.json'))\n"
@@ -2374,6 +2389,17 @@ def test_no_board_needs_explicit_gpus(monkeypatch):
     assert run_tests.parse_args(["--no-board", "--gpus", "3"]).gpus == ["3"]
 
 
+def test_no_board_ignores_stray_hip_mask_without_kfd(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu_board, "KFD", tmp_path / "absent")
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
+    args = run_tests.parse_args(["--no-board"])
+    assert run_tests.explicit_gpus(args) == ["3"]
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    with pytest.raises(SystemExit):
+        run_tests.parse_args(["--no-board"])
+
+
 def test_explicit_gpus_from_the_environment(monkeypatch):
     args = run_tests.parse_args([])
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3, 1")
@@ -2624,6 +2650,7 @@ def test_cpu_lane_does_not_discover_or_claim_gpus(tmp_path, monkeypatch):
 
 
 def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
+    monkeypatch.setattr(gpu_board, "sample_rocm", lambda owner_of: None)
     # It answers in a fraction of a second, but took 20 while a thousand
     # test workers started; a call that times out says nothing about the GPUs.
     calls = []
@@ -2685,6 +2712,99 @@ def test_nvidia_smi_is_asked_again_when_it_does_not_answer(monkeypatch):
     ):
         monkeypatch.setattr(subprocess, "run", raises(error))
         assert gpu_board.sample_gpus() is None
+
+
+def test_sample_rocm_joins_kfd_gpu_ids_to_drm_and_processes(monkeypatch, tmp_path):
+    monkeypatch.setattr(gpu_board, "_nvidia_smi", lambda *args: "")
+    kfd, drm = tmp_path / "kfd", tmp_path / "drm"
+    monkeypatch.setattr(gpu_board, "KFD", kfd)
+    monkeypatch.setattr(gpu_board, "DRM", drm)
+    cpu = kfd / "topology/nodes/0"
+    cpu.mkdir(parents=True)
+    (cpu / "gpu_id").write_text("0")
+    for node, gpu_id, minor in [(10, 28, 130), (2, 19, 129)]:
+        path = kfd / f"topology/nodes/{node}"
+        path.mkdir()
+        (path / "gpu_id").write_text(str(gpu_id))
+        (path / "properties").write_text(
+            f"drm_render_minor {minor}\nunique_id {node}\n"
+        )
+        card = drm / f"renderD{minor}/device"
+        card.mkdir(parents=True)
+        (card / "mem_info_vram_used").write_text(str(8 << 20))
+        (card / "mem_info_vram_total").write_text(str(512 << 20))
+        (card / "gpu_busy_percent").write_text("7")
+    process = kfd / "proc/1234"
+    queue = process / "queues/0"
+    queue.mkdir(parents=True)
+    (queue / "gpuid").write_text("19")
+    (process / "vram_28").write_text("64")
+    gpus = gpu_board.sample_gpus(samples=2, interval=0, owner_of=lambda pid: str(pid))
+    assert [(g.index, g.uuid, g.processes) for g in gpus] == [
+        (0, "GPU-0000000000000002", {"1234": 1}),
+        (1, "GPU-000000000000000a", {"1234": 1}),
+    ]
+    assert (gpus[0].memory_used_mib, gpus[0].memory_total_mib, gpus[0].utilization) == (
+        8,
+        512,
+        7,
+    )
+    (drm / "renderD129/device/gpu_busy_percent").unlink()
+    with pytest.raises(gpu_board.GpuDiscoveryError, match="AMD GPU state"):
+        gpu_board.sample_gpus()
+
+
+def test_rocm_hip_ordinals_are_relative_to_the_visible_rocr_inventory(monkeypatch):
+    gpus = [replace(g, backend="rocm") for g in _gpus()]
+    listing = "  Uuid: GPU-ddd\n  Uuid: GPU-bbb\n"
+    monkeypatch.setattr(
+        subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, listing)
+    )
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == [1]
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=False) == [3, 1]
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "")
+    assert gpu_board.visible_rocm_indices(gpus, hip_mask=True) == []
+
+
+def test_runner_binds_the_uuid_sampled_when_the_board_claims(board, monkeypatch):
+    for key in ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        monkeypatch.delenv(key, raising=False)
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    snapshots = iter([devices, [replace(devices[0], uuid="GPU-abc"), devices[1]]])
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda *args: next(snapshots))
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *args, **kw: [0])
+    mapping = {}
+    with contextlib.ExitStack() as stack:
+        selected = run_tests.acquire_gpus(
+            run_tests.parse_args([]), "test", stack, rocr_uuids=mapping
+        )
+        assert selected == ["0"]
+        assert mapping["0"] == "GPU-abc"
+
+
+def test_multi_gpu_checks_the_resolved_hip_mask_before_claiming(monkeypatch):
+    devices = [replace(g, backend="rocm") for g in _gpus()[:2]]
+    monkeypatch.setattr(gpu_board, "sample_gpus", lambda: devices)
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    args = run_tests.parse_args(["--backend", "triton", "--multi-gpu", "--lane", "gpu"])
+    monkeypatch.setattr(gpu_board, "visible_rocm_indices", lambda *a, **kw: [0])
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="at least two GPUs"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
+    monkeypatch.setattr(
+        gpu_board,
+        "visible_rocm_indices",
+        raises(gpu_board.GpuDiscoveryError("rocminfo timed out")),
+    )
+    with (
+        contextlib.ExitStack() as stack,
+        pytest.raises(SystemExit, match="GPU discovery failed: rocminfo timed out"),
+    ):
+        run_tests.acquire_gpus(args, "test", stack)
 
 
 def raises(error):
