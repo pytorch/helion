@@ -75,6 +75,11 @@ from .lane_fold import pointer_base
 from .lane_fold import tl_store
 from .lane_fold import unroll_lane_folds
 from .lane_fold import widen_bfloat_lane_arrays
+from .lane_vectors import VECTOR_ALIGNED
+from .lane_vectors import VECTOR_LOADS
+from .lane_vectors import VECTOR_PREAMBLE
+from .lane_vectors import VECTOR_STORE
+from .lane_vectors import vector_lane_accesses
 from .masked_branch import branch_masked_steps
 from .metal_launcher import check_grid
 from .mpp_lines import EXCHANGE_BYTES_GLOBAL
@@ -97,6 +102,7 @@ from .mpp_support import mpp_preamble
 from .msl_ast_walker import MASKED_LOAD_PREAMBLE
 from .msl_ast_walker import EmitState
 from .msl_ast_walker import _emit_stmts
+from .msl_ast_walker import read_only_buffers
 from .msl_ast_walker import select_masked_loads
 from .msl_phases import PHASE_ACCESS_GLOBAL
 from .msl_phases import PHASE_PREAMBLE
@@ -388,13 +394,15 @@ def _buffer_access(
     body_stmts: list[ast.stmt], param_names: list[str]
 ) -> tuple[set[str], set[str]]:
     """The parameters the body writes and the ones it reads.  A buffer is
-    written through the base pointer of a ``tl.store(buf + offset, ...)``,
-    the one way the generated code writes one (``msl_ast_walker``) but for
-    a phased launch's ticket counters, which its atomics update
-    (:meth:`_MetalKernel.capture` marks those); any other use of its name
-    reads it."""
+    written through the base pointer of a ``tl.store(buf + offset, ...)``
+    or of a run's vector store (``lane_vectors``), the ways the generated
+    code writes one (``msl_ast_walker``) but for a phased launch's ticket
+    counters, which its atomics update (:meth:`_MetalKernel.capture` marks
+    those); a run's alignment check names it without an access, and any
+    other use of its name reads it."""
     params = set(param_names)
     stores: Counter[str] = Counter()
+    unread: Counter[str] = Counter()
     named: Counter[str] = Counter()
     for node in ast.walk(ast.Module(body=body_stmts, type_ignores=[])):
         if isinstance(node, ast.Name) and node.id in params:
@@ -405,7 +413,17 @@ def _buffer_access(
                 ptr = ptr.left
             if isinstance(ptr, ast.Name) and ptr.id in params:
                 stores[ptr.id] += 1
-    return set(stores), {name for name in named if named[name] > stores[name]}
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in (VECTOR_STORE, VECTOR_ALIGNED)
+            and isinstance(base := node.args[0], ast.Name)
+            and base.id in params
+        ):
+            (stores if node.func.id == VECTOR_STORE else unread)[base.id] += 1
+    return set(stores), {
+        name for name in named if named[name] > stores[name] + unread[name]
+    }
 
 
 @dataclasses.dataclass(frozen=True)
@@ -673,15 +691,30 @@ def _generate_msl_kernel(
         },
     )
     shared = {i for group in _shared_storage(args) for i in group}
-    body_stmts = branch_masked_steps(body_stmts)
-    body_stmts = select_masked_loads(
-        body_stmts,
-        frozenset(
-            name
-            for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
-            if isinstance(arg, torch.Tensor) and arg.numel() > 0 and i not in shared
-        ),
+    unshared = frozenset(
+        name
+        for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+        if isinstance(arg, torch.Tensor) and i not in shared
     )
+    # The buffers with an element 0 that no other parameter shares storage
+    # with: those the kernel only loads load at a safe index.
+    loadable = frozenset(
+        name
+        for i, (name, arg) in enumerate(zip(param_names, args, strict=True))
+        if isinstance(arg, torch.Tensor) and arg.numel() > 0 and i not in shared
+    )
+    if simdgroups == 1 and not uses_phases(body_stmts):
+        # The other SIMD groups of a split kernel don't store, and a phase's
+        # coherent buffers take their own loads and stores
+        # (``msl_phases.vector_coherent_loads``).
+        body_stmts = vector_lane_accesses(
+            body_stmts,
+            tensor_types,
+            unshared,
+            read_only_buffers(body_stmts, loadable),
+        )
+    body_stmts = branch_masked_steps(body_stmts)
+    body_stmts = select_masked_loads(body_stmts, loadable)
     uses_reductions = _uses_reductions(body_stmts)
     # Each SIMD group that splits the K loops or rows runs the kernel's other
     # code too, as the only one would, so codegen refuses kernels with
@@ -778,6 +811,12 @@ def _generate_msl_kernel(
         for node in ast.walk(stmt)
     ):
         msl_parts.append(MASKED_LOAD_PREAMBLE)
+    if any(
+        isinstance(node, ast.Name) and node.id in (*VECTOR_LOADS, VECTOR_STORE)
+        for stmt in body_stmts
+        for node in ast.walk(stmt)
+    ):
+        msl_parts.append(VECTOR_PREAMBLE)
     msl_parts.append("")
 
     params: list[MSLParam] = []
