@@ -947,6 +947,22 @@ def _view_dim(index: object, size: object, graphs: Graphs) -> Dim:
     return Dim(block, iota=node, base=base, index=index_node)
 
 
+def _broadcasts(size: int | torch.SymInt, dim: Dim) -> bool:
+    """Whether a tensor dim of ``size`` that ``dim`` indexes broadcasts:
+    Helion's loads drop a dim of size 1, reading its element 0 at every
+    index, where a view reads it once at the index's origin.  Only a plain
+    tile index of a tile one element wide reads that element as a view
+    does, from the origin 0 that ``view_args`` gives such a dim at any
+    begin of the tile."""
+    env = CompileEnvironment.current()
+    if not env.known_equal(size, 1):
+        return False
+    if dim.base is not None or dim.iota is not None or dim.factor != 1 or dim.full:
+        return True
+    extent = env.block_sizes[env.canonical_block_id(dim.block_id)].size
+    return not (isinstance(extent, (int, torch.SymInt)) and env.known_equal(extent, 1))
+
+
 def _view(
     operand: Node,
     dims: tuple[tuple[int, int], tuple[int, int]],
@@ -999,6 +1015,10 @@ def _view(
         x = index[b]
         val = x.meta.get("val") if isinstance(x, Node) else None
         if batch is not None and isinstance(val, torch.SymInt):
+            if _broadcasts(tensor.size(b), Dim(batch)):
+                raise _NotAView(
+                    "an MPP view of a batch of 1 that the batch tile broadcasts"
+                )
             batch_dim = (b, batch)
         elif batch is None and x == slice(None):
             outer.append((b, 0))
@@ -1020,6 +1040,13 @@ def _view(
         _view_dim(index[p], value.size(first + j), graphs)
         for j, p in enumerate(positions)
     ]
+    if any(
+        _broadcasts(tensor.size(p), d)
+        for p, d in zip(positions, value_dims, strict=True)
+    ):
+        # The load repeats the dim's one element along the tile; a view
+        # would read it once.
+        raise _NotAView("an MPP view of a size-1 dim that a tile broadcasts")
     # A widened dim's extent is its size (view_args), a literal; a run-time
     # size is c x the loop's end only through the binding's key
     # (factored_dims._check_extent), so the operand is staged instead.
@@ -4767,6 +4794,11 @@ def view_args(
             info = cg.active_device_loops[dim.block_id][-1].block_id_to_info.get(
                 dim.block_id
             )
+            if size == 1 and dim.base is None:
+                # A plain tile index over a dim of size 1 (one element wide,
+                # ``_broadcasts``) reads element 0 whatever the tile's begin,
+                # as the load, which drops the dim, does.
+                origin = "0"
             base = None if dim.base is None else _expr(dim.base)
             if base is not None:
                 origin = f"{base} + {origin}"
@@ -4833,8 +4865,10 @@ def view_args(
         outer.append((expr, size_of(i)[1], stride_text(i), value_anchor))
     if view.batch is not None:
         i, block = view.batch
-        # The batch block holds one index (_check_batch): its tile's offset.
-        outer.append((cg.offset_var(block), size_of(i)[1], stride_text(i), None))
+        # The batch block holds one index (_check_batch): its tile's offset,
+        # or 0 over a batch of 1, which the load reads at every index.
+        index = "0" if size_of(i)[0] == 1 else cg.offset_var(block)
+        outer.append((index, size_of(i)[1], stride_text(i), None))
     return parts, anchors, always_live, outer
 
 
