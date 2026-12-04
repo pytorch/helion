@@ -2893,6 +2893,13 @@ class CuteBackend(Backend):
         )
         if device_function.cute_state.root_plans.nvfp4_attention_plan is not None:
             return
+        from .bf16_kv_attention_sm120 import plan_bf16_kv_attention_sm120
+
+        device_function.cute_state.root_plans.bf16_kv_attention_plan = (
+            plan_bf16_kv_attention_sm120(graphs)
+        )
+        if device_function.cute_state.root_plans.bf16_kv_attention_plan is not None:
+            return
         plan_block_scaled(graphs)
         if DeviceFunction.current().cute_state.root_plans.block_scaled_plan is not None:
             return

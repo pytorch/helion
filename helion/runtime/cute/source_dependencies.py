@@ -28,6 +28,7 @@ _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 _COMMON_DEPENDENCIES = (
     "runtime/cute/launcher.py",
     "runtime/cute/host_wrappers/__init__.py",
+    "runtime/cute/host_wrappers/bf16_kv_attention_sm120.py",
     "runtime/cute/host_wrappers/block_scaled.py",
     "runtime/cute/host_wrappers/block_scaled_sm120.py",
     "runtime/cute/host_wrappers/context.py",

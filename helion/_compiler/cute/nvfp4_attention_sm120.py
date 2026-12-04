@@ -581,7 +581,7 @@ def match_nvfp4_attention_sm120(device_ir: DeviceIR) -> Nvfp4AttentionMatch | No
         return None
     roles = _GATE_ROLES if gated else _ROLES
     assert set(proof.tensors) == set(roles) and proof.scale is not None
-    scale = proof.scale.meta["val"]
+    scale = cast("torch.fx.Node", proof.scale).meta["val"]
     t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in roles}
     resolve = _metadata_resolver(env)
 

@@ -88,6 +88,9 @@ _BAKING_PLAN_KINDS = frozenset(
         "block_scaled_warp_mma_sm120",
         "helion_mma_dag_tma",
         "helion_mma_dag_alias",
+        # a whole-root plan whose wrapper passes addresses to a standalone launch compiled for the exact input
+        # metadata the plan requires: the kernel's (empty) device body reads no layout
+        "bf16_kv_attention_sm120",
     }
 )
 
@@ -106,6 +109,9 @@ _PLAN_TENSOR_NAME_KEYS: tuple[str, ...] = (
     "attn_gate_name",
     "attn_mx_codes_name",
     "attn_mx_scales_name",
+    "attn_k_name",
+    "attn_v_name",
+    "attn_info_name",
     "attn_scale_name",
     "lhs_name",
     "rhs_name",

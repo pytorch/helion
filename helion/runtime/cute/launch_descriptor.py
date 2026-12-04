@@ -158,6 +158,8 @@ def wrapper_plan_bakes_tensor_shapes(plan: dict[str, object]) -> bool:
         "gathered_mma_tma",
         "block_scaled_mma",
         "block_scaled_warp_mma_sm120",
+        # whole-root plan over exact input metadata; its standalone launch reads no device-kernel layout
+        "bf16_kv_attention_sm120",
     }:
         return True
     if not kind.startswith("tcgen05"):
@@ -225,6 +227,11 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
             "attn_gate_idx",
         ),
         ("attn_out_idx", "attn_mx_codes_idx"),
+    ),
+    # 16-byte q / K / V loads and output stores (the int32 segment table is element-aligned)
+    "bf16_kv_attention_sm120": (
+        ("attn_q_idx", "attn_k_idx", "attn_v_idx"),
+        ("attn_out_idx",),
     ),
 }
 STAGED_OPERAND_ALIGNMENT = 16
