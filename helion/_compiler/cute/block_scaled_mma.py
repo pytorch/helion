@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass
-import math
 import operator
 from typing import TYPE_CHECKING
 from typing import Protocol
@@ -15,7 +14,6 @@ import torch
 
 from ... import exc
 from ...language import _tracing_ops
-from ...language import creation_ops
 from ...language import memory_ops
 from ...language.matmul_ops import dot
 from ...language.quantized_ops import float4_e2m1fn_x2_to_float32
@@ -28,6 +26,7 @@ from ..indexing_strategy import subscript_tile_info
 from ..variable_origin import NameOrigin
 from .block_scaled_config import block_scaled_workspace_shape
 from .block_scaled_config import default_scaled_mma
+from .block_scaled_match import is_zero_float32_carry
 from .block_scaled_provenance import BLOCK_SCALED_PROVENANCE
 from .block_scaled_provenance import BlockScaledProvenance
 from .block_scaled_provenance import IntegerRecipe
@@ -633,18 +632,7 @@ def _plan_block_scaled(graphs: Sequence[GraphInfo]) -> BlockScaledMmaPlan | None
     ):
         return None
     seed = loop.args[3][0]
-    if (
-        not isinstance(seed, torch.fx.Node)
-        or seed.target is not creation_ops.full
-        or seed.meta["val"].dtype != torch.float32
-    ):
-        return None
-    initial = seed.args[1]
-    if (
-        not isinstance(initial, (int, float))
-        or initial != 0
-        or math.copysign(1, initial) < 0
-    ):
+    if not isinstance(seed, torch.fx.Node) or not is_zero_float32_carry(seed):
         return None
     if len(store.args) != 4 or store.args[3] is not None or store.kwargs:
         return None
