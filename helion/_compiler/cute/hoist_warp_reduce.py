@@ -48,6 +48,7 @@ from typing import cast
 
 from ... import exc
 from ..ast_extension import statement_from_string
+from ..ast_read_writes import HELION_VEC_LANE_OF_ATTR
 from ._ast_pass_utils import _is_proven_relocatable_assignment
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
@@ -56,6 +57,7 @@ from ._ast_pass_utils import loop_extent
 from ._ast_pass_utils import names_read
 from ._ast_pass_utils import names_written
 from ._ast_pass_utils import tensor_roots_may_alias
+from .fold_lane_reductions import fold_site_identity
 from .reduce_call import CLUSTER_REDUCES
 from .reduce_call import LANE_FOLD_REDUCES
 from .reduce_call import extremum_carrier
@@ -65,6 +67,7 @@ from .unroll_lane_loads import _loop_trips
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from collections.abc import Sequence
 
 # Warp-reduction call attribute names recognised by this pass.  Each maps
 # to the identity element used for a floating-point per-thread V-fold
@@ -1006,7 +1009,6 @@ def _per_lane_reduce_escape(
             for name in reads - partials
             if name in extents_in_loop or _TILE_EXTENT_ROOT.fullmatch(name)
         }
-        extents_in_loop -= writes
         carried |= reads - written
         written |= writes
         for name in reads & lane_partials.keys():
@@ -1016,12 +1018,23 @@ def _per_lane_reduce_escape(
             and _find_warp_reduce_in_expr(node.value) is not None
             for node in ast.walk(stmt)
         )
+        # Judged against the extents before the statement: a count updated
+        # from itself (``weight = weight * 2.0``, ``weight *= 2.0``) stays
+        # one; any other write takes the fact away.
+        noted: set[str] = set()
         if (
             isinstance(stmt, (ast.Assign, ast.AnnAssign, ast.AugAssign))
             and not reduces
             and not reads & (partials | lane_values)
+            and not _is_mask(stmt.value)
+            and _reads_tile_extent(
+                reads | writes if isinstance(stmt, ast.AugAssign) else reads,
+                extents_in_loop,
+            )
         ):
-            _note_tile_extent(stmt, extents_in_loop)
+            noted = writes
+        extents_in_loop -= writes
+        extents_in_loop |= noted
         if not reduces and reads & partials and extents:
             return (
                 "one V lane's partial is combined with the tile's extent "
@@ -1045,6 +1058,97 @@ def _per_lane_reduce_escape(
         if not read:
             return f"{name} keeps one V lane's partial past the loop"
     return None
+
+
+def _keeps_own_block_site(
+    vloop: ast.For, own_block_sites: Mapping[str, set[tuple[str, str]]]
+) -> bool:
+    """Whether ``vloop`` holds a reduction over its own block: a call that is
+    one of the fold sites recorded for its lane variable, the same reduce
+    (``fold_site_identity``: its key and the value it reduces)."""
+    if not isinstance(vloop.target, ast.Name):
+        return False
+    sites = own_block_sites.get(
+        getattr(vloop, HELION_VEC_LANE_OF_ATTR, vloop.target.id), set()
+    )
+    return bool(sites) and any(
+        isinstance(node, ast.Call) and node.args and fold_site_identity(node) in sites
+        for node in ast.walk(vloop)
+    )
+
+
+# The fields holding statement lists (an ``except`` clause's and a ``case``'s
+# lists among them), the statements whose lists ``_hoist_in_body`` walks, and
+# those lists.
+_STATEMENT_LISTS = ("body", "handlers", "orelse", "finalbody", "cases")
+_WALKED_LISTS: dict[type[ast.stmt], tuple[str, ...]] = {
+    ast.For: ("body", "orelse"),
+    ast.If: ("body", "orelse"),
+    ast.With: ("body",),
+    ast.FunctionDef: ("body",),
+}
+
+
+def _refuse_unchecked_vloops(
+    body: Sequence[ast.AST],
+    unfoldable_vec_lanes: set[str],
+    own_block_sites: Mapping[str, set[tuple[str, str]]],
+    extent_names: frozenset[str] = frozenset(),
+    walked: bool = True,
+) -> None:
+    """Refuse the V-loops of ``body`` that ``_hoist_in_body`` would leave in
+    place unchecked, wherever they stand:
+
+    - a V-loop of ``unfoldable_vec_lanes`` that keeps a reduction over its
+      own block (``_keeps_own_block_site``).  The hoist leaves such a loop
+      in place, which keeps its lanes, so the reduction combines one V lane
+      of every thread, a partial of the reduction the program has; whether
+      the loop reads the partial where the program has the whole reduction
+      is not analyzed.
+    - any other V-loop in a statement list the walk does not visit (under a
+      ``while``, a ``try`` or a ``match``), which the hoist neither rewrites
+      nor checks: refused where ``_per_lane_reduce_escape`` gives a reason,
+      with the extents the statements ahead of it compute
+      (``_note_tile_extent``), as the walk would have judged it.
+
+    ``walked`` says whether ``body`` is a list the walk visits."""
+    known = set(extent_names)
+    for stmt in body:
+        if isinstance(stmt, ast.stmt):
+            _note_tile_extent(stmt, known)
+        if (
+            isinstance(stmt, ast.For)
+            and constexpr_v_loop(stmt) is not None
+            and isinstance(stmt.target, ast.Name)
+        ):
+            if stmt.target.id in unfoldable_vec_lanes:
+                if _keeps_own_block_site(stmt, own_block_sites):
+                    raise exc.BackendUnsupported(
+                        "cute",
+                        "reduction over a vector lane loop's own block left in "
+                        "the loop, which reduces another block as well and "
+                        "keeps its lanes",
+                    )
+            elif not walked:
+                reason = _per_lane_reduce_escape(stmt, frozenset(known))
+                if reason is not None:
+                    raise exc.BackendUnsupported(
+                        "cute", f"reduction left in a vector lane loop: {reason}"
+                    )
+        visited = next(
+            (lists for kind, lists in _WALKED_LISTS.items() if isinstance(stmt, kind)),
+            (),
+        )
+        for field in _STATEMENT_LISTS:
+            children = getattr(stmt, field, None)
+            if isinstance(children, list):
+                _refuse_unchecked_vloops(
+                    children,
+                    unfoldable_vec_lanes,
+                    own_block_sites,
+                    frozenset(known),
+                    walked and field in visited,
+                )
 
 
 def _hoist_in_body(
@@ -1123,6 +1227,7 @@ def hoist_warp_reduce_from_vloop(
     unfoldable_vec_lanes: set[str] | None = None,
     reduce_input_dtypes: Mapping[str, str | None] | None = None,
     tensors: KernelTensors | None = None,
+    own_block_sites: Mapping[str, set[tuple[str, str]]] | None = None,
 ) -> list[ast.stmt]:
     """Apply the hoist pass to a list of kernel-body statements.
 
@@ -1139,7 +1244,13 @@ def hoist_warp_reduce_from_vloop(
 
     ``unfoldable_vec_lanes`` names the V-loops that enclose a reduction over
     another block (recorded by the reduction lowering): their lanes are
-    distinct output elements, which a V-fold would combine.
+    distinct output elements, which a V-fold would combine.  Such a loop that
+    keeps a reduction over its own block (a call that is one of the fold
+    sites ``own_block_sites`` records for its lane variable,
+    ``CuteLaneState.lane_fold_site_identities``) is refused wherever it
+    stands, and so is a V-loop the walk does not reach (under a ``while``, a
+    ``try`` or a ``match``) where the check of a loop left in place gives a
+    reason (``_refuse_unchecked_vloops``).
 
     ``reduce_input_dtypes`` maps the name of a value that a direct
     ``cute.arch.warp_reduction_*`` reduces to the dtype the reduction
@@ -1162,6 +1273,7 @@ def hoist_warp_reduce_from_vloop(
     ONCE after the loop.  For multi-warp grouped reductions this removes
     ``L-1`` two-barrier shared-memory reductions per sweep.
     """
+    _refuse_unchecked_vloops(body, unfoldable_vec_lanes or set(), own_block_sites or {})
     new_body = _hoist_in_body(
         body,
         [0],

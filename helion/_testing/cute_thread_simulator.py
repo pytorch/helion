@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import math
 import operator
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -27,7 +28,12 @@ def execute_pointwise_thread_program(
     int64: Callable[[int], object] = int,
     expected_writes: int | None = None,
 ) -> tuple[torch.Tensor, list[tuple[int, ...]]]:
-    """Execute the actual scalar program for every launched CTA/thread on CPU."""
+    """Execute the actual scalar program for every launched CTA/thread on CPU.
+
+    An atomic add is an add in place, of any tensor and any number of times:
+    it is no store, so it does not count toward the output's ownership.  A
+    register tensor is a list of its element type's zeros.
+    """
     writes: dict[tuple[int, int], int] = {}
 
     def scalar(tensor: torch.Tensor) -> object:
@@ -76,6 +82,20 @@ def execute_pointwise_thread_program(
             key = (self.tensor.untyped_storage().data_ptr(), offset)
             writes[key] = writes.get(key, 0) + 1
             storage[offset] = value
+
+        @property
+        def llvm_ptr(self) -> Pointer:
+            return self
+
+        def add(self, value: float) -> None:
+            storage = self.tensor.as_strided(
+                (self.tensor.untyped_storage().nbytes() // self.tensor.element_size(),),
+                (1,),
+                storage_offset=0,
+            )
+            offset = int(self.tensor.storage_offset()) + self.offset
+            assert 0 <= offset < storage.numel()
+            storage[offset] += value
 
     class TensorRef:
         def __init__(self, tensor: torch.Tensor) -> None:
@@ -133,11 +153,20 @@ def execute_pointwise_thread_program(
         ),
         "cute": SimpleNamespace(
             arch=SimpleNamespace(
-                block_idx=lambda: current["block"], thread_idx=lambda: current["thread"]
-            )
+                block_idx=lambda: current["block"],
+                thread_idx=lambda: current["thread"],
+                atomic_add=lambda pointer, val, sem=None: pointer.add(val),
+            ),
+            crd2idx=lambda coordinates, layout: sum(
+                int(coordinate) * int(stride)
+                for coordinate, stride in zip(coordinates, layout.stride, strict=True)
+            ),
+            make_rmem_tensor=lambda shape, dtype: [dtype(0)] * math.prod(shape),
         ),
         "_default_cute_launcher": launcher,
         "_next_power_of_2": lambda value: 1 << (value - 1).bit_length(),
+        # The join of a value two branches assign: the type of the one before.
+        "_cute_join_cast": lambda value, like: type(like)(value),
     }
     exec(
         compile(

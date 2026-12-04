@@ -159,6 +159,27 @@ def _lane_loop_reversible(loop: ast.For) -> bool:
     return _ascending_lane_loop_form(loop) is not None
 
 
+def _lane_loop_runs_backwards(loop: ast.For) -> bool:
+    """Whether ``loop`` has the descending form a reverse scan gives its
+    lane loop (:func:`_reverse_lane_loop_iter`)."""
+    bounds = _literal_range_bounds(loop)
+    return bounds is not None and len(bounds) == 3 and bounds[2] < 0
+
+
+def _first_lane_test(loop: ast.For) -> str:
+    """The test that selects the first iteration of a lane loop: its
+    variable against lane 0, or against the last lane for a loop that runs
+    backwards (:func:`_lane_loop_runs_backwards`).  A statement that runs
+    once per instance of the loop is issued under it."""
+    assert isinstance(loop.target, ast.Name)
+    first = 0
+    if _lane_loop_runs_backwards(loop):
+        bounds = _literal_range_bounds(loop)
+        assert bounds is not None
+        first = bounds[0]
+    return f"{loop.target.id} == {first}"
+
+
 def _reverse_lane_loop_iter(loop: ast.For) -> bool:
     """Rewrite an ascending lane loop to visit its lanes in descending order.
 
@@ -493,6 +514,12 @@ HELION_LANE_SPLIT_ATTR = "_helion_lane_split"
 # ``_lane_carry_nest``): no memory is written, and the two-pass lane split
 # runs it with the producers of its value in the accumulate pass.
 HELION_LANE_CARRY_ATTR = "_helion_lane_carry"
+# On a lane loop the lane split kept whole (``split._restore_lane_markers``,
+# the interchange's restore): the names its reductions were finalized into,
+# lane by lane.  Each holds one lane's share of the reduction, which a carry
+# across the lanes adds up; ``placement.place_kept_lane_loops`` checks what
+# else the loop repeats.
+HELION_LANE_KEPT_ATTR = "_helion_lane_kept"
 # The refusal of a marker inside another lane's loop
 # (``validate_lane_reduce_owners``, the two-pass split).  The passes that
 # try such a nest first append the reason they declined it to this text.

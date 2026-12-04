@@ -69,6 +69,7 @@ from .iota_utils import cute_free_arange_memory_index_positions
 from .iota_utils import cute_iota_has_atomic_tensor_index_only_users
 from .iota_utils import cute_iota_is_free_memory_index
 from .iota_utils import cute_padded_range_reduction_block
+from .math_templates import bool_extremum_expr
 from .matmul_fallback import _emit_cute_matmul
 from .matmul_fallback import _emit_cute_matmul_n_collapse
 from .matmul_utils import cute_lower_rhs_for_matmul
@@ -1899,6 +1900,13 @@ class NumericExtremumLowering(Lowering):
 
         left, right = map(operand, node.args)
         operation = "min" if node.target is torch.ops.aten.fmin.default else "max"
+        if dtype == torch.bool:
+            # No ``cute.math`` extremum: it orders one-bit values as signed ones.
+            return expr_from_string(
+                bool_extremum_expr(operation, "{left}", "{right}"),
+                left=left,
+                right=right,
+            )
         if dtype == torch.float32:
             cg = cast("GenerateAST", ctx.cg)
             module = "helion.runtime.cute.register_tensor"

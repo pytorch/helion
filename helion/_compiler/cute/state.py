@@ -775,11 +775,6 @@ class CuteLaneState:
     # device function emit one mbarrier fence + cluster arrive/wait
     # after the preamble (covering every site's mbarrier init).
     simt_cluster_reduce_sites: int = 0
-    # Lane loops claimed by a register/shuffle ``hl.associative_scan``
-    # lowering, mapped to the direction (``True`` = reverse) their lanes
-    # are visited in.  A second scan over the same lane loop must agree
-    # or it falls back to the serial lowering (see ``cute/scan_ops.py``).
-    scan_lane_directions: dict[str, bool] = dataclasses.field(default_factory=dict)
     # Constexpr V-loop variables that enclose a reduction over ANOTHER block
     # (``s[tile] = x[tile, :].sum(-1)`` with a vector width on ``tile``):
     # each V lane is a different output element, so
@@ -826,6 +821,13 @@ class CuteLaneState:
     # warp reduce takes a raw thread-index expression), so the lane
     # variable is the primary key.
     lane_fold_reduce_sites: dict[str, set[str]] = dataclasses.field(
+        default_factory=dict
+    )
+    # The same sites with the value each reduces (``fold_site_identity``),
+    # which the key leaves out: ``hoist_warp_reduce`` refuses a lane loop
+    # it does not fold that keeps one of them, and a reduce of another
+    # block with the same key is not one.
+    lane_fold_site_identities: dict[str, set[tuple[str, str]]] = dataclasses.field(
         default_factory=dict
     )
     resident_reduction_layouts: dict[str, ResidentReductionLayout] = dataclasses.field(

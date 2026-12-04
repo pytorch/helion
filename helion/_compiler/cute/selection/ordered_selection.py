@@ -1,4 +1,20 @@
-"""Shared operation boundaries for row-wise sorting and prefix selection."""
+"""Shared operation boundaries for row-wise sorting and prefix selection.
+
+The order of every sort and top-k of this backend is eager's. A NaN is above
+every number, the infinities included: last ascending, first descending. The
+two zeros are equal. A sort keeps equal elements, NaNs among them, in their
+input order, which the default sort's unspecified ties allow; a top-k may
+take equal elements in another order (``ordered_selection_args``). The values
+are the selected elements' bits.
+
+The row and fragment owners keep this order by integer ranks
+(``topk_codegen``, ``..fragment_selection``): a NaN's rank is the largest, and
+the two zeros share one in every sort. A top-k's ``ordinal`` rank mode gives
+them two, -0.0 below +0.0, one of the orders of equal elements that a top-k
+may take. The ordinary lowering's rank sort compares the values themselves
+and gives a NaN, which compares false with everything, terms of its own
+(``..scan_ops.cute_rank_sort_lines``).
+"""
 
 from __future__ import annotations
 

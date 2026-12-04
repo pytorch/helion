@@ -1335,8 +1335,8 @@ class ConfigSpec:
         # loop region reads back storage it stores, and a tensor it stores
         # into is touched by that store only and shares no buffer with
         # another tensor it accesses).  A row held in
-        # registers on vector lanes has no place for the thread barrier such
-        # an order takes, so only these kernels keep a lane-unrolled row
+        # registers on vector lanes has a place for few of the thread barriers
+        # such an order takes, so only these kernels keep a lane-unrolled row
         # persistent beside several rows per block or carry row seeds that
         # do.
         self.cute_register_lane_rows = False

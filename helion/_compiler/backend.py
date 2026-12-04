@@ -2954,6 +2954,17 @@ class Backend(abc.ABC):
         """Lane dependencies carried by backend markers rather than AST names."""
         return set()
 
+    def uniform_comparison_placeholder(
+        self, device_function: DeviceFunction
+    ) -> str | None:
+        """The name of the call that stands in ``device_function``'s body for
+        the comparison of a uniform draw with a probability until a pass of
+        the backend resolves it where it stands; None for a backend that
+        emits no such placeholder.  The lane-loop distribution, which every
+        backend with lane loops shares, reads such a call as a register
+        computation of its operands."""
+        return None
+
     def check_lane_loop_nest(self, state: DeviceLoopState) -> None:
         """Make the lane loop nest a device loop built around its body the
         tile program (redistribute or reject an inexact nest, order the

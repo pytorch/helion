@@ -38,6 +38,7 @@ from ..ast_read_writes import HELION_FENCE_BARRIER_ATTR
 from ..ast_read_writes import ReadWrites
 from ..compile_environment import _symint_expr
 from ..host_function import HostFunction
+from ..variable_origin import BlockSizeOrigin
 from ..variable_origin import GridOrigin
 from ..variable_origin import NameOrigin
 from ._ast_pass_utils import HELION_ATOMIC_INDEXED_AXES_ATTR
@@ -56,8 +57,11 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
+    import sympy
+
     from ..device_function import DeviceFunction
     from ..device_ir import GraphInfo
+    from ..host_function import SymbolOrigin
     from ..inductor_lowering import CodegenState
     from ..tile_strategy import DeviceLoopOrGridState
 
@@ -1075,7 +1079,8 @@ def _cute_uniform_index_value_blocks(
 
     A constant index, or one made of tile attributes (``tile.begin``,
     ``tile.id``), ``hl.grid`` indices (one value per program, as a block of one
-    has no thread axis) and 0-d tensors (a scalar the body loaded or reduced,
+    has no thread axis), host scalars and sizes, arithmetic on these
+    (``tile.begin + 3``) and 0-d tensors (a scalar the body loaded or reduced,
     ``idx[tile.begin]``), addresses one element for the whole tile.  Such an atomic
     varies only along the tile axes of a tensor update value
     (``hl.atomic_add(total, [0], x[tile])``): along those axes every element
@@ -1086,7 +1091,8 @@ def _cute_uniform_index_value_blocks(
     """
     from ..compile_environment import CompileEnvironment
 
-    host_function = HostFunction.current()
+    env = CompileEnvironment.current()
+    origins = HostFunction.current().expr_to_origin
     for idx in index:
         if idx is None or isinstance(idx, int):
             continue
@@ -1094,21 +1100,22 @@ def _cute_uniform_index_value_blocks(
             continue
         if isinstance(idx, torch.SymInt):
             expr = _symint_expr(idx)
-            origin_info = (
-                host_function.expr_to_origin.get(expr) if expr is not None else None
-            )
-            origin = origin_info.origin if origin_info is not None else None
-            if isinstance(origin, GridOrigin):
+            if expr is not None and _cute_one_number_for_the_tile(
+                expr, origins, env.tunable_symbols
+            ):
                 continue
         return None
     fx_node = state.fx_node
     if fx_node is None:
         return None
-    env = CompileEnvironment.current()
     block_ids: set[int] = set()
     for position in _cute_atomic_value_positions(state):
         value = state.proxy_arg(position)
-        if isinstance(value, (bool, int, float)):
+        # A number, also one that is symbolic (a scalar argument, a tile
+        # attribute): the same for every thread, with no axis of its own.
+        if isinstance(
+            value, (bool, int, float, torch.SymInt, torch.SymFloat, torch.SymBool)
+        ):
             continue
         if not isinstance(value, torch.Tensor):
             return None
@@ -1130,6 +1137,25 @@ def _cute_uniform_index_value_blocks(
     return block_ids
 
 
+def _cute_one_number_for_the_tile(
+    expr: sympy.Expr,
+    origins: dict[sympy.Basic, SymbolOrigin],
+    tunables: set[sympy.Symbol],
+) -> bool:
+    """Whether ``expr``, an integer of an atomic's index, is one number for
+    every thread of the tile.  With an origin of its own it is, whatever the
+    origin (a tile attribute, an ``hl.grid`` index, a host scalar, a size),
+    unless that is a block size: a block size by itself is the tile there
+    and covers its axis.  Without one it is arithmetic (``tile.begin + 3``,
+    ``tile.end - tile.block_size``, ``k // 2``) or a tunable that the loop's
+    body declares, and it is one number when each of its symbols has an
+    origin or is a tunable."""
+    origin_info = origins.get(expr)
+    if origin_info is not None:
+        return not isinstance(origin_info.origin, BlockSizeOrigin)
+    return all(symbol in origins or symbol in tunables for symbol in expr.free_symbols)
+
+
 def _cute_atomic_value_positions(state: CodegenState) -> tuple[int, ...]:
     assert state.fx_node is not None
     return (2, 3) if state.fx_node.target is atomic_cas else (2,)
@@ -1144,14 +1170,14 @@ def _cute_atomic_indexed_blocks(
     A ``BlockSizeOrigin`` index covers its tile axis, a gather index every
     non-broadcast tile axis of its tensor and a slice the axis the pointer
     lowering assigns it.
-    A tile-uniform index (a constant, a tile attribute, a 0-d tensor) covers
+    A tile-uniform index (a constant, a tile attribute, a host scalar,
+    arithmetic on these, a 0-d tensor) covers
     nothing by itself; the atomic then varies along the tile axes of its
     update value (:func:`_cute_uniform_index_value_blocks`).  ``None`` when
     no component has a known coverage: the atomic then runs on every thread,
     as it always has.
     """
     from ..compile_environment import CompileEnvironment
-    from ..variable_origin import BlockSizeOrigin
 
     env = CompileEnvironment.current()
     indexed_block_ids: set[int] = set()
@@ -1321,7 +1347,11 @@ def _cute_unindexed_leader_axes(
        atomic with the same value.  This mechanism uses the covered tile axes
        (:func:`_cute_atomic_indexed_blocks`) to decide which currently-active
        thread axes the atomic varies along, and restricts the rest to
-       ``thread_idx[axis] == 0``.
+       ``thread_idx[axis] == 0``.  An axis that is both (a block the atomic
+       indexes and a block it does not, as another root loop's row of
+       another width beside the atomic's own) has no right guard here: the
+       leader's would drop the elements of the row's other threads, and the
+       atomic is refused.
 
     2. **Ghost-axis leaders (any index form):** A CTA-resident thread
        axis whose owning device loop has exited, or has not been entered
@@ -1402,6 +1432,20 @@ def _cute_unindexed_leader_axes(
             in indexed_thread_axes
         ):
             leader_axes.discard(loop_state.block_thread_axes[strategy.block_index])
+    # An axis that holds a block the atomic indexes and a block it does not
+    # is both: the leader guard would leave the atomic to the first thread of
+    # a row that it varies along, and the elements of the row's other threads
+    # would never be added to.  Another root loop's row of another width is
+    # such a block (root loops share the launch, and ``codegen_grid`` lays
+    # every root's rows out before any body).
+    if leader_axes & indexed_thread_axes:
+        raise exc.BackendUnsupported(
+            "cute",
+            "an atomic along a row whose thread axis the row of another loop "
+            "shares: only the first thread of that axis would issue it, and "
+            "the elements of the row's other threads would be left out. Give "
+            "the two rows one width, or move the loop into a kernel of its own",
+        )
 
     # Ghost-axis leaders: any CTA-resident thread axis (size > 1) that
     # no active loop currently owns: one whose loop has finished, one whose
@@ -1589,7 +1633,9 @@ def _cute_uniform_lane_vars(
     the grid body and the full-nest check of an enclosing device loop's body
     (``cute/lane_loops/placement.py``), which pin the atomic to the loop's
     first lane, where the thread holds the tile's first element along the
-    axis under every lane layout, instead of repeating it once per iteration.
+    axis under every lane layout (its last one, in or out of range, when a
+    reverse scan runs the loop backwards), instead of repeating it once per
+    iteration.
     Empty when the coverage is unknown: the atomic then runs on every thread
     under every mask, as it always has.
 
@@ -1645,7 +1691,10 @@ def _cute_active_mask_predicate(
     With a known coverage only the covered axes' masks apply: the atomic
     runs on the leader thread of every other axis, whose element is the
     tile's first along that axis and always in range, and a mask of an
-    uncovered lane-looped axis would tie the atomic to that loop.
+    uncovered lane-looped axis would tie the atomic to that loop.  The pin
+    to the first lane of a loop that a reverse scan runs backwards relies
+    on that: the lane is the tile's last, out of range in a partial tile,
+    and the atomic is issued there under the covered axes' masks alone.
     """
     from ..compile_environment import CompileEnvironment
 

@@ -14,6 +14,8 @@ import torch
 
 import helion
 from helion import exc
+from helion._compiler.ast_read_writes import HELION_VEC_LANE_OF_ATTR
+from helion._compiler.cute.fold_lane_reductions import fold_site_identity
 from helion._compiler.cute.hoist_warp_reduce import hoist_warp_reduce_from_vloop
 from helion._testing import DEVICE
 from helion._testing import cpu_render_target
@@ -128,6 +130,189 @@ def test_a_tile_sum_read_per_element_is_not_split_by_vector_lanes(vector: int) -
             return
         with pytest.raises(exc.BackendUnsupported, match="vector lane loop"):
             bound.to_code(config)
+
+
+# A V-loop of ``unfoldable_vec_lanes`` (it reduces another block as well, one
+# output element per lane) that keeps a reduction over its own block (a call
+# recorded as a fold site of its lane variable: the same reduce of the same
+# value, ``fold_site_identity``) is refused, without an analysis of what it
+# computes.  On the other side of either condition the loop is what it is
+# without the refusal: an unfoldable loop is left alone, a foldable one is
+# hoisted (or checked) as any V-loop.
+_OWN_BLOCK_LOOP = """
+for vec_lane_1 in cutlass.range_constexpr(4):
+    v = cutlass.Float32(_v0[vec_lane_1])
+    s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+    acc = acc + s
+"""
+# The recorded site: the loop's own reduce; the same reduce of another value
+# (a reduction of that shape over another block); another reduce.
+_OWN_BLOCK_SITES = {
+    "kept": "cute.arch.warp_reduction_sum(v, threads_in_group=32)",
+    "same_shape_other_value": "cute.arch.warp_reduction_sum(w, threads_in_group=32)",
+    "another": "cute.arch.warp_reduction_max(w, threads_in_group=16)",
+}
+
+
+def _hoist_own_block(
+    src: str,
+    unfoldable: set[str],
+    sites: dict[str, set[tuple[str, str]]],
+    lanes: dict[str, str] | None = None,
+) -> str:
+    """``hoist_warp_reduce_from_vloop`` of ``src`` with the V-loops named in
+    ``unfoldable`` unfoldable and the fold sites ``sites`` recorded; the
+    loops named in ``lanes`` are marked as walking that lane variable."""
+    body = ast.parse(textwrap.dedent(src)).body
+    for node in ast.walk(ast.Module(body=body, type_ignores=[])):
+        if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            if node.target.id in (lanes or {}):
+                setattr(node, HELION_VEC_LANE_OF_ATTR, (lanes or {})[node.target.id])
+    hoisted = hoist_warp_reduce_from_vloop(
+        body, unfoldable_vec_lanes=unfoldable, own_block_sites=sites
+    )
+    return ast.unparse(ast.Module(body=hoisted, type_ignores=[]))
+
+
+@pytest.mark.parametrize("site", [*_OWN_BLOCK_SITES, "none"])
+@pytest.mark.parametrize("unfoldable", [True, False], ids=["unfoldable", "foldable"])
+def test_an_unfoldable_loop_that_keeps_an_own_block_reduction_is_refused(
+    unfoldable: bool, site: str
+) -> None:
+    lanes = {"vec_lane_1"} if unfoldable else set()
+    sites = {fold_site_identity(_OWN_BLOCK_SITES[site])} if site != "none" else set()
+    if unfoldable and site == "kept":
+        with pytest.raises(exc.BackendUnsupported, match="own block left in the loop"):
+            _hoist_own_block(_OWN_BLOCK_LOOP, lanes, {"vec_lane_1": sites})
+        return
+    # As without a recorded site: left alone when unfoldable, else V-folded.
+    code = _hoist_own_block(_OWN_BLOCK_LOOP, lanes, {"vec_lane_1": sites})
+    assert code == _hoist_own_block(_OWN_BLOCK_LOOP, lanes, {})
+    assert ("_helion_vfold_acc" in code) == (not unfoldable)
+
+
+# The loop under a statement whose bodies the hoist does not walk: refused
+# there too, and left alone where the recorded site is another value's.
+_ENCLOSING = {
+    "while": ("while flag:\n{loop}\n    flag = False", "    "),
+    "try": ("try:\n{loop}\nexcept Exception:\n    pass", "    "),
+    "match": ("match flag:\n    case True:\n{loop}", "        "),
+}
+
+
+@pytest.mark.parametrize("site", ["kept", "same_shape_other_value"])
+@pytest.mark.parametrize("enclosing", list(_ENCLOSING))
+def test_an_own_block_loop_is_refused_wherever_it_stands(
+    enclosing: str, site: str
+) -> None:
+    template, indent = _ENCLOSING[enclosing]
+    loop = textwrap.indent(textwrap.dedent(_OWN_BLOCK_LOOP).strip(), indent)
+    src = template.format(loop=loop)
+    sites = {"vec_lane_1": {fold_site_identity(_OWN_BLOCK_SITES[site])}}
+    if site == "kept":
+        with pytest.raises(exc.BackendUnsupported, match="own block left in the loop"):
+            _hoist_own_block(src, {"vec_lane_1"}, sites)
+        return
+    code = _hoist_own_block(src, {"vec_lane_1"}, sites)
+    assert code == _hoist_own_block(src, {"vec_lane_1"}, {})
+    assert "_helion_vfold_acc" not in code
+
+
+def test_a_reduce_of_another_block_with_a_site_key_is_no_own_block_site() -> None:
+    """Two loops of one lane variable: the first, foldable, keeps its own
+    block's sum of ``v`` (the recorded site); the second, unfoldable, a sum
+    of the same shape of ``w`` over another block.  The second keeps no
+    site: the code is the code without one, the first loop V-folded."""
+    src = """
+    for vec_lane_1 in cutlass.range_constexpr(4):
+        v = cutlass.Float32(_v0[vec_lane_1])
+        s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=32))
+        acc = acc + s
+    for vec_lane_2 in cutlass.range_constexpr(4):
+        w = cutlass.Float32(_w0[vec_lane_2])
+        t = cutlass.Float32(cute.arch.warp_reduction_sum(w, threads_in_group=32))
+        (out.iterator + cutlass.Int32(lane_base + vec_lane_2)).store(t)
+    """
+    lanes = {"vec_lane_1": "lane_1", "vec_lane_2": "lane_1"}
+    sites = {"lane_1": {fold_site_identity(_OWN_BLOCK_SITES["kept"])}}
+    code = _hoist_own_block(src, {"vec_lane_2"}, sites, lanes)
+    assert code == _hoist_own_block(src, {"vec_lane_2"}, {}, lanes)
+    assert "_helion_vfold_acc" in code
+
+
+# A count updated inside the V-loop runs once per lane where the program
+# runs it once per tile: it stays the tile's extent, as it is judged against
+# the extents before the statement, and a partial combined with it is
+# refused.  Overwritten with a constant, it is no extent (accepted, as
+# before).
+_COUNT_UPDATED_IN_THE_LOOP = """
+for tile_offset_1 in range(0, 16, 16):
+    tile_end = cutlass.Int32(tile_offset_1 + 16)
+    weight = cutlass.Float32(tile_end - tile_offset_1)
+    for vec_lane_1 in cutlass.range_constexpr(4):
+        v = cutlass.Float32(_v0[vec_lane_1])
+        (out0.iterator + cutlass.Int32(lane_base + vec_lane_1)).store(cutlass.BFloat16(v))
+        s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=4))
+        {update}
+        mean_c = s / weight
+        acc = acc + mean_c
+        acc1 = acc1 + cutlass.Float32(cute.arch.warp_reduction_sum(v * v, threads_in_group=4))
+"""
+
+
+@pytest.mark.parametrize(
+    ("update", "refused"),
+    [
+        ("weight = weight * 2.0", True),
+        ("weight *= 2.0", True),
+        ("weight = cutlass.Float32(2.0)", False),
+    ],
+    ids=["assignment", "augmented", "constant"],
+)
+def test_a_count_updated_in_the_loop_stays_the_tiles_extent(
+    update: str, refused: bool
+) -> None:
+    src = _COUNT_UPDATED_IN_THE_LOOP.format(update=update)
+    if refused:
+        with pytest.raises(exc.BackendUnsupported, match=r"tile's extent \(weight\)"):
+            _hoist(src)
+    else:
+        assert "_helion_vfold_acc" not in _hoist(src)
+
+
+# A V-loop under a statement whose lists the hoist does not walk is neither
+# hoisted nor checked by the walk: it is checked where it stands, refused
+# where the check gives a reason and left as written where it does not.
+_LOOPS_LEFT_IN_PLACE = {
+    "per_element": (
+        "    s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=4))",
+        "    vals.append(v - s)",
+    ),
+    "carry": (
+        "    s = cutlass.Float32(cute.arch.warp_reduction_sum(v, threads_in_group=4))",
+        "    acc = acc + s",
+    ),
+}
+
+
+@pytest.mark.parametrize("loop", list(_LOOPS_LEFT_IN_PLACE))
+@pytest.mark.parametrize("enclosing", list(_ENCLOSING))
+def test_a_loop_the_walk_does_not_reach_is_checked(enclosing: str, loop: str) -> None:
+    template, indent = _ENCLOSING[enclosing]
+    lines = [
+        "for vec_lane_1 in cutlass.range_constexpr(4):",
+        "    v = cutlass.Float32(_v0[vec_lane_1])",
+        *_LOOPS_LEFT_IN_PLACE[loop],
+    ]
+    src = template.format(loop=textwrap.indent("\n".join(lines), indent))
+    if loop == "per_element":
+        with pytest.raises(
+            exc.BackendUnsupported, match="other than an assignment reads"
+        ):
+            _hoist(src)
+        return
+    code = _hoist(src)
+    assert code == ast.unparse(ast.parse(src)), code
 
 
 def test_a_partial_combined_with_the_tiles_extent_is_refused() -> None:

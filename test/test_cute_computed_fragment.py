@@ -7214,3 +7214,106 @@ def test_mutable_tensor_bound_native_replay(bound_use):
         torch.testing.assert_close(
             loop_tensor_bound(x, counts, bound_use), expected, rtol=0, atol=0
         )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _computed_operand_gather(x: torch.Tensor, squeezed: hl.constexpr):
+    """Gathers within tiled rows.  The index and the source read the tile's
+    index, or with ``squeezed`` the source comes through a squeeze."""
+    out = torch.empty_like(x)
+    for row in hl.tile(x.size(0)):
+        lane = hl.arange(x.size(1))[None, :]
+        if squeezed:
+            source = (x[row, :, None] * 3 + 1).squeeze(-1)
+            index = source.to(torch.int64) % x.size(1)
+        else:
+            source = x[row, :] + ((row.index[:, None] * 7 + lane * 5) % 11).to(x.dtype)
+            index = (lane * 3 + row.index[:, None]) % x.size(1)
+        out[row, :] = torch.gather(source, -1, index.to(torch.int64))
+    return out
+
+
+def _computed_operand_gather_expected(x, squeezed):
+    rows, width = x.shape
+    lane = torch.arange(width, device=x.device)[None, :]
+    row = torch.arange(rows, device=x.device)[:, None]
+    if squeezed:
+        source = x * 3 + 1
+        index = source.long() % width
+    else:
+        source = x + ((row * 7 + lane * 5) % 11).to(x.dtype)
+        index = ((lane * 3 + row) % width).expand(rows, width)
+    return torch.gather(source, -1, index)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "squeezed,tile", [(False, 1), (False, 4), (False, 8), (True, 4)]
+)
+def test_bounded_gather_of_computed_operands_over_tiled_rows(squeezed, tile):
+    """Over tiled rows the extents of a gather's operands are provable when
+    they read the tile's index or come through a squeeze: the gather is a
+    bounded-gather root, and a partial tile (seven rows in tiles of four or
+    eight) gathers its own rows."""
+    x = (torch.arange(7 * 8).reshape(7, 8) * 5 % 13 - 4).to(torch.int32)
+    with mock_cuda_unavailable(), _target(), forbid_native_compile():
+        bound = cpu_bind(_computed_operand_gather, (x, squeezed))
+        config = bound.config_spec.default_config()
+        config.config.update(block_sizes=[tile], cute_fragment_bounded_gather=True)
+        code = bound.to_code(config)
+    out = torch.full_like(x, -99)
+    _simulate_fragment_warp_reduction(
+        code, {"x": x}, {"out": out}, -(-x.size(0) // tile)
+    )
+    torch.testing.assert_close(
+        out, _computed_operand_gather_expected(x, squeezed), rtol=0, atol=0
+    )
+
+
+@skipUnlessCuteAvailable("requires CuTe DSL")
+@pytest.mark.parametrize("squeezed", [False, True])
+def test_bounded_gather_of_computed_operands_native_values(squeezed):
+    x = (torch.arange(7 * 8, device=DEVICE).reshape(7, 8) * 5 % 13 - 4).float()
+    _, actual = code_and_output(
+        _computed_operand_gather,
+        (x, squeezed),
+        block_sizes=[4],
+        cute_fragment_bounded_gather=True,
+    )
+    torch.testing.assert_close(
+        actual, _computed_operand_gather_expected(x, squeezed), rtol=0, atol=0
+    )
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _tile_scan(x: torch.Tensor, with_index: hl.constexpr):
+    """A scan along the tile of loaded values, with the tile's index added
+    or not."""
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        values = x[tile] * 2
+        if with_index:
+            values = values + tile.index.to(x.dtype)
+        out[tile] = torch.cumsum(values, dim=0)
+    return out
+
+
+@pytest.mark.cpu_only
+def test_scan_of_tile_index_values_takes_the_extent_of_loaded_values():
+    """A scan along the tile is bounded by the proved extent of its values
+    as well as by the tile.  Values that read the tile's index have that
+    extent now, so their scan prints the bound of loaded values (the same
+    number as the tile's own bound, which it printed before)."""
+    x = (torch.arange(37) * 3 % 7).float()
+    for with_index in (False, True):
+        with mock_cuda_unavailable(), _target(), forbid_native_compile():
+            bound = cpu_bind(_tile_scan, (x, with_index))
+            config = bound.config_spec.default_config()
+            config.config["block_sizes"] = [32]
+            code = bound.to_code(config)
+        assert "fragment_scan_index < min(min(32, 37 - tile_offset_0), 32)" in code
+        out = torch.full_like(x, -99)
+        _simulate_fragment_warp_reduction(code, {"x": x}, {"out": out}, 2)
+        values = x * 2 + (torch.arange(37) if with_index else 0)
+        expected = torch.cat([values[:32].cumsum(0), values[32:].cumsum(0)])
+        torch.testing.assert_close(out, expected, rtol=0, atol=0)

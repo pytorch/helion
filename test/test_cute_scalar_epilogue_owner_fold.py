@@ -107,6 +107,37 @@ def test_unproved_scalar_suffix_retains_all_receivers(mutation: str) -> None:
     assert "owner_only=" not in code
 
 
+@pytest.mark.parametrize(
+    ("bound", "one_variable", "folded"),
+    [
+        ("w", False, False),  # the spelling that the epilogue reads
+        ("w_1", True, False),  # another spelling of that variable
+        ("w_1", False, True),  # another variable
+    ],
+)
+def test_a_variable_bound_per_thread_is_no_uniform_input_under_any_spelling(
+    bound: str, one_variable: bool, folded: bool
+) -> None:
+    # The pass runs ahead of the final rename, where a variable that a branch
+    # or a loop joins has several names.  The epilogue reads ``w``, bound to
+    # a uniform value at the top; a branch ahead of the collective binds
+    # ``bound`` per thread.
+    original = scalar_epilogue.lower_scalar_epilogue
+
+    def change(body, fn, *args):
+        per_thread = "cutlass.Float32(cute.arch.thread_idx()[0])"
+        body.insert(0, ast.parse(f"if True:\n    {bound} = {per_thread}").body[0])
+        body.insert(0, ast.parse("w = cutlass.Float32(1.0)").body[0])
+        body.append(ast.parse("extra = w + cutlass.Float32(1.0)").body[0])
+        if one_variable:
+            fn.merge_variable_names("w", bound)
+        return original(body, fn, *args)
+
+    with patch.object(scalar_epilogue, "lower_scalar_epilogue", change):
+        code, _ = _program(columns=128256, config=_config())
+    assert ("owner_only=" in code) is folded
+
+
 def test_flag_requires_scalar_epilogue_proof_control() -> None:
     x = torch.empty((3, 32000), dtype=torch.bfloat16)
     with mock_cuda_unavailable(), _target(), forbid_native_compile():

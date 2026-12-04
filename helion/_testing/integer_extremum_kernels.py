@@ -213,6 +213,21 @@ def register_maxima_of_negated(
 
 
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def register_bool_extrema(
+    a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
+) -> torch.Tensor:
+    """Per row of three bool ``[rows, groups, width]`` tensors, the maximum
+    of ``c`` and the minimum of ``a`` and ``b`` with its groups swapped in
+    pairs: a register region over bool tensors."""
+    out = torch.empty_like(a)
+    for row in hl.grid(a.size(0)):
+        groups = hl.arange(a.size(1))[:, None]
+        peer = torch.gather(b[row, :, :], 0, (groups ^ 1).expand(-1, a.size(2)))
+        out[row, :, :] = torch.maximum(torch.minimum(a[row, :, :], peer), c[row, :, :])
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def register_minima_of_negated(
     a: torch.Tensor, b: torch.Tensor, c: torch.Tensor
 ) -> torch.Tensor:
@@ -224,4 +239,22 @@ def register_minima_of_negated(
         out[row, :, :] = torch.minimum(
             torch.minimum(-a[row, :, :], -peer), -c[row, :, :]
         )
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def bool_extrema(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """The six elementwise extrema of two bool vectors: ``torch.maximum``,
+    ``torch.minimum``, ``torch.fmax``, ``torch.fmin``, and a clamp from
+    below and from above by a tensor."""
+    out = torch.empty([6, x.size(0)], dtype=torch.bool, device=x.device)
+    for tile in hl.tile(x.size(0)):
+        a = x[tile]
+        b = y[tile]
+        out[0, tile] = torch.maximum(a, b)
+        out[1, tile] = torch.minimum(a, b)
+        out[2, tile] = torch.fmax(a, b)
+        out[3, tile] = torch.fmin(a, b)
+        out[4, tile] = torch.clamp(a, min=b)
+        out[5, tile] = torch.clamp(a, max=b)
     return out

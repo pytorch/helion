@@ -3,7 +3,8 @@
 Role: device-body pass.  ``split_lane_loop_reductions`` rewrites single-pass
 lane loops that contain ``_helion_lane_reduce`` markers into the two-pass
 accumulate / finalize / consume structure (register stash, register tile,
-lane-invariant tail, running sums, restored per-lane markers);
+lane-invariant tail, running sums, restored per-lane markers; the stores a
+row needs complete ahead of its tail in the accumulate pass);
 ``interchange_lane_outside_serial_reductions`` turns a ``for LANE: for MB``
 nest whose serial loop carries markers into the accumulator / reduction nest
 pair; ``sink_lane_loops_into_uniform_branches`` and ``_lift_lane_invariant_if``
@@ -37,6 +38,7 @@ from ...compile_environment import CompileEnvironment
 from ...device_function import DeviceFunction
 from ...host_function import NoCurrentFunction
 from ...tile_strategy import _clone_lane_loop_with_body
+from ...tile_strategy import _current_uniform_comparison
 from .._ast_pass_utils import _CHUNK_REDUCTION_HELPERS
 from .._ast_pass_utils import _FOLD_DOT_HELPER
 from .._ast_pass_utils import _backward_slice
@@ -48,6 +50,8 @@ from .._ast_pass_utils import assigned_name
 from .._ast_pass_utils import call_path_str
 from .._ast_pass_utils import deep_clone
 from .._ast_pass_utils import exposed_reads
+from .._ast_pass_utils import loop_target_names
+from .._ast_pass_utils import names_stored_or_deleted
 from .._ast_pass_utils import names_written
 from .._ast_pass_utils import resolve_alias
 from .._ast_pass_utils import tensor_roots_may_alias
@@ -55,11 +59,13 @@ from ..passes.pipeline import _reload_modes
 from ..persistent_branch_vec import _binding_write_roots
 from ..register_tile_admission import RegisterTileOptions
 from ..register_tile_admission import RegisterTileUnsupported
+from .barriers import is_barrier
 from .markers import _CUTE_THREAD_VARYING_INTRINSICS
 from .markers import _CUTE_UNIFORM_GLOBAL_NAMES
 from .markers import _HELION_LANE_REDUCE_MARKER
 from .markers import HELION_FINALIZED
 from .markers import HELION_LANE_CARRY_ATTR
+from .markers import HELION_LANE_KEPT_ATTR
 from .markers import HELION_LANE_SPLIT_ATTR
 from .markers import HELION_VECTOR_REDUCTION_OWNER_ATTR
 from .markers import NESTED_OWNER_REFUSAL
@@ -79,16 +85,19 @@ from .owner_guards import _guard_stmt_with_owner
 from .owner_guards import _has_impure_inline_asm
 from .owner_guards import _has_observable_memory_write
 from .owner_guards import _has_side_effect
+from .owner_guards import _is_isolated_store_statement
 from .owner_guards import _is_persistent_branch_vec_store
 from .owner_guards import _is_proven_uniform_name
 from .owner_guards import _lane_reduction_owner_exprs_for_statement
 from .owner_guards import _loop_body_scalar_definitions
 from .owner_guards import _loop_invariant_scalar_definitions
+from .owner_guards import _memory_write_calls
 from .owner_guards import _statement_provenance_before
 from .owner_guards import _update_proven_uniform_names
 from .owner_guards import _update_scalar_definitions
 from .owner_guards import _update_thread_axis_names
 from .owner_guards import _validated_idempotent_store
+from .placement import pin_atomics_left_in_lane_loops
 from .statements import _analyze
 from .statements import _depends
 from .statements import _is_device_loop
@@ -136,8 +145,6 @@ def split_lane_loop_reductions(
     """
     if not any(_find_lane_reduce_call(stmt) is not None for stmt in body):
         return body
-    from .placement import pin_atomics_left_in_lane_loops
-
     result = _split_lane_loop_reductions(
         body,
         uniform_names=uniform_names,
@@ -149,6 +156,9 @@ def split_lane_loop_reductions(
         running_sums=running_sums,
         register_tile_options=register_tile_options,
         cta_uniform=cta_uniform,
+        # Every thread of the block runs the body, unless the caller places
+        # the result under a condition of its own.
+        every_thread_names=set(uniform_names or ()) if cta_uniform else None,
     )
     pin_atomics_left_in_lane_loops(result)
     return result
@@ -166,17 +176,29 @@ def _split_lane_loop_reductions(
     running_sums: set[str] | None = None,
     register_tile_options: RegisterTileOptions | None = None,
     cta_uniform: bool = True,
+    every_thread_names: set[str] | None = None,
 ) -> list[ast.AST]:
+    """``split_lane_loop_reductions`` for one statement list.
+
+    ``every_thread_names`` is None unless every thread of the block is
+    proven to run ``body``, each statement the same number of times
+    (:func:`_every_thread_names_within`); it then holds the names proven
+    uniform on every such run.
+    """
     if not any(_find_lane_reduce_call(stmt) is not None for stmt in body):
         return body
 
     # A preceding conditional exit can remove CTA participants even when the
     # snapshot itself is not nested under that condition.
-    cta_uniform = cta_uniform and not any(
+    exits = any(
         isinstance(node, (ast.Break, ast.Continue, ast.Return))
         for stmt in body
         for node in ast.walk(stmt)
     )
+    cta_uniform = cta_uniform and not exits
+    proven_every_thread: set[str] | None = None
+    if every_thread_names is not None and not exits:
+        proven_every_thread = {*_CUTE_UNIFORM_GLOBAL_NAMES, *every_thread_names}
 
     proven_uniform = set(_CUTE_UNIFORM_GLOBAL_NAMES)
     if uniform_names is not None:
@@ -197,9 +219,12 @@ def _split_lane_loop_reductions(
                 running_sums or set(),
                 register_tile_options,
                 cta_uniform,
+                proven_every_thread,
             )
         )
-        _update_proven_uniform_names(stmt, proven_uniform)
+        _update_proven_uniform_names(stmt, proven_uniform, rename_groups)
+        if proven_every_thread is not None:
+            _update_proven_uniform_names(stmt, proven_every_thread, rename_groups)
         _update_thread_axis_names(stmt, proven_thread_axes, proven_scalar_definitions)
         _update_scalar_definitions(stmt, proven_scalar_definitions, rename_groups)
     return new_body
@@ -216,6 +241,7 @@ def _split_stmt_lane_reductions(
     running_sums: set[str] | None = None,
     register_tile_options: RegisterTileOptions | None = None,
     cta_uniform: bool = True,
+    every_thread_names: set[str] | None = None,
 ) -> list[ast.AST]:
     # Recurse into any statement-list-bearing fields first so nested lane
     # loops are rewritten before the enclosing one.
@@ -226,6 +252,9 @@ def _split_stmt_lane_reductions(
         stmt, scalar_definitions, rename_groups
     )
     child_uniform = cta_uniform and _uniform_lane_scope(stmt, uniform_names)
+    child_every_thread = _every_thread_names_within(
+        stmt, every_thread_names, rename_groups
+    )
     child_names = set(uniform_names)
     for field in ("body", "orelse", "finalbody"):
         old = getattr(stmt, field, None)
@@ -246,6 +275,7 @@ def _split_stmt_lane_reductions(
                     running_sums=running_sums,
                     register_tile_options=register_tile_options,
                     cta_uniform=child_uniform,
+                    every_thread_names=child_every_thread,
                 ),
             )
     lane_var = getattr(stmt, HELION_LANE_LOOP_VAR_ATTR, None)
@@ -268,6 +298,7 @@ def _split_stmt_lane_reductions(
         running_sums,
         register_tile_options,
         cta_uniform,
+        every_thread_names,
     )
 
 
@@ -443,7 +474,50 @@ def _lane_invariant_tail_after_consume(
     is the lane-loop distribution's (``cute/lane_loops/statements.py``):
     register and tensor dependencies, with unknown effects and non-relaxed
     atomics ordered against every memory access.
+
+    This is the dependent-reduction split's call
+    (``_split_dependent_lane_reductions``), which rejects every such
+    statement.  The single-level split (``_split_one_lane_loop``) reads the
+    same order through :func:`_lane_invariant_tail_order` and first tries to
+    run the stores the statement follows in its accumulate pass
+    (:func:`_stores_for_accumulate_pass`).
     """
+    after, conflict = _lane_invariant_tail_order(
+        statements,
+        invariant=invariant,
+        accumulated=accumulated,
+        consumed=consumed,
+        rename_groups=rename_groups,
+    )
+    if conflict is not None:
+        raise exc.BackendUnsupported("cute", conflict.reason)
+    return after
+
+
+@dataclasses.dataclass(frozen=True)
+class _TailConflict:
+    """A lane-invariant statement the body orders after some statements of
+    the consume pass and before others: beside a consume pass that holds
+    them all it has no position.  ``followed`` are the positions of the
+    consume-pass statements it must follow, directly or through the
+    lane-invariant statements between them and it."""
+
+    reason: str
+    followed: frozenset[int]
+
+
+def _lane_invariant_tail_order(
+    statements: list[ast.AST],
+    *,
+    invariant: set[int],
+    accumulated: set[int],
+    consumed: set[int],
+    rename_groups: dict[str, str],
+) -> tuple[set[int], _TailConflict | None]:
+    """:func:`_lane_invariant_tail_after_consume`, with the first statement
+    ordered between two statements of the consume pass returned
+    (``_TailConflict``) instead of raised: the single-level split may still
+    give it a position (:func:`_stores_for_accumulate_pass`)."""
     analyzed = {
         index: _analyze(index, statements[index], rename_groups)
         for index in invariant | accumulated | consumed
@@ -459,7 +533,9 @@ def _lane_invariant_tail_after_consume(
     for statement in analyzed.values():
         if statement.pinned:
             statement.touched = (statement.reads | statement.writes) & defined
-    after: set[int] = set()
+    # Per statement that follows the consume pass, the consume-pass statements
+    # that put it there.
+    after: dict[int, frozenset[int]] = {}
     for index in sorted(invariant):
         statement = analyzed[index]
         source = ast.unparse(statements[index]).partition("\n")[0]
@@ -475,23 +551,181 @@ def _lane_invariant_tail_after_consume(
                 "a lane-invariant statement is ordered before the accumulate pass "
                 f"of a lane reduction: {source}",
             )
-        follows = any(
-            _depends(analyzed[earlier], statement)
-            for earlier in consumed | after
-            if earlier < index
+        followed = frozenset(
+            earlier
+            for earlier in consumed
+            if earlier < index and _depends(analyzed[earlier], statement)
+        ).union(
+            *(
+                blamed
+                for earlier, blamed in after.items()
+                if earlier < index and _depends(analyzed[earlier], statement)
+            )
         )
         precedes = any(
             _depends(statement, analyzed[later]) for later in consumed if later > index
         )
-        if follows and precedes:
-            raise exc.BackendUnsupported(
-                "cute",
+        if followed and precedes:
+            return set(after), _TailConflict(
                 "a lane-invariant statement is ordered between per-lane statements "
                 f"of a lane reduction's consume pass: {source}",
+                followed,
             )
-        if follows:
-            after.add(index)
-    return after
+        if followed:
+            after[index] = followed
+    return set(after), None
+
+
+def _canonical_names(
+    names: Iterable[str], rename_groups: Mapping[str, str]
+) -> set[str]:
+    """``names`` under the spelling their rename groups share."""
+    return {rename_groups.get(name, name) for name in names}
+
+
+def _is_isolated_plain_store(stmt: ast.AST) -> bool:
+    """Whether ``stmt`` is one plain store and nothing else: ``PTR.store(V)``
+    or the vector marker of one, possibly under masks (``if``s without
+    another statement).  It binds no name, and an atomic is none."""
+    writes = _memory_write_calls(stmt)
+    if len(writes) != 1:
+        return False
+    (store,) = writes
+    plain = (
+        isinstance(store.func, ast.Attribute)
+        and store.func.attr == "store"
+        and len(store.args) == 1
+    ) or _is_persistent_branch_vec_store(store)
+    return plain and _is_isolated_store_statement(stmt, store)
+
+
+def _stores_for_accumulate_pass(
+    body: list[ast.AST],
+    followed: Collection[int],
+    *,
+    accumulate: Collection[int],
+    marker_indices: Collection[int],
+    rename_groups: Mapping[str, str],
+    proven_disjoint_tensor_pairs: Collection[frozenset[str]],
+) -> tuple[set[int], set[int]] | None:
+    """The per-lane stores among ``followed`` that the accumulate pass may
+    issue and the producers of their operands, as indices into ``body``;
+    None when one of those stores has to stay in the consume pass, or when
+    ``followed`` holds none.
+
+    A lane split runs every per-lane statement with a side effect in its
+    consume pass, behind the reductions.  A lane-invariant statement that the
+    body orders after such a store and before a later per-lane statement
+    (the barrier ahead of a load of what was stored, a store into the stored
+    row) then has no position (``_TailConflict``).  A store that reads no
+    reduction of the loop does not need the consume pass: issued by the
+    accumulate pass, beside the producers of its operands (which that pass
+    can run: no reduction among them, no side effect, nothing that cannot
+    run twice), it is complete for every lane ahead of the statements
+    between the passes, where the body orders it.
+
+    The move puts the store ahead of every statement the accumulate pass
+    runs (lane by lane, the pass interleaves the store with them) and of
+    every statement that precedes it in the body and stays behind.  So a
+    store moves only when none of those can see it: none touches a tensor
+    that may alias one the store names (two names alias unless proven
+    disjoint), none has effects the pass cannot see, and none is a
+    non-relaxed atomic, which fences every memory access.  The statements
+    that follow the store in the body and run behind the accumulate pass
+    keep their order to it, and stores that move together keep the order the
+    consume pass gave them.  A producer the pass did not run before moves
+    with its store, ahead of the statements that precede it and stay behind:
+    none of those may write a tensor it reads.  The comparison of an
+    ``hl.rand`` draw is a register computation of its operands here, as for
+    the lane-loop distribution (``read_placeholders``); the loop's own
+    reductions are not looked at, since the split replaces them.
+    """
+    comparison = _current_uniform_comparison()
+    comparisons = frozenset(
+        id(node)
+        for statement in body
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == comparison
+    )
+    analyzed = {
+        index: _analyze(index, statement, rename_groups, reduces=comparisons)
+        for index, statement in enumerate(body)
+        if index not in marker_indices
+    }
+    stores: set[int] = set()
+    producers: set[int] = set()
+    for index in sorted(followed):
+        if not analyzed[index].tensors_written:
+            # A load or a register statement: it leaves the consume pass with
+            # the stores that read it, or stays and keeps the order it has.
+            continue
+        if analyzed[index].pinned or not _is_isolated_plain_store(body[index]):
+            return None
+        operands, _written = _backward_slice(
+            body[:index], set(ReadWrites.from_ast(body[index]).reads), rename_groups
+        )
+        if any(
+            producer in marker_indices
+            or _contains_unduplicatable_op(body[producer])
+            or _has_side_effect(body[producer])
+            for producer in operands
+        ):
+            return None
+        stores.add(index)
+        producers.update(operands)
+    if not stores:
+        return None
+    ahead_of = {*accumulate, *producers}
+    for index in stores:
+        store = analyzed[index]
+        for other, statement in analyzed.items():
+            if other in stores or not (other < index or other in ahead_of):
+                continue
+            if (
+                statement.pinned
+                or statement.fence
+                or tensor_roots_may_alias(
+                    frozenset(statement.tensors),
+                    frozenset(store.tensors),
+                    proven_disjoint_tensor_pairs,
+                )
+            ):
+                return None
+    # A producer that joins the pass with its store moves ahead of the
+    # statements that precede it and stay behind, the loop's reductions
+    # among them (the pass adds them up behind its other statements): none
+    # may write a tensor it reads, and none may read or bind a name it binds
+    # (``twice = twice + 1`` between the reduction of ``twice`` and the
+    # store).  Nor may a store the pass already issues (one an earlier
+    # conflict moved) write a tensor it reads: the producer runs beside it
+    # lane by lane, or once ahead of the whole pass.
+    effects = [ReadWrites.from_ast(statement) for statement in body]
+    for index in producers.difference(accumulate):
+        producer = analyzed[index]
+        bound = _canonical_names(effects[index].writes, rename_groups)
+        if any(
+            bound
+            & _canonical_names(
+                {*effects[other].reads, *effects[other].writes}, rename_groups
+            )
+            for other in range(index)
+            if other not in ahead_of and other not in stores
+        ):
+            return None
+        if any(
+            tensor_roots_may_alias(
+                frozenset(statement.tensors_written),
+                frozenset(producer.tensors),
+                proven_disjoint_tensor_pairs,
+            )
+            for other, statement in analyzed.items()
+            if other not in stores
+            and (other in accumulate or (other < index and other not in producers))
+        ):
+            return None
+    return stores, producers
 
 
 def _uniform_lane_scope(stmt: ast.AST, uniform_names: set[str]) -> bool:
@@ -509,6 +743,77 @@ def _uniform_lane_scope(stmt: ast.AST, uniform_names: set[str]) -> bool:
     # An enclosing lane has unsnapshotted elements; a device loop needs a
     # separate backedge memory-order proof. Neither enters this bounded path.
     return False
+
+
+# What the iterator of a loop every thread runs alike may call.
+_UNIFORM_ITERATOR_CALLS = frozenset(
+    {"range", "cutlass.range", "cutlass.range_constexpr", "cutlass.Int32", "int"}
+)
+
+
+def _every_thread_scope(stmt: ast.AST, uniform_names: set[str]) -> bool:
+    """Whether every thread of the block that reaches ``stmt`` is proven to
+    run the statements of its body, each the same number of times, so that a
+    barrier among them is reached by all of them together.
+
+    True for a branch whose test is proven the same on every thread
+    (:func:`_uniform_lane_scope`) and for a ``for`` over a range of values
+    proven the same on every thread: a lane loop, or a device loop whose
+    bounds are plain uniform values.  A ``while``, a loop whose bounds a
+    thread loads (the rows of a jagged tile) and a branch on a per-thread
+    value are not, and neither is a loop whose uniform bounds this proof
+    does not follow (the grid loops of the persistent pid types: a bound
+    clamped in a branch, an iterator that reads the block's index).
+    """
+    if isinstance(stmt, ast.If):
+        return _uniform_lane_scope(stmt, uniform_names)
+    if isinstance(stmt, ast.For) and not stmt.orelse:
+        return all(
+            call_path_str(node.func) in _UNIFORM_ITERATOR_CALLS
+            for node in ast.walk(stmt.iter)
+            if isinstance(node, ast.Call)
+        ) and all(
+            _is_proven_uniform_name(name, uniform_names)
+            for name in ReadWrites.from_ast(stmt.iter).reads
+        )
+    return False
+
+
+def _every_thread_names_within(
+    stmt: ast.AST,
+    every_thread_names: set[str] | None,
+    rename_groups: Mapping[str, str],
+) -> set[str] | None:
+    """The names proven uniform at the top of the statement lists of
+    ``stmt``, for the proof that every thread runs them alike; None when
+    that is not proven for ``stmt`` itself (``every_thread_names`` is None)
+    or for its lists (:func:`_every_thread_scope`).
+
+    A name a loop assigns holds, at the top of a later iteration, what the
+    iteration before bound, which may differ between the threads although
+    the name was uniform when the loop began (``flag = True`` ahead of a
+    loop that ends in ``flag = thread < 32``).  Such names, under any
+    spelling of their rename group, are not uniform at the top of the
+    loop's body: the walk through the body proves them again where the
+    iteration assigns them.
+    """
+    if every_thread_names is None or not _every_thread_scope(stmt, every_thread_names):
+        return None
+    if not isinstance(stmt, ast.For):
+        return set(every_thread_names)
+    assigned = _canonical_names(
+        {
+            *ReadWrites.from_ast(stmt).writes,
+            *names_stored_or_deleted(stmt),
+            *(name.id for name in loop_target_names(stmt)),
+        },
+        rename_groups,
+    )
+    return {
+        name
+        for name in every_thread_names
+        if rename_groups.get(name, name) not in assigned
+    }
 
 
 def _split_impure_producer(
@@ -786,6 +1091,7 @@ def _split_one_lane_loop(
     running_sums: set[str] | None = None,
     register_tile_options: RegisterTileOptions | None = None,
     cta_uniform: bool = True,
+    every_thread_names: set[str] | None = None,
 ) -> list[ast.AST]:
     from ...ast_read_writes import ReadWrites
 
@@ -864,6 +1170,7 @@ def _split_one_lane_loop(
                 running_sums=running_sums,
                 register_tile_options=register_tile_options,
                 cta_uniform=cta_uniform,
+                every_thread_names=every_thread_names,
             )
         if register_tile_failure is not None:
             # ``generate_ast`` regenerates the kernel with the rolled lane
@@ -1241,7 +1548,9 @@ def _split_one_lane_loop(
     # [32, 16, 128, 128] attention-mask softmax backward (GB300).  Only
     # loads and pure computations move, and no access of the loop can change
     # what they read: the accumulate pass stores only into tensors that no
-    # other access of the loop touches (_accumulate_pass_stores()).  A float value
+    # other access of the loop touches (_accumulate_pass_stores()), or, where
+    # the split issues stores in it further down, into no tensor a statement
+    # of the pass touches (``_stores_for_accumulate_pass``).  A float value
     # moved out of the loop can let LLVM contract the loop's multiply-adds
     # differently (hoist_lane_invariant_loads moves integers only, to keep
     # every result bit for bit), so the move is the register mode's, which
@@ -1299,7 +1608,10 @@ def _split_one_lane_loop(
     # write). Pure lane-varying producers that fed only the (now-removed)
     # reduction markers are dropped.  A lane-invariant statement runs between
     # the two loops unless the consume loop's accesses order it after them
-    # (``_lane_invariant_tail_after_consume``).
+    # (``_lane_invariant_tail_order``).  A store that reads no reduction
+    # runs in the first loop instead when a lane-invariant statement has to
+    # stand between it and a later lane-varying one
+    # (``_stores_for_accumulate_pass``).
     lane_varying_names = _lane_varying_names(phase2_body, lane_var, rename_groups)
 
     def is_lane_varying(stmt: ast.AST) -> bool:
@@ -1324,21 +1636,92 @@ def _split_one_lane_loop(
                 "cute", "certified lane running sum has a non-invariant consumer"
             )
 
-    keep_indices = _live_phase2_indices(phase2_body)
-    varying_indices = {
-        i
-        for i, s in enumerate(phase2_body)
-        if is_lane_varying(s) or phase2_indices[i] in consume_carry_indices
-    }
-    after_consume = _lane_invariant_tail_after_consume(
-        phase2_body,
-        invariant=set(range(len(phase2_body))) - varying_indices,
-        accumulated={
-            i for i, index in enumerate(phase2_indices) if index in phase1_index_set
-        },
-        consumed=varying_indices & keep_indices,
-        rename_groups=rename_groups,
-    )
+    # A lane-invariant statement ordered between two statements of the
+    # consume pass has no position beside it.  The per-lane stores it follows
+    # leave that pass for the accumulate pass where they may
+    # (``_stores_for_accumulate_pass``), and the rest is classified again:
+    # every round moves a store, and the order that remains unresolved
+    # declines the split as before.  The two other layouts of the accumulate
+    # pass (a certified running sum, the hand-backs of lane carries) keep
+    # their statements as they are.
+    accumulate_stores: set[int] = set()
+    while True:
+        keep_indices = _live_phase2_indices(phase2_body)
+        varying_indices = {
+            i
+            for i, s in enumerate(phase2_body)
+            if is_lane_varying(s) or phase2_indices[i] in consume_carry_indices
+        }
+        after_consume, conflict = _lane_invariant_tail_order(
+            phase2_body,
+            invariant=set(range(len(phase2_body))) - varying_indices,
+            accumulated={
+                i for i, index in enumerate(phase2_indices) if index in phase1_index_set
+            },
+            consumed=varying_indices & keep_indices,
+            rename_groups=rename_groups,
+        )
+        if conflict is None:
+            break
+        moved = (
+            _stores_for_accumulate_pass(
+                body,
+                {phase2_indices[position] for position in conflict.followed},
+                accumulate=phase1_index_set,
+                marker_indices=marker_indices,
+                rename_groups=rename_groups,
+                proven_disjoint_tensor_pairs=proven_disjoint_tensor_pairs,
+            )
+            if running_sum is None and not carry_indices
+            else None
+        )
+        if moved is None:
+            raise exc.BackendUnsupported("cute", conflict.reason)
+        stores, producers = moved
+        accumulate_stores |= stores
+        phase1_index_set |= stores | producers
+        phase2_indices = [
+            index for index in phase2_indices if index not in accumulate_stores
+        ]
+        phase2_body = [body[index] for index in phase2_indices]
+
+    # The producers of an accumulate pass that issues stores run once ahead
+    # of it where they read no lane, whatever the reload mode
+    # (``_lane_invariant_producers``, asked again for the pass as it stands
+    # now, with the producers that joined it beside a store): beside the
+    # stores LLVM keeps their loads in the loop, and with the loads
+    # everything computed from them (a second draw of the row's first
+    # element, once per lane).  They read nothing the pass writes
+    # (``_stores_for_accumulate_pass``), so every lane computed the value
+    # they compute there, and the copy between the passes is dropped.  (The
+    # split of such a loop was declined before: it has no earlier code whose
+    # float contractions the move could change.)  A pass without stores
+    # keeps its producers per lane unless the config reloads in registers.
+    if accumulate_stores:
+        hoisted_indices = _lane_invariant_producers(
+            body, sorted(phase1_index_set - accumulate_stores), lane_var, rename_groups
+        )
+        issued: dict[int, ast.AST] = {}
+        for index in accumulate_stores:
+            store = body[index]
+            owner_exprs = _lane_reduction_owner_exprs_for_statement(
+                store,
+                markers,
+                marker_dependencies,
+                thread_axes_before.get(id(store), thread_axis_names),
+                scalar_defs_before.get(id(store), {}),
+            )
+            issued[index] = (
+                _guard_stmt_with_owner(store, owner_exprs) if owner_exprs else store
+            )
+        accumulate_body = [
+            *(
+                issued.get(index, body[index])
+                for index in sorted(phase1_index_set - hoisted_indices)
+            ),
+            *(marker_updates[marker_index] for marker_index, _ in markers),
+        ]
+
     lane_invariant_tail: list[ast.AST] = []
     lane_invariant_after_consume: list[ast.AST] = []
     lane_varying_tail: list[ast.AST] = []
@@ -1346,8 +1729,27 @@ def _split_one_lane_loop(
     # an owner guard, for _stash_lane_frontier().
     varying_tail_indices: list[int] = []
     guarded = False
+    unrolled_row = _walks_an_unrolled_masked_row(lane_var)
     for i, s in enumerate(phase2_body):
         if i in varying_indices and i not in keep_indices:
+            continue
+        if i not in varying_indices and is_barrier(s) and not unrolled_row:
+            # The barrier between a store of one pass and a load of the
+            # next: it runs once, between the passes, and every thread of
+            # the block has to reach it, so it takes no owner guard.  (Not
+            # in an unrolled masked row: there the barrier is guarded and
+            # refused, and the row rolls into chunks,
+            # ``_walks_an_unrolled_masked_row``.)
+            if every_thread_names is None:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    "a barrier between the passes of a lane reduction is not "
+                    "proven to be reached by every thread of the block",
+                )
+            if i in after_consume:
+                lane_invariant_after_consume.append(s)
+            else:
+                lane_invariant_tail.append(s)
             continue
         # Thread-private carry hand-backs (``next.append(v)``) from
         # ``_lane_carry_nest`` that read a lane reduction stay in the consume
@@ -1478,6 +1880,22 @@ def accumulate_store_sites(device_ir: DeviceIR) -> bool:
         ):
             return True
     return False
+
+
+def _walks_an_unrolled_masked_row(lane_var: str) -> bool:
+    """Whether ``lane_var`` walks the lanes of an unrolled masked row
+    (``CutePersistentReductionEmitter._plan_unrolled_masked_row``).
+
+    A barrier between the passes of such a row keeps its owner guard, which
+    cannot predicate it: the config is refused and normalization's chunked
+    row is rendered instead
+    (``ConfigSpec.warn_wide_persistent_rows_refused``).  The unrolled form
+    with the barrier between the passes has not been run on a device."""
+    try:
+        lanes = DeviceFunction.current().cute_state.lanes
+    except NoCurrentFunction:
+        return False
+    return lane_var in lanes.unrolled_masked_row_lanes
 
 
 def _accumulate_stores_enabled() -> bool:
@@ -2227,7 +2645,7 @@ def sink_lane_loops_into_uniform_branches(
                     # own guard (an ``elif`` chain).
                     emitted = visit(sunk, set(uniform))
             for statement in emitted:
-                _update_proven_uniform_names(statement, uniform)
+                _update_proven_uniform_names(statement, uniform, rename_groups)
             result.extend(emitted)
         return result
 
@@ -3558,7 +3976,10 @@ def _restore_lane_markers(
     """Lower a lane loop the two-pass split declined, keeping it whole.
 
     The per-lane restore (:func:`_restore_per_lane_markers`) is complete when
-    every strided marker's result feeds a lane carry.  Otherwise the compiler
+    every strided marker's result feeds a lane carry; the loop it keeps is
+    marked (``HELION_LANE_KEPT_ATTR``), and what else it repeats once per
+    lane is checked after the split (``placement.place_kept_lane_loops``:
+    the consumers of the markers are all this proof looks at).  Otherwise the compiler
     supplies the carry itself: each lane's share is totalled across the lanes
     and the lane-invariant tail consuming the results runs once after the
     loop (:func:`_rereduce_restored_lane_markers`).  A body that needs a
@@ -3576,7 +3997,13 @@ def _restore_lane_markers(
         )
         for _, marker in markers
     ):
-        return [_restore_per_lane_markers(loop, markers, rename_groups)]
+        kept = _restore_per_lane_markers(loop, markers, rename_groups)
+        setattr(
+            kept,
+            HELION_LANE_KEPT_ATTR,
+            frozenset(marker.result_var for _, marker in markers),
+        )
+        return [kept]
     rereduced = _rereduce_restored_lane_markers(
         loop,
         lane_var,
@@ -5356,6 +5783,11 @@ def _interchange_one_lane_loop(
         # any other owned marker denotes a full reduction over the lane that
         # a raw per-lane input cannot complete and declines loudly.
         _restore_per_lane_markers(mb_loop, markers, lane_var=lane_var)
+        setattr(
+            loop,
+            HELION_LANE_KEPT_ATTR,
+            frozenset(marker.result_var for _, marker in markers),
+        )
         return [loop]
 
     # Nest B computes each marker from its own lane's input, a partial value

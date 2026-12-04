@@ -743,6 +743,7 @@ def _hoist_warp_reduce_from_vloop(s: _DeviceBodyState) -> None:
         tensors=KernelTensors(
             s.ctx.tensor_arg_names, frozenset(s.ctx.proven_disjoint_tensor_pairs)
         ),
+        own_block_sites=s.fn.cute_state.lanes.lane_fold_site_identities,
     )
 
 

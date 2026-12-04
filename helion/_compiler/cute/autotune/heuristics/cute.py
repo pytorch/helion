@@ -1686,7 +1686,11 @@ def lane_rows_stay_in_registers(env: CompileEnvironment, device_ir: DeviceIR) ->
     it), so a kernel that needs one is refused in that layout where its
     rolled rows, which walk the row trip by trip, compile.  The barrier
     analysis reads the generated statements; this reads the device IR and
-    fails closed.  It holds when the kernel has a rollable reduction, every
+    fails closed: the one barrier the lane split does place, between its
+    passes, for a stored row that reads no reduction and is read back
+    (``_stores_for_accumulate_pass``), is not told apart here, and such a
+    kernel keeps its rows rolled although that layout compiles.  It holds
+    when the kernel has a rollable reduction, every
     storage the kernel writes is touched by atomics alone (the barrier
     analysis orders no two atomics) or by one store of the grid body and
     nothing else, and every tensor the kernel writes is proven apart from

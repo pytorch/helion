@@ -22,6 +22,9 @@ from .reduce_call import ONLINE_PAIR_REDUCES
 from .reduce_call import ReduceScope
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from collections.abc import Mapping
+
     from ..device_function import DeviceFunction
 
 
@@ -101,6 +104,22 @@ def _uniform(expr: ast.AST, names: set[str], cluster: int) -> bool:
     return True
 
 
+def _leave_unproven(
+    names: Iterable[str], uniform: set[str], rename_groups: Mapping[str, str]
+) -> None:
+    """Take the variables that ``names`` spell out of ``uniform``.
+
+    This pass runs ahead of the final rename, where a variable that a branch
+    or a loop joins has several names (``DeviceFunction.variable_renames``
+    maps each to one of them).  A statement that binds one spelling per
+    thread leaves no spelling of that variable the same on every thread.
+    """
+    written = {rename_groups.get(name, name) for name in names}
+    uniform.difference_update(
+        [name for name in uniform if rename_groups.get(name, name) in written]
+    )
+
+
 def _scalar_suffix(
     statements: list[ast.stmt], uniform: set[str], cluster: int
 ) -> list[ast.Call] | None:
@@ -156,6 +175,7 @@ def lower_scalar_epilogue(
     if last + 1 == len(body):
         return body
     cluster = fn.cute_state.lanes.simt_cluster_n
+    rename_groups = fn.variable_renames()
     uniform = {argument.name for argument in fn.arguments} | set(constexpr_values or {})
     for statement in body[: last + 1]:
         if _whole_collective(statement, threads) is not None:
@@ -167,12 +187,16 @@ def lower_scalar_epilogue(
             if _uniform(statement.value, uniform, cluster):
                 uniform.update(_targets(statement))
             else:
-                uniform.difference_update(_targets(statement))
+                _leave_unproven(_targets(statement), uniform, rename_groups)
         else:
-            uniform.difference_update(
-                node.id
-                for node in ast.walk(statement)
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            _leave_unproven(
+                (
+                    node.id
+                    for node in ast.walk(statement)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                ),
+                uniform,
+                rename_groups,
             )
     suffix = body[last + 1 :]
     stores = _scalar_suffix(suffix, uniform.copy(), cluster)
