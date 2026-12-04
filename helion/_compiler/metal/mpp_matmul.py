@@ -7480,7 +7480,13 @@ def _variant_names(stmts: list[ast.stmt], lane: str, coop: set[str]) -> set[str]
     return variant
 
 
-def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] | None:
+def _sink_lane_loop(
+    loop: ast.For,
+    lane: str,
+    coop: set[str],
+    staging: list[ast.For] | None = None,
+    stage_ahead: bool = True,
+) -> list[ast.stmt] | None:
     """Move a lane loop into the one device loop of its body that holds the
     cooperative statements (a ``:`` dim's lanes around a kernel's whole
     body, whose K loop holds the ops), the jam's order with each copy rolled
@@ -7490,11 +7496,15 @@ def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] 
     device loop run once when they read no lane-variant name; a lane-variant
     one must be an assignment the lane loops that need it can repeat
     (:func:`_repeatable`), which doesn't read its target nor a name a
-    statement after it assigns, so each copy reads the values it read.  The
-    statements after it run once, or in a lane loop of their own when they
-    read only the lane and such repeated names that neither the device loop
-    nor a statement after it assigns again.  None (the jam takes the loop)
-    when another device loop holds an op or a lane-variant statement is
+    statement after it assigns, so each copy reads the values it read, or
+    the staging write of an operand's tile staged once before the loop, as
+    attention's q is (:func:`_sinkable_stage`), where ``stage_ahead``: those
+    run in a lane loop of their own ahead of the device loop, appended to
+    ``staging``, which the splice deals over the threads.  The statements
+    after it run once, or in a lane loop of their own when they read only
+    the lane and such repeated names that neither the device loop nor a
+    statement after it assigns again.  None (the jam takes the loop) when
+    another device loop holds an op or a lane-variant statement is
     cooperative, when the device loop carries a lane-variant name from one
     iteration to the next, which one register can't hold per lane, or when a
     statement after it reads a lane-variant value the loop assigns.
@@ -7523,9 +7533,15 @@ def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] 
     pure: list[ast.stmt] = []
     pure_names: set[str] = set()
     before: list[ast.stmt] = []
+    staged: list[ast.stmt] = []
     for i, s in enumerate(loop.body[:at]):
         if not (names_read(s) | _defines(s)) & variant:
             before.append(s)
+            continue
+        if stage_ahead and _sinkable_stage(
+            s, loop.body[i + 1 : at], loop.body[i + 1 :], variant, pure_names, lane
+        ):
+            staged.append(s)
             continue
         assigned = _assigned(s)
         if (
@@ -7540,6 +7556,19 @@ def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] 
         pure_names.add(assigned[0])
     if _carried(inner.body) & variant:
         return None
+    if staged:
+        # A hoisted operand's staging writes, ahead of the device loop that
+        # holds the op reading them: their own lane loop, the repeated
+        # assignments they read copied into it, run before the sunk loop
+        # (the walker fences the tile ahead of the op that reads it), and
+        # dealt over the threads as a split's staging parts are
+        # (``_run_lane_loops_once``).
+        writes = ast.For(
+            loop.target, loop.iter, [*copy.deepcopy(pure), *staged], [], None
+        )
+        if staging is not None:
+            staging.append(writes)
+        before.append(writes)
     # A repeated name the device loop or a statement after it assigns again
     # holds that value after the loop, not the one its copy would give.
     repeated = pure_names - _defines_all(loop.body[at:])
@@ -7559,6 +7588,42 @@ def _sink_lane_loop(loop: ast.For, lane: str, coop: set[str]) -> list[ast.stmt] 
     ]
     sunk = ast.For(inner.target, inner.iter, body, inner.orelse, None)
     return [*before, sunk, *after]
+
+
+def _sinkable_stage(
+    s: ast.stmt,
+    ahead: list[ast.stmt],
+    rest: list[ast.stmt],
+    variant: set[str],
+    pure_names: set[str],
+    lane: str,
+) -> bool:
+    """Whether ``_sink_lane_loop`` may run the staging write ``s``, a
+    lane-variant statement ahead of the device loop, in a lane loop of its
+    own before the sunk loop: a write of an operand's tile (not a staged
+    vector's) that reads no lane-variant name but the lane and the repeated
+    assignments before it (``pure_names``), whose tile and inputs no later
+    statement (``rest``) writes, so every lane's write sees the values the
+    jam's copy would, and whose tile no statement between it and the device
+    loop (``ahead``) reads, so only the ops in that loop read it, after
+    every lane's write."""
+    if not _is_stage(s) or _is_vec_stage(s):
+        return False
+    assert isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+    tile = _node_name(s.value.args[0])
+    if (names_read(s) & variant) - pure_names - {lane}:
+        return False
+    if any(tile in names_read(x) for x in ahead):
+        return False
+    later = _defines_all(rest)
+    if names_read(s) & later:
+        return False
+    return not any(
+        _is_stage(x)
+        and _node_name(cast("ast.Call", cast("ast.Expr", x).value).args[0]) == tile
+        for r in rest
+        for x in _stmts(r)
+    )
 
 
 def _fresh_acc(s: ast.stmt) -> bool:
@@ -8591,10 +8656,12 @@ def _run_lane_loops_once(
     split at the op.  The staging lane loops of a split, and of a loop
     distributed around the op (``_distribute_lane_loop``), have their lanes
     dealt out over the threads that hold the same elements
-    (``_Replicas.spread``) where every thread reaches them: a staged operand
-    that doesn't vary on a thread axis (a weight tile on the M threads) is
-    otherwise computed by that axis's thread 0 alone, the others idle at the
-    op's barrier.  A split loop left whole, and one dealt in blocks, issues its loads first
+    (``_Replicas.spread``) where every thread reaches them, as do the lane
+    loops of staging writes a sunk loop runs ahead of its device loop
+    (``_sink_lane_loop``): a staged operand that doesn't vary on a thread
+    axis (a weight tile on the M threads) is otherwise computed by that
+    axis's thread 0 alone, the others idle at the op's barrier.  A split loop
+    left whole, and one dealt in blocks, issues its loads first
     (``_loads_first_all``).  Any other loop that reads its lane is jammed
     across its lanes (``_jam_lane_loop``), at most ``MAX_LANE_COPIES``
     copies of a statement deep."""
@@ -8674,8 +8741,29 @@ def _run_lane_loops_once(
                                 if blocked is not None:
                                     split.append(blocked)
                             out.append(x)
-                    elif (sunk := _sink_lane_loop(s, lane, coop)) is not None:
-                        out += splice(sunk, uniform)
+                    elif (
+                        sunk := _sink_lane_loop(
+                            s,
+                            lane,
+                            coop,
+                            # Staging writes ahead of the device loop only where
+                            # the jam, which took such a loop before, can't.
+                            staging := [],
+                            const_extent(s) * copies(s.body) > MAX_LANE_COPIES,
+                        )
+                    ) is not None:
+                        parts = []
+                        for x in sunk:
+                            if isinstance(x, ast.For) and any(x is w for w in staging):
+                                # As a split's staging parts are.
+                                dealt, blocked = deal(x) if uniform else (x, None)
+                                if dealt is x:
+                                    split.append(x)
+                                elif blocked is not None:
+                                    split.append(blocked)
+                                x = dealt
+                            parts.append(x)
+                        out += splice(parts, uniform)
                     else:
                         if folded_lanes(s.body) - {lane}:
                             raise metal_unsupported(

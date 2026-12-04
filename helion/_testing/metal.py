@@ -223,6 +223,38 @@ def attention_q_before_loop_into(
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_v_converted(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``attention_q_before_loop`` over bfloat16 inputs whose P.V takes P and
+    V converted to float16: V, computed, is staged at each key tile by the
+    head dim's ``:`` lane loop, which moves into the key loop with q's
+    tile, staged once before it, ahead of it (``mpp_matmul._sink_lane_loop``)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            vt = v[tile_b, tile_n, :].to(torch.float16)
+            acc = torch.baddbmm(acc, p.to(torch.float16), vt)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
 #: :func:`attention_q_before_loop` under ``fast_math``.
 attention_q_before_loop_fast = helion.kernel(
     attention_q_before_loop.fn, backend="metal", static_shapes=True, fast_math=True

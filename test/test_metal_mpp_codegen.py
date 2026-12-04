@@ -27,6 +27,7 @@ from helion._testing.metal import Q_VIEW
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import attention_q_before_loop
 from helion._testing.metal import attention_q_before_loop_into
+from helion._testing.metal import attention_v_converted
 from helion._testing.metal import render_code_and_msl
 from helion._testing.metal import render_msl
 import helion.language as hl
@@ -660,6 +661,51 @@ class TestMppInvariantViews(unittest.TestCase):
             least_threadgroup_buffers(body, declarations, {"Q"}),
             [("A", "half", 512)],
         )
+
+
+#: A run of an MPP op on a cooperative tensor: the op and the destination.
+_RUN = r"(_mpp_op_\d+)\.run\(_mpp_a, _mpp_b, (\w+)\);"
+
+
+def _mpp(block_sizes: list[int]) -> helion.Config:
+    return helion.Config(block_sizes=block_sizes, num_warps=4, metal_matmul="mpp")
+
+
+class TestMppSinkStaging(unittest.TestCase):
+    """A ``:`` lane loop around the K loop that holds the ops (attention's
+    head dim, which stages a computed V) moves into that loop
+    (``mpp_matmul._sink_lane_loop``); the writes of a tile staged once
+    before the loop, q's, run in a lane loop of their own ahead of it."""
+
+    def test_q_staged_ahead_of_the_key_loop(self) -> None:
+        """At K tiles where q's tile fits beside the others, q is staged
+        once, ahead of the key loop; at 32 x 64 it doesn't, and the op reads
+        q at the op, as before."""
+        bf = torch.bfloat16
+        args = (
+            torch.randn(2, 64, 128, dtype=bf),
+            torch.randn(2, 256, 128, dtype=bf),
+            torch.randn(2, 256, 128, dtype=bf),
+        )
+        for block_sizes, staged in (
+            ([32, 32], True),
+            ([16, 32], True),
+            ([32, 64], False),
+        ):
+            with self.subTest(block_sizes=block_sizes):
+                msl = render_msl(attention_v_converted, args, _mpp(block_sizes))
+                self.assertEqual(len(re.findall(_RUN, msl)), 2)
+                q_tiles = re.findall(r"threadgroup bfloat (_mpp_tile\w*)\[\d+\];", msl)
+                if staged:
+                    # q's tile is written ahead of the key loop.
+                    (q_tile,) = q_tiles
+                    body = msl.index("kernel void")
+                    self.assertLess(
+                        msl.index(f"{q_tile}[", msl.index(f"{q_tile}[", body) + 1),
+                        msl.index("for (int offset_", body),
+                    )
+                else:
+                    self.assertEqual(q_tiles, [])
 
 
 @helion.kernel(backend="metal", static_shapes=True)
