@@ -27,6 +27,14 @@ Per rank: 16 heads. The roots:
   E4M3.
 - kv: per token, the kv_a rows (BF16) through the kv_a RMSNorm (BF16) and the
   RoPE'd k_pe, E4M3 into the window's MLA cache slot.
+- key (a layer with its own DSA indexer, whose wk rows the kv_a weight carries
+  after k_pe, as sgl-nvidia-mega's QkvAProjSmallM + MlaPrologue do): per token,
+  the indexer key (BF16, the GEMM output) through its LayerNorm, RoPE of the
+  leading 64 dims, BF16, one FP8 scale (max(1e-4, absmax) / 448) into the
+  index-K cache at the token's slot (``glm5_3_indexer_tp4`` reads it). Without
+  the indexer rows: one empty task. (wk's 128 rows keep the replicated first
+  wave at the 152 workers: q_a 128 + kv 11 x 2 + the 2 empty roots; the
+  indexer's weights_proj stays in ``glm5_3_indexer_tp4``.)
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step, the window in the draft extend). The split-K partials are summed
@@ -247,10 +255,12 @@ def front_kv_cache(
     kc_cos = hl.load(cos_sin, [kc_pos, slice(None, rope // 2)])
     kc_sin = hl.load(cos_sin, [kc_pos, slice(rope // 2, None)])
     kc_x = hl.load(kv_parts, [0, kc_token, slice(None, kv_lora)])
-    kc_pe = hl.load(kv_parts, [0, kc_token, slice(kv_lora, None)])
+    kc_pe = hl.load(kv_parts, [0, kc_token, slice(kv_lora, kv_lora + rope)])
     for kc_c in hl.static_range(1, a_chunks):
         kc_x = kc_x + hl.load(kv_parts, [kc_c, kc_token, slice(None, kv_lora)])
-        kc_pe = kc_pe + hl.load(kv_parts, [kc_c, kc_token, slice(kv_lora, None)])
+        kc_pe = kc_pe + hl.load(
+            kv_parts, [kc_c, kc_token, slice(kv_lora, kv_lora + rope)]
+        )
     kc_x = kc_x.to(torch.bfloat16).to(torch.float32)
     kc_inv = torch.rsqrt(torch.sum(kc_x * kc_x) / kv_lora + eps)
     hl.store(
@@ -277,7 +287,8 @@ def front_kv_cache(
 def glm5_3_attn_front_tp4(
     hidden_states,  # [T, 6144] bf16: the layer's input RMSNorm output
     q_a_local,  # [2048 / world or 2048, 6144] bf16: this rank's q_a rows
-    kv_a,  # [576, 6144] bf16: kv_a (512) | k_pe (64), replicated
+    kv_a,  # [576 (+128), 6144] bf16: kv_a (512) | k_pe (64) (| the indexer's wk (128):
+    # a layer with its own indexer), replicated
     q_a_norm,  # [2048] bf16
     kv_a_norm,  # [512] bf16
     q_b,  # [4096, 2048] bf16: per head nope (192) | pe (64)
@@ -286,6 +297,11 @@ def glm5_3_attn_front_tp4(
     positions,  # [T] int64
     cache_loc,  # [T] int64: the window's MLA cache slots
     kv_cache,  # [slots, 576] e4m3: one layer's raw MLA cache
+    k_norm_weight,  # [128] f32: the indexer key's LayerNorm (unused without the indexer rows)
+    k_norm_bias,  # [128] f32
+    idx_cos_sin,  # [max_position, 64] f32: the indexer's RoPE cache, cos (32) | sin (32)
+    idx_keys,  # [pages, 66, 128] e4m3: the index-K cache's keys (rows 0-63)
+    idx_scales,  # [pages, 2112] f32: the same cache's key scales (2048 + j)
     symmetric_q_a,  # [T, q_a rows] bf16 (symmetric memory when split): this rank's q_a
     group_name: hl.ProcessGroupName,
 ):
@@ -307,6 +323,10 @@ def glm5_3_attn_front_tp4(
     hl.specialize(positions.size())
     hl.specialize(cache_loc.size())
     hl.specialize(kv_cache.stride())
+    hl.specialize(k_norm_weight.size())
+    hl.specialize(idx_cos_sin.stride())
+    hl.specialize(idx_keys.stride())
+    hl.specialize(idx_scales.stride())
 
     rows, hidden = hidden_states.shape
     q_lora_n = q_a_norm.size(0)
@@ -339,7 +359,17 @@ def glm5_3_attn_front_tp4(
     empty_rows = 8 if is_replicated else 1
     x_qa_chunked = hidden_states.view(rows, qa_chunks, qa_chunk_k)
     qa_w = q_a_local.view(q_local, qa_chunks, qa_chunk_k)
-    kv_n = kv_lora + rope
+    # With the indexer's wk rows after k_pe, the kv tasks project them too and
+    # the key root runs (its body is traced either way: in range without them).
+    # has_indexer: 1 with the rows, else 0, in integer arithmetic on the
+    # specialized sizes (a comparison here is symbolic, and a host helper's
+    # call costs every root its TMA descriptors).
+    idx_dim = k_norm_weight.size(0)
+    has_indexer = (kv_a.size(0) - kv_lora - rope) // idx_dim
+    kv_n = kv_lora + rope + idx_dim * has_indexer
+    kw0 = (kv_lora + rope) * has_indexer
+    # Without them, one empty key task (the empty roots' 8-row block).
+    kp_block = 8 - 7 * has_indexer
     kv_w = kv_a.view(kv_n, a_chunks, a_chunk_k)
     qa_parts = torch.empty((qa_chunks, rows, q_local), dtype=torch.float32, device=dev)
     # Replicated: the q_a rows in BF16 (the GEMM output) and each q_a task's
@@ -512,6 +542,55 @@ def glm5_3_attn_front_tp4(
             kv_cache,
             kc_t,
         )
+
+    # The indexer's key per token (one empty task without the indexer rows).
+    for kp_t in hl.tile(rows, block_size=kp_block):
+        if has_indexer:
+            kp_token = kp_t.begin
+            kp_pos = positions[kp_token]
+            kp_slot = cache_loc[kp_token]
+            kp_page = kp_slot // 64
+            kp_row = kp_slot % 64
+            kp_cos = idx_cos_sin[kp_pos, :32]
+            kp_sin = idx_cos_sin[kp_pos, 32:]
+            # The K chunks' partials in chunk order (the GEMM output: BF16).
+            kp_lo = hl.load(kv_parts, [0, kp_token, slice(kw0, kw0 + 64)])
+            kp_hi = hl.load(kv_parts, [0, kp_token, slice(kw0 + 64, kw0 + 128)])
+            for kp_c in hl.static_range(1, a_chunks):
+                kp_lo = kp_lo + hl.load(
+                    kv_parts, [kp_c, kp_token, slice(kw0, kw0 + 64)]
+                )
+                kp_hi = kp_hi + hl.load(
+                    kv_parts, [kp_c, kp_token, slice(kw0 + 64, kw0 + 128)]
+                )
+            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            kp_mean = (torch.sum(kp_lo) + torch.sum(kp_hi)) / idx_dim
+            kp_dlo = kp_lo - kp_mean
+            kp_dhi = kp_hi - kp_mean
+            kp_inv = torch.rsqrt(
+                (torch.sum(kp_dlo * kp_dlo) + torch.sum(kp_dhi * kp_dhi)) / idx_dim
+                + 1e-6
+            )
+            kp_lo = kp_dlo * kp_inv * k_norm_weight[:64] + k_norm_bias[:64]
+            kp_hi = kp_dhi * kp_inv * k_norm_weight[64:] + k_norm_bias[64:]
+            kp_lo = rope_interleaved(
+                kp_lo[None, :], kp_cos[None, :], kp_sin[None, :], sin_first=True
+            ).reshape(64)
+            kp_lo = kp_lo.to(torch.bfloat16).to(torch.float32)
+            kp_hi = kp_hi.to(torch.bfloat16).to(torch.float32)
+            kp_max = torch.maximum(
+                torch.amax(torch.abs(kp_lo)), torch.amax(torch.abs(kp_hi))
+            )
+            kp_scale = torch.clamp(kp_max, min=1e-4) / 448.0
+            kp_inv_scale = 1.0 / kp_scale
+            idx_keys[kp_page, kp_row, :64] = torch.clamp(
+                kp_lo * kp_inv_scale, -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            idx_keys[kp_page, kp_row, 64:] = torch.clamp(
+                kp_hi * kp_inv_scale, -448.0, 448.0
+            ).to(torch.float8_e4m3fn)
+            idx_scales[kp_page, 2048 + kp_row] = kp_scale
     return q_lora, q8
 
 
@@ -545,7 +624,35 @@ def _inputs(shape, layer: int, rank: int, tokens: int, device, context: int = 10
     return w, x, cs, positions, kv_cache, cache_loc
 
 
-def _args(w, x, cs, positions, kv_cache, cache_loc, partial, group_name):
+_NO_INDEXER = {}
+
+
+def no_indexer(device) -> dict:
+    """Placeholder indexer arguments of a layer without its own indexer (the key
+    root is empty; nothing reads them)."""
+    key = str(device)
+    if key not in _NO_INDEXER:
+        _NO_INDEXER[key] = {
+            "k_norm_weight": torch.zeros(128, dtype=torch.float32, device=device),
+            "k_norm_bias": torch.zeros(128, dtype=torch.float32, device=device),
+            "cos_sin": torch.zeros((1, 64), dtype=torch.float32, device=device),
+            "keys": torch.zeros((1, 66, 128), dtype=torch.float8_e4m3fn, device=device),
+            "scales": torch.zeros((1, 2112), dtype=torch.float32, device=device),
+        }
+    return _NO_INDEXER[key]
+
+
+def with_indexer_rows(kv_a, wk):
+    """The front's kv weight of a layer with its own indexer: kv_a | k_pe, then
+    the indexer's wk (BF16 [128, hidden])."""
+    return torch.cat([kv_a, wk]).contiguous()
+
+
+def _args(w, x, cs, positions, kv_cache, cache_loc, partial, group_name, idx=None):
+    """The kernel's arguments; ``idx`` (a layer with its own indexer, ``w["kv_a"]``
+    carrying its rows): k_norm_weight, k_norm_bias, cos_sin, keys, scales (the
+    index-K cache's views)."""
+    idx = idx or no_indexer(x.device)
     return (
         x,
         w["q_a_local"],
@@ -558,9 +665,39 @@ def _args(w, x, cs, positions, kv_cache, cache_loc, partial, group_name):
         positions,
         cache_loc,
         kv_cache,
+        idx["k_norm_weight"],
+        idx["k_norm_bias"],
+        idx["cos_sin"],
+        idx["keys"],
+        idx["scales"],
         partial,
         group_name,
     )
+
+
+def indexer_inputs(w: dict, cs, kv_slots: int, seed: int = 7):
+    """``w`` with the indexer's rows on its kv weight, the indexer weights and an
+    index-K cache over ``kv_slots`` slots (random keys and scales; the MLA cache's
+    slots and pages): (weights, idx arguments, indexer weights)."""
+    device = w["kv_a"].device
+    iw = _setup.indexer_weights(seed=seed, device=device)
+    g = torch.Generator(device=device)
+    g.manual_seed(seed + 1)
+    pool = kv_slots // 64
+    cache = torch.empty(pool, 132 * 64, dtype=torch.uint8, device=device)
+    keys = torch.randn(pool * 64, 128, generator=g, device=device)
+    scales = torch.rand(pool * 64, generator=g, device=device) * 0.01 + 0.001
+    cache[:, : 128 * 64] = keys.to(torch.float8_e4m3fn).view(torch.uint8).view(pool, -1)
+    cache[:, 128 * 64 :] = scales.view(pool, 64).view(torch.uint8)
+    k, sc = _setup.cache_views(cache)
+    idx = {
+        "k_norm_weight": iw["k_norm_weight"].float().contiguous(),
+        "k_norm_bias": iw["k_norm_bias"].float().contiguous(),
+        "cos_sin": cs,
+        "keys": k,
+        "scales": sc,
+    }
+    return dict(w, kv_a=with_indexer_rows(w["kv_a"], iw["wkw"][:128])), idx, iw
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -571,21 +708,37 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.AttnShape()
     ok = True
-    for tokens in TOKENS:
+    for tokens, with_idx in [(t, i) for t in TOKENS for i in (False, True)]:
         w, x, cs, positions, kv_cache, cache_loc = _inputs(
             shape, 0, rank, tokens, device
         )
         partials = symmetric_partials(
             tokens, shape.q_lora // group.size(), group.group_name, device
         )
+        idx = iw = None
+        if with_idx:
+            w, idx, iw = indexer_inputs(w, cs, kv_cache.size(0))
         args = _args(
-            w, x, cs, positions, kv_cache, cache_loc, partials[0], group.group_name
+            w, x, cs, positions, kv_cache, cache_loc, partials[0], group.group_name, idx
         )
         q_lora, q8 = compile_kernel(args)(*args)
         torch.cuda.synchronize()
         ref_lora, ref_q8, ref_kv8 = _setup.front_reference(x, w, positions, cs, shape)
         rows = []
         ok &= report(rows, "q_lora", q_lora, ref_lora, 2e-2)
+        if with_idx:
+            k8, k_scale, _ = _setup.indexer_key_reference(x, positions, cs, iw)
+            page, row = cache_loc // 64, cache_loc % 64
+            got_k = idx["keys"][page, row].float()
+            got_s = idx["scales"][page, 32 * 64 + row]
+            ok &= report(
+                rows,
+                "index keys (FP8)",
+                got_k * got_s[:, None],
+                k8.float() * k_scale[:, None],
+                2e-2,
+            )
+
         ok &= report(rows, "q (FP8)", q8.float(), ref_q8.float(), 2e-2)
         ok &= report(
             rows,
@@ -595,16 +748,24 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             2e-2,
         )
         args = _args(
-            w, x, cs, positions, kv_cache, cache_loc, partials[1], group.group_name
+            w, x, cs, positions, kv_cache, cache_loc, partials[1], group.group_name, idx
         )
         again = compile_kernel(args)(*args)
         deterministic = torch.equal(again[1].view(torch.uint8), q8.view(torch.uint8))
+        if with_idx:
+            deterministic &= torch.equal(
+                idx["keys"][page, row].view(torch.uint8),
+                got_k.to(torch.float8_e4m3fn).view(torch.uint8),
+            )
         rows.append(
             f"  {'determinism':<22} {'bitwise' if deterministic else 'DIFFERS  <-- FAIL'}"
         )
         ok &= deterministic
         if verbose or not ok:
-            say(f"rank{rank} glm5_3_attn_front_tp4 T={tokens}\n" + "\n".join(rows))
+            say(
+                f"rank{rank} glm5_3_attn_front_tp4 T={tokens}"
+                f"{' (indexer rows)' if with_idx else ''}\n" + "\n".join(rows)
+            )
     verdict(ok, group, "glm5_3_attn_front_tp4")
 
 
@@ -631,14 +792,27 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         partials = symmetric_partials(
             tokens, shape.q_lora // group.size(), group.group_name, device
         )
-        args = [
-            _args(
-                *_inputs(shape, i, rank, tokens, device),
-                partials[i % 2],
-                group.group_name,
+        args = []
+        for i in range(layers):
+            w, x, cs, positions, kv_cache, cache_loc = _inputs(
+                shape, i, rank, tokens, device
             )
-            for i in range(layers)
-        ]
+            idx = None
+            if os.environ.get("FRONT_IDX", "0") == "1":
+                w, idx, _ = indexer_inputs(w, cs, kv_cache.size(0), seed=7 + i)
+            args.append(
+                _args(
+                    w,
+                    x,
+                    cs,
+                    positions,
+                    kv_cache,
+                    cache_loc,
+                    partials[i % 2],
+                    group.group_name,
+                    idx,
+                )
+            )
 
         def step(args=args) -> None:
             for a in args:

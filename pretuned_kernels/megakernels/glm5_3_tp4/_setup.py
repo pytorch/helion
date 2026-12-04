@@ -582,15 +582,16 @@ def _fp8_rows(x):
     return (x / scale[..., None]).clamp(-448, 448).to(torch.float8_e4m3fn), scale
 
 
-def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
-    """FP32 torch reference: the window's FP8 keys and scales, the FP8 queries
-    and head weights, and each row's logits over its keys (with the window's
-    keys in place); the kernel's rounding points (BF16 GEMM outputs, BF16 keys
-    before quantization)."""
-    T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
-    kw = (inp["x"].float() @ w["wkw"].float().T).to(torch.bfloat16).float()
+def indexer_key_reference(
+    x, positions, cos_sin, w: dict, shape: IndexerShape = INDEXER_SHAPE
+):
+    """The indexer's key side (the attention front's kv | kw projection and key
+    root): the window's FP8 keys and scales and the head gates (BF16, the GEMM
+    output)."""
+    D, H = shape.head_dim, shape.heads
+    kw = (x.float() @ w["wkw"].float().T).to(torch.bfloat16).float()
     key, gate = kw[:, :D], kw[:, D : D + H]
-    cs = inp["cos_sin"][inp["positions"]]
+    cs = cos_sin[positions]
     cos, sin = cs[:, :32], cs[:, 32:]
     mean = key.mean(-1, keepdim=True)
     var = ((key - mean) ** 2).mean(-1, keepdim=True)
@@ -599,6 +600,21 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ]
     k = _rope_first(k, cos, sin).to(torch.bfloat16).float()
     k8, k_scale = _fp8_rows(k)
+    return k8, k_scale, gate.to(torch.bfloat16)
+
+
+def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
+    """FP32 torch reference: the window's FP8 keys and scales, the head gates,
+    the FP8 queries and head weights, and each row's logits over its keys (with
+    the window's keys in place); the kernel's rounding points (BF16 GEMM
+    outputs, BF16 keys before quantization)."""
+    T, D, H = inp["x"].shape[0], shape.head_dim, shape.heads
+    k8, k_scale, gate_bf = indexer_key_reference(
+        inp["x"], inp["positions"], inp["cos_sin"], w, shape
+    )
+    gate = gate_bf.float()
+    cs = inp["cos_sin"][inp["positions"]]
+    cos, sin = cs[:, :32], cs[:, 32:]
     q = (inp["q_lora"].float() @ w["wq_b"].float().T).to(torch.bfloat16).float()
     q = _rope_first(q.view(T, H, D), cos[:, None], sin[:, None])
     q8, q_scale = _fp8_rows(q)
@@ -613,7 +629,9 @@ def indexer_reference(inp: dict, w: dict, shape: IndexerShape = INDEXER_SHAPE):
     ks[P : P + T] = k_scale
     s = torch.einsum("thd,kd->thk", q8.float(), kk)
     logits = (torch.relu(s) * weights_out[:, :, None]).sum(1) * ks[None, :]
-    return dict(k8=k8, k_scale=k_scale, q8=q8, weights=weights_out, logits=logits)
+    return dict(
+        k8=k8, k_scale=k_scale, gates=gate_bf, q8=q8, weights=weights_out, logits=logits
+    )
 
 
 # -------------------------------------------------------------------- MTP draft
