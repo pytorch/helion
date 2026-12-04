@@ -24,6 +24,7 @@ from contextlib import contextmanager
 import ctypes
 import dataclasses
 import importlib
+import mmap
 from typing import TYPE_CHECKING
 from unittest import SkipTest
 
@@ -34,11 +35,33 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
-PAGE_BYTES = 4096
+# The host's page: one entry of ``/proc/self/pagemap``, and what UVM migrates.
+# 4 KiB on x86-64; an arm64 kernel may be built for 64 KiB.
+PAGE_BYTES = mmap.PAGESIZE
 # UVM manages, and reads ahead within, 2 MiB blocks of virtual addresses.
 UVM_BLOCK_BYTES = 2 << 20
+# Whole blocks are whole pages.
+assert UVM_BLOCK_BYTES % PAGE_BYTES == 0
 _PAGEMAP_PRESENT = np.uint64(1 << 63)
 _BITS = {size: np.dtype(f"<i{size}") for size in (1, 2, 4, 8)}
+
+
+def cpu_resident_pages(address: int, size: int) -> np.ndarray:
+    """Which pages of ``size`` bytes at ``address`` the CPU has mapped.
+
+    One flag a page; the range starts and ends on pages of the host. Raises
+    ``unittest.SkipTest`` when ``/proc/self/pagemap`` does not say.
+    """
+    pages = size // PAGE_BYTES
+    try:
+        with open("/proc/self/pagemap", "rb") as pagemap:
+            pagemap.seek(address // PAGE_BYTES * 8)
+            entries = np.frombuffer(pagemap.read(pages * 8), dtype=np.uint64)
+    except OSError as error:
+        raise SkipTest(f"cannot read /proc/self/pagemap: {error}") from error
+    if len(entries) != pages:
+        raise SkipTest("short read of /proc/self/pagemap")
+    return (entries & _PAGEMAP_PRESENT) != 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -82,27 +105,30 @@ class BlockEndTensor:
         if error != driver.CUresult.CUDA_SUCCESS:
             raise SkipTest(f"no CUDA managed memory: {error}")
         self._region = int(pointer)
-        aligned = -(-self._region // UVM_BLOCK_BYTES) * UVM_BLOCK_BYTES
-        self.end = aligned + blocks * UVM_BLOCK_BYTES
-        self.base = self.end - self.nbytes
-        assert self._region <= self.base
-        assert self.end + UVM_BLOCK_BYTES <= self._region + self._size
-        self._bytes = np.ctypeslib.as_array(
-            (ctypes.c_uint8 * self._size).from_address(self._region)
-        )
-        self._host = np.ctypeslib.as_array(
-            (ctypes.c_uint8 * self.nbytes).from_address(self.base)
-        )
-        self._host = self._host.view(self._bits).reshape(self.shape)
-        self.__cuda_array_interface__ = {
-            "shape": self.shape,
-            "typestr": self._bits.str,
-            "data": (self.base, False),
-            "version": 3,
-            "strides": None,
-        }
-        self._bytes[:] = 0
         try:
+            if self._region % PAGE_BYTES:
+                # Pages are read and counted from the allocation's start.
+                raise SkipTest("managed memory does not start on a host page")
+            aligned = -(-self._region // UVM_BLOCK_BYTES) * UVM_BLOCK_BYTES
+            self.end = aligned + blocks * UVM_BLOCK_BYTES
+            self.base = self.end - self.nbytes
+            assert self._region <= self.base
+            assert self.end + UVM_BLOCK_BYTES <= self._region + self._size
+            self._bytes = np.ctypeslib.as_array(
+                (ctypes.c_uint8 * self._size).from_address(self._region)
+            )
+            self._host = np.ctypeslib.as_array(
+                (ctypes.c_uint8 * self.nbytes).from_address(self.base)
+            )
+            self._host = self._host.view(self._bits).reshape(self.shape)
+            self.__cuda_array_interface__ = {
+                "shape": self.shape,
+                "typestr": self._bits.str,
+                "data": (self.base, False),
+                "version": 3,
+                "strides": None,
+            }
+            self._bytes[:] = 0
             self.tensor = torch.as_tensor(self, device="cuda").view(dtype)
             assert self.tensor.data_ptr() == self.base
             self.reset()
@@ -122,16 +148,7 @@ class BlockEndTensor:
         self.reset()
 
     def _present(self) -> np.ndarray:
-        pages = self._size // PAGE_BYTES
-        try:
-            with open("/proc/self/pagemap", "rb") as pagemap:
-                pagemap.seek(self._region // PAGE_BYTES * 8)
-                entries = np.frombuffer(pagemap.read(pages * 8), dtype=np.uint64)
-        except OSError as error:
-            raise SkipTest(f"cannot read /proc/self/pagemap: {error}") from error
-        if len(entries) != pages:
-            raise SkipTest("short read of /proc/self/pagemap")
-        return (entries & _PAGEMAP_PRESENT) != 0
+        return cpu_resident_pages(self._region, self._size)
 
     def reset(self) -> None:
         """Bring every page back to the CPU: the start of an observation."""

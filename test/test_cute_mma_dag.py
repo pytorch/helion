@@ -17,6 +17,8 @@ import itertools
 import os
 from pathlib import Path
 import re
+import signal
+import subprocess
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from typing import cast
@@ -8058,24 +8060,40 @@ def test_hinted_packets_need_a_disassembler() -> None:
     assert cutedsl_compat.hinted_cp_async_available() == available
 
 
-def test_hinted_packets_fall_back_where_nvdisasm_cannot_run(tmp_path: Path) -> None:
+def test_hinted_packets_fall_back_where_nvdisasm_cannot_run() -> None:
     # A disassembler that dies at startup (the aarch64 wheel's binary on the
     # GB300 hosts) verifies nothing either: the render is the plain one, as
     # without a disassembler, where the launcher's SASS check used to refuse
     # the hinted kernel ("could not disassemble: nvdisasm failed (-11)").
-    crashing = tmp_path / "nvdisasm"
-    crashing.write_text("#!/bin/sh\nkill -SEGV $$\n")
-    crashing.chmod(0o755)
+    # The probe's child is a stand-in that ends with that status, and no
+    # process is started here: a real child's start and its reaping take the
+    # host's time (one that kills itself is reaped only after the core-dump
+    # handler has run), and on a loaded host the probe gave up first and
+    # reported a hang, test_a_disassembler_that_hangs_counts_as_unusable's
+    # case.
+    crashing = "/no/such/directory/nvdisasm"
+    died = subprocess.CompletedProcess([crashing, "--version"], -signal.SIGSEGV)
     hinted = _config(1, 64, warps=4, stages=4, load_eviction_policies=["l2_last"] * 7)
-    available = cutedsl_compat.hinted_cp_async_available()
     cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
     try:
-        with patch.object(
-            cutedsl_compat, "_nvdisasm_binary", return_value=str(crashing)
+        with (
+            patch.object(cutedsl_compat, "_nvdisasm_binary", return_value=crashing),
+            patch.object(subprocess, "run", wraps=subprocess.run) as real_run,
         ):
-            assert cutedsl_compat.nvdisasm_unusable_reason() == (
-                f"{crashing} --version exits with status -11"
-            )
+            with patch.object(subprocess, "run", return_value=died) as probe:
+                assert cutedsl_compat.nvdisasm_unusable_reason() == (
+                    f"{crashing} --version exits with status -11"
+                )
+            # One probe, of this binary's version. It leaves a failing status
+            # to its caller (asked to check it, `subprocess.run` raises an
+            # error that neither of the probe's handlers catches), and it has
+            # a limit. Its answer is cached: nothing below probes again.
+            (asked,) = probe.call_args_list
+            assert asked.args == ([crashing, "--version"],)
+            assert not asked.kwargs.get("check")
+            limit = asked.kwargs["timeout"]
+            assert limit == cutedsl_compat._NVDISASM_PROBE_TIMEOUT_S
+            assert isinstance(limit, (int, float)) and 0 < limit < float("inf")
             assert cutedsl_compat.nvdisasm_path() is None
             assert not cutedsl_compat.hinted_cp_async_available()
             bound = _bind_fn(_head_sum_logits_batched, _head_sum_inputs(h=32))
@@ -8083,11 +8101,21 @@ def test_hinted_packets_fall_back_where_nvdisasm_cannot_run(tmp_path: Path) -> N
                 normalized = bound.config_spec.normalized_config(hinted)
             assert normalized.config["load_eviction_policies"] == [""] * 7
             source = bound.to_code(normalized)
+            # The plain config has no slot to pin, so its render is the same
+            # with and without a disassembler.
+            plain = _source(bound, _config(1, 64, warps=4, stages=4))
+            # Nothing above probed again: the real `subprocess.run`, watched
+            # around the stand-in, was never called, and the cache counts one
+            # miss since the test cleared it.
+            assert not real_run.called, real_run.call_args_list
+            assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().misses == 1
     finally:
         cutedsl_compat.nvdisasm_unusable_reason.cache_clear()
     assert "cp_async_16_l2" not in source and "_helion_cute_sass_checks" not in source
-    assert source == _source(bound, _config(1, 64, warps=4, stages=4))
-    assert cutedsl_compat.hinted_cp_async_available() == available
+    assert source == plain
+    # The stand-in's answer is gone and nothing has probed the installed
+    # binary in its place: the next reader asks for itself.
+    assert cutedsl_compat.nvdisasm_unusable_reason.cache_info().currsize == 0
 
 
 def test_a_disassembler_that_hangs_counts_as_unusable(tmp_path: Path) -> None:
@@ -11274,6 +11302,9 @@ def test_exchange_routes_are_pure_data_movement(kernel: str) -> None:
             assert torch.equal(lhs, rhs)
 
 
+# Eight programs compiled and launched under both backends: 55 to 65 s alone
+# on a GB300.
+@pytest.mark.slow
 @_COMPILED_PATH
 @pytest.mark.cuda
 def test_the_promoted_defaults_run_on_tensor_cores() -> None:
