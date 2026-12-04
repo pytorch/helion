@@ -6016,6 +6016,11 @@ def _access_incidence(
     )
 
 
+def _element_size(access: TileAccess) -> int | None:
+    """The bytes per element of the view ``access`` indexes (None: unknown)."""
+    return None if access.dtype is None else access.dtype.itemsize
+
+
 def _symbolic_dependency_incidence(
     *,
     producer_access: TileAccess,
@@ -6025,7 +6030,7 @@ def _symbolic_dependency_incidence(
     prove_nonnegative: Callable[[sympy.Expr], bool] | None = None,
 ) -> Incidence | str:
     """Which producer tasks each consumer task depends on, or why that has no
-    form. The exact form on the tensors' axes or on byte addresses comes
+    form. The exact form on the tensors' axes or on element addresses comes
     first; a rectangular over-approximation is the last resort."""
     # A masked access touches a subset of its tile: the tile over-approximates
     # what it may write or read, so a wait on it is still sufficient.
@@ -6034,10 +6039,14 @@ def _symbolic_dependency_incidence(
             return f"the {side}'s tensor has a data-dependent shape, stride or offset"
     if producer_access.allocation_id != consumer_access.allocation_id:
         return "the accesses are of different allocations"
+    if _element_size(producer_access) != _element_size(consumer_access):
+        # Shapes, strides and offsets count elements of each view's own dtype:
+        # views of one buffer with different element sizes share no units.
+        return "the accesses view the allocation with different element sizes"
     producer_layout = _access_layout(producer_access, prove_nonnegative)
     consumer_layout = _access_layout(consumer_access, prove_nonnegative)
     producer_dimensions, consumer_dimensions = producer_layout[4], consumer_layout[4]
-    # Why the tensors' own axes give no incidence (the byte-address form then may).
+    # Why the tensors' own axes give no incidence (the address form then may).
     axes_failure = "a tensor's strides are not provably injective"
     # The maps with no exact incidence, axes first: over-approximated only once
     # neither form is exact.
@@ -7235,11 +7244,23 @@ def build_tile_dependency_graph(
     symmetric_allocation_ids = {
         access.allocation_id for access in accesses if access.owner_rank is not None
     }
+    # Regions count elements of each view's own dtype, so views of one buffer
+    # with different element sizes cannot be compared region by region.
+    element_sizes: dict[int, set[int | None]] = {}
+    for access in accesses:
+        element_sizes.setdefault(access.allocation_id, set()).add(_element_size(access))
     # Other ranks may run other programs (e.g. a RANK constexpr), so a
-    # symmetric access may touch any element: it always overlaps, never kills.
+    # symmetric access may touch any element; an access of a buffer viewed with
+    # several element sizes may touch any byte of it: both always overlap,
+    # never kill.
+    unknown_region_ids = symmetric_allocation_ids | {
+        allocation_id
+        for allocation_id, sizes in element_sizes.items()
+        if len(sizes) > 1
+    }
     region_by_access_id = {
         access.access_id: AllocationRegion(None, False)
-        if access.allocation_id in symmetric_allocation_ids
+        if access.allocation_id in unknown_region_ids
         else _access_region(access, task_families[access.root])
         for access in accesses
         if 0 <= access.root < root_count and access.allocation_id >= 0
