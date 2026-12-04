@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     from ..generate_ast import GenerateAST
     from ..inductor_lowering import CodegenState
     from .msl_ast_walker import EmitState
+    from .msl_ast_walker import _RunStore as RunStore
 
 
 #: Preamble of a kernel with fragment groups: the lane's row and first
@@ -1770,13 +1771,18 @@ def fragment_elements(
     root: str,
     pad: str,
     state: EmitState,
-    body: Callable[[int], list[str]],
+    body: Callable[..., list[str]],
     read: bool = True,
+    runs: RunStore | None = None,
 ) -> list[str]:
     """A loop over the accumulator elements a lane holds, inside its block,
     unrolled (:func:`_copies`): each element's row and column in ``_e_m`` and
     ``_e_n``, its value in ``_fv`` (unless the body doesn't ``read`` it) and
-    its lvalue in ``state.put`` around the lines ``body(indent)`` emits."""
+    its lvalue in ``state.put`` around the lines ``body(indent)`` emits.
+    With ``runs``, the store that ends ``body`` (``body(indent, True)``
+    captures it) writes four elements at a time (``msl_ast_walker._RunStore``):
+    on the 16x16 atom a lane's elements ``4 q`` to ``4 q + 3`` lie in one
+    row at four adjacent columns (:meth:`FragmentAtom.acc_position`)."""
     rows, cols, flipped = _grid(state, root)
     row, col = _element_names(flipped)
     block_m, block_n = state.coop_tile[root]
@@ -1788,17 +1794,36 @@ def fragment_elements(
     saved = state.put
     state.put = element
     value = [f"float _fv = {element};"] if read else []
+    captured = runs is not None
     if root in state.coop_rounded:
         lines += [
             f"{inner}if (_e_m < {block_m} && _e_n < {block_n}) {{",
             *(f"{inner}    {line}" for line in value),
-            *body(len(inner) + 4),
+            *body(len(inner) + 4, *([True] if captured else [])),
             f"{inner}}}",
         ]
     else:
-        lines += [*(f"{inner}{line}" for line in value), *body(len(inner))]
+        lines += [
+            *(f"{inner}{line}" for line in value),
+            *body(len(inner), *([True] if captured else [])),
+        ]
     state.put = saved
-    return _copies(pad, 2 * rows * cols, lines)
+    count = 2 * rows * cols
+    if runs is None:
+        return _copies(pad, count, lines)
+    out: list[str] = []
+    for first in range(0, count, 4):
+        out += [f"{pad}{{", *runs.declarations(pad + "    ")]
+        for r in range(4):
+            out += [
+                f"{pad}    {{",
+                f"{pad}        constexpr short _fi = {first + r};",
+                f"{pad}        constexpr ushort _er = {r};",
+                *(f"    {line}" for line in lines),
+                f"{pad}    }}",
+            ]
+        out += [*runs.store(pad + "    "), f"{pad}}}"]
+    return out
 
 
 def emit_fragment_acc(
