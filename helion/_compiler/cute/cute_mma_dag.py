@@ -4083,6 +4083,15 @@ def mma_dag_config_reason(
                 and axis.extent == attention.query_rows
                 and size == attention.query_block
             )
+            if (
+                axis.kind == AXIS_ROOT
+                and not attention_padding
+                and index in varying_bound_axes(facts)
+            ):
+                return Reason(
+                    f"block size {size} must divide the extent {axis.extent} of tile "
+                    f"axis {axis.block_id}: a loop bound varies with its tiles"
+                )
             if not attention_padding and not (axis.ragged and mode == MMA_DAG_WARP):
                 return Reason(
                     f"block size {size} must divide the extent {axis.extent} of tile axis {axis.block_id}"
@@ -4909,6 +4918,23 @@ def _bound_coordinate_steps(
         else:
             steps.append((coefficient * sizes[axis], facts.extent // sizes[axis]))
     return steps
+
+
+def varying_bound_axes(facts: CuteMmaDagFacts) -> frozenset[int]:
+    """The root axes whose tile coordinates a tile loop's varying bound
+    reads (``(tile_m.id + 1) * block_m``).  The bound analysis
+    (``loop_axis_extent``, ``loop_trip_range``) takes their blocks to divide
+    their extents: a partial last tile's bound runs past the loop extent the
+    loads are checked against (``mma_dag_config_reason`` declines it)."""
+    axes: set[int] = set()
+    for loop in facts.loops:
+        if loop.end is None:
+            continue
+        for symbol in sympy.sympify(loop.end).free_symbols:
+            kind, axis = _bound_placeholder(cast("sympy.Symbol", symbol))
+            if kind != BOUND_BLOCK:
+                axes.add(axis)
+    return frozenset(axes)
 
 
 def loop_bound_range(
