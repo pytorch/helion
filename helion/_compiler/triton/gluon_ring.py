@@ -2425,8 +2425,8 @@ class RingLowering:
         partitions: list[ast.FunctionDef] = []
         workers: list[tuple[int, bool]] = []  # (warps, MMA side storing tensors)
         if timeline is not None:
-            for suffix, body_slice in slices:
-                _stamp_slice(body_slice, suffix, stamps, timeline)
+            for _suffix, body_slice in slices:
+                _stamp_slice(body_slice, stamps, timeline)
         for suffix, body_slice in slices:
             partition_body, read = _partition(body.body, body_slice)
             if body_slice.gated or read:
@@ -3640,10 +3640,12 @@ def _stamp_ring(
 ) -> dict[str, set[str]]:
     """Insert the partitions' stamps into the body: around a step's first put of
     each producer, after a step's first acquire (its consumer), each dot (a
-    scaled dot's block scales from within) and the accumulator hand-offs, after
-    the release syncs and atomics, and after each ticket take, written at the
-    claimed task's head; at each task mark, the channels' step counts.  Returns
-    each role's stamps (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
+    scaled dot's block scales from within; a step without a dot word, a
+    register read or dot's release or a tail fill, takes its full wait's end)
+    and the accumulator hand-offs, after the release syncs and atomics, and
+    after each ticket take, written at the claimed task's head; at each task
+    mark, the channels' step counts.  Returns each role's stamps
+    (``producer<g>``, ``mma``, ``claimer``, ``body``)."""
     tags: dict[str, set[str]] = collections.defaultdict(set)
     consumer = {c: "mma" if issued else "body" for issued, c in channels.items()}
     step_channel = {_channel("step", c): c for c in channels.values()}
@@ -3724,7 +3726,12 @@ def _stamp_ring(
                     # Written after the step's dot or register read: a write
                     # still in flight would hold up a proxy fence of the step.
                     after.append(tag(consumer[c], timeline.hold(f"full{c}")))
-            elif attr in ("tmem_dot", "tmem_dot_scaled") and call is not None:
+            elif (
+                attr in ("tmem_dot", "tmem_dot_scaled")
+                and call is not None
+                # (A dot on its own counter, off the ring's channels, has no steps.)
+                and _arg_name(call, "count") in step_channel
+            ):
                 step = _arg_name(call, "count")
                 c = step_channel[step]
                 role = "mma" if _mma_side(statement, mma) else "body"
@@ -3745,9 +3752,13 @@ def _stamp_ring(
                     dot = f"{gluon_ops.ALIAS}.stamp_dot({stamp})"
                     after.append(tag(role, timeline.stamped(dot)))
             elif (
-                attr == "ring_read"
-                and call is not None
-                and _arg_name(call, "FREE") == "True"
+                call is not None
+                and (
+                    (attr == "ring_read" and _arg_name(call, "FREE") == "True")
+                    # A register dot's release, a tail's fill step: no dot word.
+                    or attr in ("ring_release", "tail_fill")
+                )
+                and _arg_name(call, "step") in step_channel
             ):
                 step = _arg_name(call, "step")
                 c = step_channel[step]
@@ -3793,18 +3804,23 @@ def _stamp_ring(
 
 
 def _stamp_slice(
-    body_slice: _Slice, role: str, stamps: dict[str, set[str]], timeline: Timeline
+    body_slice: _Slice, stamps: dict[str, set[str]], timeline: Timeline
 ) -> None:
-    """Hand a slice its stamps: its role's (``producer<g>[_<poller>]`` takes
-    ``producer<g>``'s) and, claiming, the claimer's.  A producer keeping a wait
-    spin stamps it: in a task, its word; ahead of one, the clock the task's head
-    writes."""
-    role = role.split("_")[0]
+    """Hand a slice its stamps: its role's (a producer of group g, any of its
+    pollers, ``producer<g>``'s) and, claiming, the claimer's.  A producer
+    keeping a wait spin stamps it: in a task, its word; ahead of one, the clock
+    the task's head writes."""
+    group = _GATED if body_slice.gated else _UNGATED
+    # (The MMA side's seeds are no puts, the claimer's an empty set.)
+    role = (
+        f"producer{group}"
+        if body_slice.puts
+        else ("mma" if body_slice.puts is None else "claimer")
+    )
     roles = {role} | ({"claimer"} if body_slice.claims is not None else set())
     body_slice.stamps = set().union(*(stamps.get(r, set()) for r in roles))
     body_slice.is_mark = timeline.is_mark
-    if role.startswith("producer"):
-        group = int(role.removeprefix("producer"))
+    if body_slice.puts:
         body_slice.wait_stamp = lambda in_task: (
             timeline.part(f"gwait{group}")
             if in_task

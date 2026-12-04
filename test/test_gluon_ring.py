@@ -22,6 +22,8 @@ import triton.language as tl
 import helion
 from helion._compat import gluon_api_available
 from helion._compiler.cross_loop_timeline import PART_NAMES
+from helion._compiler.cross_loop_timeline import TASK_WORDS
+from helion._compiler.cross_loop_timeline import WORKER_WORDS
 from helion._compiler.cross_loop_timeline import record_words
 from helion._testing import DEVICE
 from helion._testing import TestCase
@@ -1793,14 +1795,23 @@ class TestGluonRing(TestCase):
             )
             for launch in range(2):
                 for buffer, meta, *_ in timeline._buffers.values() if launch else ():
-                    first, size = meta["parts"]["first"], record_words(4)
+                    size = record_words(4)
                     sections = buffer.view(-1, meta["section"])
-                    # The sections no launch wrote yet (the next launch's).
+                    # The records (each after its worker's or task's words) of
+                    # the sections no launch wrote yet (the next launch's).
                     for section in (~sections.any(1)).nonzero().flatten().tolist():
-                        records = sections[section, first:].view(-1, size)
-                        steps = records[:, len(PART_NAMES) :].unflatten(1, (-1, 4))
-                        # The put and dot words: the clock's low 33 bits on top.
-                        steps[:, :, [0, 1, 3]] = 0x1FFFFFFFF << 30
+                        owners = [(0, meta["workers"], WORKER_WORDS)] + [
+                            (first, count, TASK_WORDS)
+                            for _root, first, count, _name in meta["roots"]
+                        ]
+                        for first, count, words in owners:
+                            rows = sections[section, first:][: count * (words + size)]
+                            steps = rows.view(count, -1)[:, words + len(PART_NAMES) :]
+                            # The put and dot words: the clock's low 33 bits on
+                            # top.
+                            steps.unflatten(1, (-1, 4))[:, :, [0, 1, 3]] = (
+                                0x1FFFFFFFF << 30
+                            )
                 args = (x + launch, w)
                 _, out = code_and_output(kernel, args, **ring)
                 _, expected = code_and_output(scale_then_mm, args, **ring)

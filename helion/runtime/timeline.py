@@ -3,7 +3,7 @@
 out as text at exit (or on ``write()``), read back and drawn.
 
     python -m helion.runtime.timeline plot <timeline.txt> [-o out.png] [--launch N]
-        [--view both|overlap|sm|parts] [--workers W,W,...]
+        [--view both|overlap|sm]
 
 A timeline file has a header, a per-root summary over the kept launches and
 then each launch's records, in microseconds from the launch's first worker
@@ -48,7 +48,7 @@ done, release atomic issued and wait spin ended.  Step k of a task's channel
 reached it (``ready<g>``) and its first put returned, the slot free and the
 TMA issued (``issue<g>``); the consumer's full wait ended; a scaled dot put
 its A and B block scales; the dot issued.  The header names K and the ring
-depth, and a partition summary follows the root summary.
+depth; ``load`` reads the records back for analysis.
 
 A launch's records go to the section of its epoch, which the kernel's launch
 state counts.  A single-process kernel keeps that state per stream: a CUDA
@@ -66,7 +66,6 @@ import atexit
 import collections
 import dataclasses
 import functools
-import itertools
 import logging
 import math
 import os
@@ -213,12 +212,18 @@ def write() -> list[str]:
 def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
     """The complete launches a timeline buffer holds, oldest first."""
     workers, section = meta["workers"], meta["section"]
+    parts = meta.get("parts")
+    # A worker's and a task's partition record follow their own words.
+    record = record_words(parts["steps"]) if parts else 0
     roots = {root: (first, count, name) for root, first, count, name in meta["roots"]}
     launches = []
     total = 0
     for index in range(EPOCHS):
         part = words[index * section : (index + 1) * section]
-        header = part[: workers * WORKER_WORDS].view(workers, WORKER_WORDS)
+        rows = part[: workers * (WORKER_WORDS + record)].view(
+            workers, WORKER_WORDS + record
+        )
+        header = rows[:, :WORKER_WORDS]
         epochs = header[:, 0] >> 32
         epoch = int(epochs.max())
         total = max(total, epoch)
@@ -240,9 +245,14 @@ def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
             for worker, (word, entry, leave) in enumerate(header.tolist())
         }
         tasks = []
+        records: list[tuple[tuple[int, int], torch.Tensor]] = []
         for root, (first, count, _name) in roots.items():
-            records = part[first : first + TASK_WORDS * count].view(count, TASK_WORDS)
-            for task, (word, start, ready, end) in enumerate(records.tolist()):
+            block = part[first : first + (TASK_WORDS + record) * count].view(
+                count, TASK_WORDS + record
+            )
+            for task, (word, start, ready, end) in enumerate(
+                block[:, :TASK_WORDS].tolist()
+            ):
                 if word >> 32 != epoch:
                     continue
                 tasks.append(
@@ -255,16 +265,22 @@ def decode(words: torch.Tensor, meta: TimelineMeta, rank: int = 0) -> Timeline:
                         us(end),
                     )
                 )
+                records.append(((root, task), block[task, TASK_WORDS:]))
+        records += [
+            ((-1, worker), row[WORKER_WORDS:]) for worker, row in enumerate(rows)
+        ]
         launch = Launch(epoch, origin, launch_workers, tasks)
-        if "parts" in meta:
-            _decode_parts(launch, part, meta, workers)
+        if parts:
+            _decode_parts(launch, records, parts["steps"])
         launches.append(launch)
     launches.sort(key=lambda launch: launch.epoch)
-    tasks_end = sum(count for _first, count, _name in roots.values()) * TASK_WORDS
-    stamps = words.view(EPOCHS, section)[:, workers * WORKER_WORDS :][:, :tasks_end]
-    stamps = torch.unique(stamps.reshape(-1, TASK_WORDS)[:, 1:])
+    start = workers * (WORKER_WORDS + record)
+    end = start + sum(count for _first, count, _name in roots.values()) * (
+        TASK_WORDS + record
+    )
+    stamps = words.view(EPOCHS, section)[:, start:end]
+    stamps = torch.unique(stamps.reshape(-1, TASK_WORDS + record)[:, 1:TASK_WORDS])
     steps = torch.diff(stamps[stamps > 0])
-    parts = meta.get("parts")
     return Timeline(
         kernel=meta["kernel"],
         rank=rank,
@@ -285,22 +301,12 @@ _STALE_NS = 1000
 
 
 def _decode_parts(
-    launch: Launch, section: torch.Tensor, meta: TimelineMeta, workers: int
+    launch: Launch,
+    records: list[tuple[tuple[int, int], torch.Tensor]],
+    steps: int,
 ) -> None:
-    """``launch``'s partition records (``Launch.parts`` / ``steps``) of its
-    tasks and workers, from its ``section``."""
-    parts = meta["parts"]
-    steps, size = parts["steps"], record_words(parts["steps"])
-    owners: list[tuple[int, int]] = []
-    present = {(t.root, t.task) for t in launch.tasks}
-    for root, _first, count, _name in meta["roots"]:
-        owners += [(root, task) for task in range(count)]
-    owners += [(-1, worker) for worker in range(workers)]
-    records = section[parts["first"] : parts["first"] + len(owners) * size]
-    records = records.view(len(owners), size)
-    kept = [
-        index for index, owner in enumerate(owners) if owner[0] < 0 or owner in present
-    ]
+    """``launch``'s partition records (``Launch.parts`` / ``steps``): those of
+    its workers and of its tasks, by (root, task)."""
     origin = launch.origin_ns
     stale = origin - _STALE_NS
     end = origin + round(launch.span * 1000) + _STALE_NS
@@ -309,8 +315,8 @@ def _decode_parts(
         return (ns - origin) / 1000 if stale <= ns <= end else None
 
     tail = len(STEP_WORDS)
-    for index, row in zip(kept, records[kept].tolist(), strict=True):
-        root, task = owners[index]
+    rows = torch.stack([row for _owner, row in records]).tolist() if records else []
+    for ((root, task), _row), row in zip(records, rows, strict=True):
         head = tuple(map(time, row[: len(PART_NAMES)]))
         if any(v is not None for v in head):
             launch.parts.append(Part(root, task, head))
@@ -438,8 +444,6 @@ def format_timeline(timeline: Timeline) -> str:
             f"  {name}"
         )
     lines.append("")
-    if timeline.steps:
-        lines += [*_parts_summary(timeline), ""]
     for launch in launches:
         lines.append(f"launch {launch.epoch} {launch.origin_ns}")
         lines += [
@@ -464,155 +468,6 @@ def _words(words: Sequence[float | None]) -> str:
 
 def _times(fields: Sequence[str]) -> tuple[float | None, ...]:
     return tuple(None if f == "-" else float(f) for f in fields)
-
-
-def _after(launch: Launch) -> dict[tuple[int, int], tuple[float, Part | None]]:
-    """Per task: when the task before it on its worker ended (or the worker
-    entered) and that task's partition record (or the worker's): the gap its
-    after-task words split."""
-    records = {(p.root, p.task): p for p in launch.parts}
-    by_worker: dict[int, list[Task]] = collections.defaultdict(list)
-    for task in launch.tasks:
-        by_worker[task.worker].append(task)
-    before: dict[tuple[int, int], tuple[float, Part | None]] = {}
-    for worker, tasks in by_worker.items():
-        last: tuple[float, Part | None] = (
-            launch.workers[worker][1],
-            records.get((-1, worker)),
-        )
-        for task in sorted(tasks, key=lambda t: t.start):
-            before[task.root, task.task] = last
-            if task.end >= last[0]:
-                last = (task.end, records.get((task.root, task.task)))
-    return before
-
-
-# The body's gap before a task, split where its stamps fall in it: the previous
-# task's last release sync, release atomic and wait spin, then its own take.
-_GAP = ("drain", "release", "acquire", "take", "head")
-
-
-def _gap(start: float, end: float, last: Part | None, task: Part | None) -> list[float]:
-    """``_GAP``'s parts of the gap from ``end`` to ``start``."""
-    marks = [
-        None if last is None else last["drained"],
-        None if last is None else last["released"],
-        None if last is None else last["waited"],
-        None if task is None else task["taken"],
-    ]
-    points = [end]
-    for mark in marks:
-        inside = mark is not None and end <= mark <= start
-        points.append(max(points[-1], mark) if inside else points[-1])  # pyrefly: ignore [no-matching-overload]
-    points.append(start)
-    return [b - a for a, b in itertools.pairwise(points)]
-
-
-def _median_mean(values: Sequence[float]) -> str:
-    if not values:
-        return "-"
-    return f"{statistics.median(values):.2f}/{statistics.fmean(values):.2f}"
-
-
-def _parts_summary(timeline: Timeline) -> list[str]:
-    """Per root: the ring steps' phases (issue -> full seen, full -> block
-    scales A and B put -> dot issued, the dot issued -> the producer's put
-    ``depth`` steps later where it waited for that slot, the weight producer's
-    slot wait), its tasks' claim (put -> take) and accumulator wait, and the
-    body's gap before them split at its stamps."""
-    phases: dict[int, dict[str, list[float]]] = collections.defaultdict(
-        lambda: collections.defaultdict(list)
-    )
-    for launch in timeline.launches:
-        steps = {(s.root, s.task, s.channel, s.step): s for s in launch.steps}
-        for s in launch.steps:
-            mine = phases[s.root]
-            mine["steps"].append(1)
-            issues = [v for v in (s["issue0"], s["issue1"]) if v is not None]
-            full, mma = s["full"], s["mma"]
-            if issues and full is not None:
-                mine["tma"].append(full - max(issues))
-            if full is not None and mma is not None:
-                mine["cost"].append(mma - full)
-                ascale, bscale = s["ascale"], s["bscale"]
-                if ascale is not None and bscale is not None:
-                    mine["ascale"].append(ascale - full)
-                    mine["bscale"].append(bscale - ascale)
-                    mine["dot"].append(mma - bscale)
-            if s["ready0"] is not None and s["issue0"] is not None:
-                mine["slot"].append(s["issue0"] - s["ready0"])
-            later = steps.get((s.root, s.task, s.channel, s.step + timeline.depth))
-            for g in (0, 1):
-                if (
-                    later is not None
-                    and mma is not None
-                    and (ready := later[f"ready{g}"]) is not None
-                    and (issue := later[f"issue{g}"]) is not None
-                    and ready < mma
-                ):
-                    mine["free"].append(issue - mma)
-                    break
-        records = {(p.root, p.task): p for p in launch.parts}
-        after = _after(launch)
-        for t in launch.tasks:
-            mine = phases[t.root]
-            record = records.get((t.root, t.task))
-            end, last = after[t.root, t.task]
-            mine["tasks"].append(1)
-            for name, value in zip(_GAP, _gap(t.start, end, last, record), strict=True):
-                mine[name].append(value)
-            mine["gap"].append(t.start - end)
-            if record is not None:
-                if record["acc"] is not None:
-                    mine["acc"].append(record["acc"] - t.start)
-                if record["posted"] is not None and record["taken"] is not None:
-                    mine["claim"].append(record["taken"] - record["posted"])
-    lines = [
-        (
-            "partition steps: median/mean us over steps (issue>full: the later "
-            "producer's put to the full wait's end; full>mma: the consumer's step "
-            "= a-scale + b-scale + dot for a scaled dot; mma>free: the dot to the "
-            f"put {timeline.depth} steps later where its producer waited)"
-        ),
-        (
-            "  root  steps  issue>full  full>mma  a-scale  b-scale  dot  mma>free  "
-            "slot-wait  name"
-        ),
-    ]
-    for root, (_count, name) in timeline.roots.items():
-        mine = phases.get(root)
-        if not mine or not mine["steps"]:
-            continue
-        lines.append(
-            f"  {root:<4}  {len(mine['steps']):<5}  "
-            + "  ".join(
-                _median_mean(mine[key])
-                for key in ("tma", "cost", "ascale", "bscale", "dot", "free", "slot")
-            )
-            + f"  {name}"
-        )
-    lines += [
-        "",
-        (
-            "partition tasks: median/mean us over tasks (claim: put>take; acc: "
-            "start to the accumulator taken; gap: the body's time from its previous "
-            "task's end (or entry) to the start = drain + release + acquire + take "
-            "+ head)"
-        ),
-        "  root  tasks  claim  acc  gap  " + "  ".join(_GAP) + "  name",
-    ]
-    for root, (_count, name) in timeline.roots.items():
-        mine = phases.get(root)
-        if not mine or not mine["tasks"]:
-            continue
-        lines.append(
-            f"  {root:<4}  {len(mine['tasks']):<5}  "
-            + "  ".join(
-                _median_mean(mine[key]) for key in ("claim", "acc", "gap", *_GAP)
-            )
-            + f"  {name}"
-        )
-    return lines
 
 
 def load(path: str) -> Timeline:
@@ -690,7 +545,7 @@ _COLORS = (
     "#b6992d",
 )
 _HATCHES = ("", "//", "\\\\", "xx")
-VIEWS = ("both", "overlap", "sm", "parts")
+VIEWS = ("both", "overlap", "sm")
 
 
 def _style(root: int) -> tuple[str, str]:
@@ -801,153 +656,11 @@ def _plot_sm(ax: Axes, chosen: Launch) -> None:
     )
 
 
-# The partition lanes of a worker (``plot``'s parts view), top to bottom.
-_LANES = ("body", "mma", "producer0", "producer1")
-# The derived step times the parts view plots, with their markers.
-_DERIVED = (
-    ("issue>full", "#4e79a7", "o"),
-    ("full>mma", "#f28e2b", "s"),
-    ("mma>free", "#59a14f", "^"),
-)
-
-
-def _step_workers(chosen: Launch) -> dict[tuple[int, int], int]:
-    return {(t.root, t.task): t.worker for t in chosen.tasks}
-
-
-def _parts_workers(chosen: Launch, workers: Sequence[int] | None) -> list[int]:
-    """``workers``, else up to eight workers with ring steps, evenly spread."""
-    if workers:
-        return list(workers)
-    owner = _step_workers(chosen)
-    stepped = sorted({owner[s.root, s.task] for s in chosen.steps if s.root >= 0})
-    stepped = stepped or sorted(chosen.workers)
-    pick = max(1, len(stepped) // 8)
-    return stepped[::pick][:8]
-
-
-def _plot_parts(ax: Axes, chosen: Launch, workers: list[int]) -> None:
-    """Per worker, a lane per partition: the body's tasks (pale waiting, solid
-    working; ticks where it took the ticket, took the accumulator and, after a
-    task, drained, released and passed a wait), the MMA partition's steps (full
-    wait ended -> dot issued) and each producer's (reached the step -> its put
-    returned)."""
-    owner = _step_workers(chosen)
-    rows = {
-        (worker, lane): index * (len(_LANES) + 1) + offset
-        for index, worker in enumerate(workers)
-        for offset, lane in enumerate(_LANES)
-    }
-    for task in chosen.tasks:
-        if (row := rows.get((task.worker, "body"))) is None:
-            continue
-        color, hatch = _style(task.root)
-        ax.broken_barh(
-            [(task.start, task.ready - task.start)],
-            (row - 0.08, 0.16),
-            facecolors=color,
-            alpha=0.6,
-            linewidth=0,
-        )
-        ax.broken_barh(
-            [(task.ready, task.end - task.ready)],
-            (row - 0.35, 0.7),
-            facecolors=color,
-            edgecolor="#fcfcfb",
-            linewidth=0.2,
-            hatch=hatch,
-        )
-    worker_of = {(t.root, t.task): t.worker for t in chosen.tasks}
-    for part in chosen.parts:
-        worker = part.task if part.root < 0 else worker_of.get((part.root, part.task))
-        if (row := rows.get((worker, "body"))) is None:  # pyrefly: ignore [bad-argument-type]
-            continue
-        marks = [part[n] for n in ("taken", "acc", "drained", "released", "waited")]
-        ax.vlines(
-            [m for m in marks if m is not None],
-            row - 0.45,
-            row + 0.45,
-            colors="#3a3936",
-            linewidth=0.6,
-        )
-    for step in chosen.steps:
-        worker = step.task if step.root < 0 else owner.get((step.root, step.task))
-        color, _hatch = _style(step.root)
-        spans = [
-            ("mma", step["full"], step["mma"]),
-            ("producer0", step["ready0"], step["issue0"]),
-            ("producer1", step["ready1"], step["issue1"]),
-        ]
-        for lane, begin, end in spans:
-            row = rows.get((worker, lane))  # pyrefly: ignore [bad-argument-type]
-            if row is None or begin is None or end is None:
-                continue
-            ax.broken_barh(
-                [(begin, max(end - begin, 0.01))],
-                (row - 0.3, 0.6),
-                facecolors=color,
-                edgecolor="#fcfcfb",
-                linewidth=0.2,
-            )
-    ticks = sorted(rows.values())
-    ax.set_yticks(ticks)
-    ax.set_yticklabels(
-        [f"w{worker} {lane}" for (worker, lane) in sorted(rows, key=rows.get)],  # pyrefly: ignore [bad-argument-type]
-        fontsize=6,
-    )
-    ax.set_ylim(max(ticks) + 0.7, -0.7)
-    ax.set_title(
-        "Partition lanes · body: tasks (ticks: take, accumulator, after-task "
-        "drain / release / wait) · mma: full -> dot issued · producers: reached "
-        "-> put returned",
-        loc="left",
-        fontsize=9,
-    )
-
-
-def _plot_derived(ax: Axes, timeline: Timeline, chosen: Launch) -> None:
-    """Each step's issue -> full seen, full -> dot issued and dot -> the put
-    ``depth`` steps later (where its producer waited), at the step's issue."""
-    steps = {(s.root, s.task, s.channel, s.step): s for s in chosen.steps}
-    points: dict[str, list[tuple[float, float]]] = collections.defaultdict(list)
-    for s in chosen.steps:
-        issues = [v for v in (s["issue0"], s["issue1"]) if v is not None]
-        full, mma = s["full"], s["mma"]
-        if issues and full is not None:
-            points["issue>full"].append((max(issues), full - max(issues)))
-        if full is not None and mma is not None:
-            points["full>mma"].append((full, mma - full))
-        later = steps.get((s.root, s.task, s.channel, s.step + timeline.depth))
-        if later is not None and mma is not None:
-            ready, issue = later["ready0"], later["issue0"]
-            if ready is not None and issue is not None and ready < mma:
-                points["mma>free"].append((mma, issue - mma))
-    for name, color, marker in _DERIVED:
-        if points[name]:
-            xs, ys = zip(*points[name], strict=True)
-            ax.scatter(
-                xs, ys, s=8, color=color, marker=marker, linewidths=0, label=name
-            )
-    ax.set_ylabel("us", fontsize=8)
-    ax.set_ylim(bottom=0)
-    ax.legend(loc="upper left", bbox_to_anchor=(1.0, 1.0), fontsize=7, frameon=False)
-    ax.set_title(
-        "Per-step times (us) at the step's issue / full / dot", loc="left", fontsize=9
-    )
-
-
-def plot(
-    timeline: Timeline,
-    output: str,
-    launch: int = -1,
-    view: str = "both",
-    workers: Sequence[int] | None = None,
-) -> None:
+def plot(timeline: Timeline, output: str, launch: int = -1, view: str = "both") -> None:
     """Draw one launch: ``view`` "overlap" gives each root's window (waiting
     until its first task is ready, then working until its last task ends), "sm"
-    a row per SM lane with a bar per task, "both" the two panels on one time
-    axis, and "parts" (partition records) a lane per partition of ``workers``
-    (default: up to eight with ring steps) above the steps' derived times."""
+    a row per SM lane with a bar per task, and "both" the two panels on one
+    time axis."""
     # A bare Figure draws without pyplot, leaving the process's backend alone.
     import matplotlib.figure  # pyrefly: ignore [missing-import]
     import matplotlib.patches  # pyrefly: ignore [missing-import]
@@ -957,29 +670,22 @@ def plot(
     chosen = timeline.launches[launch]
     roots = len({task.root for task in chosen.tasks})
     window_height = max(1.2, 0.18 * roots)
-    lanes = _parts_workers(chosen, workers) if view == "parts" else []
     heights = {
         "overlap": [window_height],
         "sm": [8.0],
         "both": [window_height, max(4.0, 10.4 - window_height)],
-        "parts": [max(4.0, 0.5 * len(lanes) * len(_LANES)), 3.0],
     }[view]
     fig = matplotlib.figure.Figure(figsize=(24, sum(heights) + 1.6))
     axes = fig.subplots(
         len(heights), 1, sharex=True, gridspec_kw={"height_ratios": heights}
     )
     axes = list(axes) if len(heights) > 1 else [axes]
-    names = {"both": ("overlap", "sm"), "parts": ("parts", "derived")}.get(
-        view, (view,)
-    )
+    names = {"both": ("overlap", "sm")}.get(view, (view,))
     panels = dict(zip(names, axes, strict=True))
     if "overlap" in panels:
         _plot_overlap(panels["overlap"], timeline, chosen)
     if "sm" in panels:
         _plot_sm(panels["sm"], chosen)
-    if "parts" in panels:
-        _plot_parts(panels["parts"], chosen, lanes)
-        _plot_derived(panels["derived"], timeline, chosen)
     for ax in axes:
         ax.set_xlim(0, chosen.span)
         ax.grid(axis="x", color="#e6e5e0", linewidth=0.5)
@@ -989,7 +695,6 @@ def plot(
             spine.set_color("#bdbcb8")
     axes[-1].set_xlabel("Time since the launch's first worker entry (us)", fontsize=8)
     if "overlap" not in panels:
-        # (Above the parts view's derived panel and its own legend.)
         axes[0].legend(
             handles=[
                 matplotlib.patches.Patch(
@@ -1005,11 +710,7 @@ def plot(
     # Room left of the panels for the longest label (7 pt, about 0.055 in a
     # character), and the header lines a fixed distance from the top.
     labels = [name for _count, name in timeline.roots.values()]
-    longest = (
-        max(map(len, labels))
-        if "overlap" in panels
-        else len("w000 producer0" if "parts" in panels else "SM 000")
-    )
+    longest = max(map(len, labels)) if "overlap" in panels else len("SM 000")
     left = min(0.4, (0.055 * longest + 0.3) / fig.get_figwidth())
     height = fig.get_figheight()
     fig.suptitle(
@@ -1018,7 +719,6 @@ def plot(
             "both": "megakernel timeline",
             "overlap": "root windows",
             "sm": "SM-level Gantt",
-            "parts": "partition lanes",
         }[view],
         x=left,
         y=1 - 0.15 / height,
@@ -1059,17 +759,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         choices=VIEWS,
         default="both",
         help="overlap: each root's window; sm: a row per SM lane; both "
-        "(default): the two panels on one time axis; parts: partition lanes "
-        "and per-step times (megakernel_timeline_steps)",
-    )
-    plot_parser.add_argument(
-        "--workers",
-        help="parts view: comma-separated workers (default: up to eight with steps)",
+        "(default): the two panels on one time axis",
     )
     args = parser.parse_args(argv)
     output = args.output or os.path.splitext(args.timeline)[0] + ".png"
-    workers = [int(w) for w in args.workers.split(",")] if args.workers else None
-    plot(load(args.timeline), output, args.launch, args.view, workers)
+    plot(load(args.timeline), output, args.launch, args.view)
     print(output)
 
 

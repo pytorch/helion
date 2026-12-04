@@ -1247,9 +1247,10 @@ class Settings(_Settings):
             "partition's acc_commit; per ring step of a task's first K (each "
             "channel), each producer reaching the step and issuing its loads, "
             "the consumer's full wait ending, a scaled dot's block scales put and "
-            "the dot issued. The files gain part and step lines, a partition "
-            "summary and the plot's parts view. It costs a few relaxed atomics a "
-            "step in each partition: compare times within a timeline. 0 (the "
+            "the dot issued. The files gain part and step lines "
+            "(helion.runtime.timeline.load reads them back). It costs a few "
+            "relaxed atomics a step in each partition: compare times within a "
+            "timeline. 0 (the "
             "default) leaves the generated code as without it. "
             "Set HELION_TIMELINE_STEPS=K."
         ),
