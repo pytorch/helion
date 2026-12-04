@@ -10562,6 +10562,30 @@ class TestMppTileStore(unittest.TestCase):
         self.assertIn("matmul2d_descriptor", msl)
         self.assertNotIn("_mpp_store", msl)
 
+    def test_run_stores(self) -> None:
+        """An element-wise store writes four slots at a time, with one vector
+        store where they are consecutive elements from an aligned address and
+        slot by slot otherwise: at whole and edge tiles, into rows that start
+        off a vector's alignment and into a column-major output."""
+        config = helion.Config(block_sizes=[32, 64, 32], num_warps=4)
+        bf = torch.bfloat16
+        for m, k, n in ((80, 96, 72), (80, 96, 90)):
+            x, y = _randn(m, k), _randn(k, n)
+            for out in (
+                torch.empty(m, n, dtype=bf, device=DEVICE),
+                torch.empty(m, n + 1, dtype=bf, device=DEVICE)[:, 1:],
+                torch.empty(n, m, dtype=bf, device=DEVICE).T,
+            ):
+                with self.subTest(
+                    shape=(m, k, n),
+                    strides=out.stride(),
+                    offset=out.storage_offset(),
+                ):
+                    res, _, msl = _run(tile_store_mm, (x, y, out), config)
+                    _close(res, _mm(x, y) + y[0].cpu().double())
+                    self.assertIs(res, out)
+                    self.assertIn("_rs_o[_er] = (long)(", msl)
+
     def test_destination_probe(self) -> None:
         """The probe the tile store asks (``coop_layout``) agrees with each
         thread's slots read back to the host, for half and bfloat
@@ -13820,13 +13844,16 @@ def epi_col_as_row(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
     return out
 
 
+#: The head of an unrolled element loop: one slot at a time, or a loop that
+#: stores runs of four slots.
+_ELEMENT_LOOP = r"for \(ushort (_e[ij]) = 0; \1 < _mpp_slots; \1(?:\+\+| \+= 4)\) \{"
+
+
 def _vec_stores(msl: str) -> int:
     """How many element loops store a value read from a staged vector (an
     update's loop writes its element back instead)."""
     count = 0
-    for match in re.finditer(
-        r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{", msl
-    ):
+    for match in re.finditer(_ELEMENT_LOOP, msl):
         depth, end = 1, match.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(msl[end], 0)
@@ -16617,8 +16644,7 @@ def _element_loops_with(msl: str, pattern: str) -> list[int]:
     """Where each element loop over a cooperative tensor whose body matches
     ``pattern`` starts in ``msl``."""
     starts = []
-    head = r"for \(ushort _ei = 0; _ei < _mpp_slots; _ei\+\+\) \{"
-    for loop in re.finditer(head, msl):
+    for loop in re.finditer(_ELEMENT_LOOP, msl):
         depth, end = 1, loop.end()
         while depth:
             depth += {"{": 1, "}": -1}.get(msl[end], 0)

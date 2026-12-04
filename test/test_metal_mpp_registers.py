@@ -293,7 +293,8 @@ class TestRegisterCodegen(TestCase):
         self.assertIn(
             "for (ushort _e = 0; _e < acc.get_capacity(); _e++) acc[_e] = 0.0f;", msl
         )
-        self.assertIn("constexpr ushort _mpp_slots = ((512u + 32 - 1) / 32)", msl)
+        # 16 slots: the count the store's runs of four were planned on.
+        self.assertIn("constexpr ushort _mpp_slots = 16;", msl)
         self.assertNotIn(".begin(); _it != ", msl)
 
     def test_op_shapes(self) -> None:
