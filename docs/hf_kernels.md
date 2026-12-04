@@ -208,7 +208,7 @@ This pushes the kernel to the `repo-id` from `build.toml` under the version give
 
 ## 6. Use the kernel from the Hub
 
-After we have successfully publised the kernel on the Hugging Face Hub, we can use it with the `kernels` library.
+After we have successfully published the kernel on the Hugging Face Hub, we can use it with the `kernels` library.
 
 ### As a function
 
