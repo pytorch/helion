@@ -8,32 +8,45 @@ from __future__ import annotations
 import ast
 import dataclasses
 import re
+from types import SimpleNamespace
 import unittest
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 
 import helion
 from helion import exc
 from helion._compiler.metal.metal_jit import _grid_dims
 from helion._compiler.metal.metal_jit import _shared_storage
+from helion._compiler.metal.metal_launcher import tile_counters
 from helion._compiler.metal.msl_phases import PHASE_ACCESS_GLOBAL
 from helion._compiler.metal.msl_phases import coherent_buffers
 from helion._compiler.metal.msl_phases import coherent_param_prologue
 from helion._compiler.metal.search_surface import kernel_facts
 from helion._compiler.metal.ticketed_phases import launch_dims
+from helion._compiler.metal.tile_completion import TILE_COMPLETION_GLOBAL
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_export import add_one
 from helion._testing.metal_phases import bounded_by_tensor
+from helion._testing.metal_phases import copy_through_one
 from helion._testing.metal_phases import matmul_then_read
 from helion._testing.metal_phases import matvec_then_norm
 from helion._testing.metal_phases import pingpong
 from helion._testing.metal_phases import row_sums_then_scale
+from helion._testing.metal_phases import rows_through_new_axis
 from helion._testing.metal_phases import scale_by_first
 from helion._testing.metal_phases import scale_then_matmul
 from helion._testing.metal_phases import scale_then_reverse
+from helion._testing.metal_phases import shift_through
+from helion._testing.metal_phases import split_attention
+from helion._testing.metal_phases import split_k_mm
+from helion._testing.metal_phases import split_rows_then_flip
+from helion._testing.metal_phases import split_rows_then_sum
+from helion._testing.metal_phases import split_rows_then_top
 from helion._testing.metal_phases import three_phases
 from helion._testing.metal_phases import tile_topk_then_scale
 from helion._testing.metal_phases import two_phase_matmuls
@@ -325,8 +338,9 @@ class TestMetalPhaseCodegen(unittest.TestCase):
         """An MPP matmul's result spreads over every SIMD group of the
         launch, so a phase whose matmul root lays out fewer threads than the
         launch compiles.  The split-K example at its default config: an MPP
-        root of one thread beside a 128-thread sum, whose partials every
-        thread stores, the same values on each.  And an 8 x 16 matmul root
+        root of one thread beside a 128-thread sum, whose partials the
+        matmul's element loop stores (only the later phase reads them).  And
+        an 8 x 16 matmul root
         in a 64 x 16 launch, whose result is stored through the matmul's
         element loop, beside an elementwise root that lays out no threads
         along y and so takes ``tid[1] < 1``."""
@@ -341,7 +355,7 @@ class TestMetalPhaseCodegen(unittest.TestCase):
             )
         )
         self.assertIn("_block_dims=(128, 1, 1)", code)
-        self.assertRegex(code, r"tl\.store\(tmp \+ [^\n]*, _mpp_v_\d+, None\)")
+        self.assertRegex(code, r"tl\.store\(tmp \+ [^\n]*, acc, None\)\n")
         x = torch.randn(64, 64, dtype=torch.float16)
         code = scale_then_matmul.bind((x, x.clone())).to_code(
             helion.Config(block_sizes=[1, 64, 32, 32, 32], pid_type="flat")
@@ -497,6 +511,217 @@ class TestMetalPhaseCodegen(unittest.TestCase):
             r"hl.barrier\(\) phases; use num_warps=1",
         ):
             bound.to_code(helion.Config(**{**config.config, "num_warps": 2}))
+
+    def test_per_tile_completion(self) -> None:
+        """Split-K row sums whose phase 1 reads only its own row tile's
+        partials: the launch has phase 0's tasks only, one counter per row
+        tile, and no ticket; the last arriver of a tile runs its phase-1
+        task.  ``chunks`` is a scalar argument, so a call with none launches
+        phase 1's tasks alone (``or``).  The counters are the kernel's own,
+        zeroed once (``metal_launcher.tile_counters``)."""
+        x = torch.randn(256, 1000)
+        code = split_rows_then_sum.bind((x, torch.empty(256), 5)).to_code(
+            helion.Config(block_sizes=[16, 64], pid_type="flat")
+        )
+        self.assertNotIn("helion_phase.ticket(", code)
+        self.assertNotIn("helion_phase.wait(", code)
+        self.assertEqual(code.count("helion_phase.arrive_tile("), 1)
+        self.assertRegex(
+            code,
+            r"_launcher\(_helion_split_rows_then_sum, \(chunks \* [^\n]* or 16,\), "
+            r"_metal_tile_counters\(_helion_split_rows_then_sum, 16 \+ 1, x\.device\)",
+        )
+        self.assertIn(
+            f"{TILE_COMPLETION_GLOBAL} = {{'kept_apart': ['out', 'part'], ", code
+        )
+
+    def test_barrier_knob(self) -> None:
+        """``metal_barrier`` is searched where an ``hl.barrier()`` separates
+        two roots, and left out of the default config and of kernels without
+        a barrier."""
+        x = torch.randn(256, 1000)
+        spec = split_rows_then_sum.bind((x, torch.empty(256), 5)).config_spec
+        self.assertIn("metal_barrier", spec._flat_fields())
+        self.assertNotIn("metal_barrier", spec.default_config().config)
+        for kernel, args in (
+            (add_one, (x,)),
+            (three_phases, (torch.randn(64), torch.randn(32))),
+        ):
+            spec = kernel.bind(args).config_spec
+            self.assertNotIn("metal_barrier", spec._flat_fields())
+        with self.assertRaisesRegex(exc.InvalidConfig, "metal_barrier must be one of"):
+            split_rows_then_sum.bind((x, torch.empty(256), 5)).to_code(
+                helion.Config(block_sizes=[16, 64], metal_barrier="grid")
+            )
+
+    def test_per_tile_needs_its_own_tile(self) -> None:
+        """A phase 1 that reads another row tile's partials, or a config
+        whose phase-1 tiles differ from phase 0's, keeps the ticketed grid
+        barrier."""
+        x = torch.randn(256, 1000)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        code = split_rows_then_flip.bind((x, 5)).to_code(config)
+        self.assertIn("helion_phase.ticket(", code)
+        self.assertNotIn("arrive_tile", code)
+        y = torch.randn(32, 64)
+        w = torch.randn(48, 64)
+        bound = matvec_then_norm.bind((y, w))
+        for block_sizes, per_tile in (
+            ([16, 16, 8, 16, 8], True),
+            ([16, 16, 8, 16, 4], False),
+        ):
+            with self.subTest(block_sizes=block_sizes):
+                code = bound.to_code(
+                    helion.Config(block_sizes=block_sizes, pid_type="flat")
+                )
+                self.assertEqual("arrive_tile" in code, per_tile)
+
+    def test_per_tile_refusals(self) -> None:
+        """The ticketed launch stays where the proof can't see the tiles: a
+        subscript with ``None`` (its positions are not dimensions), a matched
+        dimension of size 1 (codegen drops its subscript), static or a
+        run-time size that is 1, and a ``torch.topk`` when phase 0 may have no
+        tasks (phase 1's case then stays beside the completing task's copy,
+        and a selection runs once per kernel body).  Each was per-tile
+        before."""
+        cases = [
+            (
+                rows_through_new_axis,
+                (torch.randn(128, 128),),
+                helion.Config(block_sizes=[16, 16, 16], pid_type="flat"),
+            ),
+            (
+                copy_through_one,
+                (torch.randn(128), torch.randn(1)),
+                helion.Config(block_sizes=[1], pid_type="flat"),
+            ),
+            (
+                split_rows_then_top,
+                (torch.randn(64, 64), torch.empty(64), 4),
+                helion.Config(block_sizes=[16, 64], num_warps=32, pid_type="flat"),
+            ),
+        ]
+        dynamic = helion.kernel(
+            copy_through_one.fn, backend="metal", static_shapes=False
+        )
+        cases.append((dynamic, cases[1][1], cases[1][2]))
+        for kernel, args, config in cases:
+            with self.subTest(kernel=kernel.name):
+                code = kernel.bind(args).to_code(config)
+                self.assertIn("helion_phase.ticket(", code)
+                self.assertNotIn("arrive_tile", code)
+        render_msl(*cases[2])
+        # The dynamic split-K kernel, whose partials span the rows, stays
+        # per-tile.
+        sums = helion.kernel(
+            split_rows_then_sum.fn, backend="metal", static_shapes=False
+        )
+        code = sums.bind((torch.randn(256, 1000), torch.empty(256), 5)).to_code(
+            helion.Config(block_sizes=[16, 64], pid_type="flat")
+        )
+        self.assertIn("arrive_tile", code)
+
+    def test_capture_gets_its_own_counters(self) -> None:
+        """A capture of a per-tile launch holds zeros of its own, not the
+        compiled kernel's counters, which its later launches keep using."""
+        x, out = torch.randn(256, 1000), torch.empty(256)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        values = []
+        for _ in range(2):
+            (launch,) = capture_metal_launches(split_rows_then_sum, (x, out, 5), config)
+            (state,) = [a for a in launch.arguments if a.counters]
+            assert isinstance(state.value, torch.Tensor)
+            values.append(state.value)
+        values[0].fill_(1)
+        self.assertEqual(values[1].count_nonzero().item(), 0)
+        self.assertNotEqual(values[0].data_ptr(), values[1].data_ptr())
+
+    def test_tile_counters_kept_per_stream(self) -> None:
+        """One counter buffer per device and stream, grown for a launch of
+        more groups and sliced for one of fewer; under fake tensors the
+        counters are fresh and nothing is kept."""
+        kernel = SimpleNamespace(tile_counters={})
+        device = torch.device("cpu")
+        first = tile_counters(kernel, 4, device)
+        self.assertEqual(first.shape, (4,))
+        grown = tile_counters(kernel, 8, device)
+        self.assertEqual(tile_counters(kernel, 2, device).data_ptr(), grown.data_ptr())
+        self.assertEqual(list(kernel.tile_counters), [("cpu", None)])
+        self.assertEqual(kernel.tile_counters["cpu", None].numel(), 8)
+        shape_env = ShapeEnv()
+        with FakeTensorMode(shape_env=shape_env):
+            groups = shape_env.create_unbacked_symint()
+            fake = tile_counters(kernel, groups, device)
+        self.assertIsInstance(fake.shape[0], torch.SymInt)
+        self.assertEqual(kernel.tile_counters["cpu", None].numel(), 8)
+
+    def test_per_tile_buffers_kept_apart(self) -> None:
+        """The proof saw ``out`` apart from ``x``: a call writing the sums
+        into a view of ``x`` runs every phase-1 task in the launch's last
+        phase-0 task instead, counting the launch's arrivals on the counter
+        past the groups'."""
+        x = torch.randn(256, 1000)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        apart = render_msl(split_rows_then_sum, (x, torch.empty(256), 5), config)
+        self.assertNotIn("_tile_key_each", apart)
+        shared = render_msl(
+            split_rows_then_sum,
+            (x, torch.empty(256), 5),
+            config,
+            run_args=(x, x.view(-1)[:256], 5),
+        )
+        self.assertIn(
+            "helion_phase::arrive_tile(_helion_phase_state, _tile_slot, 16, (chunks * ",
+            shared,
+        )
+        self.assertIn(
+            "for (int _tile_key_each = 0; _tile_key_each < 16; _tile_key_each += 1)",
+            shared,
+        )
+        self.assertIn("helion_phase::sync_threadgroup();", shared)
+
+    def test_per_tile_view_overlapping_itself(self) -> None:
+        """A handed-on argument whose view overlaps itself (``scratch[i, 1]``
+        is ``scratch[i + 1, 0]``) runs phase 1 after all of phase 0, though
+        it shares its storage with no other argument."""
+        x = torch.randn(256)
+        config = helion.Config(block_sizes=[16], pid_type="flat")
+        apart = render_msl(shift_through, (x, torch.zeros(256, 2)), config)
+        self.assertIn("helion_phase::arrive_tile(_helion_phase_state", apart)
+        self.assertNotIn("_tile_key_each", apart)
+        overlapping = torch.zeros(257).as_strided((256, 2), (1, 1))
+        shared = render_msl(shift_through, (x, overlapping), config)
+        self.assertIn("_tile_key_each", shared)
+
+    def test_matmul_result_handed_on(self) -> None:
+        """An MPP result that only a later phase reads is stored through the
+        matmul's element loop: the barrier orders the threads that wrote and
+        read it."""
+        a = torch.randn(64, 256, dtype=torch.float16)
+        b = torch.randn(256, 64, dtype=torch.float16)
+        code = split_k_mm.bind((a, b, 4)).to_code(
+            helion.Config(block_sizes=[16, 16, 16], metal_matmul="mpp", pid_type="flat")
+        )
+        self.assertRegex(code, r"tl\.store\(part \+ [^\n]*, acc, None\)\n")
+        self.assertIn("arrive_tile", code)
+
+    def test_coherent_lane_loads_vectorized(self) -> None:
+        """Phase 1 reads the partials through a coherent alias, eight lanes
+        of D per thread: each four lanes from an index the compiler proves a
+        multiple of 4 become one ``load4``, which their masks guard."""
+        q, k, v = torch.randn(32, 64), torch.randn(512, 64), torch.randn(512, 64)
+        o = torch.empty(4, 32, 64)
+        config = helion.Config(
+            block_sizes=[16, 64, 32],
+            num_threads=[16, 8, 8],
+            metal_matmul="scalar",
+            pid_type="flat",
+        )
+        msl = render_msl(split_attention, (q, k, v, o), config)
+        loads = re.findall(r"helion_phase::load4\(o__coherent, [^;]*;", msl)
+        self.assertEqual(len(loads), 2)
+        self.assertTrue(all("mask_" in load for load in loads))
+        self.assertNotRegex(msl, r"auto load_\d+__lane[1-7] = [^;]*o__coherent\[")
 
 
 class TestMetalPhasePlan(unittest.TestCase):

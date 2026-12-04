@@ -21,6 +21,10 @@ from helion._testing.metal_phases import row_sums_then_scale
 from helion._testing.metal_phases import scale_by_first
 from helion._testing.metal_phases import scale_then_matmul
 from helion._testing.metal_phases import scale_then_reverse
+from helion._testing.metal_phases import shift_through
+from helion._testing.metal_phases import split_attention
+from helion._testing.metal_phases import split_k_mm
+from helion._testing.metal_phases import split_rows_then_sum
 from helion._testing.metal_phases import three_phases
 from helion._testing.metal_phases import tile_topk_then_scale
 
@@ -209,6 +213,147 @@ class TestMetalPhases(unittest.TestCase):
                 )
                 torch.testing.assert_close(out, expected, rtol=0, atol=0)
                 torch.testing.assert_close(b, expected_b, rtol=0, atol=0)
+
+    def test_per_tile_completion(self) -> None:
+        """The last arriver of each row tile adds its chunks: right at 0, 1
+        and 16 chunks (0: phase 1 runs alone), over 4096 threadgroups at 16
+        chunks, and on every call (the counters reset themselves)."""
+        x = torch.randn(4096, 1000, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        expected = x.sum(-1)
+        for chunks in (0, 1, 16):
+            out = torch.empty(4096, device=DEVICE)
+            fn = split_rows_then_sum.bind((x, out, chunks)).compile_config(config)
+            with self.subTest(chunks=chunks):
+                for _ in range(3):
+                    out.fill_(float("nan"))
+                    fn(x, out, chunks)
+                    torch.testing.assert_close(
+                        out,
+                        expected if chunks else torch.zeros_like(out),
+                        rtol=1e-5,
+                        atol=1e-4,
+                    )
+
+    def test_per_tile_counters_reset(self) -> None:
+        """10,000 calls in a row on the counters zeroed once: each completed
+        launch leaves them zero for the next."""
+        x = torch.randn(256, 300, device=DEVICE)
+        out = torch.empty(256, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        fn = split_rows_then_sum.bind((x, out, 3)).compile_config(config)
+        expected = x.sum(-1)
+        for i in range(10_000):
+            fn(x, out, 3)
+            if i % 1000 == 999:
+                torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-4)
+                out.fill_(float("nan"))
+
+    def test_per_tile_view_overlapping_itself(self) -> None:
+        """Phase 1 reads column 1 of a view whose rows overlap, which is the
+        next row's column 0: every row sees the next one's write."""
+        config = helion.Config(block_sizes=[16], pid_type="flat")
+        x = torch.randn(256, device=DEVICE)
+        for _ in range(3):
+            buf = torch.full((257,), 7.0, device=DEVICE)
+            scratch = buf.as_strided((256, 2), (1, 1))
+            out, _, msl = run_with_msl(shift_through, (x, scratch), config)
+            self.assertIn("_tile_key_each", msl)
+            torch.testing.assert_close(out[:255], x[1:])
+
+    def test_per_tile_streams(self) -> None:
+        """One compiled per-tile kernel on two MPS streams in turn: each
+        stream has counters of its own."""
+        x = torch.randn(1024, 300, device=DEVICE)
+        y = torch.randn(1024, 300, device=DEVICE)
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        out_x = torch.empty(1024, device=DEVICE)
+        out_y = torch.empty(1024, device=DEVICE)
+        fn = split_rows_then_sum.bind((x, out_x, 4)).compile_config(config)
+        # The inputs, written on the current stream, are ready for the others.
+        torch.mps.synchronize()
+        streams = [torch.mps.Stream(), torch.mps.Stream()]
+        for _ in range(20):
+            with torch.mps.stream(streams[0]):
+                fn(x, out_x, 4)
+            with torch.mps.stream(streams[1]):
+                fn(y, out_y, 4)
+        torch.mps.synchronize()
+        torch.testing.assert_close(out_x, x.sum(-1), rtol=1e-5, atol=1e-4)
+        torch.testing.assert_close(out_y, y.sum(-1), rtol=1e-5, atol=1e-4)
+
+    def test_ticketed_barrier_choice(self) -> None:
+        """``metal_barrier="ticketed"`` keeps the ticketed launch for a kernel
+        the per-tile proof holds for."""
+        x = torch.randn(1024, 1000, device=DEVICE)
+        out = torch.empty(1024, device=DEVICE)
+        config = helion.Config(
+            block_sizes=[16, 64], pid_type="flat", metal_barrier="ticketed"
+        )
+        result, _, msl = run_with_msl(split_rows_then_sum, (x, out, 8), config)
+        self.assertIn("helion_phase::wait(", msl)
+        self.assertNotIn("helion_phase::arrive_tile(", msl)
+        torch.testing.assert_close(result, x.sum(-1), rtol=1e-5, atol=1e-4)
+
+    def test_per_tile_matmul(self) -> None:
+        """Split-K MPP matmul: each output tile's last K chunk adds the
+        partials its element loop stored, which the other chunks' threads
+        wrote."""
+        a = torch.randn(64, 512, device=DEVICE, dtype=torch.float16)
+        b = torch.randn(512, 48, device=DEVICE, dtype=torch.float16)
+        out, _, msl = run_with_msl(
+            split_k_mm,
+            (a, b, 4),
+            helion.Config(
+                block_sizes=[16, 16, 32], metal_matmul="mpp", pid_type="flat"
+            ),
+        )
+        self.assertIn("helion_phase::arrive_tile(_helion_phase_state", msl)
+        self.assertIn("matmul2d", msl)
+        torch.testing.assert_close(out, a.float() @ b.float(), rtol=1e-3, atol=1e-2)
+
+    def test_coherent_lane_loads(self) -> None:
+        """Split-key attention whose merge reads four partials at a time
+        through the coherent alias: right with ``o`` aligned for the vector
+        and with it one element off (the element-wise fallback)."""
+        q = torch.randn(32, 64, device=DEVICE)
+        k = torch.randn(512, 64, device=DEVICE)
+        v = torch.randn(512, 64, device=DEVICE)
+        expected = torch.softmax(q @ k.T, -1) @ v
+        config = helion.Config(
+            block_sizes=[16, 64, 32],
+            num_threads=[16, 8, 8],
+            metal_matmul="scalar",
+            pid_type="flat",
+        )
+        for offset in (0, 1):
+            buf = torch.empty(4 * 32 * 64 + 1, device=DEVICE)
+            o = buf[offset : offset + 4 * 32 * 64].view(4, 32, 64)
+            with self.subTest(offset=offset):
+                out, _, msl = run_with_msl(split_attention, (q, k, v, o), config)
+                self.assertIn("helion_phase::load4(o__coherent", msl)
+                torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-4)
+
+    def test_per_tile_shared_storage(self) -> None:
+        """Row sums written into a view of the input they sum: the per-tile
+        launch runs phase 1 after all of phase 0, so every row sums the input
+        as it was, and the next call with separate tensors is per tile
+        again."""
+        config = helion.Config(block_sizes=[16, 64], pid_type="flat")
+        x = torch.randn(256, 1000, device=DEVICE)
+        expected = x.sum(-1)
+        fn = split_rows_then_sum.bind((x, torch.empty(256, device=DEVICE), 5))
+        fn = fn.compile_config(config)
+        for _ in range(3):
+            y = x.clone()
+            out = fn(y, y.view(-1)[:256], 5)
+            torch.testing.assert_close(out, expected, rtol=1e-4, atol=1e-3)
+            torch.testing.assert_close(
+                fn(x, torch.empty(256, device=DEVICE), 5),
+                expected,
+                rtol=1e-4,
+                atol=1e-3,
+            )
 
 
 if __name__ == "__main__":

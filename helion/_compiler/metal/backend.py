@@ -19,6 +19,7 @@ from torch.utils._pytree import tree_leaves
 
 from ... import exc
 from ..ast_extension import convert
+from ..ast_extension import expr_from_string
 from ..backend import AutotuneGridPolicy
 from ..backend import Backend
 from ..backend import BackendState
@@ -68,6 +69,7 @@ if TYPE_CHECKING:
     from .free_arange import FreeArangePlan
     from .grid_budget import RootWork
     from .mpp_matmul import MppPlan
+    from .tile_completion import TileCompletion
 
     InductorOpOverrides = OpsHandler[Any]
 
@@ -484,6 +486,8 @@ class MetalBackend(Backend):
         # The phase counter argument of a flat ``hl.barrier()`` launch, set by
         # ``pre_codegen`` and read by ``after_device_codegen``.
         self._phase_state: str | None = None
+        # A proved per-tile completion of that barrier (``pre_codegen``).
+        self._tile_completion: TileCompletion | None = None
         # The thread layout of each root, in root order, set by
         # ``rewrite_lowered_root``.
         self._root_dims: list[tuple[int, int, int]] = []
@@ -571,6 +575,10 @@ class MetalBackend(Backend):
                 " import default_metal_launcher as _default_metal_launcher"
             ),
             "metal_jit": ("from helion._compiler.metal.metal_jit import metal_jit"),
+            "_metal_tile_counters": (
+                "from helion._compiler.metal.metal_launcher"
+                " import tile_counters as _metal_tile_counters"
+            ),
         }
 
     def index_type_str(self, index_dtype: torch.dtype) -> str:
@@ -799,6 +807,21 @@ class MetalBackend(Backend):
         return METAL_SEARCH_SURFACE
 
     def register_search_surface(
+        self, device_ir: DeviceIR, config_spec: ConfigSpec
+    ) -> None:
+        """:meth:`_register_search_surface`, and whether the kernel's
+        ``hl.barrier()`` separates two roots, one per phase
+        (``MetalKernelFacts.tile_barrier``, which exposes ``metal_barrier``
+        to the search)."""
+        from .search_surface import kernel_facts
+
+        self._register_search_surface(device_ir, config_spec)
+        if [list(phase.roots) for phase in device_ir.phases] == [[0], [1]]:
+            config_spec.backend_facts = dataclasses.replace(
+                kernel_facts(config_spec), tile_barrier=True
+            )
+
+    def _register_search_surface(
         self, device_ir: DeviceIR, config_spec: ConfigSpec
     ) -> None:
         """Record the tiles' device loops when the kernel's matmuls lower on
@@ -1043,7 +1066,9 @@ class MetalBackend(Backend):
     def barrier_allows_pid_type(self, pid_type: str) -> bool:
         # ``hl.barrier()`` phases run in order inside one flat launch: each
         # threadgroup takes an atomic ticket as its program id and waits for
-        # the previous phase (``metal/ticketed_phases.py``).
+        # the previous phase, or, where each phase-1 tile reads only its own
+        # tile's phase-0 output, the task completing a tile runs its phase-1
+        # task (``metal/ticketed_phases.py``, ``metal/tile_completion.py``).
         return pid_type == "flat"
 
     def validate_codegen_config(
@@ -1181,8 +1206,10 @@ class MetalBackend(Backend):
         from .positional_rebind import reject_positional_rebinds
         from .reduction import plan_reduced_tile_axes
         from .repeated_blocks import plan_repeated_blocks
+        from .search_surface import METAL_BARRIER_CHOICES
         from .search_surface import fragment_split
         from .search_surface import kernel_facts
+        from .search_surface import metal_barrier
         from .search_surface import metal_fragment_hoist
         from .search_surface import metal_fragment_row_split
         from .search_surface import metal_fragment_stage
@@ -1190,6 +1217,7 @@ class MetalBackend(Backend):
         from .search_surface import mpp_one_simdgroup
         from .ticketed_phases import add_phase_state
         from .ticketed_phases import is_phased_launch
+        from .tile_completion import plan_tile_completion
 
         reject_positional_rebinds(graphs)
         reject_literal_dims(graphs, config)
@@ -1295,6 +1323,12 @@ class MetalBackend(Backend):
             if is_phased_launch(device_ir, config)
             else None
         )
+        self._tile_completion = (
+            plan_tile_completion(device_ir, config)
+            if self._phase_state is not None
+            and metal_barrier(config) == METAL_BARRIER_CHOICES[0]
+            else None
+        )
         self._root_dims = []
 
     def rewrite_lowered_root(
@@ -1364,6 +1398,7 @@ class MetalBackend(Backend):
                 self._root_dims,
                 self._matmuls_own_axes(),
                 launch,
+                self._tile_completion,
             )
             return
         # A narrower root with an MPP or fragment matmul, which no store
@@ -1374,6 +1409,48 @@ class MetalBackend(Backend):
         )
         write_updates_once(bodies, guarded)
         record_repeated_reads(codegen.device_function, guarded)
+
+    def _per_tile_cases(self, fn: DeviceFunction) -> tuple[Any, Any] | None:
+        """The two roots of ``fn`` if it launches per tile
+        (``ticketed_phases.order_phases``)."""
+        from .ticketed_phases import per_tile_cases
+
+        if self._tile_completion is None:
+            return None
+        return per_tile_cases(fn.pid, self._tile_completion)
+
+    def transform_launch_grid(self, fn: DeviceFunction, grid_expr: ast.AST) -> ast.AST:
+        """A per-tile phased launch runs phase 0's tasks only
+        (``ticketed_phases._complete_per_tile``)."""
+        cases = self._per_tile_cases(fn)
+        if cases is not None:
+            first = cases[0].total_pids_expr(is_device=False)
+            assert self._tile_completion is not None
+            if self._tile_completion.may_be_empty:
+                # No phase-0 task: phase 1's tasks run in their own case.
+                second = cases[1].total_pids_expr(is_device=False)
+                return expr_from_string(f"(({first}) or ({second}),)")
+            return expr_from_string(f"({first},)")
+        return grid_expr
+
+    def transform_host_arg(
+        self, arg: Argument, host_str: str, tensor_host_args: list[str]
+    ) -> str:
+        """A per-tile phased launch's state holds one counter per group."""
+        from ..device_function import DeviceFunction
+        from ..program_id import _compile_device_str
+        from .ticketed_phases import per_tile_state
+
+        if arg.name == self._phase_state:
+            cases = self._per_tile_cases(DeviceFunction.current())
+            if cases is not None:
+                fn = DeviceFunction.current()
+                return per_tile_state(
+                    fn.name,
+                    _compile_device_str(),
+                    cases[1].total_pids_expr(is_device=False),
+                )
+        return host_str
 
     def _launch_dims(self) -> tuple[int, int, int]:
         """The threadgroup of the launch: a phased one's
