@@ -187,6 +187,36 @@ class Sm120ColumnScaleEpilogue(Sm120VectorScaleEpilogue):
         return fragments[0].to(c_dtype)
 
 
+class Sm120RowColumnScaleEpilogue(Sm120Epilogue):
+    """``(acc * vec[m]) * col_scale[n]``: ``epilogue_args == (vec, col_scale)``, an fp32 value per output row and
+    one per output column (``fold == 1``: the B row), multiplied on the whole tile in that order, then the output
+    conversion.  Indices past either vector (a partial tile's padding) read its last element.  The NVFP4 activation
+    scale ``g[m]`` with a per-output-column scale, e.g. of a fused projection (``nvfp4_sm120``)."""
+
+    @cute.jit
+    def scale_accumulators(
+        self,
+        accumulators: cute.Tensor,
+        thr_mma: cute.ThrMma,
+        tile_coord_mnl: tuple[object, ...],
+        tile_shape_mnk: tuple[int, int, int],
+        epilogue_args: tuple[object, ...],
+    ) -> None:
+        acc = _dsl(accumulators)
+        vec, col_scale = _dsl(epilogue_args)
+        coordinates = _accumulator_coordinates(thr_mma, tile_shape_mnk)
+        row_base = _dsl(tile_coord_mnl[0]) * tile_shape_mnk[0]
+        column_base = _dsl(tile_coord_mnl[1]) * tile_shape_mnk[1]
+        last = cute.size(vec, mode=[0]) - 1
+        column_last = cute.size(col_scale, mode=[0]) - 1
+        for i in cutlass.range(cute.size(acc), unroll_full=True):
+            scaled = acc[i] * vec[cutlass.min(row_base + coordinates[i][0], last)]
+            acc[i] = (
+                scaled
+                * col_scale[cutlass.min(column_base + coordinates[i][1], column_last)]
+            )
+
+
 class Sm120GateUpEpilogue(Sm120VectorScaleEpilogue):
     """The fused gate_up layer of an FFN over a gate|up weight interleaved by ``epi_n`` rows (``fold = 2``: the
     gate block of each pair is fragment 0, the up block fragment 1).  Both get the row-vector scale and ``pts[0]``

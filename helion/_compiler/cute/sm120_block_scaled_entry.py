@@ -323,6 +323,7 @@ def nvfp4_entry_source(plan: Mapping[str, object]) -> str:
 def _nvfp4_entry(plan: Mapping[str, object]) -> object:
     from .sm120_block_scaled_runtime import Sm120GateUpEpilogue
     from .sm120_block_scaled_runtime import Sm120GateUpScalesEpilogue
+    from .sm120_block_scaled_runtime import Sm120RowColumnScaleEpilogue
     from .sm120_block_scaled_runtime import Sm120VectorScaleEpilogue
 
     tile_k = cast("int", plan["tile_k"])
@@ -340,6 +341,8 @@ def _nvfp4_entry(plan: Mapping[str, object]) -> object:
         epilogue: Sm120Epilogue = Sm120GateUpScalesEpilogue(SM120_EPI_TILE[1])
     elif gate_up:
         epilogue = Sm120GateUpEpilogue()
+    elif plan["column_pts"]:
+        epilogue = Sm120RowColumnScaleEpilogue()
     else:
         epilogue = Sm120VectorScaleEpilogue()
     return build_entry(

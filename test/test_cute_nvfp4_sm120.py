@@ -68,6 +68,51 @@ def _row_scale(
     return out
 
 
+# The row-scale form with a per-output-column scale (a fused projection's per-part scales expanded to one per weight
+# row), spelled with a fresh output and ``pts[col][None, :]``.
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_pts(
+    x: torch.Tensor,
+    sx: torch.Tensor,
+    g: torch.Tensor,
+    w: torch.Tensor,
+    sw: torch.Tensor,
+    pts: torch.Tensor,
+) -> torch.Tensor:
+    m, _ = x.shape
+    n = w.shape[0]
+    out = torch.empty([m, n], dtype=torch.bfloat16, device=x.device)
+    for row, col in hl.tile([m, n]):
+        acc = hl.zeros([row, col], dtype=torch.float32)
+        acc = hl.dot_scaled(
+            x[row, :], sx[row, :], "e2m1", w[col, :].T, sw[col, :], "e2m1", acc=acc
+        )
+        out[row, col] = (acc * g[row][:, None] * pts[col][None, :]).to(out.dtype)
+    return out
+
+
+@helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
+def _row_pts_bare(
+    x: torch.Tensor,
+    sx: torch.Tensor,
+    w: torch.Tensor,
+    sw: torch.Tensor,
+    g: torch.Tensor,
+    pts: torch.Tensor,
+    out: torch.Tensor,
+) -> torch.Tensor:
+    """``_row_scale`` with the bare 1-D ``pts[col]`` load (broadcast along M) in place of ``pts[0]``."""
+    m, _ = x.shape
+    n = w.shape[0]
+    for row, col in hl.tile([m, n]):
+        acc = hl.zeros([row, col], dtype=torch.float32)
+        acc = hl.dot_scaled(
+            x[row, :], sx[row, :], "e2m1", w[col, :].T, sw[col, :], "e2m1", acc=acc
+        )
+        out[row, col] = ((acc * g[row][:, None]) * pts[col]).to(out.dtype)
+    return out
+
+
 @helion.kernel(backend="cute", static_shapes=True, autotune_effort="none")
 def _column_broadcast(
     x: torch.Tensor,
@@ -283,6 +328,30 @@ def _row_inputs(
     ]
 
 
+def _part_pts(parts: tuple[int, ...], device: str) -> torch.Tensor:
+    """A per-row scale vector of a fused projection: one per-tensor scale per part (e.g. q, k, v), expanded to
+    the part's weight rows."""
+    if device == "cpu":
+        return torch.empty(sum(parts))
+    values = torch.rand(len(parts), device=device) + 0.5
+    return torch.cat([v.expand(rows) for v, rows in zip(values, parts, strict=True)])
+
+
+def _row_pts_inputs(
+    m: int, n: int, k: int, *, device: str = "cpu", parts: tuple[int, ...] | None = None
+) -> list[torch.Tensor]:
+    """(x, sx, g, w, sw, pts) of ``_row_pts``: ``pts`` one value per output column, random or (``parts``) one per
+    fused part."""
+    x, sx, w, sw, g, _, _ = _row_inputs(m, n, k, device=device)
+    if parts is not None:
+        pts = _part_pts(parts, device)
+    elif device == "cpu":
+        pts = torch.empty(n)
+    else:
+        pts = torch.rand(n, device=device) + 0.5
+    return [x, sx, g, w, sw, pts]
+
+
 def _gate_up_inputs(
     m: int,
     n: int,
@@ -422,6 +491,35 @@ class TestSm120Nvfp4Plan(TestCase):
             "dtype=cutlass.Float4E2M1FN), cute.make_layout((208, 192, 1)", entry
         )
         self.assertIn("_gemm(a3, b3, sfa, sfb, c3, (g, pts), 170, stream)", entry)
+        self.assertIs(plan["column_pts"], False)
+
+    def test_row_scale_per_column_pts_takes_the_plan(self) -> None:
+        # The per-column row-scale form, ``pts[col][None, :]`` with a fresh output, and
+        # the bare ``pts[col]`` load: one value per output column, the row-scale entry and operands.
+        m, n, k = 300, 208, 192
+        x, sx, g, w, sw, pts = _row_pts_inputs(m, n, k)
+        for name, kernel, args in (
+            ("[1, col] view, fresh output", _row_pts, [x, sx, g, w, sw, pts]),
+            (
+                "bare load",
+                _row_pts_bare,
+                [x, sx, w, sw, g, pts, torch.empty(m, n, dtype=torch.bfloat16)],
+            ),
+        ):
+            with self.subTest(name):
+                bound = self._bind(kernel, args)
+                self.assertIs(bound.config_spec.cute_sm120_block_scaled_available, True)
+                plan = self._plan(bound)
+                self.assertEqual(
+                    (plan["column_pts"], plan["gate_up"], plan["half_scales"]),
+                    (True, False, False),
+                )
+                self.assertEqual(plan["operands"][-2:], ("row_scale", "pts"))
+                entry = nvfp4_entry_source(plan)
+                compile(entry, "<entry>", "exec")
+                self.assertIn(
+                    "_gemm(a3, b3, sfa, sfb, c3, (g, pts), 170, stream)", entry
+                )
 
     def test_gate_up_takes_the_fused_plan(self) -> None:
         m, n, k = 300, 192, 512
@@ -562,6 +660,8 @@ class TestSm120Nvfp4Plan(TestCase):
         whole_pts[7] = whole_pts[8] = torch.empty(2 * 192)
         long_scalars = _half_scale_inputs(256, 192, 512, per_column=False)
         long_scalars[7] = long_scalars[8] = torch.empty(2)
+        long_row_pts = _row_pts_inputs(256, 256, 256)
+        long_row_pts[5] = torch.empty(512)
         for name, kernel, args in (
             # square tiles, so the [1, tile] view type-checks
             ("column broadcast", _column_broadcast, _row_inputs(256, 256, 256)),
@@ -579,6 +679,8 @@ class TestSm120Nvfp4Plan(TestCase):
             ("per-column scale length", _gate_up_row_pts, whole_pts),
             # a per-tensor scale is one element
             ("per-tensor scale length", _gate_up_split_pts, long_scalars),
+            # the row-scale form's per-column scale holds one value per output column, not 2N
+            ("row-scale per-column scale length", _row_pts, long_row_pts),
         ):
             with self.subTest(name):
                 bound = self._bind(kernel, args)
@@ -651,13 +753,14 @@ def _column_major_scales(args: list[torch.Tensor]) -> list[torch.Tensor]:
     return args
 
 
-# The GPU tests' plans (kernel, arguments, config): each epilogue mode (row scale; gate_up with one shared pts, a pts
-# per output column of each half, or one per half), both CTA tile Ks, both output dtypes with partial tiles, and the
-# word and byte scale preparations.
+# The GPU tests' plans (kernel, arguments, config): each epilogue mode (row scale with one pts or a pts per output
+# column; gate_up with one shared pts, a pts per output column of each half, or one per half), both CTA tile Ks, both
+# output dtypes with partial tiles, and the word and byte scale preparations.
 _GPU_PLANS = {
     "row_scale_bf16_tile_k_256_partial": (_row_scale, _row_inputs(256, 384, 384), {"cute_scaled_tile_k": 256}),
     "row_scale_fp16_partial_tiles": (_row_scale, _row_inputs(300, 208, 192, out_dtype=torch.float16), {}),
     "row_scale_byte_preparation": (_row_scale, _column_major_scales(_row_inputs(300, 208, 192)), {}),
+    "row_scale_per_column_pts": (_row_pts, _row_pts_inputs(300, 208, 192), {}),
     "gate_up_bf16_tile_k_256": (_gate_up, _gate_up_inputs(256, 256, 512), {"cute_scaled_tile_k": 256}),
     "gate_up_fp16_partial_tiles": (_gate_up, _gate_up_inputs(300, 192, 192, out_dtype=torch.float16), {}),
     "gate_up_per_column_scales": (_gate_up_row_pts, _half_scale_inputs(300, 192, 192), {}),
@@ -769,6 +872,43 @@ class TestSm120Nvfp4Gpu(RefEagerTestDisabled, TestCase):
             _gate_up_inputs(256, 256, 512, device=DEVICE), cute_scaled_tile_k=256
         )
 
+    def _run_row_pts(self, args: list[torch.Tensor], **config: object) -> torch.Tensor:
+        """``_row_pts`` (a fresh output) on the native plan."""
+        bound = _row_pts.bind(tuple(args))
+        default = bound.config_spec.default_config()
+        self.assertIs(default.config.get("cute_scaled_mma"), True)
+        chosen = helion.Config.from_dict(default.config | config)
+        self.assertIn(SM120_KIND, bound.to_code(chosen))
+        return bound.compile_config(chosen)(*args)
+
+    def test_row_scale_per_column_pts(self) -> None:
+        # The per-column scale order, ``(acc * g[m]) * pts[n]`` rounded once. M, N and K end in partial tiles: the
+        # padded rows and columns read the vectors' last elements and are not stored.
+        torch.manual_seed(0)
+        args = _row_pts_inputs(300, 208, 192, device=DEVICE)
+        x, sx, g, w, sw, pts = args
+        _assert_row_scale(self._run_row_pts(args), [x, sx, w, sw, g, pts])
+
+    def test_row_scale_per_part_pts_matches_the_per_tensor_plan(self) -> None:
+        # A fused projection's parts (q, k, v), one scale each: on every part's columns the per-column plan equals,
+        # bit for bit, the per-tensor plan run with that part's scale (the same accumulators, multiplied in the same
+        # order). The parts split CTA tiles, and the last ends in a partial N tile.
+        torch.manual_seed(0)
+        parts = (128, 64, 144)
+        args = _row_pts_inputs(300, sum(parts), 384, device=DEVICE, parts=parts)
+        x, sx, g, w, sw, pts = args
+        got = self._run_row_pts(args, cute_scaled_tile_k=256)
+        start = 0
+        for rows in parts:
+            out = torch.empty_like(got)
+            part = pts[start : start + 1].clone()
+            expected = self._run(
+                _row_scale, [x, sx, w, sw, g, part, out], cute_scaled_tile_k=256
+            )
+            columns = slice(start, start + rows)
+            self.assertTrue(torch.equal(got[:, columns], expected[:, columns]))
+            start += rows
+
     def test_gate_up_fp16_partial_tiles(self) -> None:
         torch.manual_seed(0)
         self._check_gate_up(
@@ -833,11 +973,14 @@ class TestSm120Nvfp4SourceSm100(RefEagerTestDisabled, TestCase):
     def test_sources_match_the_reference(self) -> None:
         # The sources the native plans replace, compiled by the Triton backend (``tl.dot_scaled`` on SM100's native
         # block-scaled MMA), against the references the SM120 GPU tests compare the plans with: each epilogue
-        # (row-scale; gate_up with a shared pts, a pts per output column of each half, or one per half) with partial
-        # M / N tiles and both output dtypes, at a power-of-two K (a full-K Triton tile does not pad).
+        # (row-scale with one pts or a pts per output column; gate_up with a shared pts, a pts per output column of
+        # each half, or one per half) with partial M / N tiles and both output dtypes, at a power-of-two K (a full-K
+        # Triton tile does not pad).
         torch.manual_seed(0)
         row_bf16 = _row_inputs(256, 384, 512, device=DEVICE)
         row_fp16 = _row_inputs(300, 208, 256, device=DEVICE, out_dtype=torch.float16)
+        row_pts = _row_pts_inputs(300, 208, 256, device=DEVICE)
+        x, sx, g, w, sw, pts = row_pts
         gate_up_bf16 = _gate_up_inputs(256, 256, 512, device=DEVICE)
         gate_up_fp16 = _gate_up_inputs(
             300, 192, 256, device=DEVICE, out_dtype=torch.float16, scale_max=0.25
@@ -858,6 +1001,7 @@ class TestSm120Nvfp4SourceSm100(RefEagerTestDisabled, TestCase):
         for name, kernel, args, check, checked in (
             ("row scale bf16", _row_scale, row_bf16, _assert_row_scale, row_bf16),
             ("row scale fp16 partial tiles", _row_scale, row_fp16, _assert_row_scale, row_fp16),
+            ("row scale per-column pts", _row_pts, row_pts, _assert_row_scale, [x, sx, w, sw, g, pts]),
             ("gate_up bf16", _gate_up, gate_up_bf16, _assert_gate_up, [*gate_up_bf16[:8], gate_up_bf16[7]]),
             ("gate_up fp16 partial tiles", _gate_up, gate_up_fp16, _assert_gate_up, [*gate_up_fp16[:8], gate_up_fp16[7]]),
             ("gate_up per-column scales", _gate_up_row_pts, per_column, _assert_gate_up, per_column),
