@@ -764,6 +764,126 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             self.assertEqual(add(owner, 4), descriptors)
             self.assertIsNot(bound, add_view.bind((owner, 4)))
 
+    @skipIfRefEager("Test checks generated code and bound kernel specialization")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfTileIR("TileIR loads views of inputs through pointers")
+    def test_tensor_descriptor_on_views_of_aliased_inputs(self):
+        """Two arguments that are row blocks of one tensor (dynamic shapes
+        trace them into one storage) each own the views derived from them:
+        the views load through tensor descriptors keyed on each argument's
+        own base alignment, so the binding also serves separate allocations
+        and arguments at any aligned offset.  A misaligned argument binds
+        another kernel, which loads its view through pointers."""
+
+        @helion.kernel(
+            config=helion.Config(block_sizes=[16, 16], indexing="tensor_descriptor"),
+            static_shapes=False,
+        )
+        def add_views(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            hl.specialize(a.size())
+            hl.specialize(a.stride())
+            hl.specialize(b.size())
+            hl.specialize(b.stride())
+            va = a.view(a.size(0) * 2, a.size(1) // 2)
+            vb = b.view(b.size(0) * 2, b.size(1) // 2)
+            out = torch.empty_like(va)
+            for tile in hl.tile(va.size()):
+                out[tile] = va[tile] + vb[tile]
+            return out
+
+        def add(a: torch.Tensor, b: torch.Tensor) -> int:
+            code, result = code_and_output(add_views, (a, b))
+            torch.testing.assert_close(result, (a + b).view(64, 32))
+            return code.count(get_tensor_descriptor_fn_name())
+
+        weight = torch.randn(64, 64, device=DEVICE)
+        aliased = (weight[:32], weight[32:])
+        # The store and both views' loads go through descriptors.
+        self.assertEqual(add(*aliased), 3)
+        bound = add_views.bind(aliased)
+        shifted = torch.randn(72, 64, device=DEVICE)
+        for a, b in (
+            (torch.randn(32, 64, device=DEVICE), torch.randn(32, 64, device=DEVICE)),
+            (shifted[8:40], shifted[40:]),
+        ):
+            self.assertEqual(add(a, b), 3)
+            self.assertIs(add_views.bind((a, b)), bound)
+        flat = torch.randn(64 * 64 + 1, device=DEVICE)
+        a, b = flat[: 32 * 64].view(32, 64), flat[32 * 64 + 1 :].view(32, 64)
+        self.assertNotEqual(b.data_ptr() % 16, 0)
+        self.assertEqual(add(a, b), 2)
+        self.assertIsNot(add_views.bind((a, b)), bound)
+
+    @skipIfRefEager("Test checks generated code and bound kernel specialization")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfTileIR("TileIR loads views of inputs through pointers")
+    def test_tensor_descriptor_on_view_of_shared_storage_keys_storage_bases(self):
+        """A view whose offset names one argument's (``a``) but which host
+        code builds over another's (``b``) storage: traced with both in one
+        storage, ``a`` owns it, and a later call passing them separately puts
+        it in ``b``'s storage.  The binding also keys every candidate storage
+        base, so ``b`` in a storage 4 bytes past a 16-byte boundary rebinds
+        (the view then loads through pointers), whichever binding the
+        signature saw first."""
+
+        def make():
+            @helion.kernel(
+                config=helion.Config(
+                    block_sizes=[16, 16], indexing="tensor_descriptor"
+                ),
+                static_shapes=False,
+            )
+            def add_cross(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
+                hl.specialize(x.size())
+                hl.specialize(x.stride())
+                hl.specialize(a.size())
+                hl.specialize(a.stride())
+                hl.specialize(b.size())
+                hl.specialize(b.stride())
+                vb = b.as_strided(b.size(), b.stride(), a.storage_offset() + 4)
+                out = torch.empty_like(a)
+                for tile in hl.tile(a.size()):
+                    out[tile] = a[tile] + vb[tile] + x[tile]
+                return out
+
+            return add_cross
+
+        def run(kernel, x, a, b) -> int:
+            code, result = code_and_output(kernel, (x, a, b))
+            vb = b.as_strided(b.size(), b.stride(), a.storage_offset() + 4)
+            torch.testing.assert_close(result, a + vb + x)
+            return code.count(get_tensor_descriptor_fn_name())
+
+        def rand(*size: int) -> torch.Tensor:
+            return torch.randn(*size, device=DEVICE)
+
+        def misaligned() -> torch.Tensor:
+            return rand(32 * 64 + 1)[1:].view(32, 64)
+
+        def odd_storage() -> torch.Tensor:
+            storage = rand(32 * 64 + 64).untyped_storage()[4:]
+            b = torch.empty(0, device=DEVICE).set_(storage, 3, (32, 64), (64, 1))
+            self.assertEqual(b.data_ptr() % 16, 0)
+            return b
+
+        weight = rand(72, 64)
+        # Aliased first: every operand loads through a descriptor.
+        kernel = make()
+        self.assertEqual(run(kernel, rand(32, 64), weight[:32], weight[32:64]), 4)
+        aliased = kernel.bind((rand(32, 64), weight[:32], weight[32:64]))
+        args = (rand(32, 64), rand(32, 64), odd_storage())
+        self.assertEqual(run(kernel, *args), 3)
+        self.assertIsNot(kernel.bind(args), aliased)
+        # Separate first; the aliased binding (another key: ``x`` is
+        # misaligned) adds the storage-base guards to the signature's key.
+        kernel = make()
+        self.assertEqual(run(kernel, rand(32, 64), rand(32, 64), rand(40, 64)[:32]), 3)
+        self.assertEqual(run(kernel, misaligned(), weight[:32], weight[32:64]), 3)
+        aliased = kernel.bind((misaligned(), weight[:32], weight[32:64]))
+        args = (misaligned(), rand(32, 64), odd_storage())
+        self.assertEqual(run(kernel, *args), 2)
+        self.assertIsNot(kernel.bind(args), aliased)
+
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     @skipIfRefEager("Test checks bound kernel specialization cache")
     def test_host_tensor_descriptor_view_alignment_dynamic_shapes(self):
