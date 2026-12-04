@@ -500,6 +500,7 @@
  "test/test_pretuned_kernels.py": 88.4,
  "test/test_pretuned_kernels_pallas.py": 0.0,
  "test/test_pretuned_pallas_kernels.py": 0.0,
+ "test/test_pretuned_sm120.py": 0.1,
  "test/test_print.py": 2.6,
  "test/test_print_ref_eager_mode.py": 0.2,
  "test/test_ptxas_config.py": 0.4,

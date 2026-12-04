@@ -7,7 +7,8 @@ who want to quickly try Helion.
 
 The checked-in heuristics let these kernels run immediately without online
 autotuning.  Each entry lists the NVIDIA architecture it supports (currently
-H100, B200, or both), and Helion picks the matching file at runtime.  Treat the
+H100, B200, or both; four entries are for SM120, the RTX 50xx and RTX PRO
+Blackwell GPUs, alone), and Helion picks the matching file at runtime.  Treat the
 files as kernel recipes: copy the kernel and its local `_helion_aot_*` heuristic
 into your code, then retune when your target shapes or hardware differ
 materially from the included sweep.
@@ -46,6 +47,10 @@ pretuned_kernels/
 ├── nvfp4_gemv_cute/                  # B200 Helion CuTe NVFP4 decode GEMV
 ├── mxfp8_gemm/                       # B200 Triton packed MXFP8 dense GEMM
 ├── mxfp8_gemm_cute/                  # B200 Helion CuTe packed MXFP8 dense GEMM
+├── mxfp8_gemm_sm120/                 # SM120 CuTe MXFP8 GEMM (warp block-scaled MMA)
+├── nvfp4_gemm_sm120/                 # SM120 CuTe NVFP4 W4A4 GEMM with row and tensor scales
+├── w4a8_gemm_sm120/                  # SM120 CuTe W4A8 GEMM (NVFP4 weight decoded to MXFP8)
+├── nvfp4_kv_attention_sm120/         # SM120 CuTe GQA prefill attention over an NVFP4 KV cache
 ├── layer_norm_bwd_cute/              # B200 CuTe layer norm backward: the kernel of examples/layer_norm.py
 ├── rms_norm_bwd_cute/                # B200 CuTe RMS norm backward: the kernel of examples/rms_norm.py
 ├── gather_gemv_cute/                 # B200 CuTe gather + GEMV: the kernel of examples/gather_gemv.py
@@ -108,6 +113,10 @@ there rather than replacing the discovery file.
 | `nvfp4_gemv_cute` | Decode (M=1) NVFP4 GEMV `(N, K)` weight shapes, W4A4 + W4A16, using Helion kernels compiled with the CuTe backend on B200 | NVFP4 dequant reference + vLLM CUTLASS `cutlass_scaled_fp4_mm` |
 | `mxfp8_gemm` | Six decode-to-prefill MXFP8 dense GEMM `(M, N, K)` shapes, M from 1 to 1024, E8M0 scales packed four per int32 word in DeepGEMM's MN-major layout (B200 Triton backend) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
 | `mxfp8_gemm_cute` | The same shapes and packed scales, using the same kernel compiled with the CuTe backend on B200 | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) + DeepGEMM `fp8_gemm_nt` when available |
+| `mxfp8_gemm_sm120` | An ExecuTorch NVFP4 LLM's attention projections, `(N, K)` = (8704, 6656) and (6656, 4096), at `M` = 16, 512 and 4096 (SM120 CuTe only) | `torch._scaled_mm` with `BlockWise1x32` scales (cuBLASLt MXFP8) |
+| `nvfp4_gemm_sm120` | The same model's MLP projections, `(N, K)` = (19968, 6656) and (6656, 19968), at `M` = 16, 512 and 4096 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt NVFP4) and an in-place multiply by the row and tensor scales |
+| `w4a8_gemm_sm120` | The attention projections of `mxfp8_gemm_sm120`, with the weight in NVFP4 (SM120 CuTe only) | `torch._scaled_mm` (cuBLASLt MXFP8) on the weight decoded to MXFP8 beforehand, and an in-place multiply by the per-column scale |
+| `nvfp4_kv_attention_sm120` | The same model's prefill attention, 32 q / 2 kv heads of 128, 4096 queries: sliding (2048-key window, 6143-slot ring) and global (8192-position cache) layers at kv_len 4096 and 8192 (SM120 CuTe only) | `scaled_dot_product_attention` with a boolean mask and compiled `flex_attention` with a block mask, over a BF16 copy of the decoded cache |
 | `projection_rotary` | BF16 `(M=1024, K=4096, heads=32, D=128)` projection with fused bias and adjacent-pair rotary mixing (B200 CuTe only) | eager BF16 projection + rotary composition |
 | `interleaved_swiglu` | BF16 `(M=1024, K=4096, heads=1, packed D=11008)` projection with interleaved gate/value columns (B200 CuTe only) | eager BF16 projection + SwiGLU composition |
 | `silu_mul_fp8` | vLLM `(num_tokens, intermediate)` decode shapes | torch-native silu-and-mul + fp8 quant |
@@ -240,6 +249,25 @@ registered in the CUDA-only aggregate runner. The implementations and
 baselines follow the Apache-licensed `vllm-project/tpu-inference` state-cache
 contracts; `gdn_decode` currently targets `H=2` because larger recurrent-state
 tiles exceed Helion's current aligned indirect-DMA VMEM plan.
+
+The SM120 entries (`mxfp8_gemm_sm120`, `nvfp4_gemm_sm120`, `w4a8_gemm_sm120`,
+`nvfp4_kv_attention_sm120`) are the CuTe backend's native SM120 plans for the
+GEMMs and the attention of an ExecuTorch NVFP4 LLM's prefill. Each ships a
+heuristic for `sm120` alone, so the nightly B200 and H100 sweeps skip them and
+their device tests skip on other GPUs; run them on an RTX 50xx or RTX PRO
+Blackwell GPU, for instance all four with
+`python pretuned_kernels/run.py --kernels mxfp8_gemm_sm120,nvfp4_gemm_sm120,w4a8_gemm_sm120,nvfp4_kv_attention_sm120`.
+Their configs come from timing every combination of each plan's knobs at
+every shape on an RTX 5080. The plans' defaults were the fastest or within 2%
+everywhere, so each table holds one config (the MXFP8 plan has no knob). The
+attention kernel is a copy of
+`helion._testing.nvfp4_kv_attention.nvfp4_kv_prefill_attention`, the source
+that the plan's matcher follows, because the AOT runtime looks a kernel's
+heuristic up beside the file that defines it; `test_pretuned_sm120` keeps the
+two identical. The W4A8 kernel decodes its weight on every call; the baseline
+decodes it once, beforehand, and keeps the decoded copy, twice the size of the
+NVFP4 weight. (`helion.experimental.sm120_prepared` gives a Helion kernel the
+same one-time decode.)
 
 ## Scope
 

@@ -53,6 +53,11 @@ KERNELS = [
     "nvfp4_gemv_cute",
     "mxfp8_gemm",
     "mxfp8_gemm_cute",
+    # SM120 (RTX 50xx) CuTe native plans; their heuristics are for sm120 alone.
+    "mxfp8_gemm_sm120",
+    "nvfp4_gemm_sm120",
+    "w4a8_gemm_sm120",
+    "nvfp4_kv_attention_sm120",
     # B200 tcgen05 register-fragment epilogues.
     "projection_rotary",
     "interleaved_swiglu",
