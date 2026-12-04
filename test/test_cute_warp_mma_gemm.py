@@ -24,10 +24,13 @@ from test.test_cute_tcgen05_fixed_cost import _gemm_with_epilogue
 from test.test_cute_tcgen05_fixed_cost import _row_bias_gemm
 
 import helion
+from helion._compiler.compile_environment import CompileEnvironment
 from helion._compiler.cute import cute_warp_mma_gemm as family
+from helion._compiler.cute import search_surface as cute_surface
 from helion._compiler.cute.state import cute_env_state
 from helion._compiler.cute.tcgen05_config import seeds
 from helion._compiler.cute.tcgen05_config import surface
+from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._testing import DEVICE
 from helion._testing import is_cuda
 from helion._testing import skipIfCudaCapabilityLessThan
@@ -35,6 +38,7 @@ from helion._testing import skipIfFn
 from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
+from helion._testing.cute_dependent_full_votes import dependent_dot_votes
 from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
@@ -236,6 +240,159 @@ def _permuted_lhs_gemm(at: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _folded_products(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """A plain product into ``out`` under the configs of ``block_m < 128``, a
+    product from an accumulator of ones (no tcgen05 candidate) into
+    ``other`` under the others."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    small = hl.constexpr(block_m < 128)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        if small:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc.to(out.dtype)
+        else:
+            seeded = hl.full([tile_m, tile_n], 1.0, dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                seeded = torch.addmm(seeded, a[tile_m, tile_k], b[tile_k, tile_n])
+            other[tile_m, tile_n] = seeded.to(other.dtype)
+    return out
+
+
+def _gemm_in_one_side(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """A plain product into ``out`` under the configs of ``block_m < 128``
+    only: its K loop is called from the branch, not the root."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    small = hl.constexpr(block_m < 128)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        if small:
+            acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+            out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def _gemm_then_k_sums(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, sums: torch.Tensor
+) -> torch.Tensor:
+    """A plain product into ``out``; under the configs of ``block_m >= 64``
+    a second loop over the same K gives ``sums`` the row sums of ``a``."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    wide = hl.constexpr(block_m >= 64)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        if wide:
+            total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                total = total + a[tile_m, tile_k].to(torch.float32).sum(
+                    -1, keepdim=True
+                )
+            sums[tile_m, tile_n] = total
+    return out
+
+
+def _cast_gemm_then_k_sums(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, sums: torch.Tensor
+) -> torch.Tensor:
+    """``_gemm_then_k_sums`` over an int16 ``b`` cast to ``a``'s dtype in the
+    product: an operand only the register-MMA family lowers."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    block_k = hl.register_block_size(k)
+    wide = hl.constexpr(block_m >= 64)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k, block_size=block_k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n].to(a.dtype))
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        if wide:
+            total = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+            for tile_k in hl.tile(k, block_size=block_k):
+                total = total + a[tile_m, tile_k].to(torch.float32).sum(
+                    -1, keepdim=True
+                )
+            sums[tile_m, tile_n] = total
+    return out
+
+
+def _gemm_with_a_branch_store(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """A plain GEMM whose root also stores the product into ``other`` under
+    the configs of ``block_m < 128``: a branch in the root tile loop."""
+    m, k = a.shape
+    n = b.shape[1]
+    block_m = hl.register_block_size(m)
+    block_n = hl.register_block_size(n)
+    small = hl.constexpr(block_m < 128)
+    for tile_m, tile_n in hl.tile([m, n], block_size=[block_m, block_n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        if small:
+            other[tile_m, tile_n] = acc.to(other.dtype)
+    return out
+
+
+def _gemm_then_pointwise_root(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """A plain GEMM, then a second root tile loop that doubles ``other``."""
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    for tile in hl.tile(other.size()):
+        other[tile] = other[tile] * 2
+    return out
+
+
+def _second_product_in_the_root(
+    a: torch.Tensor, b: torch.Tensor, out: torch.Tensor, other: torch.Tensor
+) -> torch.Tensor:
+    """A plain GEMM, and in its root tile loop a second product of whole
+    K slices from an accumulator of ones (no tcgen05 candidate) into
+    ``other``: one K loop, which the root alone calls."""
+    m, k = a.shape
+    n = b.shape[1]
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+        ones = hl.full([tile_m, tile_n], 1.0, dtype=torch.float32)
+        seeded = torch.addmm(ones, a[tile_m, :], b[:, tile_n])
+        other[tile_m, tile_n] = seeded.to(other.dtype)
+    return out
+
+
 def _bind(
     fn: object, *args: torch.Tensor, **settings: object
 ) -> helion.runtime.kernel.BoundKernel:
@@ -258,6 +415,17 @@ def _strict(
     bound: helion.runtime.kernel.BoundKernel, config: helion.Config
 ) -> dict[str, object]:
     return _normalize(bound, config, fix=False)
+
+
+def _mma_node(bound: helion.runtime.kernel.BoundKernel) -> torch.fx.Node:
+    """The kernel's one matmul node (``addmm``), in the graphs of the bind."""
+    (node,) = (
+        node
+        for info in bound.host_function.device_ir.graphs
+        for node in info.graph.nodes
+        if node.target is torch.ops.aten.addmm.default
+    )
+    return node
 
 
 def _plan(source: str) -> dict[str, object]:
@@ -674,26 +842,32 @@ def test_machine_filling_renders_carry_no_family_key() -> None:
     "kernel_fn", [_extra_root_store_after, _extra_root_store_before]
 )
 def test_root_statements_outside_the_gemm_fail_closed(kernel_fn: object) -> None:
-    # The family replaces the whole device body.  A second store in the root
-    # tile loop (before or after the K loop) is not part of the matched GEMM:
-    # it must refuse the family instead of silently dropping that store.  The
-    # default (tcgen05) config of the same kernel runs the rest of the tile
-    # body once per thread beside its matmul.  After the K loop the tcgen05
-    # epilogue stores ``flag`` itself, reading ``other`` per subtile
-    # (``aux_tensor.tcgen05_aux_only_epilogue_stores``); ahead of it the
-    # store lowers before the epilogue exists, with no lane coordinates for
-    # its per-element store, and refuses rather than emitting a kernel that
-    # reads undefined lane indices.
+    # The family replaces the whole device body.  A second store in the root tile loop
+    # (before or after the K loop) is not part of the matched GEMM: the family is not
+    # admitted (the detector's complete-root gate, asked at bind), and a config naming
+    # it is refused instead of silently dropping that store.  The default (tcgen05)
+    # config of the same kernel runs the rest of the tile body once per thread beside
+    # its matmul.  After the K loop the tcgen05 epilogue stores ``flag`` itself, reading
+    # ``other`` per subtile (``aux_tensor.tcgen05_aux_only_epilogue_stores``); ahead of
+    # it the store lowers before the epilogue exists, with no lane coordinates for its
+    # per-element store, and refuses rather than emitting a kernel that reads undefined
+    # lane indices.
     bound = _bind(
         kernel_fn,
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
     )
-    with pytest.raises(
-        BackendUnsupported, match="root tile loop may only hold the GEMM"
-    ):
-        _source(bound, _warp_config([16, 8, 128], 1))
+    with bound.env, bound.host_function:
+        assert not bound.config_spec._cute_tcgen05_config.warp_mma_admitted
+        mma_node = _mma_node(bound)
+        assert "root tile loop may only hold the GEMM" in str(
+            family.warp_mma_body_reason(
+                bound.host_function.device_ir, mma_node, separate_launches=False
+            )
+        )
+    with pytest.raises(InvalidConfig, match="not admitted"):
+        _strict(bound, _warp_config([16, 8, 128], 1))
     with bound.env:
         default = bound.config_spec.default_config()
     if kernel_fn is _extra_root_store_after:
@@ -763,6 +937,167 @@ def test_admission_mirrors_the_detector_gates() -> None:
         )
         == "permuted operands are not supported"
     )
+
+
+@pytest.mark.parametrize(
+    "kernel_fn",
+    [_folded_products, _gemm_then_k_sums, _gemm_in_one_side],
+    ids=["folded", "k sums", "one side"],
+)
+def test_a_second_product_or_k_loop_is_not_admitted(kernel_fn: object) -> None:
+    # The detector walks every codegen graph, a side a config folds away
+    # included: a second product, a tcgen05 candidate or not, a second loop
+    # over the GEMM's K, or a K loop that the root does not call declines
+    # every seed of the family ("the K loop must hold exactly one dense
+    # matmul", "the K reduction must be one device loop", "exactly one root
+    # tile loop must call the K loop"). The tcgen05 surface stays.
+    bound = _bind(
+        kernel_fn,
+        torch.empty((256, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((32, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+    )
+    with bound.env:
+        spec = bound.config_spec
+        assert spec.tcgen05.search_enabled
+        assert not spec._cute_tcgen05_config.warp_mma_admitted
+        assert seeds._warp_mma_seed_configs(spec._cute_tcgen05_config) == []
+        assert not any(
+            seed.get(FAMILY) == family.MATMUL_FAMILY_WARP_MMA
+            for seed in spec.compiler_seed_configs
+        )
+    with pytest.raises(InvalidConfig, match="not admitted"):
+        _strict(bound, _warp_config([16, 8, 32], 1))
+
+
+@pytest.mark.parametrize(
+    ("kernel_fn", "reason"),
+    [
+        (_gemm_with_a_branch_store, "may only hold the GEMM and its stores"),
+        (_gemm_then_pointwise_root, "the kernel must have one root tile grid"),
+        (_second_product_in_the_root, "may only hold the GEMM and its stores"),
+    ],
+    ids=["branch in the root", "second root", "second product in the root"],
+)
+def test_a_body_the_detector_declines_is_not_admitted(
+    kernel_fn: object, reason: str
+) -> None:
+    # Each gate of the detector that reads no config, asked at bind: a
+    # branch in the root tile loop, a second root tile grid without a
+    # fission plan, a second product in the root. A config naming the
+    # family is refused (the two-root kernel has no tcgen05 surface at all).
+    bound = _bind(
+        kernel_fn,
+        torch.empty((256, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((32, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+    )
+    with bound.env, bound.host_function:
+        assert not bound.config_spec._cute_tcgen05_config.warp_mma_admitted
+        # The product of the K loop (``_second_product_in_the_root`` has a
+        # second one in its root).
+        (k_product,) = [
+            node
+            for info in bound.host_function.device_ir.graphs
+            if isinstance(info, ForLoopGraphInfo)
+            for node in info.graph.nodes
+            if node.target is torch.ops.aten.addmm.default
+        ]
+        assert reason in str(
+            family.warp_mma_body_reason(
+                bound.host_function.device_ir, k_product, separate_launches=False
+            )
+        )
+    with pytest.raises(InvalidConfig, match="not admitted|tcgen05-enabled"):
+        _strict(bound, _warp_config([16, 8, 32], 1))
+
+
+def _scale_then_gemm(
+    x: torch.Tensor, w: torch.Tensor, staged: torch.Tensor
+) -> torch.Tensor:
+    """Doubles ``x`` into ``staged``, then, past a barrier, a plain GEMM of
+    ``staged`` and ``w``."""
+    m, k = x.size()
+    n = w.size(1)
+    out = torch.empty([m, n], dtype=x.dtype, device=x.device)
+    for row, col in hl.tile([m, k]):
+        staged[row, col] = x[row, col] * 2.0
+    hl.barrier()
+    for tile_m, tile_n in hl.tile([m, n]):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, staged[tile_m, tile_k], w[tile_k, tile_n])
+        out[tile_m, tile_n] = acc.to(out.dtype)
+    return out
+
+
+def test_barrier_phases_are_read_one_launch_at_a_time() -> None:
+    # Under ``pid_type="flat"`` ordered barrier phases launch one after
+    # another, each its own root: as with a fission plan the body of the
+    # GEMM's phase is read alone, and the other phase's root is no second
+    # root tile grid.
+    x = torch.empty((256, 128), dtype=torch.float16, device=CPU_DEVICE)
+    bound = _bind(
+        _scale_then_gemm,
+        x,
+        torch.empty((128, 128), dtype=torch.float16, device=CPU_DEVICE),
+        torch.empty_like(x),
+    )
+    with bound.env, bound.host_function:
+        device_ir = bound.host_function.device_ir
+        assert cute_surface._roots_launch_separately(
+            CompileEnvironment.current(), device_ir
+        )
+        mma_node = _mma_node(bound)
+        assert (
+            family.warp_mma_body_reason(device_ir, mma_node, separate_launches=True)
+            is None
+        )
+        assert "the kernel must have one root tile grid" in str(
+            family.warp_mma_body_reason(device_ir, mma_node, separate_launches=False)
+        )
+
+
+def test_dependent_phases_launch_their_roots_separately() -> None:
+    # A full-tensor vote in a consumer root makes its kernel dependent phases
+    # (``dependent_phase_plan``), which a flat config without PDL launches one
+    # root at a time: the body gates read the GEMM's launch alone, as with
+    # barrier phases. No MMA candidate of the suite reaches it; the kernel
+    # here holds the plan.
+    bound = dependent_dot_votes.bind(
+        (
+            torch.empty((4, 16, 16), dtype=torch.bfloat16, device=CPU_DEVICE),
+            torch.empty((16, 16), dtype=torch.bfloat16, device=CPU_DEVICE),
+        )
+    )
+    with bound.env, bound.host_function:
+        assert cute_env_state(bound.env).dependent_phase_plan is not None
+        assert cute_surface._roots_launch_separately(
+            CompileEnvironment.current(), bound.host_function.device_ir
+        )
+
+
+def test_a_cast_operand_beside_a_second_k_loop_binds_without_the_search() -> None:
+    # A cast operand is lowered by the register-MMA family alone; beside a
+    # second loop over its K the family is not admitted, so the candidate
+    # leaves the search and the kernel takes the generic lowering (it bound
+    # to the family, and every config failed at codegen).
+    bound = _bind(
+        _cast_gemm_then_k_sums,
+        torch.empty((256, 32), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((32, 64), dtype=torch.int16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+        torch.empty((256, 64), dtype=torch.bfloat16, device=CPU_DEVICE),
+    )
+    with bound.env:
+        spec = bound.config_spec
+        assert not spec.tcgen05.search_enabled
+        assert not spec._cute_tcgen05_config.warp_mma_admitted
+        default = spec.default_config()
+    code = bound.to_code(default)
+    assert "_helion_warp_mma" not in code and "tcgen05" not in code
 
 
 def test_m_major_a_is_staged_transposed_and_read_with_ldmatrix_trans() -> None:
@@ -1030,10 +1365,11 @@ def test_launcher_never_stages_the_family_operands() -> None:
     assert kernel.count(f"{RT}.ldg_f16_as_f32(") == 4 and "ldg_b32" not in kernel
 
 
-def test_unsupported_epilogue_fails_closed_at_codegen() -> None:
+def test_unsupported_epilogue_is_not_admitted() -> None:
     # The register-MMA body replaces the whole kernel: an epilogue the chain
-    # analysis does not admit (a reduction over the tile) is refused with
-    # the reason instead of running another lowering.
+    # analysis does not admit (a reduction over the tile) keeps the family
+    # off the surface (the detector's store match, asked at bind), and a
+    # config naming it is refused instead of running another lowering.
     def rowsum_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         m, k = a.shape
         _, n = b.shape
@@ -1050,8 +1386,15 @@ def test_unsupported_epilogue_fails_closed_at_codegen() -> None:
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
         torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE),
     )
-    with pytest.raises(BackendUnsupported, match="warp_mma GEMM family"):
-        _source(bound, _warp_config([16, 8, 128], 1))
+    with bound.env, bound.host_function:
+        assert not bound.config_spec._cute_tcgen05_config.warp_mma_admitted
+        assert "supported epilogue" in str(
+            family.warp_mma_body_reason(
+                bound.host_function.device_ir, _mma_node(bound), separate_launches=False
+            )
+        )
+    with pytest.raises(InvalidConfig, match="not admitted"):
+        _strict(bound, _warp_config([16, 8, 128], 1))
 
 
 # Runtime numerics for the ``warp_mma`` matmul family (sm_100 GPU).
@@ -1558,8 +1901,9 @@ def test_m_major_int16_cast_operand_matches_torch() -> None:
     "kernel_fn", [_extra_root_store_after, _extra_root_store_before]
 )
 def test_extra_root_store_fails_closed_on_the_family(kernel_fn) -> None:
-    # The family refuses a kernel whose root tile loop holds a store it did
-    # not match instead of dropping it.  (The default tcgen05 config of this
+    # The family is not admitted to a kernel whose root tile loop holds a
+    # store it did not match, and a config naming it is refused instead of
+    # dropping that store.  (The default tcgen05 config of this
     # kernel fails to compile at the base commit as well -- ``indices_0`` is
     # undefined for the SIMT store next to the role body -- a pre-existing
     # defect outside this family, recorded in the lane report.)
@@ -1569,9 +1913,7 @@ def test_extra_root_store_fails_closed_on_the_family(kernel_fn) -> None:
     other = _randn(256, 256, dtype=torch.float16)
     kernel = helion.kernel(kernel_fn, backend="cute", static_shapes=True)
     bound = kernel.bind((a, b, other))
-    with pytest.raises(
-        BackendUnsupported, match="root tile loop may only hold the GEMM"
-    ):
+    with pytest.raises(InvalidConfig, match="not admitted"):
         bound.set_config(_config([16, 8, 128], 1))
         bound(a, b, other)
 

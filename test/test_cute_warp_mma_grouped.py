@@ -24,6 +24,7 @@ import helion
 from helion._compiler.cute import cute_warp_mma_gemm as family
 from helion._compiler.cute.grouped_row_union import CONFIG_KEY as ROW_UNION_KEY
 from helion._compiler.cute.tcgen05_config import seeds
+from helion._compiler.device_ir import ForLoopGraphInfo
 from helion._testing import cpu_render_target
 from helion._testing import import_example
 from helion._testing import skipUnlessBackends
@@ -105,6 +106,22 @@ def test_grouped_row_union_admits_and_seeds_the_family(s0: BoundKernel) -> None:
             helion.Config(block_sizes=[16, 8, 64])
         )
         assert clamped.config["block_sizes"][:2] == [128, 8]
+    # The dense body gates decline the grouped row union (no dense product
+    # under a root of three tile axes): the grouped admission above admits
+    # the family.
+    with s0.env, s0.host_function:
+        (product,) = [
+            node
+            for info in s0.host_function.device_ir.graphs
+            if isinstance(info, ForLoopGraphInfo)
+            for node in info.graph.nodes
+            if node.target is torch.ops.aten.addmm.default
+        ]
+        assert "the K loop must hold exactly one dense matmul" in str(
+            family.warp_mma_body_reason(
+                s0.host_function.device_ir, product, separate_launches=False
+            )
+        )
 
 
 def test_grouped_row_union_renders_predicated_register_mma_tiles(
