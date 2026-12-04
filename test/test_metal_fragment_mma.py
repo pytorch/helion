@@ -23,6 +23,7 @@ import torch
 
 import helion
 from helion._compiler.metal import bit_windows
+from helion._compiler.metal import fragment_mma
 from helion._compiler.metal.coop_layout import fast_half_inputs
 from helion._compiler.metal.fragment_matmul_heuristic import (
     MetalFragmentMatmulHeuristic,
@@ -1328,28 +1329,75 @@ class TestFragmentNax(unittest.TestCase):
         self.assertNotIn("matmul2d", msl)
 
     def test_code_windows(self) -> None:
-        """5- and 6-bit codes, which straddle words, read from windows of
-        words (``bit_windows``) at 8 and 16 rows under a K split, and from
-        16-bit words a row holds one more of (the next word unclamped): the
-        elements' own reads' outputs exactly, and float64's with the weight
-        rounded to half."""
-        cases = [(5, 128, 8, False), (5, 128, 16, False), (6, 64, 8, False)]
-        cases += [(6, 128, 16, False), (5, 64, 8, True)]
-        for bits, group, rows, padded in cases:
-            with self.subTest(bits=bits, group=group, rows=rows, padded=padded):
-                args = affine_args(bits, group, rows, 96, 1024, DEVICE, padded=padded)
-                config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
-                out, msl = _run(affine_mm_f16, args, config)
+        """3-, 5- and 6-bit codes, which straddle words, on the 16x16 atom:
+        in lane order (``fragment_mma._lane_order``) a lane's run of codes
+        read from an array window (``bit_windows``) at 8 and 16 rows under
+        a K split, at K tiles of 128 and 64, and from a weight view one
+        16-bit word into its buffer;
+        natural order where no array window applies, over a K tail and
+        from 16-bit words a row holds one more of (the next word
+        unclamped); and natural order's windows of a step: the elements'
+        own reads' outputs exactly, and float64's with the weight rounded
+        to half."""
+        cases = [
+            (5, 128, 8, 1024, [16, 32, 128], True),
+            (5, 128, 16, 1024, [16, 32, 128], True),
+            (6, 64, 8, 1024, [16, 32, 128], True),
+            (6, 128, 16, 1024, [16, 16, 64], True),
+            (3, 64, 8, 1024, [16, 32, 128], True),
+            (6, 64, 16, 1088, [16, 32, 128], False),
+        ]
+        for bits, group, rows, k, block, windowed in cases:
+            with self.subTest(bits=bits, group=group, rows=rows, k=k, block=block):
+                args = affine_args(bits, group, rows, 96, k, DEVICE)
+                config = fragment_config(block, [1, 1, 32], num_warps=4)
+                self._lane_run(args, config, windowed)
+        config = fragment_config([16, 32, 128], [1, 1, 32], num_warps=4)
+        with self.subTest(padded=True):
+            args = affine_args(5, 64, 8, 96, 1024, DEVICE, padded=True)
+            self._lane_run(args, config, False)
+        with self.subTest(misaligned=True):
+            # The weight a view one 16-bit word into its buffer, whose 32-bit
+            # words the array window reads as their 16-bit halves.
+            x, w, scales, biases = affine_args(5, 128, 8, 96, 1024, DEVICE)
+            backing = torch.empty(w.numel() + 1, dtype=w.dtype, device=DEVICE)
+            moved = backing[1:].view_as(w)
+            moved.copy_(w)
+            self._lane_run((x, moved, scales, biases), config, True)
+        with self.subTest(natural=True):
+            # Natural order's windows of a step (lane order off).
+            args = affine_args(5, 128, 8, 96, 1024, DEVICE)
+            with mock.patch.object(fragment_mma, "_lane_order", return_value=False):
+                out, _, msl = run_with_msl(
+                    affine_mm_f16, args, config, module_key="natural"
+                )
                 with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
-                    plain, _, plain_msl = run_with_msl(
-                        affine_mm_f16, args, config, module_key=f"plain {config!r}"
+                    plain, _, _ = run_with_msl(
+                        affine_mm_f16, args, config, module_key="natural plain"
                     )
-                # The elements' own reads give the same output, bit for bit.
-                self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
-                self.assertNotIn("_mbw", plain_msl)
-                self._close(out, affine_reference(args, torch.float16), tol=2e-3)
-                self._assert_nax(msl)
-                self.assertIn("const uint _mbw0 = (", msl)
+            self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
+            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+            self.assertIn("const uint _mbw0 = (", msl)
+
+    def _lane_run(
+        self, args: tuple[torch.Tensor, ...], config: helion.Config, windowed: bool
+    ) -> None:
+        out, msl = _run(affine_mm_f16, args, config)
+        with mock.patch.object(bit_windows, "plan_windows", return_value=[]):
+            plain, _, plain_msl = run_with_msl(
+                affine_mm_f16, args, config, module_key=f"plain {config!r}"
+            )
+        # The elements' own reads give the same output, bit for bit.
+        self.assertTrue(torch.equal(out, cast("torch.Tensor", plain)))
+        self.assertNotIn("_mbw", plain_msl)
+        self._close(out, affine_reference(args, torch.float16), tol=2e-3)
+        self._assert_nax(msl)
+        # Lane order where a lane's run takes an array window, else natural.
+        lanes = "8 * _fs + 4 * ((_fi >> 3) & 1) + (_fi & 3)" in msl
+        self.assertEqual(lanes, windowed)
+        self.assertEqual(
+            "const uint _mbw0_0 = (uint(_mbw0_r[_mbw0_w + 0])" in msl, windowed
+        )
 
     def test_jagged_rows(self) -> None:
         """A jagged grouped GEMM (``jagged_rows``) on the 16x16 atom, bfloat:
