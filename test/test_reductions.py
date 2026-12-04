@@ -25,7 +25,6 @@ from helion._testing import skipIfCute
 from helion._testing import skipIfMetal
 from helion._testing import skipIfPallas
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipUnlessBackends
 from helion._testing import skipUnlessCuteAvailable
@@ -2128,7 +2127,6 @@ class TestReductions(RefEagerTestBase, TestCase):
         torch.testing.assert_close(hi, torch.argmax(x[:, 1::2], dim=-1))
         torch.testing.assert_close(lo, x[:, 8:32].amin(dim=-1))
 
-    @skipIfRocm("ROCm Triton worker crashes while compiling this reduction kernel")
     def test_reduction_loops_integer_values(self):
         """Test that reduction_loops with integer values works (issue #345 fix)."""
 

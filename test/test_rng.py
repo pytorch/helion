@@ -20,7 +20,6 @@ from helion._testing import in_ref_eager_mode
 from helion._testing import onlyBackends
 from helion._testing import output_only
 from helion._testing import skipIfRefEager
-from helion._testing import skipIfRocm
 from helion._testing import skipIfTileIR
 from helion._testing import skipIfXPU
 from helion._testing import skipUnlessCuteAvailable
@@ -655,7 +654,6 @@ class TestRNG(RefEagerTestBase, TestCase):
     @skipIfXPU("RNG with specialized dimensions not supported on XPU")
     @xfailIfPallas("specialized-dimension rand_like hits TPU MLIR refinement mismatch")
     @skipIfRefEager("compiled codegen inspection is not applicable in ref eager mode")
-    @skipIfRocm("ROCm Triton worker crashes on specialized-dimension rand_like")
     # The TileIR B200 job loses its xdist worker in this test with no
     # traceback (several times since 2026-10-11, on main as well), like the
     # rand tests in test_random.py; the same test takes ~6s on Triton.
