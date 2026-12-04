@@ -11,6 +11,7 @@ import torch
 
 import helion
 from helion._testing import skipUnlessBackends
+from helion._testing.metal import lane_add_int_rows
 from helion._testing.metal import lane_rms_norm
 from helion._testing.metal import lane_scale_rows
 from helion._testing.metal import lane_scale_rows_into
@@ -104,6 +105,16 @@ class TestLaneVectors(unittest.TestCase):
                 self.assertEqual(_calls(msl, "_helion_vload4_selected"), 2)
                 self.assertEqual(_calls(msl, "_helion_vstore4"), 1)
                 self.assertRegex(msl, rf"\b{msl_type} lane_1_run_v\d+\[4\]")
+
+    def test_integer_loads(self) -> None:
+        """An int32 buffer's masked loads keep the element's type under an
+        integer fill, so they move four lanes at a time too."""
+        x = torch.randint(-9, 9, (8, 1000), dtype=torch.int32)
+        w = torch.randint(-9, 9, (1000,), dtype=torch.int32)
+        msl = render_msl(lane_add_int_rows, (x, w), LANES_4)
+        self.assertEqual(_calls(msl, "_helion_vload4_selected"), 2)
+        self.assertEqual(_calls(msl, "_helion_vstore4"), 1)
+        self.assertRegex(msl, r"\bint load_run\[4\]")
 
     def test_norm_stash(self) -> None:
         """The reduction pass's loads and the store pass's, which reads x
