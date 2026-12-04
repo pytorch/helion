@@ -4182,6 +4182,23 @@ def emit_cross_loop_schedule(
         else ([], frozenset(), frozenset())
     )
     claim_group_of = {root: group for group in claim_groups for root in group}
+    # One wave of a static or claimed root gives each worker at most one of its
+    # tasks (a claimed root's further tasks are claimed only past the first
+    # wave); a claim group's worker may run any of its roots' tasks.  Cluster
+    # transports: replicated producers step by the cluster size; the other
+    # cluster roles are conservatively left out too.
+    if dispatch_mode in ("static", "claimed"):
+        clustered = {t.producer_root for t in clusters.values()} | {
+            t.consumer_root for t in clusters.values()
+        }
+        device_function.single_task_roots = frozenset(
+            device_ir.root_ids[root]
+            for root in static_pipeline_plan.resident_roots
+            if root not in clustered
+            and root not in claim_group_of
+            and static_pipeline_plan.execution_orders[root].task_count
+            <= launch_worker_count
+        )
 
     def waits_on_dependency(root: int) -> bool:
         return bool(

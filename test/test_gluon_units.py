@@ -310,6 +310,37 @@ class TestAccumulatorRings(TestCase):
         self.assertIn("holds an accumulator live with this one", "\n".join(logs.output))
         self.assertNotIn("warp_specialize", code)
 
+    @skipIfRefEager("reads compiler state, which ref mode does not build")
+    def test_single_task_root_takes_one_accumulator(self) -> None:
+        """A ring one dot fills, in the K loop of a root whose tasks the
+        workers each run at most one of a launch (one static wave: 148 tasks on
+        148 SMs), takes one accumulator: depth past a worker's fills buys no
+        overlap.  With a task more, a worker runs two: the ring keeps two
+        accumulators; so does a K loop inside another loop of its task (filled
+        once per outer step)."""
+        x = torch.empty([32, 1024], dtype=torch.bfloat16)
+        with gluon_cpu_codegen():
+            w = torch.empty([256, 1024], dtype=torch.bfloat16)
+            nested = scale_then_nested_wx.bind((x, w, torch.empty_like(w)))
+            code = nested.to_triton_code(
+                helion.Config(**gluon_tail_ring_config(nested, task_loop=1))
+            )
+            self.assertEqual(
+                re.findall(r"acc_buffers\(([^)]*)\)", code),
+                ["128, 32, 1", "128, 32, 2"],
+            )
+            for tasks, depth in ((148, 1), (149, 2)):
+                with self.subTest(tasks=tasks):
+                    w = torch.empty([tasks * 128, 1024], dtype=torch.bfloat16)
+                    bound = scale_then_wx.bind((x, w))
+                    code = bound.to_triton_code(
+                        helion.Config(**gluon_tail_ring_config(bound))
+                    )
+                    self.assertEqual(
+                        re.findall(r"acc_buffers\(([^)]*)\)", code),
+                        [f"128, 32, {depth}"],
+                    )
+
     def test_tensor_memory_live_at_once(self) -> None:
         """Tensor memory the dots allocate in their roots' code takes columns
         only while live, as Triton's allocator gives them: the tails get what
@@ -329,10 +360,15 @@ class TestAccumulatorRings(TestCase):
             scale_slots={},
             scale_buffers=0,
             _tmem_share=lambda: 512,
+            _acc_depth=lambda key: gluon_ring._ACC_DEPTH,
         )
         tmem_left = gluon_ring.RingLowering._tmem_left
         # Roots run one after another: root 1's 128 or root 2's 64 + 64.
         self.assertEqual(tmem_left(ring), 512 - 128 - 128)
+        # A ring of one accumulator (``_acc_depth``) takes its columns once.
+        ring._acc_depth = lambda key: 1
+        self.assertEqual(tmem_left(ring), 512 - 64 - 128)
+        ring._acc_depth = lambda key: gluon_ring._ACC_DEPTH
         # Root 3 (graph 30): three dots one after another (none around a loop)
         # are never live together: 64 columns, not 96.
         ring.nested += [
@@ -1224,14 +1260,16 @@ class TestTmemPrefetch(TestCase):
         """The K loop behind its task's gate, its weight (operand A) streamed
         ungated, is a candidate; the key is a hand-set override (no search
         dimension, no default entry, an all-off entry dropped: 0, None or
-        False; True a deprecated alias that warns), a tile count a loop. With 14, its last 14 of 16 steps (448 columns beside the
-        accumulator ring's 64: all there are; 2 with three CTAs an SM, 128
-        columns each) read A from tensor memory: the MMA partition copies them
-        in a fill loop, the gated producer skips the fill steps ahead of its
-        dependency wait, and only the producer's put of a step past the fill
-        takes ``HEAD`` (paced or not). A count the tensor memory or the loop
-        cannot hold is an invalid config: the compiler takes exactly the
-        count."""
+        False; True a deprecated alias that warns), a tile count a loop. With
+        15, its last 15 of 16 steps (480
+        columns beside the accumulator ring's 32: one accumulator, each worker
+        running at most one of the root's tasks; all there are; 3 with three
+        CTAs an SM, 128 columns each) read A from tensor memory: the MMA
+        partition copies them in a fill loop, the gated producer skips the fill
+        steps ahead of its dependency wait, and only the producer's put of a
+        step past the fill takes ``HEAD`` (paced or not). A count the tensor
+        memory or the loop cannot hold is an invalid config: the compiler takes
+        exactly the count."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         with gluon_cpu_codegen():
@@ -1244,7 +1282,7 @@ class TestTmemPrefetch(TestCase):
             )
             self.assertNotIn("cross_loop_tmem_prefetch", spec.default_config().config)
             for entry, kept in (
-                ([14], True),
+                ([15], True),
                 ([0], False),
                 ([None], False),
                 ([False], False),
@@ -1262,16 +1300,16 @@ class TestTmemPrefetch(TestCase):
             self.assertEqual(config["cross_loop_tmem_prefetch"], [True])
             plain = bound.to_triton_code(self._ring(bound))
             code = bound.to_triton_code(
-                self._ring(bound, cross_loop_tmem_prefetch=[14])
+                self._ring(bound, cross_loop_tmem_prefetch=[15])
             )
             shared = bound.to_triton_code(
-                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[2])
+                self._ring(bound, num_sm_multiplier=3, cross_loop_tmem_prefetch=[3])
             )
             for extra, error in (
-                ({"cross_loop_tmem_prefetch": [15]}, "480 tensor-memory columns, 448"),
+                ({"cross_loop_tmem_prefetch": [16]}, "512 tensor-memory columns, 480"),
                 (
-                    {"num_sm_multiplier": 3, "cross_loop_tmem_prefetch": [3]},
-                    "96 tensor-memory columns, 64",
+                    {"num_sm_multiplier": 3, "cross_loop_tmem_prefetch": [4]},
+                    "128 tensor-memory columns, 96",
                 ),
                 ({"cross_loop_tmem_prefetch": [17]}, "loop 4 has 16 steps"),
             ):
@@ -1286,7 +1324,7 @@ class TestTmemPrefetch(TestCase):
                 self._ring(
                     bound,
                     indexing=["pointer", *["tensor_descriptor"] * 4],
-                    cross_loop_tmem_prefetch=[14],
+                    cross_loop_tmem_prefetch=[15],
                 )
             )
         self.assertNotIn("tail_fill(", plain)
@@ -1296,8 +1334,8 @@ class TestTmemPrefetch(TestCase):
         self.assertIn("TAIL=_helion_ring_tail0", mma)
         self.assertNotIn("HEAD=", mma)
         self.assertIn("HEAD=", functions["_helion_scale_then_wx_producer0"])
-        self.assertIn("tail_buffers(w_ring_desc, 14, 128, 64)", code)
-        self.assertIn("tail_buffers(w_ring_desc, 2, 128, 64)", shared)
+        self.assertIn("tail_buffers(w_ring_desc, 15, 128, 64)", code)
+        self.assertIn("tail_buffers(w_ring_desc, 3, 128, 64)", shared)
         gated = functions["_helion_scale_then_wx_producer1"]
         self.assertLess(gated.index("ring_skip("), gated.index("ld.acquire"))
         # Paced, the K loop's put still passes over the tail steps.
@@ -1321,8 +1359,9 @@ class TestTmemPrefetch(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_a_tile_count_takes_exactly_that_many(self) -> None:
         """A tile count takes exactly that many steps (0: none, dropped as an
-        all-off entry); the count True resolves to (14 of 16 steps here) emits
-        True's code. A count past what fits (15) or the loop's steps (17), a
+        all-off entry); the count True resolves to (15 of 16 steps here: one
+        accumulator, a single-task root) emits True's code. A count past what
+        fits (16) or the loop's steps (17), a
         negative one or a non-integer is an invalid config."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
@@ -1338,11 +1377,11 @@ class TestTmemPrefetch(TestCase):
                     self._ring(bound, cross_loop_tmem_prefetch=[True])
                 )
             self.assertEqual(
-                bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[14])),
+                bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[15])),
                 code,
             )
             five = bound.to_triton_code(self._ring(bound, cross_loop_tmem_prefetch=[5]))
-            for entry in ([15], [17]):
+            for entry in ([16], [17]):
                 with self.assertRaises(helion.exc.InvalidConfig):
                     bound.to_triton_code(
                         self._ring(bound, cross_loop_tmem_prefetch=entry)
@@ -1482,11 +1521,12 @@ class TestTmemPrefetch(TestCase):
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_block_scales_take_from_the_tails_budget(self) -> None:
         """An nvfp4 dot in the K loop's task keeps its block scales in tensor
-        memory beside the two accumulator rings (2 x 64 columns): a buffer per
-        ring slot of each (``slot_scales``), 96 columns (four slots of a_scale's
-        [128, 16] of 16 and b_scale's [32, 16] of 8: Triton spreads each over all
-        128 lanes), leave 288: 9 tiles of 32 fit, 10 do not (12 would without
-        them)."""
+        memory beside the two accumulator rings (2 x 32 columns: one
+        accumulator each, a worker running at most one task of each root): a
+        buffer per ring slot of each (``slot_scales``), 96 columns (four slots
+        of a_scale's [128, 16] of 16 and b_scale's [32, 16] of 8: Triton spreads
+        each over all 128 lanes), leave 352: 11 tiles of 32 fit, 12 do not (14
+        would without them)."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         a = torch.empty([256, 256], dtype=torch.uint8)
@@ -1497,28 +1537,30 @@ class TestTmemPrefetch(TestCase):
         with gluon_cpu_codegen():
             bound = scale_then_wx_and_nvfp4.bind((x, w, a, a_scale, b, b_scale))
             code = bound.to_triton_code(
-                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[9])
+                self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[11])
             )
             with self.assertRaisesRegex(
-                helion.exc.InvalidConfig, "320 tensor-memory columns, 288 left"
+                helion.exc.InvalidConfig, "384 tensor-memory columns, 352 left"
             ):
                 bound.to_triton_code(
-                    self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[10])
+                    self._ring(bound, task_loop=1, cross_loop_tmem_prefetch=[12])
                 )
         self.assertIn("_helion_gluon.tmem_dot_scaled(", code)
         self.assertEqual(code.count("tail_fill("), 1)
         self.assertEqual(code.count("slot_scales("), 2)
-        self.assertIn("tail_buffers(w_ring_desc, 9, 128, 64)", code)
+        self.assertIn("tail_buffers(w_ring_desc, 11, 128, 64)", code)
 
     @skipIfRefEager("reads compiler state, which ref mode does not build")
     def test_tails_share_a_buffer_per_tile_shape(self) -> None:
         """Two tasks' K loops of one tile shape fill one buffer (14 of 16 steps
-        each, beside the accumulator ring they share), with more tasks than
+        each, beside the accumulator ring they share, of two accumulators: both
+        roots fill it), with more tasks than
         workers (every worker runs both roots' tasks: the first root's waits,
         ahead of the second's task loop, are not the second's); an fp16 loop
         after a bf16 one in a task takes a buffer of its own, ahead of the
         task's waits too, from the columns the first leaves (4 of 4 steps, then
-        8 of 16)."""
+        10 of 16: each root's ring one accumulator, a worker running at most
+        one of its tasks)."""
         x = torch.empty([32, 1024], dtype=torch.bfloat16)
         w = torch.empty([256, 1024], dtype=torch.bfloat16)
         many = torch.empty([152 * 128, 1024], dtype=torch.bfloat16)
@@ -1545,17 +1587,18 @@ class TestTmemPrefetch(TestCase):
                     mixed,
                     task_loop=2,
                     block_sizes=[32, 64, 32, 64, 128, 32, 64, 64],
-                    cross_loop_tmem_prefetch=[4, 8],
+                    cross_loop_tmem_prefetch=[4, 10],
                 )
             )
         fills = re.findall(r"tail_fill\(.*", shared)
         self.assertEqual(len(fills), 2)
         self.assertTrue(all("_helion_ring_tail0" in fill for fill in fills))
         self.assertIn("tail_buffers(w1_ring_desc, 14, 128, 64)", shared)
+        self.assertIn("acc_buffers(128, 32, 2)", shared)
         self.assertNotIn("_helion_ring_tail1", shared)
         self.assertEqual(split.count("tail_fill("), 2)
         self.assertIn("tail_buffers(w_ring_desc, 4, 128, 64)", split)
-        self.assertIn("tail_buffers(v_ring_desc, 8, 128, 64)", split)
+        self.assertIn("tail_buffers(v_ring_desc, 10, 128, 64)", split)
         self.assertIn("TAIL=_helion_ring_tail1", split)
         # Both fills' steps: the gated producer skips them all before its wait.
         gated = split.split("def _helion_scale_then_wx_and_f16_vx_producer1")[1]
