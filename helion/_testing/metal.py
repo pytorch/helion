@@ -255,6 +255,106 @@ def attention_v_converted(
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def attention_split_p(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
+) -> torch.Tensor:
+    """``attention_v_converted`` with P split into two float16 parts, hi =
+    half(P) and lo = half(P - hi), which keep about 22 bits of P: two P.V
+    matmuls chained on one accumulator, each key tile running both into its
+    cooperative tensor (``mpp_matmul.MppGroup.links``)."""
+    b, m, d = q.size()
+    n = k.size(1)
+    hl.specialize(d)
+    out = torch.empty([b, m, d], dtype=torch.float32, device=q.device)
+    for tile_b, tile_m in hl.tile([b, m], block_size=[1, None]):
+        m_i = hl.full([tile_b, tile_m], float("-inf"), dtype=torch.float32)
+        l_i = hl.zeros([tile_b, tile_m], dtype=torch.float32)
+        acc = hl.zeros([tile_b, tile_m, d], dtype=torch.float32)
+        qt = q[tile_b, tile_m, :]
+        for tile_n in hl.tile(n):
+            kt = k[tile_b, tile_n, :]
+            qk = torch.bmm(qt, kt.transpose(1, 2), out_dtype=torch.float32)
+            m_ij = torch.maximum(m_i, torch.amax(qk, -1))
+            p = torch.exp(qk - m_ij[:, :, None])
+            alpha = torch.exp(m_i - m_ij)
+            l_i = l_i * alpha + torch.sum(p, -1)
+            acc = acc * alpha[:, :, None]
+            vt = v[tile_b, tile_n, :].to(torch.float16)
+            p_hi = p.to(torch.float16)
+            p_lo = (p - p_hi.to(torch.float32)).to(torch.float16)
+            acc = torch.baddbmm(acc, p_hi, vt)
+            acc = torch.baddbmm(acc, p_lo, vt)
+            m_i = m_ij
+        out[tile_b, tile_m, :] = acc / l_i[:, :, None]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_addmm(a1: torch.Tensor, a2: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a1 @ half(b) + a2 @ half(b)``, two addmm chained on one carry: the
+    first's result is the second's acc, and the operand they share, half(b),
+    is staged once per K tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            bt = b[tk, tn].to(torch.float16)
+            acc = torch.addmm(acc, a1[tm, tk], bt)
+            acc = torch.addmm(acc, a2[tm, tk], bt)
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_addmm_scaled(
+    a1: torch.Tensor, a2: torch.Tensor, a3: torch.Tensor, b: torch.Tensor
+) -> torch.Tensor:
+    """Three addmm chained on one carry, which an element-wise update halves
+    ahead of the first at each K tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = acc * 0.5
+            acc = torch.addmm(acc, a1[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a2[tm, tk], b[tk, tn])
+            acc = torch.addmm(acc, a3[tm, tk], b[tk, tn])
+        out[tm, tn] = acc
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def chained_around_another(
+    a1: torch.Tensor,
+    a2: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    d: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``chained_addmm`` with another group's op, staging an operand of its
+    own, between the two links that read half(b)'s one tile."""
+    m, k = a1.size()
+    n = b.size(1)
+    out = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=a1.device)
+    for tm, tn in hl.tile([m, n]):
+        acc = hl.zeros([tm, tn], dtype=torch.float32)
+        acc2 = hl.zeros([tm, tn], dtype=torch.float32)
+        for tk in hl.tile(k):
+            bt = b[tk, tn].to(torch.float16)
+            acc = torch.addmm(acc, a1[tm, tk], bt)
+            acc2 = torch.addmm(acc2, c[tm, tk], d[tk, tn].to(torch.float16))
+            acc = torch.addmm(acc, a2[tm, tk], bt)
+        out[tm, tn] = acc
+        out2[tm, tn] = acc2
+    return out, out2
+
+
 #: :func:`attention_q_before_loop` under ``fast_math``.
 attention_q_before_loop_fast = helion.kernel(
     attention_q_before_loop.fn, backend="metal", static_shapes=True, fast_math=True
