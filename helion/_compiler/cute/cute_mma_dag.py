@@ -2363,6 +2363,10 @@ class AxisFacts:
     # The smallest block of a ragged contiguous dim: its CTAs must start at
     # whole moves of the accesses along it (``ragged_min_blocks``).
     min_block: int = 1
+    # A root axis whose last tile may be partial at a block that does not
+    # divide the extent (``tail_root_axes``): the smallest such block (0:
+    # whole tiles only, unless ``ragged``).
+    tail: int = 0
 
     @property
     def tunable(self) -> bool:
@@ -4158,9 +4162,20 @@ def mma_dag_config_reason(
                     for record in facts.aux_loads
                 )
             )
+            # A partial last tile on a tail axis (``tail_root_axes``): the
+            # warp path predicates it like a ragged axis' last tile, where
+            # no whole-block side copy runs along the axis.
+            tail = (
+                axis.tail > 0
+                and size >= axis.tail
+                and not any(
+                    record.axis == index and record.kind in ("shared", "run")
+                    for record in facts.aux_loads
+                )
+            )
             if (
                 not attention_padding
-                and not (axis.ragged and mode == MMA_DAG_WARP)
+                and not ((axis.ragged or tail) and mode == MMA_DAG_WARP)
                 and not (bounded and mode == MMA_DAG_WARP)
             ):
                 return Reason(
@@ -9344,7 +9359,9 @@ def element_store(store: Store) -> bool:
     )
 
 
-def ragged_root_axes(program: MmaDagProgram) -> frozenset[int]:
+def ragged_root_axes(
+    program: MmaDagProgram, *, include_dividing: bool = False
+) -> frozenset[int]:
     """The root axes (by index) whose tile may overshoot the extent on the
     warp path.  Each access along such an axis is predicated per element,
     per pair, per 16-byte packet or per row by the emitter, so the axis
@@ -9369,7 +9386,11 @@ def ragged_root_axes(program: MmaDagProgram) -> frozenset[int]:
     56, so seven 8-wide CTAs per matrix each re-read the whole A tile and
     store 16-byte row pieces: GB300, 8192 matrices, the full-effort pick of
     64 x 8 tiles (one warp) 67.7 us, 64 x 64 tiles 22.1 us (stock
-    Inductor's best, its Triton template, 32.5 us)."""
+    Inductor's best, its Triton template, 32.5 us).
+
+    ``include_dividing`` drops the clause that no ladder tile divides a contiguous
+    dim (``tail_root_axes``: the axes that may end in a partial last tile
+    only at a block that does not divide the extent)."""
     candidates = {axis.index for axis in program.axes if axis.kind == AXIS_ROOT}
     candidates.difference_update(dot.k.index for dot in program.dots)
     for access in program.accesses:
@@ -9389,7 +9410,7 @@ def ragged_root_axes(program: MmaDagProgram) -> frozenset[int]:
                 )
                 if stride == 1
                 and (
-                    axis.extent % MMA_DAG_TILE_LADDER[0] == 0
+                    (not include_dividing and axis.extent % MMA_DAG_TILE_LADDER[0] == 0)
                     or (axis.extent * access.dtype.itemsize) % granule
                 )
             )
@@ -9460,6 +9481,35 @@ def ragged_min_blocks(program: MmaDagProgram, ragged: frozenset[int]) -> dict[in
     return blocks
 
 
+def tail_root_axes(program: MmaDagProgram) -> dict[int, int]:
+    """Axis index -> smallest block of each root axis whose last tile may be
+    partial at a block that does not divide the extent, though a ladder tile
+    divides it (``ragged_root_axes`` keeps whole tiles on such an axis: a
+    202048-column output admits 64-wide N tiles only).  These are the axes
+    ``ragged_root_axes(include_dividing=True)`` adds, less any dim of a fragment a
+    reduction reads (the rows past the extent of a register-converted
+    operand are not zero: they would enter the reduction).  At such a block
+    the warp path predicates the last tile like a ragged axis'
+    (``MmaDagPlan.ragged``); the facts decided for whole tiles stay, so the
+    block is admitted only where no whole-block side copy (an aux load of
+    the ``"shared"`` or ``"run"`` kind) runs along the axis
+    (``mma_dag_config_reason``).  A dividing block renders as before.  The
+    smallest block is a ladder tile and a whole move of every contiguous
+    access along the axis (``ragged_min_blocks``)."""
+    ragged = ragged_root_axes(program)
+    tail = set(ragged_root_axes(program, include_dividing=True) - ragged)
+    for reduce in program.reduces:
+        slot = program.frag_slots.get(reduce.frag) if reduce.frag is not None else None
+        if slot is None:
+            return {}
+        tail.difference_update(axis.index for axis in program.slots[slot])
+    blocks = ragged_min_blocks(program, frozenset(tail))
+    return {
+        index: max(blocks.get(index, 1), MMA_DAG_TILE_LADDER[0])
+        for index in sorted(tail)
+    }
+
+
 def mma_dag_staged_loads(program: MmaDagProgram) -> tuple[Access, ...]:
     """The 2-D tile loads the warp mode stages through cp.async packets
     (``emit_issue_tile``): the dot operands' source tiles and the derived
@@ -9511,6 +9561,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
     env = CompileEnvironment.current()
     ragged = ragged_root_axes(program)
     min_blocks = ragged_min_blocks(program, ragged)
+    tails = tail_root_axes(program)
     grid_blocks = 1
     for axis in program.lead_axes:
         grid_blocks *= axis.extent
@@ -9621,6 +9672,7 @@ def mma_dag_facts(program: MmaDagProgram) -> CuteMmaDagFacts:
                 a.index in ragged,
                 a.size,
                 min_blocks.get(a.index, 1),
+                tails.get(a.index, 0),
             )
             for a in program.axes
         ),
