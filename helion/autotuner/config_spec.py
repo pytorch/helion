@@ -1436,6 +1436,9 @@ class ConfigSpec:
         # ``generic_lowering_refuses``): ``cute_scaled_mma`` then offers True alone, since a config that turns
         # the native plan off could not compile (``block_scaled_config.sm120_block_scaled_choices``).
         self.cute_sm120_block_scaled_native_only = False
+        # Set with it by a format whose plan's CTA tile K is a knob (``nvfp4_sm120.expose_nvfp4_sm120``): the
+        # ``cute_scaled_tile_k`` choices, the default first (``block_scaled_config.sm120_block_scaled_choices``).
+        self.cute_sm120_block_scaled_tile_k: tuple[int, ...] = ()
         self.cute_mxfp8_partition_key: str | None = None
         self.cute_proven_bounds_enabled = False
         self.cute_rng_packet_enabled = False

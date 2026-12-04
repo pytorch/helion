@@ -6145,6 +6145,7 @@ def normalize_after_defaults(
         tma_output_available=config_spec.cute_mxfp8_tma_output_available,
         sm120_available=config_spec.cute_sm120_block_scaled_available,
         sm120_native_only=config_spec.cute_sm120_block_scaled_native_only,
+        sm120_tile_k=config_spec.cute_sm120_block_scaled_tile_k,
         # ``pid_type`` is filled after this phase: an omitted one is the first allowed choice.
         pid_type=cast("str", config.get("pid_type", config_spec.allowed_pid_types[0])),
     )
@@ -7625,7 +7626,8 @@ def cute_flat_fields(
         fields.update(
             (key, EnumFragment(choices=choices))
             for key, choices in sm120_block_scaled_choices(
-                native_only=config_spec.cute_sm120_block_scaled_native_only
+                config_spec.cute_sm120_block_scaled_tile_k,
+                native_only=config_spec.cute_sm120_block_scaled_native_only,
             ).items()
         )
     if config_spec.cute_matmul_min_blocks_search_enabled:

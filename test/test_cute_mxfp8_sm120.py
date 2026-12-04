@@ -33,6 +33,7 @@ from helion._compiler.cute.sm120_block_scaled_plan import SM120_KIND
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120AlphaEpilogue
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120BlockScaledGemmKernel
 from helion._compiler.cute.sm120_block_scaled_runtime import Sm120Schedule
+from helion._compiler.cute.sm120_block_scaled_runtime import Sm120VectorScaleEpilogue
 from helion._testing import DEVICE
 from helion._testing import RefEagerTestDisabled
 from helion._testing import TestCase
@@ -539,23 +540,9 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
         )
 
     def test_runtime_epilogue_modes_and_schedule(self) -> None:
-        # The runtime extension points the NVFP4 and W4A8 plans build on, through a hand-rendered host entry: a
-        # per-row ``scale_accumulators`` under a non-default tile schedule, and ``fold = 2`` (output column block
-        # ``e`` combines accumulator blocks ``2e`` and ``2e + 1``).
-        class RowScale(Sm120AlphaEpilogue):
-            def scale_accumulators(
-                self, accumulators, thr_mma, tile_coord_mnl, tile_shape_mnk, args
-            ):
-                rows = thr_mma.partition_C(
-                    cute.make_identity_tensor(
-                        cute.slice_(tile_shape_mnk, (None, None, 0))
-                    )
-                )
-                base = tile_coord_mnl[0] * tile_shape_mnk[0]
-                last = cute.size(args[1]) - 1
-                for i in range(cute.size(accumulators)):
-                    row = cutlass.min(base + rows[i][0], last)
-                    accumulators[i] = accumulators[i] * args[1][row]
+        # The runtime's epilogue modes and schedule through a hand-rendered host entry: the vector-scale mode (the
+        # NVFP4 plan's per-row activation scale, under a non-default tile schedule) and ``fold = 2`` (output column
+        # block ``e`` combines accumulator blocks ``2e`` and ``2e + 1``).
 
         class Fold2(Sm120AlphaEpilogue):
             fold = 2
@@ -566,7 +553,8 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
         m, n, k = 300, 512, 256
         torch.manual_seed(0)
         a, b, sa, sb, _ = _inputs("nt", m, n, k, device=DEVICE)
-        vec = torch.rand(m, device=DEVICE) + 0.5
+        row_scale = torch.rand(m, device=DEVICE) + 0.5
+        pts = torch.tensor([0.75], device=DEVICE)
         num_sm = torch.cuda.get_device_properties(DEVICE).multi_processor_count
         plan = {"format": "mxfp8", "num_sm": num_sm, "swizzle": 1}
         address = f"row * {k // 32} + group * 1"
@@ -579,7 +567,7 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
         def source(columns: int, epilogue_args: str) -> str:
             pointers = ", ".join(
                 f"{name}: cute.Pointer"
-                for name in ("pa", "pb", "psa", "psb", "pw", "pc", "pv")
+                for name in ("pa", "pb", "psa", "psb", "pw", "pc", "pv", "pp")
             )
             return prepare + "\n".join(
                 [
@@ -594,6 +582,7 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
                             ("sb", "psb", f"({n}, {k // 32}), stride=({k // 32}, 1)"),
                             ("workspace", "pw", f"{workspace.numel()}"),
                             ("vec", "pv", f"{m}"),
+                            ("pts", "pp", "1"),
                         )
                     ),
                     f"    _prepare(sa, sb, workspace).launch(grid=({(threads + 255) // 256}, 1, 1), block=(256, 1, 1), stream=stream)",
@@ -610,16 +599,26 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
 
         accumulators = _dequantize(a, sa) @ _dequantize(b, sb).T
         blocks = accumulators.view(m, n // 64, 2, 32)
-        for epilogue, schedule, columns, epilogue_args, alpha, expected in (
+        for (
+            name,
+            epilogue,
+            schedule,
+            columns,
+            epilogue_args,
+            alpha,
+            expected,
+        ) in (
             (
-                RowScale(),
+                "row scale",
+                Sm120VectorScaleEpilogue(),
                 Sm120Schedule(swizzle_size=2, raster_along_m=False),
                 n,
-                "(alpha, vec)",
-                0.5,
-                accumulators * vec.double()[:, None] * 0.5,
+                "(vec, pts)",
+                1.0,
+                accumulators * row_scale.double()[:, None] * 0.75,
             ),
             (
+                "fold 2",
                 Fold2(),
                 None,
                 n // 2,
@@ -628,7 +627,7 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
                 (2.0 * blocks[:, :, 0] + blocks[:, :, 1]).reshape(m, n // 2),
             ),
         ):
-            with self.subTest(epilogue=type(epilogue).__name__):
+            with self.subTest(name):
                 entry = build_entry(
                     plan,
                     source(columns, epilogue_args),
@@ -654,7 +653,8 @@ class TestSm120Mxfp8Gpu(RefEagerTestDisabled, TestCase):
                             (sb, cutlass.Uint8),
                             (workspace, cutlass.Uint8),
                             (out, cutlass.BFloat16),
-                            (vec, cutlass.Float32),
+                            (row_scale, cutlass.Float32),
+                            (pts, cutlass.Float32),
                         )
                     ),
                     cutlass.Float32(alpha),

@@ -2,9 +2,10 @@
 
 SM120 (RTX 50xx / RTX PRO Blackwell) has no tcgen05 / TMEM; its block-scaled tensor-core instructions are the
 warp-level ``mma.sync.aligned.*.block_scale`` family (SASS ``QMMA.SF``), which the warp-MMA GEMM
-``sm120_block_scaled_runtime`` runs: 128x128x128 CTA tile, one TMA producer warp and two ping-pong math warpgroups,
-TMA A/B and blocked scale factors into an mbarrier ring, an epilogue mode, TMA store.  A format's planner
-(``mxfp8_sm120``) proves a contraction and returns an ``Sm120BlockScaledPlan``; ``block_scaled_mma`` replaces the
+``sm120_block_scaled_runtime`` runs: a 128x128 CTA tile (CTA tile K 128 elements, or the ``nvfp4`` plan's
+``cute_scaled_tile_k``), one TMA producer warp and two ping-pong math warpgroups, TMA A/B and blocked scale factors
+into an mbarrier ring, an epilogue mode, TMA store.  A format's planner
+(``mxfp8_sm120``, ``nvfp4_sm120``) proves a contraction and returns an ``Sm120BlockScaledPlan``; ``block_scaled_mma`` replaces the
 device root with ``pass`` and records the plan's wrapper dict, and the host wrapper
 (``runtime/cute/host_wrappers/block_scaled_sm120``) calls the format's host entry (``sm120_block_scaled_entry``)
 in place of the launch.
@@ -13,11 +14,18 @@ A new plan kind (``format``):
 
 * subclass ``Sm120BlockScaledPlan``: set ``FORMAT``, give ``workspace_bytes``, and return the extra tensor operands
   of its host entry from ``extra_tensors`` (role -> tensor, passed after ``out``; each ``<role>_name`` must be
-  listed in ``host_metadata._PLAN_TENSOR_NAME_KEYS``) and its own wrapper-dict keys from ``wrapper_options``;
+  listed in ``host_metadata._PLAN_TENSOR_NAME_KEYS``) and its own wrapper-dict keys from ``wrapper_options``, among
+  them ``aligned_inputs``: the index keys (``<role>_idx``) of inputs its entry reads with an alignment assumption
+  beyond A's and B's, whose under-aligned base the launcher stages through an aligned copy
+  (``launch_descriptor._staged_operands``);
 * prove the operands with ``row_major_output``, ``scale_operand`` and ``bindable_tensors``;
 * register its host entry builder in ``sm120_block_scaled_entry.ENTRY_BUILDERS`` and its planner in
   ``block_scaled_mma.plan_block_scaled``, and set ``ConfigSpec.cute_sm120_block_scaled_available`` from its
-  expose step (the same proof), which makes ``cute_scaled_mma`` default to the native plan on SM120.
+  expose step (the same proof), which makes ``cute_scaled_mma`` default to the native plan on SM120 (and
+  ``cute_sm120_block_scaled_native_only`` where the generic lowering cannot compile the proved kernel);
+* add its planner module to the ``block_scaled_warp_mma_sm120`` emitter's ``source_dependencies``
+  (``runtime/cute/host_wrappers/block_scaled_sm120``) and to ``_HOST_PLANNERS`` in
+  ``test/test_cute_helper_cache_dependencies.py``, so that an edit of the planner invalidates the helper cache.
 """
 
 from __future__ import annotations
@@ -177,8 +185,8 @@ def scale_operand(tensor: torch.Tensor, scale: torch.Tensor) -> Sm120Operand | N
     """The ``Sm120Operand`` of ``tensor`` and its block ``scale``; None when a scale stride is not keyed.
 
     Its ``scale_address`` is the byte offset of the scale of (``row``, ``group``) (``mxfp8_prepare.scale_byte_offset``):
-    in a [rows, groups] byte tensor (E8M0 ``uint8`` / ``float8_e8m0fnu``), or in packed int32 words
-    [rows, ceil(groups / 4)] (four groups per word, low byte first)."""
+    in a [rows, groups] byte tensor (E8M0 ``uint8`` / ``float8_e8m0fnu``, or NVFP4's E4M3 ``float8_e4m3fn``), or in
+    packed int32 words [rows, ceil(groups / 4)] (four groups per word, low byte first)."""
     env = CompileEnvironment.current()
     row_stride, group_stride = (env.keyed_hint(s) for s in scale.stride())
     if row_stride is None or group_stride is None:

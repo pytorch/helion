@@ -61,8 +61,17 @@ SM120_TILE = (128, 128, 128)
 SM120_EPI_TILE = (64, 32)
 
 
+def sm120_nvfp4_tile_k_choices(k: int) -> tuple[int, ...]:
+    """The plan's CTA tile K choices (``cute_scaled_tile_k``), the default first.
+
+    A partial last K tile is fine at either size (TMA zero-fills the operands and the scales past K), so 256 is
+    offered wherever K spans more than one 128-element tile; at K <= 128 a 256-element tile would only load
+    zeros."""
+    return (128, 256) if k > 128 else (128,)
+
+
 def sm120_block_scaled_choices(
-    *, native_only: bool = False
+    tile_k: tuple[int, ...] = (), *, native_only: bool = False
 ) -> dict[str, tuple[object, ...]]:
     """The block-scaled knobs of the SM120 native plans, first choice the default.
 
@@ -70,9 +79,16 @@ def sm120_block_scaled_choices(
     the full-K contraction the native proofs accept.  ``native_only`` (``ConfigSpec.cute_sm120_block_scaled_native_only``:
     the proved kernel has no generic lowering on SM120 at all) leaves it True alone, so the search never spends a
     config on a lowering that cannot compile.  The SM100 geometry keys do not apply on SM120.  A format-specific
-    SM120 knob joins this table (normalization and the search surface both read it).
+    SM120 knob joins this table (normalization and the search surface both read it): ``tile_k`` is the proved
+    plan's ``cute_scaled_tile_k`` choices (``ConfigSpec.cute_sm120_block_scaled_tile_k``; empty when its CTA tile K
+    is fixed).
     """
-    return {"cute_scaled_mma": (True,) if native_only else (True, False)}
+    choices: dict[str, tuple[object, ...]] = {
+        "cute_scaled_mma": (True,) if native_only else (True, False)
+    }
+    if tile_k:
+        choices["cute_scaled_tile_k"] = tile_k
+    return choices
 
 
 def default_scaled_mma(
@@ -232,6 +248,17 @@ def block_scaled_workspace_shape(
     )
 
 
+def sm120_nvfp4_workspace_shape(
+    m: int, n: int, k: int, *, gate_up: bool
+) -> tuple[int, int, int]:
+    """The blocked scale-factor extents of the SM120 ``nvfp4`` plan's workspace: ``m`` activation rows, ``n``
+    weight rows (both halves of the gate|up weight, ``2 * n``, for ``gate_up``) and ``k`` E2M1 elements, whose
+    per-16 scales ``block_scaled_workspace_shape`` counts as the 32-element groups of ``2 * k``."""
+    return block_scaled_workspace_shape(
+        m, 2 * n if gate_up else n, 2 * k, SM120_TILE[1], SM120_TILE[2]
+    )
+
+
 def mxfp8_shared_memory_bytes(
     runtime_m: int,
     logical_m: int,
@@ -299,6 +326,7 @@ def normalize_block_scaled_config(
     tma_output_available: bool = False,
     sm120_available: bool = False,
     sm120_native_only: bool = False,
+    sm120_tile_k: tuple[int, ...] = (),
     pid_type: str = "flat",
 ) -> None:
     selected = BLOCK_SCALED_CONFIG_KEYS.intersection(config)
@@ -314,7 +342,7 @@ def normalize_block_scaled_config(
         # SM120: only the native warp block-scaled plans' knobs apply, and only where one runs.
         native = default_scaled_mma(capability, sm120_available, pid_type)
         choices_by_key = (
-            sm120_block_scaled_choices(native_only=sm120_native_only)
+            sm120_block_scaled_choices(sm120_tile_k, native_only=sm120_native_only)
             if native
             else {"cute_scaled_mma": (False,)}
         )
