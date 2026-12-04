@@ -94,11 +94,11 @@ GATHER_LOADS = ("kv_cache",)
 
 # W_UV's and o_proj's last weight tiles stream into tensor memory ahead of their
 # tasks' waits, the router fold's attention term's not (the candidates: W_UV, the
-# o_proj chunks, that term): tiles a loop, by (T, heads); else 4 each.
+# o_proj chunks, that term): tiles a loop, by (T, heads); else 8 each. W_UV's
+# are all 8 of its K steps (its slots then hold no weight box).
 TAIL_TILES = {
-    (1, 16): [8, 9, 9, 9, 0],
-    (6, 16): [4, 4, 4, 4, 0],
-    (6, 8): [7, 7, 7, 7, 0],
+    (1, 16): [8, 11, 11, 11, 0],
+    (6, 8): [8, 8, 8, 11, 0],
 }
 CONFIG = {
     # W_UV's K, then per o_proj chunk its rows and K, then the router fold's
@@ -108,9 +108,11 @@ CONFIG = {
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
     "num_sm_multiplier": 1,
-    # Four ring slots: six of W_UV's [128, 64] weight and partial boxes
-    # overflow shared memory.
-    "num_stages": 4,
+    # Eight ring slots: all 8 of a W_UV task's [128, 64] partial boxes in
+    # flight (one L2 round trip). Its weight reads tensor memory at every K
+    # step (the tail holds all 8 tiles beside a one-buffer accumulator ring),
+    # so no slot holds a weight box.
+    "num_stages": 8,
     "cross_loop_inband_protocol": ["lamport"],
 }
 
@@ -126,7 +128,7 @@ def mk_config(bound) -> helion.Config:
     stages = [0] * len(bound.config_spec.default_config().config["range_num_stages"])
     stages[0] = 2
     tails = TAIL_TILES.get(
-        tuple(map(int, bound.fake_args[0].shape[:2])), [4, 4, 4, 4, 0]
+        tuple(map(int, bound.fake_args[0].shape[:2])), [8, 8, 8, 8, 0]
     )
     return helion.Config(
         **CONFIG,
