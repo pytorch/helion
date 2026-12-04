@@ -138,6 +138,7 @@ def merge_splits(lse_ws, att_ws, attn, token, cols) -> None:
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )

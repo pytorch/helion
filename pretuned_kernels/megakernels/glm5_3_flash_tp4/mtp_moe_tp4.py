@@ -114,6 +114,7 @@ RING_LOADS = frozenset(
 @helion.kernel(
     static_shapes=True,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
