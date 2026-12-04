@@ -365,6 +365,15 @@ def glm5_3_attn_front_tp4(
         (rows, heads, kv_lora + rope), dtype=torch.float8_e4m3fn, device=dev
     )
 
+    # q_a's and kv_a's weights toward L2 before the grid wait (pre-wait loops:
+    # they stream under the previous kernel's tail), the half of each q_a / kv_a
+    # task's K range first: those roots then read it from L2.
+    qa_w_pre = q_a_local.view(q_local, qa_chunks, 2, qa_chunk_k // 2)
+    kv_w_pre = kv_a.view(kv_n, a_chunks, 2, a_chunk_k // 2)
+    for pw_qa_n, pw_qa_c in hl.tile([q_local, qa_chunks], block_size=[qa_tile, 1]):
+        hl.prefetch(qa_w_pre, [pw_qa_n, pw_qa_c.begin, 0, slice(None)])
+    for pw_kv_r, pw_kv_c in hl.tile([kv_n, a_chunks], block_size=[64, 1]):
+        hl.prefetch(kv_w_pre, [pw_kv_r, pw_kv_c.begin, 0, slice(None)])
     hl.pdl_wait()
     hl.prefetch_code()
 
