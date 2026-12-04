@@ -2,13 +2,12 @@
 
 CuTe DSL's warp module has no integer operation, but its SM80 MMA atom type
 covers PTX's integer ``mma.sync``: built from signed ``si8`` element types it
-lowers to ``mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32`` (the
-signless ``i8`` of ``cutlass.Int8.mlir_type`` would select the ``.u8``
-instruction). Its ``.satfinite`` clamps a running sum that leaves the int32
-range instead of wrapping it (the scalar int32 path wraps): a dot whose
-partial sums overflow can differ even when its final sum fits.  With every
-product within 2**14 in magnitude the paths agree up to K = 131071; at
-K = 131072 a sum of 2**14 products already reaches 2**31.
+lowers to ``mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`` (the signless
+``i8`` of ``cutlass.Int8.mlir_type`` would select the ``.u8`` instruction).
+The atom's integer overflow mode is ``wrapped``: a running sum that leaves
+the int32 range wraps, as torch's int32 matmul and the scalar int32 path do
+(the type's default, ``satfinite``, clamps it, so a dot whose partial sums
+overflow would differ even where its final sum fits).
 """
 
 from __future__ import annotations
@@ -51,6 +50,9 @@ class MmaS8Op(WarpMmaOp):
             signed_i8,
             signed_i8,
             self.acc_dtype.mlir_type,
+            intOverflow=ir.Attribute.parse(  # pyrefly: ignore[missing-attribute]
+                "#cute_nvgpu.mma_int_overflow<wrapped>"
+            ),
         )
         return MmaS8Trait(make_atom(ty, loc=loc, ip=ip))
 

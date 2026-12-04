@@ -1229,7 +1229,7 @@ PTX_ROW_FINGERPRINTS: dict[str, _Fingerprint] = {
         ("Float32", "Float32", "Float32", "Float32"),
     ),
     "mma_s8": (
-        "mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {$0, $1, $2, $3}, {$4, $5, $6, $7}, {$8, $9}, {$10, $11, $12, $13};",
         "=r,=r,=r,=r,r,r,r,r,r,r,r,r,r,r",
         False,
         ("i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32", "i32"),
