@@ -12,23 +12,32 @@ query positions for all ``G = H_q / H_kv`` q heads), whose positions come at run
     global layers: kv_len clamped to Lk (a flat cache);  sliding layers: slot = key % Lk (a ring)
     online exp2 softmax over the visible keys (m, l, acc recurrences), out = bf16(acc * (l > 0 ? 1/l : 0))
 
+``nvfp4_kv_prefill_attention_gate_mxfp8`` adds the attention tail of the model: the output gate and the MXFP8
+quantization of the output projection's input, row ``t`` of ``[Lq, Hq * D]``:
+
+    y = bf16(bf16(sigmoid(gate[t, h * D + d])) * out[h, t, d])
+    per 32 elements: e = ceil(log2(r)) in [-127, 127] for r = amax(|y|) * fp32(1/448) (r 0 or subnormal: -127);
+    codes = e4m3(clamp(y * 2**-e, +-448)), scales = e + 127
+
 The proof is a structural FX matcher (``_prove_source``): it walks the device IR back from the root's output
-store and requires every value to be computed as the source computes it, op for op, with its constants (the E2M1
-decode, the scale broadcasts, the roundings, the mask, the softmax recurrences and the normalization), allowing
-only what changes no value (aliases, masking and the operand order of commutative ops).  It names the host tensors
-by the roles they play, the root's kv-head and query tiles by their block ids and the KV loop's tile by its block
-size (block sizes themselves are free); the score scale is a float scalar of the call; the ring length and the
-window (a compile-time constant of the source) are integer constants the matcher reads (``LK``, ``W``), checked
-against the tensor shapes; the positions are loads of the ``pos`` tensor.  The root
-grid must cover exactly ``[H_kv, Lq]`` from 0 with one kv head per program, and the output must be a fresh
-allocation (the source's ``torch.empty_like(q)``) or a kernel argument, its storage disjoint from the inputs'.
-The plan then replaces the root with one launch of the standalone CuTe-DSL kernel
-(``sm120_nvfp4_attention_runtime``): mma.sync f16 with the 16 q heads of a kv head as the M rows, in-register
-E2M1 x E4M3 decode, an exact per-warp key range.
+stores and requires every value to be computed as the source computes it, op for op, with its constants (the
+E2M1 decode, the scale broadcasts, the roundings, the mask, the softmax recurrences, the normalization and, for
+the gated source, the gate and the quantizer), allowing only what changes no value (aliases, masking and the
+operand order of commutative ops).  It names the host tensors by the roles they play, the root's kv-head and query
+tiles by their block ids and the KV loop's tile by its block size (block sizes themselves are free); the score
+scale is a float scalar of the call; the ring length and the window (a compile-time constant of the source) are
+integer constants the matcher reads (``LK``, ``W``), checked against the tensor shapes; the positions are loads of
+the ``pos`` tensor.  The root
+grid must cover exactly ``[H_kv, Lq]`` from 0 with one kv head per program, and the outputs (the bf16 output, or
+the gated MXFP8 codes and scales) must be fresh allocations (the sources' ``torch.empty_like`` / ``torch.empty``)
+or kernel arguments, their storage disjoint from the inputs'.  The plan then replaces the root with one launch of
+the standalone CuTe-DSL kernel (``sm120_nvfp4_attention_runtime``): mma.sync f16 with the 16 q heads of a kv head
+as the M rows, in-register E2M1 x E4M3 decode, an exact per-warp key range; each 32-element MXFP8 block of the
+gated output (32 dims of one head) is held by one thread of the epilogue.
 
 Limits of the runtime, checked by the matcher: ``G = H_q / H_kv = 16``, head dim 128, ``Lq`` a multiple of 8, at
-most 65535 kv heads (the launch's grid Y), a ring (or cache) of fewer than 2^25 rows per kv head.  Positions are
-32-bit: the caller keeps them below 2^30.
+most 65535 kv heads (the launch's grid Y), a ring (or cache) of fewer than 2^25 rows per kv head; the gate's rows a
+multiple of 8 elements apart.  Positions are 32-bit: the caller keeps them below 2^30.
 Other shapes, and other spellings of the source, are not proved (the generic lowering does not compile this
 kernel either).
 
@@ -95,14 +104,31 @@ _convert = torch.ops.prims.convert_element_type.default
 NVFP4_ATTENTION_KIND = "nvfp4_attention_sm120"
 # Host tensors in order of first appearance in the device IR.
 _ROLES = ("kq", "ks", "kg", "vq", "vs", "vg", "q", "pos", "out")
+_GATE_ROLES = (
+    "kq",
+    "ks",
+    "kg",
+    "vq",
+    "vs",
+    "vg",
+    "q",
+    "pos",
+    "gate",
+    "mx_codes",
+    "mx_scales",
+)
 # The roles the runtime writes (``_private_outputs``).
-_OUTPUT_ROLES = ("out",)
+_OUTPUT_ROLES = ("out", "mx_codes", "mx_scales")
 _HEAD_DIM = 128
 _GROUPS = 16
 # The runtime addresses a K/V row by 32-bit byte offsets from its kv head's base: at most 64 bytes per row.
 _MAX_RING = 1 << 25
 # The runtime launches grid [query blocks, H_kv, 1]; CUDA caps grid Y at 65535.
 _MAX_KV_HEADS = 65535
+# A sanity bound, not an addressing limit: gate rows are addressed with 64-bit offsets, and the stride, a
+# compile-time constant of the epilogue, stays below 2**30 elements (2 GiB of bf16 per row), far past any fused
+# projection's row.
+_MAX_GATE_STRIDE = 1 << 30
 
 
 class _KvRow(NamedTuple):
@@ -656,10 +682,186 @@ class _Proof:
                 continue
         raise MatchFailure(what)
 
+    def gated_epilogue(
+        self,
+        stores: Sequence[torch.fx.Node],
+        kv_head: torch.fx.Node,
+        query: torch.fx.Node,
+    ) -> object:
+        """``o`` of the gated MXFP8 epilogue of ``nvfp4_kv_prefill_attention_gate_mxfp8``, op for op: the output gate
+        ``y = bf16(bf16(sigmoid(gate)) * o)`` and the MXFP8 codes and scales of ``y`` (one UE8M0 scale per 32
+        elements), stored to ``codes[tile_m, kvh, :]`` and ``scales[tile_m, kvh, :]``."""
+        for codes_store, scales_store in (stores, stores[::-1]):
+            try:
+                return self._gated(codes_store, scales_store, kv_head, query)
+            except MatchFailure:
+                continue
+        raise MatchFailure("the gated epilogue")
 
-def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
-    """``(proof, sliding)`` when ``device_ir`` is the device IR of ``nvfp4_kv_prefill_attention``, op for op as it
-    spells it, for either layer kind; else raises ``MatchFailure`` naming the value that differs.
+    def _gated(
+        self,
+        codes_store: torch.fx.Node,
+        scales_store: torch.fx.Node,
+        kv_head: torch.fx.Node,
+        query: torch.fx.Node,
+    ) -> object:
+        index = [query, kv_head, _ALL]
+        # c3[tile_m, kvh, :] = q8.to(torch.float8_e4m3fn).view(torch.uint8).reshape(bm, groups * d)
+        what = "the MXFP8 codes"
+        view = node_calling(
+            self.stored(codes_store, "mx_codes", index, what),
+            _aten.view.default,
+            2,
+            what,
+        )
+        _require_index(view.args[1], [query, _GROUPS * _HEAD_DIM], what)
+        q8 = operand(
+            operand(view.args[0], _aten.view.dtype, what, torch.uint8),
+            _convert,
+            what,
+            torch.float8_e4m3fn,
+        )
+        # q8 = (blocks * inv_scale[:, :, None]).clamp(-448.0, 448.0)
+        scaled = operand(
+            operand(q8, _aten.clamp_max.default, what, 448.0),
+            _aten.clamp_min.default,
+            what,
+            -448.0,
+        )
+        # s3[tile_m, kvh, :] = (e + 127).to(torch.uint8)
+        what = "the MXFP8 scales"
+        e = operand(
+            operand(
+                self.stored(scales_store, "mx_scales", index, what),
+                _convert,
+                what,
+                torch.uint8,
+            ),
+            _aten.add.Tensor,
+            what,
+            127,
+        )
+        # e = torch.clamp(torch.where(biased == 0, -127, e0), -127, 127)
+        chosen = operand(
+            operand(e, _aten.clamp_max.default, what, 127),
+            _aten.clamp_min.default,
+            what,
+            -127,
+        )
+        zero_test, floor, e0 = node_calling(chosen, _aten.where.self, 3, what).args
+        biased = operand(zero_test, _aten.eq.Scalar, what, 0)
+        _scalar_tensor(floor, -127, torch.int32, what)
+        # biased = (bits >> 23) & 255
+        bits = operand(
+            operand(biased, _aten.bitwise_and.Scalar, what, 255),
+            _aten.__rshift__.Scalar,
+            what,
+            23,
+        )
+        # e0 = biased - 127 + ((bits & 8388607) != 0).to(torch.int32)
+        for unbiased, round_up in _commuted(e0, _aten.add.Tensor, what):
+            try:
+                require_same(
+                    operand(unbiased, _aten.sub.Tensor, what, 127), biased, what
+                )
+                mantissa = operand(
+                    operand(round_up, _convert, what, torch.int32),
+                    _aten.ne.Scalar,
+                    what,
+                    0,
+                )
+                require_same(
+                    operand(mantissa, _aten.bitwise_and.Scalar, what, 8388607),
+                    bits,
+                    what,
+                )
+                break
+            except MatchFailure:
+                continue
+        else:
+            raise MatchFailure(what)
+        # bits = (torch.amax(torch.abs(blocks), -1) * (1.0 / 448.0)).view(torch.int32)
+        ratio = operand(
+            operand(bits, _aten.view.dtype, what, torch.int32),
+            _aten.mul.Tensor,
+            what,
+            1.0 / 448.0,
+        )
+        blocks = operand(
+            operand(ratio, _aten.amax.default, what, [-1]), _aten.abs.default, what
+        )
+        # inv_scale = ((torch.clamp(-e, -126, 127) + 127) << 23).view(torch.float32)
+        what = "the MXFP8 inverse scales"
+        for value, inverse in _commuted(scaled, _aten.mul.Tensor, what):
+            try:
+                require_same(value, blocks, what)
+                shifted = operand(
+                    _subscript(inverse, [_ALL, _ALL, None], what),
+                    _aten.view.dtype,
+                    what,
+                    torch.float32,
+                )
+                clamped = operand(
+                    operand(shifted, _aten.__lshift__.Scalar, what, 23),
+                    _aten.add.Tensor,
+                    what,
+                    127,
+                )
+                negated = operand(
+                    operand(clamped, _aten.clamp_max.default, what, 127),
+                    _aten.clamp_min.default,
+                    what,
+                    -126,
+                )
+                require_same(operand(negated, _aten.neg.default, what), e, what)
+                break
+            except MatchFailure:
+                continue
+        else:
+            raise MatchFailure(what)
+        # blocks = y.to(torch.float32).reshape(bm, groups * d // 32, 32)
+        what = "the gated output"
+        view = node_calling(blocks, _aten.view.default, 2, what)
+        _require_index(view.args[1], [query, _GROUPS * _HEAD_DIM // 32, 32], what)
+        product = operand(
+            operand(view.args[0], _convert, what, torch.float32),
+            _convert,
+            what,
+            torch.bfloat16,
+        )
+        # y = (sg.to(torch.float32) * o.permute(1, 0, 2).to(torch.float32)).to(torch.bfloat16)
+        for gate, attention in _commuted(product, _aten.mul.Tensor, what):
+            try:
+                o = operand(
+                    operand(attention, _convert, what, torch.float32),
+                    _aten.permute.default,
+                    what,
+                    [1, 0, 2],
+                )
+                # sg = torch.sigmoid(g4[tile_m, kvh, :, :].to(torch.float32)).to(torch.bfloat16)
+                sigmoid = operand(
+                    operand(gate, _convert, what, torch.float32),
+                    _convert,
+                    what,
+                    torch.bfloat16,
+                )
+                raw = operand(
+                    operand(sigmoid, _aten.sigmoid.default, what),
+                    _convert,
+                    what,
+                    torch.float32,
+                )
+                self.load(raw, "gate", [query, kv_head, _ALL, _ALL], what)
+                return o
+            except MatchFailure:
+                continue
+        raise MatchFailure(what)
+
+
+def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool, bool]:
+    """``(proof, sliding, gated)`` when ``device_ir`` is the device IR of ``nvfp4_kv_prefill_attention`` or of
+    ``nvfp4_kv_prefill_attention_gate_mxfp8``, op for op as they spell it, for either layer kind; else raises
+    ``MatchFailure`` naming the value that differs.
 
     It allows only what changes no value: aliases and masking (``fx_matcher.through``: the plan computes no padded
     lane, and every reduction the source masks runs over keys, whose padded lanes the visibility mask already sets
@@ -684,7 +886,7 @@ def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
         ),
     }
     if (
-        len(stores) != 1
+        len(stores) not in (1, 2)
         or any(
             n.op == "call_function" and is_impure_node(n) and n not in allowed
             for info in (root, loop)
@@ -693,17 +895,27 @@ def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
         or root.graph.output_node().args[0] is not None
     ):
         raise MatchFailure("the side effects")
+    gated = len(stores) == 2
     head_block, query_block = proof.grid
     # kvh = tile_h.begin; the query tile's block size names tile_m in an index
     what = "the output"
-    store_index = stores[0].args[1]
-    if not (isinstance(store_index, list) and len(store_index) == 4):
-        raise MatchFailure(what)
-    kv_head = node_calling(store_index[0], tile_ops.tile_begin, 1, what)
-    proof.block_size(kv_head.args[0], head_block, what)
-    query = proof.block_size(store_index[2], query_block, what)
-    # o4[kvh, :, tile_m, :] = ...
-    o = proof.stored(stores[0], "out", [kv_head, _ALL, query, _ALL], what)
+    if gated:
+        store_index = stores[0].args[1]
+        if not (isinstance(store_index, list) and len(store_index) == 3):
+            raise MatchFailure(what)
+        query = proof.block_size(store_index[0], query_block, what)
+        kv_head = node_calling(store_index[1], tile_ops.tile_begin, 1, what)
+        proof.block_size(kv_head.args[0], head_block, what)
+        o = proof.gated_epilogue(stores, kv_head, query)
+    else:
+        store_index = stores[0].args[1]
+        if not (isinstance(store_index, list) and len(store_index) == 4):
+            raise MatchFailure(what)
+        kv_head = node_calling(store_index[0], tile_ops.tile_begin, 1, what)
+        proof.block_size(kv_head.args[0], head_block, what)
+        query = proof.block_size(store_index[2], query_block, what)
+        # o4[kvh, :, tile_m, :] = ...
+        o = proof.stored(stores[0], "out", [kv_head, _ALL, query, _ALL], what)
     acc_out, l_out = proof.attention_output(o, query, what)
     # acc and l come out of the one KV loop: (m, l, acc) = loop(start, end, q16, qpos, m, l, acc)
     what = "the KV loop"
@@ -845,7 +1057,7 @@ def _prove_source(device_ir: DeviceIR) -> tuple[_Proof, bool]:
     proof.kv_loop(loop, kv_head, sliding)
     if sliding and proof.constants.get("W", 0) <= 0:
         raise MatchFailure("the window")
-    return proof, sliding
+    return proof, sliding, gated
 
 
 @dataclasses.dataclass(frozen=True)
@@ -857,7 +1069,9 @@ class Nvfp4AttentionMatch:
     vq: torch.Tensor
     vs: torch.Tensor
     vg: torch.Tensor
-    out: torch.Tensor  # [Hkv, G, Lq, D] bf16 view of the output
+    out: (
+        torch.Tensor | None
+    )  # [Hkv, G, Lq, D] bf16 view of the output (None: the gated MXFP8 epilogue)
     pos: torch.Tensor  # int32 [2]: kv_len, q_offset (read at run time)
     # the score scale F (log2(e) included), a scalar argument of the launch
     scale: torch.SymFloat
@@ -865,6 +1079,12 @@ class Nvfp4AttentionMatch:
     lk: int
     hkv: int
     lq: int
+    # The gated MXFP8 epilogue: the gate [Lq, Hkv, G, D] bf16 view with rows ``gate_stride`` elements apart, the
+    # MXFP8 codes [Lq, Hkv, G * D] and scales [Lq, Hkv, G * D / 32] uint8 views.
+    gate: torch.Tensor | None = None
+    mx_codes: torch.Tensor | None = None
+    mx_scales: torch.Tensor | None = None
+    gate_stride: int = 0
 
     def tensors(self) -> dict[str, torch.Tensor]:
         """The match's tensors by role."""
@@ -888,13 +1108,14 @@ def match_nvfp4_attention_sm120(device_ir: DeviceIR) -> Nvfp4AttentionMatch | No
     ):
         return None
     try:
-        proof, sliding = _prove_source(device_ir)
+        proof, sliding, gated = _prove_source(device_ir)
     except MatchFailure as error:
         log.debug("not the attention source: %s", error)
         return None
-    assert set(proof.tensors) == set(_ROLES) and proof.scale is not None
+    roles = _GATE_ROLES if gated else _ROLES
+    assert set(proof.tensors) == set(roles) and proof.scale is not None
     scale = proof.scale.meta["val"]
-    t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in _ROLES}
+    t = {role: cast("torch.Tensor", proof.tensors[role].meta["val"]) for role in roles}
     resolve = _metadata_resolver(env)
 
     def shape(x: torch.Tensor) -> tuple[int | None, ...]:
@@ -914,28 +1135,51 @@ def match_nvfp4_attention_sm120(device_ir: DeviceIR) -> Nvfp4AttentionMatch | No
         or None in qs
         or qs[1] != _GROUPS
         or qs[3] != _HEAD_DIM
-        or shape(t["out"]) != qs
+        or (not gated and shape(t["out"]) != qs)
     ):
         return None
-    hkv, _, lq, d = cast("tuple[int, int, int, int]", qs)
+    hkv, groups, lq, d = cast("tuple[int, int, int, int]", qs)
+    if lq <= 0 or lq % 8:
+        return None
     if hkv > _MAX_KV_HEADS:
         log.debug("%d kv heads exceed the launch's grid Y", hkv)
         return None
     lk = resolve(t["kq"].shape[1])
     if lk is None or lk >= _MAX_RING:
         return None
-    expect = {"kq": (hkv, lk, d // 2), "ks": (hkv, lk, d // 16), "kg": (hkv, lk), "vq": (hkv, lk, d // 2),
-              "vs": (hkv, lk, d // 16), "vg": (hkv, lk), "pos": (2,)}  # fmt: skip
+    expect: dict[str, tuple[int, ...]] = {
+        "kq": (hkv, lk, d // 2), "ks": (hkv, lk, d // 16), "kg": (hkv, lk), "vq": (hkv, lk, d // 2),
+        "vs": (hkv, lk, d // 16), "vg": (hkv, lk), "pos": (2,)}  # fmt: skip
     dtypes = {"kq": torch.uint8, "ks": torch.uint8, "kg": torch.float32, "vq": torch.uint8, "vs": torch.uint8,
-              "vg": torch.float32, "q": torch.bfloat16, "out": torch.bfloat16, "pos": torch.int32}  # fmt: skip
+              "vg": torch.float32, "q": torch.bfloat16, "out": torch.bfloat16, "pos": torch.int32,
+              "gate": torch.bfloat16, "mx_codes": torch.uint8, "mx_scales": torch.uint8}  # fmt: skip
+    if gated:
+        expect.update(
+            gate=(lq, hkv, groups, d),
+            mx_codes=(lq, hkv, groups * d),
+            mx_scales=(lq, hkv, groups * d // 32),
+        )
     if any(shape(t[r]) != s for r, s in expect.items()) or any(
-        t[r].dtype != dt for r, dt in dtypes.items()
+        t[r].dtype != dtypes[r] for r in roles
     ):
         log.debug("tensor shapes or dtypes differ")
         return None
-    if not all(contiguous(x) for x in t.values()):
+    if not all(contiguous(x) for r, x in t.items() if r != "gate"):
         log.debug("non-contiguous tensor")
         return None
+    gate_stride = 0
+    if gated:
+        # the gate's rows may be apart (a view of a fused projection); within a row it is dense, and every
+        # row starts 16-byte aligned like its base (the launcher stages a misaligned base)
+        gate_stride = resolve(t["gate"].stride()[0]) or 0
+        if (
+            not contiguous(t["gate"][0])
+            or gate_stride < hkv * groups * d
+            or gate_stride % 8
+            or gate_stride >= _MAX_GATE_STRIDE
+        ):
+            log.debug("gate rows not dense, 16-byte aligned rows")
+            return None
     # The root grid: kv heads x query positions from 0, one kv head per program (``kvh = tile_h.begin``).
     head_axis, query_axis = device_ir.grid_block_ids[0]
     head_block = env.block_sizes[head_axis]
@@ -952,10 +1196,9 @@ def match_nvfp4_attention_sm120(device_ir: DeviceIR) -> Nvfp4AttentionMatch | No
     if proof.constants["LK"] != lk or sliding != (window > 0):
         log.debug("constants %s inconsistent with lk=%d", proof.constants, lk)
         return None
-    if lq <= 0 or lq % 8:
-        return None
-    return Nvfp4AttentionMatch(t["q"], t["kq"], t["ks"], t["kg"], t["vq"], t["vs"], t["vg"], t["out"], t["pos"],
-                               scale, window, lk, hkv, lq)  # fmt: skip
+    return Nvfp4AttentionMatch(t["q"], t["kq"], t["ks"], t["kg"], t["vq"], t["vs"], t["vg"], t.get("out"), t["pos"],
+                               scale, window, lk, hkv, lq, t.get("gate"), t.get("mx_codes"), t.get("mx_scales"),
+                               gate_stride)  # fmt: skip
 
 
 def _private_outputs(match: Nvfp4AttentionMatch, *, bound: bool) -> bool:
@@ -1070,13 +1313,17 @@ def codegen_nvfp4_attention(cg: GenerateAST) -> bool:
         "vg": m.vg,
         "out": m.out,
         "pos": m.pos,
+        "gate": m.gate,
+        "mx_codes": m.mx_codes,
+        "mx_scales": m.mx_scales,
     }
+    tensors = {role: tensor for role, tensor in tensors.items() if tensor is not None}
     for role, tensor in tensors.items():
         wrapper[f"attn_{role}_name"] = df.tensor_arg(tensor).name
     # F is a symbol (``match_nvfp4_attention_sm120``), so its expression is the launch argument's name
     wrapper["attn_scale_name"] = df.literal_expr(m.scale)
     wrapper.update(window=m.window, lk=m.lk, hkv=m.hkv, lq=m.lq, bn=plan.bn, rev=plan.rev, warps=plan.warps,
-                   fast_math=plan.fast_math)  # fmt: skip
+                   fast_math=plan.fast_math, gate_stride=m.gate_stride)  # fmt: skip
     codegen_state = cute_codegen_state(cg)
     codegen_state.wrapper_plans.append(wrapper)
     df.placeholder_args.update(

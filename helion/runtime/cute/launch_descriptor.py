@@ -213,16 +213,18 @@ STAGED_PLAN_OPERANDS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     # The GEMM's A/B TMA loads and C TMA store.  A format lists more in its ``aligned_inputs`` (``_staged_operands``):
     # scale words its preparation reads 32 bits at a time, caller-owned blocked scales the GEMM reads by TMA.
     "block_scaled_warp_mma_sm120": (("lhs_idx", "rhs_idx"), ("out_idx",)),
-    # 16-byte q / K-code loads and output stores, 8-byte V-code loads, u16 K-scale pairs (the V scales are
-    # single bytes; the fp32 row scales and the int32 positions are element-aligned)
+    # 16-byte q / K-code / gate loads and output / code stores, 8-byte V-code loads, u16 K-scale pairs (the V
+    # scales and the MXFP8 scales are single bytes; the fp32 row scales and the int32 positions are
+    # element-aligned)
     "nvfp4_attention_sm120": (
         (
             "attn_q_idx",
             "attn_kq_idx",
             "attn_ks_idx",
             "attn_vq_idx",
+            "attn_gate_idx",
         ),
-        ("attn_out_idx",),
+        ("attn_out_idx", "attn_mx_codes_idx"),
     ),
 }
 STAGED_OPERAND_ALIGNMENT = 16
