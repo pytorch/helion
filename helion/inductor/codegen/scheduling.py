@@ -31,8 +31,10 @@ from ..._compiler.backend_registry import get_backend
 from .. import config as helion_config
 from ..choices import HelionChoices
 from ..choices import fused_reindex
+from ..choices import helion_takes_mix_order
 from ..choices import restore_unfused_reindex
 from ..support import dot_rows_on_x
+from ..support import inductor_has_feature
 from ..support import mix_order_split
 from ..support import numerics_modes
 from ..support import python_wrapper
@@ -220,10 +222,25 @@ class HelionScheduling(SIMDScheduling):
     @classmethod
     def get_backend_features(cls, device: torch.device) -> OrderedSet[BackendFeature]:
         # Only what HelionKernel emits: in-place buffers, where an output takes
-        # over the storage of an input of the kernel (kernel_params()). Without
-        # the others, Inductor lowers scan, sort, bucketize and the like to
-        # aten kernels rather than to ops Helion lacks.
-        return OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        # over the storage of an input of the kernel (kernel_params()), and
+        # mix-order reductions (codegen_mix_order_reduction()), on a torch whose
+        # Inductor has the feature (can_fuse_mix_order()). Without the others,
+        # Inductor lowers scan, sort, bucketize and the like to aten kernels
+        # rather than to ops Helion lacks.
+        features = OrderedSet([BackendFeature.INPLACE_BUFFERS])
+        if inductor_has_feature("MIX_ORDER_REDUCTION"):
+            features.add(BackendFeature.MIX_ORDER_REDUCTION)
+        return features
+
+    def can_fuse_mix_order(
+        self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
+    ) -> bool:
+        # Inductor asks this last, of a pair its own check took, whose kernel
+        # is then this scheduling's (codegen_mix_order_reduction()). Without
+        # it, x.sum(1), x.sum(0) of a [4100, 2048] x, whose x of 4100 no
+        # split from 16 to 128 divides, fails the compile with
+        # "AssertionError: no split of an x of 4100".
+        return helion_takes_mix_order(node1, node2)
 
     @classmethod
     def get_tiling_and_scores(
@@ -356,7 +373,8 @@ class HelionScheduling(SIMDScheduling):
     def can_fuse_horizontal(
         self, node1: BaseSchedulerNode, node2: BaseSchedulerNode
     ) -> bool:
-        # SIMDScheduling asks MixOrderReduction, which takes Triton kernels only.
+        # SIMDScheduling asks MixOrderReduction, which on earlier torch takes
+        # Triton kernels only.
         return HelionChoices.mix_order_reductions(node1, node2) or self.can_fuse(
             node1, node2
         )

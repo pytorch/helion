@@ -15,6 +15,7 @@ import torch
 from torch._dynamo.convert_frame import compile_lock
 from torch._inductor import config as inductor_config
 from torch._inductor import ir
+from torch._inductor.codegen.common import get_scheduling_for_device
 from torch._inductor.codegen.simd import SIMDKernelFeatures
 from torch._inductor.codegen.simd import constant_repr
 from torch._inductor.codegen.triton import TritonKernel
@@ -72,6 +73,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
 
+    from torch._inductor.codegen.common import BackendFeature
     from torch.utils._ordered_set import OrderedSet
 
     from .. import Config
@@ -103,9 +105,38 @@ def _patched_inductor_config() -> contextlib.AbstractContextManager[None]:
     return inductor_config.patch(patch)
 
 
+class KernelGraphLowering(GraphLowering):
+    """The GraphLowering that prepare_graph_lowerings() lowers a kernel's ops
+    with, and prepare_added_node_lowering() an op added to them. A kernel bound
+    to meta tensors, as tests bind shapes too large to allocate, lowers them on
+    meta, a device for which Inductor registers no scheduling."""
+
+    def has_feature(
+        self, device: ir.IRNode | torch.device | None, feature: BackendFeature
+    ) -> bool:
+        # Inductor's reduction lowering asks its input's device for
+        # LOGICAL_INDEX_ARGREDUCE (from the torch 2.17.0.dev20261204 nightly),
+        # and Inductor's lookup raises for a device without a scheduling.
+        # Binding
+        #     for tile_m in hl.tile(x.size(0)):
+        #         out[tile_m] = torch.amax(x[tile_m, :], dim=-1)
+        # to x = torch.empty([64, 128], device="meta") fails with
+        #     InductorLoweringError: AssertionError: no scheduling registered
+        #     for device meta
+        # Such a device has no features, as earlier torch, which named the
+        # backends, answered for it. This can go once the nightly's lookup
+        # answers so itself.
+        device_type = ir.get_device_type(device)
+        return (
+            device_type is not None
+            and get_scheduling_for_device(device_type) is not None
+            and super().has_feature(device, feature)
+        )
+
+
 def prepare_graph_lowerings(graph: torch.fx.Graph) -> None:
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = KernelGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )
@@ -133,7 +164,7 @@ def prepare_added_node_lowering(graph: torch.fx.Graph, node: Node) -> None:
     """``prepare_graph_lowerings`` for one node added to ``graph`` after the
     graph's lowerings were prepared (its inputs already carry ``meta["val"]``)."""
     with compile_lock:
-        graph_lowering = GraphLowering(
+        graph_lowering = KernelGraphLowering(
             _LazyGraphModule({}, graph),
             shape_env=CompileEnvironment.current().shape_env,
         )

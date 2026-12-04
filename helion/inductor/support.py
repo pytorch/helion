@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch._inductor import config
+from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.ir import ComputedBuffer
 from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.runtime.hints import DeviceProperties
@@ -28,6 +29,16 @@ MATMUL_DTYPES = OrderedSet([torch.float16, torch.bfloat16, torch.float32])
 
 def python_wrapper() -> bool:
     return not (V.graph.cpp_wrapper or V.graph.fx_wrapper)
+
+
+def inductor_has_feature(name: str) -> bool:
+    """Whether this torch's Inductor has BackendFeature `name`. The torch
+    2.17.0.dev20261204 nightly adds the features with which a backend that
+    Inductor does not name opts into what it gave Triton by name
+    (MIX_ORDER_REDUCTION, pytorch/pytorch#207497), and the combo-kernel
+    grouping that leaves out a backend without FOREACH (#207501), which came
+    with them; earlier torch has neither."""
+    return name in BackendFeature.__members__
 
 
 # Inductor's numerics modes, which Helion kernels do not implement yet.

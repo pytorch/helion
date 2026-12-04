@@ -100,6 +100,7 @@ from helion.inductor.codegen import scheduling as scheduling_module
 from helion.inductor.codegen.kernel import exact_cast
 from helion.inductor.codegen.kernel import stock_persistent_variant
 from helion.inductor.lowering.mm import register_mm
+from helion.inductor.support import inductor_has_feature
 import helion.language as hl
 from helion.runtime.kernel import Kernel
 from helion.runtime.structural_policy import StructuralPolicyError
@@ -3773,6 +3774,19 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             )
         self.assertNotIn("ws[", "".join(sources))
 
+    def test_mix_order_split_divides_x(self):
+        # x.sum(1), x.sum(0) of a [4100, 2048] x pass Inductor's check (an x of
+        # 4096 or more, 5 * 2**20 elements), but no split from 16 to 128
+        # divides an x of 4100 (mix_order_split()): helion_takes_mix_order()
+        # declines the pair (HelionScheduling.can_fuse_mix_order(), or
+        # HelionChoices.mix_order_reductions() on earlier torch), and each sum
+        # is a kernel of its own rather than a failed compile, "no split of an
+        # x of 4100".
+        x = torch.randn(4100, 2048, device=DEVICE)
+        with config.patch({"triton.mix_order_reduction": True}):
+            sources = self.compile(lambda x: (x.sum(1), x.sum(0)), x, tol=1e-3)
+        self.assertNotIn("ws[", "".join(sources))
+
     @parametrize("op", ["sum", "prod"])
     @looped
     def test_integer_reduction(self, op):
@@ -5868,8 +5882,9 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         x = torch.zeros(1, device=DEVICE)
         self.compile(fn, x, expected=self.stock_inductor(fn, x))
 
-    # One case per name that unsupported() and HelionScheduling report (9 > 8:
-    # each is a separate check); test_gather_unsupported has the index ones.
+    # One case per name that unsupported() and HelionScheduling report;
+    # test_gather_unsupported has the index ones, test_combo_kernels the
+    # combo kernels of earlier torch.
     @parametrize(
         "case",
         [
@@ -5881,7 +5896,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             "deterministic",
             "pytorch_libdevice",
             "cpp_wrapper",
-            "combo_kernels",
         ],
     )
     def test_unsupported(self, case):
@@ -5897,9 +5911,6 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             fn = lambda x: x + torch.randn_like(x)  # noqa: E731
         elif case == "dynamic":
             torch._dynamo.mark_dynamic(x, 0)
-        elif case == "combo_kernels":
-            fn = lambda x, y: (x * 2, y + 1)  # noqa: E731
-            args = [x, torch.randn(32, 50, device=DEVICE)]
         names, patches = {
             "xor_sum": ("xor_sum", {}),
             "randn": ("randn", {}),
@@ -5912,10 +5923,24 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
                 {"eager_numerics.use_pytorch_libdevice": True},
             ),
             "cpp_wrapper": ("cpp_wrapper", {"cpp_wrapper": True}),
-            "combo_kernels": ("combo_kernels", {"combo_kernels": True}),
         }[case]
         with config.patch(patches):
             self.assertUnsupported(names, fn, *args)
+
+    @config.patch(combo_kernels=True)
+    def test_combo_kernels(self):
+        # Inductor's combo kernels are Triton's. On a torch whose Inductor has
+        # BackendFeature.MIX_ORDER_REDUCTION, its combo-kernel grouping leaves
+        # out the nodes of a backend without FOREACH (pytorch/pytorch#207501):
+        # x * 2 and y + 1 are two Helion kernels. Earlier torch hands
+        # HelionScheduling a combo kernel: "Unsupported: combo_kernels".
+        fn = lambda x, y: (x * 2, y + 1)  # noqa: E731
+        x = torch.randn(64, 100, device=DEVICE)
+        y = torch.randn(32, 50, device=DEVICE)
+        if inductor_has_feature("MIX_ORDER_REDUCTION"):
+            self.assertEqual(len(self.compile(fn, x, y)), 2)
+        else:
+            self.assertUnsupported("combo_kernels", fn, x, y)
 
     @looped
     def test_broadcast_reduction(self):

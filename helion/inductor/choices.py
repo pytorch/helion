@@ -53,6 +53,7 @@ from .codegen.kernel import HelionKernel
 from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
+from .support import inductor_has_feature
 from .support import mix_order_split
 from .support import names_rdim
 from .support import numerics_modes
@@ -706,6 +707,33 @@ def holds_reduction_prologue(node: BaseSchedulerNode) -> bool:
         not sn.is_reduction() and sn.get_operation_names() & reduction.ancestors
         for sn in nodes
         for reduction in reductions
+    )
+
+
+def helion_takes_mix_order(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    """Helion's conditions on a mix-order pair that Inductor's check
+    (MixOrderReduction.can_fuse()) took: an rdim Helion reads as one block
+    (names_rdim()) and a split of x that divides it (mix_order_split()).
+    Neither node may already be in a mix-order kernel, nor may the node that
+    is not contiguous (FusedMixOrderReductions' node2) hold a producer of its
+    reductions (holds_reduction_prologue())."""
+    if any(
+        isinstance(node.scheduler.get_fused_node(n), FusedMixOrderReductions)
+        for node in (node1, node2)
+        for n in node.get_nodes()
+    ):
+        return False
+    contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
+    if holds_reduction_prologue(node2 if contiguous is node1 else node1):
+        return False
+    xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
+    device = node1.get_device()
+    return (
+        device is not None
+        and isinstance(xnumel, sympy.Integer)
+        and isinstance(rnumel, sympy.Integer)
+        and names_rdim(rnumel)
+        and mix_order_split(int(xnumel), device) is not None
     )
 
 
@@ -1488,17 +1516,15 @@ class HelionChoices(InductorChoices):
         (codegen_mix_order_reduction()). RMSNorm's backward reads grad and x
         in its reduction over r, sum(grad * w * x, -1), and in its weight's
         gradient, sum(grad * x * rstd, 0), over x: unfused, the second reads
-        them again. Inductor's check (MixOrderReduction.can_fuse()), which
-        it applies to its Triton kernels only: sibling reductions that read a
-        common buffer in full, one over a contiguous r of up to 16384, the
-        other a sum or product in a float dtype, over enough data that the
-        second read would not come from L2 (5 * 2**20 elements, with an x of
-        4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions: an rdim Helion reads as one block (names_rdim()) and a
-        split of x that divides it (mix_order_split()). Neither node may
-        already be in a mix-order kernel, nor may the node that is not
-        contiguous (FusedMixOrderReductions' node2) hold a producer of its
-        reductions (holds_reduction_prologue())."""
+        them again. Inductor's check (MixOrderReduction.can_fuse()): sibling
+        reductions that read a common buffer in full, one over a contiguous r
+        of up to 16384, the other a sum or product in a float dtype, over
+        enough data that the second read would not come from L2 (5 * 2**20
+        elements, with an x of 4096 or more), with
+        config.triton.mix_order_reduction on; then Helion's conditions
+        (helion_takes_mix_order()), which it asks of HelionScheduling
+        (can_fuse_mix_order()) on a torch whose Inductor has
+        BackendFeature.MIX_ORDER_REDUCTION."""
         device = node1.get_device()
         if not (
             node1.is_reduction()
@@ -1506,29 +1532,17 @@ class HelionChoices(InductorChoices):
             and device is not None
             and device.type == "cuda"
             and inductor_config.cuda_backend == "helion"
-            and not any(
-                isinstance(node.scheduler.get_fused_node(n), FusedMixOrderReductions)
-                for node in (node1, node2)
-                for n in node.get_nodes()
-            )
         ):
             return False
-        # Inductor's check, whose gate on the Triton backend
-        # (_is_gpu_triton_backend()) is all that keeps it from Helion's
-        # kernels.
+        if inductor_has_feature("MIX_ORDER_REDUCTION"):
+            return MixOrderReduction.can_fuse(node1, node2)
+        # Earlier torch gates the check on the Triton backend
+        # (_is_gpu_triton_backend()), which is all that keeps it from
+        # Helion's kernels.
         with inductor_config.patch(cuda_backend="triton"):
             if not MixOrderReduction.can_fuse(node1, node2):
                 return False
-        contiguous = node1 if MixOrderReduction.is_contiguous_node(node1) else node2
-        if holds_reduction_prologue(node2 if contiguous is node1 else node1):
-            return False
-        xnumel, rnumel = MixOrderReduction.get_numel_rnumel(contiguous)
-        return (
-            isinstance(xnumel, sympy.Integer)
-            and isinstance(rnumel, sympy.Integer)
-            and names_rdim(rnumel)
-            and mix_order_split(int(xnumel), device) is not None
-        )
+        return helion_takes_mix_order(node1, node2)
 
     @staticmethod
     def can_fuse(
@@ -1540,7 +1554,7 @@ class HelionChoices(InductorChoices):
         """InductorChoices.can_fuse(), which declines nodes that share no data
         by its count: a mix-order pair (mix_order_reductions()) reads a common
         buffer along different dims, which the count misses. It counts for the
-        pair the elements of its array, as Inductor counts its Triton pairs. A
+        pair the elements of its array, as Inductor counts the pairs it fuses. A
         pointwise node and a reduction that access a buffer in different
         orders share no data either until the pointwise node is reindexed onto
         the reduction's loops (reindex_onto_reduction()). A pointwise node
@@ -1577,7 +1591,7 @@ class HelionChoices(InductorChoices):
     ) -> Sortable:
         """InductorChoices.score_fusion(), which ranks a mix-order pair
         (mix_order_reductions()) by the elements of its array, as Inductor
-        ranks its Triton pairs (MixOrderReduction.get_fusion_score()), with
+        ranks the pairs it fuses (MixOrderReduction.get_fusion_score()), with
         the template and node-type scores Inductor gives them. Its
         buffer-overlap score stays the one InductorChoices computed, where
         Inductor's score_fusion_memory() gives such a pair 0: it only breaks
