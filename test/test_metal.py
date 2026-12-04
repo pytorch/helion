@@ -4252,6 +4252,24 @@ def sums_read_in_a_reentered_loop(x: torch.Tensor, y: torch.Tensor) -> torch.Ten
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def row_max_then_scaled_groups(x: torch.Tensor) -> torch.Tensor:
+    """A row's maximum over one loop of its groups, read by a sibling loop
+    over the same groups; each group's ``:`` dim is a reduction dimension."""
+    m, g, _ = x.shape
+    out = torch.empty_like(x)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        acc = hl.zeros([tile_m, block_a, x.size(2)], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            acc = torch.maximum(acc, torch.abs(x[tile_m, tile_a, :]))
+        top = torch.amax(torch.amax(acc, -1), -1)
+        for tile_b in hl.tile(g, block_size=block_b):
+            out[tile_m, tile_b, :] = x[tile_m, tile_b, :] / top[:, None, None]
+    return out
+
+
 @helion.kernel(backend="metal")
 def beside_a_reduction_dim(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
@@ -5429,6 +5447,19 @@ class TestMetalReductionAfterTileLoop(unittest.TestCase):
                     rtol=1e-5,
                     atol=1e-6,
                 )
+
+    def test_reduction_dim_beside_sibling_loops(self) -> None:
+        """The ``:`` dim takes all 32 of its threads beside two sibling loops
+        of 8 (a 256-thread launch), and the row's maximum, reduced after the
+        first loop, scales every group of the second."""
+        x = torch.randn(4, 16, 32, device=DEVICE)
+        config = helion.Config(block_sizes=[8, 8], num_threads=[8, 8], num_warps=8)
+        torch.testing.assert_close(
+            self._run(row_max_then_scaled_groups, config, x),
+            x / x.abs().amax((1, 2), keepdim=True),
+            rtol=1e-6,
+            atol=1e-6,
+        )
 
     def test_a_reduction_dim_alongside(self) -> None:
         """A reduction dim's axis below the loop's: the body and the launch
