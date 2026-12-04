@@ -89,6 +89,7 @@ from .affine_fold import Fact
 from .affine_fold import evaluate
 from .affine_fold import render
 from .backend import static_extent
+from .bit_windows import code_windows
 from .coop_layout import fast_half_inputs
 from .free_arange import live_graphs
 from .lane_fold import INSIDE_LOAD
@@ -839,8 +840,8 @@ def codegen_fragment_run(
     layout of a tile side's copy (:data:`TILE_COPY`).  ``steps`` is the K tile's MMA steps,
     ``k_live`` its live length, which masks a computed operand's K tail
     (None when every tile is whole), ``facts`` the tile offsets' ``(offset,
-    multiple, least, most)`` (:func:`offset_fact`), over whose multiple and
-    least the run folds its elements' index arithmetic, ``tables`` the
+    multiple, least, most)`` (:func:`offset_fact`), over which the run
+    folds its elements' index arithmetic, ``tables`` the
     config's
     ``metal_tabulate_max_entries``, ``k_step`` the K loop's offset and
     step when it loads its operands a tile ahead (``range_num_stages=2``),
@@ -1670,8 +1671,8 @@ def _run_setup(
     a_loop, b_loop = stmt.body
     assert isinstance(a_loop, ast.For) and isinstance(b_loop, ast.For)
     facts = lane_facts(state)
-    for name, multiple, least, _ in ast.literal_eval(facts_arg):
-        facts[name] = Fact(multiple, least)
+    for name, multiple, least, most in ast.literal_eval(facts_arg):
+        facts[name] = Fact(multiple, least, most)
     n_steps = ast.literal_eval(steps)
     in_order = bool(ast.literal_eval(natural))
     atom = state_atom(state)
@@ -1772,6 +1773,30 @@ def emit_fragment_run(
                         loop, decls, step, i, facts, tables, state
                     )
     subs = [_chain_subs(loop, side, state) for side, (loop, *_) in enumerate(sides)]
+    by_fragment = state.coop[acc.id] in state.by_fragment and not any(
+        c is not None or _hoisted(loop) is not None
+        for c, (loop, *_) in zip(copies, sides, strict=True)
+    )
+    # Each computed side's packed codes of a step, read from windows of
+    # words loaded once at the step (``bit_windows``): the 16x16 atom gives
+    # a lane four adjacent K positions of each fragment row.  Not where the
+    # elements read registers a prefetch loaded, or go fragment by fragment,
+    # nor on the 8x8 atom, whose K order puts a lane's codes of a row
+    # ``n_steps`` positions apart.
+    windows: dict[tuple[int, int], list[str]] = {}
+    if atom.nax and not early and not by_fragment:
+        for side, (loop, _, count, _) in enumerate(sides):
+            if not loop.body:
+                continue
+            for step in range(n_steps):
+                keys = [(side, step, i) for i in range(atom.side_elements(count))]
+                bodies, lines = code_windows(
+                    [elements[key] for key in keys], state, expr
+                )
+                if lines:
+                    windows[side, step] = lines
+                    for key, body in zip(keys, bodies, strict=True):
+                        elements[key] = (body, *elements[key][1:])
 
     def element_lines(side: int, step: int, i: int, at: str) -> list[str]:
         """The block, at indent ``at``, that writes lane element ``i`` of a
@@ -1823,12 +1848,10 @@ def emit_fragment_run(
         element_lines,
         atom,
         bool(ast.literal_eval(stmt.iter.args[9])),
+        windows,
     )
     saved = state.put, state.put_type
-    if state.coop[acc.id] in state.by_fragment and not any(
-        c is not None or _hoisted(loop) is not None
-        for c, (loop, *_) in zip(copies, sides, strict=True)
-    ):
+    if by_fragment:
         assert not early, "the planner keeps a prefetching K loop's x computed"
         # A few-row group takes the 8x8 atom (``nax_refusal``).
         assert not atom.nax
@@ -1854,7 +1877,8 @@ class _Run:
     (:func:`_side_tile`), each side's fragment ``i`` of step ``s``
     (``names``), the side the A fragments come from (``flipped``), the
     block that writes a lane's element of a fragment at a side, step,
-    element and indent (``element_lines``), and the atom."""
+    element and indent (``element_lines``), the atom, whether B is held
+    transposed, and the windows of packed codes its steps load."""
 
     acc: str
     frag_type: str
@@ -1868,6 +1892,9 @@ class _Run:
     element_lines: Callable[[int, int, int, str], list[str]]
     atom: FragmentAtom
     b_trans: bool
+    #: Each side's and step's windows of packed codes (``bit_windows``),
+    #: loaded at the step before its elements (the 16x16 atom's runs).
+    windows: dict[tuple[int, int], list[str]]
 
 
 def _emit_steps(run: _Run, parts: list[str], indent: int, state: EmitState) -> None:
@@ -1939,6 +1966,10 @@ def _emit_nax_steps(run: _Run, parts: list[str], indent: int, state: EmitState) 
                     f"{inner}{nax_storage(run.frag_type)} {array}"
                     f"[{atom.side_elements(count)}];"
                 )
+        # Both sides' windows load at the step's start: a computed B side's
+        # stay live while the A side is built (the tested layouts compute A).
+        for side in range(len(run.sides)):
+            parts += [f"{inner}{line}" for line in run.windows.get((side, step), [])]
 
         def build(side: int, first: int, end: int, step: int = step) -> list[str]:
             """Elements ``first`` to ``end - 1`` of the side's fragments at
