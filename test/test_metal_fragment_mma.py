@@ -71,6 +71,7 @@ from helion._testing.metal_fragment import swiglu_reference
 from helion._testing.metal_fragment import two_groups
 from helion._testing.metal_fragment import two_range_attention
 from helion._testing.metal_fragment import two_range_reference
+from helion._testing.metal_fragment import two_shared_rhs
 from helion._testing.metal_fragment import views_epilogue
 from helion.autotuner.config_generation import ConfigGeneration
 from helion.autotuner.finite_search import FiniteSearch
@@ -1535,8 +1536,8 @@ class TestFragmentNax(unittest.TestCase):
         unshared (the group transposed, each SIMD group building its own
         weight elements), whose K order the 32-deep tiles keep: equal
         outputs; a K loop loading a tile ahead; and a persistent launch over
-        an odd count of K tiles.  The tiles are written and read four
-        elements at a time (vector stores and loads)."""
+        an odd count of K tiles.  The tiles are written eight elements
+        at a time and read four at a time (vector stores and loads)."""
         cases = [
             (4, 32, 100, 256, 512, [64, 64, 32], 4, torch.float16, True),
             (6, 128, 77, 192, 512, [64, 64, 32], 4, torch.float16, True),
@@ -1567,21 +1568,59 @@ class TestFragmentNax(unittest.TestCase):
                     )
                     self.assertTrue(fragment_transposed(plain_msl))
                     self.assertTrue(torch.equal(out, plain))
-        with self.subTest(stages=2):
-            # A K loop loading a tile ahead: x's loads issue early, the
-            # shared side's stay at the SIMD group building them.  Whole M
-            # tiles: past an M tail x's rows are clamped, which no early
-            # load holds.
-            args = affine_args(4, 32, 128, 256, 512, DEVICE)
+        # A K loop loading a tile ahead (``SharePipe``): x's loads issue a
+        # tile early, the next K tile's shared tile is built from its
+        # prefetched words during this tile's MMAs, and a SIMD group whose
+        # rows all lie past M skips its MMAs.  M tails (100 and 77 rows: the
+        # last tile's fourth, and second to fourth, SIMD groups past the
+        # end), an N tail
+        # (100 columns), a K tail (480), 4-, 5- and 6-bit codes, one- and
+        # two-step K tiles, and a bfloat x (``MMA_FENCE``'s workarounds):
+        # against float64, and equal to the same shared tiles built at their
+        # own K tile.  x loads early where it is read four elements at a
+        # time: a half x, over whole K tiles.
+        pipelined = [
+            (4, 32, 128, 256, 512, [64, 64, 32], torch.float16),
+            (6, 128, 100, 128, 512, [64, 64, 64], torch.float16),
+            (5, 64, 77, 192, 384, [64, 64, 64], torch.float16),
+            (4, 32, 128, 100, 512, [64, 64, 64], torch.float16),
+            (4, 32, 128, 256, 480, [64, 64, 64], torch.float16),
+            (4, 32, 100, 256, 512, [64, 64, 64], torch.bfloat16),
+            (6, 128, 77, 128, 512, [64, 64, 32], torch.bfloat16),
+        ]
+        for bits, group, rows, n, k, blocks, dtype in pipelined:
+            with self.subTest(stages=2, bits=bits, rows=rows, n=n, k=k, dtype=dtype):
+                x, *weight = affine_args(bits, group, rows, n, k, DEVICE)
+                args = (x.to(dtype), *weight)
+                knobs = {"metal_fragment_row_split": 4, "metal_fragment_share": True}
+                config = fragment_config(blocks, range_num_stages=[2], **knobs)
+                out, msl = _run(affine_mm_f16, args, config)
+                tol = 2e-3 if dtype == torch.float16 else 1e-2
+                self._close(out, affine_reference(args, dtype), tol=tol)
+                vectors = dtype == torch.float16 and k % blocks[2] == 0
+                self.assertEqual("_early_v" in msl, vectors)
+                self.assertIn("(_frag_phase ^ 1) * ", msl)
+                self.assertIn("if (offset_0 + _frag_sg * 16 < ", msl)
+                plain, _ = _run(affine_mm_f16, args, fragment_config(blocks, **knobs))
+                self.assertTrue(torch.equal(out, plain))
+        with self.subTest(two_runs=True):
+            # Two shared runs a K tile, each built at its own K tile.
+            x = torch.randn(128, 256, device=DEVICE, dtype=torch.float16)
+            y, z = (
+                torch.randn(256, 64, device=DEVICE, dtype=torch.float16)
+                for _ in range(2)
+            )
             config = fragment_config(
                 [64, 64, 32],
                 metal_fragment_row_split=4,
                 metal_fragment_share=True,
                 range_num_stages=[2],
             )
-            out, msl = _run(affine_mm_f16, args, config)
-            self._close(out, affine_reference(args, torch.float16), tol=2e-3)
-            self.assertIn("_early_", msl)
+            out, _, _ = run_with_msl(two_shared_rhs, (x, y, z), config)
+            out_y, out_z = cast("tuple[torch.Tensor, torch.Tensor]", out)
+            xd = x.cpu().double()
+            self._close(out_y, xd @ (y.cpu().double() * 2), tol=2e-3)
+            self._close(out_z, xd @ (z.cpu().double() * 4), tol=2e-3)
         with self.subTest(persistent=True):
             # Threadgroups that run the K loop once per output tile, over 3
             # K tiles: the runs' phase, not the K tile, alternates the tiles.

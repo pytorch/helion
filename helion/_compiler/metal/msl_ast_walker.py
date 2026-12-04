@@ -43,6 +43,7 @@ from .fragment_lines import emit_line_loop
 from .fragment_lines import emit_line_reduce
 from .fragment_mma import BF16_BITS
 from .fragment_mma import EarlyLoad
+from .fragment_mma import SharePipe
 from .fragment_mma import emit_fragment_acc
 from .fragment_mma import emit_fragment_hoist
 from .fragment_mma import emit_fragment_run
@@ -170,6 +171,9 @@ class EmitState:
     vector_early: dict[ast.For, dict[tuple[int, int, int], str]] = dataclasses.field(
         default_factory=dict
     )
+    #: A fragment run's shared side built a tile ahead
+    #: (``fragment_mma.prefetch_loads``), by the run's loop.
+    share_pipes: dict[ast.For, SharePipe] = dataclasses.field(default_factory=dict)
     #: The SIMD groups that split each fragment or register run's K loop
     #: (``fragment_mma``, ``mpp_registers``),
     #: the offsets of the split loops being emitted, and the float slots
@@ -1221,6 +1225,9 @@ def _emit_for(
         end,
         pad,
         state,
+        lambda body, out, ind, st, extra: _emit_stmts(
+            body, out, indent=ind, state=st, subs={**(subs or {}), **extra}
+        ),
         lambda e: _ast_expr_to_msl(e, subs=subs),
     )
     piped = set(state.tile_regs)
