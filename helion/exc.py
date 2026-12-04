@@ -590,6 +590,21 @@ class FastMathUnused(BaseWarning):
     )
 
 
+class NestedTileUnderGridCollapse(BaseWarning):
+    message = (
+        "A `{0}` loop nested under an `hl.grid` loop (at line {1}) collapses to "
+        "a sequential in-kernel loop: the launch grid has only as many programs "
+        "as the `hl.grid` has iterations, and all `{0}` work runs serially "
+        "inside each program. If the tile iterations are independent, flatten "
+        "the iteration space into a single top-level `hl.tile` over the "
+        "combined dimensions; for grouped/MoE-style shapes that usually means "
+        "one padded row space [num_groups * capacity, N] with the group id "
+        "recovered by a scalar `tile.begin // capacity` (see "
+        "`grouped_gemm_padded` in examples/grouped_gemm.py). Silence with "
+        "ignore_warnings=[helion.exc.NestedTileUnderGridCollapse]."
+    )
+
+
 class LaunchShapeMismatch(BaseWarning):
     message = (
         "The structural launch shape {0} disagrees with the launch block {1} "

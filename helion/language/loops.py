@@ -109,7 +109,10 @@ def tile(
     through autotuning.
 
     If used at the top level of a function, this becomes the grid of the kernel.
-    Otherwise, it becomes a loop in the output kernel.
+    Otherwise, it becomes a loop in the output kernel.  A ``tile`` loop nested
+    under a top-level ``hl.grid`` loop runs sequentially inside each program;
+    if its iterations are independent that forfeits launch parallelism and
+    Helion warns with ``helion.exc.NestedTileUnderGridCollapse``.
 
     The key difference from :func:`~helion.language.grid` is that ``tile`` gives you
     ``Tile`` objects that load a slice of elements, while ``grid`` gives you scalar
@@ -904,7 +907,11 @@ def grid(
             data = tensor[i]  # loads single element (0D scalar)
 
     When used at the top level of a function, this becomes the grid of the kernel.
-    Otherwise, it becomes a loop in the output kernel.
+    Otherwise, it becomes a loop in the output kernel.  Note that any ``tile``
+    loop nested inside a top-level ``grid`` loop runs sequentially inside each
+    grid program, so the launch grid covers only the ``grid`` iterations;
+    Helion warns with ``helion.exc.NestedTileUnderGridCollapse`` when that
+    happens with independent tile work.
 
     Args:
         begin_or_end: If 2+ positional args provided, the start of iteration space.
