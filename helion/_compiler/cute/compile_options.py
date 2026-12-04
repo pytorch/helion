@@ -50,23 +50,28 @@ CONFIG_COMPILE_OPTION_KEYS = tuple(option.key for option in _CONFIG_COMPILE_OPTI
 
 
 def config_compile_options(config: Config, *, ptxas_options: Sequence[str] = ()) -> str:
-    """The options of ``config``, behind the one the kernel's settings choose:
+    """The options of ``config``, behind the ones the kernel's settings choose:
     under ``Settings.cute_exact_division`` ``/`` is the IEEE division, where
-    the launcher's default is Triton's ``div.full.f32``."""
+    the launcher's default is Triton's ``div.full.f32``, and
+    ``Settings.cute_ptxas_opt_level`` is ptxas's ``-O`` level,
+    ``--ptxas-options='-O2'`` where ptxas would assemble at its own -O3."""
     # Both modules import the backends, which import this one.
     from ...runtime.cute.compile_cache import IEEE_DIVISION_COMPILE_OPTION
     from ..compile_environment import CompileEnvironment
 
+    settings = CompileEnvironment.current().settings
     values = [
         (option, option.format_value(config.get(option.key)))
         for option in _CONFIG_COMPILE_OPTIONS
     ]
+    level = settings.cute_ptxas_opt_level
     ptxas = [
+        *([f"-O{level}"] if level is not None else []),
         *ptxas_options,
         *(value for option, value in values if option.ptxas and value),
     ]
     options = []
-    if CompileEnvironment.current().settings.cute_exact_division:
+    if settings.cute_exact_division:
         options.append(IEEE_DIVISION_COMPILE_OPTION)
     for option, value in values:
         if option.ptxas:
