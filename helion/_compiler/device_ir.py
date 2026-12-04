@@ -3406,22 +3406,39 @@ class WalkDeviceAST(NodeVisitor):
             subgraph_walker: WalkDeviceAST,
             stmts: list[ast.stmt],
             rw: ReadWrites,
+            other: ReadWrites,
         ) -> tuple[list[object], LiftGraphArgs]:
             subgraph_walker._body(stmts)
+            # A name new to this branch that the other one does not bind is
+            # gone after the branch (no ``_phi``): no output, so no value of
+            # the branch escapes through it. (``other``'s names include those
+            # bound only in its nested statements: such a name keeps its
+            # output, as before.)
+            joined = self._rebound(other)
             outputs_local = self._collect_outputs(
-                subgraph_walker.scope, self._rebound(rw), include_new=True
+                subgraph_walker.scope,
+                {
+                    name: count
+                    for name, count in self._rebound(rw).items()
+                    if name in self.scope or name in joined
+                },
+                include_new=True,
             )
             return outputs_local.get_graph_args(), outputs_local
 
         else_graph_idx, else_outputs = self._trace_graph(
             else_branch_inputs,
-            functools.partial(build_body, stmts=orelse, rw=else_branch_rw),
+            functools.partial(
+                build_body, stmts=orelse, rw=else_branch_rw, other=if_branch_rw
+            ),
             graph_info_cls=ElseGraphInfo,
         )
 
         if_graph_idx, if_outputs = self._trace_graph(
             if_branch_inputs,
-            functools.partial(build_body, stmts=body, rw=if_branch_rw),
+            functools.partial(
+                build_body, stmts=body, rw=if_branch_rw, other=else_branch_rw
+            ),
             graph_info_cls=IfGraphInfo,
             predicate_is_tensor=predicate_is_tensor,
             else_branch=else_graph_idx,
