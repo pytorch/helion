@@ -2378,8 +2378,9 @@ class TestGluonRing(TestCase):
         leading box dim), a chunked view's (a unit inner one), two weights in
         one loop (the first dot takes the tail), a K loop inside another's body (the outer one takes the tail;
         two accumulator rings, or a nested loop's, leave fewer columns), and an
-        nvfp4 dot's block scales beside a tail (9 tiles: the scales' buffer per
-        ring slot takes 96 columns)."""
+        nvfp4 dot's block scales beside a tail (11 tiles: the scales' buffer per
+        ring slot takes 96 columns). Each root's tasks fit one wave: its
+        accumulator ring takes one buffer (15 tiles for a lone weight)."""
         x = torch.randn([32, 1024], device=DEVICE, dtype=torch.bfloat16)
         w = torch.randn([256, 1024], device=DEVICE, dtype=torch.bfloat16)
         ring = gluon_tail_ring_config(scale_then_wx.bind((x, w)))
@@ -2406,11 +2407,11 @@ class TestGluonRing(TestCase):
         chunked_ring = gluon_tail_ring_config(scale_then_chunked_wx.bind(chunked))
         self._check_tails(
             [
-                (scale_then_ewx, (x, stacked), ring, [14], 1, 14),
+                (scale_then_ewx, (x, stacked), ring, [15], 1, 15),
                 (scale_then_chunked_wx, chunked, chunked_ring, [8], 1, 8),
                 (scale_then_w13x, (x, w, w3), ring, [12], 1, 0),
                 (scale_then_nested_wx, (x, w, v), nested_ring, [12, 0], 1, 0),
-                (scale_then_wx_and_nvfp4, nvfp4, nvfp4_ring, [9], 1, 9),
+                (scale_then_wx_and_nvfp4, nvfp4, nvfp4_ring, [11], 1, 11),
             ]
         )
 

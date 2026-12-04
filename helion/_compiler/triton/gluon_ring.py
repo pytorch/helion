@@ -1060,6 +1060,10 @@ class RingLowering:
         self.register_dots: set[torch.fx.Node] = set()
         self.tails: list[_Tail] = []
         self.tail_loops: set[int] = set()
+        # Set once the body's dots hold their accumulator rings (``emit``): until
+        # then a ring another dot may still share counts at _ACC_DEPTH
+        # (``_acc_depth``), so sharing never grows one past the ledger.
+        self.acc_keyed = False
 
     # -- the body: ring sites and their consumers
 
@@ -1492,9 +1496,9 @@ class RingLowering:
         self, interp: GraphInterpreter, node: torch.fx.Node, peek: bool = False
     ) -> tuple[tuple[int, ...], int] | None:
         """An MMA-partition dot's accumulator ring key: one ring per dot of a task
-        (root), so the MMA stays _ACC_DEPTH tasks ahead of the body; without tensor
-        memory for another, one of the shape's it shares (``_shared_ring``).
-        ``peek``: None where that raises."""
+        (root), so the MMA stays up to ``_acc_depth`` tasks ahead of the body;
+        without tensor memory for another, one of the shape's it shares
+        (``_shared_ring``).  ``peek``: None where that raises."""
         root = self.tmem_root(cast("GenerateAST", interp.cg))
         shape = tuple(concrete_extents(node.meta["val"].shape)[-2:])
         peers = [
@@ -1887,14 +1891,36 @@ class RingLowering:
         )
         self.nested.append(_Nested(tile, dot, chain, loop, mma))
 
+    def _acc_depth(self, key: tuple[tuple[int, ...], int]) -> int:
+        """An accumulator ring's depth: the fills its MMA partition may run ahead
+        of the body.  Depth past the fills a worker makes in a launch buys no
+        overlap: a ring only one dot fills, once a task (its K loop directly in
+        its root's body), of a root a worker runs one task of a launch
+        (``DeviceFunction.single_task_roots``) takes one accumulator; any other
+        ring, and every ring while dots still take theirs (``acc_keyed``),
+        _ACC_DEPTH.  (An MMA-partition dot is resident in a K loop, never
+        directly in its root graph.)"""
+        dots = [dot for dot, k in self.acc_keys.items() if k == key]
+        if not self.acc_keyed or len(dots) != 1:
+            return _ACC_DEPTH
+        (dot,) = dots
+        root = self.dot_roots.get(dot)
+        if root is None or root not in self.device_function.single_task_roots:
+            return _ACC_DEPTH
+        return 1 if self._chain(dot)[1:2] == (root,) else _ACC_DEPTH
+
     def _tmem_left(self, *rings: tuple[int, ...]) -> int:
         """Tensor-memory columns of a CTA (``_tmem_share``) the accumulator rings
-        (and ``rings`` more), the channels' block-scale buffers and the root
-        taking the most beside them leave: its other dots' tensor memory and the
-        block scales they allocate."""
-        shapes = [*(shape for shape, _ in self.acc_rings), *rings]
+        (and ``rings`` more, _ACC_DEPTH each), the channels' block-scale buffers
+        and the root taking the most beside them leave: its other dots' tensor
+        memory and the block scales they allocate."""
         acc = [
-            *((m, n * _ACC_DEPTH) for m, n in shapes),
+            *(
+                (m, n * self._acc_depth(key))
+                for key in self.acc_rings
+                for m, n in [key[0]]
+            ),
+            *((m, n * _ACC_DEPTH) for m, n in rings),
             *(
                 (128, gluon_ops.scale_columns(s.rows, s.cols))
                 for s in self.scale_slots.values()
@@ -2214,6 +2240,7 @@ class RingLowering:
         name, arguments = body.name, [a.arg for a in body.args.args]
         df = self.device_function
         pre_wait = _lift_pre_wait(body, df)
+        self.acc_keyed = True
         self._emit_scale_buffers()
         tails = self._emit_tails(body)
         # A channel carries the steps of one issuing partition; a group without
@@ -2649,11 +2676,12 @@ class RingLowering:
                 f"{_TASK_FULL} = {ALIAS}.ring_barriers({_TASK_DEPTH})",
                 f"{_TASK_EMPTY} = {ALIAS}.ring_barriers({_TASK_DEPTH}, {len(partitions)})",
             ]
-        for (shape, _), index in self.acc_rings.items():
+        for key, index in self.acc_rings.items():
             acc, *barriers, _ = _acc(index)
-            dims = ", ".join(map(str, [*shape, _ACC_DEPTH]))
+            depth = self._acc_depth(key)
+            dims = ", ".join(map(str, [*key[0], depth]))
             setup.append(f"{acc} = {gluon_ops.ALIAS}.acc_buffers({dims})")
-            setup += [f"{b} = {ALIAS}.ring_barriers({_ACC_DEPTH})" for b in barriers]
+            setup += [f"{b} = {ALIAS}.ring_barriers({depth})" for b in barriers]
         setup += [
             f"{b} = {ALIAS}.tail_buffers({d}, {n}, {rows}, {cols})"
             for b, d, n, rows, cols in tails

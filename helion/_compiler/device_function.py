@@ -610,6 +610,14 @@ class DeviceFunction:
         # resident root's tasks as a block of their own on a resident persistent
         # grid; dynamic packet dispatch launches a program per task.
         self.cross_loop_dispatch: CrossLoopDispatchMode | None = None
+        # The root graphs (``device_ir.root_ids``) of whose tasks a worker of the
+        # megakernel schedule runs at most one a launch: resident roots of one
+        # wave under static or claimed dispatch (a worker's first task is its
+        # only one), in no claim group (a group's worker may run any of its
+        # roots' tasks) and no cluster transport (replicated producers step by
+        # the cluster size; other cluster roles are conservatively left out).
+        # The ring sizes its accumulator rings by them (``gluon_ring._acc_depth``).
+        self.single_task_roots: frozenset[int] = frozenset()
         # Cross-grid polling is safe in isolation only when the required worker
         # cohort can reside together. The launcher validates exact compiled
         # occupancy, but does not reserve capacity against concurrent streams.
