@@ -134,3 +134,40 @@ def test_default_config_normalizes_and_a_rejected_candidate_does_not_raise() -> 
         assert REALLOCATION_KEY not in repaired
         # and asking whether it is compiled is a plain "no", not an abort
         assert bound.has_compiled_config(candidate) is False
+
+
+def test_grouped_one_cta_policies_follow_the_repaired_cluster() -> None:
+    bound = _bound_s2()
+    with bound.env:
+        spec = bound.config_spec
+        # The default 224-row source tile is only implemented for a pair.
+        # A neighbor independently sampled a single CTA with its register
+        # policy and its grid multiplier, which only a single CTA runs.
+        sampled = {
+            "block_sizes": [256, 128, 64],
+            "pid_type": "persistent_interleaved",
+            "tcgen05_grouped_mode": "worklist_nm",
+            "tcgen05_cluster_m": 1,
+            "num_sm_multiplier": 2,
+            REALLOCATION_KEY: False,
+        }
+        repaired = dict(sampled)
+        spec.normalize(repaired, _fix_invalid=True)
+        assert repaired["tcgen05_cluster_m"] == 2
+        assert REALLOCATION_KEY not in repaired
+        assert repaired.get("num_sm_multiplier", 1) == 1
+        spec.normalized_config(helion.Config.from_dict(repaired))
+        with pytest.raises(exc.InvalidConfig, match="warp_register_reallocation"):
+            spec.normalized_config(
+                helion.Config.from_dict({**repaired, REALLOCATION_KEY: False})
+            )
+        with pytest.raises(exc.InvalidConfig, match="grid multipliers"):
+            spec.normalized_config(
+                helion.Config.from_dict({**repaired, "num_sm_multiplier": 2})
+            )
+        # The 32-row source tile keeps the single CTA, and both with it.
+        kept = sampled | {"tcgen05_grouped_worklist_source_m_tile": 32}
+        spec.normalize(kept, _fix_invalid=True)
+        assert kept["tcgen05_cluster_m"] == 1
+        assert kept[REALLOCATION_KEY] is False and kept["num_sm_multiplier"] == 2
+        spec.normalized_config(helion.Config.from_dict(kept))

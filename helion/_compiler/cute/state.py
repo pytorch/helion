@@ -381,6 +381,8 @@ class CuteTcgen05State:
         dataclasses.field(default_factory=set)
     )
     matmul_plan: CuteTcgen05MatmulPlan | None = None
+    # The FX graph of the K loop whose product registered ``matmul_plan``.
+    matmul_plan_graph: torch.fx.Graph | None = None
     # Variable-name containers allocated in cute_mma and consumed by
     # program_id / memory_ops role builders.
     sched_pipeline_plan: _Tcgen05SchedPipelinePlan | None = None

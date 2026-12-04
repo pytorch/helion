@@ -280,6 +280,13 @@ def test_physical_k_requires_an_existing_native_worklist_profile(
         if invalid_geometry == "source64":
             return  # The original dense-local admission rejects this carrier first.
         bound.config_spec.normalize(config, _fix_invalid=True)
+        if invalid_geometry == "cluster_n":
+            # The second N peer is dropped before the fused tile is judged, so
+            # this sample is the fused worklist it was drawn from.
+            assert config[KEY] == 128
+            assert config.block_sizes == [256, 128, 64]
+            assert config["tcgen05_cluster_n"] == 1
+            return
         assert config.get(KEY) is None
         assert config.block_sizes[2] == 64
 

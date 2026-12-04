@@ -17050,6 +17050,11 @@ class TestCuteBackend(TestCase):
                 self.direct_pointers = None
                 self.direct_strides = None
                 self.total_clusters = int(runtime_tile_records.size(0))
+                self.source_last_group = 0
+                self.destination_rows = 0
+                self.destination_columns = 0
+                self.destination_last_start = 0
+                self.source_k = 0
 
             def tensors(self) -> tuple[torch.Tensor, ...]:
                 return (self.runtime_tile_records,)

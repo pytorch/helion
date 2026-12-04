@@ -168,6 +168,31 @@ def test_incompatible_explicit_recipes_fail_instead_of_measuring_a_default(
             spec.normalized_config(recipe)
 
 
+def test_sparse_recipe_keeps_its_schedule_and_registers_in_the_transfer() -> None:
+    """A recipe that omits the consumer registers compiles with the grouped
+    default (240), and its flat transfer names that budget. The validator
+    reads the omitted key as codegen does: the transferred recipe keeps the
+    prefix-adaptive schedule and renders the sparse recipe's kernel. (The
+    compiler's own recipes name the dense 256; any other budget is refused,
+    ``test_incompatible_explicit_recipes_fail_instead_of_measuring_a_default``.)
+    """
+    registers = "tcgen05_consumer_regs"
+    with forbid_cuda_work(), _target(), mock_cuda_unavailable():
+        bound = cpu_bind(_kernel(index_dtype=torch.int32), _args())
+        spec = bound.config_spec
+        generation = spec.create_config_generation()
+        recipe = _recipes(spec)[0]
+        assert recipe[registers] == 256
+        sparse = deepcopy(recipe)
+        sparse.config.pop(registers)
+        assert spec.normalized_config(sparse)[KEY] is True
+        transferred = generation.unflatten(generation.flatten(sparse))
+        assert transferred[KEY] is True and transferred[registers] == 240
+        _flat, effective = generation.strict_config_pair(sparse)
+        assert effective == transferred
+        assert bound.to_code(transferred) == bound.to_code(sparse)
+
+
 @pytest.mark.parametrize("value", [None, 0, 1, "true"])
 def test_prefix_key_is_an_actual_boolean(value) -> None:
     with forbid_cuda_work(), _target(), mock_cuda_unavailable():

@@ -4,7 +4,8 @@
 registered (``CuteCodegenState.wrapper_plans``) against the launcher's argument
 order, records them on the compile (``CuteEnvState.resolved_wrapper_plans``, the
 runtime hooks' copy) and renders the module statements that follow the kernel
-(``<kernel>._helion_cute_wrapper_plans``, ``<kernel>._helion_cute_cluster_shape``);
+(``<kernel>._helion_cute_wrapper_plans``, ``<kernel>._helion_cute_index_bits``,
+``<kernel>._helion_cute_cluster_shape``);
 ``can_bake_tensor_shapes`` decides the ``_helion_cute_disable_bake_tensor_shapes``
 exemption at the head of the host wrapper.  Both run from
 ``CuteBackend.finalize_host_statements``, before its host passes.
@@ -14,6 +15,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from typing import cast
+
+import torch
 
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
@@ -184,20 +187,61 @@ def has_complete_static_collectives(cg: GenerateAST) -> bool:
     )
 
 
+def index_width(env: CompileEnvironment) -> int:
+    """The width in bits of the type that the bind's kernels compute their
+    indices in (``CompileEnvironment.index_type``): the bind's index type as
+    the backend widens it for tile indices, at least 32 bits."""
+    return torch.iinfo(env.backend.tile_index_dtype(env.index_dtype)).bits
+
+
 def post_kernel_metadata_statements(
     cg: GenerateAST, host: HostFunction
 ) -> list[ast.AST]:
     """Resolve the wrapper plans against the launcher's argument order, record
-    them on the compile and return the module statements after the kernel."""
+    them on the compile and return the module statements after the kernel.
+
+    A kernel with a plan whose D TensorMap the device builds, or with a
+    grouped plan whose A and B maps the device rewrites, also states the
+    width of its index type (``<kernel>._helion_cute_index_bits``): the
+    device forms the base of each group's map as a product in that type,
+    and the launcher holds the row offsets of such a destination
+    (``launcher._tcgen05_grouped_row_span_fits_index_type``) and the row and
+    group offsets of such operands
+    (``launcher._validate_tcgen05_grouped_dynamic_ab_base_offsets``) to it,
+    for a launch with other tensors than the bind's. No product is formed,
+    and nothing is stated, under tables of direct pointers and for the
+    immutable maps of the bounded output shift. The bind chose the type from
+    its own tensors, and the text names it wherever the kernel computes in
+    it; here it is stated once for the launcher, in every render of the
+    kernel, so a module that its caller executes and one that Inductor loads
+    are judged as one that the bound kernel compiles."""
     fn = cg.device_function
     plans = cute_codegen_state(cg).wrapper_plans
     resolved_plans = _resolve_plan_arg_positions(cg, host, plans) if plans else []
-    cute_env_state(CompileEnvironment.current()).resolved_wrapper_plans = resolved_plans
+    env = CompileEnvironment.current()
+    cute_env_state(env).resolved_wrapper_plans = resolved_plans
     statements: list[ast.AST] = []
     if plans:
         statements.append(
             statement_from_string(
                 f"{fn.name}._helion_cute_wrapper_plans = {resolved_plans!r}"
+            )
+        )
+    if any(
+        not plan.get("direct_pointer_metadata")
+        and (
+            plan.get("dynamic_d_tensormap")
+            or (
+                plan.get("kind") == "tcgen05_grouped_static_persistent"
+                and plan.get("dynamic_ab_tensormaps")
+                and plan.get("bounded_output_shift") is not True
+            )
+        )
+        for plan in resolved_plans
+    ):
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_index_bits = {index_width(env)}"
             )
         )
     if fn.cute_state.tcgen05.cluster_shape is not None:
