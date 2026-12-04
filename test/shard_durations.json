@@ -366,6 +366,7 @@
  "test/test_cute_scaled_sub_fusion.py": 24.7,
  "test/test_cute_scan_numerics.py": 18.9,
  "test/test_cute_scan_tile_atomics.py": 70.1,
+ "test/test_cute_scan_warp_totals.py": 24.3,
  "test/test_cute_scheduler_mailbox.py": 15.4,
  "test/test_cute_scheduler_padding.py": 41.4,
  "test/test_cute_scheduler_snapshot.py": 12.3,

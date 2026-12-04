@@ -199,6 +199,7 @@ class Config(Mapping[str, object]):
         cute_scalar_load_hints: bool | None = None,
         cute_narrow_load_hints: bool | None = None,
         cute_pointer_packets: bool | None = None,
+        cute_scan_warp_totals: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
@@ -732,6 +733,55 @@ class Config(Mapping[str, object]):
                 narrower (which the backend widens to 32 bits), the autotuner
                 does not set it, and the lanes of a stack tensor
                 keep their element loads and stores under every config.
+            cute_scan_warp_totals: How a scan over more than one warp of
+                threads (``torch.cumsum`` / ``hl.associative_scan`` along a
+                tile axis) carries between its warps. Each warp scans its own
+                elements with shuffles and publishes its total; a thread then
+                needs the combination of the totals of the warps before its
+                own. On, each warp scans the totals once with shuffles (one
+                read and ``log2(warps)`` merges per thread). Off, every
+                thread folds them itself, one shared-memory read and merge
+                per warp of the scan: work that grows with the square of the
+                warps. Every merge keeps its operands in scan order, so an
+                associative combine gives the same result either way
+                (integers exactly); a floating-point scan may round
+                differently between the two, because the warp scan groups
+                the totals as a tree instead of left to right. A config that
+                does not name the option therefore takes the warp scan for a
+                scan that computes in integers, where the choice changes no
+                bit, and the fold for a scan with a floating-point value
+                (a stream of it, or a value its combine function computes
+                on the way), which keeps the rounding of a config written
+                before the option existed. The default config and every
+                config the autotuner tries name the warp scan, whatever the
+                elements, for a kernel with a scan and no matrix multiply,
+                unless ``autotune_config_overrides`` name the option, which
+                then holds the value they give; the configs of a kernel with
+                a matrix multiply do not name it.
+                Nothing is exchanged, and the option changes nothing, where
+                a scan stays inside one warp or is not lowered to the warps
+                at all (a boolean stream over several warps is scanned
+                serially). The warp scan is for a kernel with static shapes:
+                under ``static_shapes=False`` every scan folds its warp
+                totals: the autotuner does not name the option for such a
+                kernel, and a value given for it, an override included,
+                changes nothing. A scan whose combine graph passes a
+                keyword argument to a call (``torch.add(a, b, alpha=2)``;
+                ``alpha=1``, the call's default, leaves none there and is
+                the plain sum, which takes the warp scan),
+                takes a Python number as an operand, takes tensor operands
+                of different element types, takes the maximum or the
+                minimum of floating-point values, or holds a value of an
+                element type that generated code spells as another type
+                (``torch.uint64``, the signed integer of its width there:
+                a scan of such elements, or a function that computes one)
+                folds its totals under every config too: the backend does
+                not run such a function as the kernel wrote it, so only the
+                grouping the scan had gives the values it gave. A scan of
+                unsigned elements (``uint8``, ``uint32``, and the packed
+                ``float4_e2m1fn_x2``, which generated code stores as
+                ``Uint8``) over more than one warp with such a combine
+                function is refused instead, whatever the option.
             cute_pdl: Launch the kernel as a programmatic dependent of the
                 previous kernel in the stream: its launch and prologue overlap
                 that kernel's tail and it waits (``griddepcontrol.wait``) ahead
@@ -999,6 +1049,7 @@ class Config(Mapping[str, object]):
             "cute_scalar_load_hints": cute_scalar_load_hints,
             "cute_narrow_load_hints": cute_narrow_load_hints,
             "cute_pointer_packets": cute_pointer_packets,
+            "cute_scan_warp_totals": cute_scan_warp_totals,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
@@ -1354,6 +1405,12 @@ class Config(Mapping[str, object]):
     @property
     def cute_pointer_packets(self) -> bool:
         return self.config.get("cute_pointer_packets") is True
+
+    @property
+    def cute_scan_warp_totals(self) -> bool | None:
+        # None where the config does not name it: the scan then decides.
+        value = self.config.get("cute_scan_warp_totals")
+        return value if type(value) is bool else None
 
     @property
     def cute_exact_div_form(self) -> CuteExactDivFormLiteral:

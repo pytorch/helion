@@ -241,6 +241,7 @@ from .config_keys import CUTE_GDN_RECURRENCE_TOKEN_GROUPS_KEY
 from .config_keys import CUTE_IMPLICIT_DEFAULT_KEYS
 from .config_keys import CUTE_LOAD_HINT_FORM_KEYS
 from .config_keys import CUTE_POINTER_PACKETS_KEY
+from .config_keys import CUTE_SCAN_WARP_TOTALS_KEY
 from .config_keys import CUTE_TOPK_CHOICES
 from .config_keys import DIRECT_INDEXED_PACKETS_KEY
 from .config_keys import EARLY_INDEXED_INPUT_KEY
@@ -3508,6 +3509,51 @@ def open_pointer_packets(config_spec: ConfigSpec, config: dict[str, object]) -> 
         config[CUTE_POINTER_PACKETS_KEY] = True
 
 
+def _normalize_cute_scan_warp_totals(
+    config: dict[str, object], *, fix_invalid: bool
+) -> None:
+    """``cute_scan_warp_totals`` is a boolean.  A config that does not name
+    it leaves the choice to the scan (``scan_ops.emit_cross_warp``): the warp
+    scan of the warp totals for a scan that computes in integers, where it
+    gives the fold's bits and is what the default config and the configs the
+    search decodes name, and the per-thread fold for a scan with a
+    floating-point value, whose rounding a config saved before the knob
+    existed was tuned with.  A value that is no boolean, fixed, is dropped
+    for the same choice.
+    The knob is not in the flat search layout: the warp scan does the fold's
+    work in fewer steps wherever a scan spans several warps and changes
+    nothing elsewhere, so a searched boolean would only repeat slower code.
+    ``open_scan_warp_totals`` names it on the configs the search decodes."""
+    if CUTE_SCAN_WARP_TOTALS_KEY not in config:
+        return
+    if type(config[CUTE_SCAN_WARP_TOTALS_KEY]) is not bool:
+        if not fix_invalid:
+            raise InvalidConfig(f"{CUTE_SCAN_WARP_TOTALS_KEY} must be a boolean")
+        del config[CUTE_SCAN_WARP_TOTALS_KEY]
+
+
+def open_scan_warp_totals(config_spec: ConfigSpec, config: dict[str, object]) -> None:
+    """Name the warp scan of a scan's warp totals (``cute_scan_warp_totals``)
+    on a config decoded from the flat search layout when the kernel has a
+    scan.
+
+    With the knob off every thread of a scan over ``W`` warps folds the
+    ``W`` warp totals itself, so a search over the threads of a scan timed
+    work that grows with the square of what it chose.  The knob picks no
+    layout of its own and a scan inside one warp renders the same code with
+    it.  A config that does not name the knob renders the same warp scan
+    for a scan that computes in integers and the fold for one with a
+    floating-point value (``_normalize_cute_scan_warp_totals``); the decoded
+    configs name it, so that a saved search result says which scan it timed.
+    Only decoded configs are touched: a config given to ``normalize`` (a
+    saved or pinned one) keeps what it names.  A kernel with a matmul has no
+    scan sites (``ConfigSpec.cute_scan_sites``): its configs keep the choice
+    of a config without the knob.  A kernel without static shapes has none
+    either, and its scans fold (``scan_ops.emit_cross_warp``)."""
+    if config_spec.cute_scan_sites:
+        config[CUTE_SCAN_WARP_TOTALS_KEY] = True
+
+
 def reopen_load_hint_forms(
     config: dict[str, object], overrides: Mapping[str, object]
 ) -> None:
@@ -5484,6 +5530,7 @@ def normalize_knobs(
     _normalize_accumulate_stores_sink(config, fix_invalid=fix_invalid)
     _normalize_cute_load_hint_forms(config, fix_invalid=fix_invalid)
     _normalize_cute_pointer_packets(config, fix_invalid=fix_invalid)
+    _normalize_cute_scan_warp_totals(config, fix_invalid=fix_invalid)
     _normalize_cute_pdl(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_fragment_mma(config_spec, config, fix_invalid=fix_invalid)
     _normalize_cute_dot_ring_mma(config_spec, config, fix_invalid=fix_invalid)
@@ -8059,6 +8106,7 @@ def prepare_flat_config(config_spec: ConfigSpec, config: dict[str, object]) -> N
             config.pop(key, None)
     open_load_hint_forms(config)
     open_pointer_packets(config_spec, config)
+    open_scan_warp_totals(config_spec, config)
 
 
 # ``load_eviction_policies`` values of the CuTe loads.  "first"/"last" lower to

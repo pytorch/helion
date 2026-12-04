@@ -443,12 +443,15 @@ def test_a_reloaded_total_of_unsigned_elements_takes_its_type_back() -> None:
 
 def test_cross_warp_scan_exchanges_warp_totals_through_smem() -> None:
     # The default config puts the 128 scanned rows on 128 threads (4 warps).
+    # Every thread folds the warp totals here; ``cute_scan_warp_totals``, which
+    # the default config sets, is ``test_cute_scan_warp_totals.py``'s.
     body = _codegen(
         _column_cumsum,
         (
             torch.zeros(128, 3, device=CPU_DEVICE),
             torch.zeros(128, 3, device=CPU_DEVICE),
         ),
+        cute_scan_warp_totals=False,
     )
     assert _SERIAL_RESCAN not in body
     assert body.count("cute.arch.shuffle_sync_up(") == 5
@@ -606,7 +609,11 @@ def test_scan_with_reduction_on_a_thread_split_axis_stays_parallel() -> None:
     # One row per block on 128 threads: no lane loop, so the reduction is a
     # plain cross-thread combine and the scan keeps the warp-shuffle path.
     body = _codegen(
-        _scan_and_row_total, _rows_and_total(), block_sizes=[1], num_threads=[0, 128]
+        _scan_and_row_total,
+        _rows_and_total(),
+        block_sizes=[1],
+        num_threads=[0, 128],
+        cute_scan_warp_totals=False,
     )
     assert "synthetic_lane" not in body
     assert _SERIAL_RESCAN not in body
@@ -767,6 +774,7 @@ def test_reverse_masked_cross_warp_scan_tracks_validity_through_smem() -> None:
             torch.zeros(100, 3, device=CPU_DEVICE),
             torch.zeros(100, 3, device=CPU_DEVICE),
         ),
+        cute_scan_warp_totals=False,
     )
     assert _SERIAL_RESCAN not in body
     assert re.search(r"mask_1 = .*indices_1 < 100", body)

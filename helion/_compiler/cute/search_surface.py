@@ -426,6 +426,18 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
         and not config_spec.matmul_facts
         and has_device_pointer_accesses(device_ir)
     )
+    # A scan over a tile axis: how it carries between its warps is
+    # ``cute_scan_warp_totals``, which the search sets on the configs it
+    # decodes.  Not under dynamic shapes: there every scan folds its warp
+    # totals (``scan_ops.emit_cross_warp``), so the configs and the code of
+    # such a kernel are the ones it had before the knob.
+    from .scan_ops import has_associative_scan
+
+    config_spec.cute_scan_sites = (
+        env.settings.static_shapes
+        and not config_spec.matmul_facts
+        and has_associative_scan(device_ir)
+    )
     # A device loop whose reductions over its own tile are all sums added to
     # a value it carries: combining the sums' threads once after the loop is
     # tunable (``cute_defer_tile_reduce``), not in a kernel with a matmul.
