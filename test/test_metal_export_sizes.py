@@ -72,6 +72,19 @@ def flat_div(x: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=False)
+def lead_rows(x: torch.Tensor, res: torch.Tensor) -> torch.Tensor:
+    """Rows of [1, R, H] tensors at index 0 of their leading dim, which only
+    ``x`` specializes: ``res``'s size-1 dim stays a dynamic size."""
+    one, r, h = x.size()
+    hl.specialize(one)
+    hl.specialize(h)
+    out = torch.empty_like(x)
+    for tile_r in hl.tile(r):
+        out[0, tile_r, :] = x[0, tile_r, :] + res[0, tile_r, :]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=False)
 def specialized_rows(x: torch.Tensor) -> torch.Tensor:
     m, n = x.size()
     n = hl.specialize(n)
@@ -395,6 +408,18 @@ class TestRuntimeSizes(unittest.TestCase):
             self.assertIn(guard, k.runtime_sizes.guards)
         _, inputs, outputs = k.runtime_sizes.at({"x": (1, 40, 8, 16), "w": (128,)})
         self.assertEqual((inputs, outputs), (((40, 8, 16), (8, 16)), ((40, 8, 16),)))
+
+    def test_literal_zero_index_bakes_no_stride(self) -> None:
+        """A dim indexed by the literal 0 adds nothing to the offset, so its
+        stride, which here grows with the rows, is not in the source: the
+        launch's source is the same at any row count."""
+        config = helion.Config(block_sizes=[1], num_warps=4)
+        sources = []
+        for r in (16, 23):
+            args = (torch.randn(1, r, 64), torch.randn(1, r, 64))
+            sources.append(_capture(lead_rows, args, config).source)
+        self.assertNotIn("res_stride_0", sources[0])
+        self.assertEqual(sources[0], sources[1])
 
     def test_static_kernel_bakes_its_sizes(self) -> None:
         """A static-shape kernel has no sizes to read: its launch carries
