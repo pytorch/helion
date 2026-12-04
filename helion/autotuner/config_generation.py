@@ -874,6 +874,28 @@ class ConfigGeneration:
                 log_func(f"Failed to transfer {label}: {e}")
             return None
 
+    def default_flat_config_pair(
+        self,
+        log_func: Callable[[str], None] | None = None,
+    ) -> tuple[FlatConfig, Config] | None:
+        """The fragment default as a flat config and the config it decodes
+        to, or None when the spec refuses that config.
+
+        ``autotune_config_overrides`` are written into every decoded config,
+        and past what the backend fits to them
+        (``prepare_override_normalization``) the fields around them stay as
+        they are, so an override can name a value the default's other fields
+        do not go with.  The default is then no candidate: a search starts
+        from its seeds and samples, as it does past any other config the
+        spec refuses, and ``log_func`` is told why."""
+        try:
+            flat = self.default_flat()
+            return flat, self.unflatten(flat)
+        except InvalidConfig as e:
+            if log_func is not None:
+                log_func(f"Leaving out the default config, which is not valid: {e}")
+            return None
+
     def seed_flat_config_pairs(
         self,
         log_func: Callable[[str], None] | None = None,
@@ -1028,15 +1050,34 @@ class ConfigGeneration:
         and the result is then shorter than ``n``. ``keep_every_draw`` pads
         with every draw instead: for a caller whose draws are the candidates
         it asked for, not padding beside the seeds (``random_population``).
+
+        A default that the spec refuses (``default_flat_config_pair``) is no
+        starting point: it takes none of the ``n`` places.
         """
+        # (a default the spec refuses takes none of the ``n`` places: the
+        # members made of this population would lose it, one config short;
+        # ``log_func`` hears of it once, whichever population follows)
+        default = self.default_flat_config_pair(log_func)
+        if n > 0:
+            structural = self.extension.initial_population_flats(
+                n, user_seed_configs=user_seed_configs, log_func=log_func
+            )
+            if structural is not None:
+                return structural
+        if default is None:
+            # The generic population explored the default and the spec
+            # refused it: counted here, once, as it was counted where the
+            # config or the member made of it was dropped (the search-space
+            # report's explored-invalid configs). Asking for the default
+            # alone (``default_flat_config_pair``: its role, its pin, the
+            # best available start) counts nothing.
+            self.invalid_config_count += 1
+            result = []
+        else:
+            result = [default[0]]
         if n <= 0:
-            return [self.default_flat()]
-        structural = self.extension.initial_population_flats(
-            n, user_seed_configs=user_seed_configs, log_func=log_func
-        )
-        if structural is not None:
-            return structural
-        result = [self.default_flat()]
+            # (a population of no size is the default alone)
+            return result
         for flat, _config in self.user_seed_flat_config_pairs(
             user_seed_configs, log_func
         ):

@@ -9,16 +9,21 @@ from __future__ import annotations
 
 import operator
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
+import pytest
 import torch
 
 from helion._testing import DEVICE
 from helion._testing import TestCase
 from helion._testing import onlyBackends
+from helion.autotuner import EnumFragment
 from helion.autotuner import IntegerFragment
 from helion.autotuner import PowerOfTwoFragment
+from helion.autotuner.external import UserConfigSpec
 from helion.autotuner.external import autotune
 from helion.autotuner.external import create_user_config_spec
+from helion.exc import InvalidConfig
 
 if TYPE_CHECKING:
     from helion.runtime.config import Config
@@ -122,6 +127,48 @@ class TestExternalAutotune(TestCase):
 
         assert "block" in best
         assert "unroll" in best
+
+    @pytest.mark.slow
+    def test_pattern_search_past_a_default_the_overrides_rule_out(self):
+        # (a real search with the real timers: the CPU form of it is
+        # test_best_available's TestDefaultTheOverridesRuleOut)
+        # ``autotune_config_overrides`` names a value the default's other
+        # fields do not go with: the spec accepts rows=True only beside a
+        # pool, as a backend refuses a knob without the one it needs, and the
+        # default has none. The default is no candidate then, and the search
+        # runs over the configs the spec accepts instead of ending in
+        # InvalidConfig before its first candidate.
+        a = torch.randn(512, device=DEVICE)
+        b = torch.randn(512, device=DEVICE)
+
+        def normalize(spec, config, **kwargs):
+            values = config if isinstance(config, dict) else config.config
+            if values.get("rows") and values.get("pool") == "none":
+                raise InvalidConfig("rows=True needs a pool")
+
+        with patch.object(UserConfigSpec, "normalize", normalize):
+            best = autotune(
+                tunables={
+                    "rows": EnumFragment((False, True)),
+                    "pool": EnumFragment(("none", "small", "large", "shared")),
+                    "unroll": IntegerFragment(1, 4, 1),
+                },
+                compile_fn=lambda config: operator.add,
+                baseline_fn=operator.add,
+                args=(a, b),
+                algorithm="PatternSearch",
+                max_generations=2,
+                # (a sample is refused one time in four; the seed fixes
+                # which of the nine are)
+                initial_population=9,
+                autotune_random_seed=20261128,
+                autotune_config_overrides={"rows": True},
+                # Cap the search wall clock; the assertions only need a result.
+                autotune_budget_seconds=30,
+            )
+
+        assert best["rows"] is True
+        assert best["pool"] != "none"
 
     def test_invalid_algorithm_raises(self):
         a = torch.randn(64, device=DEVICE)

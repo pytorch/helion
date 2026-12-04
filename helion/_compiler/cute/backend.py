@@ -3230,6 +3230,17 @@ class CuteBackend(Backend):
         # between windows.
         return True
 
+    def final_selection_seed_spread(self) -> float | None:
+        # A tcgen05 kernel's heuristics plant 50 to 170 seeds, every one
+        # pinned, and each shortlisted config costs the final selection's
+        # screen a window of about a second. The configs the screen ranks
+        # into the rounds are read within a few percent of the search's best
+        # reading, and the best pinned seed, which reaches the rounds by
+        # rule, a little further behind; 1.25x adds to that the 10 to 15%
+        # that the clock regimes a search spans move a reading by
+        # (``base_search._FINAL_REBENCHMARK_MAX_SPREAD_DEFAULT``).
+        return 1.25
+
     def config_spec_extension(self) -> BackendSearchSurface:
         # Imported here: the surface pulls the config spec and most of the
         # backend, which import this module first.
@@ -3318,6 +3329,9 @@ class CuteBackend(Backend):
         # 64 us, where an event step is over 3% of a reading, reads its
         # candidates' kernel durations from the trace, the timer of this
         # backend's final selection (``default_final_selection_regime``).
+        # One that times its candidates in its own process reads them from
+        # batched graph replays, below a replay batch's kernel time
+        # (``PopulationBasedSearch._settle_on_graph_replays``).
         # Not the flash search: its terminal refinement re-times members
         # with mirrored wall-clock sweeps in this process
         # (``mirrored_rebenchmark``) and ranks its history by the latest

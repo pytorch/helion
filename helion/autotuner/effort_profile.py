@@ -128,6 +128,11 @@ class FinalSelectionConfig:
     memory allows, so an L2-resident input of one candidate cannot speed up
     its rivals.
 
+    The shortlist is the search's best configs plus every pinned seed,
+    whatever the search read for it; a backend whose heuristics plant many
+    seeds leaves the compiler seeds read beyond a factor of the search's
+    best out of it (``Backend.final_selection_seed_spread``; CuTe: 1.25x).
+
     Under ``HELION_AUTOTUNE_BUDGET_SECONDS`` the search phase keeps
     :meth:`estimated_seconds` back for the phase (at most a quarter of the
     budget, shared with the allowance for the search's generation in

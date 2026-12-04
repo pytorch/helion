@@ -10989,11 +10989,13 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
 
     fake_cuda = _FakeCuda()
     monkeypatch.setattr(benchmarking, "torch", _fake_torch(fake_cuda))
-    monkeypatch.setattr(
-        helion_runtime,
-        "cute_cuda_graph",
-        lambda: _FakeCuteGraphContext(fake_cuda),
-    )
+    capture_streams = []
+
+    def cute_cuda_graph(*, stream):
+        capture_streams.append(stream)
+        return _FakeCuteGraphContext(fake_cuda)
+
+    monkeypatch.setattr(helion_runtime, "cute_cuda_graph", cute_cuda_graph)
     monkeypatch.setenv("HELION_BENCHMARK_CUDAGRAPH", "1")
     calls = []
 
@@ -11006,6 +11008,12 @@ def test_cudagraph_replay_wraps_callable(monkeypatch):
     assert replay() == 2
     assert calls == ["call", "call"]
     assert fake_cuda.graph_obj.replay_count == 1
+    # The capture names its own stream (not the process-wide default of
+    # ``torch.cuda.graph``), which waited for what the caller had queued,
+    # and the caller's stream waited for the warm-up call on it.
+    (stream,) = capture_streams
+    assert stream.waited_stream is fake_cuda.current_stream_obj
+    assert fake_cuda.current_stream_obj.waited_stream is stream
 
 
 def test_run_example_enables_cudagraph_only_for_final_benchmark(monkeypatch):

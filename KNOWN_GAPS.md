@@ -2152,6 +2152,111 @@ these labelled lines.
   replaces the eligibility check and the form its inputs take.
 - Pinned by: none.
 
+## poison-claims-under-configured-allocator
+
+- Area: autotuner accuracy check, `poison_cached_device_memory` in
+  `helion/autotuner/accuracy.py`; every backend on a CUDA or ROCm device,
+  in a process whose caching allocator is not in its default
+  configuration: with an allocator setting of any name
+  (`PYTORCH_ALLOC_CONF`, or set while running), with an expandable segment
+  on the device, inside `torch.cuda.use_mem_pool`, or with a torch that
+  does not report the allocator's settings
+  (`torch._C._accelerator_getAllocatorSettings`). An allocator that is not
+  torch's caching one (`backend:cudaMallocAsync`,
+  `torch.cuda.memory.change_current_allocator`) is not among them: it lists
+  no blocks, so the poison is skipped there as a whole and the first search
+  of the process says so.
+- What is wrong: before a run the accuracy check judges, the poison claims
+  every free block of the allocator by an allocation of the block's size
+  (a block of the small pool above 1 MiB in pieces of 1 MiB and a rest),
+  so that the run's fresh outputs read poison and not an earlier run's
+  values. Those claims are exact only where the allocator serves a
+  request, at the size asked for, from the smallest free block that holds
+  it. That is known of the default configuration alone: torch's caching
+  allocator without a setting, in its own pool, on a device without an
+  expandable segment. In the configurations above the poison has four
+  defects; the paragraph behind them says which configuration has which.
+  1. A claim can miss its block. Under `roundup_power2_divisions` its size
+     is rounded up to the next division of its power-of-two interval; a
+     pool made with `torch.cuda.MemPool(no_split=True)` hands a block out
+     whole to the first claim it can hold; once `expandable_segments` has
+     been turned off, the allocator serves no request from the free blocks
+     of the expandable segments it made before. The block, or the part of
+     it behind the tensor that was given it, keeps its contents: a judged
+     run that recycles it reads the previous run's values.
+  2. A claim that misses is served from a larger free block, or from a
+     segment the allocator reserves for it. The claims are held until all
+     are made, so where the next call's claims miss that segment again,
+     every call reserves one more.
+  3. The blocks are listed while the poison's probe allocation (512 bytes)
+     is alive, so the free block the probe was split from is listed
+     without the probe's bytes. Where its claim is served from that
+     block, it covers the block's front, and the block's last 512 bytes
+     keep their contents. A pool that does not split gives the probe a
+     free block whole: none of that block is listed, and all of it behind
+     the probe's 512 bytes keeps its contents.
+  4. The accuracy check's in-process fallback (a check the benchmark
+     worker cannot make, `LocalBenchmarkProvider._benchmark_function_subprocess`)
+     runs its launch without the poison: no block is claimed for it.
+
+  Every configuration above has 3 and 4. 1 and 2 need one of the causes
+  that 1 names. Under `max_split_size_mb` alone no claim
+  misses: the limit keeps a block from the requests below
+  it only from the limit up (above 20 MiB), and the claim for such a block
+  is the block's own size. The reproducer's scene and free blocks of 17
+  to 44 MiB were poisoned under `max_split_size_mb:21` as they are with
+  the default settings on `main`, all but the last 512 bytes of the
+  probe's block (3), and no call reserved memory.
+
+  Reproducer for 1 to 3, in a fresh process (blocks that earlier work
+  left free change which block serves what): allocate uint8 tensors of
+  2560 bytes, filled with a marker, and of 512 bytes; free the first;
+  switch the allocator to `roundup_power2_divisions:2`; call
+  `poison_cached_device_memory` three times; switch back and allocate 2560
+  bytes. On a GB300 with torch 2.14.0 the new tensor is the freed block,
+  its bytes 2048 to 2559 hold the marker, and every call reserved a 2 MiB
+  segment: behind its first MiB the segment has 1045504 free bytes, a
+  size the allocator rounds to 1 MiB, which no free block holds once the
+  claims of 1 MiB are made. For expandable segments, in a fresh process:
+  under `expandable_segments:True` allocate two tensors of 1 MiB and free
+  the second; switch to `expandable_segments:False` (by name: an emptied
+  settings string leaves the setting on); call the poison six times. On
+  the same machine the calls reserved 4 MiB, then 2 MiB each.
+- Since: on `main` when the entry was added (reproduced at `6972d8c3b`).
+  In the default configuration, defects 3 and 4 were on `main` as well
+  and were fixed with the change that added this entry; defects 1 and 2
+  do not arise there.
+- Why deferred: a claim reaches a block only through requests that the
+  allocator serves from that block and that cover it. Under rounding that
+  takes, for every block, sizes on the rounding grid that sum to the
+  block's size (8, 6 and 3 MiB for a block of 17 MiB under two divisions;
+  no such sizes exist for some blocks, a large-pool block between 1 and
+  2 MiB that is off the grid among them), made in an order in which best
+  fit serves each from that block and from no other. The grid follows
+  from the setting (one division count, or a table of counts by size
+  interval) through a rule the poison would have to mirror, a pool does
+  not say whether it splits its blocks, and whether the allocator serves
+  the blocks of its expandable segments is a setting whose state its
+  settings string does not tell once it has been emptied. Variants of the
+  present claims move the defects instead of removing them: claiming the
+  probe's block whole turns its claim into one that is rounded (2560
+  bytes, where 2048 land), and releasing a missed claim at once reserves
+  less in most layouts but lets a later claim take the block that the
+  missed one would have held, so a block that is poisoned today stays
+  stale. Covering every free byte in these configurations takes writing
+  free blocks by address instead of through allocations, which changes
+  what an accuracy-judged run costs and needs its own measurements.
+  Telling the configurations apart, setting by setting, is the other half
+  of the work: each one that is to get the default configuration's claims
+  needs its selection rules checked against those claims first (a split
+  limit alone looks like a candidate).
+- Pinned by: `test_poison_claims_by_allocator_configuration` (the claims
+  made in each configuration),
+  `test_poison_cached_device_memory_under_allocator_rounding` (the
+  reproducer) and
+  `test_poison_cached_device_memory_beside_an_expandable_segment` in
+  `test/test_autotuner_accuracy.py`.
+
 ## precompile-reap-has-no-deadline
 
 - Area: the autotuner's reaps of the children it kills or waits for. The

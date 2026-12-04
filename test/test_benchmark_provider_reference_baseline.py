@@ -10,6 +10,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import pickle
+import random
 import re
 import signal
 import subprocess
@@ -30,11 +31,13 @@ from torch.utils._pytree import _deregister_pytree_node
 from torch.utils._pytree import register_pytree_node
 
 import helion
+from helion._compiler.backend_registry import get_backend
 from helion._testing import skipUnlessBackends
 from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import cpu_target
 from helion.autotuner import AccuracyCheck
 from helion.autotuner import benchmark_provider as benchmark_provider_module
+from helion.autotuner import config_generation
 from helion.autotuner.accuracy import _chunked_assert_close
 from helion.autotuner.accuracy import assert_close
 from helion.autotuner.accuracy import entirely_nan
@@ -44,7 +47,10 @@ from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_ATTEMPTS
 from helion.autotuner.benchmark_provider import _MAX_SAMPLED_BASELINE_DRAWS
 from helion.autotuner.benchmark_provider import LocalBenchmarkProvider
 from helion.autotuner.benchmark_provider import _BaselineAttemptFailure
+from helion.autotuner.compiler_coverage import CompilerCoverageGroup
+from helion.autotuner.config_fragment import EnumFragment
 from helion.autotuner.config_generation import ConfigGeneration
+from helion.autotuner.config_spec import ConfigSpec
 from helion.autotuner.handoff_evaluation import _assert_exact
 from helion.autotuner.metrics import AutotuneMetrics
 from helion.autotuner.precompile_future import PrecompileFuture
@@ -53,11 +59,28 @@ from helion.autotuner.precompile_future import SerializedCompiledFunction
 from helion.autotuner.precompile_future import _run_kernel_in_subprocess_spawn
 import helion.language as hl
 from helion.runtime.settings import Settings
+from helion.runtime.settings import _get_backend
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
 pytestmark = pytest.mark.cpu_only
+
+# The modes of a config that ``_Spec.normalized_config`` cannot normalize, and
+# what each raises.  The first five are the errors that
+# ``ConfigGeneration.transfer_seed`` takes for a seed the spec cannot hold: a
+# spec refuses a config with ``InvalidConfig``; a fragment that cannot read a
+# value raises its own error.  The last is none of those: a filter can write a
+# value that raises any error (a spec divides by the threads of a ``num_warps``
+# of zero).
+_NORMALIZATION_ERRORS: dict[str, type[Exception]] = {
+    "malformed": helion.exc.InvalidConfig,
+    "unreadable-type": TypeError,
+    "unreadable-value": ValueError,
+    "unreadable-key": KeyError,
+    "unreadable-form": AssertionError,
+    "divides-by-zero": ZeroDivisionError,
+}
 
 
 class _Spec:
@@ -67,7 +90,34 @@ class _Spec:
     def __init__(self, reference: dict[str, Any], execution: dict[str, Any]) -> None:
         self._reference = reference
         self._execution = execution
-        self.backend = SimpleNamespace(classify_autotune_exception=lambda error: "skip")
+        self.backend = SimpleNamespace(
+            classify_autotune_exception=lambda error: "skip",
+            autotune_config_is_viable=lambda spec, config: (
+                config.config.get("mode") != "unviable"
+            ),
+        )
+        # The keys that the compile drops from a config (``normalized_config``).
+        self.dropped_keys: frozenset[str] = frozenset()
+
+    def create_config_generation(self, **options: object) -> Any:
+        # As a real spec: from the class the tests patch.
+        return config_generation.ConfigGeneration(
+            self,  # pyrefly: ignore[bad-argument-type]
+            **options,  # pyrefly: ignore[bad-argument-type]
+        )
+
+    def normalized_config(self, config: helion.Config) -> helion.Config:
+        # As a real spec: the copy that the compile takes before any render.
+        error = _NORMALIZATION_ERRORS.get(config.config.get("mode"))
+        if error is not None:
+            raise error(f"{config.config} cannot be normalized")
+        return helion.Config(
+            **{
+                key: value
+                for key, value in config.config.items()
+                if key not in self.dropped_keys
+            }
+        )
 
     def autotune_reference_config(self) -> helion.Config:
         return helion.Config(**self._reference)
@@ -120,7 +170,13 @@ def _provider(
     # check is on; the fake provider's kernels are plain Python, compiled
     # in-process only (no precompile pool, see _pool_provider).
     provider.settings = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
-        autotune_accuracy_check=False, autotune_precompile=None
+        autotune_accuracy_check=False,
+        autotune_precompile=None,
+        # (what the sampled baseline's generation and filter read)
+        autotune_config_overrides={},
+        autotune_search_acf=[],
+        disable_autotuner_heuristics=False,
+        autotune_config_filter=None,
     )
     provider.args = (torch.zeros(4),)
     provider.log = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
@@ -361,6 +417,355 @@ def test_a_failing_random_draw_keeps_the_seeds() -> None:
     with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
         assert list(provider._sampled_baseline_configs(4, ())) == seeds
     assert warnings[-1].startswith("No more sampled baseline configs")
+
+
+def test_a_seed_that_names_a_config_tried_before_is_not_tried_again() -> None:
+    # The execution default, the reference config and the smaller block
+    # sizes tried for the reference failed before the seeds: a seed that
+    # names one of them is left out, also where it failed at its run and
+    # would take a compile and an attempt to fail again.
+    spec = _Spec(
+        {"block_sizes": [8], "mode": "simt"}, {"block_sizes": [8], "mode": "mma"}
+    )
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: config.config["mode"] == "scaled"
+    )
+    seeds = [
+        helion.Config(block_sizes=[8], mode="mma"),
+        helion.Config(block_sizes=[8], mode="simt"),
+        helion.Config(block_sizes=[2], mode="simt"),
+        helion.Config(block_sizes=[64], mode="scaled"),
+    ]
+
+    class _Generation:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def seed_flat_config_pairs(self) -> list[tuple[object, helion.Config]]:
+            return [(None, seed) for seed in seeds]
+
+    with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
+        provider._compute_reference_baseline()
+    assert [(c.config["mode"], c.config["block_sizes"][0]) for c in compiled] == [
+        ("mma", 8),
+        *(("simt", size) for size in (8, 4, 2, 1)),
+        ("scaled", 64),
+    ]
+
+
+def test_a_seed_is_compared_with_what_was_tried_as_the_compile_takes_both() -> None:
+    # A filter can add a key that the compile drops (``prefetch_indexing``
+    # on a kernel without ``hl.prefetch``).  A seed that then differs from a
+    # smaller block size of the reference only by that key is the config
+    # that failed: it is left out, and takes no compile and no attempt.  The
+    # configs tried are compared as the spec normalizes them as well: the
+    # reference here carries a key of its own that the compile drops.  A
+    # config whose normalization raises is compared as it is, whatever the
+    # error (a filter can write a value that a fragment cannot read, or one
+    # that the spec divides by): two equal ones are one candidate, whose
+    # compile raises the same error in its attempt.  One that cannot be
+    # keyed either (a value that is a set or a bytearray) is a candidate of
+    # its own, and two equal ones are two.  The seed behind them all gives
+    # the baseline.
+    reference = {"block_sizes": [8], "mode": "simt", "hint": 1}
+    spec = _Spec(reference, reference)
+    spec.dropped_keys = frozenset({"prefetch", "hint"})
+    provider, compiled, warnings = _provider(
+        spec, lambda config: config.config["mode"] == "scaled"
+    )
+    compile_as_given = provider.kernel.compile_config
+
+    def compile_config(config: helion.Config, allow_print: bool = False) -> object:
+        # Raises the normalization's error, as ``BoundKernel.compile_config``
+        # does; the stub below it records and compiles the config as given.
+        function = compile_as_given(config, allow_print)
+        spec.normalized_config(config)
+        return function
+
+    provider.kernel.compile_config = compile_config
+    provider.settings.autotune_config_filter = lambda config: helion.Config(
+        **dict(config.config, prefetch=[1])
+    )
+    seeds = [
+        helion.Config(block_sizes=[4], mode="simt"),
+        *(
+            helion.Config(block_sizes=[2], mode=mode)
+            for mode in _NORMALIZATION_ERRORS
+            for _ in range(2)
+        ),
+        helion.Config(block_sizes=[16], mode="malformed", marks={1}),
+        helion.Config(block_sizes=[16], mode="malformed", marks={1}),
+        helion.Config(block_sizes=[32], mode="malformed", marks=bytearray(b"m")),
+        helion.Config(block_sizes=[64], mode="scaled"),
+    ]
+
+    class _Generation:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def seed_flat_config_pairs(self) -> list[tuple[object, helion.Config]]:
+            return [(None, seed) for seed in seeds]
+
+    with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
+        output, _args = provider._compute_reference_baseline()
+    assert [(c.config["mode"], c.config["block_sizes"][0]) for c in compiled] == [
+        *(("simt", size) for size in (8, 4, 2, 1)),
+        *((mode, 2) for mode in _NORMALIZATION_ERRORS),
+        ("malformed", 16),
+        ("malformed", 16),
+        ("malformed", 32),
+        ("scaled", 64),
+    ]
+    assert all("prefetch" in c.config for c in compiled[4:])
+    # Each of them failed in its attempt, at its compile.
+    assert [
+        warning.split(" failed (")[0]
+        for warning in warnings
+        if "cannot be normalized" in warning
+    ] == [f"Sampled baseline config {config}" for config in compiled[4:-1]]
+    assert torch.equal(output, torch.ones(4))
+
+
+def test_a_sampled_baseline_config_passes_the_searchs_filter_and_screen() -> None:
+    # A seed or a draw is a candidate of the search: the user's
+    # ``autotune_config_filter`` sees it before it is compiled and may drop
+    # it or rewrite it ("skipped entirely (no compilation, no
+    # benchmarking)", the setting says of a config the filter drops), and
+    # the backend's screen can rule it out, as for every candidate.  A
+    # filter rules out what must not run on the machine.
+    reference = {"block_sizes": [1], "mode": "simt"}
+    spec = _Spec(reference, reference)
+    provider, compiled, _warnings = _provider(
+        spec, lambda config: True, compiles=lambda c: c.config["mode"] == "scaled"
+    )
+    seen: list[str] = []
+
+    def config_filter(config: helion.Config) -> helion.Config | None:
+        seen.append(config.config["mode"])
+        if config.config["mode"] == "hangs":
+            return None
+        if config.config["mode"] == "rewritten":
+            return helion.Config(**dict(config.config, mode="warp"))
+        return config
+
+    provider.settings.autotune_config_filter = config_filter
+    seeds = [
+        helion.Config(block_sizes=[16], mode="hangs"),
+        helion.Config(block_sizes=[32], mode="rewritten"),
+        # (what the filter makes of the seed before it: one candidate)
+        helion.Config(block_sizes=[32], mode="warp"),
+        helion.Config(block_sizes=[64], mode="unviable"),
+    ]
+    draws = iter(
+        [
+            helion.Config(block_sizes=[128], mode="hangs"),
+            helion.Config(block_sizes=[256], mode="scaled"),
+        ]
+    )
+
+    class _Generation:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def seed_flat_config_pairs(self) -> list[tuple[object, helion.Config]]:
+            return [(None, seed) for seed in seeds]
+
+        def random_config(self) -> helion.Config:
+            return next(draws)
+
+    with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
+        output, _args = provider._compute_reference_baseline()
+    assert torch.equal(output, torch.ones(4))
+    assert seen == ["hangs", "rewritten", "warp", "unviable", "hangs", "scaled"]
+    assert [(c.config["mode"], c.config["block_sizes"][0]) for c in compiled] == [
+        ("simt", 1),
+        ("warp", 32),
+        ("scaled", 256),
+    ]
+
+
+def test_a_dropped_seed_is_none_of_the_count_and_a_dropped_draw_is_one() -> None:
+    # The baseline asks for a number of configs in all
+    # (``_MAX_SAMPLED_BASELINE_DRAWS``).  A seed that the filter or the
+    # screen drops, or that repeats a config, is none of them: the seeds are
+    # a list that ends.  A draw is one of them also where the filter drops
+    # it, so a filter that takes no draw ends the configs after the count.
+    reference = {"block_sizes": [1], "mode": "simt"}
+    spec = _Spec(reference, reference)
+    provider, _compiled, _warnings = _provider(spec, lambda config: True)
+    provider.settings.autotune_config_filter = lambda config: (
+        None if config.config["mode"] == "hangs" else config
+    )
+    seeds = [
+        helion.Config(block_sizes=[16], mode="hangs"),
+        helion.Config(block_sizes=[32], mode="warp"),
+        helion.Config(block_sizes=[32], mode="warp"),
+        helion.Config(block_sizes=[64], mode="unviable"),
+        helion.Config(block_sizes=[128], mode="warp"),
+    ]
+    drawn: list[helion.Config] = []
+
+    class _Generation:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        def seed_flat_config_pairs(self) -> list[tuple[object, helion.Config]]:
+            return [(None, seed) for seed in seeds]
+
+        def random_config(self) -> helion.Config:
+            # (every other draw is one that the first filter drops)
+            mode = "hangs" if len(drawn) % 2 == 0 else "scaled"
+            drawn.append(helion.Config(block_sizes=[256 + len(drawn)], mode=mode))
+            return drawn[-1]
+
+    with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
+        # Two seeds are candidates, and four draws make the six: two of the
+        # draws are dropped and no fifth is made for them.
+        configs = list(provider._sampled_baseline_configs(6, ()))
+        assert configs == [seeds[1], seeds[4], drawn[1], drawn[3]]
+        assert len(drawn) == 4
+        # The count ends the seeds as well, before any draw.
+        assert list(provider._sampled_baseline_configs(1, ())) == [seeds[1]]
+        assert len(drawn) == 4
+        # A filter that takes no draw: the seeds, then the count runs out.
+        provider.settings.autotune_config_filter = lambda config: (
+            config if config.config["mode"] == "warp" else None
+        )
+        assert list(provider._sampled_baseline_configs(6, ())) == [seeds[1], seeds[4]]
+        assert len(drawn) == 8
+
+
+def test_the_sampled_baseline_generation_takes_the_options_a_search_passes() -> None:
+    # The four options that ``PopulationBasedSearch`` builds its generation
+    # with, by value: the config overrides, the advanced-controls files, the
+    # process group and the coverage switch.  A setting that is empty is
+    # passed as None, as the search passes it.
+    reference = {"block_sizes": [1], "mode": "simt"}
+    provider, _compiled, _warnings = _provider(
+        _Spec(reference, reference), lambda config: True
+    )
+    built: list[dict[str, object]] = []
+
+    class _Generation:
+        def __init__(self, spec: object, **options: object) -> None:
+            built.append(options)
+
+        def seed_flat_config_pairs(self) -> list[tuple[object, helion.Config]]:
+            return []
+
+        def random_config(self) -> helion.Config:
+            raise helion.exc.InvalidConfig("no valid config")
+
+    with patch("helion.autotuner.config_generation.ConfigGeneration", _Generation):
+        assert list(provider._sampled_baseline_configs(4, ())) == []
+        provider.settings.autotune_config_overrides = {"mode": "warp"}
+        provider.settings.autotune_search_acf = ["first.acf", "second.acf"]
+        provider.settings.disable_autotuner_heuristics = True
+        provider.kernel.env.process_group_name = "group"
+        assert list(provider._sampled_baseline_configs(4, ())) == []
+    assert built == [
+        {
+            "overrides": None,
+            "advanced_controls_files": None,
+            "process_group_name": None,
+            "compiler_coverage_enabled": True,
+        },
+        {
+            "overrides": {"mode": "warp"},
+            "advanced_controls_files": ["first.acf", "second.acf"],
+            "process_group_name": "group",
+            "compiler_coverage_enabled": False,
+        },
+    ]
+
+
+def test_the_sampled_baseline_configs_come_from_the_generation_a_search_builds() -> (
+    None
+):
+    # The seeds and the draws come from a generation built with what a search
+    # builds its own with (``PopulationBasedSearch``): under the search's
+    # config overrides, so the baseline runs no config the user's overrides
+    # exclude, and with the compiler's coverage choices frozen where
+    # ``disable_autotuner_heuristics`` freezes them for the search.  The
+    # backend's screen passes every config here: it has a test of its own
+    # (above), and a backend's real screen may ask its device (Metal's reads
+    # the GPU's core count).
+    backend = get_backend(_get_backend())
+    with (
+        cpu_target(),
+        patch.object(backend, "autotune_config_is_viable", return_value=True),
+    ):
+        spec = ConfigSpec(
+            backend=backend,
+            target_device_capability=(10, 0),
+            user_defined_tunables={
+                "selected": EnumFragment(("a", "b", "c", "d")),
+                "fixed": EnumFragment(("x", "y")),
+                "covered": EnumFragment(("legacy", "new")),
+            },
+        )
+        spec.register_compiler_coverage_group(
+            CompilerCoverageGroup(
+                "covered", 1, "covered", ("legacy", "new"), "legacy", ()
+            )
+        )
+        spec.compiler_seed_configs = [
+            helion.Config(selected="c", fixed="x"),
+            helion.Config(selected="b", fixed="x"),
+        ]
+        provider = object.__new__(LocalBenchmarkProvider)
+        provider.config_spec = spec
+        provider.kernel = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+            env=SimpleNamespace(process_group_name=None)
+        )
+        provider.settings = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+            autotune_config_overrides={},
+            autotune_search_acf=[],
+            disable_autotuner_heuristics=False,
+            autotune_config_filter=None,
+        )
+        provider.log = SimpleNamespace(  # pyrefly: ignore[bad-assignment]
+            warning=lambda *args, **kwargs: None, debug=lambda *args, **kwargs: None
+        )
+
+        def sampled(
+            **options: object,
+        ) -> tuple[list[helion.Config], list[helion.Config]]:
+            """The sampled baseline's eight configs, and the seeds and six
+            draws of a generation that a search of ``options`` builds."""
+            random.seed(11)
+            configs = list(provider._sampled_baseline_configs(8, ()))
+            generation = spec.create_config_generation(
+                **{  # pyrefly: ignore[bad-argument-type]
+                    "overrides": None,
+                    "advanced_controls_files": None,
+                    "process_group_name": None,
+                    **options,
+                }
+            )
+            random.seed(11)
+            return configs, [
+                *(config for _flat, config in generation.seed_flat_config_pairs()),
+                *(generation.random_config() for _ in range(6)),
+            ]
+
+        # Without overrides: the plain generation's seeds and draws.
+        configs, expected = sampled()
+        assert configs == expected
+        assert [config["selected"] for config in configs[:2]] == ["c", "b"]
+        assert {config["fixed"] for config in configs} == {"x", "y"}
+        assert {config["covered"] for config in configs} == {"legacy", "new"}
+        provider.settings.autotune_config_overrides = {"fixed": "y"}
+        configs, expected = sampled(overrides={"fixed": "y"})
+        assert configs == expected
+        assert [config["fixed"] for config in configs] == ["y"] * 8
+        assert [config["selected"] for config in configs[:2]] == ["c", "b"]
+        provider.settings.autotune_config_overrides = {}
+        provider.settings.disable_autotuner_heuristics = True
+        configs, expected = sampled(compiler_coverage_enabled=False)
+        assert configs == expected
+        assert {config["covered"] for config in configs} == {"legacy"}
+        assert len({config["selected"] for config in configs}) > 1
 
 
 def test_a_refused_reference_without_a_running_sample_raises() -> None:
