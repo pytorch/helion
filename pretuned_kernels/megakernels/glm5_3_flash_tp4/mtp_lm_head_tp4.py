@@ -197,6 +197,7 @@ glmf_mtp_lm_head_tp4 = helion.kernel(
     glmf_mtp_lm_head,
     static_shapes=True,
     backend="gluon",
+    wait_deadline_s=20,
     ignore_warnings=[helion.exc.TensorOperationInWrapper],
 )
 

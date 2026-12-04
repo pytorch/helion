@@ -213,6 +213,7 @@ glmf_mtp_eh_tp4 = helion.kernel(
     glmf_mtp_eh,
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )

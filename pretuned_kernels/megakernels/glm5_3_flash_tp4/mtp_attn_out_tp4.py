@@ -79,6 +79,7 @@ def splits_for(tokens: int, width: int = mla_out_tp4.TOPK_WIDTH) -> tuple[int, i
 @helion.kernel(
     static_shapes=False,
     backend="gluon",
+    wait_deadline_s=20,
     triton_do_not_specialize=False,
     ignore_warnings=[helion.exc.TensorOperationInWrapper, helion.exc.FastMathUnused],
 )
