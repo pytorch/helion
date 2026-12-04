@@ -761,9 +761,10 @@ def cute_tensor_base_is_aligned(
     a statically exact view that exactly one input owns, reads that input's
     bound pointer residue plus the view's static byte offset, and a fresh
     wrapper allocation is aligned to the allocator granularity less its
-    static storage offset.  Anything else (a view of two inputs' shared
-    storage, say) is refused rather than trusted.  So is a tensor whose traced
-    strides are a dynamic graph's placeholders
+    static storage offset.  Anything else (a view of a storage two inputs
+    share, whose residue also needs their storage bases, which only tensor
+    descriptors key) is refused rather than trusted.  So is a tensor whose
+    traced strides are a dynamic graph's placeholders
     (``CompileEnvironment.traced_strides_hold``): every packet admitted on
     this proof also reads them (the unit lane stride, the other strides'
     residues).  ``symbolic_sizes`` also admits a view with symbolic sizes
