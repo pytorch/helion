@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
+from unittest import mock
 
 import torch
 from torch._inductor.codecache import PyCodeCache
@@ -216,6 +217,171 @@ def attention_q_before_loop_into(
             m_i = m_ij
         out[tile_b, tile_m, :] = (acc / l_i[:, :, None]).to(out.dtype)
     return out
+
+
+#: :func:`attention_q_before_loop` under ``fast_math``.
+attention_q_before_loop_fast = helion.kernel(
+    attention_q_before_loop.fn, backend="metal", static_shapes=True, fast_math=True
+)
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def int_row_sums(x: torch.Tensor, y: torch.Tensor, offset: int) -> torch.Tensor:
+    """The row sums of ``(acc - offset)`` in float32, ``acc`` an int8
+    matmul's int32 accumulator: a line reduction whose terms are integer
+    ops on the accumulator, converted to float only after them."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        acc = hl.zeros([tm, n], dtype=torch.int32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        out[tm] = (acc - offset).to(torch.float32).sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_beside_half_rows(
+    x: torch.Tensor, y: torch.Tensor, rows: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """exp of a K loop's accumulator, stored twice, beside its row sums in
+    half, which no line holds: no row value in registers, so no held one."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        acc = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, x[tile_m, tile_k], y[tile_k, :])
+        e = torch.exp(acc * 0.1)
+        out[tile_m, :] = e
+        out2[tile_m, :] = 2 * e
+        rows[tile_m] = acc.sum(1).to(torch.float16)
+    return out, out2
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_partner_sum(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two accumulators of one K loop, a = x @ y with its row sums in
+    registers and p = a + b stored twice: a value held over a's elements
+    that reads its partner b at each element."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, n], dtype=torch.float32)
+        b = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = torch.addmm(a, x[tile_m, tile_k], y[tile_k, :])
+            b = torch.addmm(b, x[tile_m, tile_k], z[tile_k, :])
+        rows[tile_m] = a.sum(-1)
+        p = a + b
+        out[tile_m, :] = p
+        out2[tile_m, :] = 2 * p
+    return out, out2, rows
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_sum_of_column_shift(
+    x: torch.Tensor, y: torch.Tensor, w: torch.Tensor
+) -> torch.Tensor:
+    """The row sums of ``acc * 0.5 + c``, ``c`` a column max of ``w`` staged
+    over the N block: a line reduction whose elements read a staged
+    vector."""
+    m, k = x.size()
+    _, n = y.size()
+    out = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m):
+        for tn in hl.tile(n, block_size=n):
+            acc = hl.zeros([tm, tn], dtype=torch.float32)
+            for tk in hl.tile(k):
+                acc = torch.addmm(acc, x[tm, tk], y[tk, tn])
+            c = torch.amax(w[:, tn].to(torch.float32), 0)
+            out[tm] = (acc * 0.5 + c[None, :]).sum(-1)
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def held_partner_relu(
+    x: torch.Tensor, y: torch.Tensor, z: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Two accumulators of one K loop, a = x @ y with its row sums in
+    registers and p = relu(b) held over b's elements, which the store of
+    a + 2 * p reads in a loop over a: a held value of a partner."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    out = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    out2 = torch.empty([m, n], dtype=torch.float32, device=x.device)
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    for tile_m in hl.tile(m):
+        a = hl.zeros([tile_m, n], dtype=torch.float32)
+        b = hl.zeros([tile_m, n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            a = torch.addmm(a, x[tile_m, tile_k], y[tile_k, :])
+            b = torch.addmm(b, x[tile_m, tile_k], z[tile_k, :])
+        rows[tile_m] = a.sum(-1)
+        p = torch.relu(b)
+        out[tile_m, :] = p
+        out2[tile_m, :] = a + p * 2
+    return out, out2, rows
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def row_and_column_sums(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row and column sums of ``acc * 0.5`` over 32-row tiles: the column
+    sum keeps the value in the Scalar layout, so its row sum can't be a
+    line."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    cols = torch.empty([m // 32, n], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m, block_size=32):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        d = acc * 0.5
+        rows[tm] = d.sum(-1)
+        cols[tm.id, :] = d.sum(0)
+    return rows, cols
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def centered_column_sums(
+    x: torch.Tensor, y: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Row sums of ``acc`` over 32-row tiles, and column sums of ``acc``
+    less them: the difference reads the row sum as a line, but its column
+    sum keeps it in the Scalar layout."""
+    m, k = x.size()
+    n = hl.specialize(y.size(1))
+    rows = torch.empty([m], dtype=torch.float32, device=x.device)
+    cols = torch.empty([m // 32, n], dtype=torch.float32, device=x.device)
+    for tm in hl.tile(m, block_size=32):
+        acc = hl.zeros([tm, n], dtype=torch.float32)
+        for tk in hl.tile(k):
+            acc = torch.addmm(acc, x[tm, tk], y[tk, :])
+        r = acc.sum(-1)
+        rows[tm] = r
+        cols[tm.id, :] = (acc - r[:, None]).sum(0)
+    return rows, cols
+
+
+def no_mpp_lines() -> mock._patch[mock.MagicMock]:
+    """A patch under which MPP plans keep row values in the Scalar layout,
+    as for ops whose layout keeps none in registers (``metal/mpp_lines.py``):
+    for tests of the Scalar layout's paths, which lines take over where a
+    layout keeps them.  A context manager, or ``start()`` and ``stop()``."""
+    from .._compiler.metal import fragment_lines
+
+    return mock.patch.object(fragment_lines, "has_row_reductions", return_value=False)
 
 
 def mpp_only(
