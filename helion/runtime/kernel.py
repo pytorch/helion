@@ -1015,11 +1015,12 @@ class PreparedMetadataSpecializationExtractor:
 @dataclasses.dataclass(frozen=True, eq=False)
 class _TensorDescriptorAlignmentExtractor:
     """Whether a host-descriptor tensor's base pointer meets its alignment
-    guard.  Prepared metadata guards do not cover base pointers, so this runs
-    on every call."""
+    guard on the input ``source``.  Prepared metadata guards do not cover base
+    pointers, so this runs on every call."""
 
     extract_tensor: Callable[[Sequence[object]], Hashable]
     requires_zero_storage_offset: bool
+    source: Source
 
     def __call__(self, args: Sequence[object]) -> Hashable:
         tensor = self.extract_tensor(args)
@@ -1034,6 +1035,13 @@ class _TensorDescriptorAlignmentExtractor:
         return _concrete_tensor_satisfies_alignment_guard(
             tensor, self.requires_zero_storage_offset
         )
+
+
+def _alignment_guard_key(extractor: object) -> tuple[Source, bool] | None:
+    """The ``tensor_descriptor_alignment_guards`` key an extractor checks."""
+    if isinstance(extractor, _TensorDescriptorAlignmentExtractor):
+        return extractor.source, extractor.requires_zero_storage_offset
+    return None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2745,6 +2753,31 @@ class Kernel(Generic[_R]):
                     self._fast_dispatch_schemas = {}
             return holds
 
+    def _unpublished_specializations(
+        self, bound_kernel: BoundKernel, signature: tuple[Hashable, ...]
+    ) -> list[Callable[[Sequence[object]], Hashable]]:
+        """A new binding's extractors that the signature's published key
+        lacks: runtime input facts its trace discovered, and alignment guards,
+        which differ between bindings of one signature (the key does not tell
+        views of one tensor from separate allocations)."""
+        pending = bound_kernel._pending_runtime_specialization_keys
+        published = self._specialize_extra.get(signature)
+        guards: set[tuple[Source, bool] | None] = set()
+        if published is not None and signature == bound_kernel._base_spec_key:
+            guards = set(bound_kernel.env.tensor_descriptor_alignment_guards)
+            guards -= {_alignment_guard_key(extractor) for extractor in published}
+        if not pending and not guards:
+            return []
+        return [
+            extractor
+            for extractor in bound_kernel._specialize_extra()
+            if _alignment_guard_key(extractor) in guards
+            or (
+                isinstance(extractor, _RuntimeInputSpecializationExtractor)
+                and extractor.specialization_key in pending
+            )
+        ]
+
     def _publish_guard_facts(
         self,
         bound_kernel: BoundKernel,
@@ -3351,17 +3384,14 @@ class Kernel(Generic[_R]):
                     # No nonce or growing cache: opaque identity decisions get
                     # a fresh unmanaged binding for this exact invocation.
                     return bound_kernel
-                if created and bound_kernel._pending_runtime_specialization_keys:
-                    extensions: list[Callable[[Sequence[object]], Hashable]] = [
-                        extractor
-                        for extractor in bound_kernel._specialize_extra()
-                        if isinstance(extractor, _RuntimeInputSpecializationExtractor)
-                        and extractor.specialization_key
-                        in bound_kernel._pending_runtime_specialization_keys
-                    ]
+                if created and (
+                    extensions := self._unpublished_specializations(
+                        bound_kernel, signature
+                    )
+                ):
                     # Publish only after construction succeeds. The existing
                     # extension path invalidates cached/prepared schemas and
-                    # evicts earlier bindings whose new facts are unknown.
+                    # evicts the signature's other bindings.
                     self._extend_bound_kernel_specializations(
                         bound_kernel, signature, extensions, args, creating=True
                     )
@@ -5824,7 +5854,9 @@ class BoundKernel(_AutotunableKernel, Generic[_R]):
             )
             if descriptor or prefetch:
                 extractors.append(
-                    _TensorDescriptorAlignmentExtractor(make_extractor(source), view)
+                    _TensorDescriptorAlignmentExtractor(
+                        make_extractor(source), view, source
+                    )
                 )
 
         for key, specialization in sorted(

@@ -3260,10 +3260,10 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             "x_offset": _storage_offset_is_zero_fact("x", params),
             "value": _Counted(operator.itemgetter(2)),
             "x_aligned": _TensorDescriptorAlignmentExtractor(
-                _Counted(operator.itemgetter(0)), False
+                _Counted(operator.itemgetter(0)), False, LocalSource("x")
             ),
             "y_aligned": _TensorDescriptorAlignmentExtractor(
-                operator.itemgetter(1), True
+                operator.itemgetter(1), True, LocalSource("y")
             ),
             "classifier": _RuntimeInputSpecializationExtractor(
                 (operator.itemgetter(0),),
@@ -3306,7 +3306,9 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         per_call = (
             _storage_offset_is_zero_fact("x", params),
             offset_equals_size_fact,
-            _TensorDescriptorAlignmentExtractor(operator.itemgetter(0), False),
+            _TensorDescriptorAlignmentExtractor(
+                operator.itemgetter(0), False, LocalSource("x")
+            ),
             operator.itemgetter(0),
             _RuntimeInputSpecializationExtractor(
                 (operator.itemgetter(0),), operator.itemgetter(0), frozenset()
@@ -3339,7 +3341,7 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
         )
         for requires_zero_storage_offset in (False, True):
             extractor = _TensorDescriptorAlignmentExtractor(
-                operator.itemgetter(0), requires_zero_storage_offset
+                operator.itemgetter(0), requires_zero_storage_offset, LocalSource("x")
             )
             for view in views:
                 result = extractor((view,))
@@ -3398,6 +3400,7 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             _TensorDescriptorAlignmentExtractor(
                 lambda values: values[0][0],  # type: ignore[index]
                 True,
+                LocalSource("x"),
             ),
         ]
         matrix = (
@@ -3811,7 +3814,7 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
             1e-5,
             [
                 PreparedMetadataSpecializationExtractor(size),
-                _TensorDescriptorAlignmentExtractor(extract, False),
+                _TensorDescriptorAlignmentExtractor(extract, False, LocalSource("x")),
                 default,
             ],
         )
@@ -3991,7 +3994,9 @@ class TestMemoizedFastDispatchKey(unittest.TestCase):
                     PreparedMetadataSpecializationExtractor(
                         lambda values: values[0].size(0)  # type: ignore[union-attr]
                     ),
-                    _TensorDescriptorAlignmentExtractor(operator.itemgetter(0), False),
+                    _TensorDescriptorAlignmentExtractor(
+                        operator.itemgetter(0), False, LocalSource("x")
+                    ),
                     operator.itemgetter(1),
                 ],
             )

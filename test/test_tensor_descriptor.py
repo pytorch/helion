@@ -864,6 +864,57 @@ class TestTensorDescriptor(RefEagerTestBase, TestCase):
             # A nonzero storage offset only matters without a direct source.
             self.assertIs(bounds[2], bounds[1] if view_input else bounds[0])
 
+    @skipIfRefEager("Test checks generated code and bound kernel specialization")
+    @skipUnlessTensorDescriptor("Tensor descriptor support is required")
+    @skipIfTileIR("TileIR loads views of inputs through pointers")
+    def test_later_binding_alignment_guards_join_the_dispatch_key(self):
+        """Bindings of one signature can key different alignment guards: the
+        key does not tell views of one tensor from separate allocations.  A
+        later binding's guards join the key, so a call that breaks one of them
+        rebinds instead of reusing that binding."""
+
+        @helion.kernel(
+            config=helion.Config(block_sizes=[16, 16], indexing="tensor_descriptor"),
+            static_shapes=False,
+        )
+        def add_views(x: torch.Tensor, a: torch.Tensor, b: torch.Tensor):
+            hl.specialize(x.size())
+            hl.specialize(x.stride())
+            hl.specialize(a.size())
+            hl.specialize(a.stride())
+            hl.specialize(b.size())
+            hl.specialize(b.stride())
+            va = a.view(a.size(0) * 2, a.size(1) // 2)
+            vb = b.view(b.size(0) * 2, b.size(1) // 2)
+            out = torch.empty_like(va)
+            for tile in hl.tile(va.size()):
+                out[tile] = va[tile] + vb[tile] + x[tile]
+            return out
+
+        def run(x, a, b) -> int:
+            code, result = code_and_output(add_views, (x, a, b))
+            torch.testing.assert_close(result, (a + b).view(64, 32) + x)
+            return code.count(get_tensor_descriptor_fn_name())
+
+        def misaligned(*size: int) -> torch.Tensor:
+            return torch.randn(32 * 64 + 1, device=DEVICE)[1:].view(*size)
+
+        weight = torch.randn(64, 64, device=DEVICE)
+        run(torch.randn(64, 32, device=DEVICE), weight[:32], weight[32:])
+        # Another key (``x`` misaligned): a binding whose views load through
+        # descriptors.
+        separate = (torch.randn(32, 64, device=DEVICE) for _ in range(2))
+        args = (misaligned(64, 32), *separate)
+        self.assertEqual(run(*args), 3)
+        bound = add_views.bind(args)
+        args = (
+            misaligned(64, 32),
+            misaligned(32, 64),
+            torch.randn(32, 64, device=DEVICE),
+        )
+        self.assertEqual(run(*args), 2)
+        self.assertIsNot(add_views.bind(args), bound)
+
     @skipUnlessHostTensorDescriptor("Host tensor descriptor support is required")
     def test_host_tensor_descriptor_dynamic_output_falls_back(self):
         @helion.kernel(
