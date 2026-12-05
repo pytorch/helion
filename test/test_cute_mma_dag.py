@@ -47,6 +47,10 @@ from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
 from helion._testing.cute_mma_dag import compiled_path_mark
 from helion._testing.cute_mma_dag_stored import bmm_stored
+from helion._testing.cute_mma_dag_views import pair_load_offsets
+from helion._testing.cute_mma_dag_views import seeded_grad_x
+from helion._testing.cute_mma_dag_views import transposed_gram_wy
+from helion._testing.cute_mma_dag_views import transposed_seed_fwd
 from helion.exc import BackendUnsupported
 from helion.exc import InvalidConfig
 import helion.language as hl
@@ -1070,6 +1074,32 @@ def test_renders_the_seeded_row_rescaled_forward() -> None:
     assert loop.count(f"{RT}.ldg_f32(") == 2
     assert "exp" in loop
     assert loop.index(f"{RT}.ldg_f32(") < loop.index(f"{RT}.mma_bf16(")
+
+
+def test_a_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    body = _kernel_body(
+        _source(transposed_seed_fwd(), _config(64, 64, warps=4, stages=2))
+    )
+    seed = body[: body.index("for md_i in cutlass.range(")]
+    # Each lane's 16 pairs of the h0 seed load singly, the second a column
+    # (128 bytes) on, not the next element (the next row's).
+    pairs = pair_load_offsets(seed)
+    assert len(pairs) == 16
+    assert all(hi - lo == 128 for lo, hi in pairs), pairs
+
+
+def test_a_gram_seed_over_transposed_storage_loads_each_pair_by_column() -> None:
+    # The carries ``A = -(beta * Akk[b])`` and ``T = eye + A`` evaluate
+    # their chain per element of the gram's pairs (``init_value``): over a
+    # transposed Akk each of the 2 x 16 pairs loads its second element a
+    # column (128 bytes) on.
+    body = _kernel_body(
+        _source(transposed_gram_wy(), _config(32, 64, warps=4, stages=2))
+    )
+    seed = body[: body.index("for md_i in cutlass.range(")]
+    pairs = pair_load_offsets(seed)
+    assert len(pairs) == 32
+    assert all(hi - lo == 128 for lo, hi in pairs), pairs
 
 
 def test_renders_the_scalar_decay_forward_with_an_inplace_operand_pass() -> None:
@@ -8279,33 +8309,6 @@ def test_anchored_wy_seeds_the_neumann_chain_from_the_loaded_gram() -> None:
     assert f"{RT}.mma_" not in seed
 
 
-def _tf32_se_block_bwd_dx(
-    grad_out: torch.Tensor, x: torch.Tensor, w: torch.Tensor, s: torch.Tensor
-) -> torch.Tensor:
-    """examples/se_block.py's ``se_block_bwd_dx`` before the example moved its
-    matmul operands to the input dtype: an fp32 (tf32) dot whose A operand is
-    the derived chain ``2 * g * x * s * (1 - s)`` over widened half tiles and
-    whose B is the widened transposed w tile, with the half-typed
-    ``acc += 2.0 * grad_out * s`` seeding the carry.  The subject of the tf32
-    derived-chain tests here, in the tcgen05 files and on the GPU."""
-    m, n = x.size()
-    grad_x = torch.empty([m, n], dtype=torch.float32, device=x.device)
-    for tile_m, tile_n in hl.tile([m, n]):
-        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
-        acc += 2.0 * grad_out[tile_m, tile_n] * s[tile_m, tile_n]
-        for tile_k in hl.tile(n):
-            grad_to_w = (
-                2.0
-                * grad_out[tile_m, tile_k].to(torch.float32)
-                * x[tile_m, tile_k].to(torch.float32)
-                * s[tile_m, tile_k].to(torch.float32)
-                * (1.0 - s[tile_m, tile_k].to(torch.float32))
-            )
-            acc += grad_to_w @ w[tile_n, tile_k].to(torch.float32).T
-        grad_x[tile_m, tile_n] = acc.to(x.dtype)
-    return grad_x
-
-
 def _tf32_se_block_bwd_dw(
     grad_out: torch.Tensor, x: torch.Tensor, s: torch.Tensor
 ) -> torch.Tensor:
@@ -8329,7 +8332,7 @@ def _tf32_se_block_bwd_dw(
 
 
 TF32_SE_BLOCK: dict[str, Callable[..., torch.Tensor]] = {
-    "se_block_bwd_dx": _tf32_se_block_bwd_dx,
+    "se_block_bwd_dx": seeded_grad_x,
     "se_block_bwd_dw": _tf32_se_block_bwd_dw,
 }
 
