@@ -257,6 +257,7 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     from .hoist_loop_invariant_recip import has_hoistable_fp32_divisions
     from .pair_lane_math import has_fp32_arithmetic
     from .pair_lane_math import has_pairable_exps_or_divisions
+    from .pipeline_inner_loads import has_row_packet_pairs
     from .predicated_element_loads import has_masked_gather_sites
     from .predicated_element_loads import has_window_taps
     from .share_row_invariant_operands import has_row_invariant_operands
@@ -310,6 +311,12 @@ def register_search_surface(device_ir: DeviceIR, config_spec: ConfigSpec) -> Non
     config_spec.cute_share_invariant_operand_sites = bool(
         config_spec.reduction_loops
     ) and has_row_invariant_operands(device_ir)
+    # A looped sweep reading two or more tensors: its other row packets can
+    # ride the load pipeline beside the first (``cute_pipeline_row_packets``),
+    # under a register cap that keeps the CTAs an SM holds.
+    config_spec.cute_pipeline_row_packet_sites = bool(
+        config_spec.reduction_loops
+    ) and has_row_packet_pairs(device_ir)
     # Exps (sigmoids lower through one), exact divisions or fp32 products,
     # sums and differences to pair over vector lanes in Blackwell's packed
     # fp32 instructions, or half-precision maxima to fold as half2 words;

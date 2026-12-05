@@ -93,15 +93,32 @@ from __future__ import annotations
 
 import ast
 import os
+from typing import TYPE_CHECKING
 
+import torch
+
+from ...language._tracing_ops import _host_tensor
+from ...language.memory_ops import load
 from ..ast_extension import expr_from_string
 from ..ast_extension import statement_from_string
+from ..device_ir import ReductionLoopGraphInfo
 from ._ast_pass_utils import _is_proven_relocatable_call
 from ._ast_pass_utils import assigned_name
 from ._ast_pass_utils import names_read
+from ._ast_pass_utils import tensor_roots_may_alias
+from .fuse_two_pass_loads import _tensor_arg_roots
+from .packet_access import call_write_roots
 from .packet_access import match_packet_access
+from .share_row_invariant_operands import _whole_slices
+
+if TYPE_CHECKING:
+    from collections.abc import Collection
+
+    from ..device_ir import DeviceIR
 
 _PIPE_COUNTER: list[int] = [0]
+# The modules a generated address names besides its tensors and names.
+_MODULE_NAMES = frozenset(("cute", "cutlass", "ir"))
 
 
 def _new_pipe_names() -> tuple[str, str]:
@@ -381,12 +398,97 @@ def _vec_load_is_self_guarded(load_rhs: ast.expr, lane_base_name: str) -> bool:
     )
 
 
+def _other_packets(
+    outer_loop: ast.For,
+    inner_loop: ast.For,
+    load_idx: int,
+    lane_base_name: str,
+    tensor_names: set[str] | None,
+    disjoint_pairs: Collection[frozenset[str]],
+    groups: dict[str, str],
+    constexprs: set[str],
+) -> list[ast.stmt]:
+    """The packet loads of the lane loop's body after its first, at
+    ``load_idx``, that the pipeline issues one stage ahead beside it: each a
+    single assignment ``NAME = cute.arch.load(<address>, VEC_TY)`` whose
+    address reads the lane base and otherwise only names that neither the
+    outer loop's body nor its lane loop assigns, so the next iteration's
+    address is known where the first packet's prefetch stands, and whose
+    tensor no write of the outer loop's body may touch (``call_write_roots``
+    over the kernel's tensor arguments, ``tensor_roots_may_alias``), so the
+    packet read a stage early holds the values the iteration would have
+    read, and whose address reads more than the lane base (a row index: a
+    packet of the lane's alone is every row's, and stays in L1).  An add +
+    LayerNorm's sweeps read its input and the residual a packet each per
+    trip: pipelining the input alone leaves every trip waiting on the
+    residual.  Their buffers cost registers, which
+    ``cute_pipeline_row_packets`` can cap.  None without the kernel's tensor
+    arguments (the knob off)."""
+    if tensor_names is None:
+        return []
+    inner_body = inner_loop.body
+    assigned = {groups.get(n, n) for n in _names_assigned(outer_loop)}
+    assigned.discard(groups.get(lane_base_name, lane_base_name))
+    writes: list[frozenset[str] | None] = []
+    for node in ast.walk(outer_loop):
+        if isinstance(node, ast.Call):
+            writes.append(
+                call_write_roots(node, lambda ptr: _tensor_arg_roots(ptr, tensor_names))
+            )
+        elif isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Subscript) and isinstance(
+                    target.value, ast.Name
+                ):
+                    if target.value.id in tensor_names:
+                        writes.append(frozenset((target.value.id,)))
+    defs: dict[str, int] = {}
+    for stmt in inner_body:
+        for name in _names_assigned(stmt):
+            defs[name] = defs.get(name, 0) + 1
+    others: list[ast.stmt] = []
+    for stmt in inner_body[load_idx + 1 :]:
+        name = assigned_name(stmt)
+        if (
+            name is None
+            or not isinstance(stmt, ast.Assign)
+            or not _is_vec_load_call(stmt.value)
+            or defs.get(name) != 1
+        ):
+            continue
+        reads = names_read(stmt.value)
+        if (
+            lane_base_name not in reads
+            or {groups.get(n, n) for n in reads - {lane_base_name}} & assigned
+        ):
+            continue
+        if not reads - {lane_base_name} - tensor_names - _MODULE_NAMES - constexprs:
+            # Its address is the lane's alone (a LayerNorm's weight or bias,
+            # read alike by every row of the CTA): the row's first trip
+            # leaves it in L1, and a register buffer a stage ahead costs
+            # more than its hits.
+            continue
+        roots = _tensor_arg_roots(stmt.value, tensor_names)
+        if any(
+            tensor_roots_may_alias(roots, written, disjoint_pairs)
+            for written in writes
+            if written != frozenset()
+        ):
+            continue
+        others.append(stmt)
+    return others
+
+
 def _try_pipeline_one_outer_loop(
     loop: ast.For,
     constexpr_values: dict[str, int] | None,
     outer_scope_names: set[str] | None = None,
     rename_groups: dict[str, str] | None = None,
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
+    tensor_names: set[str] | None = None,
+    disjoint_pairs: Collection[frozenset[str]] = (),
+    issued: list[str] | None = None,
 ) -> list[ast.stmt] | None:
     """Try to software-pipeline a single qualifying outer loop.
 
@@ -561,6 +663,20 @@ def _try_pipeline_one_outer_loop(
         ):
             return None
 
+    # The iteration's other packets that read the lane base: each is issued
+    # one stage ahead too (``_other_packets``), so that an iteration waits
+    # on none of its loads.
+    others = _other_packets(
+        outer_loop,
+        inner_loop,
+        load_idx,
+        lane_base_name,
+        tensor_names,
+        disjoint_pairs,
+        groups,
+        set(constexpr_values or ()),
+    )
+
     # Now: allocate pipeline shadow names and build the prologue.
     pipe_lane_base, pipe_load = _new_pipe_names()
 
@@ -585,6 +701,19 @@ def _try_pipeline_one_outer_loop(
         ),
         statement_from_string(f"{pipe_load} = {ast.unparse(prologue_load_rhs)}"),
     ]
+    # One shadow a packet: (its variable, its address over the lane base, its shadow).
+    other_pipes: list[tuple[str, ast.expr, str]] = []
+    for other in others:
+        other_name = assigned_name(other)
+        assert other_name is not None and isinstance(other, ast.Assign)
+        other_pipe = _new_pipe_names()[1]
+        other_pipes.append((other_name, other.value, other_pipe))
+        other_rhs = _NameRenamer(
+            {lane_base_name: ast.Name(id=pipe_lane_base, ctx=ast.Load())}
+        ).visit(_deep_copy_expr(other.value))
+        prologue.append(
+            statement_from_string(f"{other_pipe} = {ast.unparse(other_rhs)}")
+        )
 
     # Build the new inner-body prefix:
     #
@@ -609,7 +738,10 @@ def _try_pipeline_one_outer_loop(
     # the current (in-bounds) lane base, comparing against the range end,
     # which may be symbolic — the prefetched value is never consumed on the
     # final iteration, it just must not fault.
-    if _vec_load_is_self_guarded(load_rhs, lane_base_name):
+    if all(
+        _vec_load_is_self_guarded(rhs, lane_base_name)
+        for rhs in (load_rhs, *(rhs for _, rhs, _ in other_pipes))
+    ):
         prefetch_lane_base = statement_from_string(
             f"{pipe_lane_base} = {ast.unparse(next_lane_base_rhs)}"
         )
@@ -621,19 +753,41 @@ def _try_pipeline_one_outer_loop(
         )
     prefetch_load = statement_from_string(f"{pipe_load} = {ast.unparse(next_load_rhs)}")
 
+    other_snapshots = [
+        statement_from_string(f"{name} = {pipe}") for name, _, pipe in other_pipes
+    ]
+    other_prefetches = [
+        statement_from_string(
+            f"{pipe} = "
+            + ast.unparse(
+                _NameRenamer(
+                    {lane_base_name: ast.Name(id=pipe_lane_base, ctx=ast.Load())}
+                ).visit(_deep_copy_expr(rhs))
+            )
+        )
+        for _, rhs, pipe in other_pipes
+    ]
     new_inner_body: list[ast.stmt] = [
         snapshot_lane_base,
         snapshot_load,
+        *other_snapshots,
         prefetch_lane_base,
         prefetch_load,
+        *other_prefetches,
         # Chunk predicates read the snapshotted lane base, then the rest of
         # the original inner body (after the statements replaced by
         # snapshots).
         *predicate_stmts,
-        *inner_body[load_idx + 1 :],
+        *(
+            stmt
+            for stmt in inner_body[load_idx + 1 :]
+            if not any(stmt is other for other in others)
+        ),
     ]
 
     inner_loop.body = new_inner_body
+    if issued is not None:
+        issued.extend(name for name, _, _ in other_pipes)
 
     return [*prologue, outer_loop]
 
@@ -644,6 +798,9 @@ def _walk_and_pipeline(
     outer_scope_names: set[str] | None = None,
     rename_groups: dict[str, str] | None = None,
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
+    tensor_names: set[str] | None = None,
+    disjoint_pairs: Collection[frozenset[str]] = (),
+    issued: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Walk ``body`` recursively, attempting the pipeline transform on
     each top-level qualifying outer loop.  Returns a new body list.
@@ -677,6 +834,9 @@ def _walk_and_pipeline(
                 constexpr_values,
                 rename_groups=rename_groups,
                 dynamic_trip_counts=dynamic_trip_counts,
+                tensor_names=tensor_names,
+                disjoint_pairs=disjoint_pairs,
+                issued=issued,
             )
             new_body.append(stmt)
             continue
@@ -689,6 +849,9 @@ def _walk_and_pipeline(
                 local_visible,
                 rename_groups,
                 dynamic_trip_counts,
+                tensor_names,
+                disjoint_pairs,
+                issued,
             )
             if isinstance(stmt, (ast.For, ast.If)):
                 stmt.orelse = _walk_and_pipeline(
@@ -697,6 +860,9 @@ def _walk_and_pipeline(
                     local_visible,
                     rename_groups,
                     dynamic_trip_counts,
+                    tensor_names,
+                    disjoint_pairs,
+                    issued,
                 )
         if isinstance(stmt, ast.For):
             pipelined = _try_pipeline_one_outer_loop(
@@ -705,6 +871,9 @@ def _walk_and_pipeline(
                 local_visible,
                 rename_groups,
                 dynamic_trip_counts,
+                tensor_names,
+                disjoint_pairs,
+                issued,
             )
             if pipelined is not None:
                 new_body.extend(pipelined)
@@ -732,12 +901,47 @@ def _walk_and_pipeline(
     return new_body
 
 
+def has_row_packet_pairs(device_ir: DeviceIR) -> bool:
+    """Whether a looped sweep reads two or more tensors along its rows: a
+    reduction loop the roller builds (``ReductionLoopGraphInfo``) loading an
+    add + LayerNorm's input and residual.  An operand read by the reduction
+    dimension alone (``w[:]``, a LayerNorm's weight and bias) does not count:
+    its packet is every row's, which ``_other_packets`` leaves in place.
+    What offers ``cute_pipeline_row_packets``; structure only, so whether a
+    config rolls the sweep and its packets qualify is the pass's to find."""
+    loads = [
+        (info, node)
+        for info in device_ir.graphs
+        for node in info.graph.find_nodes(op="call_function", target=load)
+        if isinstance(node.args[0], torch.fx.Node)
+    ]
+    invariant = {
+        _loaded_tensor(node) for _, node in loads if _whole_slices(node.args[1])
+    }
+    sweeps: dict[int, set[object]] = {}
+    for info, node in loads:
+        tensor = _loaded_tensor(node)
+        if isinstance(info, ReductionLoopGraphInfo) and tensor not in invariant:
+            sweeps.setdefault(info.graph_id, set()).add(tensor)
+    return any(len(tensors) >= 2 for tensors in sweeps.values())
+
+
+def _loaded_tensor(node: torch.fx.Node) -> object:
+    """The host tensor an ``hl.load`` reads, named alike in every graph."""
+    tensor = node.args[0]
+    assert isinstance(tensor, torch.fx.Node)
+    return tensor.args[0] if tensor.target is _host_tensor else tensor.name
+
+
 def pipeline_inner_loads(
     body: list[ast.stmt],
     constexpr_values: dict[str, int] | None = None,
     rename_groups: dict[str, str] | None = None,
     *,
     dynamic_trip_counts: dict[str, tuple[int, str]] | None = None,
+    tensor_names: set[str] | None = None,
+    disjoint_pairs: Collection[frozenset[str]] = (),
+    issued: list[str] | None = None,
 ) -> list[ast.stmt]:
     """Apply the inner-load pipelining peephole to a kernel body.
 
@@ -758,6 +962,12 @@ def pipeline_inner_loads(
     this, the gate would mis-classify the softmax reduce sweep as
     having no loop-carried write and skip pipelining.
 
+    ``tensor_names`` (the kernel's tensor arguments, under
+    ``cute_pipeline_row_packets``) lets a loop's other row packets ride the
+    pipeline beside its first, but those of a tensor the loop may write
+    (``disjoint_pairs`` names the tensors proven apart) (``_other_packets``);
+    ``issued`` collects their variables.
+
     Returns the (possibly modified) body.  Safe to call on any kernel
     body — only rewrites when the strict pattern match succeeds.
 
@@ -777,4 +987,7 @@ def pipeline_inner_loads(
         constexpr_values,
         rename_groups=rename_groups,
         dynamic_trip_counts=dynamic_trip_counts,
+        tensor_names=tensor_names,
+        disjoint_pairs=disjoint_pairs,
+        issued=issued,
     )

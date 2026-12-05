@@ -52,6 +52,15 @@ STAGED_GRID_KEY = "cute_staged_projection_grid"
 DIRECT_INDEXED_PACKETS_KEY = "cute_direct_indexed_packets"
 STAGED_INDEXED_ROWS_KEY = "cute_staged_indexed_rows"
 ROW_DOT_KEY = "cute_warp_row_dot"
+# A looped sweep's other row packets issued a trip ahead beside its first
+# (``pipeline_inner_loads._other_packets``): ``True``, or a register count at
+# which ptxas then caps each thread (``--maxrregcount``), so the CTAs an SM
+# holds stay what they were without the packets' buffers.  An add + LayerNorm
+# of 32768 x 192 bf16 elements on 64-thread CTAs (16 rows of 4 lanes) ran
+# 8.26 us with the first packet ahead (72 registers, 14 CTAs an SM), 9.62 with
+# both (78 registers, 12) and 7.95 with both under 72 registers.
+PIPELINE_ROW_PACKETS_KEY = "cute_pipeline_row_packets"
+PIPELINE_ROW_PACKET_CHOICES: tuple[bool | int, ...] = (False, True, 64, 72, 80)
 
 # -- recurrence / scan / top-k families (keys owned by their emitters) --------
 CUTE_CHUNK_RECURRENCE_DV_PARTITIONS_KEY = "cute_chunk_recurrence_dv_partitions"
@@ -253,6 +262,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_scratch_forwarding",
     "cute_share_invariant_operands",
     "cute_pair_lane_math",
+    PIPELINE_ROW_PACKETS_KEY,
     "cute_lane_unroll",
     "cute_unpadded_rows",
     "cute_bool_byte_packets",

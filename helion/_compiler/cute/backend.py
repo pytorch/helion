@@ -3118,6 +3118,7 @@ class CuteBackend(Backend):
         # (``tcgen05_fallback_cluster``).
         outline_fallback_cluster_bodies(fn, fn_def, prefix)
         launch_attributes.project_launch_block(fn)
+        launch_attributes.cap_pipelined_row_packets(fn)
         if fn.config.get(SELECTION_HANDOFF_KEY):
             from .selection_handoff import install as install_selection_handoff
 
@@ -5467,6 +5468,10 @@ class CuteBackend(Backend):
                         f"{TCGEN05_TVM_FFI_LAUNCH_CONFIG_KEY}=True requires "
                         "tcgen05 CuTe lowering",
                     )
+            # ``cute_pipeline_row_packets``' register cap joins these after the
+            # device passes, if they issue a row packet ahead
+            # (``launch_attributes.cap_pipelined_row_packets``).
+            device_function.cute_state.lanes.launch_ptxas_options = tuple(ptxas_options)
             compile_options = config_compile_options(
                 config, ptxas_options=ptxas_options
             )
