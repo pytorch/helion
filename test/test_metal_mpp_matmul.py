@@ -6455,11 +6455,16 @@ class TestMppConversionRejects(_MppCase):
         """An element loop that would read a thread's own element of a
         materialization raises, here with each planner rule that prevents it
         patched out: the input half of the pruning fixpoint, and the rule that
-        a value the op updates in place is never recomputable."""
+        a value the op updates in place is never recomputable.  ``mixed_prune``
+        keeps its row sum in the Scalar layout (``no_mpp_lines``): on MPP lines
+        the sum reads ``d1`` from registers and materializes nothing."""
         y = torch.randn(72, 48, device=DEVICE, dtype=torch.float16)
         msg = "this thread's own element of a materialized MPP result"
         s = torch.zeros(48, device=DEVICE)
-        with patch.object(mpp_matmul, "_inputs_kept", return_value=True):
+        with (
+            patch.object(mpp_matmul, "_inputs_kept", return_value=True),
+            no_mpp_lines(),
+        ):
             self._rejects(mixed_prune, (self.x, y, s), ROWS[0], msg)
         with patch.object(
             mpp_matmul.Recomputable, "_updated_in_place", return_value=False
