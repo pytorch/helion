@@ -609,8 +609,12 @@ these labelled lines.
   a worklist whose plan names the type of its layout
   (`device_layout_dtype`), whose launch on a layout of any other type is
   refused by name: a worklist that stores a program of its accumulator
-  (`grouped_worklist_program`; behind the launch's guard it names none
-  and is held to the bound layout of every read, as above), a worklist
+  (`grouped_worklist_program`; behind the launch's guard of a caller's
+  output, which borrows the output's descriptor, it names none and is
+  held to the bound layout of every read, as above; behind the guard of
+  the program's stored tensors alone
+  (`cute_mma._guarded_program_buffers`), which holds the layout of no
+  read, it names the type), a worklist
   whose rows are placed through a table (`grouped_row_placement`), a
   worklist whose weights are read through a permuted view of their rows
   (behind the launch's guard of a caller's output it is held to the

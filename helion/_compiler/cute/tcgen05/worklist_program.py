@@ -109,6 +109,12 @@ GROUPED_WORKLIST_PROGRAM_WARP_GROUPS = 1
 # And for the form of the lanes' subtile loop
 # (``tcgen05_worklist_program_subtiles``: unrolled or looped).
 GROUPED_WORKLIST_PROGRAM_SUBTILES = 1
+# And for the panel of column tiles of an M,N worklist whose program stores
+# into callers' tensors (a destination, a window of a flat buffer): the
+# launch guard keeps them apart from what the launch loads, and a config may
+# then name the panel (``tcgen05_l2_swizzle_size``) and, with the panel, the
+# mixed order of its row tiles (``tcgen05_grouped_mixed_rows``).
+GROUPED_WORKLIST_GUARDED_PROGRAM = 1
 
 Offsets = tuple[tuple[int, int], ...]
 # What a binding keeps of one tile: the plans of its stores, or the decline.

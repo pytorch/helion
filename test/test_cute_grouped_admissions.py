@@ -1803,7 +1803,8 @@ PLACED_STORE = "_helion_tc_place"
 # are refusals.
 PROGRAM: dict[str, tuple[str, ...]] = {
     # One store, into a caller's output: the launch guard of that output
-    # stands in front of the immutable descriptors, as for a plain worklist.
+    # stands in front of the immutable descriptors, as for a plain worklist,
+    # and of a named panel.
     "one store": (
         "offered",
         "explicit",
@@ -1813,10 +1814,12 @@ PROGRAM: dict[str, tuple[str, ...]] = {
         "seeded",
         "seeded",
         "seeded",
-        "panel",
-        "panel",
+        "explicit",
+        "explicit",
     ),
-    # Two destinations: no guard covers both.
+    # Two destinations: the guard of an output descriptor covers one, so the
+    # immutable descriptors are refused. The guard of a program's callers'
+    # tensors covers both, for a named panel.
     "two stores": (
         "offered",
         "explicit",
@@ -1826,8 +1829,8 @@ PROGRAM: dict[str, tuple[str, ...]] = {
         "seeded",
         "one",
         "pure",
-        "panel",
-        "panel",
+        "explicit",
+        "explicit",
     ),
 }
 
@@ -3516,8 +3519,9 @@ def test_a_program_takes_the_admissions_its_destinations_allow(
     names the deep N,M ring or the M,N worklist with immutable A stores the
     program too. With a second destination the guarded worklists are refused
     where they are compiled. ``retire_idle`` and the D shift are refused when
-    they are normalized, for either, and so is a named panel: no store of
-    these programs goes into storage the kernel allocates."""
+    they are normalized, for either. A named panel, with its rows mixed or
+    not, is a config a caller names for either: the stores of these programs
+    go into callers' tensors, which hold the panel behind the launch guard."""
     with _model(model):
         bound = _program_bound(name, model)
         spec = bound.config_spec
@@ -3532,6 +3536,8 @@ def test_a_program_takes_the_admissions_its_destinations_allow(
                 assert cell != "offered" or all(carried), admission
                 code = bound.to_code(spec.normalized_config(config))
                 assert _is_worklist(code) and wp.WORKLIST_PROGRAM in code, admission
+                if admission in ("M,N panel", "mixed rows"):
+                    assert _guarded(code), admission
                 continue
             assert not any(carried), admission
             error, pattern = REFUSALS[cell]

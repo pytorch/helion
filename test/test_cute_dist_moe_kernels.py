@@ -128,13 +128,6 @@ SLOW = {
 }
 
 
-# The measured configuration of this one asks for the M,N worklist panel of
-# a program that stores into callers' tensors, which "[cutedsl] Let a
-# program into callers' tensors name an M,N panel behind the guard" adds;
-# until then the config is refused (InvalidConfig).
-NEEDS_MN_PANEL = {
-    "helion_bf16_gather_project._gather_project_gated_arena",
-}
 # The measured configuration of this one sets ``cute_masked_packets``, which
 # "[cutedsl] Condition each lane's packet on its own mask" adds; until then the
 # config key is refused (InvalidConfig).
@@ -145,14 +138,6 @@ def _marks(case: dict) -> list[pytest.MarkDecorator]:
     marks = []
     if case["id"] in SLOW:
         marks.append(pytest.mark.slow)
-    if case["id"] in NEEDS_MN_PANEL:
-        marks.append(
-            pytest.mark.xfail(
-                reason="the measured config asks for an M,N panel behind the guard",
-                raises=helion.exc.InvalidConfig,
-                strict=True,
-            )
-        )
     if case["id"] in NEEDS_MASKED_PACKETS:
         marks.append(
             pytest.mark.xfail(
