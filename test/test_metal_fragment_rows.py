@@ -14,6 +14,8 @@ from helion import exc
 from helion._testing import TestCase
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
+from helion._testing.metal_fragment import affine_args
+from helion._testing.metal_fragment import affine_mm_f16
 from helion._testing.metal_fragment import fragment_config
 from helion._testing.metal_fragment import k_from_16
 from helion._testing.metal_fragment import nvfp4_cpu_args
@@ -154,6 +156,46 @@ class TestFragmentRows(TestCase):
                 msl = render_msl(nvfp4_rows, args, config)
                 self.assertNotIn("_clamped_", msl)
                 self.assertNotRegex(msl, r"\? \(offset_\d+ \+ _e_[mn]\) : offset_\d+\)")
+
+    def test_whole_masks(self) -> None:
+        """A computed operand's N and K tile masks over loops whose every tile
+        is whole hold at every element, which builds them true, with no
+        clamp, and its loads drop them, plain loads that a K loop loading a
+        tile ahead issues early; a tail keeps its dim's comparison, clamp
+        and load mask: a 4-bit weight at N = 128 and K = 512 in tiles of 64
+        and 32, N = 96 (a tail of 32) and K = 544 in tiles of 64 (a tail of
+        32), and the first at ``range_num_stages=2``."""
+        for n, k, blocks, n_whole, k_whole in (
+            (128, 512, [32, 64, 32], True, True),
+            (96, 512, [32, 64, 32], False, True),
+            (128, 544, [32, 64, 64], True, False),
+        ):
+            with self.subTest(n=n, k=k):
+                msl = render_msl(
+                    affine_mm_f16, affine_args(4, 32, 32, n, k), fragment_config(blocks)
+                )
+                # The K loop's elements, before its first MMA (the stores
+                # after the loop keep their masks).
+                start = msl.index("for (int offset_2")
+                loop = msl[start : msl.index("simdgroup_multiply_accumulate(", start)]
+                self.assertEqual("auto mask_1 = true;" in loop, n_whole)
+                self.assertEqual(f"(indices_1 < {n})" in loop, not n_whole)
+                self.assertEqual("_clamped_indices_1" in loop, not n_whole)
+                self.assertEqual("auto mask_2 = true;" in loop, k_whole)
+                self.assertEqual(f"(indices_2 < {k})" in loop, not k_whole)
+                # A load keeps the masks that don't hold; an N tail's is
+                # clamped instead (``clamp_past_end``).
+                self.assertEqual("_helion_masked(" in loop, not k_whole)
+        # Over whole tiles the weight's loads are plain, so a K loop that
+        # loads a tile ahead issues them a tile early too, as it does x.
+        msl = render_msl(
+            affine_mm_f16,
+            affine_args(4, 32, 32, 128, 512),
+            fragment_config([32, 64, 32], range_num_stages=[2]),
+        )
+        for tensor in ("w", "scales", "biases", "x"):
+            self.assertRegex(msl, rf"auto _early_\d+_next = {tensor}\[")
+            self.assertRegex(msl, rf"    _early_\d+_next = {tensor}\[.*offset_2")
 
     def test_computed(self) -> None:
         """Computed operands (fp32 cast to half) read a row past M's end, or
