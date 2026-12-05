@@ -852,6 +852,29 @@ def test_glm5_3_derived_config(name: str, tokens: int, world: int) -> None:
         assert ring == expected, ring ^ expected
 
 
+@_needs_gluon
+@pytest.mark.parametrize("world", [4, 8])
+def test_glm5_3_attn_out_dense(world: int) -> None:
+    """The dense layers' attention output (``route=False``): no router fold,
+    routing or NVFP4 input, so its ring streams W_UV and o_proj with their
+    activations only and its config drops the fold's K block sizes."""
+    name = "glm5_3_attn_out_tp4"
+    module = importlib.import_module(f"pretuned_kernels.megakernels.glm5_3_tp4.{name}")
+    with _modelled_ranks(world) as group:
+        args = (*_glm5_3_args(name, group.group_name, 6, world), False)
+        bound = module.glm5_3_attn_out_tp4.bind(args)
+        config = module.mk_config(bound)
+    ring = {
+        f.tensor_name
+        for f in bound.config_spec.memory_op_facts
+        if f.kind == "load"
+        and config["indexing"][f.indexing_index] == "tensor_descriptor"
+    }
+    fold = {"router_chunks", "attn_v", "residual_rows"}
+    expected = {*module.RING_LOADS, *module.GATHER_LOADS} - fold
+    assert ring == expected, ring ^ expected
+
+
 # The GLM-5.3 Flash TP4 kernels (``glm5_3_flash_tp4/``) bound at their served
 # windows (the target's verify window, the MTP draft's decode step and, for the
 # eh, its extend), with final and raw mHC combs where the kernel folds the layer
