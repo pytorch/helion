@@ -24,6 +24,7 @@ from ...._compiler.cute.grouped_row_union import (
 )
 from ...._compiler.cute.strategies import tcgen05_default_epilogue_tile_expr
 from ...._compiler.cute.strategies import tcgen05_explicit_d_store_tile_expr
+from ...._compiler.cute.strategies import tcgen05_explicit_epilogue_tile_expr
 from ...._compiler.cute.strategies import tcgen05_smem_layout_expr
 from ...._compiler.cute.strategies import tcgen05_smem_stage_expr
 from ...._compiler.cute.tcgen05_constants import (
@@ -282,12 +283,18 @@ def emit_aux_tma(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
         # that subtile in its own element type. Without this a bf16
         # residual of an FP32 output got a (128, 64) box beside the
         # kernel's (128, 32) stage and wrote past its ring (illegal
-        # address).
-        epi_tile_raw_expr=tcgen05_default_epilogue_tile_expr(
-            bm,
-            bn,
-            str(plan["epi_dtype"]),
-            c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
+        # address). A plan that took an explicit subtile names it
+        # (``epi_tile``): the default (128, 64) box beside a (128, 32) stage
+        # would overrun the ring the same way.
+        epi_tile_raw_expr=(
+            tcgen05_explicit_epilogue_tile_expr(*cast("list[int]", plan["epi_tile"]))
+            if "epi_tile" in plan
+            else tcgen05_default_epilogue_tile_expr(
+                bm,
+                bn,
+                str(plan["epi_dtype"]),
+                c_layout="cutlass.utils.layout.LayoutEnum.ROW_MAJOR",
+            )
         ),
     )
 

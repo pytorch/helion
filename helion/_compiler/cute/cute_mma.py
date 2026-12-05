@@ -15067,6 +15067,54 @@ def _emit_mma_pipeline(
             tcgen05_explicit_epi_tile_m = 128
             tcgen05_explicit_epi_tile_n = 32
             tcgen05_explicit_d_store_box_n = 32
+        # Whether the epilogue's staged operands (if any) can take an explicit
+        # subtile: the epilogue-issued ring (``epi_tma``) stages the plan's
+        # epilogue tile and its TMA box follows the wrapper plan's
+        # ``epi_tile``; the producer-warp ring (``tma``, C-input warps) stages
+        # the default subtile.
+        tcgen05_staged_aux_takes_explicit_subtile = (
+            not c_input_aux_tensor_descriptors_value
+            or (
+                tcgen05_warp_spec.c_input_warps == 0
+                and plan.knobs.aux_load_mode != TCGEN05_AUX_LOAD_MODE_TMA
+            )
+        )
+        # A 16-bit epilogue of the CTA pair that reads two or more auxiliary
+        # operands (a bias row and a residual,
+        # ``(acc + bias[tile_n] + res[tile]).to(bf16)``) keeps the FP32
+        # accumulator subtile, each operand's subtile and the packed output
+        # live at once. At the default (128, 64) subtile ptxas spills: bf16
+        # 16384x768x3072 on the 256x256 pair with the epilogue-issued
+        # residual ring executes 123K local loads and 49K local stores per
+        # launch (4.6K local loads with the residual alone) and runs 54.2 us
+        # against 50.5 for the residual alone. The (128, 32) subtile runs it
+        # in 51.2 us (16384x768x768: 25.1 -> 23.0 us). The operands' rings and
+        # TMA boxes follow the subtile (``tcgen05_aux_tma``'s ``epi_tile``).
+        tcgen05_multi_aux_subtile = (
+            not tcgen05_explicit_epi_tile_configured
+            and not tcgen05_promoted_rowvec_subtile
+            and not plan.tcgen05_nm_orientation
+            and plan.row_union_plan is None
+            and plan.tcgen05_grouped_plan is None
+            and plan.tcgen05_use_tma_store_epilogue
+            # the measured family: whole tiles of a row-major output on the pair
+            and plan.tcgen05_static_output_tiles
+            and not plan.output_column_major
+            and plan.tcgen05_is_two_cta
+            and len(aux_tensor_descriptors_value) >= 2
+            and tcgen05_staged_aux_takes_explicit_subtile
+            and plan.epi_elem_dtype_str in ("cutlass.Float16", "cutlass.BFloat16")
+            and tcgen05_explicit_epilogue_tile_supported(
+                is_two_cta=plan.tcgen05_is_two_cta,
+                bm=plan.tcgen05_mma_bm,
+                bn=plan.tcgen05_mma_bn,
+                tile_shape=(128, 32, 32),
+            )
+        )
+        if tcgen05_multi_aux_subtile:
+            tcgen05_explicit_epi_tile_m = 128
+            tcgen05_explicit_epi_tile_n = 32
+            tcgen05_explicit_d_store_box_n = 32
         # Plain 16-bit epilogues (no auxiliary GMEM operand: the accumulator
         # is converted and stored once, static full tiles) take the same
         # (128, 32) subtile on the two-CTA 256-wide tile (and the aligned-N
@@ -15079,8 +15127,9 @@ def _emit_mma_pipeline(
         # subtile alone, 28.1 with the no-unroll loop as well (cuBLAS 27.0);
         # bmm 16x512x768x1024 (2 tiles per pair) 17.15 -> 16.96; plain
         # 2048x4096x2048 (one tile per pair) 26.8 -> 26.4, within noise. A
-        # configured tile wins, aux epilogues keep the promoted rule above,
-        # and narrower tiles already take (128, 32) from the default rule.
+        # configured tile wins, aux epilogues keep the promoted and
+        # multi-operand rules above, and narrower tiles already take
+        # (128, 32) from the default rule.
         # One 16-bit output through the pair's role-local TMA-store epilogue,
         # no auxiliary operand and no configured or promoted subtile; over a
         # row-major output, the stores the plain narrow and odd-width rules
@@ -15301,7 +15350,9 @@ def _emit_mma_pipeline(
             tcgen05_explicit_epi_tile_m = tcgen05_radix_store_subtile_m
             tcgen05_explicit_epi_tile_n = TCGEN05_RADIX_STORE_BOX_N
             tcgen05_explicit_d_store_box_n = TCGEN05_RADIX_STORE_BOX_N
-        # Both narrow subtiles also take the explicit-store family's no-unroll
+        # (The multi-operand subtile above keeps the unrolled K loop; it was
+        # measured that way.) Both narrow subtiles also take the explicit-store
+        # family's no-unroll
         # K loop (``cutlass.range(..., unroll=1)`` on the TMA and MMA warps,
         # ``tcgen05_use_nounroll_k_loop`` below), decided here by name rather
         # than inherited from the tile values. Same-process A/B under flushed
@@ -15333,11 +15384,7 @@ def _emit_mma_pipeline(
             plan.tcgen05_nm_orientation
             and explicit_epi_tile_shape == nm_default_store_shape
         )
-        explicit_epi_aux_supported = not c_input_aux_tensor_descriptors_value or (
-            tcgen05_warp_spec.c_input_warps == 0
-            and plan.knobs.aux_load_mode
-            not in (TCGEN05_AUX_LOAD_MODE_TMA, TCGEN05_AUX_LOAD_MODE_EPI_TMA)
-        )
+        explicit_epi_aux_supported = tcgen05_staged_aux_takes_explicit_subtile
         explicit_epi_tile_supported = (
             tcgen05_explicit_epilogue_tile_supported(
                 is_two_cta=plan.tcgen05_is_two_cta,
@@ -17128,6 +17175,19 @@ def _emit_mma_pipeline(
                         "c_name": aux_tensor_name,
                         "bm": plan.bm,
                         "bn": plan.bn,
+                        # the explicit subtile the ring stages, whenever the
+                        # plan took one (``tcgen05_multi_aux_subtile``)
+                        **(
+                            {
+                                "epi_tile": [
+                                    tcgen05_explicit_epi_tile_m,
+                                    tcgen05_explicit_epi_tile_n,
+                                ]
+                            }
+                            if tcgen05_explicit_epi_tile_m is not None
+                            and tcgen05_explicit_epi_tile_n is not None
+                            else {}
+                        ),
                         "stage_count": epi_tma_stage_count,
                         "input_dtype": aux_dtype_str,
                         "epi_dtype": plan.epi_elem_dtype_str,

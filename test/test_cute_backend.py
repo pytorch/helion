@@ -58,6 +58,8 @@ from helion._testing import onlyBackends
 from helion._testing import patch_cute_mma_support
 from helion._testing import skipUnlessCuteAvailable
 from helion._testing.cute_aux import cpu_codegen
+from helion._testing.cute_aux import two_residual_aux
+from helion._testing.cute_dense_tcgen05 import bias_residual_mm_into
 from helion._testing.cute_dense_tcgen05 import matmul_colvec_transposed
 from helion._testing.cute_dense_tcgen05 import matmul_residual_transposed
 from helion.autotuner.config_fragment import EnumFragment
@@ -14624,6 +14626,71 @@ class TestCuteBackend(TestCase):
                 )
                 self.assertIn("COL_MAJOR", code)
                 torch.testing.assert_close(out.float(), ref, atol=0.5, rtol=1e-2)
+
+    def test_matmul_mma_tcgen05_bias_residual_takes_the_narrow_subtile(
+        self,
+    ) -> None:
+        # A bias row and a residual (and two residuals) on the 256x256 CTA
+        # pair take the (128, 32) epilogue subtile; with the epilogue-issued
+        # ring its stages and TMA box follow the subtile, which a (128, 64)
+        # box beside the (128, 32) stage would overrun.
+        support = get_cute_mma_support()
+        if not support.tcgen05_f16bf16:
+            self.skipTest("tcgen05 F16/BF16 MMA is not supported on this machine")
+        torch.manual_seed(0)
+        m, n, k = 1024, 768, 512
+        a = torch.randn(m, k, device=DEVICE, dtype=torch.bfloat16)
+        b = (torch.randn(n, k, device=DEVICE) / k**0.5).to(torch.bfloat16).t()
+        bias = torch.randn(n, device=DEVICE, dtype=torch.bfloat16)
+        residual = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        other = torch.randn(m, n, device=DEVICE, dtype=torch.bfloat16)
+        pair = {
+            "block_sizes": [256, 256, 64],
+            "tcgen05_cluster_m": 2,
+            "pid_type": "persistent_blocked",
+            "tcgen05_persistence_model": "static_persistent",
+            "tcgen05_ab_stages": 5,
+            "tcgen05_c_stages": 2,
+        }
+        exact = a.float() @ b.float()
+        for aux_mode in ("epi_tma", "simt"):
+            with self.subTest(kernel="bias_residual", aux_mode=aux_mode):
+                out = torch.empty_like(residual)
+                code, _ = code_and_output(
+                    bias_residual_mm_into,
+                    (a, b, bias, residual, out),
+                    **pair,
+                    tcgen05_aux_load_mode=aux_mode,
+                )
+                self.assertIn(
+                    "tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(32))",
+                    code,
+                )
+                torch.testing.assert_close(
+                    out.float(),
+                    exact + bias.float() + residual.float(),
+                    atol=0.125,
+                    rtol=1e-2,
+                )
+        with self.subTest(kernel="two_residuals"):
+            # (two rings: the SMEM model prices them at the default subtile,
+            # so four AB stages)
+            code, out = code_and_output(
+                two_residual_aux,
+                (a, b, residual, other),
+                **{**pair, "tcgen05_ab_stages": 4},
+                tcgen05_aux_load_mode="epi_tma",
+            )
+            self.assertIn(
+                "tcgen05_epi_tile = (cute.make_layout(128), cute.make_layout(32))",
+                code,
+            )
+            torch.testing.assert_close(
+                out.float(),
+                exact + residual.float() + other.float(),
+                atol=0.125,
+                rtol=1e-2,
+            )
 
     def test_matmul_mma_tcgen05_bf16_hoisted_residual_m_major_store(self) -> None:
         # The whole-fragment hoist of an exact-shape residual under an
