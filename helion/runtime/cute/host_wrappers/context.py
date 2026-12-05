@@ -155,6 +155,51 @@ class HostWrapperContext:
         assert all(extent > 0 and step > 0 for extent, step in modes)
         return modes
 
+    def plan_optional_flat_matrix(self, key: str) -> tuple[int, int, int] | None:
+        """``(features, rows, pitch)`` of a matrix stored as rows of a flat
+        buffer; every value is a positive int."""
+        value = self.plan.get(key)
+        if value is None:
+            return None
+        assert isinstance(value, (list, tuple)) and len(value) == 3
+        assert all(type(item) is int and item > 0 for item in value)
+        features, rows, pitch = (int(item) for item in value)
+        assert pitch >= features
+        return features, rows, pitch
+
+    def append_flat_matrix_view(
+        self, name: str, arg_idx: int, matrix: tuple[int, int, int]
+    ) -> None:
+        """The feature-major ``(features, rows)`` view of a rank-1 argument
+        that holds rows of ``pitch`` elements."""
+        features, rows, pitch = matrix
+        self.body.append(
+            f"    {name} = cute.make_tensor("
+            f"arg{arg_idx}.iterator, "
+            f"layout=cute.make_layout(({features}, {rows}), stride=(1, {pitch})))"
+        )
+
+    def append_flat_matrix_coordinates(
+        self, name: str, matrix: tuple[int, int, int]
+    ) -> None:
+        """The coordinate tensor of a flat matrix view of one row, with its
+        row mode.
+
+        A mode that is statically one element disappears from the coordinate
+        tensor CuTe makes beside a descriptor, although the descriptor and
+        its tile keep both modes (``block_scaled_runtime`` restores its own
+        the same way), and a kernel that offsets the row coordinate per tile
+        would then offset nothing.  Only the coordinate domain is rebuilt:
+        the descriptor is still the one of the view."""
+        features, rows, _pitch = matrix
+        if rows != 1:
+            return
+        self.body.append(
+            f"    {name} = cute.make_tensor((0, 0), "
+            f"cute.make_layout(({features}, 2), stride=("
+            "cute.ScaledBasis(1, mode=[0]), cute.ScaledBasis(1, mode=[1]))))"
+        )
+
     @staticmethod
     def require_positive_int(value: int | None, name: str) -> int:
         assert type(value) is int, name

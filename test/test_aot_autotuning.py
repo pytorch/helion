@@ -1159,12 +1159,18 @@ def test_aot_cache_canonicalizes_defaults_for_compile_get(
         ),
         # The spec of a binding whose kernel has the AOT cache by default.
         config_spec=SimpleNamespace(
-            cute_flash_search_enabled=False, unversioned_aot_code=True
+            cute_flash_search_enabled=False,
+            unversioned_aot_code=True,
+            # A backend that leaves no config to the caller.
+            backend=SimpleNamespace(
+                config_is_left_to_the_caller=lambda spec, config: False
+            ),
         ),
         is_cacheable=lambda: True,
     )
     autotuner = SimpleNamespace(
         kernel=bound_kernel,
+        config_spec=bound_kernel.config_spec,
         settings=bound_kernel.settings,
         args=(tensor,),
         _benchmark_provider_cls=LocalBenchmarkProvider,
@@ -1294,6 +1300,7 @@ def _standalone_cache() -> AOTAutotuneCache:
     cache = object.__new__(AOTAutotuneCache)
     # These legacy fixtures use a mocked code generator with no backend restrictions.
     cache._validate_bundle = Mock()
+    cache._left_to_the_tuner = lambda config: config
     return cache
 
 

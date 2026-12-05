@@ -190,6 +190,7 @@ def test_native_seed_screen_matches_generator_registry() -> None:
         "split_k_cluster": {"cute_split_k_schedule": "cluster8_k4"},
         "split_k_workspace": {"cute_split_k_workspace": True},
         "compact_carry_rows": {COMPACT_ROWS_KEY: True},
+        "ragged_k_gemm": {"cute_ragged_k_gemm": True},
     }
     assert set(witnesses) == {g.name for g in KERNEL_GENERATORS} - {
         # These generators require an actual bound source/dependency proof,

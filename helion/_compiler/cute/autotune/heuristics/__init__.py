@@ -206,6 +206,8 @@ from .cute_packed_operand import register_packed_operand_coverage
 from .cute_privatize_atomics import CutePrivatizeAtomicsHeuristic
 from .cute_radix_selection import CuteRadixSelectionHeuristic
 from .cute_radix_selection import register_radix_selection_coverage
+from .cute_ragged_k_gemm import CuteRaggedKGemmHeuristic
+from .cute_ragged_k_gemm import register_ragged_k_coverage
 from .cute_register_chain import CuteRegisterChainHeuristic
 from .cute_register_runs import CuteRegisterRunsHeuristic
 from .cute_register_runs import register_run_seed_configs
@@ -367,6 +369,7 @@ _CUTE_HEURISTIC_CLASSES: tuple[AutotunerHeuristicType, ...] = (
     CuteLaneCarryRowHeuristic,
     CuteSegmentRootRowHeuristic,
     CuteRowRunsHeuristic,
+    CuteRaggedKGemmHeuristic,
 )
 
 
@@ -1069,6 +1072,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_epi_warp_groups_coverage(env, device_ir)
     register_l2_row_swizzle_coverage(env, device_ir)
     register_materialized_pdl_coverage(env, device_ir)
+    register_ragged_k_coverage(env, device_ir)
     configs = grouped_full_coverage_configs(env, device_ir)
     deep_configs = grouped_full_coverage_configs(env, device_ir, block_k=128)
     if not configs:

@@ -310,6 +310,16 @@ KERNEL_GENERATORS: tuple[KernelGenerator, ...] = (
         ),
     ),
     KernelGenerator(
+        "ragged_k_gemm",
+        applies=lambda func, config, transforms: bool(
+            config.get("cute_ragged_k_gemm", False)
+        ),
+        generate=_plain_generator("ragged_k_gemm_codegen", "generate_ragged_k_gemm"),
+        transform_policy=_complete_kernel_only(
+            "ragged-K grouped GEMM requires complete ordinary codegen"
+        ),
+    ),
+    KernelGenerator(
         "split_k_workspace",
         applies=lambda func, config, transforms: bool(
             config.get("cute_split_k_workspace", False)

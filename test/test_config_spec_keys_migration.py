@@ -147,6 +147,8 @@ _BASE_VALID_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
+    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
@@ -348,6 +350,8 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
+    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
@@ -476,6 +480,8 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
+    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_row_schedule
     cute_reduction_schedule cute_reduction_sequence cute_register_chain
@@ -616,6 +622,8 @@ _BASE_CUTE_ACCEPTED = """
     cute_radix_histogram_mode cute_radix_packet_bits cute_radix_partial_scan
     cute_radix_resident_input cute_radix_scalar_candidates cute_radix_scan_unroll
     cute_radix_threads cute_radix_ticket_stores cute_radix_valid_domain
+    cute_ragged_k_gemm cute_ragged_k_stages cute_ragged_k_store_rows
+    cute_ragged_k_store_stages
     cute_reduction_group_rows cute_reduction_local_tree cute_reduction_pack_output
     cute_reduction_pipeline_depth cute_reduction_reloads cute_reduction_row_schedule
     cute_reduction_schedule cute_reduction_sequence cute_register_chain

@@ -905,6 +905,21 @@ class Backend(abc.ABC):
         """Choose a usable program when an AOT winner needs an unavailable dependency."""
         return spec.default_config()
 
+    def config_is_left_to_the_caller(
+        self, config_spec: ConfigSpec, config: Config
+    ) -> bool:
+        """Whether only a config that the caller names may take what
+        ``config`` selects on this binding.
+
+        A backend answers True for a lowering that holds on this binding
+        under a precondition on the caller's data.  No search generates such
+        a config here, and tuning data collected on another shape of the
+        kernel is neither measured nor reused here
+        (``AOTAutotuneCache._tuner_may_apply``).  A config passed to the
+        kernel is not asked.
+        """
+        return False
+
     def autotune_config_is_viable(
         self, config_spec: ConfigSpec, config: Config
     ) -> bool:
