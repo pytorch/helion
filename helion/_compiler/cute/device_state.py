@@ -168,7 +168,9 @@ class CuteTcgen05GroupedPlan:
             assert not self.fixed_tensormaps
             assert self.direct_pointers is None
         if self.worker_balance is not None:
-            assert self.orientation is Tcgen05Orientation.MN
+            assert (
+                self.orientation is Tcgen05Orientation.NM
+            ) == self.worker_balance.retire_idle
             assert self.device_split_sizes
             assert (
                 self.scheduler_mode is Tcgen05GroupedSchedulerMode.DEVICE_GROUP_SEARCH

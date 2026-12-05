@@ -4,10 +4,9 @@ A grouped tcgen05 worklist with a dynamic D TensorMap builds each group's
 descriptor on the device, from the destination's pointer and the strides of
 the layout that the launch passes. A TensorMap addresses a base on a 16-byte
 boundary, outer strides that are multiples of 16 bytes and an innermost
-dimension that is contiguous. The bind judges the destination it traced, and
-not completely: a kernel bound on a destination stored along M has the N,M
-worklist for a default, which maps columns that lie a row apart as
-contiguous ones. And the compiled kernel can be launched with another
+dimension that is contiguous. The bind judges the destination it traced by
+what it knows of it, and a bind that is not held keeps the worklist configs
+that it had. And the compiled kernel can be launched with another
 destination. So the launcher holds every launch, the kernel's own
 destination included, to the three requirements where it validates A and
 the weights, and to the rows, the columns and the row offsets that the
@@ -19,6 +18,7 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 from unittest.mock import patch
@@ -39,6 +39,7 @@ from helion._testing.cute_codegen import cpu_bind
 from helion._testing.cute_codegen import forbid_cuda_work
 from helion._testing.cute_codegen import mock_cuda_unavailable
 from helion._testing.cute_codegen import tcgen05_target
+from helion._testing.cute_codegen import with_index_type
 from helion._testing.cute_dense_tcgen05 import bf16_mm_args
 from helion._testing.cute_dense_tcgen05 import plain_mm_into
 from helion._testing.cute_dense_tcgen05 import wrapper_plans
@@ -831,13 +832,110 @@ def test_host_built_schedule_holds_the_destination_to_its_reach(
         build(rows, less, 391, _helion_cute_index_bits=32)
 
 
+def _along_n(weights: torch.Tensor) -> torch.Tensor:
+    """``weights`` [G, N, K] in a storage that holds them along N (strides
+    (N * K, 1, N)) on a 16-byte boundary."""
+    groups, columns, reduction = weights.shape
+    stored = _aligned(weights.numel()).view(groups, reduction, columns)
+    stored.copy_(weights.transpose(1, 2))
+    return stored.transpose(1, 2)
+
+
+@functools.cache
+def _plans_along(axis: str) -> list[dict[str, object]]:
+    """The wrapper plans of the kernel's N,M worklist where the bind's
+    weights are stored along ``axis``: the module's bind for K, and one more
+    bind and render for N."""
+    if axis == "K":
+        return _plans("nm")
+    a, weights, offsets = _operands()
+    with forbid_cuda_work(), tcgen05_target(), mock_cuda_unavailable():
+        bound = cpu_bind(
+            _indexed(torch.int32),
+            (a, _along_n(weights), offsets, _destination((COLUMNS, 1))),
+        )
+        config = bound.config_spec.default_config()
+        assert config["tcgen05_grouped_mode"] == "worklist_nm"
+        return wrapper_plans(bound.to_code(config))
+
+
+def _over_weights(plans: list[dict[str, object]]) -> dict[str, object]:
+    """The A/B TensorMap plan of the worklist of ``plans``, whose physical A
+    operand is the worklist's weights."""
+    (grouped,) = (
+        plan for plan in plans if plan["kind"] == "tcgen05_grouped_static_persistent"
+    )
+    (over,) = (plan for plan in plans if plan["kind"] == "tcgen05_ab_tma")
+    assert grouped["orientation"] == over["orientation"] == "nm"
+    assert over["lhs_idx"] == grouped["rhs_idx"]
+    return over
+
+
+@pytest.mark.parametrize("axis", ["K", "N"])
+def test_weights_stored_along_the_other_axis_are_refused_at_the_launch(
+    monkeypatch: pytest.MonkeyPatch, axis: str
+) -> None:
+    """The weights of an N,M worklist are the physical A operand of its MMA.
+    The plan over them names the mode that the kernel was compiled for, K or
+    N as the bind's weights were stored, and the launch of the bind's own
+    layout is taken. Weights of the same sizes that are compact along the
+    other axis meet every other requirement of the launch; the kernel would
+    read them by the compiled mode, and the launch is refused."""
+    plans = _plans_along(axis)
+    assert _over_weights(plans).get("a_k_major", True) is (axis == "K")
+    _launch_on_cpu(monkeypatch, 4)
+    a, weights, offsets = _operands()
+    stored = {"K": weights, "N": _along_n(weights)}
+    assert stored["N"].stride() == (COLUMNS * REDUCTION, 1, COLUMNS)
+    kernel = SimpleNamespace(_helion_cute_wrapper_plans=plans)
+
+    def launch(given: torch.Tensor) -> object:
+        out = _destination((COLUMNS, 1))
+        args = tuple(t.as_subclass(_HostStorage) for t in (offsets, a, given, out))
+        return launcher._build_cute_schema_and_args(kernel, args, (2, 1, 8))
+
+    launch(stored[axis])
+    other = "N" if axis == "K" else "K"
+    with pytest.raises(
+        BackendUnsupported,
+        match=f"require grouped B stored along {axis}, the axis its binding stages",
+    ):
+        launch(stored[other])
+
+
+@pytest.mark.parametrize("axis", ["K", "N"])
+def test_the_mode_of_the_weights_is_compiled_where_their_strides_are_read(
+    axis: str,
+) -> None:
+    """What the refusal of the other axis rests on, read from the wrapper
+    that the launch compiles: the TensorMap tensor of the worklist's weights
+    is built from the sizes and strides of the launch, and the tiled MMA
+    takes the mode of its A operand from the plan, which the bind wrote."""
+    over = _over_weights(_plans_along(axis))
+    body: list[str] = []
+    launcher._append_cute_wrapper_plan(body, [], over)
+    wrapper = "\n".join(body)
+    weights = f"arg{over['lhs_idx']}"
+    assert (
+        f"cute.make_tensor({weights}.iterator, layout=cute.make_layout(("
+        f"{weights}_shape1, {weights}_shape2), stride=({weights}_stride1, "
+        f"{weights}_stride2)))"
+    ) in wrapper
+    mode = "K" if axis == "K" else "MN"
+    assert (
+        "make_trivial_tiled_mma(cutlass.BFloat16, cutlass.BFloat16, "
+        f"cute.nvgpu.OperandMajorMode.{mode}, cute.nvgpu.OperandMajorMode.K, "
+    ) in wrapper
+
+
 def test_column_major_plan_is_refused() -> None:
     """A D plan that stages the destination column-major (``d_column_major``)
     is not validated under a device-built map: each group's map starts at a
     row of the destination, and rows one element apart put a group that
     starts at an odd row off a 16-byte boundary. It is refused by name,
     whatever the destination. No bind makes such a plan with a device-built
-    map (``test_destination_stored_along_m_binds_no_column_major_map``)."""
+    map: bound on a destination stored along M, the kernel takes no worklist
+    (``test_destination_stored_along_m_binds_the_generic_lowering``)."""
     d_plan = {"kind": "tcgen05_d_tma", "d_idx": 0, "d_column_major": True}
     kernel = SimpleNamespace(_helion_cute_wrapper_plans=[d_plan])
     plan = {"dynamic_d_tensormap": True, "m_size": ROWS, "n_size": COLUMNS}
@@ -848,32 +946,33 @@ def test_column_major_plan_is_refused() -> None:
             check(kernel, plan, (out,))
 
 
-def test_destination_stored_along_m_binds_no_column_major_map() -> None:
-    """Bound from the start on a destination stored along M, this worklist
-    gets no column-major D plan. The M,N worklist is refused where it is
-    compiled; the N,M worklist compiles, stages the destination row-major
-    as on any other, starts each group's map at a row of it, two bytes a
-    row, and maps columns that lie a row apart as contiguous ones. The
-    check refuses that launch on the kernel's own destination."""
+def test_destination_stored_along_m_binds_the_generic_lowering() -> None:
+    """Bound from the start on a destination stored along M, the kernel
+    takes no worklist. Each group's TensorMap would start at a row of the
+    destination, two bytes a row, and map columns that lie a row apart as
+    contiguous ones: the bind judges the destination it traced, seeds
+    neither orientation and refuses both where an explicit config is
+    compiled. The default renders without a TensorMap plan: for this
+    destination nothing is left to the launch check."""
     out = _destination((1, ROWS))
     with forbid_cuda_work(), tcgen05_target(), mock_cuda_unavailable():
-        bound = cpu_bind(_into, (*_operands(), out))
+        bound = cpu_bind(with_index_type(_into), (*_operands(), out))
         spec = bound.config_spec
-        with pytest.raises(BackendUnsupported, match="N-contiguous storage expected"):
-            bound.to_code(spec.normalized_config(helion.Config.from_dict(dict(_M_N))))
-        pinned = spec.normalized_config(helion.Config.from_dict(dict(_N_M)))
-        plans = wrapper_plans(bound.to_code(pinned))
-    (grouped,) = (
-        plan for plan in plans if plan["kind"] == "tcgen05_grouped_static_persistent"
-    )
-    assert grouped["dynamic_d_tensormap"] and grouped.get("orientation") == "nm"
-    d_plans = [plan for plan in plans if plan["kind"] == "tcgen05_d_tma"]
-    assert d_plans and not any(plan.get("d_column_major") for plan in d_plans)
-    kernel = SimpleNamespace(_helion_cute_wrapper_plans=plans)
-    a, weights, offsets = _operands()
-    args = tuple(t.as_subclass(_HostStorage) for t in (offsets, a, weights, out))
-    with pytest.raises(BackendUnsupported, match="requires N-contiguous D"):
-        launcher._validate_tcgen05_grouped_dynamic_d_tensormap(kernel, grouped, args)
+        for explicit, refusal in (
+            (_M_N, "N-contiguous storage expected"),
+            (_N_M, "columns that are not contiguous"),
+        ):
+            config = spec.normalized_config(helion.Config.from_dict(dict(explicit)))
+            with pytest.raises(BackendUnsupported, match=refusal):
+                bound.to_code(config)
+        assert not [
+            seed
+            for seed in spec.compiler_seed_configs
+            if seed.get("tcgen05_grouped_mode")
+        ]
+        default = spec.default_config()
+        assert "tcgen05_grouped_mode" not in default.config
+        assert "_helion_cute_wrapper_plans" not in bound.to_code(default)
 
 
 def test_direct_pointer_destination_needs_contiguous_columns() -> None:
@@ -1593,6 +1692,103 @@ def test_destination_is_validated_once_for_an_argument_signature(
         assert check.call_count == 2
 
 
+# The tensors that ``_eight`` moves.
+_MOVED: list[torch.Tensor] = []
+
+
+def _eight() -> int:
+    """A function of the host code that the compiler does not know. It moves
+    each tensor of ``_MOVED`` one element on in its storage, in place."""
+    for tensor in _MOVED:
+        tensor.set_(
+            tensor.untyped_storage(),
+            tensor.storage_offset() + 1,
+            tensor.shape,
+            tensor.stride(),
+        )
+    return 8
+
+
+@helion.kernel(
+    backend="cute",
+    static_shapes=True,
+    autotune_effort="none",
+    index_dtype=torch.int32,
+)
+def _into_behind_a_call(
+    a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor
+) -> torch.Tensor:
+    """``_into`` with a call of the host code ahead of the loop."""
+    rows, reduction = a.shape
+    groups, columns, _ = weights.shape
+    _eight()
+    block_m = hl.register_block_size(256)
+    block_n = hl.register_block_size(128)
+    block_k = hl.register_block_size(64)
+    for group_tile, row_tile, column_tile in hl.tile(
+        [groups, rows, columns], block_size=[1, block_m, block_n]
+    ):
+        group = group_tile.index.sum()
+        start = offsets[group]
+        length = offsets[group + 1] - offsets[group]
+        row_indices = start + row_tile.index
+        valid = row_tile.index < length
+        acc = hl.zeros([row_tile, column_tile], dtype=torch.float32)
+        for inner in hl.tile(reduction, block_size=block_k):
+            left = hl.load(a, [row_indices, inner], extra_mask=valid[:, None])
+            acc = torch.addmm(acc, left, weights[group, column_tile, inner].T)
+        hl.store(
+            out,
+            [row_indices, column_tile],
+            acc.to(out.dtype),
+            extra_mask=valid[:, None],
+        )
+    return out
+
+
+def test_destination_that_the_host_code_moves_is_judged_as_it_is_launched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call of the host code that the compiler does not know could move a
+    tensor it reaches, in place. Behind one the bind is not held, and the
+    tensor it was given says nothing of a caller's output: the kernel keeps
+    the worklist it had, without what the heuristic adds. And the host code
+    hands the launcher its tensors where it launches, after that code ran,
+    so the check judges the destination as the device would get it: moved
+    two bytes off a boundary, it is refused."""
+    a, weights, offsets = _operands()
+    out = _destination((COLUMNS, 1))
+    with forbid_cuda_work(), tcgen05_target(), mock_cuda_unavailable():
+        bound = cpu_bind(_into_behind_a_call, (a, weights, offsets, out))
+        spec = bound.config_spec
+        assert not spec.tcgen05.grouped_worklist_index_reach_proven
+        assert spec.compiler_seed_configs
+        assert all(
+            seed.get("tcgen05_grouped_worklist_orientation", "nm") == "nm"
+            and seed["tcgen05_ab_stages"] <= 7
+            for seed in spec.compiler_seed_configs
+        )
+        config = spec.default_config()
+        assert config["tcgen05_grouped_mode"] == "worklist_nm"
+        launch = bound.compile_config(config)
+    _launch_on_cpu(monkeypatch, 4)
+    # (the host code asks the device for its SM count)
+    monkeypatch.setattr(helion.runtime, "get_num_sm", lambda device: 148)
+    bases = []
+
+    def host_launch(kernel: object, grid: tuple[int, ...], *args: torch.Tensor, **_):
+        bases.append(args[3].data_ptr() % 16)
+        launcher._build_cute_schema_and_args(
+            kernel, tuple(t.as_subclass(_HostStorage) for t in args), grid
+        )
+
+    launch(a, weights, offsets, out, _launcher=host_launch)
+    monkeypatch.setattr(sys.modules[__name__], "_MOVED", [out])
+    with pytest.raises(BackendUnsupported, match="16-byte-aligned D base"):
+        launch(a, weights, offsets, out, _launcher=host_launch)
+    assert bases == [0, 2]
+
+
 def _reference(
     a: torch.Tensor, weights: torch.Tensor, offsets: torch.Tensor
 ) -> torch.Tensor:
@@ -1603,6 +1799,31 @@ def _reference(
     return expected
 
 
+def _device_operands() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    torch.manual_seed(0)
+    a = torch.randint(-2, 3, (ROWS, REDUCTION), device=DEVICE).bfloat16()
+    weights = torch.randint(-2, 3, (GROUPS, COLUMNS, REDUCTION), device=DEVICE)
+    return a, weights.bfloat16(), torch.tensor([0, 64, 64, 200, ROWS], device=DEVICE)
+
+
+@pytest.mark.cuda
+@skipIfNotCUDA()
+def test_kernel_bound_on_a_destination_stored_along_m_is_right() -> None:
+    """On a device: bound on a destination stored along M, the kernel's
+    default is the generic lowering and stores PyTorch's values."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("the tcgen05 worklist needs an sm100-family device")
+    a, weights, offsets = _device_operands()
+    out = torch.zeros((COLUMNS, ROWS), dtype=torch.bfloat16, device=DEVICE).T
+    assert out.stride() == (1, ROWS)
+    bound = with_index_type(_into).bind((a, weights, offsets, out))
+    config = bound.config_spec.default_config()
+    assert "tcgen05_grouped_mode" not in config.config
+    bound.compile_config(config)(a, weights, offsets, out)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, _reference(a, weights, offsets), rtol=0, atol=0)
+
+
 @pytest.mark.cuda
 @skipIfNotCUDA()
 def test_launch_refuses_a_destination_no_tensormap_addresses() -> None:
@@ -1611,11 +1832,7 @@ def test_launch_refuses_a_destination_no_tensormap_addresses() -> None:
     anything is launched, and the next launch is right again."""
     if torch.cuda.get_device_capability()[0] != 10:
         pytest.skip("the tcgen05 worklist needs an sm100-family device")
-    torch.manual_seed(0)
-    a = torch.randint(-2, 3, (ROWS, REDUCTION), device=DEVICE).bfloat16()
-    weights = torch.randint(-2, 3, (GROUPS, COLUMNS, REDUCTION), device=DEVICE)
-    weights = weights.bfloat16()
-    offsets = torch.tensor([0, 64, 64, 200, ROWS], device=DEVICE)
+    a, weights, offsets = _device_operands()
     out = torch.zeros((ROWS, COLUMNS), dtype=torch.bfloat16, device=DEVICE)
     bound = _into.bind((a, weights, offsets, out))
     config = bound.config_spec.default_config()

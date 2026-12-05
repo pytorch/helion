@@ -39,6 +39,8 @@ from helion._testing import skipIfNotCUDA
 from helion._testing.cute_dense_tcgen05 import batched_gemm
 from helion._testing.cute_dense_tcgen05 import bind_bmm
 from helion._testing.cute_dependent_full_votes import dependent_dot_votes
+from helion._testing.cute_launcher import MARSHALLED_STEPS
+from helion._testing.cute_launcher import marshalled_launch
 from helion._testing.cute_mma_dag import CPU_DEVICE
 from helion._testing.cute_mma_dag import _ordinary_gemm
 from helion._testing.cute_mma_dag import bind_cpu_gemm as _bind_gemm
@@ -152,6 +154,21 @@ def _relu_residual_gemm(
         for tile_k in hl.tile(k):
             acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
         out[tile_m, tile_n] = torch.relu(acc + residual[tile_m, tile_n]).to(out.dtype)
+    return out
+
+
+def _row_scaled_gemm(
+    a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor
+) -> torch.Tensor:
+    """A GEMM scaled by a value a row: ``scale`` has the output's shape."""
+    m, k = a.shape
+    _, n = b.shape
+    out = torch.empty((m, n), dtype=a.dtype, device=a.device)
+    for tile_m, tile_n in hl.tile((m, n)):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        out[tile_m, tile_n] = (acc * scale[tile_m, tile_n]).to(out.dtype)
     return out
 
 
@@ -562,6 +579,85 @@ def test_two_outputs_each_get_their_chain() -> None:
     assert "wm_o0 = " in kernel and "wm_o1 = " in kernel
     assert kernel.count(f"{RT}.stg_b32(") == 4
     assert _plan(source)["out_idx"] is not None
+
+
+def _pairs(source: str) -> tuple[dict[str, object], dict[int, int]]:
+    """The plan of ``source``, and the arguments that it names as moved in
+    pairs: position -> the bytes of a pair."""
+    plan = _plan(source)
+    places = plan.get("pair_idx", [])
+    widths = plan.get("pair_bytes", [])
+    assert isinstance(places, list) and isinstance(widths, list)
+    assert len(places) == len(widths) == len(plan.get("pair_names", []))
+    return plan, dict(zip(places, widths, strict=True))
+
+
+def test_the_plan_names_what_the_body_moves_in_pairs() -> None:
+    """The wrapper holds a launch's pointers to the boundaries that the body
+    relies on (``emit_warp_mma_gemm``). For the outputs and the auxiliary
+    tensors that is the boundary of a pair, where the body moves two
+    elements at a time: the plan names each such argument with the bytes of
+    its pair, and none that the body moves element by element."""
+    half = torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE)
+    # A half-precision output: one 4-byte store of two elements.
+    source = _source(
+        _bind_gemm((256, 256, 256), torch.bfloat16), _warp_config([32, 16, 256], 2)
+    )
+    plan, pairs = _pairs(source)
+    assert f"{RT}.stg_b32(" in source
+    assert pairs == {plan["out_idx"]: 4}
+    # An fp32 output: one 8-byte store.
+    source = _source(_bind(_f32_out_gemm, half, half), _warp_config([16, 8, 128], 1))
+    plan, pairs = _pairs(source)
+    assert f"{RT}.stg_v2_f32(" in source
+    assert pairs == {plan["out_idx"]: 8}
+    # A residual of the output's shape, loaded two elements at a time.
+    source = _source(
+        _bind(_relu_residual_gemm, half, half, half), _warp_config([32, 16, 128], 2)
+    )
+    plan, pairs = _pairs(source)
+    assert f"{RT}.ldg_b32(" in source
+    assert pairs == {plan["out_idx"]: 4, plan["epi_aux0_idx"]: 4}
+    # A bias row that the kernel is given: pairs. One that a closure holds,
+    # whose base no bind proves: single elements, and the plan does not
+    # name it.
+    source = _source(
+        _bind_row_bias_gemm((256, 256, 256), torch.float16),
+        _warp_config([64, 8, 128], 4),
+    )
+    plan, pairs = _pairs(source)
+    assert pairs == {plan["out_idx"]: 4, plan["epi_aux0_idx"]: 4}
+    bias = torch.empty((256,), dtype=torch.float16, device=CPU_DEVICE)
+    source = _source(
+        _bind(
+            _gemm_with_epilogue,
+            half,
+            half,
+            _closure_bias_epilogue(bias),  # pyrefly: ignore[bad-argument-type]
+        ),
+        _warp_config([64, 8, 128], 4),
+    )
+    plan, pairs = _pairs(source)
+    assert f"{RT}.ldg_f16_as_f32(" in source and "ldg_b32" not in source
+    assert "epi_aux0_idx" in plan and pairs == {plan["out_idx"]: 4}
+    # A scale a row, a view with stride 0 along the columns, of a tensor
+    # that the kernel is given: the body loads one element a row whatever
+    # the base, and the plan does not name it.
+    column = torch.empty((256, 1), dtype=torch.float16, device=CPU_DEVICE)
+    source = _source(
+        _bind(_row_scaled_gemm, half, half, column.expand(256, 256)),
+        _warp_config([32, 16, 128], 2),
+    )
+    plan, pairs = _pairs(source)
+    assert f"{RT}.ldg_f16_as_f32(" in source and "ldg_b32" not in source
+    assert "epi_aux0_idx" in plan and pairs == {plan["out_idx"]: 4}
+    # Two outputs: each is named.
+    source = _source(
+        _bind_two_output_gemm((256, 256, 256), torch.float16),
+        _warp_config([16, 8, 128], 1),
+    )
+    plan, pairs = _pairs(source)
+    assert sorted(pairs.values()) == [4, 4] and plan["out_idx"] in pairs
 
 
 def _bias_gelu_aux_gemm(
@@ -1363,6 +1459,81 @@ def test_launcher_never_stages_the_family_operands() -> None:
     assert "* 516" in kernel
     assert kernel.count(f"{RT}.stg_f16(") == 4 and "stg_b32" not in kernel
     assert kernel.count(f"{RT}.ldg_f16_as_f32(") == 4 and "ldg_b32" not in kernel
+
+
+def _into_its_own_lhs(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``a[m, n] = a[m, :] @ b[:, n]``, of a square ``b``."""
+    m, k = a.shape
+    _, n = b.shape
+    for tile_m, tile_n in hl.tile((m, n)):
+        acc = hl.zeros([tile_m, tile_n], dtype=torch.float32)
+        for tile_k in hl.tile(k):
+            acc = torch.addmm(acc, a[tile_m, tile_k], b[tile_k, tile_n])
+        a[tile_m, tile_n] = acc.to(a.dtype)
+    return a
+
+
+def test_a_stored_tensor_the_body_also_loads_is_held_to_its_sizes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The plan of a register-MMA GEMM lets an output of a launch have more
+    of a dimension than its bind's had, where the body only stores into it:
+    the body stores the bind's extents alone. A tensor that the body also
+    loads is held to the bind's sizes. A stored in place is one (one N
+    tile over all of N, with N equal to K: each tile reads and stores its
+    own rows of A): the source computes every row of the A it is handed,
+    so a taller A at the bind's strides is refused, where its further
+    rows would stay uncomputed. The rule is by the name, and a residual
+    that the epilogue reads and stores in place is held with it. The
+    launch is handed to the launcher's own path of a
+    launch that no cache serves, with what that path builds and issues
+    stubbed; nothing is launched here."""
+    bound = _bind(
+        _into_its_own_lhs,
+        torch.empty((256, 16), dtype=torch.float16, device=CPU_DEVICE),
+        torch.empty((16, 16), dtype=torch.float16, device=CPU_DEVICE),
+    )
+    plan = _plan(_source(bound, _warp_config([16, 16, 16], 1)))
+    assert plan["kind"] == family.WARP_MMA_PLAN_KIND
+    assert plan["out_idx"] == plan["lhs_idx"]
+    assert plan["stride_idx"] == [plan["lhs_idx"], plan["rhs_idx"]]
+    assert plan["held_sizes"] == [[256, 16], [16, 16]]
+    assert plan["held_stored"] == [False, False]
+    launch = marshalled_launch(monkeypatch)
+    tensors: list[object] = [None] * 2
+    tensors[plan["rhs_idx"]] = torch.zeros((16, 16), dtype=torch.float16)
+    tensors[plan["lhs_idx"]] = torch.zeros((256, 16), dtype=torch.float16)
+    assert launch([plan], tuple(tensors)) == MARSHALLED_STEPS
+    taller = torch.zeros((512, 16), dtype=torch.float16)
+    assert taller.stride() == (16, 1)
+    tensors[plan["lhs_idx"]] = taller
+    with pytest.raises(
+        BackendUnsupported,
+        match=re.escape(
+            f"argument {plan['lhs_idx']} is (512, 16), and the kernel was "
+            "compiled for (256, 16)"
+        ),
+    ):
+        launch([plan], tuple(tensors))
+    residual = _bind(
+        _inplace_residual,
+        *(
+            torch.empty((256, 256), dtype=torch.float16, device=CPU_DEVICE)
+            for _ in range(3)
+        ),
+    )
+    plan = _plan(_source(residual, _warp_config([16, 8, 128], 1)))
+    assert plan["out_idx"] in plan["stride_idx"]
+    assert plan["held_stored"] == [False] * len(plan["stride_idx"])
+    # (an output that the body only stores into has the minimum:
+    # ``test_the_launch_takes_an_output_with_rows_to_spare`` of
+    # test_cute_grouped_read_sink.py launches one with rows to spare)
+    fresh = _plan(
+        _source(_bind_fp8_gemm((256, 256, 256)), _warp_config([16, 8, 128], 1))
+    )
+    assert fresh["held_stored"] == [
+        place == fresh["out_idx"] for place in fresh["stride_idx"]
+    ]
 
 
 def test_unsupported_epilogue_is_not_admitted() -> None:

@@ -164,6 +164,7 @@ from . import seeds
 from . import smem
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Mapping
 
     from ....autotuner.block_id_sequence import BlockIdSequence
@@ -189,6 +190,65 @@ from .knobs import parse_tcgen05_grouped_static_problem_signature
 
 if TYPE_CHECKING:
     from . import CuteTcgen05Config
+
+
+def cap_m_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -> None:
+    """Remember a native M128 cap only when the author's bounds admitted a paired M256 tile."""
+    try:
+        spec = state.config_spec.block_sizes.block_id_lookup(block.block_id)
+    except KeyError:
+        block.update_max_block(maximum)
+        return
+    prior = spec.declared_max_size
+    candidate = (
+        maximum == spec.size_hint == spec.max_size == 128
+        and (prior is None or prior >= 256)
+        and spec.structural_pin is None
+        and spec.bounded_by_block_id is None
+    )
+    block.update_max_block(maximum)
+    if candidate and spec.max_size == 128:
+        state._native_m_search_cap = (spec.max_size_revision, spec, prior)
+
+
+def expose_grouped_offset_m_pair(
+    state: CuteTcgen05Config, *, seeded: Callable[[], bool]
+) -> None:
+    """Offer a 256-row CTA pair on a proved 128-row masked offset worklist.
+
+    The flat block-size default keeps the dense planner's tile, and so does
+    the bind's default: the grouped worklist seeds become reachable, and a
+    search runs them, but none is promoted
+    (``CuteTcgen05GroupedWorklistHeuristic.should_promote``). A call without
+    autotuning runs the scalar tile that it ran.
+
+    ``seeded`` is asked with the pair on offer and says whether the worklist
+    heuristic then ranks a seed for the bind. A bind for which it ranks none
+    (its device group tables leave the candidates no ring within the
+    device's shared memory) keeps its tile: the offer is taken back, and the
+    row tile's range and default are what they were.
+    """
+    cap = state._native_m_search_cap
+    if cap is None:
+        return
+    revision, block, prior = cap
+    if (
+        state.config_spec.block_sizes[0] is not block
+        or block.max_size_revision != revision
+        or block.max_size != 128
+        or block.structural_pin is not None
+        or block.bounded_by_block_id is not None
+    ):
+        return
+    capped = (block.declared_max_size, block.max_size, block.default_size)
+    prior_default = block._fragment(state.config_spec).default()
+    block.declared_max_size = prior
+    block.allow_overshoot(256)
+    block.default_size = prior_default
+    if seeded():
+        state.grouped_offset_m_pair_reopened = True
+        return
+    block.declared_max_size, block.max_size, block.default_size = capped
 
 
 def cap_k_search(state: CuteTcgen05Config, block: BlockSizeInfo, maximum: int) -> None:
@@ -730,7 +790,9 @@ def prepare_normalization(
         validate_schedule=physical_schedule(config) is not None,
     )
     repair._normalize_grouped_full_coverage(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_ab_tile_k(state, config, fix_invalid=fix_invalid)
+    repair._normalize_grouped_ab_tile_k(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
     # In N,M orientation physical A is the grouped weight. The typed
     # contraction can disprove the mapping of its immutable descriptor,
     # independently of output aliasing: the sample keeps its schedule and
@@ -748,9 +810,34 @@ def prepare_normalization(
             not in repair._grouped_worklist_search_projection(state, config)
         ):
             config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
-    repair._normalize_grouped_d_shift(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_balanced_workers(state, config, fix_invalid=fix_invalid)
-    repair._normalize_grouped_prefix_adaptive_n(state, config, fix_invalid=fix_invalid)
+    # In M,N orientation the immutable input descriptors (full-allocation A)
+    # need the pure worklist proof, on a fresh output or on a caller's
+    # output behind the launch guard. Where the binding has neither, the
+    # compiler's own M,N seeds leave the option out
+    # (``_tcgen05_grouped_mn_device_tile_seeds`` reads these facts), and a
+    # sampled M,N worklist keeps its tiles on the mutable descriptors with
+    # them: codegen would refuse every such sample after its render.
+    # Explicit requests still go through the full codegen proof.
+    if (
+        fix_invalid
+        and state.search_enabled
+        and not state.grouped_d_shift_supported
+        and not state.grouped_guarded_d_shift_supported
+        and config.get(TCGEN05_GROUPED_MODE_CONFIG_KEY)
+        == TCGEN05_GROUPED_MODE_WORKLIST_NM
+        and config.get("tcgen05_grouped_worklist_orientation", "nm") == "mn"
+        and config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        config.pop(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY)
+    repair._normalize_grouped_d_shift(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
+    repair._normalize_grouped_balanced_workers(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
+    repair._normalize_grouped_prefix_adaptive_n(
+        state, config, fix_invalid=fix_invalid, sampled=fix_invalid
+    )
     repair._normalize_grouped_panel_adaptation(state, config, fix_invalid=fix_invalid)
     # A 2x2 cluster on an odd N tile count is repaired to the pair before
     # the fanout is judged, so the sample keeps its fanout and its pair
@@ -1494,7 +1581,14 @@ def optional_fragments(
         fragments[TCGEN05_GROUPED_AB_TILE_K_CONFIG_KEY] = EnumFragment((None, 128))
     if not for_search or state.grouped_d_shift_supported:
         fragments[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = BooleanFragment()
-    if not for_search or state.grouped_balanced_workers_supported:
+    if not for_search or state.grouped_retire_idle_supported:
+        worker_choices: tuple[object, ...] = (False, True, "retire_idle")
+        if for_search and not state.grouped_balanced_workers_supported:
+            worker_choices = (False, "retire_idle")
+        fragments[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = EnumFragment(
+            worker_choices
+        )
+    elif state.grouped_balanced_workers_supported:
         fragments[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = BooleanFragment()
     if not for_search or state.grouped_prefix_adaptive_n_search_enabled:
         fragments[TCGEN05_GROUPED_PREFIX_ADAPTIVE_N_CONFIG_KEY] = (

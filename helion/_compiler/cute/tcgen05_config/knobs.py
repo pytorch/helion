@@ -77,6 +77,7 @@ from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_PROBLEM_SIGNATURE_CONFIG_
 from ..tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_M_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
+from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES
 from ..tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LARGE_BN_PROOF_CONFIG_KEY
 from ..tcgen05_constants import TCGEN05_LONG_N_SWEEP_L2_GROUPING
@@ -160,10 +161,41 @@ class Tcgen05GroupedWorklistSmemFacts(NamedTuple):
 TCGEN05_GROUPED_WORKLIST_NM_SHAPE_MISMATCH = (
     "is outside the grouped N,M worklist envelope (a 256x128 tile with a "
     "resolvable MMA profile, tcgen05_cluster_n=1, tcgen05_acc_stages=2, "
-    "tcgen05_c_stages=2 and 4 <= tcgen05_ab_stages <= 7)"
+    "tcgen05_c_stages=2 and at least 4 tcgen05_ab_stages)"
 )
 TCGEN05_GROUPED_WORKLIST_NM_FOOTPRINT_MISMATCH = (
     "exceeds the grouped N,M worklist per-CTA SMEM footprint"
+)
+TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes beside a statement of the kernel's own in "
+    "its root loop (a store, an atomic, a print or an impure instruction "
+    "that is not the worklist's store)"
+)
+TCGEN05_GROUPED_WORKLIST_NM_STATIC_SHAPES_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes in a kernel without static shapes (a "
+    "graph may keep a stride of the destination symbolic, which the bind "
+    "cannot see, and the worklist's store needs contiguous columns and "
+    "rows a multiple of 16 bytes apart)"
+)
+TCGEN05_GROUPED_WORKLIST_NM_INDEX_REACH_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes in a kernel that keeps the configs it "
+    "had: one of its tensors is not proven to lie within the reach of its "
+    "row indices (its last element may start further from its first than "
+    "the index type counts: a tensor known to lie that far, or a size or "
+    "stride that the bind holds as a symbol), or the bind is not held: its "
+    "host code is written in more than the constructs that a bind's key "
+    "holds, or its row indices are 64-bit ones, under which no key holds "
+    "the caller"
+)
+TCGEN05_GROUPED_WORKLIST_NM_MASKED_STORE_MISMATCH = (
+    f"is more than the {TCGEN05_GROUPED_WORKLIST_NM_BESIDE_MAX_AB_STAGES} "
+    "stages an N,M worklist takes over a table of records whose store has "
+    "the mask of its loads (the worklist stores a record's tiles whole, "
+    "zero into the rows between the rows it loads and its extent, which "
+    "the source does not store)"
 )
 TCGEN05_GROUPED_DYNAMIC_AB4_STAGE = 4
 TCGEN05_GROUPED_DYNAMIC_STAGE_TUPLES = ((4, 2), (8, 4))

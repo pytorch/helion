@@ -80,6 +80,7 @@ from ...flat_gather_lane import _packet_layout_aligned
 from ...flat_gather_lane import _tile_index_block
 from ...flat_gather_lane import row_is_multiple_of
 from ...fuse_two_pass_loads import FORWARDED_DTYPES
+from ...grouped_ab_k import physical_grouped_ab_k
 from ...grouped_d_shift import d_shift_searched
 from ...grouped_full_coverage import FULL_COVERAGE_PIPELINES
 from ...grouped_full_coverage import full_coverage_index_domain
@@ -150,7 +151,9 @@ from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_STATIC_RESERVED_SMS_MAX
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MEDIUM_SOURCE_M_TILE
+from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_ONE_CTA_SOURCE_M_TILE_CHOICES
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SMALL_SOURCE_M_TILE
 from ...tcgen05_constants import TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CHOICES
@@ -3727,9 +3730,9 @@ class CuteCollectiveMatmulHeuristic(AutotunerHeuristic):
         from ...collective_matmul import has_collective_tmem_operand_candidate
 
         spec = env.config_spec
-        # Those search families do not carry collective controls. Their
-        # flatten/unflatten path would silently turn these into unrelated
-        # native-MMA seeds instead of measuring the requested collective.
+        # These families own their seed policies. The grouped worklist may
+        # add flat warp seeds for its own proved contraction; the generic
+        # collective recipes below need not survive its search surface.
         if spec.tcgen05.search_enabled or spec.cute_flash_search_enabled:
             return []
         axes, sites = cls._placements(env, device_ir)
@@ -8953,6 +8956,13 @@ assert {
     capability for _kind, _name, capability in _TCGEN05_GROUPED_TARGET_IDENTITIES
 } <= _TCGEN05_GROUPED_SUPPORTED_CAPABILITIES
 
+# The AB ring and the consumer register ceiling of the N,M worklist's direct
+# seed (the K64 ``direct`` entry of ``_tcgen05_grouped_worklist_seed_family``).
+# The ``retire_idle`` seed of ``_tcgen05_grouped_device_tile_seeds`` takes
+# both: a launch whose workers all have work runs as the direct seed does.
+_TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES = 7
+_TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS = 240
+
 
 def _tcgen05_grouped_worklist_config(
     source_m_tile: int,
@@ -9168,7 +9178,12 @@ def _tcgen05_grouped_worklist_seed_family(
             "high_reserved": _tcgen05_grouped_worklist_config(
                 source_m_tile, 64, 7, 240, reserved_sms=high_reservation
             ),
-            "direct": _tcgen05_grouped_worklist_config(source_m_tile, 64, 7, 240),
+            "direct": _tcgen05_grouped_worklist_config(
+                source_m_tile,
+                64,
+                _TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES,
+                _TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS,
+            ),
             "panel4": _tcgen05_grouped_worklist_config(
                 source_m_tile,
                 64,
@@ -9392,6 +9407,75 @@ _TCGEN05_GROUPED_WORKLIST_AUTOMATIC_SEED_LIMIT = 8
 _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM = 1024
 
 
+def _grouped_worklist_families_within_footprint(
+    spec: ConfigSpec,
+    families: Sequence[Sequence[Config]],
+    preferred: Config | None,
+) -> tuple[list[list[Config]], Config | None]:
+    """``families`` without the candidates whose N,M ring takes more than
+    its per-CTA footprint (``grouped_worklist_nm_ring_exceeds_footprint``),
+    and the preferred seed of their ranking.
+
+    A family is ranked for the operands; the footprint also counts the
+    bind's destination and its device group tables, so an FP32 output of
+    16-bit operands holds one stage less than the family's deepest candidate
+    asks for, at every row count. Such a candidate was a seed that
+    normalization refused, and it is not listed: the family's next
+    candidates take its place in the ranking.
+
+    The seed that leads the ranking (``preferred``, or the first candidate
+    of the first family) is the one a bind's default is promoted from, and
+    normalization repairs a default: where that seed is refused, the default
+    was the same config at the ring normalization gives it
+    (``grouped_worklist_nm_repaired_ring``). The seed is listed that way, in
+    its place, so the default does not move. Where even that ring is past
+    the footprint (normalization gives three stages to a config it admits
+    no ring of, without judging them, and the code generator refused the
+    default), the leading seed has no ring to be listed at and is dropped
+    like any other: a bind none of whose candidates fits is left without a
+    worklist seed and with the default it has without one."""
+    state = spec._cute_tcgen05_config
+
+    def refused(config: Config) -> bool:
+        return smem.grouped_worklist_nm_ring_exceeds_footprint(state, config.config)
+
+    lead = (
+        preferred
+        if preferred is not None
+        else next((family[0] for family in families if family), None)
+    )
+    # What the leading seed is listed as: itself, itself at its repaired
+    # ring, or nothing.
+    listed_lead = lead
+    if lead is not None and refused(lead):
+        listed_lead = Config.from_dict(
+            {
+                **lead.config,
+                "tcgen05_ab_stages": smem.grouped_worklist_nm_repaired_ring(
+                    state, lead.config, cast("int", lead.config["tcgen05_ab_stages"])
+                ),
+            }
+        )
+        if refused(listed_lead):
+            listed_lead = None
+    kept = [
+        dedupe_configs(
+            [
+                listed
+                for config in family
+                for listed in (
+                    listed_lead
+                    if config == lead
+                    else (None if refused(config) else config),
+                )
+                if listed is not None
+            ]
+        )
+        for family in families
+    ]
+    return kept, (listed_lead if preferred is not None else None)
+
+
 def _bounded_grouped_worklist_seed_families(
     families: Sequence[Sequence[Config]],
     *,
@@ -9479,6 +9563,91 @@ def _tcgen05_grouped_output_ring_seeds(
     return dedupe_configs(result)
 
 
+def _tcgen05_grouped_deep_ring_seeds(
+    seeds: Sequence[Config],
+    *,
+    group_count: int,
+    k: int,
+    dtype_bytes: int,
+    output_dtype_bytes: int,
+    capacity_bytes: int,
+) -> list[Config]:
+    """One deepest-ring witness per N,M device profile among ``seeds``.
+
+    The N,M profiles are seeded at up to seven AB stages, the depth the
+    worklist admitted before its exact footprint bounded the ring. A
+    weight-streaming contraction gains from every further stage, so each
+    physical profile (CTA group, row tile, MMA M, operand K tile and the
+    weights' descriptor kind) gets one more seed: its deepest existing one,
+    at the deepest ring that fits the device and that the reduction can
+    fill. A profile already seeded at that depth adds nothing.
+    """
+    budget = capacity_bytes - _TCGEN05_GROUPED_OUTPUT_RING_SMEM_HEADROOM
+    if min(group_count, k, dtype_bytes, output_dtype_bytes) <= 0 or budget <= 0:
+        return []
+    deepest: dict[tuple[int, int, int, int, bool], Config] = {}
+    for seed in seeds:
+        values = seed.config
+        block_sizes = values.get("block_sizes")
+        ab_stages = values.get("tcgen05_ab_stages")
+        if (
+            values.get("tcgen05_grouped_worklist_orientation", "nm") != "nm"
+            or not isinstance(block_sizes, list)
+            or len(block_sizes) != 3
+            or type(ab_stages) is not int
+            or values.get("tcgen05_c_stages", 2) != 2
+            or values.get("tcgen05_acc_stages", 2) != 2
+            # Two resident CTAs per SM share the capacity one ring is sized to.
+            or values.get("num_sm_multiplier", 1) != 1
+        ):
+            continue
+        block_k = physical_grouped_ab_k(values, block_sizes[2])
+        profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+        if profile is None:
+            continue
+        key = (
+            profile.cluster_m,
+            profile.source_m_tile,
+            profile.mma_m,
+            block_k,
+            values.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True,
+        )
+        held = deepest.get(key)
+        if held is None or ab_stages > cast("int", held.config["tcgen05_ab_stages"]):
+            deepest[key] = seed
+    result: list[Config] = []
+    for (cluster_m, source_m_tile, mma_m, block_k, _), seed in deepest.items():
+        ab_stages = min(TCGEN05_GROUPED_WORKLIST_MAX_AB_STAGES, k // block_k)
+        while ab_stages > cast("int", seed.config["tcgen05_ab_stages"]) and (
+            tcgen05_grouped_worklist_smem_bytes(
+                group_count=group_count,
+                device_split_sizes=True,
+                sched_stage_count=cast(
+                    "int", seed.config.get(TCGEN05_SCHED_STAGE_COUNT_CONFIG_KEY, 1)
+                ),
+                bm=mma_m,
+                bn=source_m_tile,
+                bk=block_k,
+                dtype_bytes=dtype_bytes,
+                output_dtype_bytes=output_dtype_bytes,
+                ab_stages=ab_stages,
+                acc_stages=2,
+                c_stages=2,
+                cluster_m=cluster_m,
+            )
+            > budget
+        ):
+            ab_stages -= 1
+        # The worklist ring starts at four stages; shallower depths are the
+        # plain pipeline's, which the profile's own seeds cover.
+        if ab_stages < 4 or ab_stages <= cast("int", seed.config["tcgen05_ab_stages"]):
+            continue
+        deep = deepcopy(seed)
+        deep.config["tcgen05_ab_stages"] = ab_stages
+        result.append(deep)
+    return dedupe_configs(result)
+
+
 def _tcgen05_grouped_device_tile_seeds(
     spec: ConfigSpec,
     *,
@@ -9555,6 +9724,38 @@ def _tcgen05_grouped_device_tile_seeds(
                 continue
             config.config["tcgen05_ab_stages"] = max_stages
             result.append(config)
+            if (
+                spec._cute_tcgen05_config.grouped_retire_idle_supported
+                and cluster_m == 2
+                and block_k == 64
+                and physical_k is None
+                and source_m_tile == TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_DEFAULT
+            ):
+                idle = deepcopy(config)
+                idle.config[TCGEN05_GROUPED_BALANCED_WORKERS_CONFIG_KEY] = "retire_idle"
+                result.append(idle)
+                # ... and on the ring and the register ceiling of the
+                # worklist's direct seed, where the budget of this family's
+                # physical sizes stops a stage short of it: a launch whose
+                # workers all have work contracts as that seed does, and the
+                # ring is what it gives up (two contractions of 24,576 rows
+                # and their movers in a complete step on GB300: 4,307 us on
+                # seven stages, 4,347 on six).
+                direct_stages = min(
+                    _TCGEN05_GROUPED_WORKLIST_DIRECT_AB_STAGES, k // effective_k
+                )
+                if (
+                    direct_stages > max_stages
+                    # (the stage takes the budget's headroom, not more than
+                    # the device has: past it the config is refused)
+                    and footprint(ab_stages=direct_stages) <= capacity_bytes
+                ):
+                    direct = deepcopy(idle)
+                    direct.config["tcgen05_ab_stages"] = direct_stages
+                    direct.config[TCGEN05_CONSUMER_REGS_CONFIG_KEY] = (
+                        _TCGEN05_GROUPED_WORKLIST_DIRECT_CONSUMER_REGS
+                    )
+                    result.append(direct)
             immutable_supported = (
                 b_major == "k"
                 and n % profile.mma_m == 0
@@ -9596,22 +9797,48 @@ def _tcgen05_grouped_mn_device_tile_seeds(
     dtype_bytes: int,
     output_dtype_bytes: int,
     capacity_bytes: int,
+    rows: int | None = 0,
+    established: bool = False,
 ) -> list[Config]:
     """Seed resource-checked physical M,N tiles on typed device worklists.
 
     These are additive proposals. Row geometry, output buffering, and optional
-    worker balancing remain choices measured by the autotuner.
+    worker balancing remain choices measured by the autotuner. The plain seed
+    of each tile comes first, then every tile's variants.
+
+    ``rows`` is the binding's row count, a ranking hint (0: unknown). Where
+    the groups average a 256-row tile or more, the plain seeds lead with the
+    256-row tiles, the tile whose ring holds the most operand columns first;
+    otherwise they come in tile order. None, for a kernel without static
+    shapes, leaves the seeds in the order they had: no plain seed leads.
+
+    Full-allocation A needs the pure worklist proof on a fresh output, or on
+    a caller's output behind the launch alias guard. A worklist with neither
+    runs the same physical tiles on the worklist's mutable descriptors, so
+    its seeds leave the option out instead of leaving M,N out: the
+    orientation, its widths and its deep rings stay in the search.
+
+    ``established`` asks for the list as a bind had it before the plain seeds
+    led and before an edge shape lost the variants of its two N peers: the
+    same seeds in the same order, for a bind that keeps the worklist plan it
+    had (one that is not proven,
+    ``Tcgen05GroupedWorklistAnalysis.index_reach_proven``).
 
     A tile carries the bounded D shift, and is sized for its fixed
-    descriptors, only where a search proposes the shift
-    (``grouped_d_shift.d_shift_searched``). Otherwise it is the same tile
-    sized with its three mutable descriptors, and it stores through its
-    group's own descriptor, based on the group's first row inside the output.
+    descriptors, only where a search proposes the shift on a fresh output
+    (``grouped_d_shift_search_enabled``: the fresh-output proof and
+    ``grouped_d_shift.d_shift_searched``); the guard admits no shift into a
+    caller's output. Otherwise it is the same tile sized with its three
+    mutable descriptors, and it stores through its group's own descriptor,
+    based on the group's first row inside the output.
     """
     shifted = spec._cute_tcgen05_config.grouped_d_shift_search_enabled
+    immutable = (
+        spec._cute_tcgen05_config.grouped_d_shift_supported
+        or spec._cute_tcgen05_config.grouped_guarded_d_shift_supported
+    )
     if (
         not spec._cute_tcgen05_config.grouped_device_worklist_supported
-        or not spec._cute_tcgen05_config.grouped_d_shift_supported
         or not spec._cute_tcgen05_config.matmul_operands_tma_provable
         or min(groups, n, k, capacity_bytes) <= 0
         or dtype_bytes != 2
@@ -9628,8 +9855,11 @@ def _tcgen05_grouped_mn_device_tile_seeds(
         return []
 
     seeds: list[Config] = []
+    # The first seed of every tile, in tile order.
+    leaders: list[Config] = []
     for row_tile in (128, 256):
         for column_tile in (128, 192, 224, 256):
+            led = False
             epi_m, epi_n = tcgen05_grouped_worklist_epilogue_shape(
                 bm=row_tile,
                 bn=column_tile,
@@ -9689,11 +9919,17 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                             "cute_min_blocks_per_mp": 1,
                             "tcgen05_grouped_worklist_orientation": "mn",
                             "tcgen05_grouped_worklist_mma_n": column_tile,
-                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY: True,
                         }
                     )
-                    if shifted:
-                        candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
+                    if immutable:
+                        candidate.config[
+                            TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY
+                        ] = True
+                        if shifted:
+                            candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
+                    if not led:
+                        leaders.append(candidate)
+                        led = True
                     variants = [candidate]
                     if spec._cute_tcgen05_config.grouped_balanced_workers_supported:
                         balanced = deepcopy(candidate)
@@ -9702,9 +9938,22 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                         )
                         variants.append(balanced)
                     seeds.extend(variants)
+                    # Two N peers on an edge shape (rows that do not fill the
+                    # logical M tile: a 128-row buffer) run the split
+                    # full/fringe scheduler, which takes no L2 swizzle and no
+                    # second panel width: codegen refuses both, and the
+                    # repair returns such a sample to the plain seed above.
+                    edge_pair = (
+                        not established
+                        and cluster_n == 2
+                        and facts._has_any_matmul_fact_edge_tile(
+                            spec._cute_tcgen05_config, candidate.config
+                        )
+                    )
                     if (
                         spec._cute_tcgen05_config.grouped_device_mn_swizzle_supported
                         and c_stages == preferred_c_stages
+                        and not edge_pair
                     ):
                         for variant in variants:
                             for swizzle in (4, 8):
@@ -9723,7 +9972,28 @@ def _tcgen05_grouped_mn_device_tile_seeds(
                                     }
                                 )
                                 seeds.append(adaptive)
-    return dedupe_configs(seeds)
+    # One seed of every tile leads the list. A search that measures only its
+    # head (a time budget, a population smaller than the seeds) then reads
+    # each tile shape before the variants of any, and a reader of the first
+    # seed alone (a pipeline that joins this worklist with its producer)
+    # takes that tile. On a contraction whose groups fill 256-row tiles those
+    # tiles are the fastest: half the tiles for the same rows, and the column
+    # operand loaded once for twice the rows. Among tiles of one height the
+    # ring that holds the most operand columns (stages times the column tile)
+    # leads: 224 columns at seven stages ahead of 256 at six. Measured on
+    # 2,048 rows of four groups with a placed store, microseconds a launch:
+    # 256x192 37.6, 256x224 37.7, 256x128 38.1, 128x192 39.6, 128x224 39.9.
+    if rows is None or established:
+        return dedupe_configs(seeds)
+    if rows >= 256 * groups:
+        leaders.sort(
+            key=lambda seed: (
+                -cast("int", seed[TCGEN05_GROUPED_WORKLIST_SOURCE_M_TILE_CONFIG_KEY]),
+                -cast("int", seed["tcgen05_ab_stages"])
+                * cast("int", seed[TCGEN05_GROUPED_WORKLIST_MMA_N_CONFIG_KEY]),
+            )
+        )
+    return dedupe_configs([*leaders, *seeds])
 
 
 def _tcgen05_grouped_prefix_adaptive_n_m128_seeds(spec: ConfigSpec) -> list[Config]:
@@ -9941,6 +10211,133 @@ def _tcgen05_grouped_worklist_reviewed_rows(
     return policy.reviewed_worklist_rows()
 
 
+def _host_seed_takes_fixed_descriptor(seed: Config, *, n: int, k: int) -> bool:
+    """Whether a host worklist seed runs on the fixed full-allocation
+    descriptors: N a whole number of the seed's physical MMA M tiles and K
+    of its K tiles (the planner's ``tcgen05_grouped_fixed_tensormaps``). A
+    seed whose profile does not resolve counts as one."""
+    values = seed.config
+    block_sizes = values.get("block_sizes")
+    if not isinstance(block_sizes, list) or len(block_sizes) != 3:
+        return True
+    block_k = physical_grouped_ab_k(values, block_sizes[2])
+    profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+    return profile is None or (n % profile.mma_m == 0 and k % block_k == 0)
+
+
+def _nm_seed_immutable_input_tile(seed: Config) -> int | None:
+    """The physical tile along the packed rows of an N,M device worklist
+    seed that runs on an immutable input descriptor: full-allocation A, or a
+    one-CTA worklist, whose packed input has one (the planner's
+    ``grouped_worklist_one_cta``). None for any other seed."""
+    values = seed.config
+    if values.get("tcgen05_grouped_worklist_orientation", "nm") != "nm":
+        return None
+    block_sizes = values.get("block_sizes")
+    if not isinstance(block_sizes, list) or len(block_sizes) != 3:
+        return None
+    block_k = physical_grouped_ab_k(values, block_sizes[2])
+    profile = resolve_tcgen05_grouped_worklist_mma_profile(values, block_k=block_k)
+    if profile is None or not (
+        profile.cluster_m == 1
+        or values.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+    ):
+        return None
+    return profile.mma_n
+
+
+def _nm_seeds_on_admitted_inputs(
+    seeds: Sequence[Config], analysis: Tcgen05GroupedWorklistAnalysis
+) -> list[Config]:
+    """``seeds`` without the N,M device worklist seeds whose immutable input
+    descriptor the planner refuses for this bind.
+
+    The planner gives an N,M device worklist an immutable input descriptor
+    only where the root loop holds the contraction and its store alone and
+    the output is fresh or guarded (``immutable_inputs_proved``), and for a
+    packed input inside its signed index domain
+    (``grouped_packed_input_in_index_domain``). Beside a statement, into any
+    other output (a view of an input; a caller's output of a kernel without
+    static shapes, which the launch guard does not cover), or over a larger
+    input, every compile of such a seed is refused. Full-allocation A puts
+    the weights on an immutable descriptor as well, which the planner builds
+    over grouped weights alone: for a matrix that the groups share
+    (``shared_rhs``) every compile of a full-allocation-A seed is refused,
+    whatever the output. The bind is given none of them: not the ones that
+    the families list for every bind, and no deeper copy.
+    """
+    from ...cute_mma import grouped_packed_input_in_index_domain
+
+    def refused(seed: Config) -> bool:
+        tile = _nm_seed_immutable_input_tile(seed)
+        if tile is None:
+            return False
+        if (
+            analysis.shared_rhs
+            and seed.config.get(TCGEN05_GROUPED_FULL_ALLOCATION_A_CONFIG_KEY) is True
+        ):
+            return True
+        return not (
+            analysis.immutable_inputs_proved
+            and grouped_packed_input_in_index_domain(analysis, tile)
+        )
+
+    return [seed for seed in seeds if not refused(seed)]
+
+
+def _grouped_warp_mma_search_supported(
+    env: CompileEnvironment,
+    device_ir: DeviceIR,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+) -> bool:
+    """Admit flat warp knobs independently of ranking and heuristic settings."""
+    from ...collective_matmul import fact_admits_collective_site
+
+    if not (
+        env.config_spec.cute_collective_knobs_enabled
+        and analysis.device_layout_kind == "offsets"
+        and analysis.seed_facts.b_major == "k"
+    ):
+        return False
+    # The grouped proof requires exactly one half-precision matmul: ask the
+    # site the collective heuristic placed for it.
+    _, sites = CuteCollectiveMatmulHeuristic._placements(env, device_ir)
+    return any(
+        fact_admits_collective_site(
+            env, device_ir, site, root=root, k_block_id=k, k_factor=factor
+        )
+        for site, root, k, factor in sites
+    )
+
+
+def _small_grouped_warp_seeds(
+    spec: ConfigSpec,
+    analysis: Tcgen05GroupedWorklistAnalysis,
+) -> list[Config]:
+    """Add bounded seeds; structural eligibility alone exposes their knobs."""
+    hints = analysis.seed_facts
+    if not (
+        spec.tcgen05.grouped_warp_mma_search_supported
+        and 0 < hints.packed_m_hint <= 256
+        and 32 <= hints.k_hint <= 1024
+        and 32 <= hints.n_hint <= 1024
+    ):
+        return []
+    return _filter_reachable_block_size_configs(
+        spec,
+        [
+            Config(
+                block_sizes=[64, n, 32],
+                num_threads=[128 // n, n, 1],
+                loop_orders=[[0, 1, 2]],
+                pid_type="flat",
+                cute_collective_mma=True,
+            )
+            for n in (32, 64)
+        ],
+    )
+
+
 class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
     """Rank grouped-worklist configs for validated Blackwell products.
 
@@ -9973,6 +10370,7 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         if fact is None:
             return frozenset()
         from ...cute_mma import analyze_tcgen05_grouped_worklist
+        from ...cute_mma import worklist_schedule_reads_layout
 
         analysis = analyze_tcgen05_grouped_worklist(
             env,
@@ -10024,11 +10422,116 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             dtype=fact.lhs_dtype,
             b_major="row" if seed_facts.b_major == "n" else "col",
         )
+        # The footprint of a ring counts the bind's device group tables and
+        # the dtype of its output, which these facts hold. They are
+        # registered ahead of every reader below: the ranking that decides
+        # whether the row pair is offered asks the footprint.
+        if seed_facts.groups_hint > 0:
+            facts.register_grouped_worklist_smem_facts(
+                spec.tcgen05,
+                group_count=seed_facts.groups_hint,
+                device_split_sizes=seed_facts.device_split_sizes,
+                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
+            )
         spec._cute_tcgen05_config.grouped_device_worklist_supported = (
             seed_facts.device_split_sizes
         )
         spec._cute_tcgen05_config.grouped_device_rhs_n_major = (
             seed_facts.device_split_sizes and seed_facts.b_major == "n"
+        )
+        # A worklist, of the device or of the host, loads A and the weights
+        # and stores its output through TensorMaps only: where this bind
+        # gives one of the three a layout no TensorMap addresses, the planner
+        # refuses each of its configs. Such a bind keeps the tiles, the seeds
+        # and the no-autotuning default it has without the worklist. The
+        # inputs carry the operand proof alone
+        # (``matmul_inputs_tma_provable``): ``matmul_operands_tma_provable``
+        # also asks the dense kernels' store proof of the output, which a
+        # worklist does not need (its store is judged by
+        # ``store_tma_addressable``) and which a segmented schedule's output
+        # fails while its worklist renders.
+        spec._cute_tcgen05_config.grouped_device_worklist_tma_provable = (
+            spec._cute_tcgen05_config.matmul_inputs_tma_provable
+            and analysis.store_tma_addressable
+        )
+        # A kernel that is not proven (a tensor of it out of the reach of
+        # its row indices, a size or stride that the bind holds as a
+        # symbol, any kernel without static shapes; under either index
+        # type, host code that its key does not hold; under 64-bit row
+        # indices every kernel, since no key holds the caller there) keeps
+        # the worklist plan it had: its seeds, its promoted default and its
+        # prefix-adaptive recipes, without what is withheld from a bind's
+        # layouts below and in ``_eligible_inputs``. The default such a bind
+        # has without its worklist seeds is the generic lowering's, which
+        # compiles and addresses a tensor out of reach outside its storage;
+        # with them the default compiles or is refused as it was. Nothing
+        # that is added here is offered to it.
+        keeps_plan = not analysis.index_reach_proven
+        # What a bind's layouts must give before anything is added to its
+        # worklist: the planner takes them, which ``_eligible_inputs`` asks
+        # of a bind of proven reach as well, and the worklist's schedule
+        # reads the layout in the type of the row indices, a rule asked of
+        # the function that owns it (a bind whose layout no schedule reads
+        # keeps the seeds it had, each refused where it is compiled). The
+        # reach of the block sizes, which ``_eligible_inputs`` asks too, is
+        # not read here: the pair below opens it, and a bind whose author
+        # keeps the worklist's tile out of reach gets no seed, so that the
+        # flat warp fields it is given below stay at their defaults.
+        seeded = (
+            not keeps_plan
+            and spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+            and analysis.operands_compact
+            and worklist_schedule_reads_layout(
+                env,
+                analysis.metadata_tensor.dtype,
+                host_worklist=not seed_facts.device_split_sizes,
+            )
+        )
+        # The collective path runs a statement beside the contraction once a
+        # thread (it refuses a per-element store under every worklist config
+        # and prints a zero for an element), and no proof of the worklist
+        # looks at one. A bind with one keeps the worklist configs it had:
+        # normalization reads this for the N,M ring, and the guarded-output
+        # proof behind ``guarded_d_shift_supported`` and
+        # ``retire_idle_supported`` asks the same of the graphs.
+        spec._cute_tcgen05_config.grouped_worklist_owns_every_write = (
+            analysis.owns_every_write
+        )
+        # A kernel without static shapes keeps the worklist configs it had
+        # in the same way: the Inductor lowering binds it at placeholder
+        # strides and may render its code for a graph that keeps a stride
+        # of the destination symbolic, while the worklist's store needs
+        # contiguous columns and rows a multiple of 16 bytes apart. The
+        # bind cannot see that; with static shapes no such render exists.
+        # Such a kernel is offered nothing that is added here: no flat warp
+        # field, no reopened tile, no guarded output.
+        spec._cute_tcgen05_config.grouped_worklist_traced_strides_hold = (
+            env.settings.static_shapes
+        )
+        # A kernel one of whose tensors is not proven to lie within the reach
+        # of its row indices, known to lie out of it or not, or whose bind
+        # is not held: the bind keeps the worklist configs it had and is
+        # offered nothing that is added here (``keeps_plan``). The rows and
+        # the base of a held bind's destination are held by the same proof
+        # (``cute_mma._held_bind_proven``).
+        spec._cute_tcgen05_config.grouped_worklist_index_reach_proven = (
+            analysis.index_reach_proven
+        )
+        # A worklist over a table of records whose store has the mask of its
+        # loads stores zero into rows that the source does not store, at
+        # every N,M depth it had: normalization gives it no depth beyond
+        # them. (Nothing else that is added here reaches such a kernel: the
+        # seeds below and the guarded output ask a device layout.)
+        spec._cute_tcgen05_config.grouped_worklist_stores_unloaded_rows = (
+            analysis.stores_unloaded_rows
+        )
+        added = (
+            analysis.owns_every_write and env.settings.static_shapes and not keeps_plan
+        )
+        spec._cute_tcgen05_config.grouped_warp_mma_search_supported = (
+            seeded
+            and added
+            and _grouped_warp_mma_search_supported(env, device_ir, analysis)
         )
         spec._cute_tcgen05_config.grouped_ab_k_fusion_supported = (
             analysis.ab_k_fusion_supported
@@ -10036,6 +10539,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         spec._cute_tcgen05_config.grouped_d_shift_supported = analysis.d_shift_supported
         spec._cute_tcgen05_config.grouped_d_shift_search_enabled = (
             analysis.d_shift_supported and d_shift_searched()
+        )
+        spec._cute_tcgen05_config.grouped_guarded_d_shift_supported = (
+            seeded and analysis.guarded_d_shift_supported
         )
         # The pure typed device-worklist palette can exceed the nominal search
         # population as physical layouts/panel policies compose. Keep its legal
@@ -10051,6 +10557,9 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         )
         # The same native K64 proof supplies closed work ownership, a fresh
         # output, live compact metadata, and signed input/output allocations.
+        spec._cute_tcgen05_config.grouped_retire_idle_supported = (
+            seeded and analysis.retire_idle_supported
+        )
         spec._cute_tcgen05_config.grouped_balanced_workers_supported = (
             analysis.d_shift_supported
         )
@@ -10060,6 +10569,32 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             and seed_facts.device_split_sizes
             and seed_facts.b_major == "k"
         )
+        if (
+            seed_facts.device_split_sizes
+            and analysis.device_layout_kind == "offsets"
+            # (a bind that gets no worklist seed keeps its tile)
+            and seeded
+            # The pair is a worklist that the bind's seeds did not reach. It
+            # is offered to a search, and the bind's default stays the tile
+            # it has (``should_promote``): only where every effect in the
+            # worklist's root loop is the worklist's own store, where the
+            # kernel has static shapes, and where the bind is held. Any
+            # other bind keeps its tile and its seeds.
+            and added
+        ):
+            from ...tcgen05_config.surface import expose_grouped_offset_m_pair
+
+            # The offer stands where the bind's families then rank a seed,
+            # which the facts above cannot say: a candidate is ranked only
+            # within its footprint, and the device group tables of a bind
+            # of some thousands of groups leave its families no ring
+            # (``_grouped_worklist_families_within_footprint``). The
+            # footprint reads the facts registered above, so this is asked
+            # after them.
+            expose_grouped_offset_m_pair(
+                spec._cute_tcgen05_config,
+                seeded=partial(cls._ranks_a_seed, env, device_ir),
+            )
         from ...grouped_prefix_adaptive_n import (
             grouped_prefix_adaptive_n_analysis_eligible,
         )
@@ -10093,9 +10628,21 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         # through the bounded D shift, so ``is_eligible``,
         # ``_tcgen05_grouped_prefix_adaptive_n_seeds`` and
         # ``surface.flat_fields`` also ask ``grouped_d_shift_search_enabled``.
-        model.grouped_prefix_adaptive_n_search_enabled = bool(prefix_profiles) and all(
-            _block_size_value_reachable(spec, index, size)
-            for index, size in enumerate((256, 128, 64))
+        model.grouped_prefix_adaptive_n_search_enabled = (
+            bool(prefix_profiles)
+            # (the recipes are device worklists, which the planner refuses on
+            # a bind whose store no TensorMap addresses and on one whose A or
+            # weights are not compact: neither proof of theirs above reads
+            # where the output starts in its storage, and their layout test
+            # passes any stride of a dimension of one element)
+            and (
+                keeps_plan
+                or (analysis.store_tma_addressable and analysis.operands_compact)
+            )
+            and all(
+                _block_size_value_reachable(spec, index, size)
+                for index, size in enumerate((256, 128, 64))
+            )
         )
         if analysis.input_kind == "external_worklist":
             from ...grouped_worklist import (
@@ -10108,13 +10655,6 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                 grouped_tensor=analysis.grouped_tensor,
                 packed_tensor=analysis.packed_tensor,
                 reviewed_rows=_tcgen05_grouped_worklist_reviewed_rows(env),
-            )
-        if seed_facts.groups_hint > 0:
-            facts.register_grouped_worklist_smem_facts(
-                spec.tcgen05,
-                group_count=seed_facts.groups_hint,
-                device_split_sizes=seed_facts.device_split_sizes,
-                output_dtype_bytes=(analysis.output_dtype or fact.lhs_dtype).itemsize,
             )
         # A coordinate without any carrier would perturb the old random domain
         # even when additive coverage has no declaration. Share the complete
@@ -10136,6 +10676,38 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
         if env.settings.disable_autotuner_heuristics:
             return frozenset({"input_tensor_metadata"})
         return cls.CACHE_SPECIALIZATION_FACTS
+
+    @classmethod
+    def _ranks_a_seed(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:
+        """Whether the bind's families rank a seed (``_ranked_seeds``), the
+        one its default is promoted from, as ``register_facts`` asks with the
+        256-row pair on offer (``expose_grouped_offset_m_pair``).
+
+        The registry generates seeds under a guard: a seed builder that
+        raises is logged, and the bind is left without this heuristic's
+        seeds and compiles. This question runs the family builders outside
+        that guard and is answered the same way: a bind whose seeds cannot
+        be ranked has none."""
+        try:
+            eligible = cls._eligible_inputs(env, device_ir)
+            if eligible is None:
+                return False
+            _, analysis = eligible
+            source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
+                env, analysis
+            )
+            return bool(source_m_tiles) and bool(
+                cls._ranked_seeds(env, analysis, source_m_tiles, reviewed_rows)[0]
+            )
+        except Exception as error:
+            log.debug(
+                "Autotuner heuristic %s failed while ranking the seeds of an "
+                "offered row pair: %s",
+                cls.name,
+                error,
+                exc_info=True,
+            )
+            return False
 
     @classmethod
     def _eligible_inputs(
@@ -10172,6 +10744,22 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             )
             <= 0
             or analysis.seed_facts.n_hint % 32 != 0
+            # (``register_facts``: no worklist config of this bind renders,
+            # so none is seeded and none becomes the default; the planner
+            # refuses each worklist config, of either worklist kind, of a
+            # bind whose A or weights are not compact. A kernel whose reach
+            # is not proven keeps its seeds all the same (as does one that
+            # is not held, ``_held_bind_proven``), and with them the
+            # refusal of its default: the default it has without them is the
+            # generic lowering's, which compiles and addresses a tensor out
+            # of reach outside its storage)
+            or not (
+                not analysis.index_reach_proven
+                or (
+                    spec._cute_tcgen05_config.grouped_device_worklist_tma_provable
+                    and analysis.operands_compact
+                )
+            )
         ):
             return None
         if (
@@ -10182,40 +10770,53 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             return None
         return fact, analysis
 
+    @staticmethod
+    def _at_a_k_block_that_stands(
+        analysis: Tcgen05GroupedWorklistAnalysis, configs: Iterable[Config]
+    ) -> list[Config]:
+        """The seeds of ``configs`` without those of a K block under
+        which a statement beside the product runs for every row or
+        column of a root tile: code generation refuses a worklist with
+        such a K block, so no seed has one, in whichever list builds
+        it. A kernel whose every K block that a worklist of it can
+        have (in its K block size's reach, dividing its K extent) is
+        such a one has no analysis
+        (``analyze_tcgen05_grouped_worklist``), and is not seeded here."""
+        return [
+            config
+            for config in configs
+            if cast("list[int]", config.config["block_sizes"])[2]
+            not in analysis.seed_facts.per_element_block_k
+        ]
+
     @classmethod
-    def _seed_configs(
+    def _ranked_seeds(
         cls,
         env: CompileEnvironment,
-        device_ir: DeviceIR,
-    ) -> list[Config]:
-        eligible = cls._eligible_inputs(env, device_ir)
-        if eligible is None:
-            return _tcgen05_grouped_prefix_adaptive_n_seeds(env.config_spec)
-        fact, analysis = eligible
+        analysis: Tcgen05GroupedWorklistAnalysis,
+        source_m_tiles: Sequence[int],
+        reviewed_rows: tuple[tuple[int, int, int, int], ...] | None,
+    ) -> tuple[list[Config], list[list[Config]]]:
+        """The seeds that the families of ``source_m_tiles`` rank for the
+        bind, and the families as they are ranked for its operands.
+
+        The first of the ranked seeds is the one the bind's default is
+        promoted from. A proven bind whose layout a worklist schedule reads
+        (``worklist_schedule_reads_layout``) is ranked no candidate
+        past its footprint (``_grouped_worklist_families_within_footprint``),
+        so its ranking may be empty: the device group tables of a bind of
+        some thousands of groups leave its families no ring."""
+        from ...cute_mma import worklist_schedule_reads_layout
+
         spec = env.config_spec
         seed_facts = analysis.seed_facts
-
-        def at_a_k_block_that_stands(configs: Iterable[Config]) -> list[Config]:
-            """The seeds of ``configs`` without those of a K block under
-            which a statement beside the product runs for every row or
-            column of a root tile: code generation refuses a worklist with
-            such a K block, so no seed has one, in whichever list builds
-            it. A kernel whose every K block that a worklist of it can
-            have (in its K block size's reach, dividing its K extent) is
-            such a one has no analysis
-            (``analyze_tcgen05_grouped_worklist``), and is not seeded here."""
-            return [
-                config
-                for config in configs
-                if cast("list[int]", config.config["block_sizes"])[2]
-                not in seed_facts.per_element_block_k
-            ]
-
-        source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
-            env, analysis
+        at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        keeps_plan = not analysis.index_reach_proven
+        reads_layout = worklist_schedule_reads_layout(
+            env,
+            analysis.metadata_tensor.dtype,
+            host_worklist=not seed_facts.device_split_sizes,
         )
-        if not source_m_tiles:
-            return _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
         families: list[list[Config]] = []
         target_policy = get_grouped_worklist_target_policy(
             None
@@ -10295,9 +10896,91 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
             ):
                 preferred_target_seed = family_target_seed
             families.append(family)
+        # No candidate is ranked whose ring needs more memory than the
+        # device has beside this bind's destination and group tables. (The
+        # seed builders of ``_seed_configs`` are given the capacity
+        # themselves and read the families as they were; a kernel that
+        # is not proven keeps the ranking it had, and so does a bind
+        # whose layout no worklist schedule reads.)
+        ranked_families: Sequence[Sequence[Config]] = families
+        if not keeps_plan and reads_layout:
+            ranked_families, preferred_target_seed = (
+                _grouped_worklist_families_within_footprint(
+                    spec, families, preferred_target_seed
+                )
+            )
         seeds = _bounded_grouped_worklist_seed_families(
-            families,
+            ranked_families,
             preferred_config=preferred_target_seed,
+        )
+        return seeds, families
+
+    @classmethod
+    def _seed_configs(
+        cls,
+        env: CompileEnvironment,
+        device_ir: DeviceIR,
+    ) -> list[Config]:
+        eligible = cls._eligible_inputs(env, device_ir)
+        if eligible is None:
+            return _tcgen05_grouped_prefix_adaptive_n_seeds(env.config_spec)
+        fact, analysis = eligible
+        spec = env.config_spec
+        seed_facts = analysis.seed_facts
+        at_a_k_block_that_stands = partial(cls._at_a_k_block_that_stands, analysis)
+        source_m_tiles, reviewed_rows = _tcgen05_grouped_worklist_source_analysis(
+            env, analysis
+        )
+        if not source_m_tiles:
+            return _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
+        # A bind whose root loop holds an effect beside the worklist's store
+        # keeps the seeds it had and gets none of the families added below
+        # them (the deepest rings, the plain M,N seeds, the flat warp seeds;
+        # ``retire_idle`` needs the guarded-output proof, which such a bind
+        # has not). The collective path decides about such a statement when
+        # it generates the code: it keeps one over values uniform across the
+        # tile and refuses one that reads per-element coordinates, under
+        # every worklist config. The proofs here do not look at it, so what
+        # is new is offered only where the worklist owns every effect of
+        # its root loop and only to a kernel with static shapes
+        # (``grouped_worklist_traced_strides_hold``).
+        # A kernel that is not proven keeps the worklist plan it had
+        # (``register_facts``): the seeds as they were listed for it, in
+        # their order, with none withheld and none added, so that its
+        # default and what compiling it gives stay what they were.
+        # A bind whose layout no worklist schedule reads in the type of its
+        # row indices (``worklist_schedule_reads_layout``: any layout under
+        # unsigned row indices, for one) keeps the seeds it had as well,
+        # each refused where it is compiled: a seed that is added below
+        # would be refused the same way, so none is listed for it, and its
+        # M,N seeds stay in the order they had.
+        from ...cute_mma import worklist_schedule_reads_layout
+
+        keeps_plan = not analysis.index_reach_proven
+        reads_layout = worklist_schedule_reads_layout(
+            env,
+            analysis.metadata_tensor.dtype,
+            host_worklist=not seed_facts.device_split_sizes,
+        )
+        added = (
+            analysis.owns_every_write
+            and env.settings.static_shapes
+            and not keeps_plan
+            and reads_layout
+        )
+        seeds, families = cls._ranked_seeds(
+            env, analysis, source_m_tiles, reviewed_rows
+        )
+        # (``should_promote``: the default is promoted from the seed that
+        # leads this ranking, and from no seed of the builders below)
+        spec._cute_tcgen05_config.grouped_worklist_seed_ranked = bool(seeds) or not any(
+            families
+        )
+        # (where that displaces a default that would have been promoted,
+        # ``should_promote`` says so, and the kernels of the bind state the
+        # reach of its row indices: ``cute_mma.launch_index_reach``)
+        spec._cute_tcgen05_config.grouped_worklist_default_refused = (
+            analysis.sink_can_be_read
         )
         if seed_facts.device_split_sizes:
             seeds = dedupe_configs(
@@ -10385,6 +11068,59 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         ),
                     ]
                 )
+        if (
+            not seed_facts.device_split_sizes
+            and not analysis.store_fits_fixed_descriptor
+            and not keeps_plan
+            and reads_layout
+        ):
+            # The fixed full-allocation descriptor of a host worklist maps a
+            # compact D[M, N] of the operands' dtype, and the launcher
+            # refuses any other at every launch: a bind whose destination is
+            # known not to be one gets no seed that takes that descriptor
+            # (and so no such default). A kernel that is not proven
+            # keeps them: they compile as they did, the launcher refuses the
+            # destination, and the default the kernel has without them is
+            # the generic lowering's. A bind whose rows no worklist schedule
+            # reads keeps them as well: no worklist config of it compiles,
+            # on that descriptor or off it.
+            seeds = [
+                seed
+                for seed in seeds
+                if not _host_seed_takes_fixed_descriptor(
+                    seed, n=seed_facts.n_hint, k=seed_facts.k_hint
+                )
+            ]
+        if seed_facts.device_split_sizes and not keeps_plan and reads_layout:
+            # A profile on an immutable input descriptor compiles for a
+            # fresh or a guarded output alone, over a packed input inside
+            # the planner's index domain: for any other bind its seeds are
+            # refused at every compile, and are not listed. (A kernel that
+            # is not proven keeps its list, and so does a bind whose layout
+            # no worklist schedule reads: those seeds are refused where
+            # they are compiled.)
+            seeds = _nm_seeds_on_admitted_inputs(seeds, analysis)
+        if seed_facts.device_split_sizes and added:
+            # Appended after every established N,M seed, whose order and
+            # default are unchanged: one deeper copy of each profile that
+            # the bind is left with.
+            seeds = dedupe_configs(
+                [
+                    *seeds,
+                    *_tcgen05_grouped_deep_ring_seeds(
+                        seeds,
+                        group_count=seed_facts.groups_hint,
+                        k=seed_facts.k_hint,
+                        dtype_bytes=fact.lhs_dtype.itemsize,
+                        output_dtype_bytes=(
+                            analysis.output_dtype or fact.lhs_dtype
+                        ).itemsize,
+                        capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
+                            env.device
+                        ),
+                    ),
+                ]
+            )
         if spec._cute_tcgen05_config.grouped_d_shift_search_enabled:
             shifted = []
             for seed in seeds:
@@ -10393,7 +11129,15 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                     candidate.config[TCGEN05_GROUPED_D_SHIFT_CONFIG_KEY] = True
                     shifted.append(candidate)
             seeds = dedupe_configs([*seeds, *shifted])
-        if seed_facts.device_split_sizes:
+        # (the launcher's host wrapper runs a matrix that the groups share on
+        # the N,M route only: it refuses each M,N tile after its render; a
+        # bind with an effect beside the worklist keeps the M,N seeds of the
+        # fresh-output proof, the ones it had)
+        if (
+            seed_facts.device_split_sizes
+            and (keeps_plan or not analysis.shared_rhs)
+            and (added or spec._cute_tcgen05_config.grouped_d_shift_supported)
+        ):
             seeds = dedupe_configs(
                 [
                     *seeds,
@@ -10410,28 +11154,76 @@ class CuteTcgen05GroupedWorklistHeuristic(AutotunerHeuristic):
                         capacity_bytes=target_facts.per_cta_smem_capacity_bytes(
                             env.device
                         ),
+                        # (a kernel without static shapes keeps the list
+                        # it had, in its order)
+                        rows=(
+                            seed_facts.packed_m_hint
+                            if env.settings.static_shapes
+                            else None
+                        ),
+                        established=keeps_plan or not reads_layout,
                     ),
                 ]
             )
         # Every list above builds its seeds from the K block choices: the
         # device-split lists, the shifted copies and the prefix recipes are
-        # held here to what the families were held to.
-        return at_a_k_block_that_stands(
-            dedupe_configs([*seeds, *_tcgen05_grouped_prefix_adaptive_n_seeds(spec)])
+        # held here to what the families were held to. (The flat seeds
+        # below are no worklists and are not asked.)
+        seeds = at_a_k_block_that_stands(seeds)
+        if seeds and added:
+            # Keep the primary worklist schedule; add the inexpensive flat
+            # alternatives before the larger native scheduling portfolio.
+            seeds[1:1] = _small_grouped_warp_seeds(spec, analysis)
+        return dedupe_configs(
+            [
+                *seeds,
+                *at_a_k_block_that_stands(
+                    _tcgen05_grouped_prefix_adaptive_n_seeds(spec)
+                ),
+            ]
         )
 
     @classmethod
     def should_promote(cls, env: CompileEnvironment) -> bool:
         fact = _tcgen05_grouped_worklist_fact(env)
-        return (
+        state = env.config_spec._cute_tcgen05_config
+        promoted = (
             (
                 tcgen05_runtime_n_ptx_compatible()
-                or env.config_spec._cute_tcgen05_config.grouped_device_worklist_supported
+                or state.grouped_device_worklist_supported
             )
             and fact is not None
             and fact.static_k is not None
+            # The default is the seed that leads the ranking of the bind's
+            # families. Where they rank none (each candidate is past its
+            # footprint), the first seed listed is another builder's
+            # witness, which was never a default: the bind keeps the one it
+            # has without the worklist.
+            and state.grouped_worklist_seed_ranked
+            # A 128-row buffer whose row tile was reopened to the CTA pair
+            # (``expose_grouped_offset_m_pair``) has the pair among its
+            # seeds and keeps the default it has without them: a call
+            # without autotuning runs the tile it ran, and a search reaches
+            # the pair through its seeds.
+            and not state.grouped_offset_m_pair_reopened
             and super().should_promote(env)
         )
+        # A bind every grouped schedule of which is refused where it is
+        # compiled (something is known against the output of a matrix
+        # that its groups share) keeps the default it has without the
+        # worklist, which compiles: a call without autotuning runs. Where
+        # that takes the place of a worklist that would have been promoted,
+        # the bind's launches are held to the reach of its row indices
+        # (``cute_mma.launch_index_reach``); a bind for which no worklist
+        # would have been promoted anyway (one of the conditions above
+        # fails for it: a K extent that the fact holds as no number, say)
+        # is launched as it was. The static-shapes setting does not decide
+        # it: a kernel without static shapes that meets the conditions is
+        # held as one with them is.
+        state.grouped_worklist_default_displaced = bool(
+            promoted and state.grouped_worklist_default_refused
+        )
+        return bool(promoted and not state.grouped_worklist_default_refused)
 
     @classmethod
     def is_eligible(cls, env: CompileEnvironment, device_ir: DeviceIR) -> bool:

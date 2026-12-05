@@ -21,6 +21,7 @@ import torch
 from ..ast_extension import statement_from_string
 from ..compile_environment import CompileEnvironment
 from ..device_function import ConstExprArg
+from ..device_function import TensorArg
 from .state import cute_codegen_state
 from .state import cute_env_state
 
@@ -269,6 +270,26 @@ def post_kernel_metadata_statements(
                 f"{fn.name}._helion_cute_index_bits = {index_width(env)}"
             )
         )
+    from .cute_mma import launch_index_reach
+
+    if (reach := launch_index_reach(env)) is not None:
+        # The furthest element offset that the kernel's index type
+        # addresses, and the positions of its tensors among the launcher's
+        # arguments (``launcher._validate_index_reach``).
+        tensors = [
+            position
+            for position, arg in enumerate(
+                arg
+                for arg in fn.sorted_args()
+                if not (isinstance(arg, ConstExprArg) and arg.host_str() != arg.name)
+            )
+            if isinstance(arg, TensorArg)
+        ]
+        statements.append(
+            statement_from_string(
+                f"{fn.name}._helion_cute_index_reach = {(reach, tensors)!r}"
+            )
+        )
     if fn.cute_state.tcgen05.cluster_shape is not None:
         statements.append(
             statement_from_string(
@@ -355,6 +376,20 @@ def _resolve_plan_arg_positions(
         if isinstance(tensor_names, list):
             resolved["tensor_idx"] = [
                 launcher_arg_positions[str(name)] for name in tensor_names
+            ]
+        # The register-MMA GEMM names the arguments that its body moves as
+        # pairs, in the same way.
+        pair_names = resolved.get("pair_names")
+        if isinstance(pair_names, list):
+            resolved["pair_idx"] = [
+                launcher_arg_positions[str(name)] for name in pair_names
+            ]
+        # And the tensors that its body addresses by the strides of its bind
+        # (``held_strides``).
+        stride_names = resolved.get("stride_names")
+        if isinstance(stride_names, list):
+            resolved["stride_idx"] = [
+                launcher_arg_positions[str(name)] for name in stride_names
             ]
         resolved_plans.append(resolved)
     return resolved_plans

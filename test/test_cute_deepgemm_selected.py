@@ -1822,8 +1822,17 @@ def test_grouped_worklist_nm_compiler_facts_reject_over_budget_profile() -> None
         k=64,
         source_m_tile=TCGEN05_GROUPED_WORKLIST_LARGE_SOURCE_M_TILE,
     )
-    _selected_kernel.reset()
-    bound = _selected_kernel.bind(args)
+    # The rejection and the facts below are those of 32-bit row indices,
+    # which the bind names: under 64-bit ones (``HELION_INDEX_DTYPE=int64``)
+    # no worklist's schedule reads the caller's int32 table
+    # (``cute_mma.worklist_schedule_reads_layout``).
+    kernel = helion.kernel(
+        _selected_kernel.fn,
+        backend="cute",
+        static_shapes=False,
+        index_dtype=torch.int32,
+    )
+    bound = kernel.bind(args)
     bound.env.config_spec.tcgen05.search_enabled = True
     facts.register_grouped_worklist_smem_facts(
         bound.env.config_spec.tcgen05,
@@ -1841,8 +1850,13 @@ def test_grouped_worklist_nm_compiler_facts_reject_over_budget_profile() -> None
     ):
         bound.to_code(config)
     # The rejection names what the config missed: the footprint for a
-    # worklist-shaped ring, the envelope for a ring outside the worklist
-    # shape (cluster_n=2, a third C stage, more than seven AB stages).
+    # worklist-shaped ring of up to seven stages; the envelope for a ring
+    # outside the worklist shape (cluster_n=2, a third C stage, fewer than
+    # four AB stages). What a deeper ring is refused for (this kernel's
+    # missing static shapes, the reach of its row indices, the footprint)
+    # is bound on a CPU: ``REFUSALS`` of test_cute_grouped_admissions.py
+    # ("static", "reach") and the footprint refusals of
+    # test_cute_grouped_large_device_seeds.py.
     tcgen05 = bound.env.config_spec._cute_tcgen05_config
     values = dict(config.config)
     footprint = smem._grouped_worklist_nm_ab_config_mismatch(tcgen05, values, 7)
@@ -1852,7 +1866,7 @@ def test_grouped_worklist_nm_compiler_facts_reject_over_budget_profile() -> None
     for override, ab_stages in (
         ({"tcgen05_cluster_n": 2}, 6),
         ({"tcgen05_c_stages": 4}, 6),
-        ({}, 8),
+        ({}, 3),
     ):
         mismatch = smem._grouped_worklist_nm_ab_config_mismatch(
             tcgen05, {**values, **override}, ab_stages

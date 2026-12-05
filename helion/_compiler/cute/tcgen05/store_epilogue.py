@@ -462,6 +462,86 @@ def _destination_gemm_extents(
     return rows, cols
 
 
+def tcgen05_tma_store_destination_problems(
+    env: CompileEnvironment,
+    tensor: torch.Tensor,
+    *,
+    grouped_worklist: bool = False,
+) -> list[str]:
+    """What is known of ``tensor`` that no TensorMap store can address,
+    whatever layout the epilogue stages: a static stride or storage offset
+    that is not a 16-byte multiple, or an argument whose bound base residue
+    (its address modulo 32) is not one. Unknown (symbolic) facts are not
+    judged. ``_check_tcgen05_tma_store_destination`` refuses these at codegen;
+    the grouped worklist reads them at bind time
+    (``Tcgen05GroupedWorklistAnalysis.store_tma_addressable``), where its
+    promoted default and its seeds are decided.
+
+    ``grouped_worklist``: the destination of a grouped worklist, whose
+    descriptor starts each group at one of the destination's rows and maps
+    the columns as they lie in memory. More is judged then:
+
+    - a row stride of one element, which a descriptor's own base allows;
+    - columns more than one element apart, which no descriptor maps (its
+      innermost dimension is contiguous);
+    - a symbolic stride of an input, by what its bound signature records of
+      it (whether it is one element, and its byte residue), where the
+      binding's dispatch guards hold a call to those facts
+      (``dispatch_guards_enforced``).
+
+    The base of a tensor that is no argument is not known, and not judged:
+    a view of an argument, a tensor that the host code selects among several
+    (its merged trace tensor starts at byte zero whatever is selected).
+
+    In a kernel without static shapes the first two leave out a traced
+    stride of one element. The Inductor lowering binds such a kernel at
+    placeholder strides, one element for each stride its graph keeps
+    symbolic, and the bind cannot tell that placeholder from a stride of one
+    element that it traced: over such a stride the kernel's worklist keeps
+    the default, the seeds and the configs it had. Any other stride that the
+    lowering binds is a constant of its graph, and is judged as with static
+    shapes."""
+    from ..memory_ops import _bound_vec_alignment_signature
+
+    problems: list[str] = []
+    element_size = tensor.element_size()
+    signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
+    # A symbolic stride of an input: (one element, bytes modulo 32).
+    bound_strides = (
+        signature[2]
+        if grouped_worklist and signature is not None and env.dispatch_guards_enforced
+        else ()
+    )
+    columns_apart = None
+    for dim, stride in enumerate(tensor.stride()):
+        if type(stride) is int:
+            unit, residue = stride == 1, (stride * element_size) % 16
+            name, size = f"stride({dim})={stride}", f"{stride * element_size} B"
+            # (without static shapes a traced stride of one element may be
+            # the lowering's placeholder for a symbolic stride)
+            rows_and_columns = grouped_worklist and (
+                env.settings.static_shapes or not unit
+            )
+        elif dim < len(bound_strides):
+            unit, residue = bound_strides[dim][0], bound_strides[dim][1] % 16
+            name, size = f"stride({dim}), symbolic", f"{residue} B modulo 16"
+            rows_and_columns = True
+        else:
+            continue
+        if (not unit or (rows_and_columns and dim == 0)) and residue:
+            problems.append(f"{name} ({size})")
+        if rows_and_columns and tensor.ndim == 2 and dim == 1 and not unit:
+            columns_apart = f"{name} (columns that are not contiguous)"
+    if columns_apart is not None:
+        problems.append(columns_apart)
+    offset = tensor.storage_offset()
+    if type(offset) is int and (offset * element_size) % 16:
+        problems.append(f"storage_offset={offset} ({offset * element_size} B)")
+    if signature is not None and signature[0] % 16:
+        problems.append(f"base address residue {signature[0]} B")
+    return problems
+
+
 def _check_tcgen05_tma_store_destination(
     tensor: torch.Tensor,
     tensor_name: str,
@@ -482,20 +562,9 @@ def _check_tcgen05_tma_store_destination(
     Unknown (symbolic) facts are not judged here.
     """
     from ..cute_mma import _tcgen05_tma_matrix_major
-    from ..memory_ops import _bound_vec_alignment_signature
 
     env = CompileEnvironment.current()
-    element_size = tensor.element_size()
-    problems: list[str] = []
-    for dim, stride in enumerate(tensor.stride()):
-        if type(stride) is int and stride != 1 and (stride * element_size) % 16:
-            problems.append(f"stride({dim})={stride} ({stride * element_size} B)")
-    offset = tensor.storage_offset()
-    if type(offset) is int and (offset * element_size) % 16:
-        problems.append(f"storage_offset={offset} ({offset * element_size} B)")
-    signature = _bound_vec_alignment_signature(env, env.tensor_input_source(tensor))
-    if signature is not None and signature[0] % 16:
-        problems.append(f"base address residue {signature[0]} B")
+    problems = tcgen05_tma_store_destination_problems(env, tensor)
     # A radix store addresses the destination through its proved hierarchical
     # [M, N] view, whatever the tensor's own orientation.
     if not transposed_store and not radix_store and tensor.ndim in (2, 3):
@@ -3958,9 +4027,11 @@ def _codegen_cute_store_tcgen05_tile(
         local_gmem_tensor = gmem_tensor
         static_view_built = False
         if row_union is not None and not tma_store:
-            # The proof establishes a fresh contiguous torch.empty result.
-            # Preserve the original pointer/ABI while exposing that allocation
-            # layout to the vector-copy partitioner.
+            # The proof establishes a contiguous output: a fresh torch.empty
+            # result, or one that is not proved fresh, whose launch the alias
+            # guard refuses with other strides than those of this view.
+            # Preserve the original pointer/ABI while exposing that layout to
+            # the vector-copy partitioner.
             local_gmem_tensor = df.new_var("tcgen05_row_union_output")
             layout = (
                 f"({row_union.n}, {row_union.m}), stride=(1, {row_union.n})"
@@ -3971,6 +4042,14 @@ def _codegen_cute_store_tcgen05_tile(
                 f"{local_gmem_tensor} = cute.make_tensor({gmem_tensor}.iterator, "
                 f"cute.make_layout({layout}))"
             )
+            if row_union.guarded_output:
+                # (the guard of an output that is not proved fresh is told
+                # the strides of this view)
+                from ..cute_mma import grouped_sink_compiled_strides
+
+                grouped_sink_compiled_strides(
+                    state.codegen, df, tensor, (row_union.n, 1)
+                )
         elif static_strides is not None and not tma_store:
             # Mixed SIMT store over a ragged destination: the launcher keeps
             # partial-tile kernels on runtime tensor layouts, so the DSL sees
@@ -4376,6 +4455,30 @@ def _codegen_cute_store_tcgen05_tile(
             ]
             return f"({tensor_name}.iterator + {' + '.join(offset_terms)}).load()"
 
+        if not grouped_direct_pointer_metadata:
+            # The base below starts each group's descriptor
+            # ``global_m_start`` rows into the destination.
+            assert grouped_tail is not None
+            from ..cute_mma import _held_bind_proven
+
+            # (a kernel that is not proven keeps the configs it had: the
+            # launcher checks the destination of each launch)
+            rebased = (
+                tcgen05_tma_store_destination_problems(
+                    env, tensor, grouped_worklist=True
+                )
+                if _held_bind_proven(env)
+                else []
+            )
+            if rebased:
+                raise exc.BackendUnsupported(
+                    "cute",
+                    f"the tcgen05 TMA store cannot address {tensor_name}: "
+                    + ", ".join(rebased)
+                    + " (each group's TensorMap starts at a row of the "
+                    "destination: it needs a 16-byte base, rows a multiple "
+                    "of 16 bytes apart and contiguous columns)",
+                )
         grouped_d_tensormap_base_expr = (
             (
                 f"cute.make_ptr({target_dtype}, "

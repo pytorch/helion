@@ -318,6 +318,10 @@ class WarpMmaGroupedMatch:
     offsets_fake: torch.Tensor
     # Element stride of the offsets vector.
     offsets_stride: int
+    # The output is not proved fresh, and the launch asks whether it overlaps
+    # a tensor that the kernel reads
+    # (``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+    sink_guarded_at_launch: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -610,6 +614,7 @@ def detect_warp_mma_grouped_gemm(
     from .cute_mma import _GroupedMmaAxes
     from .cute_mma import _tcgen05_tma_matrix_major
     from .cute_mma import analyze_tcgen05_matmul_store_chains
+    from .cute_mma import grouped_read_sink_refusal
 
     env = CompileEnvironment.current()
     cg = fn.codegen
@@ -715,6 +720,13 @@ def detect_warp_mma_grouped_gemm(
     offsets_stride = _static_int(env, offsets.stride(0))
     if offsets_stride is None:
         raise _decline("the group offsets must have a static stride")
+    # The row union reschedules the contraction, which is sound only while
+    # the output is none of the kernel's reads. A kernel whose reach is not
+    # proven is matched without the proof of that, and its proof holds what
+    # is known against its output (``_analyze_rank3_rhs_grouped_mma``): the
+    # config is refused here, behind every decline above.
+    if proof.sink_can_be_read:
+        raise grouped_read_sink_refusal(env)
     fn.cute_state.root_plans.warp_mma_gemm_plan = CuteWarpMmaGemmMatch(
         mma_node=mma_node,
         lhs_fake=lhs_fake,
@@ -740,7 +752,10 @@ def detect_warp_mma_grouped_gemm(
             ),
         ),
         grouped=WarpMmaGroupedMatch(
-            groups=groups, offsets_fake=offsets, offsets_stride=offsets_stride
+            groups=groups,
+            offsets_fake=offsets,
+            offsets_stride=offsets_stride,
+            sink_guarded_at_launch=proof.sink_guarded_at_launch,
         ),
     )
     return True
@@ -1106,6 +1121,8 @@ def emit_warp_mma_gemm_module_statements(cg: GenerateAST) -> None:
 
 def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     """Replace the device body by the register-MMA GEMM of the recorded match."""
+    from .cute_mma import grouped_sink_alias_plan
+    from .cute_mma import grouped_sink_compiled_strides
     from .memory_ops import cute_tensor_base_is_aligned
 
     df = cg.device_function
@@ -1126,12 +1143,18 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     # element by element, which torch's element alignment always allows.
     out_pairs: list[bool] = []
     aux_pairs: list[list[bool]] = []
+    # The arguments that the body moves as pairs, each with the bytes of its
+    # pair: the bind proved their bases, and the wrapper holds a launch's
+    # pointers to the same boundary (``emit_warp_mma_gemm``).
+    pair_bytes: dict[str, int] = {}
     for store in match.stores:
         out_arg = df.tensor_arg(store.fake)
         out_args.append(out_arg.name)
         out_pairs.append(
             cute_tensor_base_is_aligned(env, store.fake, 2 * store.fake.dtype.itemsize)
         )
+        if out_pairs[-1]:
+            pair_bytes[out_arg.name] = 2 * store.fake.dtype.itemsize
         names: list[str] = []
         pairs: list[bool] = []
         for aux in store.aux:
@@ -1140,6 +1163,9 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
             pairs.append(
                 cute_tensor_base_is_aligned(env, aux.fake, 2 * aux.fake.dtype.itemsize)
             )
+            # (a column vector moves element by element whatever its base)
+            if pairs[-1] and aux.kind != "colvec":
+                pair_bytes[aux_arg.name] = 2 * aux.fake.dtype.itemsize
         aux_args.append(names)
         aux_pairs.append(pairs)
     df.placeholder_args.update((a_arg.name, b_arg.name, *out_args))
@@ -1167,8 +1193,61 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
         "rhs_name": b_arg.name,
         "out_name": out_args[0],
     }
+    # The body takes every tensor from its pointer by the strides of the
+    # match and walks the tiles of the bind's extents, all literals of its
+    # text, whatever tensor a launch brings: a transposed contiguous operand
+    # of the same sizes would be read in the bind's order, and an operand
+    # of fewer rows past its end. The plan names each tensor with those
+    # strides and the sizes that the trace holds as constants
+    # (``stride_names`` resolves to ``stride_idx``; None for a size that is
+    # none), and the launcher holds a launch to them
+    # (``launcher._validate_held_layouts``). It names the tensors that the
+    # body stores into and does not load as well (``held_stored``): the
+    # body stores the bind's extents alone, so such an output of a launch
+    # may have more of a dimension than the bind's had (rows to spare),
+    # and not less. A tensor that the body also loads is held to the
+    # bind's sizes: of A stored in place the source computes every row of
+    # the tensor it is handed (its loops take their extents from it), and
+    # the body the bind's rows alone. The rule is by the name, so an input
+    # of the epilogue that is stored in place is held to the bind's sizes
+    # too, though the source stores the operands' rows alone into one with
+    # rows to spare (a conservative refusal).
+    held: dict[str, tuple[torch.Tensor, tuple[int, ...]]] = {
+        a_arg.name: (match.lhs_fake, match.lhs_strides),
+        b_arg.name: (match.rhs_fake, match.rhs_strides),
+    }
+    for store, out_name, names in zip(match.stores, out_args, aux_args, strict=True):
+        held[out_name] = (store.fake, store.strides)
+        held.update(
+            (name, (aux.fake, aux.strides))
+            for name, aux in zip(names, store.aux, strict=True)
+        )
+    plan["stride_names"] = list(held)
+    plan["held_strides"] = [list(strides) for _, strides in held.values()]
+    plan["held_sizes"] = [
+        [_static_int(env, size) for size in fake.shape] for fake, _ in held.values()
+    ]
+    loaded = {a_arg.name, b_arg.name, *(name for names in aux_args for name in names)}
+    plan["held_stored"] = [name in out_args and name not in loaded for name in held]
+    if pair_bytes:
+        # ``pair_names`` resolves to ``pair_idx`` the same way; the names
+        # stay for the wrapper's refusal.
+        plan["pair_names"] = list(pair_bytes)
+        plan["pair_bytes"] = list(pair_bytes.values())
     if offsets_name is not None:
         plan["offsets_name"] = offsets_name
+    if match.grouped is not None and not match.grouped.sink_guarded_at_launch:
+        # The body loads one entry more than it has groups, each at a
+        # multiple of the stride that the bind's offsets had: both numbers
+        # are literals of its text, whatever tensor a launch brings. Into
+        # an output that is proved fresh no guard holds a launch's offsets
+        # to them, so the plan names the offsets (``layout_name`` resolves
+        # to ``layout_idx``), their sizes and their stride, and the
+        # launcher holds a launch to them
+        # (``launcher._validate_held_layouts``).
+        plan["layout_name"] = offsets_name
+        plan["layout_sizes"] = [match.grouped.groups + 1]
+        plan["layout_strides"] = [match.grouped.offsets_stride]
     first_aux = aux_args[0] if aux_args else []
     if first_aux:
         plan["epi_aux_count"] = len(first_aux)
@@ -1186,6 +1265,22 @@ def codegen_warp_mma_gemm(cg: GenerateAST) -> bool:
     if pdl:
         plan["use_pdl"] = True
     cute_codegen_state(cg).wrapper_plans.append(plan)
+    if match.grouped is not None and match.grouped.sink_guarded_at_launch:
+        cute_codegen_state(cg).wrapper_plans.append(
+            grouped_sink_alias_plan(cg, df, match.stores[0].fake)
+        )
+        # The body takes every tensor from its pointer by the strides of the
+        # match: the guard measures the launch's tensors by them.
+        compiled = [
+            (match.lhs_fake, match.lhs_strides),
+            (match.rhs_fake, match.rhs_strides),
+            (match.grouped.offsets_fake, (match.grouped.offsets_stride,)),
+        ]
+        for store in match.stores:
+            compiled.append((store.fake, store.strides))
+            compiled.extend((aux.fake, aux.strides) for aux in store.aux)
+        for fake, strides in compiled:
+            grouped_sink_compiled_strides(cg, df, fake, strides)
     df.body = emit_warp_mma_gemm_body(
         df,
         match,

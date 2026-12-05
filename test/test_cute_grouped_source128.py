@@ -345,6 +345,9 @@ def test_source128_seed_depths_use_physical_smem_and_preserve_old_prefix() -> No
             "_tcgen05_grouped_device_tile_seeds",
             side_effect=source128_era_tiles,
         ),
+        # The deepest-ring witnesses follow every profile, source128
+        # included, and have their own prefix coverage.
+        patch.object(heuristics, "_tcgen05_grouped_deep_ring_seeds", return_value=[]),
     ):
         with patch(
             "helion._compiler.cute.autotune.heuristics.cute._tcgen05_grouped_source128_seeds",

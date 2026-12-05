@@ -19,6 +19,7 @@ from test._cute_grouped_gemm_split_sizes import _selected_config
 from test.cute_population_contracts import _target
 
 import helion
+from helion._compiler.cute.autotune.heuristics import cute as heuristics
 from helion._compiler.cute.cute_mma import analyze_tcgen05_grouped_worklist
 from helion._testing import import_example
 from helion._testing.cute_codegen import compile_reference
@@ -102,6 +103,31 @@ def _bind(
         return kernel._bind_isolated(args)
 
 
+def _bind_int32(
+    function: Callable[..., object],
+    args: tuple[torch.Tensor, ...],
+    *,
+    static_shapes: bool = False,
+) -> BoundKernel[Any]:
+    """``function`` bound to ``args`` on the module's target with 32-bit row
+    indices, for this module's tests of what such a bind is offered: the
+    tests hand the kernel int32 offsets, what a worklist's schedule reads
+    depends on the type of the row indices
+    (``cute_mma.worklist_schedule_reads_layout``), and
+    ``HELION_INDEX_DTYPE`` would otherwise decide which kernel the test
+    binds."""
+    kernel = helion.kernel(
+        function,
+        backend="cute",
+        static_shapes=static_shapes,
+        autotune_effort="none",
+        cute_segmented_matmul_tiling=True,
+        index_dtype=torch.int32,
+    )
+    with _target():
+        return kernel._bind_isolated(args)
+
+
 def _inputs(dtype: torch.dtype = torch.bfloat16) -> tuple[torch.Tensor, ...]:
     return (
         torch.empty((640, 128), dtype=dtype),
@@ -168,6 +194,130 @@ def test_original_example_emits_shared_rank2_worklist(
     lhs_idx = ab["lhs_idx"]
     assert f"arg{lhs_idx}_shape2" not in wrapper
     assert f"stride=(arg{lhs_idx}_stride1, arg{lhs_idx}_stride0)" in wrapper
+
+
+def test_shared_rank2_rhs_gets_no_mn_seeds() -> None:
+    """The launcher runs a matrix that the groups share on the N,M route
+    only. The M,N tile family's seeds render on a column-major one, and the
+    host wrapper refuses each, so the family leaves a shared matrix out."""
+    args = _inputs()
+    args = (args[0], torch.empty((352, 128), dtype=torch.bfloat16).T, args[2])
+    with _target():
+        bound = _bind_int32(grouped_gemm_jagged.fn, args)
+        spec = bound.config_spec
+        seeds = spec.compiler_seed_configs
+        assert any(seed.get("tcgen05_grouped_mode") == "worklist_nm" for seed in seeds)
+        assert not any(
+            seed.get("tcgen05_grouped_worklist_orientation") == "mn" for seed in seeds
+        )
+        # What the family offers a bind with these facts, and what becomes
+        # of it.
+        offered = heuristics._tcgen05_grouped_mn_device_tile_seeds(
+            spec,
+            groups=4,
+            n=352,
+            k=128,
+            b_major="k",
+            dtype_bytes=2,
+            output_dtype_bytes=2,
+            capacity_bytes=232448,
+            rows=640,
+        )
+        assert offered
+        source = bound.to_code(offered[0])
+    ab = next(plan for plan in _plans(source) if plan["kind"] == "tcgen05_ab_tma")
+    assert ab["shared_rhs"] is True
+    with pytest.raises(BackendUnsupported, match="shared rank-2 RHS requires the N,M"):
+        _append_cute_wrapper_plan([], [], ab)
+
+
+def test_shared_rank2_rhs_gets_no_full_allocation_a_seeds() -> None:
+    """Full-allocation A keeps the weights on an immutable descriptor as
+    well, which the planner builds over grouped weights alone. The one-CTA
+    family offers it to K-major weights of whole column tiles, a
+    column-major matrix that the groups share among them: four seeds on
+    2,048 columns of reduction and 384 of output, each refused at every
+    compile (one is rendered here). With static shapes the heuristic lists
+    none of the four and leaves the rest of the list as it was, the eight
+    one-CTA worklists on an immutable packed input among it, which compile
+    (one is rendered). A row-major matrix has no such seed: its list is
+    what it was.
+
+    Without static shapes the reach of the kernel's row indices is not
+    proven, and its list is the one it had: the four stay in it, refused
+    where they are compiled (one is rendered). The example's own shape
+    has no such seed."""
+
+    def binds(
+        rows: int,
+        reduction: int,
+        columns: int,
+        column_major: bool,
+        static_shapes: bool = True,
+    ):
+        weights = (
+            torch.empty((columns, reduction), dtype=torch.bfloat16).T
+            if column_major
+            else torch.empty((reduction, columns), dtype=torch.bfloat16)
+        )
+        args = (
+            torch.empty((rows, reduction), dtype=torch.bfloat16),
+            weights,
+            torch.tensor([0, 0, 1, rows // 4 + 1, rows], dtype=torch.int32),
+        )
+        bound = _bind_int32(
+            grouped_gemm_jagged.fn,
+            args,
+            static_shapes=static_shapes,
+        )
+        with patch.object(
+            heuristics, "_nm_seeds_on_admitted_inputs", lambda seeds, analysis: seeds
+        ):
+            unfiltered = _bind_int32(
+                grouped_gemm_jagged.fn,
+                args,
+                static_shapes=static_shapes,
+            )
+        return bound, unfiltered.config_spec.compiler_seed_configs
+
+    def full_allocation_a(seeds: list[helion.Config]) -> list[helion.Config]:
+        return [
+            seed
+            for seed in seeds
+            if seed.get("tcgen05_grouped_full_allocation_a") is True
+        ]
+
+    with _target():
+        bound, offered = binds(2048, 2048, 384, True)
+        seeds = bound.config_spec.compiler_seed_configs
+        refused = full_allocation_a(offered)
+        assert len(refused) == 4
+        assert seeds == [seed for seed in offered if seed not in refused]
+        with pytest.raises(BackendUnsupported, match="full-allocation physical A"):
+            bound.to_code(refused[0])
+        immutable_input = [
+            seed
+            for seed in seeds
+            if heuristics._nm_seed_immutable_input_tile(seed) is not None
+        ]
+        assert len(immutable_input) == 8
+        assert any(
+            plan["kind"] == "tcgen05_grouped_static_persistent"
+            for plan in _plans(bound.to_code(immutable_input[0]))
+        )
+        bound, offered = binds(2048, 2048, 384, False)
+        assert full_allocation_a(offered) == []
+        assert bound.config_spec.compiler_seed_configs == offered
+
+        bound, offered = binds(640, 128, 352, True, static_shapes=False)
+        assert full_allocation_a(offered) == []
+        assert bound.config_spec.compiler_seed_configs == offered
+        bound, offered = binds(2048, 2048, 384, True, static_shapes=False)
+        kept = full_allocation_a(bound.config_spec.compiler_seed_configs)
+        assert len(kept) == 4
+        assert bound.config_spec.compiler_seed_configs == offered
+        with pytest.raises(BackendUnsupported, match="full-allocation physical A"):
+            bound.to_code(kept[0])
 
 
 def _run_reference(
@@ -374,6 +524,264 @@ def test_shared_rhs_worklist_rejects_input_alias_output() -> None:
         )
         is None
     )
+
+
+@pytest.mark.parametrize("output", ["selection", "view", "scope"])
+def test_shared_rhs_worklist_into_a_selected_output_is_judged_where_it_is_compiled(
+    output: str,
+) -> None:
+    """The worklist of a matrix that the groups share reschedules the
+    contraction, which is sound only while the output is none of the
+    kernel's reads. An output that the kernel picks on the host, an
+    allocation of its own or the packed input, is no such output, and
+    neither is a view of one. No key holds host code that selects, so the
+    bind is not held, with static shapes or without, and the kernel keeps
+    the worklist plan it had: the analysis and its worklist seeds (22
+    without static shapes, none with them) beside a default that is none of
+    them. The planner refuses a worklist config of it where it is compiled,
+    for an output that can be an input: a view of the selection shares the
+    storages of what the selection can return.
+
+    A selection that can return a tensor of the module's scope is judged as
+    one that can return an argument: the trace takes both from real tensors.
+    Under 32-bit row indices no bind that reads such a tensor is proven, so
+    with static shapes on a 256-row buffer the kernel keeps the worklist
+    plan it had and its 22 worklist seeds, each of which the planner
+    refuses where it is compiled. No worklist is promoted for a bind that
+    refuses each: its default is the one it has without the worklist, and
+    compiles. The generated code reads the module's tensor at whatever
+    strides it has at a launch (``_SCOPE`` at a row stride of ``1 << 24``
+    puts row 128 past 32-bit row indices), so the kernel states the reach
+    of its row indices and the launcher holds a launch's tensors to it
+    (``_helion_cute_index_reach``). Under 64-bit row
+    indices, which reach every element, the kernel is no worklist, and the
+    default it has without one compiles."""
+    source = inspect.getsource(_explicit_offset_mm)
+    signature = "a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor\n"
+    own = "out = torch.zeros((m, n), dtype=a.dtype, device=a.device)"
+    assert source.count(signature) == 1
+    assert source.count(own) == 1
+    other = "_SCOPE" if output == "scope" else "a"
+    selection = f"if select > 0:\n        {own}\n    else:\n        out = {other}"
+    if output == "view":
+        selection += "\n    out = out[:m]"
+    rows = 256 if output == "scope" else 640
+    module = PyCodeCache.load(
+        "import torch\nimport helion.language as hl\n"
+        + (
+            f"\n_SCOPE = torch.empty(({rows}, 128), dtype=torch.bfloat16)\n\n\n"
+            if output == "scope"
+            else ""
+        )
+        + source.replace(
+            signature,
+            "a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor, select: int\n",
+        ).replace(own, selection)
+    )
+    args = (
+        torch.empty((rows, 128), dtype=torch.bfloat16),
+        torch.empty((128, 128), dtype=torch.bfloat16),
+        torch.tensor([0, 0, 1, 129, rows], dtype=torch.int32),
+        1,
+    )
+
+    def analysis_and_worklist_seeds(bound: BoundKernel[Any]):
+        assert bound.host_function is not None
+        analysis = analyze_tcgen05_grouped_worklist(
+            bound.env, bound.host_function.device_ir, bound.config_spec.matmul_facts[0]
+        )
+        seeds = [
+            seed
+            for seed in bound.config_spec.compiler_seed_configs
+            if seed.get("tcgen05_grouped_mode") == "worklist_nm"
+        ]
+        return analysis, seeds
+
+    with _target():
+        if output == "scope":
+            bound = _bind_int32(
+                module._explicit_offset_mm,
+                args,
+                static_shapes=True,
+            )
+            analysis, seeds = analysis_and_worklist_seeds(bound)
+            assert analysis is not None
+            assert not analysis.index_reach_proven
+            assert len(seeds) == 22
+            assert analysis.sink_can_be_read
+            assert bound.config_spec.tcgen05.grouped_worklist_default_refused
+            default = bound.config_spec.default_config()
+            assert default.get("tcgen05_grouped_mode") is None
+            assert default.block_sizes == [128, 16, 16]
+            code = bound.to_code(default)
+            assert "tcgen05_grouped_static_persistent" not in code
+            assert f"._helion_cute_index_reach = ({2**31 - 1}, [" in code
+            with pytest.raises(
+                BackendUnsupported,
+                match="needs an output that is none of the kernel's reads",
+            ):
+                bound.to_code(seeds[0])
+            wide = helion.kernel(
+                module._explicit_offset_mm,
+                backend="cute",
+                static_shapes=True,
+                autotune_effort="none",
+                cute_segmented_matmul_tiling=True,
+                index_dtype=torch.int64,
+            )._bind_isolated(args)
+            analysis, seeds = analysis_and_worklist_seeds(wide)
+            assert analysis is None
+            assert seeds == []
+            default = wide.config_spec.default_config()
+            assert default.get("tcgen05_grouped_mode") is None
+            assert default.block_sizes == [128, 16, 16]
+            code = wide.to_code(default)
+            assert "tcgen05_grouped_static_persistent" not in code
+            # (64-bit row indices reach every element: no limit is stated)
+            assert "_helion_cute_index_reach" not in code
+            return
+
+        for static_shapes, listed in ((True, 0), (False, 22)):
+            bound = _bind_int32(
+                module._explicit_offset_mm,
+                args,
+                static_shapes=static_shapes,
+            )
+            analysis, seeds = analysis_and_worklist_seeds(bound)
+            assert analysis is not None
+            assert not analysis.index_reach_proven
+            assert len(seeds) == listed
+            default = bound.config_spec.default_config()
+            assert default.get("tcgen05_grouped_mode") is None
+            assert default.block_sizes == [128, 16, 16]
+            with pytest.raises(
+                BackendUnsupported,
+                match="needs an output that is none of the kernel's reads",
+            ):
+                bound.to_code(_selected_config(64))
+
+
+@pytest.mark.parametrize("output", ["own", "selected", "view"])
+def test_shared_rhs_worklist_behind_a_host_call_is_judged_by_what_is_known(
+    output: str,
+) -> None:
+    """A call of the host code that the compiler does not know may restride
+    what it reaches, so the reach of the row indices is not proven behind it
+    and the kernel is the worklist that the storage of its output makes it,
+    the default of a 256-row buffer. The bind no longer records an
+    allocation of the kernel's own ahead of the call, so its output is not
+    proved fresh, and nothing is known against it: the worklist compiles. A
+    selection of that allocation or the packed input can return an input,
+    and so can a view of the selection: the worklist is refused where it is
+    compiled, by the storages that the bind keeps of what the selection can
+    return, and no worklist is promoted for such a bind: its default is the
+    one it has without the worklist, and compiles.
+
+    An immutable descriptor of the packed input needs the proof at every
+    bind, so the allocation ahead of the call gets none: a one-CTA worklist,
+    which needs one, is refused, and the CTA pair that keeps one where the
+    output is proved fresh compiles on the descriptor that the device
+    rewrites for each group."""
+    source = inspect.getsource(_explicit_offset_mm)
+    signature = "a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor\n"
+    own = "out = torch.zeros((m, n), dtype=a.dtype, device=a.device)"
+    assert source.count(signature) == 1
+    assert source.count(own) == 1
+    allocation = {
+        "own": own,
+        "selected": f"if select > 0:\n        {own}\n    else:\n        out = a",
+        "view": (
+            f"if select > 0:\n        {own}\n    else:\n        out = a\n"
+            "    out = out[:m]"
+        ),
+    }[output]
+    module = PyCodeCache.load(
+        "import torch\nimport helion.language as hl\n\n\n"
+        "def _unknown() -> None:\n"
+        '    """A function of the host code that the compiler does not know."""\n\n\n'
+        + source.replace(
+            signature,
+            "a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor, select: int\n",
+        ).replace(own, f"{allocation}\n    _unknown()")
+    )
+    args = (
+        torch.empty((256, 128), dtype=torch.bfloat16),
+        torch.empty((128, 128), dtype=torch.bfloat16),
+        torch.tensor([0, 0, 1, 129, 256], dtype=torch.int32),
+        1,
+    )
+    with _target():
+        bound = _bind_int32(
+            module._explicit_offset_mm,
+            args,
+            static_shapes=True,
+        )
+        assert bound.host_function is not None
+        analysis = analyze_tcgen05_grouped_worklist(
+            bound.env, bound.host_function.device_ir, bound.config_spec.matmul_facts[0]
+        )
+        assert analysis is not None
+        assert not analysis.index_reach_proven
+        default = bound.config_spec.default_config()
+        if output != "own":
+            assert default.get("tcgen05_grouped_mode") is None
+            assert default.block_sizes == [128, 16, 16]
+            assert "tcgen05_grouped_static_persistent" not in bound.to_code(default)
+            with pytest.raises(
+                BackendUnsupported,
+                match="needs an output that is none of the kernel's reads",
+            ):
+                bound.to_code(_selected_config(64))
+            return
+        assert default.block_sizes == [256, 128, 64]
+        assert default["tcgen05_grouped_mode"] == "worklist_nm"
+        assert any(
+            plan["kind"] == "tcgen05_grouped_static_persistent"
+            for plan in _plans(bound.to_code(default))
+        )
+
+        def worklists(bound: BoundKernel[Any]) -> tuple[helion.Config, helion.Config]:
+            """A one-CTA worklist seed, and the seed of the CTA pair whose
+            packed input the planner keeps on an immutable descriptor."""
+            seeds = [
+                seed
+                for seed in bound.config_spec.compiler_seed_configs
+                if seed.get("tcgen05_grouped_mode") == "worklist_nm"
+            ]
+            one_cta = next(seed for seed in seeds if seed["tcgen05_cluster_m"] == 1)
+            pair = next(
+                seed
+                for seed in seeds
+                if seed["tcgen05_cluster_m"] == 2
+                and seed.block_sizes == [256, 128, 128]
+                and seed["tcgen05_ab_stages"] == 3
+            )
+            return one_cta, pair
+
+        # (the view of the packed input that the device rewrites a descriptor for)
+        rewritten = "tcgen05_grouped_tensormap_real_b"
+        one_cta, pair = worklists(bound)
+        with pytest.raises(
+            BackendUnsupported, match="one-CTA device worklists require an immutable"
+        ):
+            bound.to_code(one_cta)
+        assert rewritten in bound.to_code(pair)
+        # Without the call the allocation is recorded and the output proved
+        # fresh: the same two seeds keep the packed input's descriptor.
+        proven = _bind_int32(
+            PyCodeCache.load(
+                "import torch\nimport helion.language as hl\n"
+                + source.replace(
+                    signature,
+                    "a: torch.Tensor, b: torch.Tensor, offsets: torch.Tensor, select: int\n",
+                )
+            )._explicit_offset_mm,
+            args,
+            static_shapes=True,
+        )
+        one_cta, pair = worklists(proven)
+        assert rewritten not in proven.to_code(one_cta)
+        assert rewritten not in proven.to_code(pair)
 
 
 def test_shared_rhs_worklist_rejects_unknown_device_call() -> None:

@@ -2216,10 +2216,12 @@ def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
     ``Cache[Search]`` factory or a cache constructed for the binding.  Once
     such a cache has taken the binding, a lane of 16 bytes loads a byte at a
     time, as it did before the word packet, and the MMA lowerings leave
-    signed byte rows to the scalar dot; code that the binding compiled
-    before is dropped.  The cache takes the binding after a search laid its
-    fields out, so the fields stay.  A structural policy's bundle keeps a
-    variant for each residue class and takes the lowerings."""
+    signed byte rows to the scalar dot.  The cache takes the binding after
+    a search laid its fields out, so the fields stay.  A structural
+    policy's bundle keeps a variant for each residue class and takes the
+    lowerings.  Either bundle is launched without the binding's dispatch,
+    so the binding generates its code without the facts of a call from
+    then on, and code that it compiled before is dropped under either."""
     policy = CuteStructuralPolicy() if owner == "structural" else None
     kernel = helion.kernel(
         _relocate(_byte_gemv, tmp_path),
@@ -2263,7 +2265,8 @@ def test_an_unversioned_aot_cache_takes_no_word_packet_of_bytes(
     assert isinstance(cache, AOTAutotuneCache)
     assert not spec.unversioned_aot_bundle
     assert spec.unversioned_aot_code is (policy is None)
-    assert bound.has_compiled_config(words) is (policy is not None)
+    assert bound.env.per_call_facts_released
+    assert not bound.has_compiled_config(words)
     code = bound.to_code(words)
     assert ("_cute_load_v16b_if(w.iterator" in code) is (policy is not None)
     assert ("cutlass.Uint32.mlir_type" in code) is (policy is not None)

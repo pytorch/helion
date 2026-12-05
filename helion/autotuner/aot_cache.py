@@ -866,6 +866,16 @@ class AOTAutotuneCache(AutotuneCacheBase):
         binding, so a dynamic-shape binding generates its code without them
         from here on (``CompileEnvironment.guard_facts_enforced``).
 
+        The export is launched without the binding's dispatch and holds no
+        cache key, so it is generated without the facts of one
+        (``CompileEnvironment.without_per_call_facts``), and a config that
+        rests on them is refused there: a held grouped bind's N,M ring past
+        seven stages, say.  From here on the binding generates all its code
+        without them (``CompileEnvironment.per_call_facts_released``), so
+        that such a config is refused where it is measured too, and cannot
+        be the one that the export is then asked for.  Its seeds stay
+        listed and are refused when they are compiled.
+
         The hold does not depend on the mode.  One set of timings ranks the
         configs for every use of the heuristic: the collect and measure
         modes time the code, the compile mode exports it, and the evaluate
@@ -874,8 +884,8 @@ class AOTAutotuneCache(AutotuneCacheBase):
         of code that it does not run.
 
         What the binding compiled before is not what the export holds.  It
-        is dropped where the backend's code generation reads either switch
-        (``Backend.reads_aot_export_facts``), so that a config is compiled
+        is dropped where the backend's code generation reads any of the
+        three (``Backend.reads_aot_export_facts``), so that a config is compiled
         again as it is exported.  A callable that the binding already runs
         (``set_config`` before the cache was made) stays installed.
         """
@@ -889,6 +899,9 @@ class AOTAutotuneCache(AutotuneCacheBase):
             changed = True
         if not bound.settings.static_shapes and bound.env.guard_facts_enforced:
             bound.env.guard_facts_enforced = False
+            changed = True
+        if not bound.env.per_call_facts_released:
+            bound.env.per_call_facts_released = True
             changed = True
         if changed and bound.env.backend.reads_aot_export_facts:
             bound._forget_compiled_configs()

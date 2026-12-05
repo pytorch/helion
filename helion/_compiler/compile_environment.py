@@ -822,6 +822,36 @@ class CompileEnvironment:
         # A storage replacement makes both old and new storage ambiguous even
         # before a join is registered, including for ordinary tensor pairs.
         self._invalidated_storage_provenance: set[torch.UntypedStorage] = set()
+        # Every tensor that the host code holds: an input, and each tensor
+        # that it makes (``TensorType`` of a host origin). A call of the host
+        # code reaches tensors beyond its arguments: one that an earlier call
+        # kept, or one held by a callable that it is given (a bound method,
+        # ``functools.partial``).
+        self._host_tensors: dict[torch.Tensor, None] = {}
+        # Whether the trace holds a selection: a tensor that is one of
+        # several tensors at a launch (``register_tensor_storage_join``).
+        self._host_selected_tensor = False
+        # Whether the host code pointed a tensor at another storage
+        # (``Tensor.set_``, ``torch.utils.swap_tensors``), or can have where
+        # the trace does not see it. The tensors of the trace then do not say
+        # which storage a tensor has at a launch: a statement that the trace
+        # ran may not run, a view keeps the storage that its tensor had when
+        # it was taken, and a selection is one of the tensors merged into it.
+        # ``track_runtime_layout_mutations`` sets it in two cases. A call
+        # left a tensor of the host code another storage than it had: the
+        # storages are compared at the call's two ends, also where the call
+        # raises. And the host code makes, once the trace holds a selection,
+        # a call that the trace runs as one opaque call: such a call can
+        # change a storage, take a view and put the storage back, which the
+        # comparison does not see, and without a selection the view has in
+        # the trace the storage that it has at a launch. What a call does at
+        # a launch and did not do in the trace sets nothing: a function that
+        # changes a storage by a state of its own, or by the value of a
+        # number that it is given. A schedule that depends on it asks the
+        # launch: the CuTe backend's grouped schedules do, by the alias guard
+        # of an output that is not proved fresh (``grouped_sink_alias_plan``,
+        # ``_Rank3RhsGroupedProof.sink_guarded_at_launch``).
+        self.host_changed_tensor_storage = False
         # Fresh allocations whose layout torch builds itself (every fresh
         # factory but the ``*_strided`` ones), with their layout at allocation
         # (``allocation_is_non_overlapping``).
@@ -887,6 +917,14 @@ class CompileEnvironment:
         # keeps what was generated from those (KNOWN_GAPS.md,
         # aot-export-serves-other-input-classes).
         self.guard_facts_enforced: bool = True
+        # Whether an AOT cache has taken this binding
+        # (``AOTAutotuneCache._hold_to_exported_code``): the cache exports
+        # its code into a module that is launched without the binding's
+        # dispatch, and times the code that it exports, so from then on the
+        # binding generates all its code as such a module's
+        # (``per_call_facts_enforced`` is False for good, in every thread
+        # and context that compiles for the binding).
+        self.per_call_facts_released: bool = False
         self._per_call_facts_enforced: contextvars.ContextVar[bool] = (
             contextvars.ContextVar(
                 f"helion_per_call_facts_enforced_{id(self)}",
@@ -1317,10 +1355,13 @@ class CompileEnvironment:
         dynamic-shape graph.  ``guard_facts_enforced`` holds the guard
         facts on input sizes, and an ahead-of-time cache turns it off for
         good in a binding without static shapes.  This one is off around
-        the generation of such a module alone: the binding's own launches
-        keep what rests on the key.
+        the generation of such a module, and for good in a binding that an
+        ahead-of-time cache has taken (``per_call_facts_released``): the
+        cache times the code that it exports, so the binding compiles no
+        config for a measurement that its export would refuse.  Any other
+        binding's own launches keep what rests on the key.
         """
-        return self._per_call_facts_enforced.get()
+        return not self.per_call_facts_released and self._per_call_facts_enforced.get()
 
     @contextlib.contextmanager
     def without_per_call_facts(self) -> typing.Iterator[None]:
@@ -1996,10 +2037,25 @@ class CompileEnvironment:
         self._zero_filled_allocation_storages.difference_update(invalid)
         self._symbolically_exact_layout_storages.difference_update(invalid)
 
+    def register_host_tensor(self, tensor: torch.Tensor) -> None:
+        """Record a tensor that the host code holds:
+        ``track_runtime_layout_mutations`` watches the storage of each
+        across every call of the host code."""
+        self._host_tensors.setdefault(tensor)
+
     def register_tensor_storage_join(
-        self, result: torch.Tensor, branches: typing.Sequence[torch.Tensor]
+        self,
+        result: torch.Tensor,
+        branches: typing.Sequence[torch.Tensor],
+        *,
+        same_origin: bool = False,
     ) -> None:
-        """Flatten host-join alternatives without granting allocation provenance."""
+        """Flatten host-join alternatives without granting allocation provenance.
+
+        ``same_origin`` says that the branches are the values of one
+        expression: a body that the trace visits twice merges each value with
+        the one of its first visit.
+        """
         result_storage = result.untyped_storage()
         origins: dict[torch.UntypedStorage, None] = {}
         owners: dict[int, tuple[torch.Tensor, torch.UntypedStorage]] = {}
@@ -2022,6 +2078,13 @@ class CompileEnvironment:
         self._joined_tensor_storage_origins[result_storage] = tuple(origins)
         self._joined_tensor_storage_owners[result_storage] = tuple(owners.values())
         self._joined_tensor_metadata_owners[result] = tuple(metadata_owners.values())
+        if not same_origin or self.typing_root_id is None:
+            # Two tensors merged at a join of the control flow, wherever it
+            # stands, and the tensors that one statement of a host loop makes
+            # over its iterations. Not a value that a device loop merges with
+            # itself on the second visit of its body (a tile's index): the
+            # launch has no tensor of the host code for it.
+            self._host_selected_tensor = True
 
     def _invalidate_mutated_tensor_storage_joins(self) -> None:
         """A mutation permanently invalidates the original alias alternatives."""
@@ -2034,7 +2097,59 @@ class CompileEnvironment:
                     # old storage, and a traced sibling may not run at runtime.
                     changed.update((storage, original_storage, current))
         if changed:
+            # However the owner came by its storage: a call that raised and
+            # was run again made the change in its first attempt.
+            self.host_changed_tensor_storage = True
             self._invalidate_tensor_storage_provenance(changed)
+
+    def tensor_layout_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        """Original tensor views that a host selection can return.
+
+        Storage provenance alone cannot recover a view's stride or address
+        offset. An arbitrary view *of* a join has no such direct alternatives.
+        """
+        if tensor.untyped_storage() not in self._joined_tensor_storage_origins:
+            return (tensor,)
+        owners = self._joined_tensor_metadata_owners.get(tensor)
+        if not owners:
+            return None
+        leaves = []
+        for owner in owners:
+            if owner.untyped_storage() not in self._joined_tensor_storage_origins:
+                leaves.append(owner)
+            elif owner not in self._joined_tensor_metadata_owners:
+                return None
+        return tuple(leaves) or None
+
+    def tensor_storage_alternatives(
+        self, tensor: torch.Tensor
+    ) -> tuple[torch.UntypedStorage, ...]:
+        """Storages that ``tensor`` can have at a launch of a kernel whose
+        host code points no tensor at another storage
+        (``host_changed_tensor_storage``): its own and, where a host
+        selection merged tensors into it, the storage of each of them,
+        through nested selections.
+
+        A view of a selection shares them, and they stay recorded behind a
+        call of the host code at which ``tensor_storage_provenance`` discards
+        what it knew.
+        """
+        found: dict[torch.UntypedStorage, None] = {}
+        pending = [tensor.untyped_storage()]
+        while pending:
+            storage = pending.pop()
+            if storage in found:
+                continue
+            found[storage] = None
+            pending.extend(
+                original
+                for _owner, original in self._joined_tensor_storage_owners.get(
+                    storage, ()
+                )
+            )
+        return tuple(found)
 
     def tensor_storage_is_compiler_allocated(self, fake_tensor: torch.Tensor) -> bool:
         """Whether ``fake_tensor`` views storage a wrapper factory freshly allocated.
@@ -2270,12 +2385,28 @@ class CompileEnvironment:
                 for owner, original in owners:
                     known.update((original, owner.untyped_storage()))
             self._invalidate_tensor_storage_provenance(known)
+            if self._host_selected_tensor:
+                # The call can point an owner of a selection at another
+                # storage, take a view of the selection and put the storage
+                # back: nothing differs at the call's two ends, and the view
+                # has, at a launch that selects that owner, a storage that the
+                # trace does not know of it.
+                self.host_changed_tensor_storage = True
         tensors = [
             value
             for value in pytree.tree_leaves(inputs)
             if isinstance(value, torch.Tensor)
         ]
         storage_before = [(value, value.untyped_storage()) for value in tensors]
+        # A call can point a tensor that it is not given at another storage
+        # (a callable that it is given holds one, or an earlier call kept
+        # one): the storage of every tensor of the host code is watched
+        # across it, for the answer below alone, until that answer is given.
+        held_before = (
+            []
+            if self.host_changed_tensor_storage
+            else [(value, value.untyped_storage()) for value in self._host_tensors]
+        )
         before = [
             (
                 value,
@@ -2285,18 +2416,28 @@ class CompileEnvironment:
             )
             for value in tensors
         ]
-        yield
-        changed = set()
-        for value, storage in storage_before:
-            current_storage = value.untyped_storage()
-            if current_storage is not storage:
-                changed.update((storage, current_storage))
-        if changed:
-            self._invalidate_tensor_storage_provenance(changed)
-        # Native value writes do not change storage. Opaque calls were already
-        # invalidated, so neither version counters nor inference-mode counters
-        # are needed for the remaining storage watches.
-        self._invalidate_mutated_tensor_storage_joins()
+        try:
+            yield
+        finally:
+            # Also where the call raises: a call that asks for a number of the
+            # trace (``ShapeSpecializingCall``) is run again, and the storages
+            # that its first attempt changed are those the second starts from.
+            changed = set()
+            for value, storage in storage_before:
+                current_storage = value.untyped_storage()
+                if current_storage is not storage:
+                    changed.update((storage, current_storage))
+            if changed or any(
+                value.untyped_storage() is not storage for value, storage in held_before
+            ):
+                self.host_changed_tensor_storage = True
+            if changed:
+                self._invalidate_tensor_storage_provenance(changed)
+            # Native value writes do not change storage. Opaque calls were
+            # already invalidated, so neither version counters nor
+            # inference-mode counters are needed for the remaining storage
+            # watches.
+            self._invalidate_mutated_tensor_storage_joins()
         for value, storage, original_shape, metadata in before:
             current = (*value.size(), *value.stride(), value.storage_offset())
             if (

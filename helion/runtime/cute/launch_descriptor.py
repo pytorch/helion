@@ -447,6 +447,26 @@ class CuteLaunchDescriptor:
     sm100_recurrence_plan: dict[str, object] | None
     gdn_recurrence_plan: dict[str, object] | None
     alias_plan: dict[str, object] | None
+    # The layouts of integers that a launch is held to the element type of:
+    # the position of each and the type that the kernel was compiled for
+    # (``layout_idx`` and ``device_layout_dtype`` of a worklist's plan that
+    # names the type of the layout it reads on the device).
+    held_layouts: tuple[tuple[int, str], ...]
+    # The offsets that a launch is held to the sizes and the strides of: the
+    # position, the sizes and, where the kernel compiled them, the strides
+    # (``layout_idx``, ``layout_sizes`` and ``layout_strides`` of the plan
+    # of a row union into an output that is proved fresh).
+    held_offsets: tuple[tuple[int, tuple[int, ...], tuple[int, ...] | None], ...]
+    # The tensors that a launch is held to the sizes and the strides of: the
+    # position of each, the sizes that its kernel was compiled for (None
+    # for one that it reads at the launch) and the strides that the kernel
+    # addresses it by, and whether the kernel stores into it and does not
+    # load it, where a size is the least that a launch brings
+    # (``stride_idx``, ``held_sizes``,
+    # ``held_strides`` and ``held_stored`` of a register-MMA GEMM's plan,
+    # whose body holds the extents and the strides of its bind as
+    # literals).
+    held_strides: tuple[tuple[int, tuple[int | None, ...], tuple[int, ...], bool], ...]
     plans_bake_tensor_shapes: bool
     # An argument's position with the element types that the kernel names for
     # it: the launcher compares the tensors of a launch with them.
@@ -499,6 +519,37 @@ class CuteLaunchDescriptor:
             ),
             alias_plan=_singleton(
                 plans, "helion_mma_dag_alias", "multiple mma_dag alias plans"
+            ),
+            held_layouts=tuple(
+                (
+                    cast("int", plan["layout_idx"]),
+                    cast("str", plan["device_layout_dtype"]),
+                )
+                for plan in plans
+                if "device_layout_dtype" in plan
+            ),
+            held_offsets=tuple(
+                (
+                    cast("int", plan["layout_idx"]),
+                    tuple(cast("list[int]", plan["layout_sizes"])),
+                    tuple(cast("list[int]", plan["layout_strides"]))
+                    if "layout_strides" in plan
+                    else None,
+                )
+                for plan in plans
+                if "layout_sizes" in plan
+            ),
+            held_strides=tuple(
+                (position, tuple(sizes), tuple(strides), stored)
+                for plan in plans
+                if "stride_idx" in plan
+                for position, sizes, strides, stored in zip(
+                    cast("list[int]", plan["stride_idx"]),
+                    cast("list[list[int | None]]", plan["held_sizes"]),
+                    cast("list[list[int]]", plan["held_strides"]),
+                    cast("list[bool]", plan["held_stored"]),
+                    strict=True,
+                )
             ),
             plans_bake_tensor_shapes=not (
                 bool(plans)

@@ -1023,8 +1023,12 @@ class TensorType(TypeInfo):
         super().__init__(origin)
         if origin.is_host() and CompileEnvironment.has_current():
             env = CompileEnvironment.current()
+            # The host code holds the tensor it was given and, in its place
+            # from here on, the one of the runtime layout.
+            env.register_host_tensor(fake_value)
             if env.tensor_has_runtime_layout(fake_value):
                 fake_value = env.runtime_layout_tensor(fake_value)
+                env.register_host_tensor(fake_value)
         self.fake_value = fake_value
         if origin.is_device():
             CompileEnvironment.current().add_kernel_tensor_size(
@@ -1345,7 +1349,9 @@ class TensorType(TypeInfo):
                 merged = self.fake_value.new_empty(shape)
             if host:
                 env.register_tensor_storage_join(
-                    merged, (self.fake_value, other.fake_value)
+                    merged,
+                    (self.fake_value, other.fake_value),
+                    same_origin=self.origin == other.origin,
                 )
                 if not common_strides:
                     # A host branch may select different layouts even when

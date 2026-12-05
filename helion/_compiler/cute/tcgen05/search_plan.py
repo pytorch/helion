@@ -2765,6 +2765,10 @@ def enable_cute_tcgen05_search(
             surface.cap_k_search(
                 spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
             )
+        elif axis_name == "m":
+            surface.cap_m_search(
+                spec._cute_tcgen05_config, env.block_sizes[block_idx], max_size
+            )
         else:
             env.block_sizes[block_idx].update_max_block(max_size)
         if min_size < floor:

@@ -7074,6 +7074,18 @@ def cute_flat_fields(
         )
     elif config_spec.tcgen05.search_enabled:
         fields.update(surface.flat_fields(config_spec.tcgen05))
+        if config_spec.tcgen05.grouped_warp_mma_search_supported:
+            # A grouped worklist search also measures flat warp alternatives.
+            # Preserve their physical thread layout across flatten/unflatten;
+            # all-zero thread counts keep legacy configs on the auto layout.
+            fields["num_threads"] = config_spec.num_threads
+            # A warp launch needs a coherent tile, thread layout and flat PID.
+            # Admit authored and compiler warp starts without mixing these
+            # coordinates independently into random native or SIMT programs.
+            fields["cute_collective_mma"] = EnumFragment(
+                (False, True), search_choices=(False,)
+            )
+            fields["cute_collective_static_layouts"] = BooleanFragment()
         if config_spec.cute_pointwise_region_block_ids:
             fields["num_threads"] = config_spec.num_threads
             fields["cute_vector_widths"] = config_spec.cute_vector_widths
@@ -8834,9 +8846,15 @@ class CuteSearchSurface(BackendSearchSurface):
         return CuteTcgen05Config(config_spec)
 
     def pins_thread_knobs(self, config_spec: ConfigSpec, block_id: int) -> bool:
-        return bool(
+        # The grouped warp field table carries explicit layouts through
+        # transfer. Keep the previous auto-only sampler for axes added solely
+        # for warp seeds; pointwise regions retain their own thread search.
+        return (
             config_spec.tcgen05.search_enabled
-            and config_spec.cute_pointwise_region_block_ids
+            and bool(
+                config_spec.cute_pointwise_region_block_ids
+                or config_spec.tcgen05.grouped_warp_mma_search_supported
+            )
             and block_id not in config_spec.cute_pointwise_region_block_ids
         )
 

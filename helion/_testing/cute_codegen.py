@@ -24,6 +24,7 @@ from torch.utils._python_dispatch import _get_current_dispatch_mode_stack
 from torch.utils._pytree import tree_leaves
 
 from .._compiler.compile_environment import CompileEnvironment
+from .._compiler.cute import cute_mma
 from .._compiler.cute.cutedsl_compat import _cute_backend_requirement_error
 from .._compiler.cute.full_tile_bounds import prove_full_tile_launch
 from .._compiler.cute.lane_loops.barriers import is_barrier as is_barrier
@@ -262,6 +263,25 @@ def cpu_bind(
         return kernel._bind_isolated(args)
 
 
+def with_index_type(
+    kernel: Kernel[object], index_dtype: torch.dtype = torch.int32
+) -> Kernel[object]:
+    """``kernel``'s function, configs and settings with ``index_dtype`` for
+    the type of its indices.
+
+    A kernel whose settings name no index type takes the environment's
+    (``HELION_INDEX_DTYPE``). A test whose expectation follows the index
+    type of its bind, what a bind with 32-bit row indices is offered for
+    one, binds the kernel this returns, so that it holds under either
+    setting of the environment."""
+    return type(kernel)(
+        kernel.fn,
+        configs=list(kernel.configs),
+        settings=dataclasses.replace(kernel.settings, index_dtype=index_dtype),
+        key=kernel._key_fn,
+    )
+
+
 def roll_loops(code: str, target: str = "roffset_1") -> list[ast.For]:
     """The loops over ``target`` in the kernel of rendered module ``code``,
     in order: a looped reduction's sweeps (reduce, then consume)."""
@@ -286,6 +306,19 @@ def exact_division_redo_branches(tree: ast.AST) -> list[ast.If]:
         if isinstance(node, ast.If)
         and "_cute_exact_div_redo_" in ast.unparse(node.test)
     ]
+
+
+@contextmanager
+def held_proof_given() -> Generator[None, None, None]:
+    """Inside, a bind is held wherever its reach is proven: the held proof
+    (``cute_mma._held_bind_proven``) answers as the reach proof does.
+
+    No bind is held under 64-bit row indices, where a key does not hold the
+    caller, so a test of what a held bind is planned under them binds and
+    renders its kernel in here; the same bind outside is one that takes
+    nothing that is added."""
+    with patch.object(cute_mma, "_held_bind_proven", cute_mma._index_reach_proven):
+        yield
 
 
 @contextmanager
