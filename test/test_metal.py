@@ -4270,6 +4270,40 @@ def row_max_then_scaled_groups(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+@helion.kernel(backend="metal", static_shapes=True)
+def two_pass_row_norm(
+    x: torch.Tensor, first: hl.constexpr
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """A row's sum of squares over one loop of its groups, reduced after it
+    (``"sum"``, or ``"mean"`` through ``torch.mean``, whose lowering adds its
+    sum as an extra node), scales the values a sibling loop carries, whose
+    sum of squares and maximum are reduced after that loop: a fused RMS norm
+    and per-row quant."""
+    m, g, lanes = x.shape
+    total = torch.empty([m], dtype=torch.float32, device=x.device)
+    top = torch.empty([m], dtype=torch.float32, device=x.device)
+    block_a = hl.register_block_size(g)
+    block_b = hl.register_block_size(g)
+    for tile_m in hl.tile(m, block_size=1):
+        s = hl.zeros([tile_m, block_a, lanes], dtype=torch.float32)
+        for tile_a in hl.tile(g, block_size=block_a):
+            v = x[tile_m, tile_a, :]
+            s = s + v * v
+        if first == "mean":
+            inv = torch.rsqrt(torch.mean(torch.sum(s, 1), -1) / g + 1e-6)
+        else:
+            inv = torch.rsqrt(torch.sum(torch.sum(s, -1), -1) / (g * lanes) + 1e-6)
+        t = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        acc = hl.zeros([tile_m, block_b, lanes], dtype=torch.float32)
+        for tile_b in hl.tile(g, block_size=block_b):
+            h = x[tile_m, tile_b, :] * inv[:, None, None]
+            t = t + h * h
+            acc = torch.maximum(acc, torch.abs(h))
+        total[tile_m] = torch.sum(torch.sum(t, -1), -1)
+        top[tile_m] = torch.amax(torch.amax(acc, -1), -1)
+    return total, top
+
+
 @helion.kernel(backend="metal")
 def beside_a_reduction_dim(x: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
     m, n = x.shape
@@ -5460,6 +5494,34 @@ class TestMetalReductionAfterTileLoop(unittest.TestCase):
             rtol=1e-6,
             atol=1e-6,
         )
+
+    def test_second_pass_reads_the_first_reduced_scalar(self) -> None:
+        """The second loop's carries read the row scalar the first loop's
+        after-loop combine left in every thread of the axis, and combine
+        after their own loop on the same axis.  MPS has no float64, so the
+        reference runs on the CPU."""
+        x = torch.randn(4, 16, 32, device=DEVICE)
+        x64 = x.cpu().double()
+        h = x64 * torch.rsqrt(x64.square().mean((1, 2)) + 1e-6)[:, None, None]
+        for form in ("sum", "mean"):
+            for block_sizes in ([8, 8], [4, 8], [8, 2]):
+                with self.subTest(form=form, block_sizes=block_sizes):
+                    config = helion.Config(
+                        block_sizes=block_sizes, num_threads=block_sizes, num_warps=8
+                    )
+                    args = (x, form)
+                    total, top = two_pass_row_norm.bind(args).compile_config(config)(
+                        *args
+                    )
+                    torch.testing.assert_close(
+                        total.cpu().double(),
+                        h.square().sum((1, 2)),
+                        rtol=1e-5,
+                        atol=1e-5,
+                    )
+                    torch.testing.assert_close(
+                        top.cpu().double(), h.abs().amax((1, 2)), rtol=1e-6, atol=1e-6
+                    )
 
     def test_a_reduction_dim_alongside(self) -> None:
         """A reduction dim's axis below the loop's: the body and the launch
