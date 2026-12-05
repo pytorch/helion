@@ -5757,6 +5757,65 @@ _ORACLE_UNCHECKED = {
     "no tile dependency graph": {"single_root_add/static", "single_root_add/dynamic"},
 }
 
+# The relations a case does not get exact: (exact, superset, failed); a failed
+# relation is all to all.  Every other case gets every relation exact.
+_ORACLE_INEXACT = {
+    "_two_roots_reading/dynamic": (0, 0, 1),
+    "broadcast_index_consumer/dynamic/48x80": (0, 0, 1),
+    "cartesian_affine_chain/dynamic/48x80": (0, 0, 1),
+    "cartesian_affine_join/dynamic/48x80": (0, 0, 2),
+    "coalesced_multi_producer_join/dynamic": (1, 0, 1),
+    "coalesced_single_producer_fanout/dynamic/48x80": (0, 0, 1),
+    "conditional_payload_completion_chain/static": (1, 1, 0),
+    "conditional_payload_completion_chain/dynamic": (0, 0, 2),
+    "counter_read_before_barrier/static": (3, 0, 1),
+    "counter_read_before_barrier/dynamic": (3, 0, 1),
+    "fan_in_and_split_keyed_consumers/dynamic": (0, 0, 4),
+    "fixed_block_dense_span_chain/dynamic/200": (0, 0, 1),
+    "fixed_index_view_chain/dynamic/8x6x80": (0, 0, 1),
+    "fixed_index_view_halves/dynamic/8x6x80": (0, 0, 2),
+    "flat_load_after_store/static": (0, 1, 0),
+    "flat_load_after_store/dynamic": (0, 1, 0),
+    "guarded_prefix_chain/dynamic": (0, 0, 2),
+    "guarded_readiness_fanout/dynamic": (0, 0, 1),
+    "guarded_row_pair/dynamic": (0, 0, 1),
+    "inline_then_two_rows/dynamic/48x80": (0, 0, 3),
+    "keyed_rows_beside_whole_read/dynamic/48x80": (1, 0, 1),
+    "masked_rows_chain/static": (0, 1, 0),
+    "masked_rows_chain/dynamic": (0, 1, 0),
+    "mixed_radix_continuation/static/48x80": (0, 2, 0),
+    "mixed_radix_continuation/dynamic/48x80": (0, 2, 0),
+    "mixed_radix_continuation/static/40x72": (0, 2, 0),
+    "nested_early_completion_chain/dynamic/48x80": (0, 0, 2),
+    "nested_load_store_chain/dynamic/48x80": (0, 0, 2),
+    "nested_store_chain/dynamic/48x80": (0, 0, 1),
+    "nested_two_axis_consumer/dynamic/48x80": (0, 0, 1),
+    "offset_affine_chain/static/200": (0, 0, 1),
+    "overshooting_tile_chain/dynamic/48x80": (0, 0, 1),
+    "pdl_store_chain/dynamic/48x80": (0, 0, 1),
+    "pdl_unwaited_chain/dynamic/48x80": (0, 0, 1),
+    "prewait_singleton_reduction/dynamic/48x80": (0, 0, 2),
+    "regrouped_view_of_whole_rows/dynamic": (0, 0, 2),
+    "row_block_beside_whole_rows/dynamic/8x6x80": (0, 0, 2),
+    "runtime_bound_store_chain/static": (0, 0, 1),
+    "runtime_bound_store_chain/dynamic": (0, 0, 1),
+    "scaled_then_self_guarded_chain/static": (2, 1, 0),
+    "shard_of_whole_rows/dynamic": (0, 0, 2),
+    "singleton_gate_chain/dynamic/48x80": (1, 0, 2),
+    "singleton_root_join/dynamic/48x80": (0, 0, 2),
+    "size_one_view_chain/dynamic/48x80": (0, 0, 1),
+    "source_ordered_reader/static": (1, 1, 0),
+    "source_ordered_reader/dynamic": (0, 1, 1),
+    "split_independent_merge/dynamic": (0, 0, 1),
+    "split_keyed_and_fan_in_consumers/dynamic": (0, 0, 4),
+    "split_merge_chain/dynamic/48x80": (0, 0, 1),
+    "split_merge_then_independent/dynamic": (0, 0, 1),
+    "split_norm_then_scale/dynamic/8x6x80": (1, 0, 2),
+    "streamed_sibling_reductions/dynamic/48x80": (0, 0, 2),
+    "streamed_singleton_reduction/dynamic/48x80": (0, 0, 2),
+    "three_way_affine_chain/static/40x72": (2, 1, 0),
+}
+
 
 def _binds_a_process_group(kernel: helion.Kernel) -> bool:
     """A distributed kernel: the oracle enumerates one rank's accesses."""
@@ -5809,3 +5868,73 @@ def test_relations_contain_the_truth(
     reasons = tuple(r for r, keys in _ORACLE_UNCHECKED.items() if key in keys)
     report.assert_sound(unchecked=reasons)
     assert report.ordered > 0 or reasons, report
+    if shape is not None:
+        key += "/" + "x".join(map(str, shape))
+    expected = _ORACLE_INEXACT.get(key, (report.exact, 0, 0))
+    assert report.precision == expected, (key, report.precision)
+
+
+@pytest.mark.cpu_only
+@skipUnlessBackends(["triton"])
+@skipIfTileIR("TileIR rejects implicit cross-loop dependencies")
+@skipIfRefEager("persistent tile-dependency codegen is unavailable")
+@pytest.mark.parametrize("pipeline", ["static", "dynamic"])
+@pytest.mark.parametrize(
+    "name,waits_after_guard",
+    [("scaled_then_guarded_chain", True), ("zeroed_then_guarded_chain", False)],
+)
+def test_a_killing_guarded_task_waits_before_its_guard(
+    name: str, waits_after_guard: bool, pipeline: str
+) -> None:
+    """The guarded rewrite of zeroed_then_guarded_chain kills the zero fill for
+    its reader (whose only edge is then from the guarded root), so the guarded
+    task waits for the fill before its guard and publishes after it whether or
+    not the guard holds.  scaled_then_guarded_chain's guard protects every
+    read of the producer, so its wait may follow the guard."""
+    kernel = globals()[name]
+    args = _ORACLE_ARGS[name]()
+    with cuda_metadata_trace():
+        bound = kernel.bind(args)
+        edges = bound.host_function.device_ir.tile_dependency_graph.edges
+        config = {
+            **bound.config_spec.default_config().config,
+            "pid_type": "persistent_blocked",
+            "cross_loop_pipeline": pipeline,
+            "num_sm_multiplier": 1,
+            "num_warps": 4,
+        }
+        code = bound.to_triton_code(helion.Config(**config))
+    assert {(edge.producer_root, edge.consumer_root) for edge in edges} == {
+        (0, 1),
+        (1, 2),
+    }
+    tree = ast.parse(code)
+    parents = {
+        child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)
+    }
+    (guard,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name)
+        and not node.test.id.startswith("tile_dependency")
+        and "acc =" in ast.unparse(node)
+    ]
+    # The statements before the guard on its path from its function.
+    before, node = [], guard
+    while not isinstance(node, ast.FunctionDef):
+        parent = parents[node]
+        body = next(
+            b
+            for b in (getattr(parent, f, None) for f in ("body", "orelse"))
+            if isinstance(b, list) and node in b
+        )
+        before += body[: body.index(node)]
+        node = parent
+    waits = ("tile_dependency_readiness_wait", "tile_dependency_root_barrier_wait")
+    inside = ast.unparse(guard)
+    assert any(w in inside for w in waits) == waits_after_guard, code
+    assert any(w in ast.unparse(s) for s in before for w in waits) != (
+        waits_after_guard
+    ), code
+    assert waits_after_guard or "atomic_add" not in inside, code
