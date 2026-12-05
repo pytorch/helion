@@ -57,8 +57,8 @@ from .codegen.tiling import REDUCTION_RUNS_MAX
 from .codegen.tiling import UNROLLED_RDIM_MAX
 from .support import MATMUL_DTYPES
 from .support import MIX_ORDER_REDUCTION
+from .support import factory_names_rdim
 from .support import mix_order_split
-from .support import names_rdim
 from .support import numerics_modes
 from .support import python_wrapper
 
@@ -1563,9 +1563,11 @@ class HelionChoices(InductorChoices):
         reduces the rdim, as cross-entropy's, keeps the loop, which reads it
         once. Other devices and backends keep Triton's rule, and
         config.triton.persistent_reductions off still asks for loops. The kernel
-        keeps an rdim it cannot write as one block in a loop, whatever this says
-        (names_rdim()), and so does an rdim past UNROLLED_RDIM_MAX that no
-        input's full rdim names (HelionScheduling.create_kernel_choices()),
+        keeps an rdim it cannot write as one block in a loop, whatever this says:
+        a short rdim (factory_names_rdim()) of a tile's runs or a
+        welford_reduce (HelionKernel.should_use_persistent_reduction()), or one that
+        no input's full rdim names, and so does an rdim past UNROLLED_RDIM_MAX
+        that no input's full rdim names (HelionScheduling.create_kernel_choices()),
         unless Helion can roll its factory dim
         (HelionScheduling.rolls_factory_rdim())."""
         if dot_keeps_k_loop(features):
@@ -1622,8 +1624,8 @@ class HelionChoices(InductorChoices):
         other a sum or product in a float dtype, over enough data that the
         second read would not come from L2 (5 * 2**20 elements, with an x of
         4096 or more), with config.triton.mix_order_reduction on. Helion's
-        conditions (takes_mix_order_pair()): an rdim Helion reads as one
-        block (names_rdim()) and a split of x that divides it
+        conditions (takes_mix_order_pair()): an rdim a factory names
+        (factory_names_rdim()) and a split of x that divides it
         (mix_order_split()). Neither node may already be in a mix-order
         kernel, nor may the node that is not contiguous
         (FusedMixOrderReductions' node2) hold a producer of its reductions
@@ -1686,7 +1688,7 @@ class HelionChoices(InductorChoices):
         return (
             isinstance(xnumel, sympy.Integer)
             and isinstance(rnumel, sympy.Integer)
-            and names_rdim(rnumel)
+            and factory_names_rdim(int(rnumel))
             and mix_order_split(int(xnumel), device) is not None
         )
 

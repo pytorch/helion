@@ -2553,6 +2553,20 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         torch.testing.assert_close(z, expected)
         torch.testing.assert_close(amax, expected.float().amax(-1))
 
+    def test_short_rdim_softmax(self):
+        # TestPersistentLoad.test_short_rdim_is_named_by_an_input on a GPU: the
+        # softmax over rdims of 9, its bias read at (r + 9*x) % 54, is one
+        # persistent kernel named by the input's full rdim, and matches eager.
+        def softmax(x, b):
+            y = (x + b.to(torch.bfloat16)).view(-1, 9).float()
+            return torch.softmax(y, -1).to(torch.bfloat16)
+
+        x = torch.randn(512, 54, device=DEVICE, dtype=torch.bfloat16)
+        b = torch.randn(54, device=DEVICE)
+        (source,) = self.compile(softmax, x, b, tol=1e-2, backend="cute")
+        self.assertIn("rdim = in0[tile_x, :].size(1)", source)
+        self.assertNotIn("tile_r", source)
+
     def test_masked_view(self):
         # TestInductorBackend.test_masked_view's pad: CuTe reads x through its
         # [64, 250] view too, masked past 250 along an x of 256.
@@ -3687,9 +3701,11 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         # a factory's dim, hl.zeros([tile_x, 300]), as an rdim of up to 1024
         # stays one block (HelionKernel.codegen_rdim()); a NaN, ties and an rdim
         # of -inf as in test_arg_reduction. pow2: an rdim of 128 is named rdim
-        # too, not 128. few: an rdim of 12, not a power of two, keeps a loop of one
-        # block, even under choices that make every reduction persistent
-        # (names_rdim()). welford: rdims in one block each, whose weight is R:
+        # too, not 128. few: an rdim of 12, not a power of two, which no
+        # factory's dim names, is one block named by the input's full rdim,
+        # in0[tile_x, :].size(1), under choices that make every reduction
+        # persistent (HelionKernel.codegen_rdim()). welford: rdims in one
+        # block each, whose weight is R:
         # test_welford_extremes' rdims of inf and its rdim of 1e38 and 0 in turn,
         # whose sum overflows, so that its mean is inf, as from Inductor's
         # persistent reductions (sum(x) / weight), where eager's Welford keeps
@@ -3729,12 +3745,12 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
             fn = lambda x: torch.softmax(F.pad(x, (0, 4), value=-1.0), -1)  # noqa: E731
         (source,) = self.compile(fn, x, expected=expected, tol=1e-4)
         # One block per row: no loop, and no accumulators across blocks.
-        self.assertEqual("for tile_r" in source, case == "few")
-        self.assertEqual("acc" in source, case == "few")
+        self.assertNotIn("for tile_r", source)
+        self.assertNotIn("acc", source)
         line = {
             "argmax": "rdim = hl.zeros([tile_x, 300]).size(1)",
             "pow2": "hl.arange(rdim)",
-            "few": "for tile_r in hl.tile(12):",
+            "few": "rdim = in0[tile_x, :].size(1)",
             "welford": " = 963.0\n",
             "neg_inf_row": "tmp0 = in0[tile_x, :]",
             "broadcast": ".expand(tile_x, rdim)",
@@ -3742,7 +3758,7 @@ def kernel(in0: torch.Tensor, out0: torch.Tensor) -> None:
         }[case]
         self.assertIn(line, source)
         self.assertEqual(
-            "rdim" in source, case in ("argmax", "pow2", "broadcast", "pad")
+            "rdim" in source, case in ("argmax", "pow2", "few", "broadcast", "pad")
         )
 
     def test_long_rdim_reduction(self):

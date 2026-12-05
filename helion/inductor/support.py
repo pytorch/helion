@@ -54,15 +54,22 @@ def numerics_modes() -> list[str]:
 
 def names_rdim(rnumel: sympy.Expr) -> bool:
     """Whether HelionKernel.rdim_code() can name an rdim of `rnumel` elements,
-    so that its reduction can be persistent. Not for an rdim of fewer
-    than 16 that is not a power of two: Helion sizes a factory's dim of under
-    16 by its value, so hl.zeros([tile_x, 12]).size(1) is 12 rather than the
-    reduction dim of in0[tile_x, :], and hl.arange(12) beside the slice fails
-    with "Attempting to broadcast a dimension of length 12". Such an rdim keeps
-    a loop over tile_r, of one block."""
-    if not rnumel.is_Integer:
-        return False
-    size = int(rnumel)
+    so that its reduction can be persistent: any static rdim. A factory's dim
+    names an rdim of 16 or more, or a power of two (factory_names_rdim());
+    a shorter one is named by an input's full rdim, in0[tile_x, :].size(1)
+    (HelionKernel.codegen_rdim()), and a persistent kernel that reads no input
+    along it keeps a loop over tile_r of one block
+    (HelionScheduling.create_kernel_choices())."""
+    return bool(rnumel.is_Integer)
+
+
+def factory_names_rdim(size: int) -> bool:
+    """Whether a factory beside a tile names an rdim of `size` elements,
+    hl.zeros([tile_x, size]).size(1): not for an rdim of fewer than 16 that is
+    not a power of two, which Helion sizes by its value, so
+    hl.zeros([tile_x, 12]).size(1) is 12 rather than the reduction dim of
+    in0[tile_x, :], and hl.arange(12) beside the slice fails with "The size of
+    tensor a (u1) must match the size of tensor b (12)"."""
     return size >= 16 or size == next_power_of_2(size)
 
 
