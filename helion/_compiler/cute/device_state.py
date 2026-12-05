@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from .cute_mma import _Tcgen05AuxPipelinePlan
     from .cute_mma import _Tcgen05SchedPipelinePlan
     from .epilogue_fanout import FanoutStore
+    from .fragment_epilogue import Tcgen05EpilogueDecline
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .fragment_shared_arena import SharedArenaRequest
     from .grouped_balanced_workers import GroupedBalancedWorkersPlan
@@ -878,10 +879,23 @@ class CuteDeviceFunctionState:
         self.tcgen05.fragment_epilogue_plan = plan
 
     def reject_tcgen05_fragment_epilogue_plan(
-        self, anchor: Node, *, bm: int, bn: int, bk: int
+        self,
+        anchor: Node,
+        *,
+        bm: int,
+        bn: int,
+        bk: int,
+        decline: Tcgen05EpilogueDecline | None = None,
     ) -> None:
-        """Memoize a failed thread-locality proof for this config."""
+        """Memoize a failed thread-locality proof for this config, and the
+        first reason one was refused."""
         self.tcgen05.rejected_fragment_epilogue_plans.add((anchor, bm, bn, bk))
+        if self.tcgen05.fragment_epilogue_decline is None:
+            self.tcgen05.fragment_epilogue_decline = decline
+
+    def tcgen05_fragment_epilogue_decline(self) -> Tcgen05EpilogueDecline | None:
+        """Why this config's thread-local epilogue plan was refused, if known."""
+        return self.tcgen05.fragment_epilogue_decline
 
     def tcgen05_fragment_epilogue_plan_was_rejected(
         self, anchor: Node, *, bm: int, bn: int, bk: int

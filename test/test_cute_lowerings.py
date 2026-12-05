@@ -15906,9 +15906,17 @@ class TestCuteLowerings(unittest.TestCase):
         expression = _mod(_floordiv(numerator, 2), 7)
         evaluate = expression.compile()
 
-        rendered = expression.render({"row": "row", "pair": "pair"})
+        names = {"row": "row", "pair": "pair"}
+        rendered = expression.render(names)
         self.assertIn("//", rendered)
-        self.assertIn("%", rendered)
+        # The dividend is negative for some rows and CuTe's integer ``%``
+        # truncates, so the remainder is rendered as Python's. A dividend
+        # that is proved non-negative keeps ``%``.
+        self.assertIn("_cute_python_mod(", rendered)
+        self.assertNotIn("%", rendered)
+        positive = _mod(_floordiv(_add(_mul(row, 3), _mul(pair, 5)), 2), 7)
+        self.assertIn("%", positive.render(names))
+        self.assertNotIn("_cute_python_mod(", positive.render(names))
         for row_value in range(4):
             for pair_value in range(5):
                 variables = {"row": row_value, "pair": pair_value}
@@ -15988,6 +15996,7 @@ class TestCuteLowerings(unittest.TestCase):
             "Any",
             SimpleNamespace(
                 requires_fragment_epilogue=True,
+                output_store_analysis=None,
                 operands=SimpleNamespace(
                     output_block_ids=(),
                     lhs=SimpleNamespace(

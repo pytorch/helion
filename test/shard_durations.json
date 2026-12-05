@@ -159,7 +159,7 @@
  "test/test_cute_fragment_arena_gpu.py": 4.0,
  "test/test_cute_fragment_assertion.py": 4.2,
  "test/test_cute_fragment_direct_store.py": 12.1,
- "test/test_cute_fragment_epilogue.py": 2.7,
+ "test/test_cute_fragment_epilogue.py": 168.5,
  "test/test_cute_fragment_half_mma.py": 21.2,
  "test/test_cute_fragment_index_domains_gpu.py": 2.2,
  "test/test_cute_fragment_input_layout_gpu.py": 0.7,

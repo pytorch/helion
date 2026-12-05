@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     from .fixed_token_rank1_recurrence import CuteFixedTokenRank1Plan
     from .flex_bwd_match import FlexBwdMatch
     from .flex_match import FlexMatch
+    from .fragment_epilogue import Tcgen05EpilogueDecline
     from .fragment_epilogue import Tcgen05FragmentEpiloguePlan
     from .gdn_recurrence import CuteGdnRecurrencePlan
     from .host_partial_sums import PartialSumStatement
@@ -418,6 +419,8 @@ class CuteTcgen05State:
     rejected_fragment_epilogue_plans: set[tuple[Node, int, int, int]] = (
         dataclasses.field(default_factory=set)
     )
+    # The first reason a plan above was refused: what the config's error says.
+    fragment_epilogue_decline: Tcgen05EpilogueDecline | None = None
     # The row-reduction sinks (``tcgen05.row_reduction``) of each registered
     # matmul, in graph order, the sink of each store and owned node, and the
     # sink stores whose accumulator walk was emitted.

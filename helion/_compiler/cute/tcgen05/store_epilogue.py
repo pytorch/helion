@@ -4773,12 +4773,123 @@ def _codegen_cute_store_tcgen05_tile(
     compact_tma_per_tile_setup: list[str] | None = None
     if fragment_epilogue is not None and fragment_epilogue.changes_shape:
         from ..fragment_epilogue import render_tcgen05_fragment_epilogue_group
+        from ..fragment_epilogue import render_tcgen05_fragment_epilogue_mask
 
         destination_bm = fragment_epilogue.destination_shape[-2]
         destination_bn = fragment_epilogue.destination_shape[-1]
         destination_subtile_count = len(fragment_epilogue.programs)
         compact_tma_store = tcgen05_value.use_tma_store_epilogue
         assert leading_index is not None
+        compact_masked = fragment_epilogue.mask_node is not None
+        if compact_masked and compact_tma_store:
+            # ``ensure_tcgen05_fragment_epilogue_plan`` refuses the config
+            # (C-SINK); the TMA store writes whole tiles.
+            raise exc.BackendUnsupported(
+                "cute", "C-SINK: a row-masked store needs the register-direct store"
+            )
+        # Vector width of the compact direct store, by the static argument of
+        # ``direct_store_align_bytes`` above: the row (and batch) strides and
+        # the destination tile are whole 16-byte multiples, and the plan
+        # proved from the T2R layout that a thread's destination run splits
+        # into packets of 16 bytes, each on consecutive columns of one row and
+        # starting at a whole packet.  The per-subtile pointer re-asserts the
+        # alignment, so a wrong claim faults instead of corrupting the output.
+        compact_store_align_bytes: int | None = None
+        compact_strides = tuple(tensor.stride())
+        if (
+            fragment_epilogue.destination_packet_registers * tensor.element_size() == 16
+            and all(isinstance(stride, int) for stride in compact_strides)
+            and compact_strides[-1] == 1
+            and not tcgen05_value.output_column_major
+            and all(
+                (stride * tensor.element_size()) % 16 == 0
+                for stride in compact_strides[:-1]
+            )
+            and (destination_bn * tensor.element_size()) % 16 == 0
+        ):
+            compact_store_align_bytes = 16
+        compact_store_vector = f"({num_bits} // {target_dtype}.width)"
+        compact_store_src, compact_store_dst = "", ""
+        compact_store_coord, compact_store_pred = "", ""
+        if compact_masked:
+            compact_store_src = df.new_var("tcgen05_compact_store_src")
+            compact_store_dst = df.new_var("tcgen05_compact_store_dst")
+            compact_store_coord = df.new_var("tcgen05_compact_store_coord")
+            compact_store_pred = df.new_var("tcgen05_compact_store_pred")
+
+        # A packet is what one store instruction writes.  Without the
+        # alignment proof nothing says a wider one lies in a single row, so a
+        # mask evaluated per packet then stores element by element.
+        compact_element_packets = (
+            compact_masked
+            and fragment_epilogue.mask_scope == "packet"
+            and compact_store_align_bytes is None
+        )
+
+        def _compact_masked_store_source(first: bool) -> str:
+            """The predicated store of one destination subtile.
+
+            ``cute.copy`` wants one predicate per element even under a vector
+            atom: every element of a packet takes the packet's.  One
+            evaluation of the mask serves every packet the plan proved to be
+            in its row: all of the thread's (``lane``: the first subtile
+            fills the predicates every subtile's store reads), this
+            subtile's, or one packet.
+            """
+            scope = fragment_epilogue.mask_scope
+            divide = (
+                f"    {compact_store_src} = cute.logical_divide("
+                f"{ttr_rd}, cute.make_layout({compact_store_vector}))\n"
+                f"    {compact_store_dst} = cute.logical_divide("
+                f"{compact_gd_subtile}, cute.make_layout({compact_store_vector}))\n"
+            )
+            copy = (
+                f"    cute.copy({simt_atom}, {compact_store_src}, "
+                f"{compact_store_dst}, pred={compact_store_pred})\n"
+            )
+            if scope == "lane" and not first:
+                return divide + copy
+            # Fresh loop variables for every fill: the DSL carries a name a
+            # staged loop rebinds into the next loop that rebinds it.
+            packet = df.new_var("tcgen05_compact_packet")
+            element = df.new_var("tcgen05_compact_element")
+            predicates = (
+                f"    {compact_store_pred} = cute.make_rmem_tensor("
+                f"{compact_store_src}.shape, cutlass.Boolean)\n"
+            )
+            if scope == "packet":
+                prelude, predicate = render_tcgen05_fragment_epilogue_mask(
+                    state,
+                    fragment_epilogue,
+                    coordinate=f"{compact_store_coord}[0, {packet}]",
+                    indent="        ",
+                )
+                return (
+                    divide
+                    + predicates
+                    + f"    {compact_store_coord} = cute.logical_divide("
+                    f"{compact_coord_subtile}, "
+                    f"cute.make_layout({compact_store_vector}))\n"
+                    f"    for {packet} in range("
+                    f"cute.size({compact_store_src}.shape[1])):\n"
+                    f"{prelude}"
+                    f"        for {element} in range({compact_store_vector}):\n"
+                    f"            {compact_store_pred}[{element}, {packet}] = "
+                    f"{predicate}\n" + copy
+                )
+            prelude, predicate = render_tcgen05_fragment_epilogue_mask(
+                state,
+                fragment_epilogue,
+                coordinate=f"{compact_coord_subtile}[0]",
+                indent="    ",
+            )
+            return (
+                prelude + divide + predicates + f"    for {packet} in range("
+                f"cute.size({compact_store_src}.shape[1])):\n"
+                f"        for {element} in range({compact_store_vector}):\n"
+                f"            {compact_store_pred}[{element}, {packet}] = "
+                f"{predicate}\n" + copy
+            )
 
         # The normal epilogue_tmem_copy_and_partition helper couples the full
         # accumulator partition to a destination derived from transformed
@@ -4857,6 +4968,16 @@ def _codegen_cute_store_tcgen05_tile(
                     f"    {compact_gd_subtile} = {compact_ttr_gd_grouped}["
                     f"(None, None, None, cutlass.Int32({destination_subtile}))]\n"
                 )
+                if compact_store_align_bytes is not None:
+                    scheduled_source += (
+                        f"    {compact_gd_subtile} = cute.make_tensor("
+                        f"cute.make_ptr({target_dtype}, "
+                        f"{compact_gd_subtile}.iterator.toint(), "
+                        "cute.AddressSpace.gmem, assumed_align=min("
+                        f"{tensor_name}.iterator.alignment, "
+                        f"{compact_store_align_bytes})), "
+                        f"{compact_gd_subtile}.layout)\n"
+                    )
             scheduled_source += (
                 f"    {compact_coord_subtile} = {compact_ttr_coord_grouped}["
                 f"(None, None, None, cutlass.Int32({destination_subtile}))]\n"
@@ -4905,6 +5026,10 @@ def _codegen_cute_store_tcgen05_tile(
                     f"{bsg_sd}[(None, {c_buffer})], "
                     f"{bsg_gd}[(None, cutlass.Int32({destination_subtile}))])\n"
                     f"        {c_pipeline}.producer_commit()\n"
+                )
+            elif compact_masked:
+                scheduled_source += _compact_masked_store_source(
+                    destination_subtile == 0
                 )
             else:
                 scheduled_source += (
@@ -4991,7 +5116,15 @@ def _codegen_cute_store_tcgen05_tile(
                     f"(None, None, None, cutlass.Int32(0))].layout)"
                 ),
                 (
-                    f"{num_bits} = min({compact_ttr_gd_grouped}.iterator.alignment "
+                    f"{num_bits} = {target_dtype}.width"
+                    if compact_element_packets
+                    else f"{num_bits} = min("
+                    f"min({tensor_name}.iterator.alignment, "
+                    f"{compact_store_align_bytes}) * 8, "
+                    f"cute.size({mcld}) * {target_dtype}.width)"
+                    if compact_store_align_bytes is not None
+                    else f"{num_bits} = min("
+                    f"{compact_ttr_gd_grouped}.iterator.alignment "
                     f"* 8, cute.size({mcld}) * {target_dtype}.width, 256)"
                 ),
                 (

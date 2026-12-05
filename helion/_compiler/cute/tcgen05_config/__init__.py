@@ -21,9 +21,12 @@ Role: knob table and planner facts (section 6 of ``../README.md``).
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     import torch
 
     from ....autotuner.config_spec import BlockSizeSpec
@@ -32,6 +35,7 @@ if TYPE_CHECKING:
     from ....runtime.settings import SplitKReduction
     from ..dense_gemm import DenseGemmFacts
     from ..epilogue_fanout import PairedFanoutPlan
+    from ..fragment_epilogue import Tcgen05EpilogueDecline
     from ..grouped_prefix_adaptive_n import GroupedPrefixAdaptiveNProfile
     from ..materialized_pdl import MaterializedOperandPdl
     from ..one_cta_pipeline import Tcgen05OneCtaPipelineFacts
@@ -44,6 +48,7 @@ from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
 from .knobs import CUTE_TCGEN05_CODEGEN_PROOF_CONFIG_KEYS
 from .knobs import CUTE_TCGEN05_DIAGNOSTIC_CONFIG_KEYS
 from .knobs import CUTE_TCGEN05_GROUPED_CONFIG_KEYS
+from .knobs import CUTE_TCGEN05_OPTION_KEYS
 from .knobs import CUTE_TCGEN05_STRATEGY_CONFIG_KEYS
 from .knobs import CUTE_TCGEN05_TUNABLE_KEYS
 from .knobs import TCGEN05_C_STAGES_CHOICES
@@ -66,6 +71,14 @@ from .knobs import _SeedValue
 from .knobs import _tcgen05_mma_impl_allowed
 from .knobs import _tile_in_fragments
 from .knobs import parse_tcgen05_grouped_static_problem_signature
+
+log = logging.getLogger(__name__)
+
+
+def names_tcgen05_option(config: Mapping[str, object]) -> bool:
+    """Whether ``config`` sets a knob of the tcgen05 pipeline
+    (``CUTE_TCGEN05_OPTION_KEYS``)."""
+    return any(key in CUTE_TCGEN05_OPTION_KEYS for key in config)
 
 
 class CuteTcgen05Config:
@@ -317,6 +330,38 @@ class CuteTcgen05Config:
         self.matmul_radix_store: bool = False
         # Block id of the leading passthrough (batch) axis, when any.
         self.matmul_leading_block_id: int | None = None
+        # Why the thread-local epilogue planner declined the code after the
+        # contraction (``fragment_epilogue.Tcgen05EpilogueDecline``): the
+        # first reason for the kernel's region, found at bind, and the first
+        # reason of the latest config whose plan was refused with one.  The
+        # latter is only ever overwritten: a config that compiles afterwards,
+        # or is refused without a reason, leaves the earlier reason in place.
+        # The errors that refuse a tcgen05 config on such a kernel quote them.
+        self.epilogue_decline: Tcgen05EpilogueDecline | None = None
+        self.epilogue_plan_decline: Tcgen05EpilogueDecline | None = None
+
+    def note_epilogue_decline(self, decline: Tcgen05EpilogueDecline) -> None:
+        """Keep the first reason the epilogue planner declined this kernel."""
+        if self.epilogue_decline is None:
+            self.epilogue_decline = decline
+            log.info("tcgen05 thread-local epilogue declined: %s", decline)
+
+    def epilogue_decline_note(self, config: Mapping[str, object] | None = None) -> str:
+        """What an error refusing a tcgen05 config adds about the epilogue.
+
+        Empty for a tcgen05 kernel, for a kernel the planner did not decline
+        and, with ``config``, for a config that sets no tcgen05 knob.
+        """
+        if (
+            self.search_enabled
+            or self.epilogue_decline is None
+            or (config is not None and not names_tcgen05_option(config))
+        ):
+            return ""
+        return (
+            " (the thread-local epilogue planner declined this kernel: "
+            f"{self.epilogue_decline})"
+        )
 
     @property
     def allowed_pid_types(self) -> tuple[PidTypeLiteral, ...]:

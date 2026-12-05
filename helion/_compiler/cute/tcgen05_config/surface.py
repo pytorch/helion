@@ -174,6 +174,7 @@ if TYPE_CHECKING:
 
 
 from .knobs import _TWO_CTA_PERSISTENT_PID_VETO
+from .knobs import CUTE_TCGEN05_OPTION_KEYS
 from .knobs import TCGEN05_C_STAGES_CHOICES
 from .knobs import TCGEN05_C_STAGES_SEARCH_CHOICES
 from .knobs import TCGEN05_L2_SWIZZLE_SEARCH_SIZES
@@ -1855,8 +1856,10 @@ def _target1_tvm_ffi_promotion_requested(config: dict[str, object]) -> bool:
 
 
 def _clear_target1_tvm_ffi_promotion_surface(config: dict[str, object]) -> None:
+    # The pipeline's options, not every key of their prefix: a kernel's own
+    # tunable may be named ``tcgen05_...``.
     for key in list(config):
-        if key.startswith("tcgen05_") or key == "epilogue_subtile":
+        if key in CUTE_TCGEN05_OPTION_KEYS or key == "epilogue_subtile":
             config.pop(key, None)
 
 
@@ -2243,7 +2246,8 @@ def _tcgen05_knob_set(
         repair._reject_config_key(
             config,
             key,
-            f"{key} is only supported for tcgen05-enabled CuTe matmul kernels",
+            f"{key} is only supported for tcgen05-enabled CuTe matmul kernels"
+            + state.epilogue_decline_note(),
             fix_invalid=fix_invalid,
         )
         return False
