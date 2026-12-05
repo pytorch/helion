@@ -45,6 +45,11 @@ from ..block_scaled_config import sm120_block_scaled_choices
 from ..block_scaled_config import sm120_native_only_pid_type
 from ..block_scaled_config import sm120_search_choices
 from ..cache_hint_forms import L2_POLICY_FORMS
+from ..companion_config import companion_search_fields
+from ..companion_config import companion_state_of
+from ..companion_config import enter_companion_config
+from ..companion_config import finalize_companion_config
+from ..companion_config import normalize_companion_config
 from ..cooperative_grid_init import grid_init_carrier
 from ..cooperative_grid_init import grid_init_surface
 from ..cute_flash import FLASH_KV_STAGE_KEY
@@ -5174,6 +5179,7 @@ def normalize_entry(
 ) -> None:
     _normalize_cute_mxfp8_root_lowering(config_spec, config, fix_invalid=fix_invalid)
     _normalize_kv_attention_root_lowering(config_spec, config)
+    enter_companion_config(config_spec, config)
     if CUTE_COMPILER_PIPELINE_KEY in config:
         _normalize_enum_fragment(
             config,
@@ -5337,6 +5343,11 @@ def normalize_knobs(
         facts=ragged_k_facts_of(config_spec),
         fix_invalid=fix_invalid,
         refusal=config_spec.cute_ragged_k_gemm_refusal,
+    )
+    normalize_companion_config(
+        config,
+        state=companion_state_of(config_spec),
+        fix_invalid=fix_invalid,
     )
     normalize_grouped_rna_config(
         config,
@@ -6877,6 +6888,7 @@ def normalize_finalize(
         facts=ragged_k_facts_of(config_spec),
         fix_invalid=fix_invalid,
     )
+    finalize_companion_config(config)
     validate_cluster_config(config_spec, config, fix_invalid=fix_invalid)
     normalize_cluster_finalizer(
         config,
@@ -8244,6 +8256,9 @@ def cute_flat_fields(
         fields["pid_type"] = EnumFragment(config_spec.allowed_pid_types)
     if config_spec.cross_loop_pipeline is not None:
         fields["cross_loop_pipeline"] = config_spec.cross_loop_pipeline
+        companion = companion_state_of(config_spec)
+        if companion is not None and companion.roots is not None:
+            fields.update(companion_search_fields(companion))
     fields.update(config_spec.user_defined_tunables)
     if (radix := config_spec.cute_radix_selection_graph) is not None:
         fields[RADIX_ALGORITHM_KEY] = EnumFragment(choices=RADIX_ALGORITHMS)

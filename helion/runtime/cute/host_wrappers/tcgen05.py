@@ -32,6 +32,7 @@ from ...._compiler.cute.tcgen05_constants import (
 )
 from ..arg_signature import schema_layout_facts
 from ..arg_signature import schema_pointer_alignment
+from ..occupancy import get_max_active_clusters
 from ..plan_facts import tcgen05_grouped_dynamic_ab_tensormap_rank
 from ..plan_facts import tcgen05_grouped_scheduler_mode
 from ..plan_facts import tcgen05_has_worklist_tensormaps
@@ -39,6 +40,7 @@ from ..plan_facts import tcgen05_plan_orientation
 from ..plan_facts import tcgen05_static_tensor_maps
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
+from .grouped_static import RESIDENT_GRID_PLAN_KEY
 from .grouped_static import grouped_static_active_clusters
 from .grouped_static import grouped_static_quotas
 
@@ -345,6 +347,23 @@ def emit_grouped_static_persistent(
         num_sm_multiplier=ctx.plan_int("num_sm_multiplier", 1),
         cluster_n=cluster_n,
     )
+    resident_grid = plan.get(RESIDENT_GRID_PLAN_KEY) is True
+    if resident_grid and ctx.device is not None and ctx.device.type == "cuda":
+        # The count above is SMs over the CTAs of a cluster.  The device holds
+        # fewer clusters of more than a pair at once (a cluster lives inside
+        # one GPC), and one CTA of these kernels an SM whatever the
+        # multiplier asks for: the surplus clusters would start only as the
+        # first ones retire, which a launch that waits for every CTA of its
+        # grid never lets them.  The count is the device's: it is asked
+        # without the stream of the launch, so a context that holds a part
+        # of the device's SMs is not seen (a stated limit of such launches,
+        # ``companion_device``, Alias guard).
+        max_active_clusters = min(
+            max_active_clusters,
+            get_max_active_clusters(
+                ctx.device, max(1, cluster_m) * cluster_n, reserved_sms=reserved_sms
+            ),
+        )
     quota_args = tuple(
         str(arg)
         for arg in cast("tuple[object, ...]", plan.get("static_group_quota_args", ()))
@@ -369,6 +388,12 @@ def emit_grouped_static_persistent(
             bn=ctx.plan_int("bn"),
             bk=ctx.plan_int("bk"),
             max_active_clusters=max_active_clusters,
+        )
+    if runtime_direct_clc and resident_grid:
+        raise exc.BackendUnsupported(
+            "cute",
+            "a CLC request grid launches a cluster per work item, which the "
+            "device does not hold at once",
         )
     if runtime_direct_clc:
         # The host table is exact: one real output record per z cluster, with

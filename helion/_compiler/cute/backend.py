@@ -2266,6 +2266,16 @@ class CuteBackend(Backend):
                 "bound.to_code(config, options=OutputCodeOptions(allow_helion_deps=False)) "
                 "for the portable program of one binding"
             )
+        if config.get("cross_loop_pipeline") == "companion":
+            # The bundle's standalone module asks no call which of its
+            # tensors share memory, and the join is refused there
+            # (``companion_pipeline.generate_companion_pipeline``).
+            raise exc.InvalidConfig(
+                "An unversioned AOT standalone bundle cannot export the companion "
+                'pipeline (cross_loop_pipeline="companion"): its standalone module '
+                "does not ask a call which of its tensors share memory; use "
+                'cross_loop_pipeline="barrier"'
+            )
 
     def aot_fallback_config(self, spec: ConfigSpec, config: Config) -> Config:
         from .cooperative_grid_init import grid_init_requested

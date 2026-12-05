@@ -57,6 +57,7 @@ GENERATOR_ORDER = (
     "bounded_cache",
     "split_k_cluster",
     "ragged_k_gemm",
+    "companion_pipeline",
     "split_k_workspace",
     "materialized_fission",
     "ordered_phases",

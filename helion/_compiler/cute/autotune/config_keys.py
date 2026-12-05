@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from ..bf16_kv_attention_config import BF16_KV_ATTENTION_CONFIG_KEYS
 from ..block_scaled_config import BLOCK_SCALED_CONFIG_KEYS
+from ..companion_config import COMPANION_CONFIG_KEYS
 from ..compile_options import (
     CUTE_COMPILER_PIPELINE_CHOICES as CUTE_COMPILER_PIPELINE_CHOICES,
 )
@@ -353,6 +354,7 @@ CUTE_CONFIG_KEYS: frozenset[str] = frozenset(
         SPLIT_K_FINALIZER_KEY,
         *WORKSPACE_CONFIG_KEYS,
         *RAGGED_K_CONFIG_KEYS,
+        *COMPANION_CONFIG_KEYS,
         *GROUPED_RNA_CONFIG_KEYS,
         *FLASH_CONFIG_KEYS,
         *CUTE_FLASH_GATE_KEYS,

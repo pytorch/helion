@@ -112,7 +112,7 @@ PidTypeLiteral = Literal[
     "persistent_blocked",
     "persistent_interleaved",
 ]
-CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic"]
+CrossLoopPipelineLiteral = Literal["barrier", "static", "dynamic", "companion"]
 EvictionPolicyLiteral = Literal["", "first", "last"]
 LoadCacheModifierLiteral = Literal["", ".cg"]
 StoreCacheModifierLiteral = Literal["", ".cs", ".wt"]
@@ -1048,7 +1048,27 @@ class Config(Mapping[str, object]):
                 with fixed worker ownership or one-shot packet dispatch,
                 respectively (under the gluon ring, dynamic workers claim the
                 tasks of a data-dependent task count past a fixed first wave).
+                ``"companion"`` (CuTe only) runs row-mover loops on extra
+                warps of the grouped tcgen05 worklist loop that reads the
+                rows of one, in one launch; ``cute_companion_warps``,
+                ``cute_companion_chunk``, ``cute_companion_rows`` and
+                ``cute_companion_configs`` (the loops' own configs, the
+                worklist's last) shape it. Where a mover reads at addresses
+                it loads and another loop stores into a tensor of the
+                caller's, the launch compares those addresses with the
+                stored tensors and keeps the loops in the order of the
+                source where one lies inside; it compares virtual addresses,
+                so one buffer mapped at two addresses is the caller's to
+                rule out, it waits for every block of the launch before any
+                loop stores, so two such launches must not run on one device
+                at the same time (from two streams), and a search takes this
+                form for such a kernel only where
+                ``autotune_config_overrides`` names it.
                 Unsupported kernels reject this field.
+                A launch that compares addresses is for a context that holds
+                the whole device: in one that holds a part of its SMs (a
+                green context, an MPS limit on the active threads) its
+                blocks may never all start.
             num_sm_multiplier: Positive integer multiplier for the number of SMs
                 in persistent kernels. The autotuner searches powers of two, but
                 explicit configurations may use intermediate values.

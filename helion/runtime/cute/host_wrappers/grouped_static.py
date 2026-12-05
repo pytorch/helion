@@ -5,6 +5,15 @@ launcher's grouped metadata builder."""
 
 from __future__ import annotations
 
+# A grouped static plan with this key set launches a grid of clusters the
+# device holds at once: something in the launch ends only once every CTA of
+# the grid has started (the alias guard of a CuTe companion pipeline).  The
+# wrapper then bounds the grid by the driver's count of co-resident clusters,
+# which is below the SMs a cluster for clusters above a pair
+# (``occupancy.get_max_active_clusters``), and builds no grid of a cluster per
+# work item.
+RESIDENT_GRID_PLAN_KEY = "resident_grid"
+
 
 def grouped_static_active_clusters(
     *,
