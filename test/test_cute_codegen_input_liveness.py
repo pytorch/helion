@@ -126,10 +126,14 @@ def _state_update(
     return out
 
 
+# The resident schedule of the test's config needs Int32 store offsets, and
+# its render on a bind with 64-bit indices is refused: the kernel names the
+# index type, so the test does not depend on HELION_INDEX_DTYPE.
 @helion.kernel(
     backend="cute",
     static_shapes=False,
     autotune_effort="none",
+    index_dtype=torch.int32,
     ignore_warnings=[helion.exc.TensorOperationInWrapper],
 )
 def _center_rows_into_a_fresh_view(
