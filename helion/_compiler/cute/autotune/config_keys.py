@@ -295,6 +295,7 @@ CUTE_MISC_SCHEDULE_KEYS: tuple[str, ...] = (
     "cute_pointer_packets",
     "cute_asm_packets",
     "cute_scan_warp_totals",
+    "cute_mixed_tile_order",
 )
 # The knobs that carry ``load_eviction_policies`` onto load forms which
 # dropped them before the knob existed: the L2 policies on 32-byte packets
@@ -322,6 +323,10 @@ CUTE_ASM_PACKETS_KEY = "cute_asm_packets"
 # the knob existed) for a scan with a floating-point value.  A kernel
 # without static shapes folds whatever the key says.
 CUTE_SCAN_WARP_TOTALS_KEY = "cute_scan_warp_totals"
+# The order in which the blocks of a flat grid take its tiles: the linear
+# one (the only one before the knob existed) or a mixed one
+# (``mixed_tile_order``).
+CUTE_MIXED_TILE_ORDER_KEY = "cute_mixed_tile_order"
 # Launch geometry knobs: never implicit defaults (a pinned config keeps them).
 CUTE_LAUNCH_KEYS: tuple[str, ...] = (
     "cute_cluster_n",

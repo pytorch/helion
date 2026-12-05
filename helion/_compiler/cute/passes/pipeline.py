@@ -323,9 +323,10 @@ def _block_grid_dims(
 def _exact_flat_grid(fn: DeviceFunction) -> int | None:
     """The CTA count of a flat launch whose extents are all static: the grid
     is ``(count, 1, 1)`` and ``block_idx[0]`` is the virtual pid itself (no
-    XCD remap, no shared pid), so the per-axis pids it decomposes into are
-    the ``//`` / ``%`` arithmetic the proven-bounds pass evaluates.  A host
-    wrapper plan launches its own grid (``grid_x``), so none is proven."""
+    XCD remap, no shared pid, no mixed tile order), so the per-axis pids it
+    decomposes into are the ``//`` / ``%`` arithmetic the proven-bounds pass
+    evaluates.  A host wrapper plan launches its own grid (``grid_x``), so
+    none is proven."""
     from ...program_id import FlatProgramIDs
 
     pid = fn.pid
@@ -334,6 +335,7 @@ def _exact_flat_grid(fn: DeviceFunction) -> int | None:
         or fn.cute_state.lanes.simt_cluster_n != 1
         or pid.shared_pid_var is not None
         or fn.config.get("xcd_remap", False)
+        or fn.config.cute_mixed_tile_order
         or cute_codegen_state(fn.codegen).wrapper_plans
     ):
         return None
@@ -1726,6 +1728,25 @@ def _element_load_hints(s: _KernelDefState) -> bool:
     return s.ctx.config.cute_scalar_load_hints or s.ctx.config.cute_narrow_load_hints
 
 
+def _check_mixed_tile_order(s: _KernelDefState) -> None:
+    """``cute_mixed_tile_order`` changes the tile a block runs through the
+    coordinates of one flat grid: refuse a kernel with another grid, with a
+    launch a host wrapper plans, or with code or inline assembly that reads
+    the block index itself."""
+    from ..mixed_tile_order import assembly_names_block_register
+    from ..mixed_tile_order import check_mixed_tile_order
+
+    check_mixed_tile_order(
+        s.fn.pid,
+        s.definition,
+        planned_launch=bool(cute_codegen_state(s.fn.codegen).wrapper_plans),
+        dependent_launch=bool(s.ctx.config.get("cute_pdl", False)),
+        block_register_assembly=assembly_names_block_register(
+            HostFunction.current().device_ir
+        ),
+    )
+
+
 def _predicate_element_loads(s: _KernelDefState) -> None:
     from ..predicated_element_loads import predicate_element_loads
 
@@ -2463,6 +2484,14 @@ KERNEL_DEF_PASSES: tuple[KernelDefPass, ...] = (
         _config_flag("cute_parallel_row_sum"),
         _validate_parallel_row_sum,
         # Validate shared-memory order and CTA convergence on the final AST.
+        requires=(RENAMED,),
+    ),
+    KernelDefPass(
+        "check_mixed_tile_order",
+        _config_flag("cute_mixed_tile_order"),
+        _check_mixed_tile_order,
+        # A check of the finished kernel: after every pass that could add a
+        # reader of the block index.
         requires=(RENAMED,),
     ),
 )

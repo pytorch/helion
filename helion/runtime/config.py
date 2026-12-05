@@ -203,6 +203,7 @@ class Config(Mapping[str, object]):
         cute_pointer_packets: bool | None = None,
         cute_asm_packets: bool | None = None,
         cute_scan_warp_totals: bool | None = None,
+        cute_mixed_tile_order: bool | None = None,
         cute_pdl: bool | None = None,
         cute_pdl_capture_overlap: bool | None = None,
         cute_pdl_release: CutePdlReleaseLiteral | None = None,
@@ -849,6 +850,39 @@ class Config(Mapping[str, object]):
                 ``float4_e2m1fn_x2``, which generated code stores as
                 ``Uint8``) over more than one warp with such a combine
                 function is refused instead, whatever the option.
+            cute_mixed_tile_order: Run the tiles of a flat grid
+                (``pid_type="flat"``, no L2 grouping) in a mixed order. Block
+                ``b`` otherwise runs tile ``b``; where blocks start in the
+                order of their index (observed on the devices this was
+                measured on, not promised by CUDA), the blocks in flight are
+                a run of neighbouring tiles, and where the cost of a tile
+                differs along the grid in long runs (rows reached through
+                device pointers, some on another device), the launch works
+                through the slow runs and the fast runs one after the other.
+                On, block ``b`` of a grid coordinate with ``n`` tiles runs
+                tile ``(b * s) % n``, ``s`` the integer coprime to ``n``
+                nearest ``round(n * (sqrt(5) - 1) / 2)`` (the golden section
+                of the range; the lower of two equally near;
+                each coordinate of a grid of several on its own; one with
+                fewer than five tiles, or whose count is not known when the
+                kernel is compiled, keeps its order). Guaranteed is a
+                permutation of each coordinate: every tile still runs
+                exactly once, and what a tile computes and stores is
+                unchanged; only which block runs it is. That consecutive
+                blocks of the fastest coordinate then run tiles far apart,
+                so slow and fast tiles are in flight together, is what the
+                step is chosen for; what it saves depends on the workload.
+                Off by default, and never set by the autotuner: a search on
+                one device does not see what it is for. A config that turns
+                it on (``True``) with another ``pid_type`` or with an
+                ``l2_groupings`` above 1 is invalid. Compilation refuses it
+                for a kernel with several root loops, one whose launch a host
+                wrapper plans (a matrix multiply on tensor cores, for one),
+                one a whole-kernel generator emits, and one that reads the
+                block index, the index of its cluster or the block's place in
+                its cluster outside its tile coordinates, inline assembly
+                that names a register of these (``%ctaid``, ``%clusterid``,
+                ``%cluster_ctaid``, ``%cluster_ctarank``) included.
             cute_pdl: Launch the kernel as a programmatic dependent of the
                 previous kernel in the stream: its launch and prologue overlap
                 that kernel's tail and it waits (``griddepcontrol.wait``) ahead
@@ -1120,6 +1154,7 @@ class Config(Mapping[str, object]):
             "cute_pointer_packets": cute_pointer_packets,
             "cute_asm_packets": cute_asm_packets,
             "cute_scan_warp_totals": cute_scan_warp_totals,
+            "cute_mixed_tile_order": cute_mixed_tile_order,
             "cute_pdl": cute_pdl,
             "cute_pdl_capture_overlap": cute_pdl_capture_overlap,
             "cute_pdl_release": cute_pdl_release,
@@ -1485,6 +1520,10 @@ class Config(Mapping[str, object]):
         # None where the config does not name it: the scan then decides.
         value = self.config.get("cute_scan_warp_totals")
         return value if type(value) is bool else None
+
+    @property
+    def cute_mixed_tile_order(self) -> bool:
+        return self.config.get("cute_mixed_tile_order") is True
 
     @property
     def cute_exact_div_form(self) -> CuteExactDivFormLiteral:

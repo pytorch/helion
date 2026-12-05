@@ -121,6 +121,7 @@ _BASE_VALID_KEYS = """
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
+    cute_mixed_tile_order
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
@@ -321,6 +322,7 @@ _BASE_BACKEND_SPECIFIC_KEYS = """
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
+    cute_mixed_tile_order
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
@@ -466,6 +468,7 @@ _BASE_CUTE_IMPLICIT_DEFAULT_KEYS = """
     cute_guarded_lanes
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_unroll cute_materialized_operand_schedule cute_materialized_schedule
+    cute_mixed_tile_order
     cute_cached_gathers cute_early_sweep_loads cute_narrow_load_hints cute_packet_prefetch cute_pair_lane_math cute_pdl cute_pdl_capture_overlap cute_pdl_release cute_pipeline_row_packets cute_pointer_packets cute_pointwise_pid_type
     cute_predicated_element_loads cute_proven_bounds cute_radix_boundary_early_exit
     cute_radix_cached_payload_inverse cute_radix_candidate_capacity
@@ -587,6 +590,7 @@ _BASE_CUTE_ACCEPTED = """
     cute_host_paired_sum cute_independent_reduction cute_integer_loop_reduction
     cute_lane_layouts cute_lane_unroll cute_materialized_operand_schedule
     cute_materialized_schedule cute_matmul_family cute_min_blocks_per_mp
+    cute_mixed_tile_order
     cute_mma_dag cute_mma_dag_aux cute_mma_dag_cluster cute_mma_dag_derived
     cute_mma_dag_epilogue cute_mma_dag_exchange cute_mma_dag_loads
     cute_mma_dag_lookahead cute_mma_dag_pass_warps cute_mma_dag_persistent
