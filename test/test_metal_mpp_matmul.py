@@ -17366,7 +17366,12 @@ class TestMppThreadgroupBudget(unittest.TestCase):
         (out, _), code, msl = _run(attention_metal, args, None)
         _close(out, expected)
         self.assertEqual(math.prod(_launch(code)), 128)
-        self.assertEqual(msl.count("for (int slice_lane_"), 1)
+        # One lane loop, which may run as a loads-first pair over the same
+        # loop variable (``mpp_matmul._loads_first``): a lane or, dealt in
+        # blocks, its block index.
+        headers = re.findall(r"for \(int (slice_lane_\w+) =", msl)
+        self.assertEqual(len(set(headers)), 1)
+        self.assertLessEqual(len(headers), 2)
         runs = [m.start() for m in re.finditer(r"_mpp_op_\d+\.run\(", msl)]
         self.assertTrue(runs)
         for pos in runs:
