@@ -26,6 +26,7 @@ from helion._testing.cute_codegen import load_generated_module
 from helion._testing.cute_fragment_simulator import simulate_independent_fragment
 from helion._testing.cute_output_addresses import generated_output_address_coverage
 from helion._testing.triton_codegen import interpret_triton_kernel
+from helion.autotuner.config_generation import ConfigGeneration
 import helion.language as hl
 
 pytestmark = [
@@ -2145,6 +2146,164 @@ def test_flat_xyz_checks_raw_grid_and_shifted_product_before_launch(tmp_path):
             torch.zeros(8),
             _launcher=lambda *a, **kw: pytest.fail("launched oversized grid"),
         )
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_tile_1d(x):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size(0)):
+        out[tile] = x[tile] + 1.0
+    return out
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_grid_1d(x):
+    out = torch.empty_like(x)
+    for i in hl.grid(x.size(0)):
+        out[i] = x[i] + 1.0
+    return out
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_tile(x):
+    out = torch.empty_like(x)
+    for tile in hl.tile(x.size()):
+        out[tile] = x[tile] + 1.0
+    return out
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_grid(x):
+    out = torch.empty_like(x)
+    for index in hl.grid(x.size()):
+        out[index] = x[index] + 1.0
+    return out
+
+
+def _with_pid_type(bound, pid_type, **extra):
+    config = bound.config_spec.default_config().config
+    return helion.Config(**{**config, **extra, "pid_type": pid_type})
+
+
+@skipUnlessBackends(["triton", "cute", "metal"])
+@pytest.mark.parametrize(
+    ("kernel", "shape", "extra"),
+    [
+        (_xyz_tile_1d, [64], {}),
+        (_xyz_grid_1d, [64], {}),
+        (_xyz_tile, [2, 2, 4, 8], {}),
+        (_xyz_tile, [2, 2, 4, 8], {"flatten_loops": [True]}),
+        (_xyz_grid, [2, 2, 4, 8], {}),
+    ],
+    ids=["tile-1d", "grid-1d", "tile-4d", "tile-4d-flattened", "grid-4d"],
+)
+def test_xyz_pid_type_on_a_root_of_other_than_two_or_three_dims_is_refused(
+    kernel, shape, extra
+):
+    """The config spec offers ``pid_type="xyz"`` only for a root of 2 or 3
+    dims, but a config written or saved for another kernel can still ask for
+    it; a root of other dims, flattened or not, refuses it as a config error."""
+    dims = f"{len(shape)} dim" if len(shape) == 1 else f"{len(shape)} dims"
+    with cpu_render_target():
+        bound = cpu_bind(kernel, (torch.zeros(shape),))
+        saved = helion.Config.from_json(_with_pid_type(bound, "xyz", **extra).to_json())
+        with pytest.raises(
+            helion.exc.InvalidConfig,
+            match=r"pid_type='xyz' can only be used with a root loop of 2 or 3 dims, "
+            rf"got a root loop of {dims}\b",
+        ):
+            bound.to_code(saved)
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_two_tiles(x, y):
+    a, b = torch.empty_like(x), torch.empty_like(y)
+    for tile in hl.tile(x.size()):
+        a[tile] = x[tile] + 1.0
+    for tile in hl.tile(y.size()):
+        b[tile] = y[tile] + 1.0
+    return a, b
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_three_tiles(x, y, z):
+    a, b, c = torch.empty_like(x), torch.empty_like(y), torch.empty_like(z)
+    for tile in hl.tile(x.size()):
+        a[tile] = x[tile] + 1.0
+    for tile in hl.tile(y.size()):
+        b[tile] = y[tile] + 1.0
+    for tile in hl.tile(z.size()):
+        c[tile] = z[tile] + 1.0
+    return a, b, c
+
+
+@helion.kernel(backend=_get_backend(), static_shapes=True)
+def _xyz_two_grids(a, b):
+    for i, j in hl.grid([2, 2]):
+        a[i % 2, j % 2] = 1.0
+    for i, j in hl.grid([2, 2]):
+        b[i % 2, j % 2] = 1.0
+    return a, b
+
+
+@skipUnlessBackends(["triton", "cute", "metal"])
+@pytest.mark.parametrize(
+    ("kernel", "shapes"),
+    [
+        (_xyz_two_tiles, [[64, 64], [64, 64]]),
+        (_xyz_two_tiles, [[16, 32], [4, 8, 8]]),
+        (_xyz_three_tiles, [[16, 32], [8, 8], [32, 16]]),
+        (_xyz_two_grids, [[2, 2], [2, 2]]),
+        # Right by coincidence before the refusal: no tile in the first root
+        # and one tile along the second root's second dim.
+        (_xyz_two_tiles, [[0, 16], [64, 8]]),
+    ],
+    ids=["two-2d", "2d-and-3d", "three-2d", "two-grids", "first-empty"],
+)
+def test_xyz_pid_type_on_roots_that_share_program_ids_is_refused(kernel, shapes):
+    """Roots that share program IDs launch one flat grid; xyz would read
+    ``program_id(1)`` and each root's raw ``program_id(0)`` from it."""
+    with cpu_render_target():
+        bound = cpu_bind(kernel, tuple(torch.zeros(shape) for shape in shapes))
+        with pytest.raises(
+            helion.exc.InvalidConfig,
+            match=r"pid_type='xyz' can only be used with one root loop, got several "
+            r"root loops that share program IDs",
+        ):
+            bound.to_code(_with_pid_type(bound, "xyz"))
+
+
+@skipUnlessBackends(["triton", "cute", "metal"])
+@pytest.mark.parametrize("shape", [[8, 16], [4, 4, 8]])
+def test_xyz_pid_type_on_a_root_of_two_or_three_dims_reads_an_axis_per_dim(shape):
+    with cpu_render_target():
+        bound = cpu_bind(_xyz_tile, (torch.zeros(shape),))
+        code = bound.to_code(_with_pid_type(bound, "xyz"))
+    if matchesBackends(["triton"]):  # TileIR keeps Triton's program ids
+        axis = "tl.program_id({})"
+    else:
+        axis = {"cute": "cute.arch.block_idx()[{}]", "metal": "tgid[{}]"}[
+            _get_backend()
+        ]
+    assert all(axis.format(dim) in code for dim in range(len(shape)))
+
+
+@skipUnlessBackends(["triton", "cute", "metal"])
+def test_xyz_pid_type_is_not_searched_on_a_one_dim_root():
+    with cpu_render_target():
+        one_dim = cpu_bind(_xyz_tile_1d, (torch.zeros(64),)).config_spec
+        two_dim = cpu_bind(_xyz_tile, (torch.zeros(8, 16),)).config_spec
+        configs = ConfigGeneration(one_dim).random_population(16)
+    assert "xyz" not in one_dim.allowed_pid_types
+    assert one_dim.disallowed_pid_type_reasons["xyz"].startswith(
+        "grid does not fit the y/z launch grid"
+    )
+    # The search's pid_type choices (CuTe's search has the fragment only for
+    # seeds that ask for xyz), and a sample of its configs.
+    fragment = one_dim._flat_fields().get("pid_type")
+    assert fragment is None or "xyz" not in fragment.choices
+    assert all(config.config.get("pid_type") != "xyz" for config in configs)
+    assert "xyz" in two_dim.allowed_pid_types
 
 
 @skipUnlessBackends(["triton"])

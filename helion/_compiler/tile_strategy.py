@@ -2586,7 +2586,25 @@ class BlockSizeTileStrategy(TileStrategy):
             return WorklistProgramIDs(upper_expr=str(env.compact_worklist_upper))
         pid_type = self.fn.config.pid_type
         if pid_type == "xyz":
-            assert 1 < len(self.block_ids) <= 3
+            # The config spec offers xyz only for one root of 2 or 3 dims, or
+            # for roots the backend launches separately; a config written or
+            # saved for another kernel can still ask for it.
+            if not 1 < len(self.block_ids) <= 3:
+                dims = len(self.block_ids)
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with a root loop of 2 or 3 "
+                    f"dims, got a root loop of {dims} dim{'' if dims == 1 else 's'}"
+                )
+            # Roots that share program IDs launch one flat grid and each
+            # finds its tiles from the shared pid, which XYZProgramIDs never
+            # reads.
+            if isinstance(self.fn.pid, ForEachProgramID) and not (
+                env.backend.roots_fissioned(env)
+            ):
+                raise exc.InvalidConfig(
+                    "pid_type='xyz' can only be used with one root loop, got "
+                    "several root loops that share program IDs"
+                )
             return XYZProgramIDs()
         backend_pid = env.backend.create_program_ids(self.fn, pid_type, self.block_ids)
         if backend_pid is not None:
