@@ -20,6 +20,7 @@ from collections import Counter
 from typing import TYPE_CHECKING
 
 from .lane_fold import tl_load
+from .msl_expr import PHILOX_UNIFORM
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -203,6 +204,8 @@ def _type(node: ast.expr, env: Mapping[str, str]) -> str | None:
             return env.get(first.id) or None
         if name in ("static_cast", "as_type") and isinstance(first, ast.Name):
             return first.id
+        if name == PHILOX_UNIFORM:  # the uniform draw returns a float
+            return FLOAT
         if isinstance(func, ast.Name) and name in _SCALAR_TYPES:  # float(0.0)
             return name
         if name in _SAME_TYPE_CALLS:
