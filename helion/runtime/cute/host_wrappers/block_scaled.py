@@ -8,6 +8,9 @@ entry into the wrapper namespace and spells the host call.
 
 from __future__ import annotations
 
+from typing import Any
+from typing import cast
+
 from .... import exc
 from ...._compiler.cute.block_scaled_config import BALANCED_MAX_BATCHES
 from ...._compiler.cute.block_scaled_config import K_PREFIX_K_LIMIT
@@ -24,6 +27,7 @@ from ...._compiler.cute.block_scaled_config import nvfp4_stage_bytes
 from ...._compiler.cute.block_scaled_config import paired_direct_tiles
 from ...._compiler.cute.block_scaled_config import valid_gate_clamp
 from ...._compiler.cute.block_scaled_window_program import valid_window_program
+from ...._compiler.cute.companion_device import state_bytes
 from .context import HostWrapperContext
 from .context import HostWrapperEmitter
 
@@ -560,6 +564,12 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                     "cute",
                     f"batched block-scaled {role} does not match the bound layout",
                 )
+        if "companion" in plan:
+            _check_companion(ctx, plan, batches * m, [plan[r + "_idx"] for r in roles])
+    elif "companion" in plan:
+        raise exc.BackendUnsupported(
+            "cute", "a companion pipeline feeds a batched projection only"
+        )
     elif plan.get("format") != "mxfp8":
         # One NVFP4 product: the device code reads and stores the caller's
         # tensors in the element types and layouts of the binding.
@@ -602,6 +612,54 @@ def emit_block_scaled(ctx: HostWrapperContext, plan: dict[str, object]) -> None:
                 )
 
 
+def _check_companion(
+    ctx: HostWrapperContext, plan: dict[str, object], rows: int, operands: list[object]
+) -> None:
+    """``companion``: the launch runs the producer of the row operand on
+    companion warps (``companion_block_scaled.py``). One producer task per
+    row of the whole batch; the launch state and the producer's arguments
+    follow the consumer's in the launch."""
+    joined = plan["companion"]
+    schema = ctx.schema_key
+    assert schema is not None
+    if not (
+        isinstance(joined, dict)
+        and set(joined)
+        == {"warps", "chunk", "tasks", "reset", "module", "args", "state"}
+        # The consumer's own threads keep their registers beside one or two
+        # more warps; its direct MXFP8 form has no transform warps to pass.
+        and joined["warps"] in (1, 2)
+        and plan.get("format") == "mxfp8"
+        and plan.get("pdl") is False
+        and type(joined["tasks"]) is int
+        and joined["tasks"] == rows
+        and type(joined["chunk"]) is int
+        and 1 <= joined["chunk"] <= 256
+        # A grid of several rows is not resident at once: no grid barrier.
+        and joined["reset"] == "epoch"
+        and isinstance(joined["module"], str)
+        and isinstance(joined["args"], tuple)
+        and all(type(index) is int for index in (joined["state"], *joined["args"]))
+    ):
+        raise exc.BackendUnsupported("cute", "invalid companion pipeline plan")
+    state = cast("int", joined["state"])
+    arguments = cast("tuple[int, ...]", joined["args"])
+    words = state_bytes(rows, cast("int", joined["chunk"])) // 4
+    if not (
+        # The launch appends the producer's arguments and the state to the
+        # consumer's own: none of them is an operand of the contraction.
+        arguments == tuple(range(state - len(arguments), state))
+        and state == len(schema) - 1
+        and all(
+            type(index) is int and index < state - len(arguments) for index in operands
+        )
+        and schema[state][:5] == ("tensor", "torch.int32", 1, (words,), (1,))
+    ):
+        raise exc.BackendUnsupported(
+            "cute", "companion pipeline arguments do not match the launch"
+        )
+
+
 def entry_namespace(
     prefix: str, entry: object, plan: dict[str, object]
 ) -> dict[str, object]:
@@ -618,13 +676,15 @@ def entry_host_call(
     prefix: str,
     operand_keys: tuple[str, ...],
     trailing_keys: tuple[str, ...] = (),
+    trailing: tuple[str, ...] = (),
 ) -> None:
-    """Call ``{prefix}_entry`` with the ``operand_keys`` tensors, the fp32 alpha, the stream and
-    the ``trailing_keys`` tensors."""
+    """Call ``{prefix}_entry`` with the ``operand_keys`` tensors, the fp32 alpha, the stream, the
+    ``trailing_keys`` tensors and the ``trailing`` argument expressions."""
     arguments = [f"arg{plan[key]}" for key in operand_keys]
     alpha = f"arg{plan['scale_idx']}" if "scale_idx" in plan else f"{prefix}_alpha"
     arguments.extend((f"cutlass.Float32({alpha})", "stream"))
     arguments.extend(f"arg{plan[key]}" for key in trailing_keys)
+    arguments.extend(trailing)
     body.append(f"    {prefix}_entry(" + ", ".join(arguments) + ")")
 
 
@@ -635,6 +695,13 @@ def block_scaled_namespace(plan: dict[str, object]) -> dict[str, object]:
 
 
 def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
+    trailing: tuple[str, ...] = ()
+    if "companion" in plan:
+        companion = cast("dict[str, Any]", plan["companion"])
+        state_and_producer = (companion["state"], *companion["args"])
+        trailing = (
+            "(" + "".join(f"arg{index}, " for index in state_and_producer) + ")",
+        )
     entry_host_call(
         body,
         plan,
@@ -665,6 +732,7 @@ def block_scaled_host_call(body: list[str], plan: dict[str, object]) -> None:
                 if key in plan
             ),
         ),
+        trailing,
     )
 
 
@@ -685,6 +753,7 @@ EMITTERS = (
             "_compiler/cute/block_scaled_runtime.py",
             "_compiler/cute/block_scaled_window_program.py",
             "_compiler/cute/block_scaled_window_runtime.py",
+            "_compiler/cute/companion_device.py",
             "_compiler/cute/inline_asm_helpers.py",
             "_compiler/cute/_mlir_compat.py",
             "_compiler/cute/vec_utils.py",

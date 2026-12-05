@@ -991,6 +991,12 @@ def _cute_stage_under_aligned_operands(
         )
         if not isinstance(tensor, torch.Tensor) or tensor.data_ptr() % alignment == 0:
             continue
+        if index in descriptor.launch_written_inputs:
+            raise exc.BackendUnsupported(
+                "cute",
+                "a companion pipeline writes the row operand in the launch that "
+                f"reads it: the operand must be {alignment}-byte aligned",
+            )
         if staged is None:
             # A new aligned allocation must never hide a forbidden alias
             # between any original read and the caller's writable result.

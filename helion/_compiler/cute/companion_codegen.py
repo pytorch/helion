@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from ..host_function import HostFunction
+    from .companion_pipeline import ArgumentPath
     from .companion_pipeline import CompanionAddresses
     from .companion_pipeline import CompanionFacts
 
@@ -294,11 +295,20 @@ def task_module_lines(sources: Sequence[str]) -> list[str]:
 
 
 def entry_source(
-    name: str, producers: int, *, warps: int, tasks: int, state_bytes: int
+    name: str,
+    producers: int,
+    *,
+    warps: int,
+    tasks: int,
+    state_bytes: int,
+    apart: Sequence[tuple[ArgumentPath, ArgumentPath]] | None = None,
 ) -> str:
     """The joined module's entry: the host wrappers of the ``producers`` task
     modules and the consumer's (all named ``name``) as one launch that adds
-    ``warps`` warps to the consumer's block."""
+    ``warps`` warps to the consumer's block.  ``apart``: the pairs of
+    arguments whose storages the roots' orders rest on lying apart
+    (``CompanionFacts.apart``); the launch refuses a call in which the
+    storages of a pair overlap."""
     hosts = "".join(
         f"{device.producer_module(index)}.{name}, " for index in range(producers)
     )
@@ -312,7 +322,8 @@ def entry_source(
         f"        warps={warps},\n"
         f"        tasks={tasks},\n"
         f"        state_bytes={state_bytes},\n"
-        f"    )\n"
+        + ("" if apart is None else f"        apart={tuple(apart)!r},\n")
+        + "    )\n"
     )
 
 
@@ -823,22 +834,36 @@ def generate_companion_pipeline(
                 rows=rows,
             )
         )
-    # The offer admits a worklist that reads one tensor of the producers
-    # (``worklist_refusal``).
+    # The offer admits a consumer that reads one tensor of the producers
+    # (``worklist_refusal``, ``companion_block_scaled.block_scaled_refusal``).
     (shared,) = (
         tensor.name for producer in facts.producers for tensor in producer.shared
     )
-    source, kernel_name, plans = join_roots(
-        consumer_source,
-        producers,
-        name=func.name,
-        shared=shared,
-        tasks=facts.tasks,
-        warps=warps,
-        chunk=chunk,
-        rows=rows,
-        addresses=facts.addresses,
-    )
+    if any(plan.get("kind") == "block_scaled_mma" for plan in plans):
+        # A stub root under a wrapper plan: the plan is what is joined.
+        from .companion_block_scaled import join_block_scaled
+
+        source, kernel_name, plans = join_block_scaled(
+            consumer_source,
+            producers,
+            name=func.name,
+            facts=facts,
+            warps=warps,
+            chunk=chunk,
+            rows=rows,
+        )
+    else:
+        source, kernel_name, plans = join_roots(
+            consumer_source,
+            producers,
+            name=func.name,
+            shared=shared,
+            tasks=facts.tasks,
+            warps=warps,
+            chunk=chunk,
+            rows=rows,
+            addresses=facts.addresses,
+        )
 
     parameters = [
         argument.arg for argument in (*func.args.posonlyargs, *func.args.args)

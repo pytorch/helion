@@ -74,12 +74,16 @@ coordinate from the task axis and the tensor's rows share no byte, so task
 rows of its operand needs that, and a producer the consumer reads nothing of
 only has to finish with the launch.  They also say through which tensors the
 consumer reads the storage and at how many loads (``CompanionRows``): a wait
-covers what one load reads.
+covers what one load reads.  Where the consumer reads through another tensor
+than the producer stores, the bytes between the two are the trace's only for
+tensors that start with their argument in every launch: a tensor placed by a
+storage offset has no offset in the facts (``_unplaced``).
 
 What the bound roots must show is checked when a config is generated
 (``companion_codegen.py``): the consumer is a grouped tcgen05 worklist whose row
-operand is the one shared tensor, each producer one warp per task on a
-one-dimensional grid.
+operand is the one shared tensor, or a batched MXFP8 contraction that
+reads it the same way (``companion_block_scaled.py``); each producer is
+one warp per task on a one-dimensional grid.
 """
 
 from __future__ import annotations
@@ -99,6 +103,9 @@ from typing import cast
 
 import sympy
 import torch
+from torch._dynamo.source import AttrSource
+from torch._dynamo.source import GetItemSource
+from torch._dynamo.source import LocalSource
 
 from ... import exc
 from ...language import memory_ops
@@ -109,6 +116,7 @@ from ..ast_extension import ExtendedAST
 from ..compile_environment import CompileEnvironment
 from ..compile_environment import FixedBlockSizeSource
 from ..runtime_tensor_guards import register_tensor_alias_specializations
+from ..runtime_tensor_guards import runtime_tensors_are_proven_disjoint
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..type_info import CallableType
 from ..type_info import TensorType
@@ -121,6 +129,8 @@ from .pure_lane_packets import is_pure_scalar_assembly
 if TYPE_CHECKING:
     from collections.abc import Iterator
     from collections.abc import Sequence
+
+    from torch._guards import Source
 
     from ...runtime.kernel import BoundKernel
     from ..device_ir import DeviceIR
@@ -158,12 +168,14 @@ class CompanionRows:
     name: str
     # Bytes from one row to the next and from the allocation's start to the
     # first, as the producer's stores lay them out.  None when the stores
-    # disagree or a layout is not a number.
+    # disagree or a layout is not a number; the offset also where the trace
+    # does not place the tensor for every launch (``_unplaced``).
     row_bytes: int | None
     row_offset: int | None
     # (host name, byte offset in the allocation) of every tensor the consumer
-    # reads the allocation through, and the loads it has of it: a consumer
-    # that waits for the rows one of its loads reads has no other.
+    # reads the allocation through (None for a tensor ``_unplaced`` names),
+    # and the loads it has of it: a consumer that waits for the rows one of
+    # its loads reads has no other.
     readers: tuple[tuple[str | None, int | None], ...]
     loads: int = 1
 
@@ -199,6 +211,23 @@ class CompanionProducer:
     source: str
 
 
+# A tensor of a call's arguments: the position of a parameter, then the steps
+# from that argument to the tensor, ``("attr", name)`` or ``("item", key)``
+# (``runtime.cute.companion_launch.argument_leaf`` follows them).
+ArgumentPath = tuple[object, ...]
+
+
+def _argument_path(source: Source, parameters: Sequence[str]) -> ArgumentPath:
+    """The path of an input ``source`` the binding's key reads (a parameter,
+    an attribute or an item of one)."""
+    if isinstance(source, LocalSource):
+        return (parameters.index(source.local_name),)
+    if isinstance(source, AttrSource):
+        return (*_argument_path(source.base, parameters), ("attr", source.member))
+    assert isinstance(source, GetItemSource)
+    return (*_argument_path(source.base, parameters), ("item", source.index))
+
+
 @dataclasses.dataclass(frozen=True)
 class CompanionFacts:
     """What the device IR proves about a kernel of producer roots and their
@@ -218,6 +247,10 @@ class CompanionFacts:
     # The address tables of the launch's alias guard; none when no address a
     # producer reads at can name what another root stores.
     addresses: tuple[CompanionAddresses, ...] = ()
+    # The pairs of arguments whose storages the roots' orders rest on lying
+    # apart (``_stores_lie_apart``), each argument by its path in a call
+    # (``ArgumentPath``).
+    apart: tuple[tuple[ArgumentPath, ArgumentPath], ...] = ()
 
 
 @dataclasses.dataclass
@@ -245,7 +278,8 @@ class CompanionState:
     # starts from.
     seeds: list[list[dict[str, object]]] | None = None
     # What the consumer's form leaves of the knobs: the most companion warps
-    # (a grouped worklist leaves every one).
+    # (a grouped worklist leaves every one, a block-scaled consumer
+    # ``companion_block_scaled.WARPS_MAX``).
     warps_max: int = WARPS_MAX
     seeds_shown: int = 0
     # A search does not move to the pipeline by itself: its launch would
@@ -350,6 +384,39 @@ def _rows_lie_apart(access: TileAccess) -> bool:
     return stride is not None and row is not None and row <= stride
 
 
+def _unplaced(prelude: Sequence[ast.stmt]) -> set[str]:
+    """The prelude's tensors whose distance from the argument they view is
+    not the trace's in every launch.  A view of the prelude starts where its
+    owner starts (``ordered_phases._capturable_host_view``), except
+    ``as_strided`` with a storage offset, which names a place in the storage
+    itself.  The trace has an argument at the start of its storage (its fake
+    starts at zero) and the facts key the binding on no storage offset, so
+    that place lies as far from the argument as the trace says only in a
+    call whose argument starts its storage.  A view of such a tensor is
+    another."""
+    unplaced: set[str] = set()
+    for statement in prelude:
+        if isinstance(statement, ast.Assign) and any(
+            (isinstance(node, ast.Name) and node.id in unplaced)
+            or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "as_strided"
+                and (
+                    len(node.args) > 2
+                    or any(isinstance(value, ast.Starred) for value in node.args)
+                    or any(
+                        keyword.arg in (None, "storage_offset")
+                        for keyword in node.keywords
+                    )
+                )
+            )
+            for node in ast.walk(statement.value)
+        ):
+            unplaced |= _names(statement, ast.Store)
+    return unplaced
+
+
 _ADDRESS_DTYPES = (torch.int64, torch.uint64)
 
 
@@ -440,9 +507,10 @@ def _stores_lie_apart(
     host: HostFunction,
     roots: Sequence[Sequence[TileAccess]],
     tables: frozenset[str] = frozenset(),
-) -> bool:
+) -> tuple[tuple[ArgumentPath, ArgumentPath], ...] | None:
     """Whether what a root stores is storage no other root accesses under
-    another allocation identity.  Two tensors of the caller are two
+    another allocation identity: the pairs of arguments whose storages that
+    rests on, or None where it does not hold.  Two tensors of the caller are two
     allocations to the dependency analysis and may be one memory in the call
     (a view of the other, the same bytes behind another storage): the
     barrier orders their loops whatever they are, the rows a consumer waits
@@ -458,7 +526,12 @@ def _stores_lie_apart(
     ``tables`` are the tensors the launch reads ahead of every root (its
     guard's, by host name).  What a root loads of its own stores is its own
     order in either form, but the guard has read a table by then: no root
-    may store into a table's memory, the root that loads it included."""
+    may store into a table's memory, the root that loads it included.
+
+    The pairs are the ones the binding's storage facts were asked for: a
+    compiled kernel called directly is under no key, and its launch asks the
+    call for the same pairs (``companion_launch``).  A pair with storage the
+    prelude allocates rests on no argument and is none of them."""
     ir = host.device_ir
     memory = {tensor.untyped_storage()._cdata for tensor in host.tensor_to_origin}
 
@@ -482,6 +555,24 @@ def _stores_lie_apart(
         return value is None or value.untyped_storage()._cdata in memory
 
     register_tensor_alias_specializations(env)
+    asked: set[frozenset[Source]] = set()
+
+    def storage_fact(left: torch.Tensor, right: torch.Tensor) -> bool:
+        """The key's fact that two inputs' storages lie apart, noted."""
+        if not runtime_tensors_are_proven_disjoint(
+            env, left, right, allow_unbound=True
+        ):
+            return False
+        pair = []
+        for tensor in (left, right):
+            source = env.tensor_input_source(tensor) or env.tensor_storage_input_source(
+                tensor
+            )
+            assert source is not None
+            pair.append(source)
+        asked.add(frozenset(pair))
+        return True
+
     proven: dict[tuple[int, int], bool] = {}
     for stores in roots:
         for other in roots:
@@ -502,12 +593,21 @@ def _stores_lie_apart(
                             left is not None
                             and right is not None
                             and tensors_have_proven_disjoint_storage(
-                                env, left, right, allow_unbound=True
+                                env,
+                                left,
+                                right,
+                                allow_unbound=True,
+                                runtime_proof=storage_fact,
                             )
                         )
                     if not proven[pair]:
-                        return False
-    return True
+                        return None
+    parameters = list(host.params.signature.parameters)
+    pairs = [
+        sorted((_argument_path(source, parameters) for source in pair), key=repr)
+        for pair in asked
+    ]
+    return tuple(sorted(((left, right) for left, right in pairs), key=repr))
 
 
 @contextlib.contextmanager
@@ -622,6 +722,7 @@ def analyze_companion_roots(
         return None
 
     # One task space: a task per row, the same rows for every producer.
+    unplaced = _unplaced(prelude)
     extents = set()
     shared: list[tuple[CompanionShared, ...]] = []
     rows: list[CompanionRows] = []
@@ -673,9 +774,16 @@ def analyze_companion_roots(
                 for write in writes
             }
             row_bytes, row_offset = layouts.pop() if len(layouts) == 1 else (None, None)
+            if name in unplaced:
+                row_offset = None
             read = [access for access in consumer if access.allocation_id == allocation]
             readers = {
-                (access.tensor_name, _bytes(access, access.storage_offset))
+                (
+                    access.tensor_name,
+                    None
+                    if access.tensor_name in unplaced
+                    else _bytes(access, access.storage_offset),
+                )
                 for access in read
             }
             tensors.append(CompanionShared(name=name, by_row=by_row))
@@ -838,7 +946,8 @@ def analyze_companion_roots(
     # fails has no use for.  A kernel the heuristic declines afterwards
     # (roots that do not bind, ``worklist_refusal``) has the specialization.
     tables = frozenset(found.table for found in addresses)
-    if not _stores_lie_apart(env, host, [*producers, consumer], tables):
+    apart = _stores_lie_apart(env, host, [*producers, consumer], tables)
+    if apart is None:
         return None
     return CompanionFacts(
         producers=tuple(described),
@@ -847,6 +956,7 @@ def analyze_companion_roots(
         first_line=first_line,
         rows=tuple(rows),
         addresses=tuple(addresses),
+        apart=apart,
     )
 
 

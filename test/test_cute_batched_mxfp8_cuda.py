@@ -40,6 +40,13 @@ from helion._testing.cute_batched_mxfp8 import batched_mxfp8
 from helion._testing.cute_batched_mxfp8 import batched_mxfp8_config
 from helion._testing.cute_batched_mxfp8 import batched_mxfp8_operands
 from helion._testing.cute_batched_mxfp8 import gate_rows
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8_config
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8_gate
+from helion._testing.cute_batched_mxfp8 import gathered_mxfp8_operands
+from helion._testing.cute_batched_mxfp8 import moved_mxfp8
+from helion._testing.cute_batched_mxfp8 import moved_mxfp8_config
+from helion._testing.cute_batched_mxfp8 import moved_mxfp8_operands
 from helion._testing.cute_batched_mxfp8 import paired_gate
 from helion._testing.cute_batched_mxfp8 import place_scales
 from helion._testing.cute_batched_mxfp8 import quant_rows
@@ -537,3 +544,441 @@ def _matches_its_reference(
             assert torch.equal(out.view(torch.int16)[live], h.view(torch.int16)[live])
     if form in FLAT_FORMS:
         _check_flat_bounds(compiled, args, h)
+
+
+_GATHER_SHAPE = {"e": 4, "m": 300, "k": 512, "columns": 512}
+# kernel form, operand shape, the contraction's config, companion warps,
+# tasks per ticket and rows of a ticket in flight: the mover of the row
+# operand inside the launch under each walk of the tiles (a grid per batch,
+# one pool, two CTAs per tile), with a ragged last ticket, with every CTA's
+# teams ahead of the companion warps and with four rows of a ticket in flight.
+_GATHER_CASES = [
+    pytest.param("plain", {}, {}, 2, 4, 1, id="plain"),
+    pytest.param("plain", _GATHER_SHAPE, _POOLED, 1, 7, 1, id="plain-pooled-one-warp"),
+    pytest.param(
+        "gate",
+        _GATHER_SHAPE,
+        _WINDOWS
+        | _POOLED
+        | {
+            "cute_scaled_tile_n": 128,
+            "cute_scaled_stages": 6,
+            "cute_scaled_accumulator_stages": 2,
+            "cute_scaled_epilogue_teams": 2,
+        },
+        2,
+        4,
+        1,
+        id="gate-teams-pooled",
+    ),
+    pytest.param(
+        "gate",
+        _GATHER_SHAPE | {"m": 512},
+        _WINDOWS
+        | _POOLED
+        | {
+            "cute_scaled_cluster_m": 2,
+            "cute_scaled_tile_n": 256,
+            "cute_scaled_epilogue_teams": 4,
+            "cute_scaled_idle_exit": True,
+        },
+        2,
+        16,
+        1,
+        id="gate-two-cta-pooled",
+    ),
+    # Two CTAs a 256-column tile under two overlapped accumulators and two
+    # teams, tickets of sixteen rows of which a warp keeps four in flight.
+    pytest.param(
+        "gate",
+        _GATHER_SHAPE | {"m": 512},
+        _WINDOWS
+        | _POOLED
+        | {
+            "cute_scaled_cluster_m": 2,
+            "cute_scaled_tile_n": 256,
+            "cute_scaled_stages": 6,
+            "cute_scaled_accumulator_stages": 2,
+            "cute_scaled_epilogue_teams": 2,
+        },
+        2,
+        16,
+        4,
+        id="gate-two-cta-overlap-rows-in-flight",
+    ),
+]
+
+
+def _check_gathered(
+    results: object,
+    a: torch.Tensor,
+    moved: torch.Tensor,
+    live: torch.Tensor,
+    expected: tuple[torch.Tensor, ...],
+) -> None:
+    """The rows the mover wrote (those inside each count and no other) and
+    the contraction's results on them: BF16, or bytes and window codes."""
+    torch.cuda.synchronize()
+    assert torch.equal(a.view(torch.uint8)[live], moved[live])
+    assert bool(_untouched(a)[~live].all())
+    if isinstance(results, torch.Tensor):
+        (product,) = expected
+        assert torch.equal(
+            results.view(torch.int16)[live], product.view(torch.int16)[live]
+        )
+        return
+    assert isinstance(results, tuple)
+    out, scales = results
+    payload, codes = expected
+    assert torch.equal(out.view(torch.uint8)[live], payload.view(torch.uint8)[live])
+    e, m = live.shape
+    windows = out.size(2) // 32
+    position = _offset(
+        torch.arange(m, device=DEVICE)[:, None],
+        torch.arange(windows, device=DEVICE)[None, :],
+        windows,
+    ).flatten()
+    stored = scales[:, position].view(e, m, windows)
+    assert torch.equal(stored[live], codes[:, position].view(e, m, windows)[live])
+
+
+@pytest.mark.parametrize(
+    ("form", "shape", "overrides", "warps", "chunk", "flight"), _GATHER_CASES
+)
+def test_gathered_mxfp8_moves_its_rows_inside_the_launch(
+    form: str,
+    shape: dict[str, int],
+    overrides: dict[str, object],
+    warps: int,
+    chunk: int,
+    flight: int,
+) -> None:
+    """``cross_loop_pipeline="companion"`` over the batched consumer: the
+    rows the mover writes and the contraction of them, bit for bit against
+    the rows gathered on the host and the batched kernel on those, over
+    repeated launches, row counts that leave CTAs without a tile, graph
+    replay, the row operand 128 rows inside a larger storage, and its refusal
+    four bytes into one."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native block scaling required")
+    a, b, sa, sb, edges, ptrs, row_like, source = gathered_mxfp8_operands(
+        DEVICE, **shape
+    )
+    e, m, k = a.shape
+    columns = b.size(1)
+    gen = torch.Generator().manual_seed(4321 + a.numel())
+    values = torch.tensor([-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0])
+    for operand in (source, b):
+        picks = torch.randint(len(values), tuple(operand.shape), generator=gen)
+        operand.copy_(values[picks].to(DEVICE).to(torch.float8_e4m3fn))
+    lo, hi = (126, 129) if form == "plain" else (122, 125)
+    natural = [
+        torch.randint(lo, hi, (e, rows, k // 32), generator=gen).to(
+            device=DEVICE, dtype=torch.uint8
+        )
+        for rows in (m, columns)
+    ]
+    sa.copy_(place_scales(natural[0]))
+    sb.copy_(place_scales(natural[1]))
+    # Every row of the batch names a source row. One has no address and reads
+    # as zeros; one starts a word late, where no 16-byte packet can be read
+    # (the row after the last one the others name ends it).
+    index = torch.randint(source.size(0) - 1, (e * m,), generator=gen).to(DEVICE)
+    ptrs.copy_(source.data_ptr() + index * k)
+    ptrs[3] = 0
+    ptrs[m + 5] += 4
+    moved = source.view(torch.uint8).flatten()[
+        (index * k)[:, None] + torch.arange(k, device=DEVICE)[None, :]
+    ]
+    moved[3] = 0
+    late = int(index[m + 5]) * k + 4
+    moved[m + 5] = source.view(torch.uint8).flatten()[late : late + k]
+    moved = moved.view(e, m, k)
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    # A gated launch names 32-bit row indices, the type its operands get when
+    # none is set: under 64-bit ones the template takes no gate.  A launch
+    # without a gate takes the setting of HELION_INDEX_DTYPE.
+    index = {} if form == "plain" else {"index_dtype": torch.int32}
+    settings = {
+        "backend": "cute",
+        "static_shapes": True,
+        "autotune_effort": "none",
+        "fast_math": False,
+        "cute_exact_division": True,
+        "persistent_reserved_sms": max(0, sms - _WORKERS),
+        **index,
+    }
+    kernel = helion.kernel(
+        (gathered_mxfp8 if form == "plain" else gathered_mxfp8_gate).fn, **settings
+    )
+    args = (a, b, sa, sb, edges, ptrs, row_like)
+    bound = kernel.bind(args)
+    config = gathered_mxfp8_config(
+        k // 4, warps=warps, chunk=chunk, rows=flight, **overrides
+    )
+    compiled = bound.compile_config(config)
+
+    if form == "plain":
+        product = reference_product(
+            moved.view(torch.float8_e4m3fn), b, natural[0], natural[1]
+        )
+        expected = (product.to(torch.float32).to(torch.bfloat16),)
+    else:
+        # The batched kernel on the rows the host gathered, under the same
+        # config: its own tests hold it to the generic lowering.
+        reference_args = batched_mxfp8_operands(
+            DEVICE, "glu8_mx", e=e, m=m, k=k, columns=columns
+        )
+        for target, value in zip(reference_args[:4], (moved, b, sa, sb), strict=True):
+            target.view(torch.uint8).copy_(value.view(torch.uint8).view(target.shape))
+        reference = helion.kernel(batched_mxfp8.fn, **settings)
+        run = reference.bind(reference_args).compile_config(
+            batched_mxfp8_config(**overrides)
+        )
+
+    # The same operand inside a larger storage.  The binding's key holds no
+    # storage offset, so a call with it runs this compiled kernel: the
+    # mover's view of the operand starts where the operand does in every
+    # launch, and task ``r`` writes the operand's row ``r`` there too.
+    lead = 128 * k
+    backing = torch.empty(lead + a.numel(), dtype=a.dtype, device=DEVICE)
+    inside = backing[lead:].view(a.shape)
+    assert inside.storage_offset() == lead
+    # And four bytes into one: the launcher hands a kernel an aligned copy of
+    # an under-aligned TMA operand, and a joined launch cannot read a copy
+    # in place of the rows its movers write while the contraction reads
+    # them.  The launch refuses before it launches: no row is written.
+    late_backing = torch.empty(4 + a.numel(), dtype=a.dtype, device=DEVICE)
+    late = late_backing[4:].view(a.shape)
+    assert late.data_ptr() % 16 == 4
+    shape_only = b.view(torch.int32).view(-1)[: row_like.numel()].view(row_like.shape)
+    assert shape_only.untyped_storage()._cdata == b.untyped_storage()._cdata
+
+    rows = torch.arange(m, device=DEVICE)[None, :]
+    for sizes in ([m, 9, 0, 17][:e], [7, m - 6, 17, 0][:e], [0] * e):
+        counts = torch.tensor(sizes, device=DEVICE)
+        edges[0] = 0
+        edges[1:].copy_(counts.cumsum(0))
+        live = rows < counts[:, None]
+        if form != "plain":
+            reference_args[5].copy_(edges)
+            run(*reference_args)
+            torch.cuda.synchronize()
+            expected = (reference_args[4].clone(), reference_args[-1].clone())
+        for _launch in range(2):
+            _fill(a)
+            # Two launches of one state, no host sync between them.
+            first = compiled(*args)
+            second = compiled(*args)
+            _check_gathered(first, a, moved, live, expected)
+            _check_gathered(second, a, moved, live, expected)
+        _fill(backing)
+        shifted = compiled(inside, *args[1:])
+        _check_gathered(shifted, inside, moved, live, expected)
+        assert bool(_untouched(backing[:lead].view(128, k)).all())
+        # The argument passed for its shape as a view of the column
+        # operand's storage: no root's order rests on the two lying apart,
+        # and the launch runs as it does for a tensor of its own.
+        _fill(a)
+        borrowed = compiled(*args[:6], shape_only)
+        _check_gathered(borrowed, a, moved, live, expected)
+        _fill(late_backing)
+        with pytest.raises(
+            helion.exc.BackendUnsupported,
+            match="writes the row operand in the launch that reads it: the "
+            "operand must be 16-byte aligned",
+        ):
+            compiled(late, *args[1:])
+        torch.cuda.synchronize()
+        assert bool(_untouched(late_backing).all())
+        # Two captures of two launches each: each owns its launch state.
+        graphs = []
+        for _capture in range(2):
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                first = compiled(*args)
+                second = compiled(*args)
+            graphs.append((graph, first, second))
+        for graph, first, second in (*graphs, *graphs):
+            _fill(a)
+            graph.replay()
+            _check_gathered(first, a, moved, live, expected)
+            _check_gathered(second, a, moved, live, expected)
+        del graphs, graph
+
+
+@pytest.mark.parametrize(
+    ("overrides", "warps", "chunk"),
+    [({}, 2, 4), ({"cute_scaled_persistent": "pooled"}, 1, 7)],
+    ids=["two-warps", "pooled-one-warp"],
+)
+def test_two_movers_share_the_launch_of_the_contraction(
+    overrides: dict[str, object], warps: int, chunk: int
+) -> None:
+    """Two movers on the companion warps of the batched consumer: every row
+    of both is written by the end of the launch, whatever the contraction
+    reads, and the contraction of the moved rows is bit for bit the product
+    of the rows, over repeated launches, row counts that leave CTAs without
+    a tile, and graph replay."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native block scaling required")
+    args = moved_mxfp8_operands(DEVICE, e=3, m=256, k=512, columns=256)
+    a, b, sa, sb, edges, source, extra, saved = args
+    e, m, k = a.shape
+    gen = torch.Generator().manual_seed(977 + a.numel())
+    values = torch.tensor([-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0])
+    rows = torch.empty_like(a)
+    for operand in (rows, b):
+        picks = torch.randint(len(values), tuple(operand.shape), generator=gen)
+        operand.copy_(values[picks].to(DEVICE).to(torch.float8_e4m3fn))
+    source.view(torch.uint8).copy_(rows.view(torch.uint8).view(e * m, k))
+    extra.copy_(torch.randint(-(2**30), 2**30, tuple(extra.shape), generator=gen))
+    natural = [
+        torch.randint(126, 129, (e, count, k // 32), generator=gen).to(
+            device=DEVICE, dtype=torch.uint8
+        )
+        for count in (m, b.size(1))
+    ]
+    sa.copy_(place_scales(natural[0]))
+    sb.copy_(place_scales(natural[1]))
+    product = reference_product(rows, b, natural[0], natural[1])
+    expected = product.to(torch.float32).to(torch.bfloat16)
+
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    kernel = helion.kernel(
+        moved_mxfp8.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        fast_math=False,
+        cute_exact_division=True,
+        persistent_reserved_sms=max(0, sms - _WORKERS),
+    )
+    config = moved_mxfp8_config(
+        k // 4, extra.size(1), warps=warps, chunk=chunk, **overrides
+    )
+    compiled = kernel.bind(args).compile_config(config)
+
+    def check(out: torch.Tensor, live: torch.Tensor) -> None:
+        torch.cuda.synchronize()
+        assert torch.equal(a.view(torch.uint8), rows.view(torch.uint8))
+        assert torch.equal(saved, extra)
+        assert torch.equal(
+            out.view(torch.int16)[live], expected.view(torch.int16)[live]
+        )
+
+    # The compiled kernel called with the second mover's destination inside
+    # the other operand's memory, which the binding held apart: its tiles
+    # would load those rows without waiting for that mover. The launch
+    # refuses before any root runs, and nothing is written.
+    inside = b.view(torch.int32).view(-1, saved.size(1))[: saved.size(0)]
+    assert inside.shape == saved.shape
+    kept = b.clone()
+    _fill(a)
+    _fill(saved)
+    with pytest.raises(
+        helion.exc.BackendUnsupported,
+        match="two tensor arguments of the call share memory",
+    ):
+        compiled(*args[:-1], inside)
+    torch.cuda.synchronize()
+    assert bool(_untouched(a).all()) and bool(_untouched(saved).all())
+    assert torch.equal(b.view(torch.uint8), kept.view(torch.uint8))
+
+    index = torch.arange(m, device=DEVICE)[None, :]
+    for sizes in ([m, 9, 0], [7, m - 6, 17], [0] * e):
+        counts = torch.tensor(sizes, device=DEVICE)
+        edges[0] = 0
+        edges[1:].copy_(counts.cumsum(0))
+        live = index < counts[:, None]
+        for _launch in range(2):
+            _fill(a)
+            _fill(saved)
+            # Two launches of one state, no host sync between them.
+            first = compiled(*args)
+            second = compiled(*args)
+            check(first, live)
+            check(second, live)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = compiled(*args)
+        for _replay in range(2):
+            _fill(a)
+            _fill(saved)
+            graph.replay()
+            check(out, live)
+        del graph
+
+
+def _plain_gather(shape: dict[str, int]) -> tuple:
+    """The plain gathered kernel compiled with its mover on companion warps:
+    the compiled callable, its arguments, the rows the mover writes, the
+    natural scales of the two operands, and the source rows, which the
+    caller keeps alive: the arguments hold their addresses and no tensor."""
+    a, b, sa, sb, edges, ptrs, row_like, source = gathered_mxfp8_operands(
+        DEVICE, **shape
+    )
+    e, m, k = a.shape
+    gen = torch.Generator().manual_seed(977 + a.numel())
+    values = torch.tensor([-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0])
+    for operand in (source, b):
+        picks = torch.randint(len(values), tuple(operand.shape), generator=gen)
+        operand.copy_(values[picks].to(DEVICE).to(torch.float8_e4m3fn))
+    natural = [
+        torch.randint(126, 129, (e, rows, k // 32), generator=gen).to(
+            device=DEVICE, dtype=torch.uint8
+        )
+        for rows in (m, b.size(1))
+    ]
+    sa.copy_(place_scales(natural[0]))
+    sb.copy_(place_scales(natural[1]))
+    index = torch.randint(source.size(0), (e * m,), generator=gen).to(DEVICE)
+    ptrs.copy_(source.data_ptr() + index * k)
+    moved = source.view(torch.uint8)[index].view(e, m, k)
+    # Every row of every product is live.
+    edges.copy_(torch.arange(e + 1, device=DEVICE) * m)
+    sms = torch.cuda.get_device_properties(0).multi_processor_count
+    kernel = helion.kernel(
+        gathered_mxfp8.fn,
+        backend="cute",
+        static_shapes=True,
+        autotune_effort="none",
+        fast_math=False,
+        cute_exact_division=True,
+        persistent_reserved_sms=max(0, sms - _WORKERS),
+    )
+    args = (a, b, sa, sb, edges, ptrs, row_like)
+    compiled = kernel.bind(args).compile_config(
+        gathered_mxfp8_config(k // 4, warps=2, chunk=4, rows=1)
+    )
+    return compiled, args, moved, natural, source
+
+
+def test_a_gathered_row_operand_passed_as_both_operands_is_refused() -> None:
+    """The compiled callable called with the row operand in the place of the
+    other operand too, which its binding held apart: the tiles of a joined
+    launch load that side's rows without waiting for the movers. The launch
+    refuses before it launches (no row is written), and the two operands
+    apart still run."""
+    if torch.cuda.get_device_capability()[0] != 10:
+        pytest.skip("SM100-family native block scaling required")
+    compiled, args, moved, natural, source = _plain_gather({"m": 128, "columns": 128})
+    a, b = args[:2]
+    assert a.shape == b.shape and a.dtype == b.dtype
+    expected = (
+        reference_product(moved.view(torch.float8_e4m3fn), b, natural[0], natural[1])
+        .to(torch.float32)
+        .to(torch.bfloat16)
+    )
+    live = torch.ones(a.shape[:2], dtype=torch.bool, device=DEVICE)
+    for _launch in range(2):
+        _fill(a)
+        with pytest.raises(
+            helion.exc.BackendUnsupported,
+            match="two tensor arguments of the call share memory",
+        ):
+            compiled(a, a, *args[2:])
+        torch.cuda.synchronize()
+        assert bool(_untouched(a).all())
+        _check_gathered(compiled(*args), a, moved, live, (expected,))

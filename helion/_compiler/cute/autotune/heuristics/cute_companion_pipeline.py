@@ -35,9 +35,9 @@ def _asked_for(env: CompileEnvironment) -> bool:
 
 
 class CuteCompanionPipelineHeuristic(AutotunerHeuristic):
-    """Row-mover loops ahead of a grouped tcgen05 worklist loop that reads the
-    rows of one: offer the one-launch pipeline and seed it from the roots' own
-    seeds."""
+    """Row-mover loops ahead of a grouped tcgen05 worklist loop, or a batched
+    MXFP8 contraction, that reads the rows of one: offer the one-launch
+    pipeline and seed it from the roots' own seeds."""
 
     name = "cute_companion_pipeline"
     backend = "cute"
@@ -49,6 +49,10 @@ class CuteCompanionPipelineHeuristic(AutotunerHeuristic):
     ) -> frozenset[CompilerHeuristicSpecializationFact]:
         # The pipeline modules read the compiler's typed AST: resolve them
         # here.
+        from ... import companion_block_scaled as block_scaled
+        from ...block_scaled_dot import batched_dot_row_operand
+        from ...block_scaled_dot import batched_dot_shape
+        from ...block_scaled_dot import row_operand_base_is_aligned
         from ...companion_codegen import worklist_refusal
         from ...companion_pipeline import CompanionState
         from ...companion_pipeline import analyze_companion_roots
@@ -83,8 +87,38 @@ class CuteCompanionPipelineHeuristic(AutotunerHeuristic):
                     and worklist.grouped_device_worklist_tma_provable
                 ):
                     state.declined = worklist_refusal(facts)
+                elif worklist.batched_mxfp8_available:
+                    # The native batched MXFP8 contraction: its template takes
+                    # the pipeline, on the knobs it leaves
+                    # (``companion_block_scaled.py``).  What the consumer's
+                    # binding shows without a config is checked here: a
+                    # kernel refused for it gets no choice and no seeds.
+                    consumer = roots.consumer
+                    assert consumer.host_function is not None
+                    shape = batched_dot_shape(
+                        consumer.env,
+                        consumer.host_function.device_ir,
+                        allow_static=True,
+                    )
+                    state.declined = block_scaled.block_scaled_refusal(
+                        facts,
+                        k_prefix=worklist.batched_mxfp8_k_block != 0,
+                        row_base=worklist.batched_mxfp8_flat_store,
+                        shape=None if shape is None else (shape[0], shape[1], shape[3]),
+                        operand=batched_dot_row_operand(consumer.host_function),
+                    )
+                    if state.declined is None and shape is None:
+                        state.declined = block_scaled.UNRESOLVED_SHAPE
+                    if state.declined is None and not row_operand_base_is_aligned(
+                        env, host, batched_dot_row_operand(consumer.host_function)
+                    ):
+                        state.declined = block_scaled.UNALIGNED_ROWS
+                    state.warps_max = block_scaled.WARPS_MAX
                 else:
-                    state.declined = "the consumer is not a grouped tcgen05 worklist"
+                    state.declined = (
+                        "the consumer is neither a grouped tcgen05 worklist nor a "
+                        "batched MXFP8 contraction"
+                    )
                 if state.declined is None:
                     state.roots = roots
             spec.cute_companion_pipeline = state

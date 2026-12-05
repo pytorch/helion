@@ -443,7 +443,10 @@ def seed_root_configs(
     of the M,N orientation, walking the rows in order (``_row_ordered``).  A
     worklist that sweeps the columns first (N,M) needs every row for its
     first sweep, so it waits for the whole producer: legal, pointless, and
-    not seeded.
+    not seeded.  A native block-scaled consumer's seeds are taken as they
+    are: it counts a row tile's columns first, except under
+    ``cute_scaled_rows_first``, whose first sweep waits like the N,M
+    worklist's.
 
     The order: every tile of the consumer (the first seed that names it, in
     the order of the consumer's seeds) with each producer's first form; the
@@ -478,6 +481,7 @@ def seed_root_configs(
                 _row_ordered(roots.consumer, seed)
                 for seed in _searched(roots.consumer)
                 if seed.get("tcgen05_grouped_worklist_orientation") == "mn"
+                or seed.get("cute_scaled_mma") is True
             ],
         )
         state.seeds = []

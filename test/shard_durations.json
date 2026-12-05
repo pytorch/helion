@@ -52,7 +52,7 @@
  "test/test_cute_aux_read_fence.py": 16.1,
  "test/test_cute_backend.py": 290.1,
  "test/test_cute_barrier_reduction_layout.py": 1.6,
- "test/test_cute_batched_mxfp8_cuda.py": 213.6,
+ "test/test_cute_batched_mxfp8_cuda.py": 906.0,
  "test/test_cute_bf16_kv_attention_sm120.py": 45.6,
  "test/test_cute_block_reduce_cta.py": 6.5,
  "test/test_cute_block_scaled_cuda.py": 27.5,

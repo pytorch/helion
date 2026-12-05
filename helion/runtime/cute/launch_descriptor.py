@@ -490,6 +490,10 @@ def _alias_plan(plans: Sequence[dict[str, object]]) -> dict[str, object] | None:
                 roles.append("window_codes")
             roles.append("out")
             stored = ("out", "other_out", "window_codes")
+            if "companion" in plan:
+                # The producers of a joined launch write the row operand
+                # while the tiles read the other tensors.
+                stored += ("lhs",)
             return {
                 "family": "block-scaled contraction",
                 "tensor_idx": [plan[name + "_idx"] for name in roles],
@@ -539,6 +543,10 @@ class CuteLaunchDescriptor:
     compiled_dtypes: tuple[tuple[int, tuple[str, ...]], ...]
     staged_operands: tuple[tuple[int, bool], ...]
     staged_strided_reads: frozenset[int]
+    # The inputs that a joined launch writes (the row operand of a
+    # block-scaled plan with a companion pipeline): a staged copy of one
+    # would be read in place of the rows its producers write.
+    launch_written_inputs: frozenset[int]
     staged_input_alignment: int
     fastpath_excluded: bool
     static_tensor_maps: tuple[Tcgen05StaticTensorMap, ...]
@@ -624,6 +632,11 @@ class CuteLaunchDescriptor:
             compiled_dtypes=_compiled_dtypes(plans, stated_dtypes),
             staged_operands=_staged_operands(plans),
             staged_strided_reads=_staged_strided_reads(plans),
+            launch_written_inputs=frozenset(
+                cast("int", plan["lhs_idx"])
+                for plan in plans
+                if plan.get("kind") == "block_scaled_mma" and "companion" in plan
+            ),
             # Only the Uint64 qword inputs of the standalone preparation
             # require 8 bytes. Fused TMA operands and outputs need 16.
             staged_input_alignment=(
