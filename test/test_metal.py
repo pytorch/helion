@@ -17164,5 +17164,32 @@ class TestMetalPhiloxUniform(unittest.TestCase):
         torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
+@helion.kernel(backend="metal", static_shapes=True, autotune_effort="none")
+def _broadcast_pointwise(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    src = x.view(-1)
+    dst = out.view(-1)
+    for tile in hl.tile(src.numel()):
+        dst[tile] = (src[tile].float() * 0.5 + bias[()].float()).to(x.dtype)
+    return out
+
+
+@_requires_darwin
+class TestMetalPointwiseHeuristic(unittest.TestCase):
+    def test_promoted_pointwise_wider_group_handles_tail(self) -> None:
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(5, 26_217, dtype=dtype, device=DEVICE)
+                bias = torch.randn((), dtype=dtype, device=DEVICE)
+                bound = _broadcast_pointwise.bind((x, bias))
+                self.assertIn(
+                    "metal_pointwise", bound.env.config_spec.autotuner_heuristics
+                )
+                expected = (x.cpu().float() * 0.5 + bias.cpu().float()).to(dtype)
+                torch.testing.assert_close(
+                    _broadcast_pointwise(x, bias).cpu(), expected, rtol=0, atol=0
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

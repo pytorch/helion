@@ -714,7 +714,10 @@ class MetalBackend(Backend):
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
+        from .output_row_stream_heuristic import MetalOutputRowStreamHeuristic
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
+        from .pointwise_heuristic import MetalNDPointwiseHeuristic
+        from .pointwise_heuristic import MetalPointwiseHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
         from .row_reduction_heuristic import MetalStrictRowScanHeuristic
@@ -723,7 +726,12 @@ class MetalBackend(Backend):
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
 
         return (
+            MetalPointwiseHeuristic,
+            MetalNDPointwiseHeuristic,
             MetalStrictRowScanHeuristic,
+            # Bounded search measures leading compiler seeds first. Try the
+            # narrower output-stream layout before the general packed seeds.
+            MetalOutputRowStreamHeuristic,
             MetalRowReductionHeuristic,
             MetalStreamingReductionHeuristic,
             MetalStagedMatmulHeuristic,
