@@ -459,6 +459,9 @@ SPLIT_LAYOUT = "helion_split_layout"
 # HelionChoices.parts_stay_persistent() kept as one kernel on the condition
 # that its rdim is one block (HelionKernel.parts_kept_whole()).
 PARTS_KEPT_WHOLE = "helion_parts_kept_whole"
+# The real dtype of each complex dtype whose outputs a kernel writes as the
+# real and imaginary parts of their real view (store()).
+REAL_OF_COMPLEX = {torch.complex64: torch.float32, torch.complex128: torch.float64}
 # The most segments of a pointwise axis a reduction kernel emits as top-level
 # loops of their own (HelionKernel.codegen_segment_loops()): DenseNet's cats of a
 # block's inputs along channels, 64 + 5 * 32 channels before a BatchNorm,
@@ -766,6 +769,9 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # draws random integers (randint64()).
         self.uses_rand = False
         self.uses_randint = False
+        # Whether store() wrote the parts of a complex output (codegen_kernel()
+        # then asks ptxas for -O2).
+        self.stores_complex_parts = False
         # Whether a persistent reduction names its rdim (rdim = ...), and the
         # parameter and subscript of a full rdim it defines rdim by; see
         # rdim_code() and codegen_rdim().
@@ -2015,6 +2021,18 @@ class HelionKernel(SIMDKernel[CSEVariable]):
         # word0 keeps a model's dropout masks the same on every backend.
         if self.uses_rand and helion_config.backend == "cute":
             settings += ', cute_rng_stream="word0"'
+        # ptxas -O3 (CUDA 13.0) miscompiles some configs of a kernel that
+        # stores a complex output's parts, a GoogleFnet layer's LayerNorm with
+        #     out1[tile_x, :, 0] = tmp20
+        #     out1[tile_x, :, 1] = torch.zeros_like(tmp20)
+        # at four rdims a CTA in a runtime loop (block 4 on 64 threads): it
+        # faults or writes outputs 12-60% off, in some processes and not in
+        # others, so a config the search checked can fail where it is loaded
+        # later. The same PTX is right at -O2, which these kernels take
+        # (KNOWN_GAPS.md, cute-ptxas-o3-tile-loop-miscompile); every other
+        # kernel keeps ptxas's -O3.
+        if self.stores_complex_parts and helion_config.backend == "cute":
+            settings += ", cute_ptxas_opt_level=2"
         code.writeline(f"@helion.kernel({settings})")
         kernel_params = self.kernel_params()
         # The parameter name of each argument's placeholder.
@@ -2323,6 +2341,11 @@ class HelionKernel(SIMDKernel[CSEVariable]):
                 else operand.get_name()
             )
             layout = operand.get_layout()
+            if layout.dtype.is_complex:
+                # A complex output (lowering.complex_outputs) is passed as its
+                # real view, whose last dim holds the real and imaginary parts
+                # store() writes: kernel(..., torch.view_as_real(buf4)).
+                reference = f"torch.view_as_real({reference})"
             view = (
                 name,
                 layout.dtype,
@@ -2515,6 +2538,15 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             buffer, index, axes, output=True, spans=spans
         )
         dtype = buffer.get_dtype()
+        complex_parts = dtype.is_complex
+        if complex_parts:
+            # A complex output, its value the real part (a real value converted
+            # to complex, lowering.complex_outputs), is written through the
+            # real view kernel_params() passes, the value and a zero:
+            #     out1[tile_x, :, 0] = tmp20
+            #     out1[tile_x, :, 1] = torch.zeros_like(tmp20)
+            dtype = REAL_OF_COMPLEX[dtype]
+            self.stores_complex_parts = True
         cast_suffix = "" if value.dtype == dtype else f".to({dtype})"
         buffer_code = self.compute if self.in_reduction else self.stores
         value_code = self.align(value, shape)
@@ -2540,6 +2572,13 @@ class HelionKernel(SIMDKernel[CSEVariable]):
             #     hl.atomic_add(out0, [(tile_x.index // 2)], tmp0)
             index_list = "" if coordinates == ["()"] else self.index_list(coordinates)
             line = f"hl.atomic_add({arg.ref}, [{index_list}], {value_code})"
+        elif complex_parts:
+            real = f"{arg.ref}[{', '.join([*coordinates, '0'])}] = {value_code}"
+            buffer_code.writeline(DeferredLine(name, real))
+            line = (
+                f"{arg.ref}[{', '.join([*coordinates, '1'])}] = "
+                f"torch.zeros_like({value_code})"
+            )
         else:
             line = f"{arg.ref}[{', '.join(coordinates)}] = {value_code}"
         # DeferredLine, so that remove_kernel_local_buffers() can drop it.

@@ -14,6 +14,8 @@ import functools
 
 from torch._inductor import lowering as inductor_lowering
 
+from .complex_outputs import CONVERT
+from .complex_outputs import lowering_of_complex_conversion
 from .max_pool_gradient import SCATTER_ADD
 from .max_pool_gradient import lowering_of_max_pool_gradient
 from .mm import register_bmm
@@ -28,8 +30,8 @@ __all__ = ["register_bmm", "register_lowerings", "register_mm"]
 
 def register_lowerings() -> None:
     """Replace the user_lowerings entry of aten.scatter_add, of each
-    reduction of REDUCTIONS and of aten.constant_pad_nd with the lowering
-    that wraps it, once: registering again (helion.inductor._register() runs
+    reduction of REDUCTIONS, of aten.constant_pad_nd and of
+    prims.convert_element_type with the lowering that wraps it, once: registering again (helion.inductor._register() runs
     again in tests) keeps the one wrapper, where wrapping it would apply it
     twice (reduce_in_memory_order() would permute its input twice, which
     undoes a swap of two dims, the [0, 1, 3, 2] of an H/W-swapped tensor)."""
@@ -37,6 +39,7 @@ def register_lowerings() -> None:
         (SCATTER_ADD, lowering_of_max_pool_gradient),
         *((op, functools.partial(reduce_in_memory_order, op)) for op in REDUCTIONS),
         (PAD, lowering_of_pads),
+        (CONVERT, lowering_of_complex_conversion),
     ]:
         current = inductor_lowering.user_lowerings.get(op)
         if not getattr(current, _WRAPPER, False):

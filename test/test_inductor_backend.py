@@ -2606,6 +2606,42 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
         sources = self.compile(input_and_statistics, x, tol=2e-2, backend="cute")
         self.assertGreater(len(sources), 1)
 
+    def test_a_complex_output_is_stored_by_its_producer(self):
+        # A residual LayerNorm returned as it is and converted to complex64
+        # (GoogleFnet's), float32 and bfloat16: one kernel writes both, the
+        # complex output through its real view, whose parts are the output
+        # and +0.0 as eager's conversion gives them (lowering.complex_outputs).
+        def fnet(x, res, w, b):
+            y = F.layer_norm(x + res, (x.shape[-1],), w, b, 1e-12)
+            return y, y.to(torch.complex64)
+
+        for dtype, shape in ((torch.float32, (64, 768)), (torch.bfloat16, (37, 512))):
+            with self.subTest(dtype=dtype):
+                x = torch.randn(*shape, device=DEVICE, dtype=dtype)
+                res = torch.randn(*shape, device=DEVICE, dtype=dtype)
+                w = torch.randn(shape[-1], device=DEVICE, dtype=dtype)
+                b = torch.randn(shape[-1], device=DEVICE, dtype=dtype)
+                (source,) = self.compile(fnet, x, res, w, b, tol=2e-2, backend="cute")
+                self.assertIn(":, 1] = torch.zeros_like(", source)
+                y, c = self.result
+                self.assertTrue(torch.equal(c.real, y.to(torch.float32)))
+                self.assertTrue(torch.equal(c.imag, torch.zeros_like(c.imag)))
+                self.assertNotIn(".copy_(", self.code)
+        # A permuted float16 value of rank 3, 33 x 96 per image: the complex
+        # output takes the conversion's permuted strides, and the kernel
+        # writes it through its real view all the same, without a copy.
+        x = torch.randn(4, 96, 33, device=DEVICE, dtype=torch.float16)
+        self.compile(
+            lambda x: (x.permute(0, 2, 1) * 2).to(torch.complex64),
+            x,
+            tol=1e-3,
+            backend="cute",
+        )
+        c = self.result
+        self.assertTrue(torch.equal(c, (x.permute(0, 2, 1) * 2).to(torch.complex64)))
+        self.assertEqual(c.stride(), (3168, 1, 33))
+        self.assertNotIn(".copy_(", self.code)
+
     def test_batch_norm_over_a_cat_takes_the_split(self):
         # A BatchNorm in training over a cat reads its masked parts
         # (reads_masked_parts()); past the rdim stock compiles persistent
