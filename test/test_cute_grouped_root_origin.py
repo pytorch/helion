@@ -1013,9 +1013,9 @@ def test_persistent_pipeline_does_not_compile_a_contraction_under_a_branch() -> 
     the device decides is a candidate of the tcgen05 search like the same
     loop without the branch.  Under block sizes alone, whose pid type is
     flat, the pipeline renders inside the branch; the kernel's default
-    config names a persistent pid type, and compiling it ends in the role
-    partitioner's InternalError.  This row holds both until a fix changes
-    them."""
+    config names a persistent pid type, and that config is refused by name:
+    a persistent tcgen05 kernel runs a product whose K loop is a statement
+    of its tile loop.  This row holds both."""
     require_cute_codegen()
     with cpu_render_target(mma_support=tcgen05_mma_support()):
         bound = _plain_under_a_branch._bind_isolated(_plain_args())
@@ -1023,8 +1023,8 @@ def test_persistent_pipeline_does_not_compile_a_contraction_under_a_branch() -> 
         default = spec.default_config()
         code = bound.to_code(_PLAIN_BLOCKS)
         with pytest.raises(
-            helion.exc.InternalError,
-            match=r"role-tagged statement\(s\) were registered but not visited",
+            helion.exc.BackendUnsupported,
+            match="has the K loop inside another loop or a branch",
         ):
             bound.to_code(default)
     assert spec.tcgen05.search_enabled

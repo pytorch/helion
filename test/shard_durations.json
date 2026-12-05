@@ -353,6 +353,7 @@
  "test/test_cute_resident_row_widths.py": 13.8,
  "test/test_cute_resident_sequence.py": 49.3,
  "test/test_cute_resolved_load_mask.py": 11.3,
+ "test/test_cute_role_local_renders.py": 51.1,
  "test/test_cute_role_warp_width.py": 11.9,
  "test/test_cute_rolled_cluster.py": 3.1,
  "test/test_cute_rolled_cluster_online_pair.py": 3.6,

@@ -317,10 +317,14 @@ def test_shared_rhs_worklist_rejects_other_device_writes(effect: str) -> None:
     fact = bound.config_spec.matmul_facts[0]
     assert analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact) is None
     # This mutation is independent of the offset/MMA dataflow. Prove that
-    # operand/scaffold use counts alone would otherwise admit it: two checks
-    # decline it, each alone. The region of a shared right operand has no
+    # operand/scaffold use counts alone would otherwise admit it: each of two
+    # checks declines it alone. The region of a shared right operand has no
     # other effect, and no worklist stores into a tensor that its tile
-    # loads (the weights and the offsets here).
+    # loads (the weights and the offsets here). Without those two, an atomic
+    # update is declined again, by the line that plans no worklist for a
+    # kernel with one, and a store into the offsets by the proof's line for
+    # a kernel that writes its worklist's records: the control takes both
+    # lines out as well.
     with patch(
         "helion._compiler.cute.cute_mma._shared_rhs_region_is_exclusive",
         return_value=True,
@@ -330,15 +334,26 @@ def test_shared_rhs_worklist_rejects_other_device_writes(effect: str) -> None:
             "helion._compiler.cute.cute_mma._worklist_stores_into_a_loaded_tensor",
             return_value=False,
         ):
-            assert (
-                analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact)
-                is not None
-            )
+            admitted = analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact)
+            with (
+                patch.object(
+                    type(host.device_ir), "has_atomic_ops", return_value=False
+                ),
+                patch(
+                    "helion._compiler.cute.cute_mma._kernel_writes_tensor",
+                    return_value=False,
+                ),
+            ):
+                without_the_atomic_line = analyze_tcgen05_grouped_worklist(
+                    bound.env, host.device_ir, fact
+                )
     with patch(
         "helion._compiler.cute.cute_mma._worklist_stores_into_a_loaded_tensor",
         return_value=False,
     ):
         assert analyze_tcgen05_grouped_worklist(bound.env, host.device_ir, fact) is None
+    assert (admitted is None) == ("hl.atomic_add" in effect or "offsets" in effect)
+    assert without_the_atomic_line is not None
 
 
 def test_shared_rhs_worklist_rejects_input_alias_output() -> None:

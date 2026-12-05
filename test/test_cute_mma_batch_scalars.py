@@ -1094,16 +1094,18 @@ def test_a_batch_off_its_tiles_begin_over_every_width_of_the_batch_tile(
     assert _outcome_over(form, width) == letters
 
 
-def test_a_branch_around_a_batched_contraction_ends_in_an_internal_error_pin() -> None:
+def test_a_branch_around_a_batched_contraction_is_refused_under_its_default_pin() -> (
+    None
+):
     """KNOWN_GAPS.md, cute-persistent-tcgen05-contraction-under-an-if: the
     kernel over a root from batch 1 runs its contraction under a branch on
     the batch tile's end, which the device decides.  With its batch at the
     tile's begin it is a candidate of the tcgen05 search like the same loop
     without the branch, its default config names a persistent pid type, and
-    compiling that config ends in the role partitioner's InternalError.  A
-    flat config of a pipeline's tile renders the pipeline under the branch,
-    with the batch at the begin of the batch tile, which starts at the
-    root's."""
+    that config is refused by name: a persistent tcgen05 kernel runs a
+    product whose K loop is a statement of its tile loop.  A flat config of
+    a pipeline's tile renders the pipeline under the branch, with the batch
+    at the begin of the batch tile, which starts at the root's."""
     require_cute_codegen()
     with cpu_render_target(mma_support=tcgen05_mma_support()):
         bound = _batch_root_from_one._bind_isolated(_args("the begin from batch 1"))
@@ -1116,8 +1118,8 @@ def test_a_branch_around_a_batched_contraction_ends_in_an_internal_error_pin() -
         )
         code = bound.to_code(_BLOCKS, output_origin_lines=False)
         with pytest.raises(
-            helion.exc.InternalError,
-            match=r"role-tagged statement\(s\) were registered but not visited",
+            helion.exc.BackendUnsupported,
+            match="has the K loop inside another loop or a branch",
         ):
             bound.to_code(default)
     assert "tile_offset_0 = begin_0 + pid_0\n" in code

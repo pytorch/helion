@@ -52,6 +52,7 @@ from ..fx_load_trace import TRACE_THROUGH_TARGETS
 from ..fx_load_trace import trace_to_load_tensor
 from ..host_function import HostFunction
 from ..indexing_strategy import exact_tile_block_ids
+from ..indexing_strategy import is_block_size_index
 from ..indexing_strategy import subscript_tile_info
 from ..runtime_tensor_guards import tensors_have_proven_disjoint_storage
 from ..tile_strategy import DeviceLoopState
@@ -127,6 +128,7 @@ from .grouped_row_union import physical_schedule
 from .grouped_row_union import resident_ctas_supported
 from .grouped_row_union import schedule_supported as row_union_schedule_supported
 from .grouped_static_tail import analyze_grouped_static_tail
+from .loop_nesting import k_loop_in_a_loop
 from .matmul_utils import _cute_matmul_reread_unsafe
 from .matmul_utils import analyze_direct_grouped_n_loads
 from .matmul_utils import cute_f32_mma_matches_dot
@@ -257,6 +259,7 @@ from .tcgen05_constants import TCGEN05_TWO_CTA_EDGE_TMA_STORE_MAX_AB_STAGES
 from .tcgen05_constants import resolve_tcgen05_grouped_worklist_mma_profile
 from .tcgen05_constants import tcgen05_ab_smem_bytes_per_cta
 from .tcgen05_constants import tcgen05_fallback_cluster_shape
+from .tcgen05_constants import tcgen05_grouped_worklist_block_sizes
 from .tcgen05_constants import tcgen05_grouped_worklist_smem_bytes
 from .tcgen05_constants import tcgen05_grouped_worklist_store_shape
 from .tcgen05_constants import tcgen05_one_cta_l2_prefetch_max_lines
@@ -693,6 +696,11 @@ class Tcgen05GroupedWorklistSeedFacts(NamedTuple):
     k_hint: int
     b_major: Literal["k", "n"]
     device_split_sizes: bool
+    # The K block sizes under which a statement beside the product runs for
+    # every row or column of a root tile
+    # (``_per_element_statement_beside_the_product``): code generation
+    # refuses a worklist with such a K block, and no seed is built with one.
+    per_element_block_k: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1121,6 +1129,25 @@ def _shared_rhs_region_is_exclusive(cg: GenerateAST, mma: Node, store: Node) -> 
             if not _is_read_only(node):
                 return False
     return True
+
+
+def _kernel_writes_tensor(cg: GenerateAST, tensor: torch.Tensor) -> bool:
+    """Whether a statement of the kernel writes ``tensor``: a store or an
+    atomic whose target has its storage, ``tensor`` itself or a view of it
+    that the host made (``counts = worklist[:, 2]``)."""
+    from ...language import memory_ops
+    from ...language.atomic_ops import ATOMIC_OPS
+
+    storage = tensor.untyped_storage()._cdata
+    return any(
+        node.op == "call_function"
+        and (node.target is memory_ops.store or node.target in ATOMIC_OPS)
+        and isinstance(target := node.args[0], Node)
+        and isinstance(value := target.meta.get("val"), torch.Tensor)
+        and value.untyped_storage()._cdata == storage
+        for graph in cg.codegen_graphs
+        for node in graph.graph.nodes
+    )
 
 
 def _grouped_ab_k_loop_supported(
@@ -3214,19 +3241,46 @@ def _owned_scalar_statement_pass_rewrite_plan(
 
 
 def _grouped_scaffold_value_escapes(
-    cg: GenerateAST, node: Node, matmul_node: Node
+    cg: GenerateAST, node: Node, matmul_node: Node, config: Config | None = None
 ) -> bool:
-    """Whether ``node`` reaches a statement the grouped matmul does not take over.
+    """Whether ``node`` reaches a statement the grouped matmul does not take
+    over (:func:`_grouped_scaffold_escapes`)."""
+    escapes = _grouped_scaffold_escapes(cg, node, matmul_node, config)
+    return next(escapes, None) is not None
+
+
+def _grouped_scaffold_escapes(
+    cg: GenerateAST, node: Node, matmul_node: Node, config: Config | None = None
+) -> Iterator[Node]:
+    """The statements that ``node`` reaches and the grouped matmul does not
+    take over, each as the walk comes to it.
 
     The grouped worklist schedule reads the worklist from its own tables and
     rewrites the scalar scaffolding the kernel computed from it to constants.
     That is only sound while the scaffolding feeds nothing but the matmul (its
     operand loads and their masks) and the store of its result (addressing
-    and mask): a side statement of ``store_m`` would read the constant.
+    and mask): a side statement of ``store_m`` would read the constant, a
+    loop the value bounds or steps, or a ``while`` whose condition reads it,
+    would run by the constant, and a device print or an atomic update would
+    act on it.
+
+    The plan asks the same of each value beside the product that has an
+    element for every row or column of the root's row or column tile, and of
+    each load that is no scalar (``_per_element_statement_beside_the_product``):
+    a statement that such a value feeds is one of every row or column, for
+    which a collective matmul's body has no lane loop.  It asks under a
+    ``config``: a branch that its block sizes decide is compiled on one side
+    (:func:`_branch_side`), and the value is followed into that side alone.
+    Without one a branch that takes the value is an escape, whatever decides
+    it.  A worklist's schedule asks the same values, under its config, for
+    the device prints among those statements
+    (``_per_element_device_prints``).
     """
     from ...language import _tracing_ops
-    from ...language.atomic_ops import ATOMIC_OPS
+    from ...language.memory_ops import prefetch
     from ...language.memory_ops import store
+    from ..device_ir import control_flow_child_graph_ids
+    from ..fx_side_effects import is_impure_node
     from .cute_fx_walk import build_inner_outputs_index_from_graphs
     from .cute_fx_walk import reach_matmul_anchors
 
@@ -3237,10 +3291,78 @@ def _grouped_scaffold_value_escapes(
     while stack:
         current = stack.pop()
         for user in current.users:
-            if user is matmul_node or user in seen:
+            if user is matmul_node:
+                continue
+            # A loop is read for every value that reaches it, not once: its
+            # bounds and the operands it hands to its graphs are read for
+            # the value being followed.
+            if user.op == "call_function" and _tracing_ops.is_for_loop_target(
+                user.target
+            ):
+                graph_id, begin, end, loop_args, *steps = user.args
+                assert isinstance(graph_id, int) and isinstance(loop_args, list)
+                # A value among the loop's begin, end or step values decides
+                # how often its body runs: by the schedule's constant, a loop
+                # beside the product would run another number of times. Each
+                # is read as a list or a tuple, as ``device_loop_bounds``
+                # reads the first two; a stepped loop has its steps as one
+                # more operand. An end the source writes as ``None``
+                # (``hl.grid((2, 1), None)``) is traced as it is written and
+                # holds no value.
+                for bounds in (begin, end, *steps):
+                    if bounds is None:
+                        continue
+                    assert isinstance(bounds, (list, tuple))
+                    if any(bound is current for bound in bounds):
+                        yield user
+                        break
+                placeholders = list(graphs[graph_id].graph.find_nodes(op="placeholder"))
+                stack.extend(
+                    placeholder
+                    for arg, placeholder in zip(loop_args, placeholders, strict=False)
+                    if arg is current
+                )
+                continue
+            if user.op == "call_function" and user.target is _tracing_ops._while_loop:
+                # A ``while`` runs by what its condition reads. The condition
+                # and the body are graphs of their own over the call's
+                # operands: follow the value into both, where a value the
+                # condition reads, or the body carries on, leaves its graph.
+                loop_args = user.args[2]
+                assert isinstance(loop_args, list)
+                for child_id in control_flow_child_graph_ids(user):
+                    placeholders = graphs[child_id].graph.find_nodes(op="placeholder")
+                    stack.extend(
+                        placeholder
+                        for arg, placeholder in zip(
+                            loop_args, placeholders, strict=False
+                        )
+                        if arg is current
+                    )
+                continue
+            if (
+                config is not None
+                and user.op == "call_function"
+                and user.target is _tracing_ops._if
+                and (side := _branch_side(user.args[0], config)) is not None
+            ):
+                graph_id, branch_args = (
+                    (user.args[1], user.args[3])
+                    if side
+                    else (user.args[2], user.args[4])
+                )
+                assert isinstance(graph_id, int) and isinstance(branch_args, list)
+                placeholders = graphs[graph_id].graph.find_nodes(op="placeholder")
+                stack.extend(
+                    placeholder
+                    for arg, placeholder in zip(branch_args, placeholders, strict=False)
+                    if arg is current
+                )
+                continue
+            if user in seen:
                 continue
             seen.add(user)
-            if user.target is store or user.target in ATOMIC_OPS:
+            if user.target is store:
                 value = user.args[2]
                 if not (
                     isinstance(value, Node)
@@ -3250,19 +3372,7 @@ def _grouped_scaffold_value_escapes(
                         inner_outputs_by_graph_id=inner_outputs,
                     )
                 ):
-                    return True
-                continue
-            if user.op == "call_function" and _tracing_ops.is_for_loop_target(
-                user.target
-            ):
-                graph_id, _begin, _end, loop_args = user.args[:4]
-                assert isinstance(graph_id, int) and isinstance(loop_args, list)
-                placeholders = list(graphs[graph_id].graph.find_nodes(op="placeholder"))
-                stack.extend(
-                    placeholder
-                    for arg, placeholder in zip(loop_args, placeholders, strict=False)
-                    if arg is current
-                )
+                    yield user
                 continue
             if (
                 user.op != "call_function"
@@ -3272,9 +3382,22 @@ def _grouped_scaffold_value_escapes(
                     and user.target._schema.is_mutable
                 )
             ):
-                return True
+                yield user
+                continue
+            # Any other call kept for its effect (a device print, a remote
+            # copy, an atomic update) would act on the constant. An atomic
+            # is one of them whatever operand the value reaches it by: it is
+            # never the product's store, which the grouped proof finds among
+            # plain stores (``_trace_mma_to_stores``). Two calls kept for
+            # their effect act on nothing and are followed like a pure call:
+            # a phi merges the values of two paths, and a prefetch is a hint.
+            if user.target not in (
+                _tracing_ops._phi,
+                prefetch,
+            ) and is_impure_node(user, impure_random=False):
+                yield user
+                continue
             stack.append(user)
-    return False
 
 
 def _apply_owned_scalar_statement_pass_rewrite(
@@ -5333,6 +5456,12 @@ def _analyze_rank3_rhs_grouped_mma(
             packed_group.group_block_id
         ) != canonical_block_id(axes.segment_block_id):
             return None
+        # As for a host worklist below: with the product in a loop of the
+        # tile loop the warp roles stand where the partition of the per-tile
+        # body does not reach them, and a config that names the worklist is
+        # refused.
+        if k_loop_in_a_loop(cg.codegen_graphs, node.graph):
+            return None
         packed_lhs = _rank3_rhs_packed_split_lhs_info(
             cg,
             lhs_info,
@@ -5381,6 +5510,16 @@ def _analyze_rank3_rhs_grouped_mma(
         layout_tensor = packed_split.layout_tensor
     elif segment_group is not None:
         if axes.segment_block_id is None:
+            return None
+        # A worklist's warp roles are gated where their statements stand in
+        # the per-tile body. With the product in a ``for`` or a ``while`` of
+        # the tile loop they stand in that loop, where the partition of the
+        # per-tile body does not reach them, and a tile through this proof
+        # would allocate TMEM on every pass (KNOWN_GAPS.md,
+        # cute-tcgen05-allocation-after-relinquish): no grouped candidate.
+        # The graphs alone say so, for the seeds at bind time and for every
+        # config alike; a branch on the way decides nothing here.
+        if k_loop_in_a_loop(cg.codegen_graphs, node.graph):
             return None
         worklist_lhs = _rank3_rhs_segment_lhs_info(
             cg,
@@ -5435,10 +5574,17 @@ def _analyze_rank3_rhs_grouped_mma(
         if not isinstance(layout_tensor, torch.Tensor):
             return None
 
+    # A worklist's schedule reads its records as the launch has them, a host
+    # worklist's as the launcher copied them from the host table, while the
+    # program's own loads follow its stores: a kernel that stores into the
+    # tensor of the records has no worklist.
+    if worklist_lhs is not None and _kernel_writes_tensor(cg, layout_tensor):
+        return None
     if worklist_lhs is not None and _worklist_stores_into_a_loaded_tensor(
         cg, lhs_info, rhs_info, layout_tensor, worklist_store
     ):
         return None
+
     return _Rank3RhsGroupedProof(
         lhs=lhs_info,
         rhs=rhs_info,
@@ -5657,13 +5803,289 @@ def _grouped_row_union_metadata(
     return groups, m, n, k
 
 
+def _persistent_worklist_scaffold(proof: _Rank3RhsGroupedProof) -> tuple[Node, ...]:
+    """The scalar scaffolding of a worklist that its persistent schedule
+    replaces by constants: the values code generation asks
+    :func:`_grouped_scaffold_value_escapes` about when it lowers a persistent
+    worklist (its ``segment_scalar_replacements``)."""
+    lhs = proof.worklist_lhs
+    assert lhs is not None
+    nodes = [lhs.row_index, lhs.valid_m, lhs.row_start, lhs.group_m]
+    if proof.rhs.rhs_segment_group is not None:
+        nodes.append(proof.rhs.rhs_segment_group.group_load)
+    if proof.worklist_store is not None:
+        nodes += [proof.worklist_store.valid_m, proof.worklist_store.extent_load]
+    return tuple(nodes)
+
+
+def _branch_side(test: object, config: Config) -> bool | None:
+    """Which side of a branch on ``test`` stands under ``config``'s block
+    sizes, where the test reads block sizes alone: what code generation
+    decides for it (``DeviceFunction.evaluate_constexpr_condition``), which
+    compiles that side and drops the other.  None where the device decides."""
+    from ..compile_environment import CompileEnvironment
+    from ..variable_origin import BlockSizeOrigin
+
+    value = test.meta.get("val") if isinstance(test, Node) else test
+    if isinstance(value, (bool, int)):
+        return bool(value)
+    if not isinstance(value, torch.SymBool):
+        return None
+    expr = value._sympy_()
+    if not isinstance(expr, sympy.Basic):
+        return None
+    block_sizes = CompileEnvironment.current().block_sizes
+    origins = HostFunction.current().expr_to_origin
+    sizes: dict[sympy.Basic, sympy.Basic] = {}
+    for symbol in expr.free_symbols:
+        origin_info = origins.get(symbol)
+        if origin_info is None or not isinstance(origin_info.origin, BlockSizeOrigin):
+            return None
+        size = block_sizes[origin_info.origin.block_id].from_config(config)
+        if not isinstance(size, int):
+            return None
+        sizes[symbol] = sympy.Integer(size)
+    return bool(expr.xreplace(sizes))
+
+
+def _statement_graphs(
+    cg: GenerateAST, device_ir: DeviceIR, config: Config
+) -> tuple[torch.fx.Graph, ...]:
+    """The graphs of ``cg`` whose statements stand in the root loop under
+    ``config``: the root's own, those of its loops, both sides of a branch
+    that the device decides, and of a branch that ``config``'s block sizes
+    decide the side that stands (:func:`_branch_side`).  The bind's analysis
+    reads the kernel's graphs, code generation the copies it lowers."""
+    from ...language import _tracing_ops
+    from ..device_ir import control_flow_child_graph_ids
+
+    by_id = {info.graph_id: info.graph for info in cg.codegen_graphs}
+    (root_id,) = device_ir.root_ids
+    graphs = []
+    pending = [root_id]
+    while pending:
+        graph = by_id[pending.pop()]
+        graphs.append(graph)
+        for node in graph.nodes:
+            children = control_flow_child_graph_ids(node)
+            if node.target is _tracing_ops._if:
+                side = _branch_side(node.args[0], config)
+                if side is not None:
+                    children = children[:1] if side else children[1:]
+            pending.extend(children)
+    return tuple(graphs)
+
+
+def _root_tile_statements(
+    cg: GenerateAST, device_ir: DeviceIR, block_ids: tuple[int, ...], config: Config
+) -> tuple[tuple[Node, ...], tuple[Node, ...], tuple[Node, ...]]:
+    """The values, the stores and the loads that hold an element for every
+    row or column of a root tile, among the statements of
+    :func:`_statement_graphs` under ``config``.
+
+    The values are each value, other than a load's, that is a tensor with a
+    dimension of a root tile of ``block_ids``: the tile's own index, a value
+    made at the tile's shape, and what is computed from them or from a load
+    there.  The stores are each store with such a tile in its subscript
+    (``seen[tile] = ...``), or with a tensor of indices there that has one for
+    every row or column of it (``seen[rows] = ...``), whatever it stores.  A
+    scalar of the tile (its begin, its id) names one element and is no such
+    subscript; an offset tile (``tile + 1``) is the tile's index plus a
+    number.  The loads are each load whose value is no scalar, at whatever
+    tile: the loads that a collective matmul's body lowers as placeholders
+    (``memory_ops._cute_load_has_placeholder_value``)."""
+    from ...language import memory_ops
+    from ..compile_environment import CompileEnvironment
+
+    env = CompileEnvironment.current()
+    wanted = {env.canonical_block_id(block_id) for block_id in block_ids}
+
+    def a_root_tile(tile: Node) -> bool:
+        return _rank3_rhs_index_block_id(tile, reduction=False) in wanted
+
+    def one_for_each_element(value: object) -> bool:
+        return isinstance(value, torch.Tensor) and any(
+            (block_id := env.resolve_block_id(size)) is not None
+            and env.canonical_block_id(block_id) in wanted
+            for size in value.shape
+        )
+
+    values = []
+    stores = []
+    loads = []
+    for graph in _statement_graphs(cg, device_ir, config):
+        for node in graph.nodes:
+            if node.op != "call_function":
+                continue
+            if node.target is memory_ops.store:
+                subscripts = node.args[1]
+                if isinstance(subscripts, (list, tuple)) and any(
+                    isinstance(subscript, Node)
+                    and (
+                        one_for_each_element(value := subscript.meta.get("val"))
+                        or (is_block_size_index(value) and a_root_tile(subscript))
+                    )
+                    for subscript in subscripts
+                ):
+                    stores.append(node)
+            elif node.target is memory_ops.load:
+                value = node.meta.get("val")
+                if not (isinstance(value, torch.Tensor) and value.ndim == 0):
+                    loads.append(node)
+            elif one_for_each_element(node.meta.get("val")):
+                values.append(node)
+    return tuple(values), tuple(stores), tuple(loads)
+
+
+def _grouped_worklist_owned_effects(proof: _Rank3RhsGroupedProof) -> set[Node]:
+    """The effects of its root loop that a worklist's proof owns: every store
+    the proof matched, which is the store of the product."""
+    if proof.worklist_store is None:
+        return set()
+    return {proof.worklist_store.store_node}
+
+
+def _grouped_worklist_owned_loads(proof: _Rank3RhsGroupedProof) -> tuple[Node, ...]:
+    """The loads of its root loop that a worklist's schedule reads itself, as
+    code generation registers them (``_register_collective_handled_loads``):
+    the product's two operands.  A schedule that registers more loads as
+    handled names them here too: of any other load that is no scalar the
+    plan asks code generation's question
+    (:func:`_per_element_statement_beside_the_product`)."""
+    return (proof.lhs.load, proof.rhs.load)
+
+
+def _per_element_statement_beside_the_product(
+    cg: GenerateAST,
+    device_ir: DeviceIR,
+    matmul_node: Node,
+    block_ids: tuple[int, ...],
+    owned_loads: Collection[Node],
+    owned: Collection[Node],
+    config: Config,
+) -> bool:
+    """Whether a statement beside the product runs for every row or column of
+    a root tile of ``block_ids`` under ``config``'s block sizes.  A collective
+    matmul's body has no lane loop for one, and code generation refuses the
+    worklist (``reject_lane_reads_without_lane_loops``; of a load,
+    ``memory_ops._cute_load_has_placeholder_value``).
+
+    Three questions, of the statements that stand in the root loop under
+    ``config`` (:func:`_root_tile_statements`).  Does a store other than the
+    stores of ``owned`` stand at such a tile, or go through an index for each
+    of its rows or columns?  The worklist's proof has settled which stores are
+    the product's (``owned``: it takes a product that reaches exactly one), so
+    any other store there is a statement of its own, whatever it stores.  Does
+    a value with an element for each row or column of such a tile, or a load
+    that is no scalar, feed a statement that the product does not take over?
+    The walk of the worklist's scaffolding answers, asked from each such value
+    that is not computed from the product and following it into the side of a
+    branch that stands under ``config``: the product's own rows, masks and
+    operands are such values, and they feed the product and its store alone.
+    A store, a device print or a loop's bound that takes one is a statement of
+    every row or column; code generation refuses it, a device print by the
+    worklist's schedule (:func:`_per_element_device_prints`).
+    And does a load that is no scalar, other than those the schedule reads
+    itself (``owned_loads``), reach beyond the product's epilogue?  That is
+    code generation's question of such a load, asked by its own function
+    (``memory_ops._cute_value_reaches_beyond_matmul_epilogue``) with the
+    product and ``owned`` where code generation has the matmuls and the stores
+    it registered; it answers where the walk does not, for a load that a loop
+    takes and stores nowhere."""
+    from .memory_ops import _cute_value_reaches_beyond_matmul_epilogue
+
+    values, stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
+    if any(store not in owned for store in stores):
+        return True
+    computed_from_the_product = _computed_from_the_product(cg, matmul_node)
+    if any(
+        not computed_from_the_product(value)
+        and _grouped_scaffold_value_escapes(cg, value, matmul_node, config)
+        for value in (*values, *loads)
+    ):
+        return True
+    return any(
+        load not in owned_loads
+        and _cute_value_reaches_beyond_matmul_epilogue(
+            load,
+            depends_on_matmul=computed_from_the_product,
+            is_output_store=owned.__contains__,
+        )
+        for load in loads
+    )
+
+
+def _computed_from_the_product(
+    cg: GenerateAST, matmul_node: Node
+) -> Callable[[Node], bool]:
+    """The question whether a value is computed from the product
+    ``matmul_node``, over the graphs of ``cg``."""
+    from .cute_fx_walk import build_inner_outputs_index_from_graphs
+    from .cute_fx_walk import reach_matmul_anchors
+
+    inner_outputs = build_inner_outputs_index_from_graphs(cg.codegen_graphs)
+
+    def computed_from_the_product(value: Node) -> bool:
+        return bool(
+            reach_matmul_anchors(
+                value,
+                target_fx_nodes={matmul_node},
+                inner_outputs_by_graph_id=inner_outputs,
+            )
+        )
+
+    return computed_from_the_product
+
+
+def _per_element_device_prints(
+    cg: GenerateAST,
+    device_ir: DeviceIR,
+    matmul_node: Node,
+    block_ids: tuple[int, ...],
+    config: Config,
+) -> tuple[Node, ...]:
+    """The device prints beside the product that print, under ``config``, a
+    value with an element for every row or column of a root tile of
+    ``block_ids``, a load that is no scalar, or what is computed from one:
+    the prints among the statements at which the second question of
+    :func:`_per_element_statement_beside_the_product` finds such a value
+    leaving the product.
+
+    A worklist's body runs once a thread.  It would print such a value once,
+    a load as the placeholder that code generation makes of it
+    (``memory_ops._cute_load_has_placeholder_value``, which follows a load
+    into a print), and a value made at the tile's shape as one constant; no
+    check of the emitted text refuses either.  The worklist's schedule asks
+    here and refuses the config that names it, as it refuses its scaffolding
+    in a statement beside the product."""
+    from ...language.device_print import device_print
+
+    values, _stores, loads = _root_tile_statements(cg, device_ir, block_ids, config)
+    computed_from_the_product = _computed_from_the_product(cg, matmul_node)
+    return tuple(
+        dict.fromkeys(
+            escape
+            for value in (*values, *loads)
+            if not computed_from_the_product(value)
+            for escape in _grouped_scaffold_escapes(cg, value, matmul_node, config)
+            if escape.target is device_print
+        )
+    )
+
+
 def analyze_tcgen05_grouped_worklist(
     env: CompileEnvironment,
     device_ir: DeviceIR,
     fact: MatmulFact,
 ) -> Tcgen05GroupedWorklistAnalysis | None:
-    """Analyze a grouped worklist without assuming a compiler config."""
+    """Analyze a grouped worklist without assuming a compiler config.
+
+    One thing is read as a config has it: a branch that block sizes decide,
+    under the block sizes that every worklist config has
+    (``tcgen05_grouped_worklist_block_sizes``)."""
+    from ...runtime.config import Config
     from ..compile_environment import CompileEnvironment
+    from .autotune.heuristics.cute import _block_size_value_reachable
 
     host_function = device_ir.host_function
     if (
@@ -5676,6 +6098,14 @@ def analyze_tcgen05_grouped_worklist(
     ):
         return None
     if fact.n_block_id is None and fact.static_n != 0:
+        return None
+    # An atomic update of the kernel, wherever it stands and whatever it
+    # reads, runs once per CTA beside the warp roles of a persistent tcgen05
+    # matmul, not once per tile, and code generation refuses it
+    # (``reject_atomics_beside_warp_roles``; a grouped plan is never the
+    # one-shot scheduler that it lets pass): no worklist of such a kernel
+    # compiles, so plan none.
+    if device_ir.has_atomic_ops():
         return None
     graph_view = _MmaSearchGraphView(device_ir.graphs)
     if CompileEnvironment.has_current():
@@ -5743,6 +6173,80 @@ def analyze_tcgen05_grouped_worklist(
                 )
                 if proof is None or not proof.is_worklist:
                     continue
+                # Code generation replaces a worklist's scalar scaffolding by
+                # constants and takes no worklist whose scaffolding feeds a
+                # statement beside the product (a branch around the product,
+                # a second store of the row index): a config that names the
+                # worklist is refused. Ask what it asks, over the values a
+                # persistent worklist replaces, and plan no worklist where it
+                # answers, so that the default and the seeds name what
+                # compiles.
+                if any(
+                    _grouped_scaffold_value_escapes(
+                        cast("GenerateAST", graph_view), value, node
+                    )
+                    for value in _persistent_worklist_scaffold(proof)
+                ):
+                    continue
+                # A statement beside the product that runs for every row or
+                # column of the root's M or N tile has no lane loop beside a
+                # collective matmul, and code generation refuses the worklist
+                # (``reject_lane_reads_without_lane_loops``). A branch that
+                # block sizes decide is read at the block sizes of a
+                # worklist's configs, its tile and each block of its K loop:
+                # plan none where the statement stands under every K block
+                # that a worklist of this kernel can have, and hand the K
+                # blocks under which it stands to the seeds otherwise, which
+                # are built with the others. A worklist can have a K block
+                # that the kernel's K block size reaches and that divides
+                # the K extent: the two questions the seeds are held to
+                # (``_block_size_value_reachable``, the K extent's
+                # remainder) and code generation's own of the second. Where
+                # the statement stands under each of those the kernel has no
+                # analysis: nothing of a worklist is registered for it.
+                # The branch is read at those block sizes alone: at another
+                # one its test may not even evaluate
+                # (``if 97 % (128 - bk) == 1:`` under a K block of 128), and
+                # the tile of 256 by 128 is every worklist config's, whatever
+                # the kernel's row and column block sizes reach (a device
+                # worklist over 128 rows is one). A kernel
+                # that can have none of them is asked nothing here.
+                k = env.size_hint(proof.rhs.matrix_rows)
+                reachable_block_k = tuple(
+                    block_k
+                    for block_k in TCGEN05_GROUPED_WORKLIST_BLOCK_K_CHOICES
+                    if k % block_k == 0
+                    and _block_size_value_reachable(env.config_spec, 2, block_k)
+                )
+                stands_under: list[int] = []
+                for block_k in reachable_block_k:
+                    # A branch whose test cannot be evaluated at a
+                    # worklist's block sizes (``if 97 % (256 - bm) == 1:``
+                    # at its row tile of 256) has no worklist of that K
+                    # block, as a statement that stands under it has none.
+                    try:
+                        stands = _per_element_statement_beside_the_product(
+                            cast("GenerateAST", graph_view),
+                            device_ir,
+                            node,
+                            (axes.m_block_id, axes.n_block_id),
+                            _grouped_worklist_owned_loads(proof),
+                            _grouped_worklist_owned_effects(proof),
+                            Config(
+                                block_sizes=tcgen05_grouped_worklist_block_sizes(
+                                    block_k
+                                )
+                            ),
+                        )
+                    except ZeroDivisionError:
+                        stands = True
+                    if stands:
+                        stands_under.append(block_k)
+                per_element_block_k = tuple(stands_under)
+                if per_element_block_k and all(
+                    block_k in per_element_block_k for block_k in reachable_block_k
+                ):
+                    continue
                 rhs_major = proof.rhs.matrix_major
                 if rhs_major == "col":
                     b_major: Literal["k", "n"] = "k"
@@ -5753,7 +6257,6 @@ def analyze_tcgen05_grouped_worklist(
                 groups = proof.rhs.rhs_group_count
                 packed_m = env.size_hint(proof.lhs.source_fake.shape[0])
                 n = env.size_hint(proof.rhs.matrix_cols)
-                k = env.size_hint(proof.rhs.matrix_rows)
                 device_split_sizes = proof.packed_split is not None
                 # Resolve and cache the input path while HostFunction is active.
                 # Seed ranking later replays this path against real bind values.
@@ -5768,6 +6271,7 @@ def analyze_tcgen05_grouped_worklist(
                         k,
                         b_major,
                         device_split_sizes,
+                        per_element_block_k,
                     ),
                     metadata_tensor=proof.layout_tensor,
                     packed_tensor=proof.lhs.source_fake,
@@ -13907,6 +14411,24 @@ def plan_tcgen05_pipeline(
             return _unsupported_schedule(
                 f"the worklist scaffolding ({', '.join(sorted(escaped))}) the "
                 "schedule replaces feeds statements beside the matmul"
+            )
+        # The schedule's body runs once a thread, with no loop over a tile's
+        # rows or columns: a device print of a value that has one element
+        # for each, or of a load that is no scalar, would print a constant
+        # once (``_per_element_device_prints``).
+        if printed := _per_element_device_prints(
+            cg,
+            HostFunction.current().device_ir,
+            fx_node,
+            (m_block_id, n_block_id),
+            df.config,
+        ):
+            prefixes = sorted({repr(node.args[0]) for node in printed})
+            return _unsupported_schedule(
+                f"device prints beside the matmul ({', '.join(prefixes)}) print "
+                "a load that is no scalar or a value with an element for every "
+                "row or column of the tile, and the schedule runs the rest of "
+                "the tile body once per thread"
             )
         segment_expr_rewrite_plan = _owned_scalar_statement_expr_rewrite_plan(
             cg,

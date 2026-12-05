@@ -702,7 +702,16 @@ def test_a_store_into_a_tensor_that_the_tile_loads_has_no_worklist() -> None:
         ):
             bound, config = bound_default(form)
             assert not takes_the_worklist(config), form
-            with patch(decline, return_value=False):
+            # (A kernel with an atomic update is planned no worklist by a
+            # second line, which the atomic form's control takes out as well;
+            # no other form has such an update.)
+            with (
+                patch(decline, return_value=False),
+                patch(
+                    "helion._compiler.device_ir.DeviceIR.has_atomic_ops",
+                    return_value=False,
+                ),
+            ):
                 _undeclined, worklist = bound_default(form)
             assert takes_the_worklist(worklist), form
             with pytest.raises(exc.BackendUnsupported, match="worklist"):

@@ -8367,7 +8367,15 @@ def _cute_load_has_placeholder_value(state: CodegenState) -> bool:
     val = node.meta["val"]
     if isinstance(val, torch.Tensor) and val.ndim == 0:
         return False
-    if _cute_value_reaches_beyond_matmul_epilogue(state, node):
+    if _cute_value_reaches_beyond_matmul_epilogue(
+        node,
+        depends_on_matmul=lambda value: bool(
+            reach_tcgen05_matmul_anchors(state, value)
+        ),
+        is_output_store=lambda store_node: (
+            _tcgen05_output_store_anchor(state, store_node) is not None
+        ),
+    ):
         raise exc.BackendUnsupported(
             "cute",
             f"{node.name} reads per-element tile coordinates beside a "
@@ -8408,13 +8416,23 @@ def _tcgen05_output_store_anchor(
 
 
 def _cute_value_reaches_beyond_matmul_epilogue(
-    state: CodegenState, node: torch.fx.Node
+    node: torch.fx.Node,
+    *,
+    depends_on_matmul: Callable[[torch.fx.Node], bool],
+    is_output_store: Callable[[torch.fx.Node], bool],
 ) -> bool:
     """Whether a value computed from ``node`` reaches anything but the value
-    of a store or atomic whose value depends on a collective matmul, or of a
-    store of epilogue inputs alone that the matmul's epilogue stores
-    (``tcgen05_aux_only_store_anchor``): another store or atomic, an address,
-    control flow or a graph output."""
+    of a store or atomic whose value depends on a collective matmul
+    (``depends_on_matmul``), or of a store of epilogue inputs alone that the
+    matmul's epilogue stores (``is_output_store``;
+    ``tcgen05_aux_only_store_anchor``): another store or atomic, an address,
+    control flow or a graph output.
+
+    Code generation asks it of a load beside a collective matmul, by the
+    matmuls it has registered and their stores
+    (``_cute_load_has_placeholder_value``).  The grouped worklist's plan asks
+    it of the same loads at bind time, by the product it found and the store
+    its proof matched (``cute_mma._per_element_statement_beside_the_product``)."""
     seen: set[torch.fx.Node] = set()
     stack = [node]
     while stack:
@@ -8424,10 +8442,8 @@ def _cute_value_reaches_beyond_matmul_epilogue(
                 addressing: list[torch.fx.Node] = []
                 map_arg((user.args[:2], user.args[3:]), addressing.append)
                 if current in addressing or (
-                    not reach_tcgen05_matmul_anchors(
-                        state, cast("torch.fx.Node", user.args[2])
-                    )
-                    and _tcgen05_output_store_anchor(state, user) is None
+                    not depends_on_matmul(cast("torch.fx.Node", user.args[2]))
+                    and not is_output_store(user)
                 ):
                     return True
                 continue

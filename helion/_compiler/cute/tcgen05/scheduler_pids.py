@@ -42,6 +42,8 @@ from ..emitters.role_item_loop import persistent_tile_scheduler_params_stmt
 from ..fallback_cluster import fallback_cluster_select
 from ..grouped_panel_raster import GROUPED_PANEL_ALTERNATE_KEY
 from ..grouped_panel_raster import GROUPED_PANEL_RATIO_KEY
+from ..loop_nesting import k_loop_branches
+from ..loop_nesting import k_loop_in_a_loop
 from ..state import cute_env_state
 from ..strategies import TCGEN05_BATCH_RASTER_DEFAULT
 from ..strategies import TCGEN05_BATCH_RASTER_SLOWEST
@@ -74,6 +76,8 @@ from .scheduler_family import select_scheduler_family
 if TYPE_CHECKING:
     from collections.abc import Callable
     from collections.abc import Sequence
+
+    import torch
 
     from ...inductor_lowering import CodegenState
     from ...program_id import PidDivisionExprs
@@ -523,6 +527,23 @@ class _RoleTileCounter:
         if self.var is None or not self.increment_per_tile:
             return []
         return [statement_from_string(f"{self.var} = {self.var} + cutlass.Int32(1)")]
+
+
+def _k_loop_is_nested(fn: DeviceFunction, k_loop: torch.fx.Graph) -> bool:
+    """Whether this config's code has the K loop with body ``k_loop`` inside
+    a loop of the tile loop (``k_loop_in_a_loop``, which also declines a host
+    worklist) or under a branch of it that the device decides, instead of in
+    the tile loop's own body. A branch whose test is a constant for this
+    config has its live side emitted where the ``_if`` stands
+    (``DeviceFunction.constexpr_taken_graph_id``) and decides nothing. A
+    dense product written without a K loop is planned with the K loop that
+    the full-slice rewrite writes where it stands, a statement of the tile
+    loop."""
+    graphs = fn.graph_infos()
+    return k_loop_in_a_loop(graphs, k_loop) or any(
+        fn.constexpr_taken_graph_id(call) is None
+        for call in k_loop_branches(graphs, k_loop)
+    )
 
 
 _TCGEN05_GROUPED_SELECTED_MAILBOX_CTA_M = 0
@@ -1837,7 +1858,8 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
         # body before the partitioner ran, or a tag buried in a
         # container the recursion does not enter (anything other than
         # a top-level ``for`` / ``while``). Either case would silently
-        # drop the role gate, so we assert below.
+        # drop the role gate: below, a kernel whose K loop is nested is
+        # refused by name and any other miss asserts.
         visited_role_ids: set[int] = set()
 
         def role_predicate_for(stmt: ast.stmt) -> str | None:
@@ -1924,6 +1946,26 @@ class Tcgen05PersistentProgramIDs(PersistentProgramIDs):
 
         registered_role_ids = frozenset(role_predicates_by_id)
         missed_ids = registered_role_ids - visited_role_ids
+        k_loop = cute_state.tcgen05.matmul_plan_graph
+        if (
+            missed_ids
+            and k_loop is not None
+            and _k_loop_is_nested(device_function, k_loop)
+        ):
+            # The roles' statements are gated at the top of the per-tile
+            # body, the K loop's own one level in. A product that a loop of
+            # the tile loop runs, or a branch of it that the device decides,
+            # has them elsewhere: outside the per-tile body with its loop,
+            # or under the branch. That is what the kernel says, not a
+            # registration to assert on. A branch this config folds leaves
+            # the K loop where the `_if` stands: a miss there asserts.
+            raise exc.BackendUnsupported(
+                "cute",
+                "a persistent tcgen05 kernel runs a product whose K loop is a "
+                "statement of its tile loop; this kernel has the K loop inside "
+                "another loop or a branch of it (pid_type='flat' has no "
+                "persistent schedule)",
+            )
         assert not missed_ids, (
             f"{len(missed_ids)} tcgen05 role-tagged statement(s) were "
             "registered but not visited by the role partitioner. Top-level "
