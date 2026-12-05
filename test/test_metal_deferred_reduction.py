@@ -18,6 +18,7 @@ import helion
 from helion import exc
 from helion._compiler.metal import metal_jit
 from helion._compiler.metal._constants import MAX_THREADGROUP_MEMORY_BYTES
+from helion._compiler.metal.deferred_reduction import compensate_private_sums
 from helion._compiler.metal.deferred_reduction import defer_group_reductions
 from helion._compiler.metal.metal_jit import _MetalKernel
 from helion._compiler.metal.metal_jit import _threadgroup_buffers
@@ -259,6 +260,174 @@ def sum_partials(x: torch.Tensor, multiply: hl.constexpr) -> torch.Tensor:
             acc = acc + value.sum(0)
         out[col] = acc
     return out
+
+
+_PRIVATE_SUM = textwrap.dedent("""\
+    part = float(0)
+    for lane_0 in range(64):
+        v = static_cast(float, tl.load(x + lane_0, None))
+        part = part + static_cast(float, v)
+    s = static_cast(float, part)
+    tl.store(out + tid[0], s, None)
+    """)
+
+
+def test_private_sum_without_a_tile_loop_gets_its_lanes_error() -> None:
+    after = "\n".join(
+        ast.unparse(s)
+        for s in compensate_private_sums(ast.parse(_PRIVATE_SUM).body, ["x", "out"])
+    )
+    assert after.index("part_err = float(0)") < after.index("for lane_0")
+    assert "part_err = part_err + part_residual if metal.isfinite(part_next)" in after
+    assert "s = static_cast(float, part + part_err)" in after
+
+
+_PRIVATE_CARRY = textwrap.dedent("""\
+    acc = float(0.0)
+    for offset_0 in tl.range(0, 128, 64):
+        acc_copy = acc
+        part = float(0)
+        for lane_0 in range(64):
+            v = static_cast(float, tl.load(x + (offset_0 + lane_0), None))
+            part = part + static_cast(float, v)
+        s = static_cast(float, part)
+        acc = acc_copy + s
+    tl.store(out + tid[0], acc, None)
+    """)
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+def test_private_tile_carry_needs_an_accumulator_only_its_chain_reads(
+    feedback: bool,
+) -> None:
+    # A term that reads the running accumulator would see each tile's high
+    # part where the carry holds the error back: then only the tile's lanes
+    # are compensated, and the carry adds as before.
+    source = _PRIVATE_CARRY
+    if feedback:
+        source = source.replace("lane_0), None))", "lane_0), None)) - acc_copy")
+    after = "\n".join(
+        ast.unparse(s)
+        for s in compensate_private_sums(ast.parse(source).body, ["x", "out"])
+    )
+    assert "part_err = part_err + part_residual" in after
+    assert ("acc_err" in after) is not feedback
+    if feedback:
+        assert "s = static_cast(float, part + part_err)" in after
+        assert "acc = acc_copy + s" in after
+    else:
+        assert after.index("acc = acc + acc_err") > after.index("acc = acc_next")
+
+
+def test_narrow_private_terms_keep_plain_lane_adds() -> None:
+    # Terms loaded from a bf16 buffer: only the tile carry is compensated;
+    # without a tile loop nothing is.
+    narrow = frozenset({"x"})
+    carry = "\n".join(
+        ast.unparse(s)
+        for s in compensate_private_sums(
+            ast.parse(_PRIVATE_CARRY).body, ["x", "out"], narrow
+        )
+    )
+    assert "part_err" not in carry
+    assert "acc_err = acc_err + acc_residual if metal.isfinite(acc_next)" in carry
+    stmts = ast.parse(_PRIVATE_SUM).body
+    before = [ast.unparse(s) for s in stmts]
+    after = compensate_private_sums(stmts, ["x", "out"], narrow)
+    assert [ast.unparse(s) for s in after] == before
+
+
+def test_arithmetic_on_narrow_terms_is_compensated() -> None:
+    # A product of two bf16 values can carry 16 significant bits: wide.
+    source = _PRIVATE_SUM.replace(
+        "part = part + static_cast(float, v)", "part = part + static_cast(float, v * v)"
+    )
+    after = "\n".join(
+        ast.unparse(s)
+        for s in compensate_private_sums(
+            ast.parse(source).body, ["x", "out"], frozenset({"x"})
+        )
+    )
+    assert "s = static_cast(float, part + part_err)" in after
+
+
+@pytest.mark.parametrize("links", [40, 2000])
+def test_a_long_select_chain_is_judged_once_per_name(links: int) -> None:
+    # Selects of a narrow value and its negation: each name is judged once
+    # (40 links would otherwise walk the chain 2**40 times).  Past 200
+    # nested expressions the term counts as wide and the walk stops, well
+    # inside the recursion limit.
+    chain = "".join(
+        f"    v_{i} = v_{i - 1} if m else -v_{i - 1}\n" for i in range(1, links + 1)
+    )
+    source = _PRIVATE_SUM.replace(
+        "    v = static_cast(float, tl.load(x + lane_0, None))\n",
+        "    v_0 = static_cast(float, tl.load(x + lane_0, None))\n" + chain,
+    ).replace("static_cast(float, v)", f"static_cast(float, v_{links})")
+    stmts = ast.parse(source).body
+    before = [ast.unparse(s) for s in stmts]
+    after = compensate_private_sums(stmts, ["x", "out"], frozenset({"x"}))
+    assert ([ast.unparse(s) for s in after] == before) is (links == 40)
+
+
+def test_deeply_nested_terms_count_as_wide() -> None:
+    # 60 definitions of 20 nested signs each: deeper than the walk goes.
+    chain = "".join(f"    v_{i} = {'-' * 20}v_{i - 1}\n" for i in range(1, 61))
+    source = _PRIVATE_SUM.replace(
+        "    v = static_cast(float, tl.load(x + lane_0, None))\n",
+        "    v_0 = static_cast(float, tl.load(x + lane_0, None))\n" + chain,
+    ).replace("static_cast(float, v)", "static_cast(float, v_60)")
+    narrow = frozenset({"x"})
+    after = compensate_private_sums(ast.parse(source).body, ["x", "out"], narrow)
+    assert "part_err" in "\n".join(ast.unparse(s) for s in after)
+
+
+@pytest.mark.parametrize("term", ["~static_cast(int, v)", "static_cast(int, v) * 3"])
+def test_integer_work_on_a_narrow_term_is_wide(term: str) -> None:
+    source = _PRIVATE_SUM.replace(
+        "part = part + static_cast(float, v)",
+        f"part = part + static_cast(float, {term})",
+    )
+    narrow = frozenset({"x"})
+    after = compensate_private_sums(ast.parse(source).body, ["x", "out"], narrow)
+    assert "part_err" in "\n".join(ast.unparse(s) for s in after)
+
+
+@pytest.mark.parametrize(
+    "literal,narrow", [("0.5", True), ("1.0000152587890625", False)]
+)
+def test_a_constant_term_is_narrow_only_if_bf16_or_half_holds_it(
+    literal: str, narrow: bool
+) -> None:
+    # 1 + 2**-16 needs FP32; 0.5 does not.
+    source = _PRIVATE_SUM.replace(
+        "part = part + static_cast(float, v)",
+        f"part = part + static_cast(float, {literal} if lane_0 == 1 else v)",
+    )
+    stmts = ast.parse(source).body
+    before = [ast.unparse(s) for s in stmts]
+    after = compensate_private_sums(stmts, ["x", "out"], frozenset({"x"}))
+    assert ([ast.unparse(s) for s in after] == before) is narrow
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        # A partial with no float cast: not a strict sum.
+        ("s = static_cast(float, part)", "s = part"),
+        # Another assignment of the partial.
+        ("tl.store(out + tid[0], s, None)", "part = s"),
+        # A term that reads the partial.
+        ("part = part + static_cast(float, v)", "part = part + part * v"),
+    ],
+)
+def test_private_sum_proofs_leave_other_folds(old: str, new: str) -> None:
+    source = _PRIVATE_SUM.replace(old, new)
+    assert source != _PRIVATE_SUM
+    stmts = ast.parse(source).body
+    before = [ast.unparse(s) for s in stmts]
+    after = compensate_private_sums(stmts, ["x", "out"])
+    assert [ast.unparse(s) for s in after] == before
 
 
 @pytest.mark.parametrize(

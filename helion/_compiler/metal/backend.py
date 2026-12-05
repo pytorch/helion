@@ -710,29 +710,42 @@ class MetalBackend(Backend):
 
     _pre_inductor_squeeze = True
 
+    @property
+    def falls_back_from_refused_default(self) -> bool:
+        return True
+
     def autotuner_heuristics(self) -> tuple[AutotunerHeuristicType, ...]:
         from .fragment_matmul_heuristic import MetalFragmentMatmulHeuristic
+        from .grid_row_heuristic import MetalGridRowReductionHeuristic
         from .mpp_matmul_heuristic import MetalMppMatmulHeuristic
         from .nax_matmul_heuristic import MetalNaxMatmulHeuristic
         from .output_row_stream_heuristic import MetalOutputRowStreamHeuristic
         from .partial_reduction_heuristic import MetalThreadedPartialReductionHeuristic
         from .pointwise_heuristic import MetalNDPointwiseHeuristic
         from .pointwise_heuristic import MetalPointwiseHeuristic
+        from .row_reduction_heuristic import MetalCountedRowScanHeuristic
+        from .row_reduction_heuristic import MetalRereadRowHeuristic
         from .row_reduction_heuristic import MetalRowReductionHeuristic
         from .row_reduction_heuristic import MetalStreamingReductionHeuristic
         from .row_reduction_heuristic import MetalStrictRowScanHeuristic
         from .slice_epilogue_heuristic import MetalSliceEpilogueHeuristic
         from .split_reduction_heuristic import MetalSplitReductionHeuristic
         from .staged_matmul_heuristic import MetalStagedMatmulHeuristic
+        from .strided_reduction_heuristic import MetalStridedReductionHeuristic
 
         return (
             MetalPointwiseHeuristic,
             MetalNDPointwiseHeuristic,
+            MetalStridedReductionHeuristic,
             MetalStrictRowScanHeuristic,
             # Bounded search measures leading compiler seeds first. Try the
             # narrower output-stream layout before the general packed seeds.
             MetalOutputRowStreamHeuristic,
+            MetalGridRowReductionHeuristic,
             MetalRowReductionHeuristic,
+            # Promoted defaults: a later promotion replaces an earlier one.
+            MetalRereadRowHeuristic,
+            MetalCountedRowScanHeuristic,
             MetalStreamingReductionHeuristic,
             MetalStagedMatmulHeuristic,
             MetalFragmentMatmulHeuristic,

@@ -28,6 +28,7 @@ from helion._compiler.metal import free_arange
 from helion._compiler.metal import lane_reduction
 from helion._compiler.metal import row_reduction_heuristic
 from helion._compiler.metal.backend import MetalBackend
+from helion._compiler.metal.grid_row_heuristic import MetalGridRowReductionHeuristic
 from helion._compiler.metal.lane_fold import LaneJam
 from helion._compiler.metal.lane_fold import balanced_combine
 from helion._compiler.metal.lane_fold import jam_lanes_into_loops
@@ -39,6 +40,9 @@ from helion._compiler.metal.msl_ast_walker import _ast_expr_to_msl
 from helion._compiler.metal.msl_expr import parse_msl_expression
 from helion._compiler.metal.msl_reduction import GROUP_PATHS
 from helion._compiler.metal.row_reduction_heuristic import MetalRowReductionHeuristic
+from helion._compiler.metal.strided_reduction_heuristic import (
+    MetalStridedReductionHeuristic,
+)
 from helion._compiler.reduction_strategy import LoopedReductionStrategy
 from helion._compiler.rng_utils import philox_rand_ref
 from helion._testing import import_example
@@ -49,6 +53,8 @@ from helion._testing.metal import addmm_k_loop
 from helion._testing.metal import attention_dot_acc
 from helion._testing.metal import explicit_stats
 from helion._testing.metal import folded_rms_rotary
+from helion._testing.metal import grid_softmax
+from helion._testing.metal import heuristic_seeds
 from helion._testing.metal import mpp_only
 from helion._testing.metal import mul_add_without_contraction
 from helion._testing.metal import render_msl
@@ -56,6 +62,7 @@ from helion._testing.metal import row_sums_of_float2
 from helion._testing.metal import run_with_msl
 from helion._testing.metal import scale_by_0dim
 from helion._testing.metal import scores_softmax
+from helion._testing.metal import two_column_sums
 from helion._testing.metal_multi_root import scale_beside_update_then_read
 from helion._testing.metal_multi_root import update_beside_rowsum
 from helion._testing.metal_multi_root import update_then_read_in_tiles
@@ -14226,6 +14233,42 @@ def _exp_div_args(dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
     return x.to(dtype), y.to(dtype)
 
 
+@onlyBackends(["metal"])
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "needs MPS")
+class TestMetalGridRowReductionHeuristic(unittest.TestCase):
+    """The seeds of multi-axis row grids run on MPS (their source checks:
+    ``test/test_metal_grid_rows.py``)."""
+
+    def test_seeded_layouts_match_torch(self) -> None:
+        # The second operand is contiguous along ys: 12 kept elements run in
+        # a 16-wide private block, 4 lanes masked.
+        zs, xs, rs = 2, 64, 1024
+        for ys in (8, 12):
+            with self.subTest(ys=ys):
+                torch.manual_seed(0)
+                x = torch.randn(zs, ys, xs, rs, device=DEVICE, dtype=torch.bfloat16)
+                y = torch.randn(
+                    zs, xs, rs, ys, device=DEVICE, dtype=torch.bfloat16
+                ).permute(0, 3, 1, 2)
+                expected = torch.softmax(x.float() + y.float(), -1).to(torch.bfloat16)
+                seeds = heuristic_seeds(
+                    MetalGridRowReductionHeuristic,
+                    grid_softmax.bind((x, y, torch.empty_like(x))),
+                )
+                self.assertEqual(len(seeds), 2)
+                for seed in seeds:
+                    out = torch.empty_like(x)
+                    kernel = helion.kernel(
+                        grid_softmax.fn,
+                        backend="metal",
+                        static_shapes=True,
+                        config=seed,
+                    )
+                    kernel(x, y, out)
+                    torch.testing.assert_close(out, expected, atol=2e-3, rtol=1.6e-2)
+
+
 @_requires_darwin
 @skipIfRefEager("asserts on the generated code; ref mode runs the kernel eagerly")
 class TestMetalFastMath(unittest.TestCase):
@@ -17340,6 +17383,63 @@ class TestMetalPointwiseHeuristic(unittest.TestCase):
                 torch.testing.assert_close(
                     _broadcast_pointwise(x, bias).cpu(), expected, rtol=0, atol=0
                 )
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def batched_column_sum(x: torch.Tensor) -> torch.Tensor:
+    b, n, m = x.shape
+    out = torch.empty(b, m, dtype=torch.float32, device=x.device)
+    for batch, cols in hl.tile([b, m]):
+        acc = hl.zeros([batch, cols], dtype=torch.float32)
+        for rows in hl.tile(n):
+            acc = acc + x[batch, rows, cols].sum(1)
+        out[batch, cols] = acc
+    return out
+
+
+@_requires_darwin
+@unittest.skipUnless(torch.backends.mps.is_available(), "requires MPS")
+class TestMetalStridedReductionResults(unittest.TestCase):
+    """MPS results of column sums that each thread keeps alone."""
+
+    def test_private_column_sums_are_compensated(self) -> None:
+        # Every other row is +1e4 or -1e4, the rows between small values of
+        # full precision: adding 1e4 rounds the running sum to 1e4's ulp
+        # (2**-10), so one thread's plain sequential FP32 sum (about 128)
+        # drifts by many ulps of the result.
+        torch.manual_seed(0)
+        x = torch.rand(64, 512, 144)
+        x[:, 0::4] = 1e4
+        x[:, 2::4] = -1e4
+        seed_args = (torch.empty(64, 512, 144),)
+        (seed,) = heuristic_seeds(
+            MetalStridedReductionHeuristic, batched_column_sum.bind(seed_args)
+        )
+        kernel = helion.kernel(
+            batched_column_sum.fn, backend="metal", static_shapes=True, config=seed
+        )
+        got = kernel(x.to(DEVICE)).cpu().double()
+        ref = x.double().sum(1)
+        ulp = torch.finfo(torch.float32).eps * ref.abs().max()
+        self.assertLessEqual((got - ref).abs().max().item(), 2 * ulp.item())
+
+    def test_both_sums_of_one_lane_pass_are_compensated(self) -> None:
+        # Each column is [2**24, 1, -2**24, 0, ...]: a plain FP32 sum rounds
+        # the 1 away (0.0); both sums of the shared lane loop must keep it.
+        x = torch.zeros(64, 2048)
+        x[0], x[1], x[2] = 2.0**24, 1.0, -(2.0**24)
+        y = x.roll(5, 0)
+        args = (x, y, torch.empty(2048), torch.empty(2048))
+        (seed,) = heuristic_seeds(
+            MetalStridedReductionHeuristic, two_column_sums.bind(args)
+        )
+        kernel = helion.kernel(
+            two_column_sums.fn, backend="metal", static_shapes=True, config=seed
+        )
+        mps = [t.to(DEVICE) for t in args]
+        kernel(*mps)
+        self.assertTrue(torch.equal(mps[2].cpu(), torch.ones(2048)))
+        self.assertTrue(torch.equal(mps[3].cpu(), torch.ones(2048)))
 
 
 if __name__ == "__main__":

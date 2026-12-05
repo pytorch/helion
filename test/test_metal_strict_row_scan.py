@@ -20,6 +20,78 @@ import helion.language as hl
 pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
 
 
+# Both passes run over [2**31 - 65536, 2**31 - 1): a 1024- or 512-wide scan's
+# last step would take the loop's ``int`` counter to 2**31.
+@helion.kernel(backend="metal", static_shapes=True)
+def stats_near_int_max(
+    x: torch.Tensor, peak: torch.Tensor, total: torch.Tensor
+) -> None:
+    m, n = x.shape
+    for row in hl.tile(m):
+        m_acc = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(2**31 - 65536, 2**31 - 1):
+            m_acc = torch.maximum(
+                m_acc, x[row, col.index + (65536 - 2**31)].float().amax(-1)
+            )
+        s_acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(2**31 - 65536, 2**31 - 1):
+            broadcast = m_acc.reshape([row, 1])  # pyrefly: ignore[no-matching-overload]
+            shifted = x[row, col.index + (65536 - 2**31)].float() - broadcast
+            s_acc = s_acc + torch.exp(shifted).sum(-1)
+        peak[row] = m_acc
+        total[row] = s_acc
+
+
+# Both passes run over [1024, 1024 + 65536): the counted scan's matcher needs
+# loops that start at 0.
+@helion.kernel(backend="metal", static_shapes=True)
+def stats_from_1024(x: torch.Tensor, peak: torch.Tensor, total: torch.Tensor) -> None:
+    m, n = x.shape
+    for row in hl.tile(m):
+        m_acc = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(1024, 1024 + 65536):
+            m_acc = torch.maximum(m_acc, x[row, col.index + (-1024)].float().amax(-1))
+        s_acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(1024, 1024 + 65536):
+            broadcast = m_acc.reshape([row, 1])  # pyrefly: ignore[no-matching-overload]
+            shifted = x[row, col.index + (-1024)].float() - broadcast
+            s_acc = s_acc + torch.exp(shifted).sum(-1)
+        peak[row] = m_acc
+        total[row] = s_acc
+
+
+@pytest.mark.parametrize(
+    "kernel, extent, width",
+    [
+        (stats_near_int_max, 65535, None),
+        (stats_from_1024, 64 * 1024, None),
+        # [0, 2**31 - 600): past the 1024-wide scan's end bound, within the
+        # 512-wide one's.
+        (explicit_stats, 2**31 - 600, 512),
+    ],
+)
+def test_counted_scan_default_needs_its_loop_bounds(
+    kernel: helion.Kernel, extent: int, width: int | None
+) -> None:
+    meta = torch.device("meta")
+    spec = kernel.bind(
+        (
+            torch.empty(256, extent, dtype=torch.bfloat16, device=meta),
+            torch.empty(256, device=meta),
+            torch.empty(256, device=meta),
+        )
+    ).env.config_spec
+    # The strict seeds stay in the search either way.
+    assert "metal_strict_row_scan" in spec.autotuner_heuristics
+    assert ("metal_counted_row_scan" in spec.autotuner_heuristics) == bool(width)
+    if width is not None:
+        assert spec.compiler_default_config == helion.Config(
+            block_sizes=[1, width, width],
+            num_threads=[1, width, width],
+            num_warps=width // 32,
+        )
+
+
 @pytest.mark.parametrize(
     "dtype, rows, extent, padding, strided, widths",
     # Cover both widths across packed, padded, overlapping and transposed
@@ -37,7 +109,7 @@ pytestmark = [pytest.mark.cpu_only, skipUnlessBackends(["metal"])]
         (torch.bfloat16, 64, 64 * 1024, 0, False, ()),
     ],
 )
-def test_strict_row_seed_supports_peelable_tails_without_promoting_default(
+def test_strict_row_seed_supports_peelable_tails_and_promotes_a_full_group(
     dtype: torch.dtype,
     rows: int,
     extent: int,
@@ -64,7 +136,44 @@ def test_strict_row_seed_supports_peelable_tails_without_promoting_default(
             num_warps=width // 32,
         )
         assert (seed in spec.compiler_seed_configs) == (width in widths)
-        assert spec.default_config() != seed
+        assert (spec.compiler_default_config == seed) == (widths[:1] == (width,))
+
+
+@helion.kernel(backend="metal", static_shapes=True)
+def explicit_stats_and_sum(
+    x: torch.Tensor, peak: torch.Tensor, total: torch.Tensor, plain: torch.Tensor
+) -> None:
+    m, n = x.shape
+    for row in hl.tile(m):
+        m_acc = hl.full([row], float("-inf"), dtype=torch.float32)
+        for col in hl.tile(n):
+            m_acc = torch.maximum(m_acc, x[row, col].float().amax(-1))
+        s_acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(n):
+            broadcast = m_acc.reshape([row, 1])  # pyrefly: ignore[no-matching-overload]
+            s_acc = s_acc + torch.exp(x[row, col].float() - broadcast).sum(-1)
+        p_acc = hl.zeros([row], dtype=torch.float32)
+        for col in hl.tile(n):
+            p_acc = p_acc + x[row, col].float().sum(-1)
+        peak[row] = m_acc
+        total[row] = s_acc
+        plain[row] = p_acc
+
+
+def test_a_third_pass_defaults_to_the_reread_row() -> None:
+    meta = torch.device("meta")
+    spec = explicit_stats_and_sum.bind(
+        (
+            torch.empty(256, 64 * 1024, dtype=torch.bfloat16, device=meta),
+            *(torch.empty(256, device=meta) for _ in range(3)),
+        )
+    ).env.config_spec
+    assert "metal_strict_row_scan" in spec.autotuner_heuristics
+    default = spec.compiler_default_config
+    assert default is not None
+    assert default.block_sizes == [1, 65536, 65536, 65536]
+    assert default.num_threads == [0, 1024, 1024, 1024]
+    assert default.num_warps == 32
 
 
 @helion.kernel(backend="metal", static_shapes=True)

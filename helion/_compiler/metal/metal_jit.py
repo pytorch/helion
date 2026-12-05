@@ -60,6 +60,7 @@ from .c10_helpers import c10_source
 from .deferred_reduction import _assigned
 from .deferred_reduction import _exposed
 from .deferred_reduction import _reads
+from .deferred_reduction import compensate_private_sums
 from .deferred_reduction import defer_group_reductions
 from .export import MetalArgument
 from .export import MetalLaunch
@@ -137,6 +138,7 @@ from .msl_reduction import UNIFORM_COMPENSATED_SUM
 from .msl_reduction import UNIFORM_PREAMBLE
 from .msl_reduction import UNIFORM_SINGLE_SCOPE_COMPENSATED_SUM
 from .msl_reduction import compensated_reduction_preamble
+from .multi_root import is_marker_call
 from .online_softmax import ONLINE_SOFTMAX_GLOBAL
 from .online_softmax import fuse_online_softmax
 from .operand_elements import SIMDGROUP
@@ -964,6 +966,28 @@ def _generate_msl_kernel(
         ),
         compensate_sums=compensate_sums,
     )
+    # Private sums are compensated where group sums are: not under fast math,
+    # nor in the plain render (``compensate_sums`` false) that ``_plan``
+    # launches when Apple's shader compiler refuses the compensated one.  A
+    # cooperative (MPP) matmul's lanes follow the MPP lane distribution,
+    # whose runs the extra per-lane statements would change: its sums stay
+    # as they were.
+    if (
+        compensate_sums
+        and not fast_math
+        and not any(
+            is_marker_call(node) for stmt in body_stmts for node in ast.walk(stmt)
+        )
+    ):
+        body_stmts = compensate_private_sums(
+            body_stmts,
+            param_names,
+            frozenset(
+                name
+                for name, dtype in tensor_dtypes.items()
+                if dtype in (torch.bfloat16, torch.float16)
+            ),
+        )
     # The deferral output retains the original For objects. Consume its
     # emission facts here, before later AST transforms can clone them. The
     # input's direct-load/disjoint proof was checked on the nominated pair.

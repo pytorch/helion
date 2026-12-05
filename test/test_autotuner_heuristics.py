@@ -1284,15 +1284,17 @@ class TestAutotunerHeuristic(TestCase):
 
     @skipIfRefEager("Ref eager mode compiles no config")
     def test_promoted_default_errors_raise_without_fallback(self) -> None:
-        # Backends do not opt in by default.
         bound, args, _ = self._add_refusing_promoted_default(
             exc.BackendUnsupported("test", "layout")
         )
-        with self.assertRaises(exc.BackendUnsupported):
+        backend = type(bound.env.backend)
+        with (
+            patch.object(backend, "falls_back_from_refused_default", False),
+            self.assertRaises(exc.BackendUnsupported),
+        ):
             bound(*args)
         # An error other than a refusal raises on an opted-in backend too.
         bound, args, _ = self._add_refusing_promoted_default(RuntimeError("bug"))
-        backend = type(bound.env.backend)
         with (
             patch.object(backend, "falls_back_from_refused_default", True),
             self.assertRaisesRegex(RuntimeError, "bug"),
@@ -4570,9 +4572,13 @@ class TestHeuristicRegistry(TestCase):
             "metal": (
                 "metal_pointwise",
                 "metal_nd_pointwise",
+                "metal_strided_reduction",
                 "metal_strict_row_scan",
                 "metal_output_row_stream",
+                "metal_grid_row_reduction",
                 "metal_row_reduction",
+                "metal_reread_row",
+                "metal_counted_row_scan",
                 "metal_streaming_reduction",
                 "metal_staged_matmul",
                 "metal_fragment_matmul",

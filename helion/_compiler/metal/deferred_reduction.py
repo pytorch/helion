@@ -89,12 +89,15 @@ import collections
 import copy
 import dataclasses
 import enum
+import struct
 from typing import Callable
 from typing import Iterable
 from typing import Iterator
+from typing import Mapping
 from typing import TypeGuard
 from typing import cast
 
+from .lane_fold import BF16_CAST
 from .lane_fold import is_lane_loop
 from .lane_fold import lane_extent
 from .lane_fold import load_mask_other
@@ -164,6 +167,333 @@ def defer_group_reductions(
         )
         block[at : at + 1] = [*before, loop, *after]
     return root.body
+
+
+def compensate_private_sums(
+    stmts: list[ast.stmt],
+    params: Iterable[str],
+    narrow_buffers: frozenset[str] = frozenset(),
+) -> list[ast.stmt]:
+    """Carry the rounding error of FP32 sums that one thread keeps alone.
+
+    A ``.sum()`` whose reduced lanes are all one thread's (threads across
+    the kept axis, the reduced one in a lane loop) has no collective, so
+    :func:`defer_group_reductions` leaves it as it is::
+
+        acc = float(0.0)
+        for offset in tl.range(begin, end, BLOCK):
+            acc_copy = acc
+            part = float(0)
+            for lane in range(L):
+                part = part + term
+            tile_sum = static_cast(float, part)
+            acc = acc_copy + tile_sum
+
+    Its ``end - begin`` adds are uncompensated, where a group sum's carry
+    compensates its per-thread partials (Neumaier).  This keeps every high
+    part, in the same order and with the same rounding, and carries add
+    errors beside them: the tile's add into the accumulator's error, which
+    joins the accumulator once, after the loop, and each lane's add into
+    the tile's error unless the lane's term has at most bf16's or half's
+    precision (``_wide_term``).  Such terms keep their lanes' plain adds
+    (``test_narrow_private_terms_keep_plain_lane_adds``): compensating
+    every element of a bf16 mean cost a third of its time, and their FP32
+    partial stays exact while each sum fits 24 significant bits.  A tile
+    whose terms lie further apart rounds there (``2**24 + 1`` is
+    ``2**24``), and what rounds away reaches neither error nor result, as
+    in a plain sum.  A sum whose tile carry this cannot prove (no tile
+    loop, or an accumulator that something besides its add chain reads)
+    gets only its lanes' error, when it is cast
+    (``tile_sum = static_cast(float, part + part_err)``).  A stage's sums
+    share one lane loop, each its own update.  The float cast of the partial
+    marks a strict sum, as it does for a group sum's compensated carry;
+    fast-math sums, and the plain render's (``compensate_sums`` false), keep
+    plain addition and are not passed here.
+    """
+    root = ast.Module(body=list(stmts), type_ignores=[])
+    taken = {*params, *(n.id for n in ast.walk(root) if isinstance(n, ast.Name))}
+    stores = collections.Counter(
+        n.id
+        for n in ast.walk(root)
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+    )
+    # Each name's one definition, as the kernel had it: the terms are judged
+    # before any rewrite.
+    defs = {
+        name: cast("ast.Assign", s).value
+        for s in ast.walk(root)
+        if isinstance(s, ast.stmt)
+        and (name := _target(s)) is not None
+        and stores[name] == 1
+    }
+    for block in list(_blocks(root.body)):
+        for fold in [s for s in block if is_lane_loop(s)]:
+            if fold.orelse:
+                continue
+            for update in list(fold.body):
+                _compensate_lane_sum(
+                    block,
+                    fold,
+                    update,
+                    root,
+                    taken,
+                    stores,
+                    lambda term: _wide_term(term, defs, narrow_buffers),
+                )
+    return root.body
+
+
+def _blocks(block: list[ast.stmt]) -> Iterator[list[ast.stmt]]:
+    """``block`` and every statement list under it, inner lists first."""
+    for stmt in block:
+        for field in ("body", "orelse"):
+            inner = getattr(stmt, field, None)
+            if isinstance(inner, list) and inner and isinstance(inner[0], ast.stmt):
+                yield from _blocks(inner)
+    yield block
+
+
+def _compensate_lane_sum(
+    block: list[ast.stmt],
+    fold: ast.For,
+    update: ast.stmt,
+    root: ast.Module,
+    taken: set[str],
+    stores: collections.Counter[str],
+    wide: Callable[[ast.expr], bool],
+) -> None:
+    """Compensate, in place, the private sum that ``update``, a statement
+    of ``fold``'s body, adds to: ``part = float(0)`` before ``fold`` in
+    ``block``, ``update`` its ``part = part + term``, nothing else assigns
+    ``part``, and ``tile_sum = static_cast(float, part)`` after ``fold``."""
+    part = _target(update)
+    if part is None or stores[part] != 2:
+        return
+    assert isinstance(update, ast.Assign)
+    add = _uncast(update.value)
+    if not isinstance(add, ast.BinOp) or not isinstance(add.op, ast.Add):
+        return
+    left, right = _uncast(add.left), _uncast(add.right)
+    if isinstance(left, ast.Name) and left.id == part:
+        term = add.right
+    elif isinstance(right, ast.Name) and right.id == part:
+        term = add.left
+    else:
+        return
+    if part in _reads(term):
+        return
+    at = next(i for i, s in enumerate(block) if s is fold)
+    seeds = [s for s in block[:at] if part in _assigned([s])]
+    if not seeds or not _zero_init(seeds[-1], part):
+        return
+    casts = [
+        i
+        for i, s in enumerate(block[at + 1 :], at + 1)
+        if _passed(s, part) is not None and _is_float_cast(cast("ast.Assign", s).value)
+    ]
+    if len(casts) != 1:
+        return
+    (cast_at,) = casts
+    result = _passed(block[cast_at], part)
+    assert result is not None
+    owner = _tile_carry(block, cast_at, result, root, stores)
+    lanes = wide(term)
+    if not lanes and owner is None:
+        return
+    init: ast.stmt | None = None
+    error: ast.Name | None = None
+    if lanes:
+        init, steps, lane_error = _compensated_step(part, term, taken)
+        assert isinstance(lane_error, ast.Name)
+        error = lane_error
+        k = next(i for i, s in enumerate(fold.body) if s is update)
+        fold.body[k : k + 1] = steps
+    if owner is None:
+        # No tile carry to hold the error: the sum takes its lanes' now.
+        assert init is not None and error is not None
+        block[cast_at] = _assign(
+            result, _parse_expr("static_cast(float, p + e)", p=_name(part), e=error)
+        )
+        block[at:at] = [init]
+        return
+    loop, add_at, acc = owner
+    carry_init, carry_steps, carry_error = _compensated_step(
+        acc, _name(result), taken, term_error=error
+    )
+    block[add_at : add_at + 1] = carry_steps
+    if init is not None:
+        block[at:at] = [init]
+    outer = _holder(root.body, loop)
+    where = next(i for i, s in enumerate(outer) if s is loop)
+    fold_error = _assign(acc, _parse_expr("a + e", a=_name(acc), e=carry_error))
+    outer[where : where + 1] = [carry_init, loop, fold_error]
+
+
+#: The MSL scalar types narrower than FP32 that a value can be rounded to.
+_NARROW_FLOATS = frozenset({"bfloat", "half"})
+
+
+def _wide_term(
+    expr: ast.expr, defs: Mapping[str, ast.expr], narrow_buffers: frozenset[str]
+) -> bool:
+    """Whether ``expr`` may carry more than bf16's or half's precision.
+
+    Narrow: a load of a bf16 or half buffer, a value rounded to either, a
+    constant either holds exactly, a test, and copies, float casts, signs
+    (``-``, ``+``, ``not``) and selects (their arms' ``decltype`` casts
+    included) of those.  Any other arithmetic or
+    cast may round in FP32 and is wide, as is a name ``defs`` does not give
+    (a parameter, a name assigned more than once) and anything more than
+    ``_JUDGED_DEPTH`` nested expressions down.  Each name is judged once."""
+    judged: dict[str, bool] = {}
+
+    def wide(node: ast.expr, depth: int) -> bool:
+        if depth >= _JUDGED_DEPTH:
+            return True
+        depth += 1
+        if isinstance(node, ast.Call):
+            if (load := tl_load(node)) is not None:
+                return pointer_base(load.args[0]) not in narrow_buffers
+            if isinstance(node.func, ast.Name) and node.func.id == BF16_CAST:
+                return False
+            if _named_call(node, "static_cast", 2):
+                dtype = node.args[0]
+                if isinstance(dtype, ast.Name) and dtype.id in _NARROW_FLOATS:
+                    return False
+                # A select's arms are cast to ``decltype(b + c)`` (Inductor's
+                # ``where``), which adds nothing to its operand either.
+                if _is_float_cast(node) or _is_promoting_cast(node):
+                    return wide(node.args[1], depth)
+            return True
+        if isinstance(node, ast.Name):
+            if node.id not in defs:
+                return True
+            if node.id not in judged:
+                judged[node.id] = True  # a cycle reads as wide
+                judged[node.id] = wide(defs[node.id], depth)
+            return judged[node.id]
+        if isinstance(node, ast.Subscript):
+            # A scalar tensor's element, ``idx[0]``.
+            value = node.value
+            return not (isinstance(value, ast.Name) and value.id in narrow_buffers)
+        if isinstance(node, ast.Constant):
+            return not _narrow_constant(node.value)
+        if isinstance(node, (ast.Compare, ast.BoolOp)):
+            return False
+        if isinstance(node, ast.IfExp):
+            return wide(node.body, depth) or wide(node.orelse, depth)
+        if isinstance(node, ast.UnaryOp) and isinstance(
+            node.op, (ast.USub, ast.UAdd, ast.Not)
+        ):
+            return wide(node.operand, depth)
+        return True
+
+    return wide(expr, 0)
+
+
+#: How many nested expressions, definitions followed included, ``_wide_term``
+#: walks; past them the term is wide (compensated), and the walk stays well
+#: inside Python's recursion limit.
+_JUDGED_DEPTH = 200
+
+
+def _narrow_constant(value: object) -> bool:
+    """Whether bf16 or half holds the literal ``value`` exactly."""
+    if isinstance(value, bool):
+        return True
+    if not isinstance(value, (int, float)):
+        return False
+    try:
+        single = struct.pack("<f", value)
+    except OverflowError:
+        return False
+    if struct.unpack("<f", single)[0] != value and value == value:
+        return False  # not even FP32
+    if struct.unpack("<I", single)[0] & 0xFFFF == 0:
+        return True  # bf16: FP32 with its low 16 bits zero
+    try:
+        return struct.unpack("<e", struct.pack("<e", value))[0] == value
+    except OverflowError:
+        return False
+
+
+def _tile_carry(
+    block: list[ast.stmt],
+    cast_at: int,
+    result: str,
+    root: ast.Module,
+    stores: collections.Counter[str],
+) -> tuple[ast.For, int, str] | None:
+    """The tile loop, the statement and the accumulator of ``acc =
+    acc_copy + result`` in ``block``, the body of an ascending loop that
+    carries ``acc``: assigned once in the loop, by this add, from a copy of
+    its value at the iteration's start, read in the loop only by that chain
+    of copies and the add, and a float zero before the loop."""
+    loop = next(
+        (
+            s
+            for s in ast.walk(root)
+            if isinstance(s, ast.For) and s.body is block and _ascending_range(s)
+        ),
+        None,
+    )
+    if loop is None or loop.orelse:
+        return None
+    adds = [
+        (i, s)
+        for i, s in enumerate(block[cast_at + 1 :], cast_at + 1)
+        if result in _reads(s)
+    ]
+    if len(adds) != 1:
+        return None
+    add_at, stmt = adds[0]
+    acc = _target(stmt)
+    if acc is None or stores[acc] != 2:
+        return None
+    assert isinstance(stmt, ast.Assign)
+    add = _uncast(stmt.value)
+    if not isinstance(add, ast.BinOp) or not isinstance(add.op, ast.Add):
+        return None
+    operands = [_uncast(add.left), _uncast(add.right)]
+    names = [o.id for o in operands if isinstance(o, ast.Name)]
+    if len(names) != 2 or names.count(result) != 1:
+        return None
+    (copied,) = [n for n in names if n != result]
+    # Follow the copies back to the carried name; nothing else assigns
+    # them in the loop, nor ``acc`` before the add.
+    chain, carried = {add_at}, {copied}
+    while copied != acc:
+        links = [
+            (i, alias[1])
+            for i, s in enumerate(block[:add_at])
+            if (alias := _alias(s)) is not None and alias[0] == copied
+        ]
+        if len(links) != 1 or stores[copied] != 1:
+            return None
+        ((link, copied),) = links
+        chain.add(link)
+        carried.add(copied)
+    # A term that read the accumulator would see each tile's high part where
+    # the rewrite holds the error back to the end of the loop.
+    if any(carried & {*_reads(s)} for i, s in enumerate(block) if i not in chain):
+        return None
+    outer = _holder(root.body, loop)
+    where = next(i for i, s in enumerate(outer) if s is loop)
+    seeds = [s for s in outer[:where] if acc in _assigned([s])]
+    if not seeds or not _zero_init(seeds[-1], acc):
+        return None
+    return loop, add_at, acc
+
+
+def _holder(block: list[ast.stmt], target: ast.stmt) -> list[ast.stmt]:
+    """The statement list of ``block``'s tree that holds ``target``."""
+    found = next((b for b in _blocks(block) if any(s is target for s in b)), None)
+    assert found is not None
+    return found
+
+
+def _name(name: str) -> ast.Name:
+    return ast.Name(name, ast.Load())
 
 
 def _loops(block: list[ast.stmt]) -> Iterator[tuple[list[ast.stmt], ast.For]]:

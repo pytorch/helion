@@ -13,6 +13,12 @@ Reaching that layout from the default config takes a larger pass block and a
 pass thread count other than 0, 1 or the fragment's maximum in one move,
 which the search's neighbours never make.
 
+A row grid with two or more pass loops over at least 64 rows is also
+seeded, ahead of those, with one row per threadgroup at 512 and 1024
+threads, each thread taking up to 64 lanes so a tile covers the row in few
+steps: every pass re-reads the row, which then stays in cache where packed
+rows would overflow it.
+
 A pass reduced after its loop needs one element per thread
 (``MetalBlockReductionStrategy._needs_loop_carried_accumulator``), so it is
 seeded at ``V = 1`` across the whole thread budget instead, its row block at
@@ -43,6 +49,7 @@ from ._constants import SIMD_WIDTH
 from .backend import MetalBackend
 from .loop_counter import steps_fit_int
 from .scalar_partition import full_thread_tile_config
+from .strided_reduction_heuristic import _access_strides
 
 if TYPE_CHECKING:
     from ...autotuner.config_fragment import BlockSizeFragment
@@ -54,11 +61,17 @@ _SIMD_GROUPS_PER_ROW = (1, 4)
 # Threadgroups of one SIMD group measured 6-10% slower than four rows of them
 # on 12672-wide fp16 rows.
 _SIMD_GROUPS_PER_THREADGROUP = 4
+# A row its passes re-read: threads of a one-row threadgroup, and the most
+# lanes each takes so the tile covers the row in few steps.
+_REREAD_THREADS = (512, 1024)
+_REREAD_MAX_LANES = 64
 # The streaming default's pass layout: a threadgroup of threads of 4
 # consecutive 2-byte lanes, 8 bytes a thread a tile (one vector move where
 # ``lane_vectors`` vectorizes the run), 4096-element pass blocks.
 _STREAM_THREADS = MAX_THREADS_PER_THREADGROUP
 _STREAM_LANES = 4
+# Rows a re-read seed needs, one threadgroup each, to occupy the GPU.
+_REREAD_MIN_ROWS = 64
 
 
 def _occupancy_floor(rows: int, fragment: BlockSizeFragment) -> int:
@@ -103,6 +116,55 @@ def _reduces_pass_after_loop(
     return False
 
 
+def _pass_loop_count(device_ir: DeviceIR, pass_block_ids: tuple[int, ...]) -> int:
+    """The device loops that walk a pass block: passes sharing one
+    registered block size count once each."""
+    from ..device_ir import ForLoopGraphInfo
+
+    return sum(
+        isinstance(info, ForLoopGraphInfo)
+        and len(info.block_ids) == 1
+        and info.block_ids[0] in pass_block_ids
+        for info in device_ir.graphs
+    )
+
+
+def _counted_scan_bounds(
+    device_ir: DeviceIR, pass_block_ids: tuple[int, ...], width: int
+) -> bool:
+    """Whether every loop over a pass block runs over ``[0, end)``, its
+    bounds plain integers and ``end <= INT_MAX - width``: the loops the
+    counted strict scan lowers (``metal_jit._complete_group_scan``).  Such a
+    loop's ``int`` counter also stays within ``INT_MAX`` if it is not
+    counted (``steps_fit_int``)."""
+    from ..device_ir import ForLoopGraphInfo
+    from ..device_ir import control_flow_parent_entries
+    from ..device_ir import device_loop_bounds
+
+    parents = {
+        child: entry[0]
+        for child, entry in control_flow_parent_entries(device_ir.graphs).items()
+    }
+    for info in device_ir.graphs:
+        if not isinstance(info, ForLoopGraphInfo):
+            continue
+        for block in info.block_ids:
+            if block not in pass_block_ids:
+                continue
+            bounds = device_loop_bounds(info, parents, block)
+            if bounds is None:
+                return False
+            begin, end = bounds
+            if (
+                not isinstance(begin, int)
+                or begin != 0
+                or not isinstance(end, int)
+                or end > 2**31 - 1 - width
+            ):
+                return False
+    return True
+
+
 def _pass_load_itemsize(
     env: CompileEnvironment, pass_block_ids: tuple[int, ...]
 ) -> int:
@@ -136,6 +198,14 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
     def get_seed_configs(
         cls, env: CompileEnvironment, device_ir: DeviceIR
     ) -> list[Config]:
+        return MetalRowReductionHeuristic.row_seed_configs(env, device_ir)
+
+    @staticmethod
+    def row_seed_configs(
+        env: CompileEnvironment, device_ir: DeviceIR, *, reread: bool = True
+    ) -> list[Config]:
+        """The row seeds; with ``reread`` false, without the one-row seeds of
+        re-read passes."""
         spec = env.config_spec
         if spec.matmul_facts or spec.reduction_loops:
             return []
@@ -181,6 +251,30 @@ class MetalRowReductionHeuristic(AutotunerHeuristic):
                 (min(max(floor, group // threads), row_fragment.high), threads, lanes)
                 for threads in (g * SIMD_WIDTH for g in _SIMD_GROUPS_PER_ROW)
             ]
+            if (
+                reread
+                and _pass_loop_count(device_ir, pass_block_ids) > 1
+                and row_fragment.low == 1
+                and blocks[row_block_id].size_hint >= _REREAD_MIN_ROWS
+            ):
+                # Each pass re-reads the row.  Packed rows keep several rows
+                # in flight per threadgroup, a working set that overflows the
+                # cache on wide rows, so every pass reads memory; with one
+                # row per threadgroup the later passes find it in cache
+                # (1.8x on 30522-wide bf16 cross-entropy rows on an M4 Pro).
+                # First: a bounded search measures only the leading seeds.
+                extent = max(blocks[b].size_hint for b in pass_block_ids)
+                one_row = []
+                for threads in _REREAD_THREADS:
+                    per_thread = -(-extent // threads)
+                    reach = 1 << (per_thread - 1).bit_length()
+                    shape = (1, threads, max(lanes, min(reach, _REREAD_MAX_LANES)))
+                    width = min(threads * shape[2], pass_high)
+                    # A pass loop's counter is a signed int: no wide tile
+                    # whose last step would pass INT_MAX.
+                    if steps_fit_int(device_ir, dict.fromkeys(pass_block_ids, width)):
+                        one_row.append(shape)
+                shapes = one_row + shapes
         seeds = []
         for rows, threads, lanes in shapes:
             width = min(threads * lanes, pass_high)
@@ -345,6 +439,96 @@ class MetalStrictRowScanHeuristic(MetalRowReductionHeuristic):
             )
             is not None
         ]
+
+
+class MetalRereadRowHeuristic(MetalRowReductionHeuristic):
+    """Make the widest one-row seed of re-read row passes the default
+    where the passes only reduce and walk the row with unit stride.
+
+    The default packs rows into a threadgroup, so each pass of a wide row
+    reads memory again; one row per threadgroup finds the row in cache for
+    its later passes (``row_seed_configs``).  The widest threadgroup covers
+    the row in the fewest steps (1.2x the half group on 262144-wide bf16
+    rows on an M4 Pro).  A pass that stores streams its output, and keeps
+    the default ``MetalStreamingReductionHeuristic`` gives it.  A pass whose
+    address walks its row with a stride (a transposed input, or a flattened
+    address with a stride on the pass block) gets no default here either:
+    these threads would read its lanes a row apart, which the column default
+    (``MetalStridedReductionHeuristic``) avoids.  An address that does not
+    read as strides (a gather, a modulo) is not judged.
+    """
+
+    name = "metal_reread_row"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        from ..device_ir import ForLoopGraphInfo
+
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None:
+            return []
+        passes = {
+            graph.graph_id
+            for graph in device_ir.graphs
+            if isinstance(graph, ForLoopGraphInfo)
+        }
+        for access in env.config_spec.memory_op_facts:
+            if access.kind == "store" and access.graph_id in passes:
+                return []
+            for block_id, stride, scale in zip(
+                access.subscript_affine_block_ids,
+                access.subscript_strides,
+                access.subscript_index_scales,
+                strict=True,
+            ):
+                if block_id in plan[1] and stride * scale not in (0, 1):
+                    return []
+        # A flattened address (``x[r + 2048 * c]``) has no subscript per
+        # block: read its strides as the column default's check does
+        # (``_access_strides``), each access alone, so an address that does
+        # not read (a gather, a modulo) leaves the others checked.
+        if any(
+            strides.get(block_id, 0) not in (0, 1)
+            for _numel, strides in _access_strides(env, device_ir, skip_unread=True)
+            or ()
+            for block_id in plan[1]
+        ):
+            return []
+        packed = cls.row_seed_configs(env, device_ir, reread=False)
+        reread = [
+            seed for seed in cls.row_seed_configs(env, device_ir) if seed not in packed
+        ]
+        return sorted(reread, key=lambda seed: -seed.num_warps)[:1]
+
+
+class MetalCountedRowScanHeuristic(MetalStrictRowScanHeuristic):
+    """Make the full-group strict scan the default of a max and exp-sum row
+    scan with no other pass whose loops the counted strict scan can lower
+    (``_counted_scan_bounds``), or the half group where only its bounds fit.
+
+    The counted strict scan then lowers both passes where the MSL matcher
+    proves the rest; a third pass keeps the tile layout, and there the
+    re-read seed is the faster default.
+    """
+
+    name = "metal_counted_row_scan"
+    promote_seed_to_default = True
+
+    @classmethod
+    def get_seed_configs(
+        cls, env: CompileEnvironment, device_ir: DeviceIR
+    ) -> list[Config]:
+        plan = sibling_row_loop_blocks(env, device_ir, device_ir.graphs)
+        if plan is None or len(plan[1]) != 2:
+            return []
+        return [
+            seed
+            for seed in super().get_seed_configs(env, device_ir)
+            if _counted_scan_bounds(device_ir, plan[1], max(seed.block_sizes))
+        ][:1]
 
 
 class MetalStreamingReductionHeuristic(MetalRowReductionHeuristic):
