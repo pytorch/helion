@@ -110,6 +110,7 @@ def test_source_kernel_takes_the_plan(shape: tuple[int, int, int, int, int]) -> 
         "cute_bf16_kv_attn_rev": True,
         "cute_bf16_kv_attn_warps": 4,
         "cute_bf16_kv_attn_ctas": 3,
+        "cute_bf16_kv_attn_tail": 16,
     }
     (plan,) = _plans(source)
     assert {k: plan[k] for k in ("window", "lk", "columns", "hkv", "lq")} == {
@@ -121,7 +122,13 @@ def test_source_kernel_takes_the_plan(shape: tuple[int, int, int, int, int]) -> 
     }
     # the segment is a tensor argument of the launch, not constants of the plan
     assert "kv_end" not in plan and "attn_info_idx" in plan
-    assert (plan["bn"], plan["rev"], plan["warps"], plan["ctas"]) == (32, True, 4, 3)
+    assert (plan["bn"], plan["rev"], plan["warps"], plan["ctas"], plan["tail"]) == (
+        32,
+        True,
+        4,
+        3,
+        16,
+    )
     # exp2 keeps results below the normal fp32 range unless Settings.fast_math says otherwise
     assert plan["fast_math"] is False
     # the launch passes the source's score scale, log2(e) included, as the scale argument
@@ -250,11 +257,13 @@ def _meta_args(hkv: int, rows: int = 8, columns: int = 2) -> tuple[object, ...]:
 
 
 def test_runtime_limits() -> None:
-    # The runtime launches grid [query blocks, H_kv, 1] (CUDA caps grid Y at 65535), and the source's int32 pool row
-    # slot * columns + col must not overflow.
+    # The runtime launches a one-dimensional grid of (Lq / warps + 3 * min(tail, Lq / warps)) * H_kv CTAs (CUDA caps
+    # grid X at 2^31 - 1; the matcher bounds it for 4 warps and the largest tail, 64), and the source's int32 pool row
+    # slot * columns + col must not overflow. _meta_args has Lq = 8: at most 8 CTAs per kv head.
+    most_kv_heads = ((1 << 31) - 1) // 8
     for meta_args, proved in (
-        (_meta_args(65535), True),
-        (_meta_args(65536), False),
+        (_meta_args(most_kv_heads), True),
+        (_meta_args(most_kv_heads + 1), False),
         (_meta_args(2, rows=(1 << 30) - 1), True),
         (_meta_args(2, rows=1 << 30), False),
     ):
@@ -317,8 +326,10 @@ def test_plan_compiles_for_sm120a(compiled: tuple[object, ...]) -> None:
         window,
     )
     assert ".target sm_120a" in module.ptx
-    # the most CTAs per SM the warps and shared tiles allow, declared to ptxas when more than one
-    assert plan["ctas"] == _most_ctas(bn, warps)
+    # the most CTAs per SM the warps and shared memory allow, declared to ptxas when more than one; the default tail
+    # split with 4 warps
+    assert plan["tail"] == (16 if warps == 4 else 0)
+    assert plan["ctas"] == _most_ctas(bn, warps, plan["tail"])
     assert (f".minnctapersm {plan['ctas']}" in module.ptx) == (plan["ctas"] > 1)
     # K and V blocks staged through shared memory: cp.async copies, ldmatrix (K) and ldmatrix.trans (V) reads
     assert {
@@ -353,15 +364,35 @@ def test_config_normalization() -> None:
         "cute_bf16_kv_attn_rev": True,
         "cute_bf16_kv_attn_warps": 4,
         "cute_bf16_kv_attn_ctas": 3,
+        "cute_bf16_kv_attn_tail": 16,
     }
+    # the tail split needs 4 warps per CTA (one per part of a position's keys): a config of 8 warps that omits the
+    # tail gets none; one that sets it is refused, or fixed
+    split8: dict[str, object] = {
+        "cute_bf16_kv_attn_warps": 8,
+        "cute_bf16_kv_attn_ctas": 1,
+        "cute_bf16_kv_attn_tail": 16,
+    }
+    with pytest.raises(helion.exc.InvalidConfig, match="cute_bf16_kv_attn_tail"):
+        normalize_bf16_kv_attention_config(
+            dict(split8), available=True, fix_invalid=False
+        )
+    normalize_bf16_kv_attention_config(split8, available=True, fix_invalid=True)
+    assert split8["cute_bf16_kv_attn_tail"] == 0
+    # with the tail split's 32 KiB, 16 keys per block still fit three CTAs per SM
+    small: dict[str, object] = {"cute_bf16_kv_attn_bn": 16}
+    normalize_bf16_kv_attention_config(small, available=True, fix_invalid=False)
+    assert (small["cute_bf16_kv_attn_ctas"], small["cute_bf16_kv_attn_tail"]) == (3, 16)
     # 8 warps per CTA declare one CTA per SM: three would cap the registers far below the runtime's needs. A config
-    # that omits the CTAs gets the most the warps allow; one that sets three is refused, or fixed
+    # of 8 warps that omits the CTAs and the tail gets the most CTAs the warps allow and no tail; one that sets three
+    # CTAs is refused, or fixed
     wide: dict[str, object] = {"cute_bf16_kv_attn_warps": 8}
     normalize_bf16_kv_attention_config(wide, available=True, fix_invalid=False)
-    assert wide["cute_bf16_kv_attn_ctas"] == 1
+    assert (wide["cute_bf16_kv_attn_ctas"], wide["cute_bf16_kv_attn_tail"]) == (1, 0)
     wide3: dict[str, object] = {
         "cute_bf16_kv_attn_warps": 8,
         "cute_bf16_kv_attn_ctas": 3,
+        "cute_bf16_kv_attn_tail": 0,
     }
     with pytest.raises(helion.exc.InvalidConfig, match="cute_bf16_kv_attn_ctas"):
         normalize_bf16_kv_attention_config(
@@ -400,8 +431,8 @@ def test_config_normalization() -> None:
 
 def test_normalized_configs_keep_their_knobs() -> None:
     # ConfigSpec.normalize drops the cute_bf16_kv_attn_* knobs a config did not set, also those it filled with a value
-    # other than the default: the plan fills them as normalization does, so the config means the same kernel before
-    # and after, and normalizing it again changes nothing.
+    # other than the default (8 warps: 1 CTA per SM and no tail split): the plan fills them as normalization does, so
+    # the config means the same kernel before and after, and normalizing it again changes nothing.
     with sm120_render_target():
         bound = _kernel(autotune_effort="none")._bind_isolated(
             bf16_kv_attention_args(256, 1000, 256, 1024)
@@ -412,8 +443,9 @@ def test_normalized_configs_keep_their_knobs() -> None:
         again = helion.Config(**config.config)
         bound.config_spec.normalize(again, _fix_invalid=False)
         assert again.config == config.config
+        assert bf16_kv_attention_knobs(config)["cute_bf16_kv_attn_tail"] == 0
         (plan,) = _plans(bound.to_code(config))
-        assert (plan["warps"], plan["ctas"]) == (8, 1)
+        assert (plan["warps"], plan["ctas"], plan["tail"]) == (8, 1, 0)
         with pytest.raises(helion.exc.InvalidConfig, match="cute_bf16_kv_attn_ctas"):
             bound.config_spec.normalize(
                 helion.Config(
@@ -477,21 +509,31 @@ def _relative_error(out: torch.Tensor, ref: torch.Tensor) -> float:
 
 
 def _config(
-    bn: int = 32, rev: bool = True, warps: int = 4, ctas: int | None = None
+    bn: int = 32,
+    rev: bool = True,
+    warps: int = 4,
+    ctas: int | None = None,
+    tail: int | None = None,
 ) -> helion.Config:
+    # the default tail split with 4 warps (it needs 4), none with 8
+    tail = tail if tail is not None else (16 if warps == 4 else 0)
     return helion.Config(
         block_sizes=[64, 8],
         cute_bf16_kv_attn_bn=bn,
         cute_bf16_kv_attn_rev=rev,
         cute_bf16_kv_attn_warps=warps,
-        # the most CTAs per SM the warps and the shared tiles allow
-        cute_bf16_kv_attn_ctas=ctas if ctas is not None else _most_ctas(bn, warps),
+        # the most CTAs per SM the warps and the shared memory allow
+        cute_bf16_kv_attn_ctas=ctas
+        if ctas is not None
+        else _most_ctas(bn, warps, tail),
+        cute_bf16_kv_attn_tail=tail,
     )
 
 
-def _most_ctas(bn: int, warps: int) -> int:
-    """The most CTAs per SM a launch may declare: 12 warps, 96 KiB of shared tiles (``bn`` KiB per CTA)."""
-    most = min(12 // warps, 96 // bn)
+def _most_ctas(bn: int, warps: int, tail: int) -> int:
+    """The most CTAs per SM a launch may declare: 12 warps, 96 KiB of shared memory (``bn`` KiB of tiles per CTA,
+    32 KiB with the tail split's slots)."""
+    most = min(12 // warps, 96 // max(bn, 32 if tail else 0))
     return max(c for c in (3, 2, 1) if c <= most)
 
 
@@ -543,8 +585,9 @@ class TestBf16KvAttentionSm120(TestCase):
         rev: bool,
         warps: int,
         fast_math: bool = False,
+        tail: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        config = _config(bn, rev, warps)
+        config = _config(bn, rev, warps, tail=tail)
         bound = _kernel(config=config, fast_math=fast_math).bind(tuple(args))
         assert BF16_KV_ATTENTION_KIND in bound.to_code(config)
         out = bound(*args)
@@ -564,11 +607,13 @@ class TestBf16KvAttentionSm120(TestCase):
     # case).
     def test_matches_reference_tiles(self) -> None:
         # every BN (48 and 16 in both sweep directions, with the next test; 32 forward and newest-first), warps 8,
-        # the ring wrap, the second column, and kv_end not a multiple of the key block (the forward sweep's last
-        # block past the query: global, BN 48)
+        # the ring wrap, the second column, kv_end not a multiple of the key block (the forward sweep's last
+        # block past the query: global, BN 48), and a chunk of 8 rows, whose two position groups both run as
+        # tail-split CTAs
         self._check_reference(
             [
                 ((256, 1000, 0, 1024), 48, False, 4, False, 1, None),
+                ((8, 8, 0, 8), 32, False, 4, False, 0, None),
                 ((256, 256, 0, 1024), 16, True, 4, False, 0, None),
                 ((384, 900, 128, 511), 48, True, 4, False, 1, None),
                 ((128, 128, 64, 191), 32, False, 8, False, 0, None),
@@ -651,27 +696,32 @@ class TestBf16KvAttentionSm120(TestCase):
             assert isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor)
             q.fill_(1.0)
             k[:overflowing, 0] = -3e38
-            for bn, rev in ((16, False), (48, True)):
-                out, ref = self._run(list(args), bn, rev, 4)
-                self.assertTrue(out.isfinite().all(), (overflowing, bn, rev))
+            # whole CTAs (no tail split) and, with the default split, tail-split ones (all 16 groups of this chunk)
+            for bn, rev, tail in ((16, False, 0), (48, True, 0), (16, False, None)):
+                out, ref = self._run(list(args), bn, rev, 4, tail=tail)
+                self.assertTrue(out.isfinite().all(), (overflowing, bn, rev, tail))
                 if overflowing == shape[1]:
                     self.assertTrue((out == 0).all())
                 else:
                     self.assertLess(_relative_error(out, ref), 5e-3)
 
     def test_clamped_keys_add_nothing(self) -> None:
-        # A CTA stages the union of its warps' key ranges (rows 4-7 of this chunk share key 127, which only row 7
-        # sees) and zero-fills the keys outside it (key 0's block, newest-first, reaches below every row's range);
+        # A whole CTA stages the union of its warps' key ranges (rows 4-7 of this chunk share key 127, which only row
+        # 7 sees) and zero-fills the keys outside it (key 0's block, newest-first, reaches below every row's range);
         # each warp zeroes the V halves of the staged keys outside its own range, so an inf in such a key's V adds no
-        # 0 * inf = NaN: each row sums exactly its visible keys, so the rows that see the key give inf in that dim,
-        # the others 1 (V is 1 elsewhere, the scores 0). The fp32 reference, like the source (whose PV dot spans its
-        # query tile's keys), multiplies the keys a row does not see by p = 0, so it gives NaN in that dim for the rows
-        # that do not see the key: the plan differs from it there, and only there.
+        # 0 * inf = NaN. A tail-split CTA's warps stage and keep only their own part's keys. Either way each row sums
+        # exactly its visible keys, so the rows that see the key give inf in that dim, the others 1 (V is 1
+        # elsewhere, the scores 0). The fp32 reference, like the source (whose PV dot spans its query tile's keys),
+        # multiplies the keys a row does not see by p = 0, so it gives NaN in that dim for the rows that do not see
+        # the key: the plan differs from it there, and only there.
         shape = (8, 128, 0, 128)
-        # (inf key, bn, rev, the rows that see it): key 0 is every row's oldest key, key 127 only row 7's newest
-        for key, bn, rev, rows in (
-            (0, 32, True, range(8)),
-            (127, 48, False, range(7, 8)),
+        # (inf key, bn, rev, tail, the rows that see it): key 0 is every row's oldest key, key 127 only row 7's
+        # newest; whole CTAs (tail 0) and tail-split ones (the default: both groups of this chunk)
+        for key, bn, rev, tail, rows in (
+            (0, 32, True, 0, range(8)),
+            (127, 48, False, 0, range(7, 8)),
+            (0, 32, True, None, range(8)),
+            (127, 32, False, None, range(7, 8)),
         ):
             args = self._args(shape)
             q, k, v = args[:3]
@@ -681,10 +731,10 @@ class TestBf16KvAttentionSm120(TestCase):
             k.zero_()
             v.fill_(1.0)
             v[key, 0, 0, 0] = float("inf")  # column 0, kv head 0, dim 0
-            out, ref = self._run(list(args), bn, rev, 4)
+            out, ref = self._run(list(args), bn, rev, 4, tail=tail)
             expected = torch.ones_like(out)
             expected[:16, list(rows), 0] = float("inf")
-            self.assertTrue(torch.equal(out, expected), (key, bn, rev))
+            self.assertTrue(torch.equal(out, expected), (key, bn, rev, tail))
             hidden = [r for r in range(8) if r not in rows]
             self.assertTrue(ref[:16, list(rows), 0].isinf().all())
             self.assertTrue(ref[:16, hidden, 0].isnan().all())
@@ -702,6 +752,25 @@ class TestBf16KvAttentionSm120(TestCase):
                 outs.append(bound(*args))
             self.assertTrue(torch.equal(outs[0], outs[1]), shape)
             self.assertTrue(torch.equal(outs[0], outs[2]), shape)
+
+    def test_tail_split_matches_whole_sweeps(self) -> None:
+        # The last position groups of each kv head run as one-position CTAs whose 4 warps sweep a part of the keys
+        # each and merge their softmax states: each such row is the same softmax summed in another order (its own
+        # rounding, within the reference's tolerance), and every other row is the whole sweeps' row bit for bit.
+        # Every row of the model's sliding chunk sees a full window (all CTAs alike); the global layer's tail rows see
+        # kv_end - lq + 1 or more keys; with 32 groups, half of the 256-row chunk is tail-split.
+        for shape in ((4096, 8192, 2048, 6143), (256, 1000, 0, 1024)):
+            args = self._args(shape, col=1)
+            for tail, rev in ((16, True), (32, False)):
+                whole, ref = self._run(args, 32, rev, 4, tail=0)
+                split, _ = self._run(args, 32, rev, 4, tail=tail)
+                what = (shape, tail, rev)
+                rows = 4 * tail
+                self.assertTrue(split.isfinite().all(), what)
+                self.assertLess(
+                    _relative_error(split[:, :rows], ref[:, :rows]), 5e-3, what
+                )
+                self.assertTrue(torch.equal(split[:, rows:], whole[:, rows:]), what)
 
     def test_negative_views_are_refused(self) -> None:
         # The runtime takes every tensor by data pointer, and the binding key does not tell a lazily negated view
