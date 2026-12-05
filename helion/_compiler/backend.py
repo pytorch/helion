@@ -1097,20 +1097,28 @@ class Backend(abc.ABC):
     def prefers_persistent_padded_reduction(
         self, extent: int, *, masked: bool, late_reads: int = 0
     ) -> bool:
-        """Whether a persistent reduction over ``extent`` static elements, no
-        power of two, runs faster as one padded block than as a loop on this
-        backend; ``masked`` says whether the kernel has masked parts (a cat's,
-        a pad's), and ``late_reads`` how many tensors it reads along the
-        reduction dim only after its reductions (a residual added to the
-        normalized output; ``HelionScheduling.late_reads``).  helion.inductor
-        emits such a reduction dim as one block only where this holds
+        """Whether a persistent reduction over ``extent`` static elements runs
+        faster as one block than as a loop on this backend: a tensor factory's
+        reduction dim, padded to a power of two (a reduction dim of its own,
+        which ``Config.reduction_loops`` can roll) or a power of two already
+        (its own dim, one block whatever the config).  ``masked`` says
+        whether the kernel has masked parts (a cat's, a pad's), and
+        ``late_reads`` how many tensors it reads along the reduction dim only
+        after its reductions (a residual added to the normalized output;
+        ``HelionScheduling.late_reads``).  helion.inductor emits such a
+        reduction dim as one block only where this holds
         (``HelionScheduling.rolls_factory_rdim``).
 
         The default, for a backend that has not measured a bound of its own:
-        one block of at most 2048 padded elements, and a loop for a kernel
-        with masked parts, whatever the kernel reads late.
+        one padded block of at most 2048 elements, and a loop for a kernel
+        with masked parts, whatever the kernel reads late, and for a power of
+        two, which could not roll.
         """
-        return not masked and next_power_of_2(extent) <= 2048
+        return (
+            not masked
+            and extent & (extent - 1) != 0
+            and next_power_of_2(extent) <= 2048
+        )
 
     def default_reduction_loop(self, size_hint: int, max_threads: int) -> int:
         """Loop chunk for a reduction wider than ``max_threads`` that no

@@ -1038,22 +1038,34 @@ def test_a_row_no_seed_holds_unpadded_keeps_its_masked_seeds() -> None:
 
 
 @pytest.mark.parametrize(
-    ("extent", "fits"),
-    [(6272, True), (8191, True), (8193, False), (12544, False)],
+    ("extent", "unmasked", "masked"),
+    [
+        (6272, True, True),
+        (8191, True, True),
+        (8193, False, True),
+        (12544, False, True),
+        (16385, False, False),
+        (2048, True, True),
+        (4096, False, True),
+        (8192, False, True),
+        (16384, False, True),
+        (32768, False, False),
+    ],
 )
-def test_a_padded_persistent_reduction_fits_256_threads_of_32_lanes(
-    extent: int, fits: bool
+def test_a_persistent_reduction_fits_the_wide_row_threads_of_32_lanes(
+    extent: int, unmasked: bool, masked: bool
 ) -> None:
-    # helion.inductor holds a padded factory rdim in one block only where the
-    # backend prefers it (HelionScheduling.rolls_factory_rdim): on CuTe, rows
-    # that fit the seeds' first wide-row thread count, 256 threads of at most
-    # 32 lanes, masked parts or not.  The rdim of 12544 would take 512-thread
-    # CTAs, which ran behind the loop.
-    for masked in (False, True):
-        backend = CuteBackend()
-        assert (
-            backend.prefers_persistent_padded_reduction(extent, masked=masked) is fits
-        )
+    # helion.inductor holds a factory rdim in one block only where the
+    # backend prefers it (HelionScheduling.rolls_factory_rdim).  On CuTe, an
+    # unmasked row that fits the seeds' first wide-row thread count, 256
+    # threads of at most 32 lanes (the rdim of 12544 would take 512-thread
+    # CTAs, which ran behind the loop); a row with masked parts on 512, its
+    # loop loading every element of every part behind its mask.  A power of
+    # two, which no reduction loop rolls, holds the same lane budget with
+    # masked parts, and the default's padded bound (2048) without.
+    backend = CuteBackend()
+    assert backend.prefers_persistent_padded_reduction(extent, masked=False) is unmasked
+    assert backend.prefers_persistent_padded_reduction(extent, masked=True) is masked
 
 
 @pytest.mark.parametrize(
@@ -1063,6 +1075,7 @@ def test_a_padded_persistent_reduction_fits_256_threads_of_32_lanes(
         (1568, True, False),
         (2049, False, False),
         (6272, False, False),
+        (2048, False, False),
     ],
 )
 def test_a_row_read_late_keeps_the_default_padded_block(
@@ -1070,7 +1083,8 @@ def test_a_row_read_late_keeps_the_default_padded_block(
 ) -> None:
     # A row that reads a tensor only after its reductions (a residual;
     # HelionScheduling.late_reads) keeps the default rule: one block of at
-    # most 2048 padded elements without masked parts, the loop past it.
+    # most 2048 padded elements without masked parts, the loop past it and
+    # for a power of two, which the default never measured as one block.
     backend = CuteBackend()
     assert (
         backend.prefers_persistent_padded_reduction(extent, masked=masked, late_reads=1)

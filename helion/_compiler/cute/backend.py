@@ -88,6 +88,7 @@ from .pdl_release import spread_rendered
 from .reduce_call import GROUPED_SHARED_REDUCES
 from .reduce_call import ReduceScope
 from .reduce_call import int_keyword
+from .reduction_lanes import MAX_VECTOR_ROW_LANES
 from .reduction_lanes import fit_reduction_threads
 from .reduction_lanes import synthetic_reduction_lanes
 from .reduction_lanes import unrolled_masked_row_lanes
@@ -4940,7 +4941,32 @@ class CuteBackend(Backend):
         # config spec.
         from .autotune.heuristics.cute_unrolled_masked_rows import WIDE_ROW_THREADS
 
-        return unrolled_masked_row_lanes(extent, WIDE_ROW_THREADS[0], 1) is not None
+        # A row with masked parts (a cat's) takes the wide-row threads too:
+        # its loop loads each element of every part behind the part's mask,
+        # where the persistent row loads each part as predicated packets.
+        # DenseNet's BatchNorm over a cat of 64 + 32 + 32 bf16 channels of 4
+        # images of 56 x 56 (rdim 12544) ran 4.27 us as one block on 512
+        # threads against 25.4 us looped, each at its best of the default
+        # and the seeds (GB300).
+        threads = WIDE_ROW_THREADS[-1] if masked else WIDE_ROW_THREADS[0]
+        if extent & (extent - 1) == 0:
+            # A power-of-two row pads nothing and names no reduction dim that
+            # Config.reduction_loops could roll: one block is its form in every
+            # config, the loop gone from the search.  With masked parts its
+            # threads hold it whole in packets (one chunk per thread or
+            # several) within the lane budget, where the loop loads each
+            # element of every part behind its mask: the cat BatchNorm of 16 +
+            # 160 channels of 128 images of 8 x 8 (rdim 8192) ran 4.29 us as
+            # one block against 6.91 us looped, both from cold full searches.
+            # Without masked parts the loop loads packets too, and one block
+            # wins only up to the default's padded bound: plain bf16
+            # BatchNorms of rdim 2048 ran 2-4% ahead of their loop as one
+            # block, those of rdim 8192 (32, 64 and 128 channels) 5-11%
+            # behind.
+            if masked:
+                return extent <= threads * MAX_VECTOR_ROW_LANES
+            return extent <= 2048
+        return unrolled_masked_row_lanes(extent, threads, 1) is not None
 
     def reduction_emitter(self, strategy: ReductionStrategy) -> ReductionEmitter[Any]:
         from .reduction_emitter import reduction_emitter_for
