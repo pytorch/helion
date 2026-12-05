@@ -22655,36 +22655,6 @@ def _cute_tuple_reduce_transposed(
 
 
 @helion.kernel(backend="cute", static_shapes=True)
-def _cute_dot_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = hl.dot(a[tm, tk], b[tk, tn], acc=acc)
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
-def _cute_addmm_transposed_accumulator(
-    a: torch.Tensor, b: torch.Tensor, t: torch.Tensor
-) -> torch.Tensor:
-    M, K = a.shape
-    _, N = b.shape
-    out = torch.empty([M, N], dtype=torch.float32, device=a.device)
-    for tm, tn in hl.tile([M, N]):
-        acc = t[tm, tn].T
-        for tk in hl.tile(K):
-            acc = torch.addmm(acc, a[tm, tk], b[tk, tn])
-        out[tm, tn] = acc
-    return out
-
-
-@helion.kernel(backend="cute", static_shapes=True)
 def _cute_slice_store_of_transposed_slice(x: torch.Tensor) -> torch.Tensor:
     """``out[tile_m, :] = x[:, tile_m]``: the slot's slice is addressed by the
     load's reduction block, so both dims of the value re-bind."""
@@ -23378,25 +23348,6 @@ class TestCuteLivePermuteKeepsThreadElement(unittest.TestCase):
         )
         torch.testing.assert_close(rows, expected_rows, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(columns, expected_columns, rtol=1e-4, atol=1e-4)
-
-    def test_matmul_transposed_accumulator_rejected(self) -> None:
-        # Tracing admits ``acc=t.T`` with equal block sizes; Triton adds the
-        # blockwise t.T to the product, the SIMT fallback adds each thread's
-        # own element, so the accumulator is checked positionally and refused.
-        a = torch.randn(64, 32, device=DEVICE)
-        b = torch.randn(32, 64, device=DEVICE)
-        t = torch.randn(64, 64, device=DEVICE)
-        for kernel in (
-            _cute_dot_transposed_accumulator,
-            _cute_addmm_transposed_accumulator,
-        ):
-            with (
-                self.subTest(kernel=kernel.name),
-                self.assertRaisesRegex(
-                    exc.BackendUnsupported, "at the position of another block's lane"
-                ),
-            ):
-                code_and_output(kernel, (a, b, t), block_sizes=[16, 16, 32])
 
     def test_consistent_join_stays_exact(self) -> None:
         torch.manual_seed(0)

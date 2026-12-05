@@ -364,11 +364,12 @@ def _(
     acc: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    result_shape = _dot_result_shape(mat1, mat2)
-
     if acc is not None:
-        return acc.new_empty(result_shape)
+        # The result replaces acc: its own shape, so the tile sizes in its dims
+        # are acc's, which a loop carry and the values beside it share.
+        return acc.new_empty(acc.shape)
 
+    result_shape = _dot_result_shape(mat1, mat2)
     # Determine output dtype using the helper function
     resolved_out_dtype = out_dtype or _compute_out_dtype(mat1.dtype, mat2.dtype)
     return torch.empty(result_shape, dtype=resolved_out_dtype, device=mat1.device)
