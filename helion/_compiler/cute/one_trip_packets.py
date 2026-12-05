@@ -631,10 +631,10 @@ def _range(
 
 
 def _trips(bounds: tuple[int, int, int]) -> int:
+    """The trips of ``range(*bounds)``: a step down counts its trips too
+    (``range(8, 0, -1)`` runs 8), a zero step none."""
     start, stop, step = bounds
-    if step <= 0:
-        return 0
-    return max(0, -(-(stop - start) // step))
+    return len(range(start, stop, step)) if step else 0
 
 
 def _trip_counts(
