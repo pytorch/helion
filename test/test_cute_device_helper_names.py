@@ -1696,6 +1696,46 @@ INLINE_ASM_FINGERPRINTS: dict[tuple[str, str], _Fingerprint] = {
         )
         for module_name, asm in _BF16_UNPACK_ASM.items()
     },
+    # The cluster-scope handoff of shared memory to a peer CTA's reader
+    # (``device.sync``): a release restricted to this CTA's shared memory and
+    # a relaxed cluster arrival; a relaxed cluster wait and an acquire
+    # restricted to shared::cluster accesses.  CTA-scoped forms do not order
+    # the stores for the peer; the unrestricted cluster-scope forms add a
+    # ``MEMBAR.ALL.GPU`` or a ``CCTL.IVALL``.
+    ("device.sync", "fence_release_shared_cluster"): (
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;",
+        "~{memory}",
+        True,
+        (),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_arrive_relaxed_cluster"): (
+        (
+            "{\n\t.reg .b32 ra;\n\tmapa.shared::cluster.u32 ra, $0, $1;"
+            "\n\tmbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [ra];\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
+    ("device.sync", "mbar_wait_shared_cluster"): (
+        (
+            "{\n\t.reg .pred P1;\n\tLAB_WAIT:\n\t"
+            "mbarrier.try_wait.parity.relaxed.cluster.shared::cta.b64 "
+            "P1, [$0], $1, 10000000;"
+            "\n\t@!P1 bra LAB_WAIT;\n\t"
+            "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;"
+            "\n\t}"
+        ),
+        "r,r,~{memory}",
+        True,
+        ("smem_ptr", "i32"),
+        None,
+        None,
+    ),
 }
 # The MLIR operand type behind each operand spec; the pointer specs stand for a
 # ``cute.Pointer`` whose ``toint`` is that address.
