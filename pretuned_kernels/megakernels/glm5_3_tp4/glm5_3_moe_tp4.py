@@ -10,21 +10,23 @@ The structure is ``qwen3_5_moe_tp4``'s; what differs is the model:
   FlashInfer's trtllm-gen layout, read in place (``qwen3_5_moe_tp4``'s
   docstring has the row maps): W13 [E, 1024, 3072], W2 [E, 6144, 256].
 - Routing: DeepSeek-V3's noaux_tc with one group (``_route``, in
-  ``stable_key``'s full-FP32 order) on the FP32 router logits, which the
-  attention side computes through o_proj (``glm5_3_attn_out_tp4``'s router
-  fold, as the reference megakernel does): sigmoid scores, the top 8 of score +
-  correction bias, their scores renormalized times the routed scale (2.5).
+  ``stable_key``'s full-FP32 order: sigmoid scores, the top 8 of score +
+  correction bias, their scores renormalized times the routed scale, 2.5),
+  computed by the attention side (``glm5_3_attn_out_tp4``) from its router fold
+  in its o_proj cross-rank step, as the reference megakernel does: the kernel
+  takes the picks (``topk_ids`` in pick order, ``topk_weights`` and
+  ``token_experts``, the picks as a bitmap of the experts), so W13's weights
+  stream from entry.
 - The shared expert is BF16 (gate rows [0, 512), up rows [512, 1024) of
   ``shared_w13``) with no gate: K-split gate / up, SiLU in BF16, BF16 down.
 - W2's K (512) is one MMA step: 32 KB tiles (``scale_tiles``), two per task.
 
-The roots: input quant (NVFP4, 128 groups a task), routing (one token a task;
-the picks also as a bitmap of the 256 experts, 8 words), shared gate / up, shared activation,
-shared down (its weights stream while the routing runs), routed W13 (128-row
-tile x distinct-expert slot, full K, SwiGLU, NVFP4 activation), routed W2
-(64 KB part x slot), combine into this rank's symmetric partial, the all-reduce with
-the residual and the norm. The routing heads the kernel: W13's weights wait
-for it, so the shared expert fills the HBM meanwhile.
+The roots: input quant (NVFP4, 128 groups a task), shared gate / up, shared
+activation, routed W13 (128-row tile x distinct-expert slot, full K, SwiGLU,
+NVFP4 activation), shared down, routed W2 (64 KB part x slot), combine into
+this rank's symmetric partial, the all-reduce with the residual and the norm.
+The shared down follows W13 in root order: its tasks wait for the shared
+activation, and ahead of W13 they would hold workers W13's tiles need.
 
 Split-K partials and the all-reduce are summed in a fixed order and the only
 atomics are the compiler's int32 counters: the outputs are run-to-run
@@ -74,12 +76,6 @@ import helion.language as hl
 # world size (the all-reduce loads a partial per rank) and window.
 POINTER_ACCESSES = frozenset(
     {
-        # routing: bias, logits, top-k ids and weights, bitmap
-        "load correction_bias",
-        "load router_logits",
-        "store topk_ids",
-        "store topk_weights",
-        "store token_experts",
         "store shared_partials",  # shared gate / up
         "store shared_act",  # shared activation
         "store shared_output",  # shared down
@@ -145,7 +141,7 @@ def scale_tiles(chunk, tiles, groups):
 
 CONFIG = {
     # W13 and W2 take the window's rows (T <= 8) as the MMA's 8 columns.
-    "block_sizes": [128, 16, 128, 256, 16, 128, 8, 8, 512],
+    "block_sizes": [128, 16, 128, 256, 8, 16, 128, 8, 512],
     "num_warps": 4,
     "pid_type": "persistent_blocked",
     "cross_loop_pipeline": "dynamic",
@@ -189,8 +185,9 @@ def mk_config(bound) -> helion.Config:
 )
 def glm5_3_moe_tp4(
     hidden_input,  # [T, 6144] bf16, the post-attention RMSNorm output
-    router_logits,  # [T, 256] f32: the attention side's (router fold)
-    correction_bias,  # [256] f32
+    topk_ids,  # [8, 8] int32: each token's picks in pick order (rows past T: 256, none)
+    topk_weights,  # [8, 8] f32: their weights (renormalized, times routed_scale)
+    token_experts,  # [8, 8] int32: the picks as a bitmap (bit b of word w: expert 32 w + b)
     w13,  # [256, 1024, 3072] uint8 (trtllm-gen layout)
     w13_scale,  # [256, 8 * 12, 16, 256] e4m3 (swizzled)
     w2,  # [256, 6144, 256] uint8 (trtllm-gen layout)
@@ -210,10 +207,12 @@ def glm5_3_moe_tp4(
 ):
     hl.specialize(hidden_input.size())
     hl.specialize(hidden_input.stride())
-    hl.specialize(router_logits.size())
-    hl.specialize(router_logits.stride())
-    hl.specialize(correction_bias.size())
-    hl.specialize(correction_bias.stride())
+    hl.specialize(topk_ids.size())
+    hl.specialize(topk_ids.stride())
+    hl.specialize(topk_weights.size())
+    hl.specialize(topk_weights.stride())
+    hl.specialize(token_experts.size())
+    hl.specialize(token_experts.stride())
     hl.specialize(w13.size())
     hl.specialize(w13.stride())
     hl.specialize(w13_scale.size())
@@ -243,7 +242,7 @@ def glm5_3_moe_tp4(
     top_k = hl.specialize(top_k)
 
     rows, hidden = hidden_input.shape
-    experts = router_logits.size(1)
+    experts = w13.size(0)
     twice_intermediate, packed_hidden = w13.shape[1:]
     intermediate = twice_intermediate // 2
     packed_intermediate = intermediate // 2
@@ -258,6 +257,9 @@ def glm5_3_moe_tp4(
     # Token rows padded to a power of two: the routing table's rows.
     assert rows <= 8
     padded_rows = 8
+    expert_words = experts // 32
+    assert topk_ids.size() == (padded_rows, top_k)
+    assert token_experts.size() == (padded_rows, expert_words)
     slots = rows * top_k
     # K steps of 512 FP4 values: 256 packed bytes and 32 scales per row.
     w13_steps = packed_hidden // 256
@@ -290,18 +292,6 @@ def glm5_3_moe_tp4(
         (rows, hidden_groups), dtype=torch.float8_e4m3fn, device=hidden_input.device
     )
     input_scale_steps = input_scale.view(rows, w13_steps, 32)
-    topk_weights = torch.empty(
-        (padded_rows, top_k), dtype=torch.float32, device=hidden_input.device
-    )
-    topk_ids = torch.empty(
-        (padded_rows, top_k), dtype=torch.int32, device=hidden_input.device
-    )
-    # Each token's picks as a bitmap of the experts (bit b of word w: expert 32
-    # w + b).
-    expert_words = experts // 32
-    token_experts = torch.empty(
-        (padded_rows, expert_words), dtype=torch.int32, device=hidden_input.device
-    )
 
     w13_view = w13.view(experts, twice_intermediate, w13_steps, 256)
     activation_q = torch.empty(
@@ -383,26 +373,6 @@ def glm5_3_moe_tp4(
         )
         input_scale[quant_tile_row, quant_tile_group] = block_scale
 
-    # Routing, one token a task (padded rows pick no experts).
-    for topk_tile_t in hl.tile(padded_rows, block_size=1):
-        topk_token = topk_tile_t.begin
-        topk_bias = correction_bias[:]
-        topk_logits = hl.load(
-            router_logits,
-            [topk_token, hl.arange(experts)],
-            extra_mask=topk_token < rows,
-        )
-        topk_id, topk_weight, topk_union = _route(
-            topk_logits,
-            topk_bias,
-            hl.arange(top_k) * 0 + topk_token < rows,
-            experts,
-            routed_scale,
-        )
-        topk_ids[topk_tile_t, :] = topk_id[None, :]
-        topk_weights[topk_tile_t, :] = topk_weight[None, :]
-        token_experts[topk_tile_t, :] = topk_union[None, :]
-
     # Shared gate/up: BF16 K chunks.
     for sp_tile_n, sp_tile_c, sp_tile_t in hl.tile(
         [shared_twice, shared_chunks, rows], block_size=[128, 1, None]
@@ -427,19 +397,6 @@ def glm5_3_moe_tp4(
         g = sa_gate.to(torch.bfloat16).to(torch.float32)
         u = sa_up.to(torch.bfloat16).to(torch.float32)
         shared_act[sa_tile_t, sa_tile_j] = (g * torch.sigmoid(g) * u).to(torch.bfloat16)
-
-    # Shared down projection (BF16), ahead of the routed experts: its weights
-    # stream while the routing runs; 64-row tasks (96) end sooner once the
-    # activation lands, so their workers join W13 earlier.
-    for sd_tile_n, sd_tile_t in hl.tile([hidden, rows], block_size=[64, None]):
-        sd_acc = hl.zeros([sd_tile_n, sd_tile_t], dtype=torch.float32)
-        for sd_tile_k in hl.tile(shared_intermediate):
-            sd_acc = hl.dot(
-                shared_w2[sd_tile_n, sd_tile_k],
-                shared_act[sd_tile_t, sd_tile_k].T,
-                acc=sd_acc,
-            )
-        shared_output[sd_tile_t, sd_tile_n] = sd_acc.T.to(torch.bfloat16)
 
     # Routed W13 per (row tile, distinct expert): the window's j-th distinct
     # expert (ascending ids), one 128-row tile over the full K, then SwiGLU and
@@ -493,6 +450,19 @@ def glm5_3_moe_tp4(
                 p_low | p_high << 4
             ).to(torch.uint8)
             activation_scale_groups[p_j.begin, p_t, p_tile.begin, :] = p_block_scale
+
+    # Shared down projection (BF16), after W13 in root order: its tasks wait for
+    # the shared activation, and ahead of W13 they would hold workers W13's
+    # tiles need (64-row tasks, 96: they end soon after their activation lands).
+    for sd_tile_n, sd_tile_t in hl.tile([hidden, rows], block_size=[64, None]):
+        sd_acc = hl.zeros([sd_tile_n, sd_tile_t], dtype=torch.float32)
+        for sd_tile_k in hl.tile(shared_intermediate):
+            sd_acc = hl.dot(
+                shared_w2[sd_tile_n, sd_tile_k],
+                shared_act[sd_tile_t, sd_tile_k].T,
+                acc=sd_acc,
+            )
+        shared_output[sd_tile_t, sd_tile_n] = sd_acc.T.to(torch.bfloat16)
 
     # Routed W2 per (64 KB part, distinct expert): 32 KB tiles of one K step, for
     # every token of the window that picked the expert, stored in the token's
@@ -618,10 +588,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     """Every rank against ``_setup.moe_reference`` on its own weights at the
     served window, for a "spread" window (independent tokens), a "clustered" one
     (every token the same row: one expert set) and a spread window one row
-    shorter: the top-k ids as sets, the NVFP4 input and activations against
-    their exact quantization, the residual output and the normed output within
-    2e-2 relative RMS, and a second launch bitwise equal (``qwen3_5_moe_tp4``'s
-    check)."""
+    shorter, with the reference's picks (``_setup.moe_picks``): the NVFP4 input
+    and activations against their exact quantization, the residual output and
+    the normed output within 2e-2 relative RMS, and a second launch bitwise
+    equal (``qwen3_5_moe_tp4``'s check)."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.MoeShape()
@@ -657,9 +627,10 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             tokens = xf.size(0)
             x, res = xf.to(torch.bfloat16), residual[:tokens]
             logits = x.float() @ weights["router"].float().T
+            picks = _setup.moe_picks(logits, weights["bias"], shape)
             args = (
                 x,
-                logits,
+                *picks,
                 *weight_args,
                 res,
                 norm_weight,
@@ -668,9 +639,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             )
             out = compile_kernel(args)(*args)
             torch.cuda.synchronize()
-            ids = out[3][:tokens, : shape.top_k]
-            distinct = len(set(ids.flatten().tolist()))
-            partial, ref_ids, quant = _setup.moe_reference(
+            distinct = len(set(picks[0][:tokens].flatten().tolist()))
+            partial, _, quant = _setup.moe_reference(
                 x,
                 weights,
                 (out[6], out[7], out[8][:distinct], out[9][:distinct]),
@@ -679,11 +649,6 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             rows = []
             for label, (got, exact) in quant.items():
                 ok &= report(rows, label, got, exact, 2e-2)
-            same_ids = torch.equal(ids.sort(-1).values, ref_ids.sort(-1).values)
-            rows.append(
-                f"  {'top-k ids':<22} {'equal' if same_ids else 'DIFFER  <-- FAIL'}"
-            )
-            ok &= same_ids
             output, residual_output = all_reduce_norm(
                 partial, res, norm_weight, NORM_EPS
             )
@@ -691,7 +656,7 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             ok &= report(rows, "output", out[0], output, 2e-2)
             args = (
                 x,
-                logits,
+                *picks,
                 *weight_args,
                 res,
                 norm_weight,
@@ -743,7 +708,8 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
         for i, w in enumerate(weights):
             router = _setup.window_router(x, distinct, shape, seed=i)
             logits = x.float() @ router.float().T
-            args.append((logits, *_setup.moe_kernel_weight_args(w, shape)))
+            picks = _setup.moe_picks(logits, w["bias"], shape)
+            args.append((*picks, *_setup.moe_kernel_weight_args(w, shape)))
         residual = torch.randn(tokens, shape.hidden, generator=g, device=device).to(
             torch.bfloat16
         )
@@ -768,8 +734,7 @@ def benchmark(group: dist.ProcessGroup, verbose: bool = True) -> dict[str, Any]:
 
         median, minimum = graph_time(step, layers, reps)
         routed = [
-            len(set(launch(i)[3][:tokens, : shape.top_k].flatten().tolist()))
-            for i in range(layers)
+            len(set(args[i][0][:tokens].flatten().tolist())) for i in range(layers)
         ]
         # Bytes a launch streams: the shared expert, and W13, W2 and their scales
         # for each distinct expert.
