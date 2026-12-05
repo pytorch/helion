@@ -208,3 +208,24 @@ def test_row_stats_on_an_odd_width_subtile_match_torch() -> None:
         s2, reference_partials(yf * yf, 256, "sum"), atol=1e-3, rtol=1e-4
     )
     torch.testing.assert_close(mx, reference_partials(yf, 256, "max"), atol=0, rtol=0)
+
+
+def test_negative_row_maxima_past_n_match_torch() -> None:
+    """Rows whose values are all negative over a partial last N tile: the
+    narrow (bf16) maxima mask the columns past N to -inf rather than read
+    the zeros the accumulator holds there."""
+    m, n, k = 1000, 1000, 512
+    _, overrides = _STATS_CASES["thread_pair_edges"]
+    x = torch.rand(m, k, device=DEVICE).to(torch.bfloat16)
+    w = (-torch.rand(k, n, device=DEVICE) / k**0.5).to(torch.bfloat16)
+    probe = mm_row_stats.bind((x, w, *partials(m, n, 128, 3, device=DEVICE)))
+    config = configured(probe, overrides)
+    block_n = config.config["block_sizes"][1]
+    s1, s2, mx = partials(m, n, block_n, 3, device=DEVICE)
+    bound = mm_row_stats.bind((x, w, s1, s2, mx))
+    bound.set_config(config)
+    out = bound(x, w, s1, s2, mx)
+    assert bool((out.float() < 0).all())
+    torch.testing.assert_close(
+        mx, reference_partials(out.float(), block_n, "max"), atol=0, rtol=0
+    )
