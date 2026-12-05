@@ -1369,6 +1369,7 @@ def register_coverage_groups(env: CompileEnvironment, device_ir: DeviceIR) -> No
     register_guarded_lanes_coverage(env)
     register_predicated_element_loads_coverage(env)
     register_early_sweep_loads_coverage(env)
+    register_cached_gathers_coverage(env)
     register_store_packet_tiers_coverage(env)
     register_accumulate_stores_coverage(env)
 
@@ -1448,6 +1449,50 @@ def register_early_sweep_loads_coverage(env: CompileEnvironment) -> None:
         candidates=[carrier(seed) for seed in seeds if holds_row(seed)]
         + [carrier(seed) for seed in seeds if not holds_row(seed)],
         dependencies=dependencies,
+    )
+
+
+def register_cached_gathers_coverage(env: CompileEnvironment) -> None:
+    """Cover ``cute_cached_gathers`` with a knob-on witness on the compiler
+    seeds, rolled register rows first.
+
+    The knob is off by default, so every seed renders as before.  It is
+    offered where a reduction kernel loads through a value it loads
+    (``cached_gathers_offered``).  The fuser caches a gather where a sweep's
+    loads are held in registers for the later sweeps (``"register"``,
+    ``"register_prefetch"`` or ``"auto"`` reloads), rolled or persistent.
+    The witnesses ride on rolled register rows first, where Swin's measured
+    pick is: its softmax with the relative-position bias, a loop over rows
+    of 56 in chunks of 8 with register reloads, ran 230.3 us on GB300 with
+    the gather reloaded in each sweep and 174.6 us with it cached.  The other
+    seeds follow as they are, persistent register rows among them; a witness
+    renders the seed's code where the cache does not take the gather, an
+    extra candidate the search times once.  Not offered to a kernel without
+    such a gather (``cute_flat_fields``), where nothing is registered.
+    """
+    key = "cute_cached_gathers"
+    spec = env.config_spec
+    if key not in spec._flat_fields():
+        return
+    seeds = [
+        seed for _flat, seed in spec.create_config_generation().seed_flat_config_pairs()
+    ]
+
+    def rolls_into_registers(seed: Config) -> bool:
+        loops = seed.config.get("reduction_loops") or []
+        reloads = seed.config.get("cute_reduction_reloads") or []
+        assert isinstance(loops, list) and isinstance(reloads, list)
+        return any(loop is not None for loop in loops) and any(
+            mode in ("register", "register_prefetch", "auto") for mode in reloads
+        )
+
+    _register_knob_witnesses(
+        env,
+        key=key,
+        mechanism="cute.cached_gathers",
+        carries=lambda seed: seed.config.get(key) is not True,
+        candidates=[seed for seed in seeds if rolls_into_registers(seed)]
+        + [seed for seed in seeds if not rolls_into_registers(seed)],
     )
 
 

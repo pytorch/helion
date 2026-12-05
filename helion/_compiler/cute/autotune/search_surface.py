@@ -1942,6 +1942,19 @@ def early_sweep_loads_offered(config_spec: ConfigSpec) -> bool:
     )
 
 
+def cached_gathers_offered(config_spec: ConfigSpec) -> bool:
+    """Whether ``cute_cached_gathers`` is offered: a kernel with a reduction
+    and no matmul that loads through a value it loads
+    (``cached_gathers.has_loaded_index_gathers``).  Structure only."""
+    reductions = config_spec.reduction_kernel_fact
+    return (
+        config_spec.cute_loaded_index_gather_sites
+        and reductions is not None
+        and bool(reductions.reductions)
+        and not config_spec.matmul_facts
+    )
+
+
 def guarded_lanes_offered(config_spec: ConfigSpec) -> bool:
     """Whether ``cute_guarded_lanes`` is offered: a pointwise kernel (no
     reduction, matmul or atomic: the kernels the knob was measured on) with
@@ -5566,6 +5579,17 @@ def normalize_knobs(
     )
     _normalize_gated_boolean(
         config,
+        "cute_cached_gathers",
+        enabled=cached_gathers_offered(config_spec),
+        requirement=(
+            "a kernel with a reduction and no matmul that loads through a value "
+            "it loads"
+        ),
+        fix_invalid=fix_invalid,
+        fill=False,
+    )
+    _normalize_gated_boolean(
+        config,
         "cute_predicated_element_loads",
         enabled=predicated_element_loads_offered(config_spec),
         requirement=(
@@ -7382,6 +7406,12 @@ def cute_flat_fields(
             # and values.  A config whose register cache does not take the
             # load renders its code without the knob (``early_sweep_loads``).
             fields["cute_early_sweep_loads"] = BooleanFragment()
+        if cached_gathers_offered(config_spec):
+            # A later sweep's gather through a cached index read from the
+            # first sweep's cache; the same elements and values.  A config
+            # whose register cache does not take the gather renders its code
+            # without the knob (``fuse_two_pass_loads``).
+            fields["cute_cached_gathers"] = BooleanFragment()
         if config_spec.cute_store_tier_blocks:
             # A lane loop's stores in narrower packets where a row fails the
             # full packet's alignment guard, instead of the scalar loop;

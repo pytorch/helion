@@ -639,6 +639,7 @@ def _fuse_two_pass_loads(s: _DeviceBodyState) -> None:
         # Not where a later pass needs a sweep's own values: the split of
         # rolled vector sums and the rolled cluster online pair.
         carry_vector_values=not (_independent_reduction(s) or _cluster_warp_online(s)),
+        cache_gathers=ctx.config.get("cute_cached_gathers", False) is True,
     )
     if early:
         s.kernel_body = drop_unused_early_loads(s.kernel_body)
