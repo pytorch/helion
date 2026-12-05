@@ -754,6 +754,15 @@ def _glm5_3_args(
             # the router fold: [Q_r | W'_slice r] hi / lo, this rank's router term
             empty(2 * experts, heads * a.v_head + H // world, dtype=bf16),
             symmetric_buffer((tokens, experts), torch.float32, group_name, _CPU),
+            # the next MoE's routing (bias, scale, picks) and NVFP4 input
+            empty(experts),
+            2.5,
+            empty(8, 8, dtype=torch.int32),
+            empty(8, 8),
+            empty(8, experts // 32, dtype=torch.int32),
+            empty(1),
+            empty(tokens, H // 2, dtype=torch.uint8),
+            empty(tokens, H // 16, dtype=e4m3),
             0,
             group_name,
         )

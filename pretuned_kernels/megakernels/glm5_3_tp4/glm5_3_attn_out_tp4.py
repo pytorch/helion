@@ -30,7 +30,14 @@ Per rank: 16 heads. The roots:
   interleaved per 64 experts so that one 128-row tile holds both halves: the
   ring's o_proj tile shape; per (64 experts, 256 K) task, then summed in K order
   into this rank's symmetric term); in the norm, each token's terms in rank
-  order times its RMSNorm rstd. The MoE kernel then starts routed.
+  order times its RMSNorm rstd.
+- the next MoE's routing, in the same norm task as its logits (no root or
+  hop of its own): the MoE's ``_route`` (noaux_tc top-8: picks in pick order,
+  their normalized scaled weights, the picks as a bitmap of the experts).
+- the next MoE's input in NVFP4, in every norm task: its 512 columns in groups
+  of 16 (the MoE quant root's math: E4M3 block scales at the MoE's input
+  global scale, E2M1 pairs, low nibble first).
+  The MoE kernel then starts routed, on a quantized input.
 
 It serves the target's verify window and the MTP draft's attention (one row a
 decode step: 32-pick splits; the window in the draft extend). The splits are
@@ -63,8 +70,11 @@ from pretuned_kernels.megakernels._qwen3_5_tp4 import symmetric_partials
 from pretuned_kernels.megakernels._qwen3_5_tp4 import verdict
 from pretuned_kernels.megakernels._ring_config import compiled
 from pretuned_kernels.megakernels._ring_config import ring_config_fields
+from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import FP4_MAX
+from pretuned_kernels.megakernels.deepseek_v3_moe_nvfp4._common import fp4_nibble
 from pretuned_kernels.megakernels.glm5_3_tp4 import _setup
 from pretuned_kernels.megakernels.glm5_3_tp4._setup import NORM_EPS
+from pretuned_kernels.megakernels.glm5_3_tp4.glm5_3_moe_tp4 import _route
 import torch
 import torch.distributed as dist
 
@@ -156,6 +166,14 @@ def glm5_3_attn_out_tp4(
     symmetric_partial,  # [T, 6144] bf16 symmetric memory
     router_hilo,  # [512, 4096 + 6144 / 4] bf16: [Q_r | W'_slice r] hi / lo (router_fold_weights)
     symmetric_router,  # [T, 256] fp32 symmetric memory: this rank's router term
+    correction_bias,  # [256] f32: the next MoE's routing bias
+    routed_scale: float,  # the next MoE's routed scaling factor
+    topk_ids,  # [8, 8] int32 out: the next MoE's picks (rows past T: the caller's)
+    topk_weights,  # [8, 8] f32 out: their weights
+    token_experts,  # [8, 256 / 32] int32 out: the picks as a bitmap of the experts
+    input_global_scale,  # [1] f32: the next MoE's NVFP4 input global scale
+    input_q,  # [T, 6144 / 2] uint8 out: the MoE input in NVFP4 (low nibble first)
+    input_scale,  # [T, 6144 / 16] e4m3 out: its linear block scales
     rank: int,  # this rank's index in the group: its residual slice r
     group_name: hl.ProcessGroupName,
 ):
@@ -178,6 +196,20 @@ def glm5_3_attn_out_tp4(
     hl.specialize(router_hilo.stride())
     hl.specialize(symmetric_router.size())
     hl.specialize(symmetric_router.stride())
+    hl.specialize(correction_bias.size())
+    hl.specialize(correction_bias.stride())
+    hl.specialize(topk_ids.size())
+    hl.specialize(topk_ids.stride())
+    hl.specialize(topk_weights.size())
+    hl.specialize(topk_weights.stride())
+    hl.specialize(token_experts.size())
+    hl.specialize(token_experts.stride())
+    hl.specialize(input_global_scale.size())
+    hl.specialize(input_global_scale.stride())
+    hl.specialize(input_q.size())
+    hl.specialize(input_q.stride())
+    hl.specialize(input_scale.size())
+    hl.specialize(input_scale.stride())
 
     rows, heads, qk_dim = q.shape
     top_k = topk.size(1)
@@ -258,6 +290,9 @@ def glm5_3_attn_out_tp4(
     norm_tasks = hidden // communication_n
     norm_partial = torch.empty((rows, norm_tasks), dtype=torch.float32, device=dev)
     norm_input = torch.empty((rows, hidden), dtype=torch.float32, device=dev)
+    # The MoE input's NVFP4 groups of 16 (8 packed bytes each).
+    input_q_groups = input_q.view(rows, hidden // 16, 8)
+    quant_groups = communication_n // 16
 
     hl.pdl_wait()
     hl.prefetch_code()
@@ -425,16 +460,49 @@ def glm5_3_attn_out_tp4(
         norm_scale = torch.rsqrt(
             torch.sum(norm_partial[norm_token, :]) / hidden + NORM_EPS
         )
-        output[norm_token, norm_tile_n] = (
-            norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights
-        ).to(torch.bfloat16)
+        norm_out = (norm_input[norm_token, norm_tile_n] * norm_scale * norm_weights).to(
+            torch.bfloat16
+        )
+        output[norm_token, norm_tile_n] = norm_out
+        # The next MoE's input in NVFP4: E4M3 block scales of the groups' maxima
+        # at the global scale, then each value over its scale in E2M1.
+        nq_global = torch.sum(input_global_scale[:])
+        nq_lo, nq_hi = hl.split(norm_out.to(torch.float32).reshape(quant_groups, 8, 2))
+        nq_scale = (
+            torch.maximum(
+                torch.amax(torch.abs(nq_lo), dim=-1),
+                torch.amax(torch.abs(nq_hi), dim=-1),
+            )
+            * nq_global
+            / FP4_MAX
+        ).to(torch.float8_e4m3fn)
+        nq_f = nq_scale.to(torch.float32)
+        nq_div = torch.where(nq_f > 0, nq_f, 1.0)
+        nq_groups = norm_tile_n.id * quant_groups + hl.arange(quant_groups)
+        input_q_groups[norm_token, nq_groups, :] = (
+            fp4_nibble(nq_lo * nq_global / nq_div[:, None])
+            | fp4_nibble(nq_hi * nq_global / nq_div[:, None]) << 4
+        ).to(torch.uint8)
+        input_scale[norm_token, nq_groups] = nq_scale
         # The router logits from the token's first column block: the ranks'
-        # terms in rank order times the same rstd.
+        # terms in rank order times the same rstd; then the next MoE's routing
+        # from them, in this task.
         if norm_tile_n.begin == 0:
             lg_total = hl.zeros([experts], dtype=torch.float32)
             for remote_router in remote_routers:
                 lg_total = lg_total + remote_router[norm_token, :]
-            router_logits[norm_token, :] = lg_total * norm_scale
+            lg_total = lg_total * norm_scale
+            router_logits[norm_token, :] = lg_total
+            rt_ids, rt_weights, rt_bits = _route(
+                lg_total,
+                correction_bias[:],
+                hl.arange(8) * 0 + norm_token < rows,
+                experts,
+                routed_scale,
+            )
+            topk_ids[norm_tile_t, :] = rt_ids[None, :]
+            topk_weights[norm_tile_t, :] = rt_weights[None, :]
+            token_experts[norm_tile_t, :] = rt_bits[None, :]
     return output, residual_output, attn_v, router_logits
 
 
@@ -483,15 +551,73 @@ def router_args(
     o_proj: torch.Tensor,
     residual: torch.Tensor,
     group: dist.ProcessGroup,
+    bias: torch.Tensor | None = None,
+    routed_scale: float = 2.5,
+    input_global: float = 64.0,
 ) -> tuple:
-    """The kernel's router fold arguments (``router_hilo`` .. ``rank``) on this
-    rank of ``group``."""
+    """The kernel's router fold, routing and NVFP4 input arguments
+    (``router_hilo`` .. ``rank``) on this rank of ``group``: the picks'
+    buffers with the rows past T set once to no pick (experts / 0 / 0)."""
     rank, world = group.rank(), group.size()
     hilo = router_fold_weights(router, norm_weight, o_proj, rank, world)
-    symmetric = symmetric_buffer(
-        (residual.size(0), router.size(0)), torch.float32, group.group_name, hilo.device
+    dev = hilo.device
+    experts = router.size(0)
+    rows, hidden = residual.shape
+    symmetric = symmetric_buffer((rows, experts), torch.float32, group.group_name, dev)
+    if bias is None:
+        bias = torch.zeros(experts, dtype=torch.float32, device=dev)
+    return (
+        hilo,
+        symmetric,
+        bias,
+        routed_scale,
+        torch.full((8, 8), experts, dtype=torch.int32, device=dev),
+        torch.zeros((8, 8), dtype=torch.float32, device=dev),
+        torch.zeros((8, experts // 32), dtype=torch.int32, device=dev),
+        torch.full((1,), input_global, dtype=torch.float32, device=dev),
+        torch.empty((rows, hidden // 2), dtype=torch.uint8, device=dev),
+        torch.empty((rows, hidden // 16), dtype=torch.float8_e4m3fn, device=dev),
+        rank,
     )
-    return hilo, symmetric, rank
+
+
+def _check_picks(rows: list, logits: torch.Tensor, fold: tuple, tokens: int) -> bool:
+    """The kernel's picks against a stable sort of its own logits (score +
+    bias, higher first, then the lower expert): the ids and their bitmap
+    equal, the weights within 1e-6."""
+    bias, scale, ids, weights, bits = fold[2:7]
+    scores = torch.sigmoid(logits.float())
+    want = torch.sort(scores + bias[None, :], dim=-1, descending=True, stable=True)[1]
+    want = want[:, :8]
+    picked = torch.gather(scores, 1, want)
+    want_weights = picked / picked.sum(-1, keepdim=True) * scale
+    want_bits = torch.zeros(
+        (tokens, bits.size(1)), dtype=torch.int64, device=ids.device
+    )
+    want_bits.scatter_add_(1, want // 32, torch.ones_like(want) << (want % 32))
+    want_bits = torch.where(want_bits >= 2**31, want_bits - 2**32, want_bits).int()
+    ids_ok = torch.equal(ids[:tokens].long(), want)
+    bits_ok = torch.equal(bits[:tokens], want_bits)
+    rows.extend(
+        (
+            f"  {'picks':<22} {'equal' if ids_ok else 'DIFFER  <-- FAIL'}",
+            f"  {'pick bitmap':<22} {'equal' if bits_ok else 'DIFFERS  <-- FAIL'}",
+        )
+    )
+    good = report(rows, "pick weights", weights[:tokens], want_weights, 1e-6)
+    return ids_ok and bits_ok and good
+
+
+def _check_quant(rows: list, output: torch.Tensor, fold: tuple) -> bool:
+    """The kernel's NVFP4 input against the exact quantization of its normed
+    output (FlashInfer rounding; a value on a rounding boundary takes the
+    kernel's)."""
+    global_scale, input_q, input_scale = fold[7:10]
+    got = _setup.nvfp4_dequant(input_q, input_scale)
+    want = _setup._nvfp4_quant(output.float(), global_scale.item(), got)
+    same = torch.equal(got, want)
+    rows.append(f"  {'NVFP4 input':<22} {'exact' if same else 'DIFFERS  <-- FAIL'}")
+    return same
 
 
 def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
@@ -502,7 +628,9 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
     within 2e-2 relative RMS (P in E4M3 over 128-pick splits above 4 rows:
     ~1.0e-2 at the short context), the folded router logits against the
     router on the reference's normed output (stock's MoE gate) within 1e-2,
-    and a second launch bitwise equal."""
+    the picks equal to a stable sort of the kernel's own logits (their bitmap
+    and weights from them), the NVFP4 input equal to the exact quantization of
+    the kernel's normed output, and a second launch bitwise equal."""
     rank = group.rank()
     device = torch.device("cuda", torch.cuda.current_device())
     shape = _setup.AttnShape()
@@ -527,7 +655,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             1 + 0.1 * torch.randn(shape.hidden, generator=g, device=device)
         ).to(torch.bfloat16)
         partials = symmetric_partials(tokens, shape.hidden, group.group_name, device)
-        fold = router_args(router, norm_weight, w["o_proj"], residual, group)
+        bias = torch.randn(256, generator=g, device=device) * 0.05
+        fold = router_args(router, norm_weight, w["o_proj"], residual, group, bias)
         for context in (300, 5000):
             c = _setup.make_cache(tokens, context, shape, seed=11 + rank, device=device)
             args = (
@@ -560,6 +689,8 @@ def correctness_check(group: dist.ProcessGroup, verbose: bool = True) -> None:
             ok &= report(rows, "output", out[0], output, 2e-2)
             logits = output.float() @ router.float().T
             ok &= report(rows, "router logits", out[3], logits, 1e-2)
+            ok &= _check_picks(rows, out[3], fold, tokens)
+            ok &= _check_quant(rows, out[0], fold)
             launch = (
                 *args,
                 residual,
