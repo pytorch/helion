@@ -2608,7 +2608,10 @@ def kernel(in0: torch.Tensor, in1: torch.Tensor, out0: torch.Tensor) -> None:
 
     def test_batch_norm_over_a_cat_takes_the_split(self):
         # A BatchNorm in training over a cat reads its masked parts
-        # (reads_masked_parts()): it takes the layout split.
+        # (reads_masked_parts()); past the rdim stock compiles persistent
+        # (32 images of 32 x 32, 32768: HelionChoices.parts_stay_persistent())
+        # its one kernel would loop over every part behind its mask, so it
+        # takes the layout split.
         parts = [
             torch.randn(32, 32, 32, 32, device=DEVICE, dtype=torch.bfloat16)
             for _ in range(2)
