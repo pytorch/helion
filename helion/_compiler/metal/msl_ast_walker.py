@@ -1091,13 +1091,24 @@ def _emit_for(
 
         tile_store = _coop_tile_store(stmt, root, state)
         stmts = stmt.body if tile_store is None else stmt.body[:-1]
+        run_store = (
+            None
+            if tile_store is not None or root in state.fragments or rows_loop
+            else _run_store(stmt, root, state)
+        )
 
-        def body(ind: int) -> list[str]:
+        def body(ind: int, captured: bool = False) -> list[str]:
+            """The loop's statements at indent ``ind``; ``captured``, a run
+            store's slot, captures the closing store (:class:`_RunStore`)."""
             lines: list[str] = []
             # The update's write puts the value back as its bits.
             saved, state.put_bits = state.put_bits, state.coop_bits.get(root)
             with state.isolated_scope():
-                _emit_stmts(stmts, lines, indent=ind, state=state, subs=element_subs)
+                own = stmts[:-1] if captured else stmts
+                _emit_stmts(own, lines, indent=ind, state=state, subs=element_subs)
+                if captured:
+                    assert run_store is not None
+                    lines.extend(run_store.capture(" " * ind, element_subs))
                 if tile_store is not None:
                     lines.append(tile_store.put(" " * ind, element_subs))
             state.put_bits = saved
@@ -1111,7 +1122,9 @@ def _emit_for(
             if rows_loop:
                 parts.extend(mpp_lines.element_loop(coop, root, pad, state, body))
             else:
-                parts.extend(_unrolled_elements(coop, root, pad, state, body))
+                parts.extend(
+                    _unrolled_elements(coop, root, pad, state, body, runs=run_store)
+                )
             if tile_store is not None:
                 parts.extend(tile_store.store(pad))
         if fenced:
@@ -1315,6 +1328,106 @@ def _coop_tile_store(stmt: ast.For, root: str, state: EmitState) -> _TileStore |
     )
 
 
+#: The elements an element loop's store writes as one vector
+#: (:func:`_run_store`): ``vec<T, 4>``, the widest vector of each MSL scalar.
+_STORE_RUN = 4
+
+
+@dataclasses.dataclass
+class _RunStore:
+    """An element loop's closing ``tl.store``, written a run of
+    :data:`_STORE_RUN` consecutive slots at a time: each slot's value, its
+    offset in the stored tensor and whether it stores are captured
+    (:meth:`capture`), then one vector store writes the run when its slots
+    all store, to consecutive, aligned elements, and each slot stores alone
+    otherwise (:meth:`store`).  MPP's destination layouts give each thread
+    runs of four adjacent columns at consecutive slots (M5 Max, every op
+    probed), where one 8-byte store replaces four 2-byte ones: up to 9% of an
+    int8 x int4b GEMM with a half epilogue at 512 x 39936 x 6656."""
+
+    base: str
+    #: The stored tensor's MSL element type.
+    dtype: str
+    offset: ast.expr
+    value: ast.expr
+    mask: ast.expr | None
+    split: int
+
+    def capture(self, pad: str, subs: dict[str, str]) -> list[str]:
+        mask = (
+            "true"
+            if self.mask is None
+            else f"({_ast_expr_to_msl(self.mask, subs=subs)})"
+        )
+        if self.split > 1:
+            mask = f"{SIMDGROUP} == 0 && {mask}"
+        return [
+            f"{pad}_rs_o[_er] = (long)({_ast_expr_to_msl(self.offset, subs=subs)});",
+            f"{pad}_rs_v[_er] = {_ast_expr_to_msl(self.value, subs=subs)};",
+            f"{pad}_rs_k[_er] = {mask};",
+        ]
+
+    def declarations(self, pad: str) -> list[str]:
+        return [
+            f"{pad}using _rs_t = {self.dtype};",
+            f"{pad}long _rs_o[{_STORE_RUN}];",
+            f"{pad}_rs_t _rs_v[{_STORE_RUN}];",
+            f"{pad}bool _rs_k[{_STORE_RUN}] = {{{', '.join(['false'] * _STORE_RUN)}}};",
+        ]
+
+    def store(self, pad: str) -> list[str]:
+        run = range(_STORE_RUN)
+        whole = " && ".join(
+            [f"_rs_k[{r}]" for r in run]
+            + [f"_rs_o[{r}] == _rs_o[0] + {r}" for r in run[1:]]
+            + [f"((ulong)({self.base} + _rs_o[0]) & (sizeof(_rs_v) - 1)) == 0"]
+        )
+        vec = f"vec<_rs_t, {_STORE_RUN}>"
+        values = ", ".join(f"_rs_v[{r}]" for r in run)
+        return [
+            f"{pad}if ({whole}) {{",
+            f"{pad}    *(device {vec}*)({self.base} + _rs_o[0]) = {vec}({values});",
+            f"{pad}}} else {{",
+            f"{pad}    #pragma clang loop unroll(full)",
+            (
+                f"{pad}    for (ushort _er = 0; _er < {_STORE_RUN}; _er++) "
+                f"if (_rs_k[_er]) {self.base}[_rs_o[_er]] = _rs_v[_er];"
+            ),
+            f"{pad}}}",
+        ]
+
+
+def _run_store(stmt: ast.For, root: str, state: EmitState) -> _RunStore | None:
+    """The store that ends element loop ``stmt`` over ``root`` as runs of
+    slots (:class:`_RunStore`): a ``tl.store`` to ``base + offset``, ``base``
+    a tensor argument's ``device`` buffer, in a loop whose unrolled slots
+    (:func:`_unrolled_elements`) split into whole runs; else None, for one
+    store per slot.  A phase's ``coherent(device)`` alias of a buffer
+    (``msl_phases.coherent_param_prologue``) keeps its own stores, whose
+    coherence a vector store through a ``device`` pointer would drop."""
+    last = stmt.body[-1] if stmt.body else None
+    call = tl_store(last.value) if isinstance(last, ast.Expr) else None
+    if call is None or state.threads is None:
+        return None
+    ptr = call.args[0]
+    if not (
+        isinstance(ptr, ast.BinOp)
+        and isinstance(ptr.op, ast.Add)
+        and isinstance(ptr.left, ast.Name)
+        and ptr.left.id in state.tensor_types
+    ):
+        return None
+    if _element_slots(root, state) % _STORE_RUN:
+        return None
+    mask = call.args[2] if len(call.args) >= 3 else None
+    if isinstance(mask, ast.Constant) and mask.value is None:
+        mask = None
+    base = ptr.left.id
+    return _RunStore(
+        base, state.tensor_types[base], ptr.right, call.args[1], mask, state.split
+    )
+
+
 def _element_value(root: str, state: EmitState) -> str:
     """An element loop's current element of ``root``, as the value it holds:
     ``(*_it)``, or for a tensor holding another type's bits, that type's
@@ -1353,13 +1466,25 @@ def _element_head(
 _MIN_UNROLLED_ELEMENTS = 8
 
 
+def _element_slots(root: str, state: EmitState) -> int:
+    """The slots an element loop over ``root`` unrolls
+    (:func:`_unrolled_elements`' ``_mpp_slots``) at the launch's threads."""
+    assert state.threads is not None
+    tm, tn = state.coop_dims[root]
+    threads = state.threads
+    if root in state.register_atoms:
+        threads = SIMD_WIDTH
+    return max(-(-tm * tn // threads), _MIN_UNROLLED_ELEMENTS)
+
+
 def _unrolled_elements(
     coop: str,
     root: str,
     pad: str,
     state: EmitState,
-    body: Callable[[int], list[str]],
+    body: Callable[..., list[str]],
     clip: bool = False,
+    runs: _RunStore | None = None,
 ) -> list[str]:
     """A loop over the elements of a cooperative tensor (every element loop
     but a fragment group's), unrolled over a compile-time bound on the
@@ -1376,7 +1501,9 @@ def _unrolled_elements(
     (``mpp_matmul._classify_partner_uses``) and a fold's product
     (``mpp_matmul._plan_fold``) are read.  ``clip`` skips the elements past
     the block (:func:`_element_head`), as a copy to or from a block-sized
-    threadgroup tile does."""
+    threadgroup tile does.  With ``runs``, the store that ends ``body``
+    (``body(indent, True)`` captures it) writes the unrolled slots a run at a
+    time (:class:`_RunStore`)."""
     tm, tn = state.coop_dims[root]
     threads = "(_TG_SIZE_X * _TG_SIZE_Y * _TG_SIZE_Z)"
     if root in state.register_atoms:
@@ -1384,25 +1511,68 @@ def _unrolled_elements(
         threads = str(SIMD_WIDTH)
     share = f"(({tm * tn}u + {threads} - 1) / {threads})"
     least = f"{_MIN_UNROLLED_ELEMENTS}u"
-    lines = [
-        f"{pad}{{",
-        f"{pad}constexpr ushort _mpp_slots = {share} > {least} ? {share} : {least};",
-    ]
-    for head, skip in (
-        (
-            [
-                f"{pad}#pragma unroll",
-                f"{pad}for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {{",
-            ],
-            f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
-        ),
-        (
-            [
-                f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
-            ],
-            f"!{coop}.is_valid_element(_it)",
-        ),
-    ):
+    slots = f"{share} > {least} ? {share} : {least}"
+    if runs is not None:
+        # The count the runs were planned on (:func:`_run_store`), so they
+        # cover the unrolled slots whole.
+        slots = str(_element_slots(root, state))
+    lines = [f"{pad}{{", f"{pad}constexpr ushort _mpp_slots = {slots};"]
+    if runs is not None:
+        # The unrolled slots a run at a time: each slot's statements in a
+        # block of their own, which its skip leaves, then the run's store;
+        # the remainder loop stores per slot.
+        inner = pad + "        "
+        # Fully unrolled, the run's arrays stay in registers: under a plain
+        # ``#pragma unroll`` they, and with them the accumulator, went to
+        # memory (13% of the int8 x int4b GEMM above).
+        lines += [
+            f"{pad}#pragma clang loop unroll(full)",
+            f"{pad}for (ushort _ej = 0; _ej < _mpp_slots; _ej += {_STORE_RUN}) {{",
+            *runs.declarations(pad + "    "),
+            f"{pad}    #pragma clang loop unroll(full)",
+            f"{pad}    for (ushort _er = 0; _er < {_STORE_RUN}; _er++) {{",
+            f"{pad}        const ushort _ei = _ej + _er;",
+            f"{pad}        do {{",
+            f"{inner}auto _it = {coop}.begin() + _ei;",
+            *_element_head(
+                coop,
+                root,
+                inner[:-4],
+                state,
+                f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
+                clip,
+            ),
+            *body(len(inner), True),
+            f"{pad}        }} while (false);",
+            f"{pad}    }}",
+            *runs.store(pad + "    "),
+            f"{pad}}}",
+        ]
+        loops = (
+            (
+                [
+                    f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
+                ],
+                f"!{coop}.is_valid_element(_it)",
+            ),
+        )
+    else:
+        loops = (
+            (
+                [
+                    f"{pad}#pragma unroll",
+                    f"{pad}for (ushort _ei = 0; _ei < _mpp_slots; _ei++) {{",
+                ],
+                f"_ei >= {coop}.get_capacity() || !{coop}.is_valid_element(_it)",
+            ),
+            (
+                [
+                    f"{pad}for (ushort _ei = _mpp_slots; _ei < {coop}.get_capacity(); _ei++) {{"
+                ],
+                f"!{coop}.is_valid_element(_it)",
+            ),
+        )
+    for head, skip in loops:
         lines.extend(head)
         lines.append(f"{pad}    auto _it = {coop}.begin() + _ei;")
         lines.extend(_element_head(coop, root, pad, state, skip, clip))
