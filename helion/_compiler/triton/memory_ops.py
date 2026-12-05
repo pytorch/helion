@@ -25,6 +25,7 @@ from ...language.memory_ops import _maybe_materialize_tile_index_load
 from ...language.memory_ops import load
 from ...language.memory_ops import prefetch
 from ...language.memory_ops import prefetch_is_bulk
+from ...language.memory_ops import prefetch_value_operands
 from ...language.memory_ops import store
 from .. import loop_dependency_checker
 from ..ast_extension import statement_from_string
@@ -502,7 +503,12 @@ def _(state: CodegenState) -> None:
     env = CompileEnvironment.current()
     capability = env.ptx_capability
     if capability is None:
-        return None  # both prefetch instructions are PTX
+        # Both prefetch instructions are PTX: dropped, as on a target
+        # without a prefetch (a name of a host tensor stays in the code).
+        state.refuse_unloaded_host_operands(
+            *prefetch_value_operands(state), copies_only=True
+        )
+        return None
     device_fn = state.device_function
     assert state.fx_node is not None
     form = device_fn.prefetch_indexing(state.fx_node.meta[PREFETCH_SLOT_META])
@@ -510,6 +516,10 @@ def _(state: CodegenState) -> None:
     assert isinstance(tensor, torch.Tensor)
     subscript = state.proxy_arg(1)
     assert isinstance(subscript, (list, tuple))
+    # The prefetch addresses ``tensor`` through the host's name for it.  A
+    # tensor of the host as its mask, or as an index entry of rank 1 or more,
+    # is used as it stands, and nothing loaded it.
+    state.refuse_unloaded_host_operands(*prefetch_value_operands(state))
     extra_mask = state.ast_args[2]
     assert isinstance(extra_mask, (type(None), ast.AST))
     tensor_form = None

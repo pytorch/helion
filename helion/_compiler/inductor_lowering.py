@@ -67,6 +67,7 @@ from .compile_environment import _symint_sympy_expr
 from .device_function import DeviceFunction
 from .device_function import VarInfo
 from .device_function import contains_only_block_size_symbols
+from .host_function import HostFunction
 from .node_masking import inductor_masked_value
 from .node_masking import mask_node_inputs
 
@@ -2264,6 +2265,34 @@ class CodegenState(NamedTuple):
     def fake_value(self) -> object:
         assert self.fx_node is not None
         return self.fx_node.meta["val"]
+
+    def refuse_unloaded_host_operands(
+        self, *operands: object, copies_only: bool = False
+    ) -> None:
+        """Refuse a tensor of the host among ``operands`` of the memory
+        operation being lowered.
+
+        The operation addresses its tensor through the host's name for it.
+        Another operand is used as it stands, and a tensor of the host that
+        nothing loaded has no code: a lowering calls this where it would
+        print one, with the operand's traced value (``proxy_arg``).
+
+        ``copies_only`` is for a lowering that drops the operation (a
+        prefetch on a target without one): the tensor itself goes with the
+        operation, but a name that device code gave it is a ``_new_var``
+        copy, whose own statement stays in the code and prints the tensor.
+        """
+        host_function = HostFunction.current()
+        for operand in operands:
+            name = host_function.unloaded_host_tensor(operand)
+            if name is None:
+                continue
+            if copies_only and operand in host_function.tensor_to_origin:
+                continue
+            assert self.fx_node is not None
+            operation = self.fx_node.target
+            assert not isinstance(operation, str)
+            raise exc.HostTensorDirectUsage(name, operation.__name__)
 
     def get_graph(self, graph_id: int | object) -> GraphInfo:
         assert isinstance(graph_id, int)

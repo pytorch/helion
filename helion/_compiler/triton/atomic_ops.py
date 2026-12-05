@@ -111,6 +111,8 @@ def _codegen_common(
     host_function = HostFunction.current()
     if target not in host_function.tensor_to_origin:
         raise exc.AtomicOnDeviceTensor(op)
+    # The value is used as it stands.
+    state.refuse_unloaded_host_operands(state.proxy_arg(2))
 
     device_fn = state.device_function
     _sync_before(state, target)
@@ -191,6 +193,8 @@ def _(state: CodegenState) -> ast.AST:
 
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, list)
+    # The expected and the new value are used as they stand.
+    state.refuse_unloaded_host_operands(state.proxy_arg(2), state.proxy_arg(3))
 
     # CAS always uses pointer (not a TMA reduction op, two values),
     # but increment the counter to keep per-op atomic_indexing aligned.

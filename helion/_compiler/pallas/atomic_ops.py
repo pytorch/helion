@@ -83,6 +83,8 @@ def _clamp_atomic_value(
     index = state.proxy_arg(1)
     assert isinstance(target, torch.Tensor)
     assert isinstance(index, (list, tuple))
+    # The value is used as it stands.
+    state.refuse_unloaded_host_operands(state.proxy_arg(value_index))
     value_ast = _to_ast_values([state.ast_args[value_index]])[0]
     value_ast = pallas_codegen.broadcast_value_for_store(
         state, target, index, value_ast, state.proxy_arg(value_index)

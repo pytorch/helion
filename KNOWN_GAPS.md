@@ -34,6 +34,569 @@ these labelled lines.
 - Why deferred: what a fix would take.
 - Pinned by: the tests that hold the current behavior, or none.
 
+## host-tensor-under-a-device-name
+
+- Area: device code that gives a tensor of the host a name (`w = y` inside
+  the `hl.tile` or `hl.grid` loop, a tuple target, the element of a static
+  loop over a tuple of tensors) or reads one out of a host list under a
+  name, and then uses the name; every backend.
+- What is wrong: the name is not the tensor. `visit_Assign`
+  (`helion/_compiler/device_ir.py`) binds `w = y` to a `_new_var` copy,
+  which the host function holds no name for, and binds an item of a list
+  to the tensor that the tracer holds for the list at that moment, as it
+  binds a tuple target (`a, b = y, z`) to the tensor itself. With
+  `x = torch.arange(8.0)`, `y = x + 100`, `z = x + 200`,
+  `s = torch.tensor(7.0)` and `out` of zeros, each form in a kernel of its
+  own, bound on the CPU at `main` 9f249f95a:
+
+  1. A load, a store or a prefetch addressed through the name. A load or
+     a store (`w = y; out[tile] = w[tile]`, `w = out; w[tile] = y[tile]`)
+     raises a `KeyError` of the copy's `FakeTensor` when the code is
+     generated, under Triton, CuTe and Metal; under Pallas the store does,
+     and the load's code holds the undefined name `_host_tensor`. CuTe's
+     computed-fragment path follows the copy and compiles such a kernel
+     (`renamed = x; out[batch, :, :] = renamed[batch, :, :] + 1.0` over
+     static shapes with a tile of block 1). A prefetch
+     (`w = y; hl.prefetch(w, [tile])`) raises the same `KeyError` under
+     Triton where it has PTX; where the prefetch is dropped (CuTe, Pallas,
+     Metal, and Triton without PTX) the copy's own statement stays in the
+     code and names the undefined `_host_tensor`, a `NameError` at the
+     launch.
+  2. Another use of the name compiles to the undefined name, a
+     `NameError` at the launch, on the four backends: an operation
+     (`w = s; out[tile] = x[tile] + w`, which is refused with
+     `HostTensorDirectUsage` when it names `s` itself), and a branch or an
+     inner loop that reads the name, if only for its size
+     (`w = y`, then `if x[0] > -1: out[tile] = x[tile] + w.size(0)`).
+     A name that a branch or a loop binds to one of two
+     tensors (`if x[0] > -1: v = y`, `else: v = x`, then
+     `hl.store(out, [slice(None)], v)`) is a join of two copies, which no
+     refusal follows: its uses raise the `KeyError` of form 1 or compile
+     to the undefined name, and read no other tensor's values. (An operand
+     of a memory operation that is refused under the tensor's own name is
+     refused under a name of one tensor as well.)
+  3. A name that is bound to the tensor itself, a named item of a host
+     list or a tuple target, and that a device branch or loop rebinds
+     keeps its first tensor: a wrong result. With `sources = [y, z]` above
+     the loop,
+
+     ```python
+     for tile in hl.tile(x.size(0)):
+         v = sources[0]
+         if x[0] > -1:  # or: for _ in hl.grid(2):
+             v = sources[1]
+         out[tile] = v[tile]
+     ```
+
+     stores `y` where eager stores `z`, 8 of 8 elements, with the branch
+     and with the loop; and a loop that reads the name ahead of its
+     rebinding (`v = sources[0]`, then in `for i in hl.grid(8)`:
+     `out[i] = v[i]` followed by `v = sources[1]`) stores `y` in every
+     element, 7 of 8. Tuple targets that a loop swaps (`a, b = y, z`,
+     then in `for i in hl.grid(8)`: `out[i] = a[i]` followed by
+     `a, b = b, a`) store `y` in every element where eager stores `y` and
+     `z` in turn, 4 of 8. Run in Triton's CPU interpreter and on CuTe's
+     thread simulator.
+  4. An item of a host list is the item that the tracer holds, whatever
+     device code did to the list before. With `cached = [x]` above the
+     loop and `def _swap(items, tensor): items[0] = tensor` in the
+     kernel's module, `_swap(cached, y)` followed by
+     `out[tile] = cached[0][tile]`, or by `v = cached[0]` and
+     `out[tile] = v[tile]`, stores `x` where eager stores `y`; and
+     `if x[0] > 100: cached[0] = y` (not taken) followed by the same reads
+     stores `y` where eager stores `x`: 8 of 8 elements in each, in
+     Triton's CPU interpreter and on CuTe's thread simulator.
+  5. What Python decides from the copy while the kernel is traced: its
+     layout and its identity. The copy is another object than the
+     tensor, laid out anew, and so is the copy that `b = a` makes of a
+     value of device code. A read through a name that the kernel's
+     source binds once, to a name that it binds at most once, is asked
+     of the tensor (`w.stride(0)`, `w.is_contiguous()`, `w is y`,
+     `id(w)`, `torch.Tensor.stride(w, 0)`, `getattr(w, "stride")`), in
+     the body of an inner loop and in the arm of a branch as well, which
+     the tracer hands a copy of each value bound outside. These reads
+     stay on a copy:
+     - through a name with a second binding, or assigned from one. With
+       `a = x[tile]`, `o = x[tile] + 1`, `w = a` and then
+       `for _ in hl.grid(2): if x[0] > 100: w = o` (never taken),
+       `if w is a:` takes the else arm; and in
+       `for _ in hl.grid(2):` the body `if w is a: ...` followed by
+       `w = o` takes the else arm on both trips, where eager takes the
+       true arm on the first.
+     - in a Python function of the kernel's module called with the name
+       (`def first_stride(t): return t.stride(0)`, then
+       `out[tile] = x[tile] + first_stride(w)` with `w = y`), and of a
+       view of the name (`w.t().stride(0)`): with every second element
+       of a tensor as `y`, each adds 1 where eager adds 2, 8 of 8
+       elements, and is right with `y` in place of `w`.
+     - `w.storage_offset()` is 0 whatever the tensor's offset: with
+       `y = torch.arange(10.0)[2:]` the kernel adds 0 where eager adds
+       2, and it is right for a tensor that starts its storage. With
+       static shapes that is the tensor's own read: the code computes
+       with the constant 0 whatever view a call passes, in the loop and
+       in a host statement alike. Without static shapes the tensor's
+       own read in the loop does not bind (`InductorLoweringError`, "no
+       origin found") and a host statement is right. Of 590 cells that
+       read the tensor's own offset in 59 ways (5 inputs, both shape
+       modes), 190 are right, 224 wrong and 176 raise at `main`
+       9f249f95a, with Triton's code in its CPU interpreter and CuTe's
+       on a CPU model of its threads.
+     Run in Triton's CPU interpreter, on CuTe's thread simulator and
+     under pallas-interpret, with static shapes and without (the view
+     with static shapes).
+- Since: on `main` when this entry was added.
+- Why deferred: for 1 to 3 the fix changes what the tracer binds for a
+  name (the tensor in place of the copy, and a join of what a branch or a
+  loop binds), or resolves a copy to its tensor at the bind from the
+  record that `_new_var` and `_phi` keep (`CompilerState.ssa_inputs`),
+  which the tile-dependency analysis reads to tell allocations apart.
+  Both change which programs bind and what every later pass is handed: a
+  built version of the first passed the CPU lanes and refused the kernels
+  of `test/test_tile_dependency.py::TestTileDependency::test_ssa_copies_keep_allocation_identity`
+  and `test/test_distributed.py::TestDistributedTileDependencies::test_peer_view_ssa_copies_keep_their_owner`,
+  which read a name in an inner loop and rebind it there. A drafted
+  version of the second (not in the repository), which also handed out
+  what a branch or a loop binds, failed at its first reading: two kernels
+  that are right on `main`, a static loop's element bound again inside a
+  branch or an `hl.grid` loop, no longer compiled, and a stride read
+  through a name of two tensors was wrong where `main` raises. Judging
+  the fix takes tables of its own against that model. A refusal is no fix
+  for form 1: its remedy, a load, does not apply to the tensor that a
+  load, a store or a prefetch addresses. For 4, the type and the
+  traced value of a list are one object for every statement that names
+  it, with no order of changes: following a change means versions of
+  containers in type propagation and in the tracer. For 5, a name with
+  a second binding holds another value on each trip of a loop, and the
+  tracer reads a body once: following such a name needs the join of
+  forms 1 to 3, whose draft folded `if a is b:` in a loop that rebinds
+  `a` to the first trip's answer. A module's function runs unseen by
+  the tracer: handing it the tensor in place of the copy hands the
+  tensor to every operation made there, the first way of forms 1 to 3.
+  A view of the name is a node that the tracer makes from the copy, with
+  the copy's layout: its read is right only once the copy is laid out as
+  the tensor is, a change to every copy that `_new_var` makes.
+  Reading the storage offset at each call is not a local change. A
+  drafted fix (the read as a host scalar with an origin, as a stride is
+  read) gave every kernel that reads the offset one more argument and
+  made the offset a value of the call wherever `main` has a constant: a
+  root tile's begin on Pallas went from an error to a wrong result (4
+  cells), `float()` of the offset turned a kernel that is right at
+  offset 0 into an error and `int()` an error into a wrong result (1 and
+  2 cells), and with those mended 13 right cells still became wrong or
+  an error and 2 errors wrong results where the tracer needs a number (a
+  block size, `bool()`, a ternary in the loop, a host `range`,
+  `hl.arange`, `max`, a device factory's size, `hl.specialize`), each
+  needing a rule of its own; and a function that the kernel calls is run
+  on the traced tensor, so its read stays the constant 0 under static
+  shapes. Until the tensor's own read is a value of the call, a name
+  keeps the copy's 0, the tensor's own value under static shapes.
+- Pinned by: `test/test_unloaded_host_tensors.py::test_a_rebound_item_of_a_host_list_still_keeps_its_first_tensor`
+  (form 3 with the branch, in Triton's CPU interpreter).
+
+## api-function-marks-on-a-wrapper
+
+- Area: a user's function that carries the attributes of an API function
+  (`functools.wraps`, `functools.update_wrapper`) and is taken for that
+  function where it reaches a kernel: named in the kernel's text, or as a
+  value (a kernel argument, an element of a container: its lifted copy
+  keeps the attributes). Three kinds: a wrapper of a device loop
+  (`hl.tile`, `hl.grid`, `hl.jagged_tile`); a wrapper, called on the host,
+  of one of the seven API functions that host code may call
+  (`hl.specialize`, `hl.register_block_size`, `hl.register_tunable`,
+  `hl.barrier`, `hl.pdl_wait`, `hl.pdl_launch_dependents`,
+  `hl.prefetch_code`); and a wrapper of one of the two of them that device
+  code may call too, called there (`hl.register_tunable`,
+  `hl.register_block_size`). The places that ask `is_api_func` of such a
+  value: type propagation (`CallableType.propagate_call` in
+  `helion/_compiler/type_info.py`, `visit_For` in
+  `helion/_compiler/type_propagation.py`), the code generation of a device
+  loop and of a host call (`helion/_compiler/generate_ast.py`) and the
+  opaque-call test of `helion/_compiler/device_ir.py`. Every backend.
+  Reference mode runs the wrapper's body and is right.
+- What is wrong: `is_api_func` reads the `_helion_api` attribute, and
+  `functools.wraps` copies it with the rest of an API function's
+  `__dict__`, so these places take the wrapper for the API function it
+  wraps. The call is typed by that function's type function from the
+  call's arguments, a loop or a host call is generated by its code
+  generator, and the wrapper's body is not what the kernel does:
+
+      @functools.wraps(hl.tile)
+      def first_half(n):
+          return hl.tile(n // 2)
+
+      for tile in first_half(out.size(0)):   # loops over every element
+          out[tile] = x[tile] + 1
+
+  Measured on a B200 under Triton and CuTe: that kernel loops over all 128
+  elements where its text asks for 64; a wrapper that takes the tensor
+  (`hl.tile(t.size(0))`) writes 7 of 128; a wrapper of `hl.specialize` of
+  half the size, called on the host, loops over the whole size; what a
+  wrapper's body adds (`hl.tile(n, block_size=16)`) is not in the kernel.
+  A wrapper with another calling convention than the function's raises
+  `InternalError: TypeError` for six of the seven: for `hl.specialize` on
+  the host and for `hl.register_tunable` on the host and in device code,
+  whose type functions do not take the wrapper's arguments, and on the
+  host for `hl.barrier`, `hl.pdl_wait`, `hl.pdl_launch_dependents` and
+  `hl.prefetch_code`, whose host call has `too many positional arguments`
+  for the code generator. `hl.register_block_size` takes a first argument
+  for its minimum; in device code outside a loop's `block_size` the device
+  walk runs its wrapper's body (a body that calls the function is refused
+  by that call, `NotAllowedOnDevice`), and the type function has
+  registered a block size that nothing uses. A wrapper that only passes
+  its arguments on is right. Not part of this:
+  - a wrapper of an API function for device code that is no loop
+    (`hl.atomic_add`, `hl.load`, `hl.device_print` and the like). It is a
+    helper, typed and traced through its own body (`is_device_op_wrapper`);
+  - a wrapper called in device code where the function may not be called.
+    Taken for the function, it is refused with the function's own error
+    before an argument is read, whatever its calling convention, for
+    `hl.specialize`, `hl.barrier` and the three PDL functions
+    (`SpecializeOnDevice`, `BarrierOnlyAllowedAtTopLevel`, `PdlPlacement`).
+    For `hl.specialize` the same function without the attributes is not
+    refused: a helper's call of `hl.specialize` in device code compiles
+    and runs.
+- Since: on `main` when the entry was added.
+- Why deferred: the fix alters kernels that work today and takes a design.
+  In each of the three kinds the same function without the attributes does
+  not compile or does not run, so there is no helper path for the wrapper
+  to take. A helper cannot return a device loop (`TorchOpTracingError`). A
+  host helper that calls `hl.specialize` is typed through the fake, and
+  then the host code runs it at the kernel's call, outside a compile
+  (`NotInsideKernel`). `hl.register_tunable`'s fake refuses a helper, on
+  the host and in device code (`TypeInferenceError`), and the other five
+  have no fake (`TorchOpTracingError`; `NotAllowedOnDevice` where the
+  device walk makes the call). So a kernel that calls a wrapper which
+  passes its arguments on to one of them compiles only because the wrapper
+  is taken for the function. Making the body count takes device loops and
+  host API calls made through helpers; refusing every such wrapper breaks
+  the ones that are right.
+- Pinned by: `test/test_closures.py::TestClosures::test_a_wrapper_of_a_device_loop_is_still_the_loop`.
+
+## second-holder-reads-the-rebound-value
+
+- Area: code generation for the merge behind a loop or branch (`_phi` in
+  `helion/language/_tracing_ops.py`, which makes two values one variable
+  with `merge_variable_names`); measured on the Triton and CuTe backends
+  at the default config: a loop or branch that rebinds a name of a tensor
+  whose value has a second holder.
+- What is wrong: the merge behind a loop or branch makes the old and the
+  new value of a name that the statement rebinds one variable, which the
+  statement writes. A second holder of the old value is that variable too
+  wherever nothing gave it one of its own, and reads the statement's
+  value afterwards: a helper's result or parameter, a tuple target, a copy
+  that is lowered to its operand's variable (`clone`). The sharing has
+  the other direction too: where the name that the statement rebinds
+  itself holds such a copy of a live value (`last = saved.clone()` ahead
+  of a loop that rebinds `last`), the operand `saved` is the statement's
+  variable and reads its value afterwards. A plain assignment
+  `c = e` ahead of the statement, in the place of the helper in the
+  kernel below, gives `c` a variable of its own and is right there on
+  both backends. With `def same(value): return value` outside the kernel
+  and `x` fp32 of m x n:
+
+  ```python
+  for tile in hl.tile(m):
+      e = x[tile, 0] + 0.0
+      c = same(e)  # or: (c,) = (e,)  or: c = e.clone()
+      for j in hl.grid(n):
+          e = e * 0
+      out[tile, 0] = c
+  ```
+
+  `out[:, 0]` is zero in 8 of 8 rows, where reference mode has `x[:, 0]`,
+  with each of the three spellings on both backends (generated code at
+  the default config, executed on the CPU, Triton in its interpreter and
+  CuTe thread by thread through scalar stand-ins for the DSL, on a random
+  8 x 6 input). The same 8 rows with `if flag[0] > 0: e = e * 0` in the
+  place of the loop where the branch is taken (the helper, the clone),
+  and with a `while` loop that runs (the helper). The other direction,
+  with `x` fp32 of 8 x 3 x 64 at `block_sizes=[4]`:
+  `saved = hl.zeros([rows], dtype=x.dtype)`, `last = saved.clone()`, a
+  `while` loop of three steps that binds `last` to
+  `x[rows, 1, :].amax(-1)`, then `out[rows] = saved`: `out` holds the
+  maximum in 8 of 8 rows where reference mode has zero, on Triton (its
+  CPU interpreter) and on CuTe (a B200), and so it does with `detach` in
+  the place of `clone`.
+- Since: on `main` when this entry was added.
+- Why deferred: the statement has to take a copy of the value for the
+  name it rebinds wherever the value has another holder that is read
+  again. That was built, as one change with a rule for a tile's index
+  (`tile-index-written-by-a-loop-or-branch`), and that change has not
+  landed: the index rule turned results wrong that are right today, in
+  four builds. Without that rule the change has not been measured, and it
+  is no local correction: it gives a variable to copies that are names
+  today, so it alters the generated code of kernels that are right today
+  (23 of 2472 generated programs that are right on every path took a
+  copy, with the same results). Where an update in place may reach the
+  value, the statement has to be left as it is: in eager mode a second
+  name of a tensor sees an update in place of it. Whether a kernel means
+  that aliasing or the copy of the value that an assignment `c = e`
+  makes today is a decision about the language; that decision is the
+  user's and has not been taken. And a
+  copy where nothing is updated in place is not safe as it stands
+  either: in a `while` loop whose body hands one name of a value what
+  another name of it holds (`e, c = c, new`), that copy turned 152 of
+  3808 results wrong that are right today (a generated family of 816
+  programs), so such loops have to be told apart as well. Judging the
+  change takes the test lanes and the code censuses of its own.
+- Pinned by: none.
+
+## tile-index-written-by-a-loop-or-branch
+
+- Area: code generation for the merge behind a loop or branch (`_phi` in
+  `helion/language/_tracing_ops.py`, `merge_variable_names`) and for a
+  tile's index (`tile_index` in `helion/language/tile_ops.py`, which
+  hands out the tile's own index variable); measured on the Triton and
+  CuTe backends at the default config, which indexes by pointer on
+  Triton: a loop or branch inside a tile loop that rebinds a name of the
+  tile's index or updates it in place.
+- What is wrong: the index of a tile is a tensor whose variable the
+  generated code reads itself, for the loads and stores of the tile that
+  address by it: Triton's pointer indexing, which is the default, and the
+  CuTe code measured here. (By reading, a `tensor_descriptor` access and
+  a `block_ptr` access take their offsets from the tile's offset,
+  `BlockedSubscriptIndexing.create`, and not from the index's variable;
+  neither was measured.) The merge behind a
+  loop or branch makes the old and the new value of a name one variable.
+  So a statement that rebinds a name of the index, by an assignment or by
+  an update in place, writes the index's variable, and every such load
+  and store of the tile behind the statement works on the rows that the
+  statement left there. A name is the index's variable when it holds the
+  index handed on by a helper or a tuple target,
+  `tile.index.to(tile.index.dtype)`, a view (`tile.index.detach()`), what
+  `index.copy_(index)` returns, a copy that is lowered to its operand's
+  variable (`clone`, `** 1`, `torch.round`, `floor`, `ceil`, `trunc`,
+  `torch.cat([index])`), or a tensor that the index is copied into
+  (`c.copy_(tile.index)`). `index = tile.index` alone is refused when a
+  loop or branch assigns the name (`CannotModifyHostVariableOnDevice`),
+  and not when it calls an in-place method on it (`index.mul_(0)`), which
+  writes the variable as well. With `def same(value): return value`
+  outside the kernel, `x` fp32 of m x n and `out` created as zeros:
+
+  ```python
+  for tile in hl.tile(m):
+      index = same(tile.index)
+      for j in hl.grid(n):
+          index = index * 0  # or: index *= 0
+      out[tile, 0] = x[tile, 1]
+      out[tile, 1] = index.to(torch.float32)
+  ```
+
+  Every store of the tile lands in row 0: 7 of 8 rows of `out[:, 0]`
+  differ from reference mode, with either spelling, on both backends
+  (generated code at the default config, executed on the CPU as in the
+  entry above, on a random 8 x 6 input), and the same 7 rows with
+  `if flag[0] > 0: index = index * 0` where the branch is taken.
+
+  A second name of the index is on the same variable. With
+  `index, other = pair(tile.index)` (`def pair(value): return value,
+  value`), `index *= 0` in the loop and `out[tile, 1] =
+  other.to(torch.float32)`, the same 7 rows of `out[:, 0]` are wrong.
+  With the reversal of the tile's rows in an arm (`index.mul_(-1)`, then
+  `index.add_(m - 1)`), the tile's loads and stores work on a permutation
+  of its rows, so `out[:, 0]` is right, and `other` is wrong in 8 of 8
+  rows where the arm is taken: it holds the row that the lane now works
+  on, where reference mode has the reversal.
+
+  With values outside the tensor (`index = index + 100`, `index += 100`,
+  `index.add_(100)` in the statement) those loads and stores address
+  memory that is not the tensor's, and nothing checks them. On the CPU
+  the process ends by a signal or does not end, an error of some class is
+  raised, or Triton's interpreter returns what it read; none of these
+  programs was run on a device.
+
+  Over a generated family (23 ways a name comes to hold the index; eight
+  spellings of a change to zero: an assignment, an augmented assignment,
+  an in-place method, `torch.Tensor.mul_(index, 0)`, `out=`, a slice
+  assignment, a function that updates its parameter, with and without
+  assigning its result; a loop, an arm, a `while` loop, an arm inside a
+  loop, a loop inside an arm and straight-line code; both backends, two
+  paths, executed as above): 978 of 4416 results have a wrong element in
+  the tile's own load and store. With the reversal in the place of the
+  zero (an assignment, an augmented assignment, in-place methods), 124
+  of 1656 results are wrong, each in a second name. And of 207 programs
+  with values outside the tensor (the same three spellings in a loop, an
+  arm and a `while` loop), each run in a process of its own, 192 address
+  memory outside it.
+- Since: on `main` when this entry was added.
+- Why deferred: the statement has to stop writing the index's variable,
+  and no rule for one statement does that without turning results wrong
+  that are right today. A statement that writes a permutation of the
+  tile's rows into the index's variable, as the reversal above, moves the
+  tile's loads and stores and every name on that variable together: each
+  lane works on another row of the tile, with the names holding that row,
+  which is the kernel without the statement. This kernel is right today
+  on both paths, on both backends:
+
+  ```python
+  for tile in hl.tile(m):
+      index = same(tile.index)
+      other = index
+      if flag[0] > 0:
+          index.mul_(-1)
+          index.add_(m - 1)
+      out[tile, 0] = x[tile, 1]
+      out[tile, 1] = (index * ((m - 1) - index)).to(torch.float32)
+      out[tile, 2] = other.to(torch.float32)
+  ```
+
+  In reference mode `other` is the tensor that the arm reverses, so row i
+  of `out[:, 2]` holds m - 1 - i. In the generated code the assignment
+  `other = index` makes a copy of the value, which an update in place of
+  `index` does not reach, so `other` keeps i. That is a second defect of
+  `main`, on both backends: in eager mode the two names are one tensor
+  (with `e` a tensor of the tile, `c = e` and then `e.add_(x[tile, 1])`
+  leave `c` with the old value in 8 of 8 rows, where reference mode has
+  the update). The lane stores `other` into the row that the arm moved it
+  to, m - 1 - i: the two defects cancel. A copy that takes the statement
+  off the index's
+  variable stops the tile from moving, the lane stores i into row i, and
+  8 of 8 rows of `out[:, 2]` are wrong where the arm is taken. Four fixes
+  were built and measured on the family above and on programs written
+  against each of them, and each turned results wrong that are right
+  today: a tensor of its own for the index behind its node, which its
+  names share while the tile reads the index, in two forms (42 results of
+  five programs, the kernel above among them; 60 results of seven
+  programs and 12 of the family's); a copy for the statement where
+  nothing else reads the index's tensor or no update in place reaches it
+  (21 results of a set of eleven programs and 12 of a generated set of
+  126); and a copy for the statement only in a kernel that has one name
+  of the index from its node to the end (32 results of five programs: a
+  second statement, on a clone of the first one's result or inside its
+  body, then writes the copy's variable beside a second name). So a fix
+  has to decide for the kernel as a whole which values are the tile's
+  index and which are tensors of their own: the IR has to keep a tile's
+  index and its copies apart from where they are made, which is a
+  redesign of how tracing and the merges of loops and branches name them,
+  and it needs the decision of the second defect above, which is the
+  user's and has not been taken: whether a second name of a tensor sees
+  an update in place, as in eager mode, or holds the copy that the
+  assignment makes today. Refusing the
+  statement instead, with an error where a merge would write a tile's
+  index variable, turns kernels into errors that compile and are right
+  today, the kernel above and every rebinding that changes no value among
+  them; how many kernels have such a merge is a census that was not
+  taken.
+- Pinned by: none.
+
+## while-loop-reduction-binding-dropped-when-rolled
+
+- Area: dead-code elimination of generated device code
+  (`DeviceFunction.dead_code_elimination` in
+  `helion/_compiler/device_function.py`, which asks
+  `dead_assignment_elimination` of `helion/_compiler/ast_read_writes.py`
+  about names); the Triton and CuTe backends with `reduction_loops` set,
+  and CuTe at its default config for an argmax.
+- What is wrong: a `while` loop that binds the variable it carries
+  directly to a reduction loses that binding, and the name holds behind
+  the loop what it held ahead of it. The reduction's result has a name of
+  its own until the final rename merges it with the carried name; the
+  elimination runs ahead of that rename, finds no read of the result's
+  name and deletes the statement that computes it. With `x` fp32 of
+  8 x 3 x 64 and `out` of 8 rows:
+
+  ```python
+  for rows in hl.tile(x.shape[0]):
+      last = hl.zeros([rows], dtype=x.dtype)
+      steps = hl.full([], 0, dtype=torch.int32)
+      while steps < 3:
+          last = x[rows, 1, :].amax(-1)
+          steps = steps + 1
+      out[rows] = last
+  ```
+
+  At `block_sizes=[4]`, `reduction_loops=[16]` `out` differs from
+  reference mode in 8 of 8 rows, and so it does with `.sum(-1)` and with
+  `torch.argmax(x[rows, 1, :], dim=-1)` (an int64 `last`), on Triton
+  (generated code in its CPU interpreter) and on CuTe (a B200). With
+  `reduction_loops` unset all three are right on Triton, and amax and sum
+  on CuTe; CuTe's argmax is wrong in 8 of 8 rows at its default config as
+  well.
+- Since: on `main` when this entry was added.
+- Why deferred: the fix is to count the reads of a variable in that
+  elimination, not of a name: a name is read when any name of its rename
+  group is. It was built, with the fix of
+  `rolled-reduction-bound-by-a-for-loop-or-a-branch`, and withdrawn after
+  three review rounds. With it a second holder of the value that the loop
+  rebinds (`second-holder-reads-the-rebound-value`) reads the loop's
+  result where it keeps the old value today, so results that are right on
+  `main` turned wrong. A guard that kept `main`'s elimination in kernels
+  with such a holder was found incomplete in each of the two rounds that
+  followed it: by where the holder is read (inside the loop's own body)
+  and by what the old value is (an element of an op with two results),
+  then by direction (the rebound value is itself a copy of a live value,
+  `last = saved.clone()`). The variable of
+  a rebound value can be shared with values computed from it and with
+  values it is computed from, and a guard has to ask in both directions,
+  through every lowering that returns its operand's variable. So the fix
+  needs the second-holder gap closed first, or a guard that is shown
+  complete over both directions.
+- Pinned by: none.
+
+## rolled-reduction-bound-by-a-for-loop-or-a-branch
+
+- Area: the reduction roller (`ReductionRoller` in
+  `helion/_compiler/roll_reduction.py`) and the owner of a nested graph
+  (`control_flow_parent_entries` in `helion/_compiler/device_ir.py`);
+  the Triton and CuTe backends with `reduction_loops` set, and CuTe at
+  every config for the `for` loop.
+- What is wrong: a reduction that a `for` loop or a branch binds directly
+  to the variable it carries is rolled with its sweep around the
+  statement. With `x` fp32 of 8 x 3 x 64, `out` of 8 rows and an int
+  argument `take` that is 1:
+
+  ```python
+  for rows in hl.tile(x.shape[0]):
+      last = hl.zeros([rows], dtype=x.dtype)
+      for step in hl.grid(x.shape[1]):
+          last = x[rows, step, :].amax(-1)
+      out[rows] = last
+  ```
+
+  On Triton at `block_sizes=[4]`, `reduction_loops=[16]` the sweep
+  encloses the `step` loop, so `last` is combined over all steps where
+  the loop leaves the last step's maximum: `out` differs from reference
+  mode in 8 of 8 rows (generated code in Triton's CPU interpreter); with
+  `reduction_loops` unset it is right. On CuTe the kernel is refused at
+  either config, where it should compile: `BackendUnsupported` ("a loop
+  that binds a reduction whose sweep would enclose the loop") from
+  `_loop_carry_slots` of `helion/_compiler/cute/fragment_context.py`,
+  which is handed the loop's call in the roller's graph of the reduction
+  as the owner of the loop's graph, with the loop's results passed on
+  whole.
+
+  With `if take > 0: last = x[rows, 0, :].sum(-1)` in the place of the
+  loop, at `reduction_loops=[16]` the generated code reads the result
+  ahead of the sweep that computes it: an unbound name, an
+  `UnboundLocalError` in Triton's interpreter and a `NameError` when the
+  CuTe DSL compiles the kernel. With `reduction_loops` unset the branch
+  is right on both backends. (Metal refuses a rolled reduction under an
+  `if` by a check of its own, `MetalLoopedReductionStrategy`.)
+
+  A loop or branch that uses the dim otherwise
+  (`acc = acc + x[rows, step, :].sum(-1)`) is offered no
+  `reduction_loops` slot and is right.
+- Since: on `main` when this entry was added.
+- Why deferred: the fix is to refuse the roll of a dim whose sweep would
+  enclose a loop or a branch that itself reduces over it, so that the dim
+  stays persistent, and to give a nested graph an owner that a root
+  reaches. It was built, with the fix of
+  `while-loop-reduction-binding-dropped-when-rolled`, and withdrawn with
+  it after three review rounds: a kernel with a second holder of the
+  value that the statement rebinds
+  (`second-holder-reads-the-rebound-value`) is right today exactly where
+  it loses the statement's result, and the guard for such kernels was
+  not complete (Why deferred of
+  `while-loop-reduction-binding-dropped-when-rolled`). Its refusal of
+  the configs that do not compile today was too wide as well: a branch
+  whose test is known for the config (`if bs > 4:` on a registered block
+  size) and whose live arm does not reduce compiles and is right today,
+  and was refused. CuTe's refusal of the `for` loop by name stands in
+  the place of an assertion that failed for the same kernels; it stays
+  until the roll is refused and the loop's graph has that owner.
+- Pinned by: `test/test_rolled_control_flow.py::test_a_for_loop_that_binds_a_reduction_is_refused_by_name`
+  (CuTe's refusal).
+
 ## aot-heuristic-result-ignores-stride
 
 - Area: result caching for an unversioned model in static AOT compile mode.

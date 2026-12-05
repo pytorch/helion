@@ -32,8 +32,11 @@ def barrier() -> None:
 
 
 @_decorators.type_propagation(barrier)
-def _(origin: Origin, **kwargs: object) -> LiteralType:
-    # Only allowed on the host between top-level device loops.
+def _(*args: object, origin: Origin, **kwargs: object) -> LiteralType:
+    # Only allowed on the host between top-level device loops. Refused before
+    # the arguments are read, so that a user's wrapper that carries the
+    # function's attributes is refused like it, whatever its calling
+    # convention.
     if origin.is_device():
         raise exc.BarrierOnlyAllowedAtTopLevel
 

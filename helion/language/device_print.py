@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 @has_side_effect
 @_decorators.device_func_replacement(builtins.print)
-@_decorators.api(is_device_only=False)
+@_decorators.api(is_device_only=True)
 def device_print(prefix: str, *values: object) -> None:
     """
     Print values from device code.

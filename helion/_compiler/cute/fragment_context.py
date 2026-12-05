@@ -107,7 +107,16 @@ def _loop_carry_slots(node: Node) -> dict[int, int]:
     captured = cast("list[Node]", node.args[3])
     slots: dict[int, int] = {}
     for getitem in node.users:
-        assert getitem.target is operator.getitem
+        if getitem.target is not operator.getitem:
+            # The loop's results are handed on whole: the call stands in the
+            # graph of a rolled reduction, whose sweep the roller put around
+            # a loop that binds the reduction to the variable it carries
+            # (``KNOWN_GAPS.md``,
+            # ``rolled-reduction-bound-by-a-for-loop-or-a-branch``).
+            raise exc.BackendUnsupported(
+                "cute",
+                "a loop that binds a reduction whose sweep would enclose the loop",
+            )
         output_index = cast("int", getitem.args[1])
         for user in getitem.users:
             if user.target is _tracing_ops._phi and user.args[1] is getitem:

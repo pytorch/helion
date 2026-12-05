@@ -129,6 +129,9 @@ class APIFunc(Protocol):
     Attributes:
         __qualname__: The qualified name of the function.
         _helion_api: A literal True marker indicating this is a Helion API function.
+        _helion_api_function: The function itself. ``functools.wraps`` copies these
+            attributes to a wrapper, where this one still names the API function
+            (``is_api_func_itself``).
         _is_device_loop: Whether this API function can transition between host and device code.
             When True, the function can contain both host and device code sections.
         _is_device_only: Whether this API function is intended for device code only.
@@ -152,6 +155,7 @@ class APIFunc(Protocol):
     __name__: str
     __qualname__: str
     _helion_api: Literal[True]
+    _helion_api_function: APIFunc
     # a device loop can transition between host and device code
     _is_device_loop: bool
     _is_device_only: bool
@@ -177,6 +181,32 @@ def _no_call(*args: object, **kwargs: object) -> Never:
 
 def is_api_func(fn: object) -> TypeGuard[APIFunc]:
     return getattr(fn, "_helion_api", False)
+
+
+def is_api_func_itself(fn: object) -> TypeGuard[APIFunc]:
+    """Whether ``fn`` is a function that ``api`` made. ``is_api_func`` is
+    also true of a user's function that carries one's attributes, which
+    ``functools.wraps`` copies with the rest of ``__dict__``: such a wrapper
+    has a body and closure cells of its own. The mark read here is the
+    function itself, and a copy of it names the function it was copied
+    from."""
+    return fn is not None and getattr(fn, "_helion_api_function", None) is fn
+
+
+def is_device_op_wrapper(fn: object) -> bool:
+    """Whether ``fn`` is a user's function that carries the attributes of an
+    API function for device code that is no loop (``functools.wraps`` around
+    ``hl.atomic_add``). It is a helper: a call of it is typed and traced
+    through its own body, as the same function without the attributes is.
+    A wrapper of a device loop, or of an API function that host code may
+    call, is still taken for that function (``KNOWN_GAPS.md``,
+    ``api-function-marks-on-a-wrapper``)."""
+    return (
+        is_api_func(fn)
+        and not is_api_func_itself(fn)
+        and fn._is_device_only
+        and not fn._is_device_loop
+    )
 
 
 def args_to_proxies(
@@ -257,6 +287,12 @@ def api(
                 # Use _to_device_ir if available, otherwise use _fake_fn with proxy creation
                 if api._to_device_ir is not None:
                     out = api._to_device_ir(tracer, *flat_args)
+                elif api._fake_fn is None:
+                    # Neither a lowering of its own nor a fake: the function
+                    # is no device operation, and its call has nothing to
+                    # trace (``hl.register_block_size`` as a statement of
+                    # device code; a loop reads it as its ``block_size``).
+                    raise exc.NotAllowedOnDevice(f"hl.{fn.__name__}()")
                 else:
                     proxy_out = tracer.create_proxy(
                         "call_function",
@@ -274,6 +310,7 @@ def api(
 
         api: APIFunc = cast("APIFunc", wrapper)
         api._helion_api = True
+        api._helion_api_function = api
         api._is_device_loop = is_device_loop
         api._is_device_only = is_device_only
         api._tiles_as_sizes = tiles_as_sizes
