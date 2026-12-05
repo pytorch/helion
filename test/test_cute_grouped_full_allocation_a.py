@@ -320,11 +320,7 @@ def test_two_ordinary_inputs_load_inside_the_packed_rows() -> None:
         torch.testing.assert_close(
             result.cpu(), reference.to(torch.bfloat16), atol=0, rtol=0
         )
-    if not touches.observable:
-        pytest.skip("the kernel's page touches are not observable here")
-    assert touches.past_end_pages == 0, (
-        f"read up to {touches.past_end_reach} bytes past the packed rows"
-    )
+    touches.require_inside("the packed rows")
 
 
 @pytest.mark.parametrize("source_m_tile", [128, 256])
