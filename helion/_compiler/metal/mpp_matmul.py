@@ -7772,9 +7772,11 @@ def _loads_first_all(
     coop: set[str],
     tensor_dtypes: Mapping[str, torch.dtype],
     tg_buffers: frozenset[str],
+    blocked: frozenset[int] = frozenset(),
 ) -> list[ast.stmt]:
-    """Rewrite each staging lane loop a split made (``split``, the loop
-    objects themselves) with ``_loads_first`` where no lane loop encloses it.
+    """Rewrite each staging lane loop a split made or a deal made in blocks
+    (``split``, the loop objects themselves; ``blocked``, the ``id`` of each
+    of the latter) with ``_loads_first`` where no lane loop encloses it.
     Runs after every splice and jam: a jam's copies are new statements, never
     in ``split``, and an enclosing lane loop may still be jammed or unrolled
     at launch (``unroll_lane_folds``), which would interleave one copy's load
@@ -7795,7 +7797,9 @@ def _loads_first_all(
         for s in ss:
             if not in_lane and any(s is loop for loop in split):
                 assert isinstance(s, ast.For)
-                out += _loads_first(s, coop, tensor_dtypes, tg_buffers, names)
+                out += _loads_first(
+                    s, coop, tensor_dtypes, tg_buffers, names, id(s) in blocked
+                )
                 continue
             if isinstance(s, (ast.For, ast.While, ast.If)) and not _is_elements(s):
                 inner = in_lane or is_lane_loop(s)
@@ -7813,70 +7817,110 @@ def _loads_first_all(
 MAX_LOADS_FIRST_LANES = 32
 
 
-def _loads_first(
+def _loads_first_plan(
     loop: ast.For,
     coop: set[str],
     tensor_dtypes: Mapping[str, torch.dtype],
     tg_buffers: frozenset[str],
-    names: Iterator[str],
-) -> list[ast.stmt]:
-    """A split's staging lane loop as two lane loops over its range: the
-    first issues each lane's narrow device loads into per-lane arrays, the
-    second runs the body with each load replaced by its lane's element.
-
-    In one loop, lane ``l + 1``'s load comes after lane ``l``'s staging
-    writes, which the Metal compiler doesn't move it above, so each thread
-    has one load in flight; CuTe's ``split_lane_loads`` splits for the same
-    reason.  The loop holds register statements and staging writes only
-    (``_split_schedulable``), with no device store, so a device load reads
-    the same value ahead of earlier lanes' writes, and a load's pointer and
-    mask read only register statements before it, which run in both loops.
-    The arrays share ``lane_fold.MAX_LANE_ARRAY_BYTES`` in body order, and
-    the loop is rewritten only when every load in it gets one: a load left in
-    the second loop still waits behind the staging writes (two loads at 64
-    lanes, one kept: 0.74x)."""
-    lane = cast("ast.Name", loop.target).id
+    wide: bool,
+) -> tuple[dict[int, torch.dtype], set[int]] | None:
+    """How :func:`_loads_first` splits *loop*: the loads it moves (their
+    statements' indices and dtypes, in body order) and the register
+    statements their pointers and masks read (``slice``); None where it
+    keeps the loop.  It keeps a loop of more than
+    :data:`MAX_LOADS_FIRST_LANES` lanes, one that binds a name twice
+    (``_Replicas.spread`` accepts a binding repeated before a read), one
+    with no load, a load nested in other code, a load whose pointer or mask
+    reads a threadgroup buffer or a statement that reads one or a
+    cooperative tensor, and one where a load's array would pass the budget
+    (``LaneArrayBudget``, ``wide`` for 32-bit loads)."""
     body = loop.body
     lanes = const_extent(loop)
     if lanes > MAX_LOADS_FIRST_LANES:
-        return [loop]
-    budget = LaneArrayBudget(lanes)
+        return None
+    budget = LaneArrayBudget(lanes, wide)
     defs: dict[str, int] = {}
     for i, s in enumerate(body):
         if (t := assign_target(s)) is not None:
-            assert t not in defs, t
+            if t in defs:
+                return None
             defs[t] = i
-    moved: dict[int, str] = {}
+    moved: dict[int, torch.dtype] = {}
     slice_: set[int] = set()
-    decls: list[ast.stmt] = []
     for i, s in enumerate(body):
         assigned = _assigned(s)
         if assigned is None or (load := tl_load(assigned[1])) is None:
             continue
         # Helion spells every load's pointer ``<tensor> + <offset>``.
         ptr = load.args[0]
-        assert isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)
-        tensor = ptr.left.id
-        assert not names_read(load) & tg_buffers
+        if not (isinstance(ptr, ast.BinOp) and isinstance(ptr.left, ast.Name)):
+            return None
+        if names_read(load) & tg_buffers:
+            return None
+        masked = load_mask_other(load)
+        if masked is not None and masked[1] is None:
+            # A masked load without a fill: no value for a masked-off lane's
+            # array element.
+            return None
         pending = sorted(names_read(load) & defs.keys())
         while pending:
             j = defs[pending.pop()]
             if j in slice_ or j in moved:
                 continue
-            assert j < i and not names_read(body[j]) & (coop | tg_buffers)
+            if j >= i or names_read(body[j]) & (coop | tg_buffers):
+                return None
             slice_.add(j)
             pending += sorted(names_read(body[j]) & defs.keys())
-        if budget.take(tensor_dtypes[tensor]):
-            moved[i] = next(names)
-            decls.append(
-                statement_from_string(
-                    f"{moved[i]} = _metal_lane_array("
-                    f"{DTYPE_TO_METAL[tensor_dtypes[tensor]]!r}, {lanes})"
-                )
-            )
+        dtype = tensor_dtypes[ptr.left.id]
+        if not budget.take(dtype):
+            return None
+        moved[i] = dtype
     loads = sum(1 for s in body for node in ast.walk(s) if tl_load(node))
     if not moved or len(moved) < loads:
+        return None
+    return moved, slice_
+
+
+def _loads_first(
+    loop: ast.For,
+    coop: set[str],
+    tensor_dtypes: Mapping[str, torch.dtype],
+    tg_buffers: frozenset[str],
+    names: Iterator[str],
+    wide: bool = False,
+) -> list[ast.stmt]:
+    """A split's staging lane loop, or one dealt in blocks
+    (``_Replicas._deal``), as two lane loops over its range: the first
+    issues each lane's device loads into per-lane arrays, the second runs
+    the body with each load replaced by its lane's element.
+
+    In one loop, lane ``l + 1``'s load comes after lane ``l``'s staging
+    writes, which the Metal compiler doesn't move it above, so each thread
+    has one load in flight; CuTe's ``split_lane_loads`` splits for the same
+    reason.  The loop holds register statements and staging writes only
+    (``_split_schedulable``, ``_Replicas.spread``), with no device store, so
+    a device load reads the same value ahead of earlier lanes' writes, and a
+    load's pointer and mask read only register statements before it, which
+    run in both loops.  The arrays share ``lane_fold.MAX_LANE_ARRAY_BYTES``
+    in body order, narrower loads only, or with ``wide`` (a loop dealt in
+    blocks) ``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``, 32-bit loads included;
+    the loop is rewritten only when every load in it gets one
+    (:func:`_loads_first_plan`): a load left in the second loop still waits
+    behind the staging writes (two loads at 64 lanes, one kept: 0.74x)."""
+    plan = _loads_first_plan(loop, coop, tensor_dtypes, tg_buffers, wide)
+    if plan is None:
         return [loop]
+    dtypes, slice_ = plan
+    lane = cast("ast.Name", loop.target).id
+    body = loop.body
+    lanes = const_extent(loop)
+    moved = {i: next(names) for i in dtypes}
+    decls = [
+        statement_from_string(
+            f"{moved[i]} = _metal_lane_array({DTYPE_TO_METAL[dtype]!r}, {lanes})"
+        )
+        for i, dtype in dtypes.items()
+    ]
     first: list[ast.stmt] = []
     second: list[ast.stmt] = []
     for i, s in enumerate(body):
@@ -7898,7 +7942,7 @@ def _loads_first(
             second.append(statement_from_string(f"{name} = {read}"))
             continue
         mask, other = masked
-        assert other is not None
+        assert other is not None  # _loads_first_plan
         # The array holds ``mask ? x : other``; the select keeps the load's
         # own MSL type.
         second.append(
@@ -7915,6 +7959,17 @@ def _loads_first(
     ]
 
 
+def _loads_first_fits(
+    loop: ast.For,
+    coop: set[str],
+    tensor_dtypes: Mapping[str, torch.dtype],
+    tg_buffers: frozenset[str],
+) -> bool:
+    """Whether :func:`_loads_first` rewrites *loop*, a staging lane loop dealt
+    in blocks."""
+    return _loads_first_plan(loop, coop, tensor_dtypes, tg_buffers, True) is not None
+
+
 class _Replicas:
     """The threads that hold the same staged elements, for dealing a staging
     lane loop's lanes out over them.
@@ -7925,7 +7980,7 @@ class _Replicas:
     lane loop over a ``:`` dim, which holds no threads, that one thread
     walks every lane while the others wait at the op's barrier (attention's
     ``q * qk_scale`` over the head dim, idle on every N thread).
-    :meth:`spread` gives each of them every n-th lane instead."""
+    :meth:`spread` deals the lanes out over them instead (:meth:`_deal`)."""
 
     def __init__(
         self,
@@ -7940,6 +7995,8 @@ class _Replicas:
         self.bindings: list[tuple[str, ast.expr | None, tuple[ast.expr, ...]]] = []
         self._collect(body, ())
         self.seen = {n.id for s in body for n in ast.walk(s) if isinstance(n, ast.Name)}
+        #: The loops :meth:`_deal` dealt in blocks, by ``id``.
+        self.blocked: set[int] = set()
         #: The thread axes each name's value may vary on, over every binding
         #: of the name.  A name the body reads but never binds is a kernel
         #: parameter, a launch constant, ``tgid``, a threadgroup buffer or a
@@ -8063,12 +8120,13 @@ class _Replicas:
             axes.append(ast.literal_eval(term.left.slice))
         return tuple(axes)
 
-    def spread(self, loop: ast.For) -> ast.For:
+    def spread(self, loop: ast.For, blocks: bool = True) -> ast.For:
         """*loop*, a lane loop every thread reaches, with its lanes dealt out
         over the threads of the one axis of more than one thread that its
-        staging writes pin to 0: thread ``t`` of that axis runs lanes ``t``,
-        ``t + n``, ..., so each lane still runs on exactly one thread and
-        each element is still written once.  Only when the body is register
+        staging writes pin to 0 (:meth:`_deal`: thread ``t`` of that
+        axis runs a block of adjacent lanes, or lanes ``t``, ``t + n``, ...),
+        so each lane still runs on exactly one thread and each element is
+        still written once.  Only when the body is register
         work and such writes, all pinned to the same axes by an owner test
         that is their predicate's last term, each at an index that reads the
         lane (a flat tile index, distinct per lane), no lane reads a name an
@@ -8149,29 +8207,21 @@ class _Replicas:
             if axis in self.reads_axes(s):
                 return loop
             body.append(s)
-        n = self.tg_size[axis]
-        return ast.For(
-            loop.target,
-            cast(
-                "ast.expr",
-                expr_from_string(f"range(tid[{axis}], {extent.args[0].value}, {n})"),
-            ),
-            body,
-            [],
-            None,
-        )
+        lanes = extent.args[0].value
+        assert isinstance(lanes, int)
+        return self._deal(cast("ast.Name", loop.target), axis, lanes, body, blocks)
 
-    def spread_nest(self, loop: ast.For) -> ast.For:
+    def spread_nest(self, loop: ast.For, blocks: bool = True) -> ast.For:
         """:meth:`spread`, or for a nest of two lane loops whose staging
         writes pin two axes of more than one thread (an operand over blocks
         that hold no threads, a ``:`` dim's parts beside a lane-only tile),
-        each loop's lanes dealt out over one of those axes: thread ``(t_a,
-        t_b)`` runs the outer lanes ``t_a, t_a + n_a, ...`` and in each the
-        inner lanes ``t_b, t_b + n_b, ...``, so each element is still
-        written once.  The outer body is register work ahead of the inner
+        each loop's lanes dealt out over one of those axes
+        (:meth:`_deal`): thread ``(t_a, t_b)`` runs its share of the
+        outer lanes and in each its share of the inner lanes, so each element
+        is still written once.  The outer body is register work ahead of the inner
         loop, which :meth:`spread`'s conditions hold for but its writes'
         two axes; else *loop* itself."""
-        dealt = self.spread(loop)
+        dealt = self.spread(loop, blocks)
         if dealt is not loop or self.tg_size is None:
             return dealt
         *pre, inner = loop.body
@@ -8266,23 +8316,106 @@ class _Replicas:
                 return loop
             body.append(x)
 
-        def dealt_range(of: ast.For, axis: int) -> ast.expr:
-            extent = _const_range(of)
-            n = self.tg_size[axis]  # pyrefly: ignore[unsupported-operation]
-            return cast(
-                "ast.expr", expr_from_string(f"range(tid[{axis}], {extent}, {n})")
-            )
-
-        new_inner = ast.For(
-            inner.target, dealt_range(inner, inner_axis), body, [], None
+        assert self.tg_size is not None
+        inner_extent = _const_range(inner)
+        outer_extent = _const_range(loop)
+        assert inner_extent is not None and outer_extent is not None
+        inner_target = cast("ast.Name", inner.target)
+        new_inner: list[ast.stmt]
+        if inner_extent == self.tg_size[inner_axis]:
+            # One lane per thread: the loop runs once, at the thread's index.
+            new_inner = [
+                ast.Assign([ast.Name(inner_target.id, ast.Store())], _tid(inner_axis)),
+                *body,
+            ]
+        else:
+            new_inner = [
+                self._deal(inner_target, inner_axis, inner_extent, body, blocks)
+            ]
+        return self._deal(
+            cast("ast.Name", loop.target),
+            outer_axis,
+            outer_extent,
+            [*copy.deepcopy(pre), *new_inner],
+            blocks,
         )
+
+    def _deal(
+        self,
+        target: ast.Name,
+        axis: int,
+        extent: int,
+        body: list[ast.stmt],
+        blocks: bool,
+    ) -> ast.For:
+        """A staging lane loop over the lanes ``0 .. extent - 1`` of
+        ``target``, dealt out over the ``n`` threads of ``axis``: with
+        ``blocks``, in blocks of adjacent lanes when ``n`` divides ``extent``
+        (thread ``t`` runs ``t * b .. t * b + b - 1``, a loop of ``b``
+        iterations over a block index that sets the lane, recorded in
+        :attr:`blocked`), else round robin (``t, t + n, ...``).  A staging
+        nest only computes and writes its own lanes' elements, so which
+        thread runs a lane doesn't change the tile; in blocks, a thread's
+        lanes are adjacent, and so are its loads when their index steps with
+        the lane (a K tile's packed words), and the loop's constant trip count
+        lets them be issued first (:func:`_loads_first`)."""
+        assert self.tg_size is not None
+        n = self.tg_size[axis]
+        # Plain ast nodes, which copy.deepcopy copies (:func:`_loads_first`).
+        if blocks and extent > n and extent % n == 0:
+            b = extent // n
+            block = f"{target.id}_blk"
+            while block in self.seen:
+                block += "_"
+            self.seen.add(block)
+            lane = ast.Assign(
+                [ast.Name(target.id, ast.Store())],
+                ast.BinOp(
+                    ast.BinOp(_tid(axis), ast.Mult(), ast.Constant(b)),
+                    ast.Add(),
+                    ast.Name(block, ast.Load()),
+                ),
+            )
+            loop = ast.For(
+                ast.Name(block, ast.Store()),
+                ast.Call(ast.Name("range", ast.Load()), [ast.Constant(b)], []),
+                [lane, *body],
+                [],
+                None,
+            )
+            self.blocked.add(id(loop))
+            return loop
         return ast.For(
-            loop.target,
-            dealt_range(loop, outer_axis),
-            [*copy.deepcopy(pre), new_inner],
+            target,
+            ast.Call(
+                ast.Name("range", ast.Load()),
+                [
+                    ast.Subscript(
+                        ast.Name("tid", ast.Load()), ast.Constant(axis), ast.Load()
+                    ),
+                    ast.Constant(extent),
+                    ast.Constant(n),
+                ],
+                [],
+            ),
+            body,
             [],
             None,
         )
+
+
+def _tid(axis: int) -> ast.expr:
+    """``static_cast<int>(tid[axis])`` as a plain ast node: a lane is an
+    ``int``, as the round-robin loop declares it, where ``tid`` is a
+    ``uint3``."""
+    return ast.Call(
+        ast.Name("static_cast", ast.Load()),
+        [
+            ast.Name("int", ast.Load()),
+            ast.Subscript(ast.Name("tid", ast.Load()), ast.Constant(axis), ast.Load()),
+        ],
+        [],
+    )
 
 
 def _const_range(loop: ast.For) -> int | None:
@@ -8343,7 +8476,7 @@ def _run_lane_loops_once(
     (``_Replicas.spread``) where every thread reaches them: a staged operand
     that doesn't vary on a thread axis (a weight tile on the M threads) is
     otherwise computed by that axis's thread 0 alone, the others idle at the
-    op's barrier.  A split loop left whole issues its loads first
+    op's barrier.  A split loop left whole, and one dealt in blocks, issues its loads first
     (``_loads_first_all``).  Any other loop that reads its lane is jammed
     across its lanes (``_jam_lane_loop``), at most ``MAX_LANE_COPIES``
     copies of a statement deep."""
@@ -8363,6 +8496,23 @@ def _run_lane_loops_once(
     split: list[ast.For] = []
     replicas = _Replicas(stmts, tg_size, tg_buffers)
 
+    def deal(loop: ast.For) -> ast.For:
+        """*loop* dealt over the threads (``_Replicas.spread_nest``), in
+        blocks only where the dealt loop is the outermost one and its loads
+        then go first (:func:`_loads_first_fits`): in blocks alone, its loads
+        still wait behind its staging writes, at addresses a block apart
+        across the SIMD group (0.92-0.95x round robin)."""
+        before = set(replicas.blocked)
+        dealt = replicas.spread_nest(loop)
+        blocked = replicas.blocked - before
+        if blocked and not (
+            id(dealt) in blocked
+            and _loads_first_fits(dealt, coop, tensor_dtypes, tg_buffers)
+        ):
+            replicas.blocked -= blocked
+            return replicas.spread_nest(loop, blocks=False)
+        return dealt
+
     def splice(ss: list[ast.stmt], uniform: bool = True) -> list[ast.stmt]:
         """*uniform*: every thread of the threadgroup runs ``ss``."""
         out: list[ast.stmt] = []
@@ -8376,20 +8526,20 @@ def _run_lane_loops_once(
                     elif _split_schedulable(s, coop):
                         for part in _split_lane_loop(s, lane, coop):
                             if is_lane_loop(part):
-                                dealt = replicas.spread_nest(part) if uniform else part
-                                if dealt is part:
-                                    split.append(part)
+                                dealt = deal(part) if uniform else part
+                                if dealt is part or id(dealt) in replicas.blocked:
+                                    split.append(dealt)
                                 part = dealt
                             out.append(part)
                     elif (
                         distributed := _distribute_lane_loop(s, lane, coop)
                     ) is not None:
-                        out += [
-                            replicas.spread_nest(x)
-                            if uniform and is_lane_loop(x)
-                            else x
-                            for x in distributed
-                        ]
+                        for x in distributed:
+                            if uniform and is_lane_loop(x):
+                                x = deal(x)
+                                if id(x) in replicas.blocked:
+                                    split.append(x)
+                            out.append(x)
                     elif (sunk := _sink_lane_loop(s, lane, coop)) is not None:
                         out += splice(sunk, uniform)
                     else:
@@ -8418,7 +8568,12 @@ def _run_lane_loops_once(
         return out
 
     result = _loads_first_all(
-        splice(_dead_code(stmts)), split, coop, tensor_dtypes, tg_buffers
+        splice(_dead_code(stmts)),
+        split,
+        coop,
+        tensor_dtypes,
+        tg_buffers,
+        frozenset(replicas.blocked),
     )
     leaked = jammed & set().union(*map(names_read, result))
     assert not leaked, f"lane-dependent names read outside their copies: {leaked}"

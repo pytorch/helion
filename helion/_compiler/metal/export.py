@@ -17,6 +17,7 @@ import contextvars
 import dataclasses
 import functools
 import hashlib
+from itertools import starmap
 import operator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -393,7 +394,7 @@ class MetalLaunch:
             call_args.append(text if t == "long" else f"{t}({text})")
         source = "\n".join(
             [
-                *(f"threadgroup {t} {n}[{slots}];" for t, n, slots in msl.scratch),
+                *starmap(msl.scratch_decl, msl.scratch),
                 f"{fn}({', '.join(call_args)});",
                 "",
             ]

@@ -391,6 +391,17 @@ def lane_scale_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
 
 
 @helion.kernel(backend="metal", static_shapes=True)
+def lane_add_int_rows(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
+    """Each int32 row of x plus w: lane_scale_rows's lane loop over integer
+    loads, which move four lanes at a time too."""
+    r, h = x.size()
+    out = torch.empty([r, h], dtype=x.dtype, device=x.device)
+    for tile_r, tile_c in hl.tile([r, h]):
+        out[tile_r, tile_c] = x[tile_r, tile_c] + w[tile_c][None, :]
+    return out
+
+
+@helion.kernel(backend="metal", static_shapes=True)
 def lane_scale_rows_into(
     x: torch.Tensor, w: torch.Tensor, out: torch.Tensor
 ) -> torch.Tensor:

@@ -14,6 +14,7 @@ import torch
 import helion
 from helion import exc
 from helion._compiler.metal import mpp_matmul
+from helion._compiler.metal import msl_ast_walker
 from helion._testing import skipUnlessBackends
 from helion._testing.metal import render_msl
 from helion._testing.metal_words import S
@@ -167,13 +168,19 @@ class TestStackedOperands:
         ):
             msl = render_msl(words_rhs_n, args, config)
             assert "matmul2d_descriptor(16, 128, " in msl, msl
-            for r in range(8):
+            # The parts 0-3 and 4-7, four consecutive elements a store
+            # (``msl_ast_walker._stage_runs``).
+            for r in (0, 4):
                 assert re.search(
-                    r"_mpp_tile\[\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
-                    rf"\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ {r}\)\)\] = "
-                    r"static_cast<half>\(\(mask_\d+ \? ",
+                    _STAGE_RUN + r"\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
+                    rf"\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ {r}\)\)\]\) = "
+                    r"vec<half, 4>\(static_cast<half>\(\(mask_\d+ \? ",
                     msl,
                 ), msl
+            assert re.search(
+                r"threadgroup half _mpp_tile\[\d+\] __attribute__\(\(aligned\(16\)\)\);",
+                msl,
+            ), msl
         args = (
             torch.zeros(3, 37, 100, dtype=torch.float16),
             torch.zeros(3, 100, 16, dtype=I32),
@@ -183,7 +190,9 @@ class TestStackedOperands:
         )
         assert "matmul2d_descriptor(16, 128, " in msl, msl
         assert re.search(
-            r"\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ 7\)\)\]", msl
+            _STAGE_RUN
+            + r"[^;]*\(\(8 \* \(indices_\d+(__lane\d+)? - 0\)\) \+ 4\)\)\]\)",
+            msl,
         ), msl
 
     def test_batched_parts_over_k(self) -> None:
@@ -222,10 +231,10 @@ class TestStackedOperands:
         )
         msl = render_msl(words_rhs_k, args, _mpp(block_sizes=[16, 32], num_warps=4))
         assert "matmul2d_descriptor(16, 32, 128, false, true, " in msl, msl
-        for r in range(8):
+        for r in (0, 4):
             assert re.search(
-                r"_mpp_tile\[\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
-                rf"\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\)\)\]",
+                _STAGE_RUN + r"\(\(\(indices_\d+ - offset_\d+\) \* 128\) \+ "
+                rf"\(\(8 \* \(indices_\d+ - 0\)\) \+ {r}\)\)\]\)",
                 msl,
             ), msl
         assert re.search(
@@ -271,12 +280,34 @@ class TestKMajor:
             ), msl
 
 
+#: A run of four staging writes stored as one vector
+#: (``msl_ast_walker._stage_runs``), up to its index into the tile.
+_STAGE_RUN = r"\*\(\(threadgroup vec<half, 4>\*\)&_mpp_tile\["
+
+
 def _dealt(msl: str, axis: int, extent: int) -> list[str]:
-    """The lane loops dealt over thread axis ``axis`` (``_Replicas``):
-    ``for (int l = tid[axis]; l < extent; l += threads)``."""
-    return re.findall(
-        rf"for \(int (\w+) = tid\[{axis}\]; \1 < {extent}; \1 \+= \d+\)", msl
+    """The lane loops over ``extent`` lanes dealt over the ``n`` threads of
+    axis ``axis`` (``mpp_matmul._Replicas._deal``): round robin (``for (int
+    l = tid[axis]; l < extent; l += n)``), in blocks of ``extent / n``
+    adjacent lanes where their loads go first (``for (int l_blk = 0; l_blk <
+    b; l_blk += 1) { auto l = ((static_cast<int>(tid[axis]) * b) +
+    l_blk);``), or, for a nest's inner loop of one lane per thread, ``auto
+    l = static_cast<int>(tid[axis]);``."""
+    n = int(re.search(rf"_TG_SIZE_{'XYZ'[axis]} = (\d+);", msl)[1])  # pyrefly: ignore
+    found = re.findall(
+        rf"for \(int (\w+) = tid\[{axis}\]; \1 < {extent}; \1 \+= {n}\)", msl
     )
+    tid = rf"static_cast<int>\(tid\[{axis}\]\)"
+    if extent > n and extent % n == 0:
+        b = extent // n
+        found += re.findall(
+            rf"for \(int (\w+)_blk = 0; \1_blk < {b}; \1_blk \+= 1\) \{{\s*"
+            rf"auto \1 = \(\({tid} \* {b}\) \+ \1_blk\);",
+            msl,
+        )
+    if extent == n:
+        found += re.findall(rf"auto (\w+) = {tid};", msl)
+    return found
 
 
 class TestLaneSink:
@@ -318,8 +349,10 @@ class TestLaneSink:
             assert "__lane" not in msl, msl
             assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
             assert re.search(
-                r"if \(\(\(indices_\d+ - 0\) < 16\)\) \{ _mpp_tile\[\(\(\(indices_\d+ - "
-                r"offset_\d+\) \* 128\) \+ \(\(8 \* \(indices_\d+ - 0\)\) \+ 7\)\)\]",
+                r"if \(\(\(indices_\d+ - 0\) < 16\)\) \{ "
+                + _STAGE_RUN
+                + r"\(\(\(indices_\d+ - "
+                r"offset_\d+\) \* 128\) \+ \(\(8 \* \(indices_\d+ - 0\)\) \+ 4\)\)\]\)",
                 msl,
             ), msl
 
@@ -348,6 +381,60 @@ class TestLaneSink:
             else:
                 assert _dealt(msl, 0, 16) and _dealt(msl, 1, bn), msl
 
+    def test_staging_in_blocks_loads_first(self) -> None:
+        # The key words' staging nest at 4 x 8 x 8 threads: a thread stages
+        # a block of 4 adjacent words of one key (``mpp_matmul._Replicas.
+        # _deal``), the keys' inner loop one lane per thread.  The block's
+        # loads are issued first into lane arrays (``_loads_first``), four
+        # words a load (``lane_vectors``), and each word's 8 parts are
+        # stored as two 4-element vectors into the 16-byte-aligned tile
+        # (``msl_ast_walker._stage_runs``).
+        args = (
+            torch.zeros(37, 128, dtype=torch.float16),
+            torch.zeros(100, 16, dtype=I32),
+            torch.zeros(100, 16, dtype=I32),
+        )
+        config = _mpp(block_sizes=[16, 64], num_warps=8, num_threads=[16, 16])
+        msl = render_msl(words_two_matmuls, args, config)
+        assert _dealt(msl, 0, 16), msl
+        assert re.search(r"auto lane_\d+ = static_cast<int>\(tid\[1\]\);", msl), msl
+        assert re.search(r"int _mpp_lanes_\d+\[4\];", msl), msl
+        assert re.search(r"_helion_vload4(_selected)?\(load_\d+_run, \w+, ", msl), msl
+        assert re.search(r"_mpp_lanes_\d+\[slice_lane_\d+_blk\] = load_\d+;", msl), msl
+        assert re.search(_STAGE_RUN, msl), msl
+        assert re.search(
+            r"threadgroup half _mpp_tile\[\d+\] __attribute__\(\(aligned\(16\)\)\);",
+            msl,
+        ), msl
+
+    def test_staging_round_robin_beyond_the_lane_arrays(self) -> None:
+        # 8 words a thread at 2 x 8 x 8 threads: the words' and their scales'
+        # lane arrays would take 64 bytes, past
+        # ``lane_fold.MAX_WIDE_LANE_ARRAY_BYTES``, so the words are dealt
+        # round robin, their parts still stored four at a time.
+        g, s = 2, 320
+        words = torch.zeros(s, g, 16, dtype=I32)
+        pairs = torch.zeros(s, g, 8, dtype=F16)
+        args = (
+            torch.zeros(g, 16, 128, dtype=F16),
+            words,
+            pairs,
+            words,
+            pairs,
+            torch.tensor([s - 21]),
+            0.088,
+            4,
+            False,
+            False,
+        )
+        config = _mpp(block_sizes=[16, 64], num_warps=4, num_threads=[16, 8])
+        msl = render_msl(words_attention, args, config)
+        assert re.search(
+            r"for \(int slice_lane_\d+ = tid\[0\]; slice_lane_\d+ < 16; ", msl
+        ), msl
+        assert "_blk" not in msl and "_mpp_lanes_" not in msl, msl
+        assert re.search(_STAGE_RUN, msl), msl
+
 
 def _lane_loop(source: str) -> ast.For:
     loop = ast.parse(textwrap.dedent(source)).body[0]
@@ -359,6 +446,48 @@ def _unparse(stmts: list[ast.stmt] | None) -> str | None:
     if stmts is None:
         return None
     return ast.unparse(ast.fix_missing_locations(ast.Module(stmts, [])))
+
+
+class TestStageRuns:
+    """Runs of four staging writes of consecutive elements, stored as one
+    vector (``msl_ast_walker._stage_runs``), on hand-written statements."""
+
+    @staticmethod
+    def _runs(lines: list[str]) -> list[int]:
+        stmts = ast.parse("\n".join(lines)).body
+        return sorted(msl_ast_walker._stage_runs(stmts))
+
+    @staticmethod
+    def _write(r: int, base: str = "(i - o) * 128", pred: str = "p") -> str:
+        return (
+            f"_helion_mpp_stage(t, {base} + (8 * j + {r}), "
+            f"static_cast(half, v{r}), {pred}, ())"
+        )
+
+    def test_four_and_eight(self) -> None:
+        assert self._runs([self._write(r) for r in range(4)]) == [0]
+        assert self._runs([self._write(r) for r in range(8)]) == [0, 4]
+
+    def test_kept(self) -> None:
+        cases = {
+            # The first element 1 past a multiple of four.
+            "unaligned": [self._write(r) for r in range(1, 5)],
+            # A row of 6 elements: the base isn't a multiple of four.
+            "base": [self._write(r, base="(i - o) * 6") for r in range(4)],
+            "predicates": [self._write(r, pred=f"p{r % 2}") for r in range(4)],
+            "a statement between": [
+                *(self._write(r) for r in range(2)),
+                "x = 1",
+                *(self._write(r) for r in range(2, 4)),
+            ],
+            "a gap": [self._write(r) for r in (0, 1, 2, 4)],
+            "bfloat": [
+                self._write(r).replace("static_cast(half", "static_cast(bfloat")
+                for r in range(4)
+            ],
+        }
+        for name, lines in cases.items():
+            assert self._runs(lines) == [], name
 
 
 class TestLaneDistribution:
